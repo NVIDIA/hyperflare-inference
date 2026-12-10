@@ -1541,4 +1541,26 @@ mod coordinator_tests {
         assert!(shutdown.drained);
         assert!(peer_handle.join().unwrap().drained);
     }
+
+    #[test]
+    fn page_id_wire_helpers_round_trip_and_reject_malformed_packets() {
+        assert_eq!(
+            wire::decode_page_ids(&wire::encode_page_ids(&[]).unwrap()).unwrap(),
+            Vec::<u32>::new()
+        );
+        let pages = [7u32, 6, 5, 4, u32::MAX];
+        let encoded = wire::encode_page_ids(&pages).unwrap();
+        assert_eq!(wire::decode_page_ids(&encoded).unwrap(), pages);
+        // Truncated packet fails.
+        assert!(wire::decode_page_ids(&encoded[..encoded.len() - 1]).is_err());
+        // Trailing bytes fail.
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(wire::decode_page_ids(&trailing).is_err());
+        // Out-of-u32-range value fails.
+        let mut overflow = Vec::new();
+        number(&mut overflow, 1);
+        overflow.extend_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
+        assert!(wire::decode_page_ids(&overflow).is_err());
+    }
 }

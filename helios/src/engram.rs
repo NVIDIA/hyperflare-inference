@@ -1017,7 +1017,7 @@ fn wait_host_target_free(
     if engram_mwaitx_enabled() {
         loop {
             let seen = flag.load(Ordering::Acquire);
-            // Signed difference matches CU_STREAM_WAIT_VALUE_GEQ wrap semantics.
+            // Host-side signed-difference wraparound check (distinct from the GPU stream EQ wait).
             if seen != 0 && (seen.wrapping_sub(expected) as i32) >= 0 {
                 return Ok(());
             }

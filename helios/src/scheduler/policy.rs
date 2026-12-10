@@ -101,6 +101,10 @@ pub struct PolicyConfig {
     /// Absorb a short final message segment into the preceding prefill chunk:
     /// always, never, or only for requests that render tools (default).
     pub prefill_tail_merge: PrefillTailMerge,
+    /// Rebalance a penultimate single-request prefill chunk when remaining tokens would leave a
+    /// short trailing partial chunk (`chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)`),
+    /// splitting across two balanced page-aligned catalog chunks (default: true).
+    pub prefill_tail_balance: bool,
     /// Offer message checkpoints to the host cache at capture, even when the prompt
     /// checkpoint follows within one page; false restores deferral until exact reuse.
     pub eager_message_offers: bool,
@@ -129,6 +133,7 @@ impl Default for PolicyConfig {
             ttft_decode_interleave: 1,
             ttft_order: TtftOrder::Oldest,
             prefill_tail_merge: PrefillTailMerge::ToolsOnly,
+            prefill_tail_balance: true,
             eager_message_offers: true,
             prefill_merge_min_rows: 0,
             coalescing_horizon_tokens: 64.0,

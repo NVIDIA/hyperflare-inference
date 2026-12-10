@@ -2541,7 +2541,7 @@ impl NativeResources {
         }
         let prefill_reserve = crate::execution::lazy_graph_reserve_bytes_with_cap(
             &prefill_nodes,
-            crate::execution::lazy_prefill_cache_slots(),
+            crate::execution::DEFAULT_LAZY_PREFILL_CACHE_SLOTS,
             crate::execution::DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
         );
         let spec_reserve = crate::execution::lazy_spec_reserve_bytes_with_cap(

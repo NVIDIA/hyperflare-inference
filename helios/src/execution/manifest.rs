@@ -81,16 +81,38 @@ pub enum GraphKind {
     Vision,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum SubmissionClass {
+    /// Can occupy either slot of the 2-frame pipeline without blocking following frames.
+    Pipelines,
+    /// Blocks following frames until completion, but may chain behind a preceding
+    /// non-feedback frame when scheduler guards permit.
+    BlocksFollowing,
+    /// Requires the execution queue to drain completely empty before submission and
+    /// blocks following frames until completion.
+    RequiresEmptyQueue,
+}
+
 impl GraphKind {
     pub fn is_prefill(self) -> bool {
         matches!(self, Self::Prefill | Self::TerminalPrefill | Self::ScoredPrefill)
+    }
+
+    pub fn submission_class(self) -> SubmissionClass {
+        match self {
+            Self::Decode | Self::Speculative | Self::Prefill => SubmissionClass::Pipelines,
+            Self::TerminalPrefill | Self::Init | Self::Resume => SubmissionClass::BlocksFollowing,
+            Self::Restore | Self::Snapshot | Self::ScoredPrefill | Self::Mixed | Self::Vision => {
+                SubmissionClass::RequiresEmptyQueue
+            }
+        }
     }
 
     /// Whether submitting this graph prevents any subsequent graph from entering the
     /// 2-frame pipeline until it completes (e.g. because host scheduling needs its
     /// completion feedback or state transition before deciding what runs next).
     pub fn blocks_following(self) -> bool {
-        !matches!(self, Self::Decode | Self::Speculative | Self::Prefill)
+        self.submission_class() >= SubmissionClass::BlocksFollowing
     }
 
     /// Whether this graph requires the execution queue to drain empty before it is
@@ -98,19 +120,11 @@ impl GraphKind {
     /// queued, but can overlap H2D/IPC preparation behind a preceding non-feedback frame
     /// (subject to scheduler-enforced slot disjointness and fresh-cost/grammar guards).
     pub fn requires_empty_queue(self) -> bool {
-        !matches!(
-            self,
-            Self::Decode
-                | Self::Speculative
-                | Self::Prefill
-                | Self::TerminalPrefill
-                | Self::Init
-                | Self::Resume
-        )
+        self.submission_class() >= SubmissionClass::RequiresEmptyQueue
     }
 
     pub fn pipelines(self) -> bool {
-        !self.blocks_following()
+        self.submission_class() == SubmissionClass::Pipelines
     }
 
     pub fn samples(self) -> bool {

@@ -1175,6 +1175,26 @@ pub struct SchedulerOptions {
         help_heading = "Scheduler options")]
     pub scheduler_prefill_tail_merge: Option<String>,
 
+    /// Rebalance a penultimate single-request prefill chunk when remaining tokens would leave a
+    /// short trailing partial chunk (< min(4096, chunk_size / 4) tokens), splitting across two
+    /// balanced page-aligned catalog chunks [default: enabled].
+    #[serde(skip)]
+    #[arg(
+        long,
+        overrides_with = "no_scheduler_prefill_tail_balance",
+        help_heading = "Scheduler options"
+    )]
+    pub scheduler_prefill_tail_balance: bool,
+
+    /// Disable penultimate prefill tail rebalancing.
+    #[serde(skip)]
+    #[arg(
+        long,
+        overrides_with = "scheduler_prefill_tail_balance",
+        help_heading = "Scheduler options"
+    )]
+    pub no_scheduler_prefill_tail_balance: bool,
+
     /// Offer message checkpoints to the host prefix cache at capture, even when the prompt
     /// checkpoint follows within one KV page (upstream PR #227); false defers them until
     /// exact reuse [default: true].
@@ -1193,24 +1213,48 @@ pub struct SchedulerOptions {
 }
 
 impl SchedulerOptions {
+    fn prefill_tail_balance_override(&self) -> Option<bool> {
+        if self.scheduler_prefill_tail_balance {
+            Some(true)
+        } else if self.no_scheduler_prefill_tail_balance {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     fn entries(&self) -> serde_json::Map<String, serde_json::Value> {
-        match serde_json::to_value(self).expect("SchedulerOptions serializes to a JSON object") {
+        let mut map = match serde_json::to_value(self)
+            .expect("SchedulerOptions serializes to a JSON object")
+        {
             serde_json::Value::Object(map) => map,
             _ => unreachable!("SchedulerOptions always serializes as a JSON object"),
+        };
+        if let Some(enabled) = self.prefill_tail_balance_override() {
+            map.insert(
+                "scheduler_prefill_tail_balance".into(),
+                serde_json::Value::Bool(enabled),
+            );
         }
+        map
     }
 
     /// The equivalent command-line flags, for forwarding to rank zero.
     pub fn options(&self) -> Vec<String> {
-        self.entries()
-            .into_iter()
-            .flat_map(|(name, value)| {
-                [
-                    format!("--{}", name.replace('_', "-")),
-                    value.as_str().map_or_else(|| value.to_string(), str::to_owned),
-                ]
-            })
-            .collect()
+        let mut flags = Vec::new();
+        for (name, value) in self.entries() {
+            if name == "scheduler_prefill_tail_balance" {
+                flags.push(if value.as_bool() == Some(false) {
+                    "--no-scheduler-prefill-tail-balance".into()
+                } else {
+                    "--scheduler-prefill-tail-balance".into()
+                });
+            } else {
+                flags.push(format!("--{}", name.replace('_', "-")));
+                flags.push(value.as_str().map_or_else(|| value.to_string(), str::to_owned));
+            }
+        }
+        flags
     }
 
     /// Writes the given values as `scheduler_*` server configuration keys.
@@ -3529,5 +3573,59 @@ mod cache_cli_tests {
         };
         assert_eq!(cluster.as_deref(), Some("prod"));
         assert_eq!(group.as_deref(), Some("qwen-tp4"));
+    }
+
+    #[test]
+    fn scheduler_prefill_tail_balance_flags_override_forward_and_configure() {
+        let parse_run = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Run(run) => *run,
+            other => panic!("expected Run command, got {other:?}"),
+        };
+
+        let default_args = parse_run(&["flare", "run", "model.safetensors"]);
+        assert!(default_args.scheduler.options().is_empty());
+        let mut default_cfg = serde_json::json!({});
+        default_args.scheduler.configure(&mut default_cfg);
+        assert!(default_cfg.get("scheduler_prefill_tail_balance").is_none());
+
+        let disabled = parse_run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--no-scheduler-prefill-tail-balance",
+        ]);
+        assert_eq!(
+            disabled.scheduler.options(),
+            vec!["--no-scheduler-prefill-tail-balance"]
+        );
+        let mut disabled_cfg = serde_json::json!({});
+        disabled.scheduler.configure(&mut disabled_cfg);
+        assert_eq!(
+            disabled_cfg["scheduler_prefill_tail_balance"],
+            serde_json::Value::Bool(false)
+        );
+        // Forwarded flag round-trips back through clap cleanly.
+        let mut forwarded = vec!["flare".into(), "run".into(), "model.safetensors".into()];
+        forwarded.extend(disabled.scheduler.options());
+        let reparsed = parse_run(&forwarded.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(reparsed.scheduler, disabled.scheduler);
+
+        let reenabled = parse_run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--no-scheduler-prefill-tail-balance",
+            "--scheduler-prefill-tail-balance",
+        ]);
+        assert_eq!(
+            reenabled.scheduler.options(),
+            vec!["--scheduler-prefill-tail-balance"]
+        );
+        let mut enabled_cfg = serde_json::json!({});
+        reenabled.scheduler.configure(&mut enabled_cfg);
+        assert_eq!(
+            enabled_cfg["scheduler_prefill_tail_balance"],
+            serde_json::Value::Bool(true)
+        );
     }
 }

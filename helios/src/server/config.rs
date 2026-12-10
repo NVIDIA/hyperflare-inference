@@ -450,6 +450,11 @@ impl Bootstrap {
                 _ => return Err("scheduler_prefill_tail_merge must be true, false or \"tools-only\"".into()),
             };
         }
+        if let Some(value) = object.get("scheduler_prefill_tail_balance") {
+            scheduling_policy.prefill_tail_balance = value
+                .as_bool()
+                .ok_or("scheduler_prefill_tail_balance must be a boolean")?;
+        }
         if let Some(value) = object.get("scheduler_eager_message_offers") {
             scheduling_policy.eager_message_offers = value.as_bool()
                 .ok_or("scheduler_eager_message_offers must be a boolean")?;
@@ -1048,7 +1053,7 @@ mod tests {
         let mut omitted = declared;
         omitted.as_object_mut().unwrap().remove("template_defaults");
         let preloaded = preload_frontend(&omitted).unwrap();
-        let mut with_null = omitted;
+        let mut with_null = omitted.clone();
         with_null["template_defaults"] = Value::Null;
         let uncached_err = Bootstrap::load(&with_null.to_string(), &manifest)
             .err()
@@ -1064,5 +1069,34 @@ mod tests {
             "{uncached_err}"
         );
         assert_eq!(cached_err, uncached_err);
+
+        // `scheduler_prefill_tail_balance` defaults true, accepts booleans, and rejects non-booleans.
+        let mut balance_default = omitted.clone();
+        balance_default.as_object_mut().unwrap().remove("scheduler_prefill_tail_balance");
+        assert!(
+            Bootstrap::load(&balance_default.to_string(), &manifest)
+                .unwrap()
+                .server
+                .scheduling_policy
+                .prefill_tail_balance
+        );
+        let mut balance_off = balance_default.clone();
+        balance_off["scheduler_prefill_tail_balance"] = json!(false);
+        assert!(
+            !Bootstrap::load(&balance_off.to_string(), &manifest)
+                .unwrap()
+                .server
+                .scheduling_policy
+                .prefill_tail_balance
+        );
+        let mut balance_bad = balance_default;
+        balance_bad["scheduler_prefill_tail_balance"] = json!("off");
+        assert!(
+            Bootstrap::load(&balance_bad.to_string(), &manifest)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("scheduler_prefill_tail_balance must be a boolean")
+        );
     }
 }

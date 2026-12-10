@@ -264,11 +264,16 @@ fn target_intake_slots(
     }
 }
 
-/// Transfer streams, events, and their driver allocations on each GPU for uncompressed
-/// or CPU-compressed offload; eight streams take 4 MiB, leaving 2 MiB of headroom.
+/// Per-owner headroom for transfer streams, events, and their driver allocations on each GPU
+/// for uncompressed or CPU-compressed offload; eight streams take 4 MiB, leaving 2 MiB of
+/// headroom per owner. `device_bytes()` charges this margin once for local tiers and once for
+/// the remote pool when both are enabled (`2 owners × 6 MiB = 12 MiB` total per GPU, vs
+/// `2 × 16 MiB = 32 MiB` for GPU-compressed offload).
 const STORE_DEVICE_MARGIN_BYTES: u64 = 6 << 20;
 
-/// GPU-codec offload retains a wider per-GPU margin for codec scratch/streams.
+/// GPU-codec offload retains a wider per-owner GPU margin for codec scratch/streams
+/// (`16 MiB` per owner; `2 × 16 MiB = 32 MiB` total per GPU when both local tiers and pool
+/// are enabled).
 const GPU_CODEC_STORE_DEVICE_MARGIN_BYTES: u64 = 16 << 20;
 
 /// Parse a byte count with an optional binary K, M, G, or T suffix, with or

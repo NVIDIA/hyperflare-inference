@@ -110,6 +110,9 @@ class _CudaByteBufferView:
         }
 
 
+CudaByteBufferView = _CudaByteBufferView
+
+
 class _Location(C.Structure):
     _fields_ = [("kind", C.c_int), ("device", C.c_int)]
 

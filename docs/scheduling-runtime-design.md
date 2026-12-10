@@ -497,7 +497,8 @@ sources and re-plan image work from the restored endpoint
 | `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
 | `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |
 | `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
-| `prefill_tail_merge` | `tools-only` | Absorb a final message tail (`<= chunk/16`, clamped 64–512 tokens) into the preceding chunk: `true`, `false`, or `tools-only` |
+| `prefill_tail_merge` | `tools-only` | Absorb a tiny final message tail (`<= chunk/16`, clamped 64–512 tokens) across a message-checkpoint boundary into the preceding chunk: `true`, `false`, or `tools-only` |
+| `prefill_tail_balance` | `true` | Rebalance the penultimate chunk of a single-request non-terminal prefill across two balanced page-aligned catalog chunks when `chunk_size >= 12288` and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)` (preserving atomic `prefill_spans`, checkpoint cuts, and interactive age-priced streams) |
 | `eager_message_offers` | `true` | Offer interior message checkpoints to host offload immediately at capture (`false` defers until exact reuse) |
 | `prefill_merge_min_rows` | 0 | Merge interior message pieces shorter than `ROWS` into the following piece when starting from the request's own checkpoint (`0` disables) |
 | `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
@@ -527,12 +528,13 @@ preparation):
   before the graph launch that writes them.
 - **Explicit reclaimed-page zeroing (`ZERO_KV_PAGES = 18` / `ZEROED_KV_PAGES = 19`):**
   When host prefix restore requires reclaimed snapshot-aliased pages to be zeroed
-  before host-to-GPU copyout, rank 0 broadcasts `ZERO_KV_PAGES` (packed 4-byte
-  `u32` page IDs) to all peers, zeroes locally on `resources.zero`, and waits for
-  all peers' `ZEROED_KV_PAGES` replies against a single shared `self.timeout`
-  deadline. `RequestScheduler::commit()` removes pages already claimed via
-  `cleared_pages` from `reclaimed_snapshot_pages` so every reclaimed page has a
-  single zeroing owner and live in-use KV pages are never zeroed asynchronously.
+  before host-to-GPU copyout, rank 0 broadcasts `ZERO_KV_PAGES` (length-prefixed
+  `u64` page IDs encoded with the shared wire `number`/`Reader` helpers) to all
+  peers, zeroes locally on `resources.zero`, and waits for all peers'
+  `ZEROED_KV_PAGES` replies against a single shared `self.timeout` deadline.
+  `RequestScheduler::commit()` removes pages already claimed via `cleared_pages`
+  from `reclaimed_snapshot_pages` so every reclaimed page has a single zeroing
+  owner and live in-use KV pages are never zeroed asynchronously.
 - **Cold-miss draining & timing flags:** When a deferred lazy graph executable
   requires cold instantiation on a rank with `AsyncTransfer` channels, ranks
   drain outstanding work (`must_be_empty = true`) before `cuGraphInstantiateWithFlags`

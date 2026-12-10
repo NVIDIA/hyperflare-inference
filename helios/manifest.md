@@ -228,7 +228,7 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
   64-aligned `max(64, B) <= P <= B * W`, `P <= prefill_chunk_size`);
   single-request `prefill`, `terminal_prefill`, and `scored_prefill` use
   `batch_capacity = 1`, `packed_token_capacity = 0`, and token capacities `1`,
-  `16`, or a positive multiple of `64`.
+  `16`, `32`, or a positive multiple of `64`.
 - `vision` uses `batch_capacity = 1` and positive patch capacities listed in
   increasing order in `vision.patch_capacities`, each a multiple of
   `patches_per_feature`.
@@ -347,12 +347,28 @@ probes, and phase transitions.
 Preallocated CUDA timing events wrap each captured graph:
 `FrameCompletion.timing.gpu_ns` records local GPU execution excluding uploads
 and completion transfer, `timing.wall_ns` spans host dispatch through all-rank
-completion observation, and `timing.queued` flags submissions dispatched with
-another frame outstanding (queued host intervals must not be summed as GPU busy
-time). Heliopause's `ExecutionCompletion` exposes `gpu_ns`, `wall_ns`, and
-`queued`. Submission sequences define the completion fence; resource retirement
-and shutdown wait for confirmed drain, retaining owners until process exit if
-drain is unconfirmed.
+completion observation, `timing.queued` (wire timing flags bit 0) flags
+submissions dispatched with another frame outstanding (queued host intervals
+must not be summed as GPU busy time), and `timing.cold_graph_build` (wire
+timing flags bit 1; wire values `> 3` are rejected) flags submissions that
+performed deferred lazy graph instantiation/upload so cold-build overhead is
+excluded from scheduler duration priors. Heliopause's `ExecutionCompletion`
+exposes `gpu_ns`, `wall_ns`, and `queued`. Submission sequences define the
+completion fence; resource retirement and shutdown wait for confirmed drain,
+retaining owners until process exit if drain is unconfirmed.
+
+`ExecutionManifest` also carries two optional runtime fields:
+
+- `host_embed`: present when the rank consumes CPU-staged host token embeddings
+  (`host_embed_table`, `host_embed_stage`, and the external `host_embed_ready`
+  event); requires valid rank/world geometry, a nonzero `ready_event` handle,
+  `layouts.len() == graphs.len()`, and matching 2-D contiguous
+  `bfloat16`/`float16`/`float32` table and staging buffer geometry.
+- `lazy_graphs`: empty when every graph is eagerly instantiated, or a per-graph
+  `Option<LazyGraphTemplate>` vector of length `graphs.len()` where each `Some`
+  entry supplies a nonzero `CUgraph` `template` handle equal to `graph.handle`,
+  recorded instantiation `flags`, and `node_count` for on-demand instantiation
+  and VRAM reservation sizing inside `GraphExecutor`.
 
 ## Native runtime core
 
@@ -405,5 +421,7 @@ protoc --proto_path=helios/proto --python_out=ignition/preparation helios/proto/
 ```
 
 Supported CUDA graph nodes are kernels, empty nodes, memset operations, named
-external event waits, and contiguous device-to-device copies; other node types
-and device-updatable kernels reject export.
+external event waits, and contiguous copies (device-to-device, peer device
+copies, and `MappedHost`-to-`Device` host-to-device copies); copies targeting
+`MappedHost` destinations, `MappedHost`-to-`Peer` copies, other node types, and
+device-updatable kernels reject export and load validation.

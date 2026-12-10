@@ -1080,7 +1080,7 @@ impl NativeModel {
             .first()
             .map_or(0, NativeResources::lazy_spec_graph_count);
         if lazy_prefill > 0 || lazy_spec > 0 {
-            let prefill_slots = crate::execution::lazy_prefill_cache_slots();
+            let prefill_slots = crate::execution::DEFAULT_LAZY_PREFILL_CACHE_SLOTS;
             let spec_slots = crate::execution::lazy_spec_cache_slots_for(lazy_spec);
             let reserve_mib = self
                 .ranks

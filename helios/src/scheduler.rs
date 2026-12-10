@@ -792,8 +792,6 @@ pub struct RequestScheduler {
     /// Consecutive committed speculative rounds where the same cold lazy speculative shape beat
     /// the chosen resident shape on unpenalized GPU rate.
     cold_spec_streak: Option<(SpecShapeKey, u32)>,
-    /// Balance penultimate prefill chunk when `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)`.
-    prefill_tail_balance: bool,
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -904,13 +902,7 @@ impl RequestScheduler {
             lazy_spec_cold_penalty_ns: 0,
             cold_spec_shapes: HashSet::new(),
             cold_spec_streak: None,
-            prefill_tail_balance: true,
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_prefill_tail_balance(&mut self, enabled: bool) {
-        self.prefill_tail_balance = enabled;
     }
 
     pub fn execution_width(&self) -> usize {
@@ -1672,27 +1664,9 @@ impl RequestScheduler {
         // Lazy prefill prewarming is always active, so stale prefill/terminal-prefill costs do not
         // force an empty-queue drain barrier ahead of prefill chunks.
         match plan.kind {
-            GraphKind::TerminalPrefill => {
-                !self
-                    .submissions
-                    .values()
-                    .all(|step| step.kind == GraphKind::Prefill && !step.requires_feedback)
-                    || self.has_active_age_priced_stream()
-                    || self
-                        .capabilities
-                        .completion_inputs
-                        .iter()
-                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
-                    || plan.lanes.iter().any(|lane| {
-                        self.request(lane.request).map_or(true, |request| {
-                            request.grammar_constrained
-                                || request.prompt_logprobs
-                                || request.checkpoint_capture.is_some()
-                        })
-                    })
-                    || plan.origin.is_probe()
-            }
-            GraphKind::Prefill if self.plan_requires_feedback(plan) => {
+            GraphKind::TerminalPrefill | GraphKind::Prefill
+                if plan.kind == GraphKind::TerminalPrefill || self.plan_requires_feedback(plan) =>
+            {
                 !self
                     .submissions
                     .values()
@@ -3053,7 +3027,7 @@ impl RequestScheduler {
     /// Preserves KV-page alignment (`capabilities.page_tokens`), atomic `prefill_spans`,
     /// checkpoint cuts, packed/mixed prefill, and `C > 1` age-priced interactive scheduling.
     fn maybe_balance_prefill_tail(&self, plan: ScheduledPlan) -> ScheduledPlan {
-        if !self.prefill_tail_balance
+        if !self.policy.prefill_tail_balance
             || plan.step.kind != GraphKind::Prefill
             || plan.step.batch_capacity != 1
             || plan.step.mixed.is_some()
@@ -3311,8 +3285,10 @@ impl RequestScheduler {
             }
         }
         if !cleared_pages.is_empty() && !self.reclaimed_snapshot_pages.is_empty() {
+            let mut cleared_ids: Vec<u32> = cleared_pages.iter().map(|page| page.0).collect();
+            cleared_ids.sort_unstable();
             self.reclaimed_snapshot_pages
-                .retain(|&page| !cleared_pages.contains(&PageId(page)));
+                .retain(|page| cleared_ids.binary_search(page).is_err());
         }
         self.note_ttft_round(step);
         self.submitted = fence;
@@ -4373,7 +4349,12 @@ mod tail_balance_tests {
         ];
         let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
         let mut sched = make_ds41_scheduler(&ds41_caps, &ds41_term, 18_432, 131_072 + 128);
-        sched.set_prefill_tail_balance(true);
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
 
         let prompt_len = 131_072usize; // 6 * 18432 + 20480
         let handle = sched
@@ -4412,7 +4393,12 @@ mod tail_balance_tests {
         ];
         let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
         let mut sched = make_ds41_scheduler(&ds41_caps, &ds41_term, 18_432, 131_072 + 128);
-        sched.set_prefill_tail_balance(false);
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: false,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
 
         let prompt_len = 131_072usize;
         let handle = sched
@@ -4442,7 +4428,12 @@ mod tail_balance_tests {
         ];
         let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
         let mut sched = make_ds41_scheduler(&ds41_caps, &ds41_term, 18_432, 32_768);
-        sched.set_prefill_tail_balance(true);
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
 
         // remaining = 18432 + 4096 = 22528 -> tail == 4096 (not < 4096), keep 18432 + 4096
         let prompt_len = 18_432 + 4_096;
@@ -4471,7 +4462,12 @@ mod tail_balance_tests {
             256usize, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432,
         ];
         let mut sched = make_ds41_scheduler(&caps, &[], 18_432, 32_768);
-        sched.set_prefill_tail_balance(true);
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
 
         let prompt_len = 20_480usize;
         let handle = sched
@@ -4501,7 +4497,12 @@ mod tail_balance_tests {
         ];
         let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
         let mut sched = make_ds41_scheduler(&ds41_caps, &ds41_term, 18_432, 32_768);
-        sched.set_prefill_tail_balance(true);
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
 
         let prompt_len = 20_480usize;
         let handle = sched

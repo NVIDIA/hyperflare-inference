@@ -117,11 +117,6 @@ impl DeferredSelection<'_> {
     }
 }
 
-/// Bounded per-rank LRU slot count for cached lazy prefill/vision `CUgraphExec`s.
-pub(crate) fn lazy_prefill_cache_slots() -> usize {
-    DEFAULT_LAZY_PREFILL_CACHE_SLOTS
-}
-
 /// Bounded per-rank LRU slot count for cached lazy speculative `CUgraphExec`s, selecting the
 /// compact default (`10`) when `deferred_spec_count <= 30` (`24` otherwise).
 pub(crate) fn lazy_spec_cache_slots_for(deferred_spec_count: usize) -> usize {
@@ -148,7 +143,8 @@ pub(crate) fn spec_evict_priority_for_batch(batch_capacity: usize) -> u8 {
 
 /// Heavy prefill/vision graph kinds eligible for deferred instantiation/upload.
 /// Lifecycle (`init`, `restore`, `snapshot`, `resume`), `decode`, and `mixed` graphs always
-/// remain eagerly instantiated; `speculative` deferral is governed by [`select_deferred_graphs`].
+/// remain eagerly instantiated; `speculative` deferral is governed by
+/// [`select_deferred_graphs_with_variants`].
 #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
 pub(crate) fn is_lazy_graph_kind(kind: &str) -> bool {
     matches!(
@@ -168,24 +164,6 @@ pub(crate) fn is_lazy_graph_kind(kind: &str) -> bool {
 ///   buckets, a ~37.5% bucket for near-max batches with `>= 8` buckets, and ~67%/75% buckets for
 ///   the widest batch) while deferring the remaining cold/intermediate buckets into the dedicated
 ///   speculative LRU cache.
-#[cfg(test)]
-pub(crate) fn select_deferred_graphs<'a>(
-    graphs: &[LazyGraphSpec<'a>],
-    excluded: &HashSet<&str>,
-    lazy_enabled: bool,
-    eager_terminal_prefill: bool,
-    spec_policy: LazySpecPolicy,
-) -> DeferredSelection<'a> {
-    select_deferred_graphs_with_variants(
-        graphs,
-        excluded,
-        lazy_enabled,
-        eager_terminal_prefill,
-        spec_policy,
-        false,
-    )
-}
-
 #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
 pub(crate) fn select_deferred_graphs_with_variants<'a>(
     graphs: &[LazyGraphSpec<'a>],
@@ -347,15 +325,6 @@ pub(crate) fn select_deferred_graphs_with_variants<'a>(
 
 /// VRAM safety reservation (in bytes) held back during KV-cache sizing for deferred
 /// prefill/vision executables (`DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB = 9 MiB/slot`).
-#[cfg(test)]
-pub(crate) fn lazy_graph_reserve_bytes(deferred_node_counts: &[usize], cache_slots: usize) -> u64 {
-    lazy_graph_reserve_bytes_with_cap(
-        deferred_node_counts,
-        cache_slots,
-        DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
-    )
-}
-
 #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
 pub(crate) fn lazy_graph_reserve_bytes_with_cap(
     deferred_node_counts: &[usize],
@@ -527,6 +496,7 @@ impl<H: Copy> LazyGraphCache<H> {
         &mut self,
         graph_index: usize,
         upload_fence: Fence,
+        priority: u8,
         instantiate: Inst,
     ) -> std::result::Result<bool, E>
     where
@@ -543,7 +513,7 @@ impl<H: Copy> LazyGraphCache<H> {
             last_fence: Fence(0),
             upload_fence: Some(upload_fence),
             hits: 1,
-            priority: 0,
+            priority,
         });
         Ok(true)
     }
@@ -793,7 +763,7 @@ mod tests {
 
     #[test]
     fn cache_slots_defaults_select_compact_spec_budget() {
-        assert_eq!(lazy_prefill_cache_slots(), 16);
+        assert_eq!(DEFAULT_LAZY_PREFILL_CACHE_SLOTS, 16);
         assert_eq!(lazy_spec_cache_slots_for(0), 24);
         assert_eq!(lazy_spec_cache_slots_for(28), 10);
         assert_eq!(lazy_spec_cache_slots_for(30), 10);
@@ -824,7 +794,14 @@ mod tests {
                 draft_tokens: *d,
             })
             .collect();
-        let sel = select_deferred_graphs(&specs, &HashSet::new(), true, true, LazySpecPolicy::HotOnly);
+        let sel = select_deferred_graphs_with_variants(
+            &specs,
+            &HashSet::new(),
+            true,
+            true,
+            LazySpecPolicy::HotOnly,
+            false,
+        );
         assert!(!sel.prefill.contains("prefill18432"));
         assert!(sel.prefill.contains("prefill128"));
         assert_eq!(sel.prefill.len(), 19);
@@ -864,7 +841,14 @@ mod tests {
             LazyGraphSpec { name: "prefill_packed_b8_w64_p512", kind: "prefill", batch_capacity: 8, token_capacity: 64, packed_token_capacity: 512, draft_tokens: 0 },
             LazyGraphSpec { name: "terminal_prefill18432", kind: "terminal_prefill", batch_capacity: 1, token_capacity: 18432, packed_token_capacity: 0, draft_tokens: 0 },
         ];
-        let sel = select_deferred_graphs(&specs, &HashSet::new(), true, true, LazySpecPolicy::HotOnly);
+        let sel = select_deferred_graphs_with_variants(
+            &specs,
+            &HashSet::new(),
+            true,
+            true,
+            LazySpecPolicy::HotOnly,
+            false,
+        );
         for eager in ["prefill16", "prefill32", "prefill64", "prefill18432"] {
             assert!(!sel.prefill.contains(eager), "{eager} must stay pinned eager");
         }
@@ -886,10 +870,24 @@ mod tests {
 
     #[test]
     fn reserve_bytes_formulas_match_sm120_caps() {
-        assert_eq!(lazy_graph_reserve_bytes(&[], 4), 0);
-        assert_eq!(lazy_graph_reserve_bytes(&[3000, 3000], 0), 0);
+        assert_eq!(
+            lazy_graph_reserve_bytes_with_cap(&[], 4, DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB),
+            0
+        );
+        assert_eq!(
+            lazy_graph_reserve_bytes_with_cap(
+                &[3000, 3000],
+                0,
+                DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB
+            ),
+            0
+        );
         assert_eq!(lazy_spec_reserve_bytes_with_cap(&[], 8, 4), 0);
-        let huge16 = lazy_graph_reserve_bytes(&[100_000; 20], DEFAULT_LAZY_PREFILL_CACHE_SLOTS);
+        let huge16 = lazy_graph_reserve_bytes_with_cap(
+            &[100_000; 20],
+            DEFAULT_LAZY_PREFILL_CACHE_SLOTS,
+            DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
+        );
         assert_eq!(huge16, 144 << 20);
         let spec24_ds41 = lazy_spec_reserve_bytes_with_cap(
             &[650; 63],
@@ -926,13 +924,13 @@ mod tests {
         }
         assert!(cache.needs_idle_evict());
         assert!(!cache.can_prewarm(14));
-        assert!(!cache.prewarm::<&str, _>(14, Fence(5), || Ok(140)).unwrap());
+        assert!(!cache.prewarm::<&str, _>(14, Fence(5), 0, || Ok(140)).unwrap());
         assert!(destroyed.is_empty());
 
         assert!(cache.evict_one_idle::<&str, _>(|h| { destroyed.push(h); Ok(()) }).unwrap());
         assert_eq!(destroyed, vec![100]);
         assert!(cache.can_prewarm(14));
-        assert!(cache.prewarm::<&str, _>(14, Fence(5), || { created.push(14); Ok(140) }).unwrap());
+        assert!(cache.prewarm::<&str, _>(14, Fence(5), 0, || { created.push(14); Ok(140) }).unwrap());
         assert!(cache.contains(14));
         let before = created.len();
         let h = cache
@@ -948,7 +946,7 @@ mod tests {
         cache.resolve::<&str, _, _, _>(1, Fence(1), Fence(0), || Ok(10), || Ok(()), |_| Ok(())).unwrap();
         cache.resolve::<&str, _, _, _>(2, Fence(2), Fence(0), || Ok(20), || Ok(()), |_| Ok(())).unwrap();
         // Prewarm graph 3 behind in-flight fence 2; upload is guaranteed complete after fence 3.
-        assert!(cache.prewarm::<&str, _>(3, Fence(3), || Ok(30)).unwrap());
+        assert!(cache.prewarm::<&str, _>(3, Fence(3), 0, || Ok(30)).unwrap());
         // Promote 1 & 2 to be the two newest entries while completed is still Fence(2).
         cache.resolve::<&str, _, _, _>(1, Fence(4), Fence(2), || Ok(999), || Ok(()), |_| Ok(())).unwrap();
         cache.resolve::<&str, _, _, _>(2, Fence(5), Fence(2), || Ok(999), || Ok(()), |_| Ok(())).unwrap();
@@ -985,8 +983,8 @@ mod tests {
 
         // Two prewarms run while frame A (Fence(5)) is in flight, both with upload_fence = Fence(6).
         // They must store last_fence = Fence(0) so neither displaces A from PIPELINE_PROTECTED_RECENT.
-        assert!(cache.prewarm::<&str, _>(20, Fence(6), || Ok(2000)).unwrap());
-        assert!(cache.prewarm::<&str, _>(21, Fence(6), || Ok(2100)).unwrap());
+        assert!(cache.prewarm::<&str, _>(20, Fence(6), 0, || Ok(2000)).unwrap());
+        assert!(cache.prewarm::<&str, _>(21, Fence(6), 0, || Ok(2100)).unwrap());
         assert_eq!(cache.len(), 5);
 
         // Next cold miss D (graph 30) at Fence(6), completed = Fence(4): must evict completed graph 1,
@@ -1085,6 +1083,65 @@ mod tests {
         assert!(
             !cache.contains(10) || !cache.contains(11),
             "stale high-batch entries must age out on sustained low-batch regime shift"
+        );
+    }
+
+    #[test]
+    fn prewarmed_high_batch_spec_graph_not_evicted_ahead_of_low_batch_tail_miss() {
+        let mut cache = LazyGraphCache::<usize>::with_smart_evict(4, true);
+        let mut destroyed = Vec::new();
+        // One completed B=2 entry (priority 0, last_fence = Fence(1)).
+        cache
+            .resolve_with_priority::<&str, _, _, _>(
+                2,
+                Fence(1),
+                Fence(0),
+                spec_evict_priority_for_batch(2),
+                || Ok(200),
+                || Ok(()),
+                |_| Ok(()),
+            )
+            .unwrap();
+        // Prewarm a B=16 speculative graph (priority 2, last_fence = Fence(0), upload_fence = Fence(1)).
+        assert!(
+            cache
+                .prewarm::<&str, _>(16, Fence(1), spec_evict_priority_for_batch(16), || Ok(1600))
+                .unwrap()
+        );
+        // Two newer B=4 entries occupy the 2 pipeline-protected recency slots.
+        for (idx, fence) in [(40, Fence(3)), (41, Fence(4))] {
+            cache
+                .resolve_with_priority::<&str, _, _, _>(
+                    idx,
+                    fence,
+                    Fence(fence.0 - 2),
+                    spec_evict_priority_for_batch(4),
+                    || Ok(idx * 100),
+                    || Ok(()),
+                    |_| Ok(()),
+                )
+                .unwrap();
+        }
+        // At Fence(5), graph 16's upload_fence (1) is well outside the 2-frame pipeline window,
+        // so only its threaded priority (2) prevents eviction ahead of graph 2 (priority 0, Fence(1)).
+        cache
+            .resolve_with_priority::<&str, _, _, _>(
+                99,
+                Fence(5),
+                Fence(3),
+                spec_evict_priority_for_batch(2),
+                || Ok(9900),
+                || Ok(()),
+                |h| {
+                    destroyed.push(h);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(destroyed, vec![200]);
+        assert!(
+            cache.contains(16),
+            "prewarmed B=16 speculative graph (priority 2) must not be evicted ahead of a B=2 tail miss"
         );
     }
 }

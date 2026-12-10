@@ -152,7 +152,7 @@ const HOST_REGISTER_PORTABLE: c_uint = 0x1;
 
 const CU_STREAM_MEM_OP_WAIT_VALUE_32: c_uint = 1;
 const CU_STREAM_MEM_OP_WRITE_VALUE_32: c_uint = 2;
-const CU_STREAM_WAIT_VALUE_GEQ: c_uint = 1;
+const CU_STREAM_WAIT_VALUE_EQ: c_uint = 0x1;
 const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0;
 const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
 
@@ -215,7 +215,7 @@ fn build_write_then_wait_batch(
                 _pad0: 0,
                 address: wait_flag as u64,
                 value: u64::from(wait_generation),
-                flags: CU_STREAM_WAIT_VALUE_GEQ,
+                flags: CU_STREAM_WAIT_VALUE_EQ,
                 _pad1: 0,
                 alias: 0,
             },
@@ -1161,7 +1161,12 @@ impl Stream {
     /// The mapped flag remains allocated until this stream drains.
     pub(crate) unsafe fn wait_value(&self, flag: usize, generation: u32) -> Result<()> {
         self.driver.check("cuStreamWaitValue32_v2", unsafe {
-            (self.driver.wait_value)(self.handle as Handle, flag as u64, generation, 1)
+            (self.driver.wait_value)(
+                self.handle as Handle,
+                flag as u64,
+                generation,
+                CU_STREAM_WAIT_VALUE_EQ,
+            )
         })
     }
 
@@ -1174,7 +1179,7 @@ impl Stream {
         })
     }
 
-    /// Coalesce a stream-ordered 32-bit write followed by a 32-bit `GEQ` wait into one
+    /// Coalesce a stream-ordered 32-bit write followed by a 32-bit `EQ` wait into one
     /// `cuStreamBatchMemOp_v2` submission when supported, falling back to sequential
     /// `write_value` + `wait_value` with identical stream ordering.
     /// Both mapped addresses must remain allocated until this stream drains.
@@ -2136,7 +2141,7 @@ mod tests {
             assert_eq!(wait.operation, CU_STREAM_MEM_OP_WAIT_VALUE_32);
             assert_eq!(wait.address, 0x8899_aabb_ccdd_ee00);
             assert_eq!(wait.value, 9);
-            assert_eq!(wait.flags, CU_STREAM_WAIT_VALUE_GEQ);
+            assert_eq!(wait.flags, CU_STREAM_WAIT_VALUE_EQ);
             assert_eq!(wait.alias, 0);
         }
     }

@@ -51,7 +51,7 @@ pub use lazy_graphs::{
 };
 #[cfg_attr(not(feature = "runtime-core"), allow(unused_imports))]
 pub(crate) use lazy_graphs::{
-    LazyGraphCache, LazyGraphSpec, lazy_graph_reserve_bytes_with_cap, lazy_prefill_cache_slots,
+    LazyGraphCache, LazyGraphSpec, lazy_graph_reserve_bytes_with_cap,
     lazy_spec_cache_slots_for, lazy_spec_reserve_bytes_with_cap,
     select_deferred_graphs_with_variants, spec_evict_priority_for_batch,
 };
@@ -63,5 +63,5 @@ pub use manifest::{
     InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS, DEFAULT_COMPLETION_TOKEN_CAPACITY,
     COMPLETION_METADATA_FIELDS, resolve_completion_token_capacity,
     MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS, PROMPT_FIELDS, REQUEST_LANES, SamplingMode,
-    WorkerState,
+    SubmissionClass, WorkerState,
 };

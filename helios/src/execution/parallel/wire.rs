@@ -557,23 +557,30 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
 pub(super) fn encode_page_ids(pages: &[u32]) -> Result<Vec<u8>> {
     let byte_len = pages
         .len()
-        .checked_mul(size_of::<u32>())
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(size_of::<u64>()))
         .filter(|&n| n <= MAX_PACKET)
         .ok_or_else(|| invalid("zero_kv_pages packet exceeds its size limit"))?;
     let mut bytes = Vec::with_capacity(byte_len);
+    number(&mut bytes, pages.len());
     for &page in pages {
-        bytes.extend_from_slice(&page.to_le_bytes());
+        number(&mut bytes, page as usize);
     }
     Ok(bytes)
 }
 
 pub(super) fn decode_page_ids(bytes: &[u8]) -> Result<Vec<u32>> {
-    if !bytes.len().is_multiple_of(size_of::<u32>()) {
+    let mut reader = Reader(bytes);
+    let count = reader.number()?;
+    if count > reader.0.len() / size_of::<u64>() {
         return Err(invalid("truncated zero_kv_pages control packet"));
     }
-    let mut pages = Vec::with_capacity(bytes.len() / size_of::<u32>());
-    for chunk in bytes.chunks_exact(size_of::<u32>()) {
-        pages.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+    let mut pages = Vec::with_capacity(count);
+    for _ in 0..count {
+        let page = u32::try_from(reader.number()?)
+            .map_err(|_| invalid("zero_kv_pages page id exceeds u32 range"))?;
+        pages.push(page);
     }
+    reader.end()?;
     Ok(pages)
 }

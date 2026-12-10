@@ -170,6 +170,11 @@ class CoreStorage:
 
             self.peer_storage = PeerStorage(self)
 
+    @property
+    def host_vmm(self) -> bool:
+        """Whether this core storage backs mapped host allocations with CUDA host VMM."""
+        return bool(self._host_vmm)
+
     def _reserve_low_window(self):
         """Keep library allocations outside the core above the addresses a serving context occupies.
 
@@ -671,7 +676,9 @@ class CoreStorage:
 class HostRegion:
     """Registered storage with identical CPU and device addresses."""
 
-    host_vmm = False
+    @property
+    def host_vmm(self) -> bool:
+        return False
 
     def __init__(self, cuda, address, extent, shape, dtype, device, *, lock=False):
         """`lock`, for a unified-memory GPU, keeps the region resident: registering host memory there
@@ -733,7 +740,9 @@ class _Access(C.Structure):
 class HostVmmRegion:
     """Host-backed CUDA VMM storage at one recorded CPU/GPU virtual address."""
 
-    host_vmm = True
+    @property
+    def host_vmm(self) -> bool:
+        return True
 
     def __init__(self, cuda, address, extent, shape, dtype, device, *, reserved=False):
         self.cuda, self.address, self.reserved = cuda, address, bool(reserved)

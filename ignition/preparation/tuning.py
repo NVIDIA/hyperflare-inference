@@ -35,8 +35,9 @@ except ImportError:
 from .scratch import ScratchArena
 from .scratch_preference import default_preference as default_scratch_preference
 from .tuning_shards import component_key, local_components, materialization_key, portable_declaration
+from . import host_memory
 from .host_memory import (
-    COMPILE_HEADROOM_BYTES, _TUNING_GROWTH_BYTES, candidate_scratch_limit, cpu_workers,
+    COMPILE_HEADROOM_BYTES, candidate_scratch_limit, cpu_workers,
     release_unused, tuning_limits,
 )
 
@@ -196,6 +197,8 @@ class RecordedPreparationSession(PreparationSession):
     warm their execution paths before capture; tuning candidates still prime.
     """
 
+    indexer_bench_cap_bytes: int | None = None
+
     def __init__(self, *, device, checkpoint: str, workload_schema: str,
                  numerical_policy: str, search_limits=None, namespace=None, forward_namespace=None,
                  race_budget=None, coordinator=None, headroom_bytes=0, benchmark_storage=None,
@@ -254,7 +257,31 @@ class RecordedPreparationSession(PreparationSession):
         self._sharded = False
         self._workload_schema = workload_schema
         self._search_limits = dict(search_limits or {})
+        self._extra_auxiliary_streams = []
+        self.indexer_bench_cap_bytes: int | None = None
         self.tuning_report = None
+
+    def add_auxiliary_streams(self, streams) -> None:
+        """Register auxiliary CUDA streams whose cuBLAS workspaces stay outside transient pools."""
+        extra = getattr(self, "_extra_auxiliary_streams", None)
+        if extra is None:
+            extra = []
+            self._extra_auxiliary_streams = extra
+        if isinstance(streams, (list, tuple, set)):
+            items = streams
+        elif hasattr(streams, "__iter__") and not isinstance(streams, (str, bytes)):
+            items = tuple(streams)
+        else:
+            items = (streams,)
+        for stream in items:
+            if stream is not None and stream not in extra:
+                extra.append(stream)
+
+    def set_indexer_bench_cap_bytes(self, nbytes: int | None) -> None:
+        """Scope an optional indexer benchmark memory cap (bytes) to this preparation session."""
+        if nbytes is not None and (type(nbytes) is not int or nbytes < 0):
+            raise ValueError("indexer_bench_cap_bytes must be None or a nonnegative integer")
+        self.indexer_bench_cap_bytes = nbytes
 
     def _require_collecting(self):
         self.check_thread()
@@ -530,7 +557,7 @@ class RecordedPreparationSession(PreparationSession):
                 headroom_bytes=self.headroom_bytes,
                 pending_persistent_bytes=envelope.pending_persistent_nbytes,
                 compile_headroom_bytes=getattr(self, "compile_headroom_bytes", COMPILE_HEADROOM_BYTES),
-                tuning_growth_bytes=_TUNING_GROWTH_BYTES,
+                tuning_growth_bytes=host_memory._TUNING_GROWTH_BYTES,
             )
             if self._replica_coordinator is not None:
                 limit = min(self._replica_coordinator.gather(limit))
@@ -637,7 +664,7 @@ class RecordedPreparationSession(PreparationSession):
                 headroom_bytes=self.headroom_bytes,
                 race_budget=self.race_budget,
                 compile_headroom_bytes=getattr(self, "compile_headroom_bytes", COMPILE_HEADROOM_BYTES),
-                tuning_growth_bytes=_TUNING_GROWTH_BYTES,
+                tuning_growth_bytes=host_memory._TUNING_GROWTH_BYTES,
             )
             if self._integrated and self.compile_workers:
                 # Compiling in this process would keep every program it compiles through serving;
@@ -838,6 +865,10 @@ class RecordedPreparationSession(PreparationSession):
         if self._tune_status != "ready":
             raise RuntimeError("preparation freeze requires completed tuning and binding finalization")
         return super().freeze()
+
+    def clear_tuning_owners(self) -> None:
+        """Release retained benchmark resources, binding finalizers, and recorded requests."""
+        self._clear_tuning_owners()
 
     def _clear_tuning_owners(self):
         self._benchmark_resources.clear()

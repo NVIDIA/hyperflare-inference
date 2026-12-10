@@ -398,7 +398,9 @@ def main():
                 ("RankProtocol",
                  "    /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
                  "       \\/ (graph \\in {1, 2} /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "              before.queue[i].graph = 1 /\\ before.queue[i].barrier = 0)",
+                 "              before.queue[i].graph = 1 /\\ before.queue[i].barrier = 0)\n"
+                 "       \\/ (graph = 3 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "              before.queue[i].graph \\in {0, 1} /\\ before.queue[i].barrier = 0)",
                  "    /\\ TRUE", "FeedbackIsExclusive"),
                 ("RankDispatch", "!.failed = TRUE]", "!.failed = TRUE, !.released = TRUE]",
                  "FailureRetainsOwnership"),
@@ -643,10 +645,14 @@ def main():
                 ("executor chains blocking prefill behind decode",
                  "    let can_chain = (kind.pipelines() && !blocks_following)\n"
                  "        || (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)\n"
-                 "            && pending_all_non_feedback_prefill);",
+                 "            && pending_all_non_feedback_prefill)\n"
+                 "        || (matches!(kind, GraphKind::Init | GraphKind::Resume)\n"
+                 "            && pending_all_non_feedback_pipelining);",
                  "    let can_chain = kind.pipelines()\n"
                  "        || (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)\n"
-                 "            && pending_all_non_feedback_prefill);",
+                 "            && pending_all_non_feedback_prefill)\n"
+                 "        || (matches!(kind, GraphKind::Init | GraphKind::Resume)\n"
+                 "            && pending_all_non_feedback_pipelining);",
                  "Decode must not chain a blocking Prefill or TerminalPrefill step"),
             ])
             check_mutations(cargo, ROOT / "helios/src/execution/threaded.rs", DISPATCH_RING_SUITE, [
@@ -808,7 +814,9 @@ def main():
             check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[7][1], [
                 ("deferred prefill small cut bypass",
                  "        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {\n"
-                 "            return if request.deferred_prefill {\n"
+                 "            return if deferred_prefill\n"
+                 "                && !self.completes_deferred_prefill(GraphKind::Prefill, capacity, work)\n"
+                 "            {\n"
                  "                GraphKind::TerminalPrefill\n"
                  "            } else {\n"
                  "                GraphKind::Prefill\n"
@@ -845,10 +853,21 @@ def main():
                  "            return false;\n"
                  "        }\n"
                  "        if request.deferred_prefill {\n"
-                 "            let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {\n"
-                 "                return false;\n"
-                 "            };\n"
-                 "            return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;\n"
+                 "            let can_complete_via_full_prefill = remaining > Self::SUFFIX_REPLAY_WINDOW\n"
+                 "                && self\n"
+                 "                    .prefill_catalog\n"
+                 "                    .iter()\n"
+                 "                    .find(|&&cap| cap >= remaining)\n"
+                 "                    .is_some_and(|&cap| {\n"
+                 "                        self.completes_deferred_prefill(GraphKind::Prefill, cap, remaining)\n"
+                 "                            && self.prefill_work_from(request, start, cap, cut) >= remaining\n"
+                 "                    });\n"
+                 "            if !can_complete_via_full_prefill {\n"
+                 "                let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {\n"
+                 "                    return false;\n"
+                 "                };\n"
+                 "                return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;\n"
+                 "            }\n"
                  "        }",
                  "        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {\n"
                  "            return GraphKind::Prefill;\n"
@@ -896,8 +915,9 @@ def main():
                      "            return Ok(None);\n"
                      "        };\n"
                      "        Ok(self\n"
-                     "            .apply_snapshot_quote(&quote)?\n"
-                     "            .and_then(|rows| rows.first().copied()))",
+                     "            .apply_fresh_snapshot_quote(&quote)?\n"
+                     "            .first()\n"
+                     "            .copied())",
                      "        loop {\n"
                      "            if let Some(id) = self.reserve_snapshot(0) {\n"
                      "                return Ok(Some(id));\n"

@@ -10,6 +10,30 @@ const VECTOR_RECORD_FIELDS: usize = 32;
 use super::*;
 
 #[test]
+fn graph_kind_submission_class_derives_consistent_queue_predicates() {
+    let all = [
+        (GraphKind::Decode, SubmissionClass::Pipelines),
+        (GraphKind::Speculative, SubmissionClass::Pipelines),
+        (GraphKind::Prefill, SubmissionClass::Pipelines),
+        (GraphKind::TerminalPrefill, SubmissionClass::BlocksFollowing),
+        (GraphKind::Init, SubmissionClass::BlocksFollowing),
+        (GraphKind::Resume, SubmissionClass::BlocksFollowing),
+        (GraphKind::Restore, SubmissionClass::RequiresEmptyQueue),
+        (GraphKind::Snapshot, SubmissionClass::RequiresEmptyQueue),
+        (GraphKind::ScoredPrefill, SubmissionClass::RequiresEmptyQueue),
+        (GraphKind::Mixed, SubmissionClass::RequiresEmptyQueue),
+        (GraphKind::Vision, SubmissionClass::RequiresEmptyQueue),
+    ];
+    for (kind, expected) in all {
+        assert_eq!(kind.submission_class(), expected, "{kind:?}");
+        assert_eq!(kind.pipelines(), !kind.blocks_following(), "{kind:?}");
+        if kind.requires_empty_queue() {
+            assert!(kind.blocks_following(), "{kind:?}");
+        }
+    }
+}
+
+#[test]
 fn optional_readiness_output_preserves_uninstrumented_manifests_and_rejects_invalid_layouts() {
     let mut value = manifest();
     value.validate().unwrap();

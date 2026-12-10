@@ -19,8 +19,12 @@ fn manifest() -> ExecutionManifest {
     let mut terminal = manifest.graphs[0].clone();
     terminal.name = "terminal_prefill".into();
     terminal.kind = GraphKind::TerminalPrefill;
+    let mut init = manifest.graphs[0].clone();
+    init.name = "init".into();
+    init.kind = GraphKind::Init;
     manifest.graphs.push(prefill);
     manifest.graphs.push(terminal);
+    manifest.graphs.push(init);
     manifest
 }
 
@@ -182,8 +186,12 @@ fn rank_coordinator_matches_model_edges() {
                 !can_submit_pending_step(&state.pending, 2, false, true, &manifest),
                 "Decode must not chain a blocking Prefill or TerminalPrefill step"
             );
+            assert!(
+                can_submit_pending_step(&state.pending, 3, false, true, &manifest),
+                "Decode may chain a non-empty-queue Init step with scheduler-checked slot disjointness"
+            );
         }
-        for graph in 0..3 {
+        for graph in 0..4 {
             for (requires_empty_queue, blocks_following) in
                 [(false, false), (false, true), (true, true)]
             {
@@ -252,7 +260,7 @@ fn rank_coordinator_matches_model_edges() {
             }
             let mut rejected = state.fork();
             assert!(
-                record_ready(&mut rejected.pending, 0, fence, (pending.graph + 1) % 3).is_err()
+                record_ready(&mut rejected.pending, 0, fence, (pending.graph + 1) % 4).is_err()
             );
             assert_eq!(rejected.projection(), before);
             edge(rejected, [6, 0, 0]);
@@ -292,6 +300,18 @@ fn rank_coordinator_matches_model_edges() {
             .iter()
             .any(|state| state[2] == 2 && state[4] == 1 && state[5] == 0 && state[10] == 2 && state[11] == 1),
         "model exploration must cover chained TerminalPrefill tail"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|state| state[2] == 2 && state[4] == 0 && state[5] == 0 && state[10] == 3 && state[11] == 1),
+        "model exploration must cover chained Init behind non-feedback Decode"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|state| state[2] == 2 && state[4] == 1 && state[5] == 0 && state[10] == 3 && state[11] == 1),
+        "model exploration must cover chained Init behind non-feedback Prefill"
     );
     println!("RANK_COUNTS states={} edges={}", states.len(), edges.len());
     for (before, action, after) in edges {
@@ -414,20 +434,26 @@ fn rank_coordinator_matches_model_pending_window() {
         !can_submit_pending_step(&pending, 2, false, true, &manifest),
         "Decode must not chain a blocking Prefill or TerminalPrefill step"
     );
+    assert!(can_submit_pending_step(&pending, 3, false, true, &manifest));
+    assert!(!can_submit_pending_step(&pending, 3, true, true, &manifest));
     manifest.graphs[0].kind = GraphKind::Prefill;
     assert!(can_submit_pending(&pending, false, &manifest));
     assert!(can_submit_pending_step(&pending, 1, false, true, &manifest));
     assert!(can_submit_pending_step(&pending, 2, false, true, &manifest));
+    assert!(can_submit_pending_step(&pending, 3, false, true, &manifest));
     assert!(!can_submit_pending_step(&pending, 1, true, true, &manifest));
     pending[0].blocks_following = true;
     assert!(!can_submit_pending(&pending, false, &manifest));
     assert!(!can_submit_pending_step(&pending, 1, false, true, &manifest));
+    assert!(!can_submit_pending_step(&pending, 3, false, true, &manifest));
     pending[0].blocks_following = false;
     manifest.graphs[0].kind = GraphKind::TerminalPrefill;
     assert!(!can_submit_pending(&pending, false, &manifest));
+    assert!(!can_submit_pending_step(&pending, 3, false, true, &manifest));
     manifest.graphs[0].kind = GraphKind::Speculative;
     assert!(can_submit_pending(&pending, false, &manifest));
     assert!(!can_submit_pending_step(&pending, 1, false, true, &manifest));
+    assert!(can_submit_pending_step(&pending, 3, false, true, &manifest));
     pending[0].blocks_following = true;
     assert!(!can_submit_pending(&pending, false, &manifest));
     pending[0].blocks_following = false;

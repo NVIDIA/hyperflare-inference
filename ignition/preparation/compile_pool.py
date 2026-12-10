@@ -7,6 +7,7 @@
 import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -30,6 +31,21 @@ _SMALL_INTEGRATED_WORKER_DEVICE_BYTES = 256 << 20
 _SMALL_INTEGRATED_FORWARD_WORKER_BYTES = 2 << 30
 _SMALL_INTEGRATED_MIN_FORWARD_WORKER_BYTES = 256 << 20
 _DEFAULT_MAX_WORKERS = 8
+
+
+@contextmanager
+def worker_device_bytes_override(nbytes: int | None):
+    """Temporarily scope `_DISCRETE_WORKER_DEVICE_BYTES` for a forward-compile block."""
+    global _DISCRETE_WORKER_DEVICE_BYTES
+    if nbytes is not None and (type(nbytes) is not int or nbytes < 1):
+        raise ValueError("worker_device_bytes_override must be None or a positive integer")
+    previous = _DISCRETE_WORKER_DEVICE_BYTES
+    if nbytes is not None:
+        _DISCRETE_WORKER_DEVICE_BYTES = nbytes
+    try:
+        yield
+    finally:
+        _DISCRETE_WORKER_DEVICE_BYTES = previous
 
 
 @dataclass(frozen=True)

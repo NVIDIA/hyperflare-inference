@@ -215,7 +215,13 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `--scheduler-ttft-max-chunk TOKENS` (default `0` = largest prepared),
   `--scheduler-ttft-decode-interleave N` (default `1`),
   `--scheduler-ttft-order oldest|shortest` (default `oldest`),
-  `--scheduler-prefill-tail-merge true|false|tools-only` (default `tools-only`),
+  `--scheduler-prefill-tail-merge true|false|tools-only` (default `tools-only`,
+  absorbs a tiny final message segment `<= chunk/16`, clamped 64–512 tokens,
+  into the prior chunk across a message-checkpoint boundary),
+  `--scheduler-prefill-tail-balance` / `--no-scheduler-prefill-tail-balance`
+  (default enabled, rebalances a penultimate single-request non-terminal prefill
+  chunk across two balanced page-aligned catalog chunks when `chunk_size >= 12288`
+  and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)`),
   `--scheduler-eager-message-offers true|false` (default `true`), and
   `--scheduler-prefill-merge-min-rows ROWS` (default `0` = off).
 - **Load-time capacity reductions.** `--max-concurrency` and `--mtp-draft-tokens`

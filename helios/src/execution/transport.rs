@@ -406,6 +406,8 @@ pub(crate) mod host_wait {
             /// be true.
             pub(super) unsafe fn $name(word: *const $ty, old: $ty, cycles: u32) {
                 let cycles = cycles.max(1);
+                // SAFETY: `rustc` reserves `rbx` for LLVM (forbidding `out("rbx")`) and never
+                // allocates `reg` operands to `rbx`, mirroring `core::arch::x86_64::__cpuid`.
                 unsafe {
                     std::arch::asm!(
                         "xor ecx, ecx",
@@ -1345,7 +1347,7 @@ impl GraphExecutor {
             .zip(&manifest.lazy_graphs)
             .any(|(g, lazy)| lazy.is_some() && g.kind != GraphKind::Speculative)
         {
-            super::lazy_prefill_cache_slots()
+            super::DEFAULT_LAZY_PREFILL_CACHE_SLOTS
         } else {
             0
         };
@@ -1920,6 +1922,9 @@ impl GraphExecutor {
             && p.cleared_len == cleared_pages.len()
             && self.resolved_uploads.len() == uploads.len()
         {
+            // Load-bearing: `p.fence == Fence(self.next_sequence)` ensures the cached validation
+            // belongs to the current submission epoch because slot buffers are reused across epochs.
+            debug_assert_eq!(p.fence, Fence(self.next_sequence));
             ResolvedUploads {
                 uploads,
                 bindings: &self.resolved_uploads,
@@ -2521,15 +2526,19 @@ impl GraphExecutor {
             return Ok(false);
         };
         let model = &resources.model;
-        let cache = if graph.kind == GraphKind::Speculative {
-            &mut resources.lazy_spec_graphs
+        let (cache, priority) = if graph.kind == GraphKind::Speculative {
+            (
+                &mut resources.lazy_spec_graphs,
+                super::spec_evict_priority_for_batch(graph.batch_capacity),
+            )
         } else {
-            &mut resources.lazy_graphs
+            (&mut resources.lazy_graphs, 0)
         };
         let upload_fence = Fence(self.next_sequence);
         let result = cache.prewarm(
             graph_index,
             upload_fence,
+            priority,
             // SAFETY: The template handle is validated by the manifest and owned by
             // `NativeResources` for the entire lifetime of `GraphExecutor`.
             || unsafe { model.instantiate_and_upload_graph(template.template, template.flags) },
@@ -2797,6 +2806,26 @@ fn validate_cleared_pages(manifest: &ExecutionManifest, pages: &[PageId]) -> Res
     Ok(())
 }
 
+/// Sort, deduplicate, and coalesce cleared page IDs into contiguous `(start, count)` runs.
+fn coalesce_cleared_page_runs(pages: &[PageId]) -> Vec<(u64, u64)> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<u64> = pages.iter().map(|page| u64::from(page.0)).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs = Vec::new();
+    let mut iter = sorted.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        let mut end = first + 1;
+        while iter.next_if_eq(&end).is_some() {
+            end += 1;
+        }
+        runs.push((first, end - first));
+    }
+    runs
+}
+
 /// Zeroes every plane of each page, coalescing consecutive ids into one fill per plane.
 ///
 /// # Safety
@@ -2807,18 +2836,13 @@ pub(crate) unsafe fn clear_pages(
     cache: &flare_selene::CacheGeometry,
     pages: &[PageId],
 ) -> Result<()> {
-    let mut pages = pages.iter().map(|page| u64::from(page.0)).peekable();
-    while let Some(first) = pages.next() {
-        let mut end = first + 1;
-        while pages.next_if_eq(&end).is_some() {
-            end += 1;
-        }
+    for (first, count) in coalesce_cleared_page_runs(pages) {
         for plane in &cache.planes {
             // SAFETY: The caller keeps these pages inside every plane and unshared until the fill.
             unsafe {
                 stream.zero(
                     plane.unit_address(first),
-                    ((end - first) * plane.unit_bytes) as usize,
+                    (count * plane.unit_bytes) as usize,
                 )?
             };
         }
@@ -3689,5 +3713,19 @@ mod confidence_tests {
             vec![(0, 1), (15, 1)]
         );
         assert!(coalesce_page_runs(&[0, 16], 16).is_err());
+    }
+
+    #[test]
+    fn clear_pages_coalesces_descending_lifo_page_ids_into_single_run() {
+        assert_eq!(coalesce_cleared_page_runs(&[]), Vec::<(u64, u64)>::new());
+        // Scheduler pops LIFO descending IDs ([7, 6, 5, 4]); sorting merges them into 1 run.
+        assert_eq!(
+            coalesce_cleared_page_runs(&[PageId(7), PageId(6), PageId(5), PageId(4)]),
+            vec![(4, 4)]
+        );
+        assert_eq!(
+            coalesce_cleared_page_runs(&[PageId(10), PageId(3), PageId(4), PageId(3), PageId(9)]),
+            vec![(3, 2), (9, 2)]
+        );
     }
 }

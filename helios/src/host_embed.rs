@@ -1087,7 +1087,7 @@ fn wait_free_word_u32(ptr: usize, sequence: u64, cancelled: &AtomicBool) -> Resu
     let mut spins = 0u32;
     loop {
         let seen = flag.load(Ordering::Acquire);
-        // Signed difference matches CU_STREAM_WAIT_VALUE_GEQ wrap semantics.
+        // Host-side signed-difference wraparound check (distinct from the GPU stream EQ wait).
         if seen != 0 && (seen.wrapping_sub(expected) as i32) >= 0 {
             return Ok(());
         }

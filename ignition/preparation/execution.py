@@ -169,6 +169,21 @@ class PersistentWorker:
             raise ValueError("persistent worker stop_flag_offset must be a nonnegative 4-byte-aligned integer")
 
 
+def set_graph_instantiation_flags(graph, flags: int) -> None:
+    """Attach validated CUDA graph instantiation flags to a captured graph for export."""
+    from .runtime_core import PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS
+
+    if type(flags) is not int or flags < 0 or flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS:
+        raise ValueError("graph instantiation flags may only select automatic free and node priority")
+    graph._flare_instantiation_flags = flags
+
+
+def graph_instantiation_flags(graph) -> int:
+    """Return the CUDA graph instantiation flags recorded on `graph`, or 0 when unset."""
+    flags = getattr(graph, "_flare_instantiation_flags", None)
+    return 0 if flags is None else int(flags)
+
+
 def reject_in_process_async_transfers(channels) -> None:
     """Reject in-process execution when async transfer channels require native core serving."""
     if channels:
