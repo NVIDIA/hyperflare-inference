@@ -207,6 +207,7 @@ uint32_t flare_snapshot_status(const flare_snapshot* snapshot, flare_status* val
 uint32_t flare_snapshot_dashboard(const flare_snapshot* snapshot, flare_dashboard* value);
 size_t flare_snapshot_dashboard_point_count(const flare_snapshot* snapshot);
 uint32_t flare_snapshot_dashboard_point(const flare_snapshot* snapshot, size_t index, flare_dashboard_point* value);
+uint64_t flare_default_kv_target(void);
 uint32_t flare_snapshot_runtime_settings(const flare_snapshot* snapshot, flare_runtime_settings* value);
 uint64_t flare_app_set_runtime_settings(flare_app* app, const flare_runtime_settings* value);
 size_t flare_snapshot_model_count(const flare_snapshot* snapshot);

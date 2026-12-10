@@ -295,17 +295,17 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
     }
     Ok(messages)
 }
-fn responses_messages(body: &Value) -> Result<Vec<Message>> {
-    let mut messages = vec![];
-    if present(body, "instructions") {
-        messages.push(Message {
-            role: Role::System,
-            parts: vec![Part::Text(field(body, "instructions")?.into())],
-            phase: None,
-        });
-    }
+fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<String>, Vec<Message>)> {
+    let instructions = if present(body, "instructions") {
+        Some(field(body, "instructions")?.to_owned())
+    } else {
+        None
+    };
+    let mut messages: Vec<Message> = vec![];
     let items = if let Some(text) = body["input"].as_str() {
         vec![json!({"role":"user","content":text})]
+    } else if allow_empty_input && !present(body, "input") {
+        vec![]
     } else {
         array(body, "input")?.to_vec()
     };
@@ -352,6 +352,34 @@ fn responses_messages(body: &Value) -> Result<Vec<Message>> {
                     is_error: flag(&item, "is_error", false)?,
                 }],
             ),
+            "agent_message" => {
+                if present(&item, "author") {
+                    field(&item, "author")?;
+                }
+                if present(&item, "recipient") {
+                    field(&item, "recipient")?;
+                }
+                let has_encrypted = present(&item, "encrypted_content")
+                    || item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part.get("type").and_then(Value::as_str)
+                                    == Some("encrypted_content")
+                                    || present(part, "encrypted_content")
+                            })
+                        });
+                if has_encrypted {
+                    return Err(unsupported(
+                        "encrypted agent_message content cannot be rendered",
+                    ));
+                }
+                (
+                    Role::User,
+                    plain_parts(&item["content"], Protocol::Responses)?,
+                )
+            }
             "reasoning" => {
                 let source = item
                     .get("content")
@@ -391,7 +419,7 @@ fn responses_messages(body: &Value) -> Result<Vec<Message>> {
             });
         }
     }
-    Ok(messages)
+    Ok((instructions, messages))
 }
 fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> {
     if protocol == Protocol::Messages && present(v, "type") && v["type"] != "custom" {
@@ -816,16 +844,15 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         &body,
         &["logit_bias", "guided_json"],
     )?;
+    let mut previous_response_id = None;
+    let mut generate = true;
     if protocol == Protocol::Responses {
-        reject(
-            &body,
-            &[
-                "previous_response_id",
-                "conversation",
-                "background",
-                "store",
-            ],
-        )?;
+        reject(&body, &["conversation", "background", "store"])?;
+        generate = flag(&body, "generate", true)?;
+        previous_response_id = optional_id(&body, "previous_response_id")?;
+        if previous_response_id.as_deref() == Some("") {
+            return Err("previous_response_id must be a nonempty string".into());
+        }
         if present(&body, "truncation") && body["truncation"] != "disabled" {
             return Err(unsupported("automatic truncation is not supported"));
         }
@@ -956,6 +983,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         return Err("max_tokens is required".into());
     }
     let mut checkpoint_hints = Vec::new();
+    let mut instructions = None;
     let input = match protocol {
         Protocol::Chat => Input::Conversation(chat_messages(&body)?),
         Protocol::Messages => {
@@ -968,7 +996,24 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             }
             Input::Conversation(messages)
         }
-        Protocol::Responses => Input::Conversation(responses_messages(&body)?),
+        Protocol::Responses => {
+            let (inst, mut messages) =
+                responses_messages(&body, previous_response_id.is_some())?;
+            if previous_response_id.is_none()
+                && let Some(ref text) = inst
+            {
+                messages.insert(
+                    0,
+                    Message {
+                        role: Role::System,
+                        parts: vec![Part::Text(text.clone())],
+                        phase: None,
+                    },
+                );
+            }
+            instructions = inst;
+            Input::Conversation(messages)
+        }
         Protocol::Completions => Input::Raw(raw_prompts(&body["prompt"])?),
     };
     options.logprobs = logprobs;
@@ -1006,6 +1051,9 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         observation,
         metadata: body.get("metadata").cloned().unwrap_or_else(|| json!({})),
         text_format,
+        previous_response_id,
+        generate,
+        instructions,
     })
 }
 
@@ -2939,5 +2987,132 @@ mod native_prompt_tests {
                 .contains("stop cannot be combined with stop_token_ids or stop_token_sequences"),
             "{mixed_stop_err}"
         );
+    }
+
+    #[test]
+    fn responses_agent_message_decodes_plaintext_as_user_and_rejects_encrypted() {
+        let payload = "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nInspect helios/src/server/protocol/decode.rs.";
+        let decoded = decode(
+            Protocol::Responses,
+            json!({
+                "instructions": "You are a subagent.",
+                "input": [
+                    {"role": "assistant", "content": [{"type": "output_text", "text": "Ready."}]},
+                    {
+                        "type": "agent_message",
+                        "id": "amsg_1",
+                        "author": "/root",
+                        "recipient": "/root/worker",
+                        "content": [{"type": "input_text", "text": payload}],
+                        "internal_chat_message_metadata_passthrough": {"turn_id": "turn_1"}
+                    },
+                    {
+                        "type": "agent_message",
+                        "author": "/root/worker",
+                        "recipient": "/root",
+                        "content": [
+                            {"type": "input_text", "text": "Part 1. "},
+                            {"type": "input_text", "text": "Part 2."}
+                        ]
+                    },
+                    {
+                        "type": "agent_message",
+                        "content": "Plain shorthand"
+                    }
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let Input::Conversation(messages) = &decoded.request.input else {
+            panic!("expected conversation input");
+        };
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].role, Role::System);
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[2].role, Role::User);
+        assert_eq!(messages[2].parts, vec![Part::Text(payload.into())]);
+        assert_eq!(messages[3].role, Role::User);
+        assert_eq!(
+            messages[3].parts,
+            vec![Part::Text("Part 1. ".into()), Part::Text("Part 2.".into())]
+        );
+        assert_eq!(messages[4].role, Role::User);
+        assert_eq!(messages[4].parts, vec![Part::Text("Plain shorthand".into())]);
+
+        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
+        let prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(!prepared.prompt.tokens.is_empty());
+
+        for encrypted_item in [
+            json!({
+                "type": "agent_message",
+                "author": "/root",
+                "recipient": "/root/worker",
+                "content": [
+                    {"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"},
+                    {"type": "encrypted_content", "encrypted_content": "opaque"}
+                ]
+            }),
+            json!({
+                "type": "agent_message",
+                "content": [{"type": "encrypted_content", "encrypted_content": "opaque"}]
+            }),
+            json!({
+                "type": "agent_message",
+                "content": [{"type": "input_text", "text": "plain"}],
+                "encrypted_content": "opaque"
+            }),
+        ] {
+            let err = decode(
+                Protocol::Responses,
+                json!({"input": [encrypted_item]}),
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected unsupported feature error, got {err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("encrypted agent_message content cannot be rendered"),
+                "{err}"
+            );
+        }
+
+        for (bad_item, expected) in [
+            (
+                json!({"type": "agent_message", "author": 42, "content": "hi"}),
+                "author must be a string",
+            ),
+            (
+                json!({"type": "agent_message", "recipient": ["worker"], "content": "hi"}),
+                "recipient must be a string",
+            ),
+            (
+                json!({"type": "agent_message", "content": 123}),
+                "content must be text or an array",
+            ),
+        ] {
+            let err = decode(Protocol::Responses, json!({"input": [bad_item]}), false)
+                .err()
+                .unwrap();
+            assert!(
+                !matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected invalid request error, got {err:?}"
+            );
+            assert!(err.to_string().contains(expected), "{err}");
+        }
     }
 }

@@ -1281,6 +1281,47 @@ impl PersistentWorkerMachine {
         }
     }
 
+    /// Store `1u32` (Release) to the mapped-host stop flag, drain the worker stream, and return to
+    /// `Idle` so a subsequent `start()` can relaunch the persistent worker graph on wake.
+    ///
+    /// Idempotent when `Idle`. Transitions to `FailedDrain` if `sync` fails.
+    ///
+    /// # Safety
+    /// `stop_flag_address` must point to live, 4-byte-aligned, host-writable memory.
+    unsafe fn pause_with_hook(
+        &mut self,
+        on_draining: impl FnOnce(),
+        sync: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        match self.state {
+            WorkerState::Idle => Ok(()),
+            WorkerState::Running => {
+                on_draining();
+                // SAFETY: Validated mapped-host address aligned to 4 bytes and retained through drain.
+                unsafe {
+                    AtomicU32::from_ptr(self.stop_flag_address as *mut u32)
+                        .store(1, Ordering::Release);
+                }
+                match sync() {
+                    Ok(()) => {
+                        self.state = WorkerState::Idle;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.state = WorkerState::FailedDrain;
+                        Err(error)
+                    }
+                }
+            }
+            WorkerState::Draining => Err(invalid("persistent worker is already draining")),
+            WorkerState::Stopped => Err(invalid("persistent worker has already been stopped")),
+            WorkerState::FailedDrain => Err(Error::execution(
+                ExecutionError::Drain,
+                "persistent worker failed to drain",
+            )),
+        }
+    }
+
     /// Store `1u32` (Release) to the mapped-host stop flag and invoke `sync` to drain the worker.
     ///
     /// Idempotent when `Idle` or `Stopped`. Transitions to `FailedDrain` if `sync` fails.
@@ -1475,6 +1516,34 @@ impl PersistentWorkerRuntime {
                     )
                 })
             })
+        };
+        self.atomic_state
+            .store(machine.state().to_u8(), Ordering::Release);
+        result
+    }
+
+    pub(super) fn pause(&self) -> Result<()> {
+        let mut machine = self
+            .machine
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: Mapped-host stop flag remains owned by `NativeResources` through teardown.
+        let result = unsafe {
+            machine.pause_with_hook(
+                || {
+                    self.atomic_state
+                        .store(WorkerState::Draining.to_u8(), Ordering::Release);
+                },
+                || {
+                    self.with_context(|| {
+                        poll_stream_drain(
+                            self.drain_timeout,
+                            || (self.driver.stream_query)(self.worker_stream),
+                            |status| self.driver.check("cuStreamQuery(persistent_worker)", status),
+                        )
+                    })
+                },
+            )
         };
         self.atomic_state
             .store(machine.state().to_u8(), Ordering::Release);
@@ -1777,6 +1846,78 @@ mod tests {
             // Subsequent stop and start both surface FailedDrain without re-invoking callbacks.
             assert!(machine.stop(|| Ok(())).is_err());
             assert!(machine.start(|| Ok(())).is_err());
+        }
+    }
+
+    #[test]
+    fn pause_transitions_to_idle_allows_restart_and_drain_failure_is_sticky() {
+        let flag = AtomicU32::new(7);
+        let mut machine = PersistentWorkerMachine::new((&flag as *const AtomicU32) as usize);
+        let mut launches = 0usize;
+        let mut drains = 0usize;
+        unsafe {
+            // Pausing while Idle is a no-op.
+            machine
+                .pause_with_hook(
+                    || {},
+                    || {
+                        drains += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(drains, 0);
+            assert_eq!(machine.state(), WorkerState::Idle);
+
+            // Idle -> Running -> pause -> Idle -> start -> Running -> stop -> Stopped.
+            machine
+                .start(|| {
+                    launches += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(launches, 1);
+            assert_eq!(machine.state(), WorkerState::Running);
+            assert_eq!(flag.load(Ordering::Acquire), 0);
+
+            machine
+                .pause_with_hook(
+                    || {},
+                    || {
+                        drains += 1;
+                        assert_eq!(flag.load(Ordering::Acquire), 1);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(drains, 1);
+            assert_eq!(machine.state(), WorkerState::Idle);
+
+            machine
+                .start(|| {
+                    launches += 1;
+                    assert_eq!(flag.load(Ordering::Acquire), 0);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(launches, 2);
+            assert_eq!(machine.state(), WorkerState::Running);
+
+            // Pause drain failure transitions to sticky FailedDrain and blocks restart.
+            assert!(
+                machine
+                    .pause_with_hook(
+                        || {},
+                        || Err(Error::execution(
+                            ExecutionError::Drain,
+                            "stuck during pause"
+                        ))
+                    )
+                    .is_err()
+            );
+            assert_eq!(machine.state(), WorkerState::FailedDrain);
+            assert!(machine.start(|| Ok(())).is_err());
+            assert!(machine.pause_with_hook(|| {}, || Ok(())).is_err());
         }
     }
 
@@ -3905,7 +4046,7 @@ extern "C" __global__ void worker_ignore_stop(
         use std::sync::atomic::{AtomicBool, AtomicU64};
 
         let driver = Driver::load().unwrap();
-        let (major, minor, total_sms, max_smem_per_sm, max_smem_optin) = unsafe {
+        let (major, minor, total_sms, max_smem_per_sm, max_smem_optin, sm_resource) = unsafe {
             driver.check("cuInit", (driver.init)(0)).unwrap();
             let mut device = 0;
             driver
@@ -3921,9 +4062,12 @@ extern "C" __global__ void worker_ignore_stop(
                     .unwrap();
                 val
             };
-            (attr(75), attr(76), attr(16), attr(81), attr(97))
+            let mut resource = DevResource::zeroed();
+            let gc = driver.green_ctx.as_ref().unwrap();
+            driver.check("cuDeviceGetDevResource(SM)",
+                (gc.device_get_dev_resource)(device, &mut resource, CU_DEV_RESOURCE_TYPE_SM)).unwrap();
+            (attr(75), attr(76), attr(16), attr(81), attr(97), resource.sm().unwrap())
         };
-        assert!(driver.green_ctx.is_some());
         assert!(total_sms >= 24, "3-way test requires >= 24 SMs, got {total_sms}");
         let one_block_smem = ((max_smem_per_sm as u32) / 2 + 4096).min(max_smem_optin as u32);
 
@@ -4237,13 +4381,17 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
             owner.allocate(&core, &phase).unwrap();
             owner.load_payload(&files, &core, &phase, 1).unwrap();
             owner
-                .prepare_kernels_with_codec(&files, &core, &phase, None, true, Some(&codec_cubin))
+                .prepare_kernels_with_codec(
+                    &files, &core, &phase, None, true, Some(&codec_cubin), None,
+                )
                 .unwrap();
             owner.prepare_graphs(&files, &core, &phase).unwrap();
         }
         let partition = owner.green_partition.as_ref().unwrap();
         assert!(partition.worker_sm_count >= 8);
-        assert!(partition.codec_sm_count >= 8);
+        let alignment = sm_resource.sm_coscheduled_alignment.max(2);
+        assert!(partition.codec_sm_count >= sm_resource.min_sm_partition_size.max(alignment));
+        assert_eq!(partition.codec_sm_count % alignment, 0);
         assert!(partition.compute_sm_count > 0);
         assert!(
             partition.worker_sm_count + partition.codec_sm_count + partition.compute_sm_count

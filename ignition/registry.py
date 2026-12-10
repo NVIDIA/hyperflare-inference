@@ -17,8 +17,9 @@ from difflib import get_close_matches
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import stat
 
-from ignition.declaration import Checkpoint, CheckpointOverlay, Recipe, validate_relative_path
+from ignition.declaration import Checkpoint, CheckpointOverlay, Recipe
 from ignition.errors import FetchError, UsageError
 
 _ACTIVE_RECIPES: contextvars.ContextVar[tuple[Recipe, ...]] = contextvars.ContextVar(
@@ -118,20 +119,13 @@ def _snapshot_cached(snapshot: Path, overlay: CheckpointOverlay | None = None) -
             return (snapshot / "model.safetensors").stat().st_size > 0
         if not index_path.exists() and any(p.is_file() and p.stat().st_size > 0 for p in snapshot.glob("*.gguf")):
             return True
+        from ignition.preparation.checkpoint import parse_safetensors_index
+
         index = json.loads(index_path.read_text())
-        weight_map = index["weight_map"]
-        if not isinstance(weight_map, dict) or not weight_map:
-            return False
-        seen_shards: set[str] = set()
-        for shard in weight_map.values():
-            if not isinstance(shard, str):
-                return False
-            seen_shards.add(shard)
-        for shard in seen_shards:
-            validate_relative_path(shard, "indexed shard")
-            if not shard.endswith(".safetensors"):
-                return False
-            if not (snapshot / shard).is_file():
+        _, shard_names = parse_safetensors_index(index, str(snapshot), require_shards=True)
+        for shard in shard_names:
+            size = _local_shard_size(snapshot / shard)
+            if size is None or size <= 0:
                 return False
         return True
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
@@ -218,9 +212,12 @@ class ResolvedModel:
             return
         except (OSError, ValueError) as error:
             raise UsageError(f"{snapshot} has an unreadable safetensors index: {error}") from error
-        stored = index.get("metadata", {}).get("total_size") if isinstance(index, dict) else None
-        if type(stored) is not int or stored <= 0:
-            raise UsageError(f"{snapshot} has an invalid safetensors total_size: {stored!r}")
+        from ignition.preparation.checkpoint import parse_safetensors_index
+
+        try:
+            parse_safetensors_index(index, str(snapshot))
+        except ValueError as error:
+            raise UsageError(str(error)) from error
 
     def cached(self, hub_cache: Path) -> bool:
         """Report whether every required checkpoint file (and overlay payload, when set) is cached."""
@@ -291,14 +288,91 @@ def _supporting(config_path: Path, source: str, recipes: Sequence[Recipe],
     raise _unsupported(f"no recipe supports architecture {architectures!r}{packaging} in {source}", recipes)
 
 
-def _stored_bytes(index_path: Path, source: str) -> int:
+def _local_shard_size(path: Path) -> int | None:
+    """Return the byte size of `path` when it resolves to a regular file, else None."""
     try:
-        stored = json.loads(index_path.read_text())["metadata"]["total_size"]
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        raise UsageError(f"{source} has no readable model.safetensors.index.json total_size") from error
-    if type(stored) is not int or stored <= 0:
-        raise UsageError(f"{source} has an invalid safetensors total_size: {stored!r}")
-    return stored
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_size if stat.S_ISREG(info.st_mode) else None
+
+
+def _hub_shard_sizes(
+    repository: str,
+    revision: str | None,
+    repo_paths: Sequence[str],
+) -> dict[str, int]:
+    """Query remote Hub file sizes for `repo_paths` without downloading tensor payloads."""
+    from huggingface_hub import get_paths_info
+    from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
+    from huggingface_hub.hf_api import RepoFolder
+
+    sizes: dict[str, int] = {}
+    batch_size = 500
+    try:
+        for start in range(0, len(repo_paths), batch_size):
+            batch = list(repo_paths[start:start + batch_size])
+            for entry in get_paths_info(repository, batch, revision=revision):
+                if isinstance(entry, RepoFolder):
+                    continue
+                lfs = getattr(entry, "lfs", None)
+                size = getattr(lfs, "size", None) if lfs is not None else getattr(entry, "size", None)
+                if type(size) is int:
+                    sizes[entry.path] = size
+    except (RepositoryNotFoundError, RevisionNotFoundError) as error:
+        raise UsageError(
+            f"{repository}{'@' + revision if revision else ''} is unavailable on Hugging Face:"
+            f" {type(error).__name__}"
+        ) from error
+    except Exception as error:  # noqa: BLE001 - Network and authorization failures share one exit code.
+        raise FetchError(f"cannot read {repository} from Hugging Face: {error}") from error
+    return sizes
+
+
+def _stored_bytes(
+    index_path: Path,
+    source: str,
+    *,
+    hub_repository: str | None = None,
+    hub_revision: str | None = None,
+    hub_prefix: str = "",
+) -> int:
+    from ignition.preparation.checkpoint import parse_safetensors_index
+
+    try:
+        index = json.loads(index_path.read_text())
+    except (OSError, ValueError) as error:
+        raise UsageError(f"{source} has no readable model.safetensors.index.json") from error
+    try:
+        declared, shard_names = parse_safetensors_index(index, source)
+    except ValueError as error:
+        raise UsageError(str(error)) from error
+    if declared is not None:
+        return declared
+    total = 0
+    missing_shards: list[str] = []
+    for shard in shard_names:
+        size = _local_shard_size(index_path.parent / shard)
+        if size is None:
+            missing_shards.append(shard)
+            continue
+        if size <= 0:
+            raise UsageError(f"{source} has an empty safetensors shard: {shard}")
+        total += size
+    if not missing_shards:
+        return total
+    if hub_repository is None:
+        raise UsageError(f"{source} lacks shard {missing_shards[0]} referenced by its safetensors index")
+    repo_paths = [f"{hub_prefix}{shard}" for shard in missing_shards]
+    remote_sizes = _hub_shard_sizes(hub_repository, hub_revision, repo_paths)
+    for shard, repo_path in zip(missing_shards, repo_paths, strict=True):
+        size = remote_sizes.get(repo_path)
+        if size is None:
+            raise UsageError(f"{source} lacks shard {shard} referenced by its safetensors index")
+        if size <= 0:
+            raise UsageError(f"{source} has an empty safetensors shard: {shard}")
+        total += size
+    return total
 
 
 def _replacement(qualified: Checkpoint, repository: str, revision: str, stored_bytes: int) -> Checkpoint:
@@ -537,7 +611,11 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
 
             try:
                 _, stored = check_overlay(
-                    directory, qualified.overlay, manifest=matched_overlays[qualified.overlay], complete=False
+                    directory,
+                    qualified.overlay,
+                    manifest=matched_overlays[qualified.overlay],
+                    complete=False,
+                    require_carrier_size=True,
                 )
             except ValueError as error:
                 raise UsageError(f"{directory} has an invalid overlay release: {error}") from error
@@ -633,9 +711,14 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
                         raise
                 else:
                     # The hub cache stores each file under its commit hash.
+                    snapshot_revision = config_path.parent.name
+                    hub_revision = snapshot_revision if _is_commit_sha(snapshot_revision) else active_revision[0]
                     replacement = _resolve_replacement(
-                        recipe, qualified, config_path.parent, repository, config_path.parent.name,
-                        _stored_bytes(index_path, model), model,
+                        recipe, qualified, config_path.parent, repository, snapshot_revision,
+                        _stored_bytes(
+                            index_path, model, hub_repository=repository, hub_revision=hub_revision,
+                        ),
+                        model,
                     )
                     return ResolvedModel(recipe, replacement)
     config_path, index_path, matched_bytes = hub_overlay
@@ -643,7 +726,18 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
     matched_overlay = qualified.overlay
     depth = len(PurePosixPath(matched_overlay.assets_subdir).parts) if matched_overlay.assets_subdir else 0
     snapshot_root = config_path.parents[depth]
-    stored = _stored_bytes(index_path, model) + matched_bytes[matched_overlay]
+    hub_revision = snapshot_root.name if _is_commit_sha(snapshot_root.name) else active_revision[0]
+    hub_prefix = f"{matched_overlay.assets_subdir}/" if matched_overlay.assets_subdir else ""
+    stored = (
+        _stored_bytes(
+            index_path,
+            model,
+            hub_repository=repository,
+            hub_revision=hub_revision,
+            hub_prefix=hub_prefix,
+        )
+        + matched_bytes[matched_overlay]
+    )
     replacement = _resolve_replacement(
         recipe, qualified, config_path.parent, repository, snapshot_root.name, stored, model
     )

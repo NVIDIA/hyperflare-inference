@@ -255,6 +255,20 @@ mod tests {
         }
     }
     #[test]
+    fn numeric_kv_setting_round_trips_through_desktop_state() {
+        let settings = RuntimeSettings {
+            kv_cache_limit: "262144".into(),
+            ..Default::default()
+        };
+        let saved = serde_json::to_vec(&settings).unwrap();
+        let loaded: RuntimeSettings = serde_json::from_slice(&saved).unwrap();
+        let options = loaded
+            .apply(LoadOptions::default(), "prefix".into())
+            .unwrap();
+        assert_eq!(options.kv_cache_limit.to_string(), "262144");
+    }
+
+    #[test]
     fn cache_controls_inherit_configuration_and_allow_explicit_disk_disable() {
         let base = LoadOptions {
             prefix_cache: flare_helios::offload::PrefixCacheOffload {

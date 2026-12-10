@@ -447,7 +447,8 @@ struct Pending {
 
 struct Frame {
     input: PinnedHost,
-    output: PinnedHost,
+    mapped_input: usize,
+    output: Readback,
     confidence: Option<Readback>,
     survival: Option<Readback>,
     readiness: Option<Readback>,
@@ -497,7 +498,7 @@ impl Readback {
     }
 
     /// The caller has observed the frame's transfer event and retains the source
-    /// allocation; proposal feedback prevents another graph from overwriting it.
+    /// allocation. The caller must prevent writes to this range while the slice is live.
     unsafe fn bytes(&self) -> &[u8] {
         match self {
             Self::MappedHost { address, nbytes } => {
@@ -652,6 +653,7 @@ struct Resources {
     frames: [Frame; 2],
     engram: Option<crate::engram::Transfers>,
     input_copies: InputCopyBatches,
+    queued_copy: Option<crate::queued_copy::QueuedCopy>,
     park_mode: ParkMode,
 }
 
@@ -701,13 +703,42 @@ impl GraphExecutor {
             .saturating_mul(manifest.request_capacity());
         let model = Stream::open(manifest.context, manifest.device)?;
         let copy = Stream::open(manifest.context, manifest.device)?;
+        #[cfg(not(windows))]
+        let queued_copy = None;
+        #[cfg(windows)]
+        let queued_copy = match manifest.queued_upload_module {
+            Some(module) if manifest.async_transfer_channels != 0
+                && model.is_single_engine_wddm_sm89(manifest.device)? =>
+            {
+                // The signed rank owns the module until the executor drains both frames.
+                Some(crate::queued_copy::QueuedCopy::resolve(|name| unsafe {
+                    model.module_function(module, name)
+                })?)
+            }
+            _ => None,
+        };
+        let queued_sm_uploads = queued_copy.is_some();
+        let records = manifest.buffer("completion_records")?;
+        let record_bytes = manifest.completion_bytes();
         let mut frame_index = 0;
         let mut frame = || -> Result<Frame> {
             let index = frame_index;
             frame_index += 1;
+            let (input, mapped_input) = if queued_sm_uploads {
+                let input = model.mapped_host_buffer(manifest.input_frame_bytes)?;
+                let address = model.mapped_address(&input)?;
+                (input, address)
+            } else {
+                (model.host_buffer(manifest.input_frame_bytes)?, 0)
+            };
             Ok(Frame {
-                input: model.host_buffer(manifest.input_frame_bytes)?,
-                output: model.host_buffer(manifest.completion_bytes())?,
+                input,
+                mapped_input,
+                output: if queued_sm_uploads {
+                    Readback::new(&model, records.address + index * record_bytes, record_bytes)?
+                } else {
+                    Readback::DeviceCopy(model.host_buffer(record_bytes)?)
+                },
                 logprobs: if manifest.max_top_logprobs()? != 0 {
                     let b = manifest.buffer("completion_logprobs")?;
                     Some(Readback::new(
@@ -789,7 +820,7 @@ impl GraphExecutor {
         let engram = manifest
             .engram
             .clone()
-            .map(|binding| crate::engram::Transfers::new(binding, &manifest))
+            .map(|binding| crate::engram::Transfers::new(binding, &manifest, queued_sm_uploads))
             .transpose()?;
         Ok(Self {
             manifest,
@@ -800,6 +831,7 @@ impl GraphExecutor {
                 frames,
                 engram,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
+                queued_copy,
                 park_mode,
             }),
             resolved_uploads: Vec::with_capacity(upload_capacity),
@@ -829,6 +861,7 @@ impl GraphExecutor {
         let completed = resources.model.event()?;
         let started = Instant::now();
         let result = (|| -> Result<()> {
+            self.manifest.check_async_transfers()?;
             // Pinned buffers remain alive until the event confirms all transfers.
             unsafe { resources.model.upload(status.address, &reset, 0, 4)?; }
             resources.model.launch(graph.handle)?;
@@ -839,8 +872,11 @@ impl GraphExecutor {
                     return Err("startup tuning graph completion deadline expired".into());
                 }
                 if let Some(health) = &self.manifest.collectives { (health.0)()?; }
+                self.manifest.check_async_transfers()?;
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
+            if let Some(health) = &self.manifest.collectives { (health.0)()?; }
+            self.manifest.check_async_transfers()?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -1067,6 +1103,10 @@ impl GraphExecutor {
         Ok((must_be_empty, blocks_following))
     }
 
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poison.is_some()
+    }
+
     pub(crate) fn can_submit_step(
         &self,
         graph_index: usize,
@@ -1105,6 +1145,10 @@ impl GraphExecutor {
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
+        if let Err(error) = self.manifest.check_async_transfers() {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
         validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
         let (must_be_empty, _) =
             self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
@@ -1170,6 +1214,10 @@ impl GraphExecutor {
                 ExecutionError::State,
                 "startup tuning has not completed",
             ));
+        }
+        if let Err(error) = self.manifest.check_async_transfers() {
+            self.poison = Some(error.clone());
+            return Err(error);
         }
         let (must_be_empty, blocks_following) =
             self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
@@ -1241,19 +1289,31 @@ impl GraphExecutor {
         });
         self.next_sequence += 1;
         let mut operation = || -> Result<()> {
-            // Validated destinations are disjoint, so copies within a batch do
-            // not depend on each other. Omitted input ranges remain untouched.
-            resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
-                // SAFETY: The manifest and pinned frame retain every validated
-                // range. Pending frames remain immutable until completion, and
-                // enqueue failures retain their owners until both streams drain.
-                // Descriptor slices are consumed synchronously by the driver.
-                unsafe { resources.model.copy_batch(dst, src, sizes) }
-            })?;
+            // SAFETY: Upload validation bounds each range. The pinned frame stays
+            // immutable until completion, including when enqueue fails partway.
+            let compute = if queued { resources.queued_copy.as_ref() } else { None };
+            if let Some(copy_kernel) = compute {
+                // Leave the copy engine available for expert fetches by the preceding graph.
+                for copy in coalesced_uploads(resolved.copies()) {
+                    unsafe {
+                        copy_kernel.copy(
+                            &resources.model,
+                            copy.device_address,
+                            frame.mapped_input + copy.host_offset,
+                            copy.nbytes,
+                        )?;
+                    }
+                }
+            } else {
+                resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
+                    // SAFETY: Destinations are disjoint; CUDA consumes the descriptor slices on submission.
+                    unsafe { resources.model.copy_batch(dst, src, sizes) }
+                })?;
+            }
             resources.model.record(&frame.started)?;
             if crate::engram::consumes(graph.kind) {
                 if let Some(engram) = &resources.engram {
-                    engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started)?;
+                    engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
                 }
             }
             resources.model.launch(graph.handle)?;
@@ -1272,9 +1332,9 @@ impl GraphExecutor {
                 let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
                     resources.copy.copy_batch(dst, src, sizes)
                 };
-                downloads.push_and_flush(
-                    frame.output.address() as u64,
-                    address as u64,
+                downloads.push_readback(
+                    &frame.output,
+                    address,
                     self.manifest.completion_bytes(),
                     &mut submit_downloads,
                 )?;
@@ -1376,6 +1436,10 @@ impl GraphExecutor {
                 return Err(error);
             }
         }
+        if let Err(error) = self.manifest.check_async_transfers() {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
         let pending = frame.pending.take().unwrap();
         if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
             if let Some(engram) = &resources.engram {
@@ -1386,8 +1450,10 @@ impl GraphExecutor {
             }
         }
         self.completed = pending.fence;
+        // SAFETY: The transfer event covers this frame's records. Its slot cannot
+        // be submitted again until poll returns the decoded completion.
         let records = match decode_records(
-            frame.output.bytes(),
+            unsafe { frame.output.bytes() },
             pending.fence,
             self.manifest.request_capacity(),
             self.manifest.completion_fields(),
@@ -1535,6 +1601,26 @@ impl GraphExecutor {
         }))
     }
 
+    /// Synchronize model and copy streams (and any Engram queue) while no frames are in flight.
+    pub(crate) fn synchronize_idle(&self) -> Result<()> {
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot synchronize streams while execution frames are outstanding",
+            ));
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        resources.model.synchronize().map_err(Error::drain)?;
+        resources.copy.synchronize().map_err(Error::drain)?;
+        if let Some(engram) = &resources.engram {
+            engram.drain().map_err(Error::drain)?;
+        }
+        Ok(())
+    }
+
     pub fn close(&mut self) -> Shutdown {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();
@@ -1586,6 +1672,29 @@ pub(super) struct ResolvedUpload {
     pub(super) host_offset: usize,
     pub(super) device_address: usize,
     pub(super) nbytes: usize,
+}
+
+fn coalesced_uploads(copies: impl Iterator<Item = ResolvedUpload>) -> impl Iterator<Item = ResolvedUpload> {
+    let mut copies = copies.filter(|copy| copy.nbytes != 0).peekable();
+    std::iter::from_fn(move || {
+        let mut run = copies.next()?;
+        while let Some(next) = copies.next_if(|next| {
+            run.host_offset.checked_add(run.nbytes) == Some(next.host_offset)
+                && run.device_address.checked_add(run.nbytes) == Some(next.device_address)
+        }) {
+            run.nbytes += next.nbytes;
+        }
+        Some(run)
+    })
+}
+
+#[test]
+fn queued_uploads_merge_only_contiguous_source_and_destination_ranges() {
+    let span = |host_offset, device_address, nbytes| ResolvedUpload { host_offset, device_address, nbytes };
+    let copies = [span(0, 64, 4), span(4, 68, 0), span(4, 68, 8), span(12, 100, 4),
+                  span(24, 104, 4), span(28, 108, 2)];
+    assert_eq!(coalesced_uploads(copies.into_iter()).collect::<Vec<_>>(),
+               [span(0, 64, 12), span(12, 100, 4), span(24, 104, 6)]);
 }
 
 /// Borrowed descriptors are consumed synchronously; CUDA retains only frame bytes.

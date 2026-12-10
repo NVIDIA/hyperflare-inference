@@ -17,6 +17,7 @@ use crate::{
 };
 use flare_helios::core::cache::{self as core_cache, Entry, Root};
 use flare_helios::{
+    execution::roce_fabric::Selection,
     runtime_core::{self, AuthorizedCore, CoreFormat, NativeResources, Publisher},
     startup::{Phase, StartupProgress},
 };
@@ -121,10 +122,10 @@ fn membership(socket: TcpStream) -> Result<flare_helios::execution::RankStream, 
     socket.set_write_timeout(None)?;
     Ok(socket.into())
 }
-fn endpoint() -> Result<(TcpListener, Endpoint), Failure> {
+fn endpoint(roce: &Selection) -> Result<(TcpListener, Endpoint), Failure> {
     let listener = TcpListener::bind("0.0.0.0:0")?;
     let endpoint = Endpoint {
-        record: fabric::discover()?,
+        record: fabric::discover(roce)?,
         port: listener.local_addr()?.port(),
     };
     Ok((listener, endpoint))
@@ -275,7 +276,7 @@ pub fn root(
         args,
         progress,
         listener,
-        endpoint()?,
+        endpoint(&args.serving.roce)?,
         local_capability,
     )
 }
@@ -570,7 +571,8 @@ fn select_plan_deployment(args: &Run, plan_deployment_id: &str) -> Result<(), Fa
 
 pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, Failure> {
     let local_capability = probe_local_rank_capability();
-    peer_on(args, progress, endpoint()?, local_capability)
+    let network = endpoint(&args.serving.roce)?;
+    peer_on(args, progress, network, local_capability)
 }
 
 fn peer_on(

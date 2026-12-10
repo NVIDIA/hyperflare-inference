@@ -184,10 +184,36 @@ impl NativeResources {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let async_transfer_channels = self.async_transfer_handles();
+        let async_transfers = (!async_transfer_channels.is_empty()).then(|| {
+            crate::execution::AsyncTransferHealth::with_pause_mode(std::sync::Arc::new(
+                move |allow_paused| {
+                    for channel in &async_transfer_channels {
+                        if allow_paused {
+                            crate::async_transfer::validate_channel_health_paused(
+                                channel.name(),
+                                channel.rank(),
+                                channel.state(),
+                                channel.fatal_error(),
+                            )?;
+                        } else {
+                            crate::async_transfer::validate_channel_health(
+                                channel.name(),
+                                channel.rank(),
+                                channel.state(),
+                                channel.fatal_error(),
+                            )?;
+                        }
+                    }
+                    Ok(())
+                },
+            ))
+        });
         let manifest = ExecutionManifest {
             tuning_graphs,
             persistent_workers,
             collectives: None,
+            async_transfers,
             engram: None,
             cache: self.cache.clone(),
             offload: None,
@@ -199,6 +225,10 @@ impl NativeResources {
             input_frame_bytes: size(execution.input_frame_bytes)?,
             buffers,
             graphs,
+            async_transfer_channels: execution.async_transfers.len(),
+            queued_upload_module: self.modules.iter()
+                .find(|(name, _)| name == crate::queued_copy::MODULE_NAME)
+                .map(|(_, handle)| *handle as usize),
             peer_copy_graphs,
         };
         manifest.validate()?;

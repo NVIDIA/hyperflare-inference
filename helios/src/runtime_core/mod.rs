@@ -13,7 +13,10 @@ mod cooperative_tests;
 mod describe;
 pub use describe::InspectionOptions;
 pub mod address_space;
+mod va_guard;
 mod deployment_select;
+#[cfg(windows)]
+mod wddm;
 pub use deployment_select::{
     CapabilitySelection, DeploymentCapabilities, DevicePoolBounds, EngramMemoryProfile,
     EngramRankBytes, Feasibility, InfeasibilityScope, RankCapability, RankMemoryProfile,
@@ -38,7 +41,7 @@ pub use metadata::{
     unverified_metadata, unverified_metadata_for_deployment, unverified_metadata_selected,
 };
 mod memory;
-pub use memory::{KvPlaneBounds, MemorySnapshot, host_ram_bytes, integrated_host_reserve_bytes};
+pub use memory::{DEFAULT_KV_TARGET, KvPlaneBounds, MemorySnapshot, host_ram_bytes, integrated_host_reserve_bytes};
 mod model;
 mod payload;
 mod peer_access;
@@ -73,6 +76,7 @@ pub use protection::{
 };
 use std::path::Path;
 mod selection;
+mod sleep;
 mod stack_limit;
 mod serving;
 #[cfg(test)]
@@ -91,7 +95,7 @@ pub use selection::LoadOptions;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
 use crate::{
     BufferSpan, GraphBundle, Result,
@@ -105,6 +109,77 @@ use format::{
     Blob, CU_LAUNCH_ATTRIBUTE_COOPERATIVE, CooperativeGridPolicy, Core, Memory, Node, Reference,
     Relocation, RelocationKind, invalid,
 };
+
+/// `CU_LIMIT_PERSISTING_L2_CACHE_SIZE`.
+const PERSISTING_L2_CACHE_LIMIT: usize = 6;
+/// `CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`.
+const MAX_PERSISTING_L2_CACHE_ATTRIBUTE: i32 = 108;
+
+/// The persisting L2 cache size to request on the serving device.
+///
+/// A core records the limit of the context it was exported from. The device
+/// maximum differs between GPUs of one compute capability, and the driver
+/// rejects a size above it, so a recorded size is bounded by the serving
+/// device's maximum.
+fn persisting_l2_limit(recorded: usize, device_maximum: i32) -> usize {
+    recorded.min(usize::try_from(device_maximum).unwrap_or(0))
+}
+
+/// Applies a core's recorded context limits to the current context.
+///
+/// Every context Helios configures takes its limits through this function:
+/// the context it creates, a retained primary context, and the worker,
+/// compute, and codec Green Contexts of a partition. `skip_limit` omits one
+/// limit id (used on created contexts to defer `CU_LIMIT_STACK_SIZE` until
+/// `prepare_kernels` analyzes the module cubins). `device_maximum` reads the
+/// serving device's maximum persisting L2 cache size and is called only when
+/// the core records that limit; `set` requests one limit.
+fn apply_context_limits(
+    limits: &[[usize; 2]],
+    skip_limit: Option<usize>,
+    mut device_maximum: impl FnMut() -> Result<i32>,
+    mut set: impl FnMut(i32, usize) -> Result<()>,
+) -> Result<()> {
+    for [limit, value] in limits {
+        if skip_limit == Some(*limit) {
+            continue;
+        }
+        let value = if *limit == PERSISTING_L2_CACHE_LIMIT {
+            persisting_l2_limit(*value, device_maximum()?)
+        } else {
+            *value
+        };
+        set(*limit as i32, value)?;
+    }
+    Ok(())
+}
+
+/// Applies a core's recorded context limits through the CUDA driver.
+///
+/// # Safety
+///
+/// The context being configured is current on the calling thread.
+unsafe fn apply_driver_context_limits(
+    driver: &Driver,
+    device: i32,
+    limits: &[[usize; 2]],
+    skip_limit: Option<usize>,
+) -> Result<()> {
+    apply_context_limits(
+        limits,
+        skip_limit,
+        || {
+            let mut maximum = 0;
+            // SAFETY: `maximum` outlives the call and the attribute is an integer.
+            driver.check("cuDeviceGetAttribute", unsafe {
+                (driver.device_attribute)(&mut maximum, MAX_PERSISTING_L2_CACHE_ATTRIBUTE, device)
+            })?;
+            Ok(maximum)
+        },
+        // SAFETY: The caller made the configured context current.
+        |limit, value| driver.check("cuCtxSetLimit", unsafe { (driver.context_limit)(limit, value) }),
+    )
+}
 
 struct Storage {
     base: u64,
@@ -121,12 +196,14 @@ pub struct NativeResources {
     driver: Arc<Driver>,
     context: Handle,
     primary_context: bool,
+    #[cfg(windows)]
+    wddm_adapter: std::sync::OnceLock<Option<wddm::Adapter>>,
     device: i32,
     rank: usize,
     // Allocation base -> (local rank, CUDA device) readers, including the owner.
     peer_readers: HashMap<u64, Vec<(usize, i32)>>,
     allocations: HashMap<String, Storage>,
-    modules: Vec<Handle>,
+    modules: Vec<(String, Handle)>,
     functions: HashMap<usize, Handle>,
     templates: Vec<Handle>,
     executables: Vec<Handle>,
@@ -166,6 +243,8 @@ pub struct NativeResources {
     persistent_worker: Option<Arc<persistent_worker::PersistentWorkerRuntime>>,
     async_transfers: Vec<Arc<crate::async_transfer::AsyncTransferRuntime>>,
     applied_stack_limit: Option<stack_limit::AutoStackLimit>,
+    shared_cache_plan: Option<cache_memory::SharedCachePlan>,
+    vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -698,14 +777,17 @@ impl NativeResources {
             ));
         }
         let phase = StartupProgress::silent().phase("Load model", None);
+        let va_guard = va_guard::acquire(std::slice::from_ref(&core));
         let mut owner = unsafe { Self::initialize(&core, ordinal)? };
         unsafe {
             owner.preflight_green_partition(files, &core, false)?;
             owner.reserve(&core)?;
             owner.allocate(&core, &phase)?;
+            drop(va_guard);
             owner.load_payload(files, &core, &phase, 1)?;
             owner.prepare_kernels(files, &core, &phase, None, false)?;
             owner.prepare_graphs(files, &core, &phase)?;
+            owner.functions.clear();
         }
         phase.finish("");
         Ok(owner)
@@ -820,6 +902,8 @@ impl NativeResources {
                 driver,
                 context,
                 primary_context,
+                #[cfg(windows)]
+                wddm_adapter: Default::default(),
                 device,
                 rank: 0,
                 peer_readers: HashMap::new(),
@@ -851,20 +935,19 @@ impl NativeResources {
                 persistent_worker: None,
                 async_transfers: Vec::new(),
                 applied_stack_limit: None,
+                shared_cache_plan: None,
+                vmm_sleep: None,
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
-                    for [limit, value] in &core.context.limits {
-                        // Defer CU_LIMIT_STACK_SIZE until prepare_kernels analyzes the cubins
-                        // once in memory so we never pre-size the context at the inflated default.
-                        if *limit == stack_limit::STACK_LIMIT_ID {
-                            continue;
-                        }
-                        owner.driver.check(
-                            "cuCtxSetLimit",
-                            (owner.driver.context_limit)(*limit as i32, *value),
-                        )?;
-                    }
+                    // Defer CU_LIMIT_STACK_SIZE until prepare_kernels analyzes the cubins
+                    // once in memory so we never pre-size the context at the inflated default.
+                    apply_driver_context_limits(
+                        &owner.driver,
+                        device,
+                        &core.context.limits,
+                        Some(stack_limit::STACK_LIMIT_ID),
+                    )?;
                     owner.driver.check(
                         "cuCtxSetCacheConfig",
                         (owner.driver.context_cache)(core.context.cache),
@@ -1454,6 +1537,7 @@ impl NativeResources {
                 skip_module,
                 reserve_codec_partition,
                 None,
+                None,
             )
         }
     }
@@ -1466,6 +1550,7 @@ impl NativeResources {
         skip_module: Option<&str>,
         reserve_codec_partition: bool,
         codec_cubin: Option<&[u8]>,
+        free_before_upload: Option<&AtomicU64>,
     ) -> Result<()> {
         let driver = self.driver.clone();
         unsafe {
@@ -1475,6 +1560,7 @@ impl NativeResources {
                 Vec::with_capacity(core.modules.len());
             for module in &core.modules {
                 if skip_module == Some(module.name.as_str()) {
+                    phase.advance(1);
                     continue;
                 }
                 let image = files.read(core, &module.file)?;
@@ -1503,6 +1589,8 @@ impl NativeResources {
             // `codec_cubin` in the static stack analysis whenever supplied, and fail closed to
             // the recorded limit if a codec partition is requested without supplying the codec
             // cubin so `codec_context` is never under-sized and never clobbers serving contexts.
+            // A larger batch can add entry points to an already resident module. Size the
+            // stack for every kernel in the selected catalog before loading the new graphs.
             let by_name: HashMap<&str, &[u8]> = loaded_images
                 .iter()
                 .map(|(module, image)| (module.name.as_str(), image.as_slice()))
@@ -1521,8 +1609,8 @@ impl NativeResources {
                     core.context.limits.clone()
                 },
             };
-            if self.primary_context {
-                apply_context_settings(&driver, self.context, &effective_context)?;
+            if self.primary_context && self.names.is_empty() {
+                apply_context_settings(&driver, self.device, self.context, &effective_context)?;
                 if let Some(request) = partition_request {
                     let worker_graph = worker.map(|w| w.graph.as_str());
                     let (min_compute_sms, max_cluster_size) =
@@ -1544,11 +1632,26 @@ impl NativeResources {
                     );
                     self.green_partition = Some(partition);
                     if !worker_context.is_null() {
-                        apply_context_settings(&driver, worker_context, &effective_context)?;
+                        apply_context_settings(
+                            &driver,
+                            self.device,
+                            worker_context,
+                            &effective_context,
+                        )?;
                     }
-                    apply_context_settings(&driver, compute_context, &effective_context)?;
+                    apply_context_settings(
+                        &driver,
+                        self.device,
+                        compute_context,
+                        &effective_context,
+                    )?;
                     if !codec_context.is_null() {
-                        apply_context_settings(&driver, codec_context, &effective_context)?;
+                        apply_context_settings(
+                            &driver,
+                            self.device,
+                            codec_context,
+                            &effective_context,
+                        )?;
                     }
                 }
             }
@@ -1563,28 +1666,29 @@ impl NativeResources {
                 )?;
             }
             self.applied_stack_limit = auto_stack;
+            if let Some(free) = free_before_upload {
+                // The context stack is shared by all batch sizes. Only the cost of modules
+                // and graphs should scale with the serialized size of a larger catalog.
+                free.store(self.available_memory()? as u64, Ordering::Relaxed);
+            }
             let (peer_refs, peer_ref_intervals) = collect_peer_referencing_allocations(
                 core,
                 &self.allocations,
                 &self.peer_table_allocations,
             );
-            let mut modules = HashMap::new();
-            let mut loaded_iter = loaded_images.into_iter();
-            for module in &core.modules {
-                if skip_module == Some(module.name.as_str()) {
+            let mut modules: HashMap<String, Handle> = self.modules.iter().cloned().collect();
+            for (module, image) in loaded_images {
+                if modules.contains_key(&module.name) {
                     phase.advance(1);
                     continue;
                 }
-                let (_, image) = loaded_iter
-                    .next()
-                    .expect("loaded module images match non-skipped core.modules");
                 let mut handle = null_mut();
                 driver.check(
                     "cuModuleLoadData",
                     (driver.module_load)(&mut handle, image.as_ptr().cast()),
                 )?;
-                self.modules.push(handle);
-                modules.insert(&module.name, handle);
+                self.modules.push((module.name.clone(), handle));
+                modules.insert(module.name.clone(), handle);
                 let mut module_uses_peer = false;
                 for global in &module.globals {
                     let symbol = CString::new(global.symbol.as_str()).unwrap();
@@ -1623,6 +1727,10 @@ impl NativeResources {
                 phase.advance(1);
             }
             for function in &core.functions {
+                if self.functions.contains_key(&function.id) {
+                    phase.advance(1);
+                    continue;
+                }
                 let symbol = CString::new(function.symbol.as_str()).unwrap();
                 let mut handle = null_mut();
                 driver.check(
@@ -1674,6 +1782,9 @@ impl NativeResources {
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
             for name in &core.events {
+                if self.events.contains_key(name) {
+                    continue;
+                }
                 let mut event = null_mut();
                 driver.check("cuEventCreate", (driver.event_create)(&mut event, 2))?;
                 self.events.insert(name.clone(), event);
@@ -1710,7 +1821,12 @@ impl NativeResources {
                 .as_ref()
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
+            let uploaded: HashSet<_> = self.names.iter().cloned().collect();
             for graph in &core.graphs {
+                if uploaded.contains(&graph.name) {
+                    phase.advance(graph.node_count as u64 + 1);
+                    continue;
+                }
                 let codec_hint = if self
                     .green_partition
                     .as_ref()
@@ -2288,7 +2404,6 @@ impl NativeResources {
                 self.templates.pop();
                 phase.advance(1);
             }
-            self.functions.clear();
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
             driver.check("cuCtxSynchronize", (driver.context_sync)())?;
             if let Some(worker) = core
@@ -2550,10 +2665,8 @@ impl NativeResources {
     /// Resolve authenticated external extents, allocate pinned host pools, publish startup
     /// control headers, and prepare every `Execution.async_transfers` channel on this rank.
     ///
-    /// When `allow_host_pool_stepdown` is true (no explicit `--pool-ram` override), a host
-    /// pool allocation or CUDA pinning failure steps the host pool size down in powers of two
-    /// (aligned to 2 MiB, down to zero) so automatic configuration degrades cleanly from RAM
-    /// offload toward disk offload instead of failing startup.
+    /// An automatic host pool may shrink on an allocation or registration OOM before the
+    /// channel publishes its actual byte capacity to the captured graphs.
     pub(in crate::runtime_core) unsafe fn prepare_async_transfers<F: payload::Files>(
         &mut self,
         files: &F,
@@ -2655,57 +2768,39 @@ impl NativeResources {
                 .iter()
                 .fold(total_extent_bytes, |acc, ext| acc.saturating_add(ext.nbytes));
 
-            let mut host_pool_bytes = crate::async_transfer::resolve_pool_bytes(
+            let host_pool_bytes = crate::async_transfer::resolve_pool_bytes(
                 remaining_host,
                 None,
                 channel.max_host_pool_bytes,
                 2 << 20,
             );
-            let runtime = loop {
-                let cloned_files = opened_files
-                    .iter()
-                    .map(|f| {
-                        f.try_clone()
-                            .map_err(|e| invalid(format!("clone direct core file: {e}")))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let io_backend =
-                    crate::async_transfer::io_backend::from_direct_files(cloned_files)
-                        .map_err(|e| invalid(format!("create async transfer I/O backend: {e}")))?;
-
-                let cfg = crate::async_transfer::ChannelConfig {
-                    name: channel.name.clone(),
-                    rank: global_rank,
-                    device_pool_base: device_pool.address as u64,
-                    device_pool_bytes: device_pool.nbytes as u64,
-                    host_pool_bytes,
-                    control_address: control_alloc.address + control_offset,
-                    control_bytes,
-                    device_completions_base,
-                    completion_slots: channel.completion_slots,
-                    ring_capacity: channel.ring_capacity,
-                    alignment: channel.alignment,
-                    extents: extents.clone(),
-                };
-                match unsafe {
-                    crate::async_transfer::AsyncTransferRuntime::new(
-                        cfg,
-                        self.driver.clone(),
-                        self.context,
-                        self.device,
-                        io_backend,
-                    )
-                } {
-                    Ok(runtime) => break runtime,
-                    Err(err) if allow_host_pool_stepdown && host_pool_bytes > 0 => {
-                        let next = (host_pool_bytes / 2) & !((2u64 << 20) - 1);
-                        host_pool_bytes = if next == host_pool_bytes { 0 } else { next };
-                        let _ = err;
-                    }
-                    Err(err) => return Err(err),
-                }
+            let io_backend = crate::async_transfer::io_backend::from_direct_files(opened_files)
+                .map_err(|e| invalid(format!("create async transfer I/O backend: {e}")))?;
+            let cfg = crate::async_transfer::ChannelConfig {
+                name: channel.name.clone(),
+                rank: global_rank,
+                device_pool_base: device_pool.address as u64,
+                device_pool_bytes: device_pool.nbytes as u64,
+                host_pool_bytes,
+                control_address: control_alloc.address + control_offset,
+                control_bytes,
+                device_completions_base,
+                completion_slots: channel.completion_slots,
+                ring_capacity: channel.ring_capacity,
+                alignment: channel.alignment,
+                extents,
             };
-            remaining_host = remaining_host.saturating_sub(host_pool_bytes);
+            let runtime = unsafe {
+                crate::async_transfer::AsyncTransferRuntime::prepare(
+                    cfg,
+                    self.driver.clone(),
+                    self.context,
+                    self.device,
+                    io_backend,
+                    allow_host_pool_stepdown,
+                )?
+            };
+            remaining_host = remaining_host.saturating_sub(runtime.host_pool_bytes());
             self.async_transfers.push(runtime);
         }
         Ok(total_extent_bytes)
@@ -2750,6 +2845,15 @@ impl NativeResources {
     pub fn start_persistent_worker(&self) -> Result<()> {
         match self.persistent_worker.as_ref() {
             Some(worker) => worker.start(),
+            None => Ok(()),
+        }
+    }
+
+    /// Signal the mapped-host stop flag, drain the persistent worker stream, and return to `Idle`
+    /// so `start_persistent_worker()` can relaunch it on wake.
+    pub fn pause_persistent_worker(&self) -> Result<()> {
+        match self.persistent_worker.as_ref() {
+            Some(worker) => worker.pause(),
             None => Ok(()),
         }
     }
@@ -2943,7 +3047,7 @@ impl NativeResources {
             for (_, event) in std::mem::take(&mut self.events) {
                 (self.driver.event_destroy)(event);
             }
-            for module in self.modules.drain(..).rev() {
+            for (_, module) in self.modules.drain(..).rev() {
                 (self.driver.module_unload)(module);
             }
             if let Some(worker) = &self.persistent_worker {
@@ -2952,21 +3056,39 @@ impl NativeResources {
             for channel in &self.async_transfers {
                 channel.invalidate_control();
             }
-            for (_, allocation) in std::mem::take(&mut self.allocations) {
-                if allocation.nbytes == 0 {
-                    continue;
+            if let Some(vmm) = self.vmm_sleep.take() {
+                let remaining = vmm
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_teardown_mappings();
+                for (address, bytes) in remaining {
+                    (self.driver.unmap)(address, bytes);
                 }
-                match (allocation.memory, allocation.fixed) {
-                    (Memory::Device, false) => {
+                for (_, allocation) in std::mem::take(&mut self.allocations) {
+                    if allocation.nbytes == 0 {
+                        continue;
+                    }
+                    if matches!(allocation.memory, Memory::Device) && !allocation.fixed {
                         (self.driver.free)(allocation.base);
                     }
-                    (Memory::Device, true) => {
-                        for &(address, bytes) in &allocation.mappings {
-                            (self.driver.unmap)(address, bytes);
-                        }
+                }
+            } else {
+                for (_, allocation) in std::mem::take(&mut self.allocations) {
+                    if allocation.nbytes == 0 {
+                        continue;
                     }
-                    (Memory::MappedHost, _) => {}
-                    (Memory::Peer, _) => {}
+                    match (allocation.memory, allocation.fixed) {
+                        (Memory::Device, false) => {
+                            (self.driver.free)(allocation.base);
+                        }
+                        (Memory::Device, true) => {
+                            for &(address, bytes) in &allocation.mappings {
+                                (self.driver.unmap)(address, bytes);
+                            }
+                        }
+                        (Memory::MappedHost, _) => {}
+                        (Memory::Peer, _) => {}
+                    }
                 }
             }
             #[cfg(unix)]
@@ -3043,6 +3165,7 @@ impl Drop for NativeResources {
 
 unsafe fn apply_context_settings(
     driver: &Driver,
+    device: i32,
     context: Handle,
     settings: &format::Context,
 ) -> Result<()> {
@@ -3051,12 +3174,7 @@ unsafe fn apply_context_settings(
         let had_previous = (driver.context_get)(&mut previous) == 0;
         driver.check("cuCtxSetCurrent", (driver.context_set)(context))?;
         let configured = (|| -> Result<()> {
-            for [limit, value] in &settings.limits {
-                driver.check(
-                    "cuCtxSetLimit",
-                    (driver.context_limit)(*limit as i32, *value),
-                )?;
-            }
+            apply_driver_context_limits(driver, device, &settings.limits, None)?;
             driver.check(
                 "cuCtxSetCacheConfig",
                 (driver.context_cache)(settings.cache),
@@ -7187,5 +7305,82 @@ mod startup_overlap_tests {
         assert!(!pending.chunks.is_empty());
         // Release the retry mapping via the same owning guard.
         drop(MappedHostGuard { outcome: mapped });
+    }
+}
+
+#[cfg(test)]
+mod persisting_l2_limit_tests {
+    use super::{
+        PERSISTING_L2_CACHE_LIMIT, apply_context_limits, persisting_l2_limit, stack_limit,
+    };
+
+    #[test]
+    fn recorded_size_is_bounded_by_the_serving_device() {
+        // RTX PRO 6000 Blackwell default, replayed on an RTX 5060 Ti maximum.
+        assert_eq!(persisting_l2_limit(25_165_824, 20_971_520), 20_971_520);
+        assert_eq!(persisting_l2_limit(6_291_456, 20_971_520), 6_291_456);
+        assert_eq!(persisting_l2_limit(25_165_824, 83_886_080), 25_165_824);
+        assert_eq!(persisting_l2_limit(25_165_824, 0), 0);
+    }
+
+    #[test]
+    fn applied_limits_bound_only_the_persisting_l2_size() {
+        // CU_LIMIT_STACK_SIZE is 0; its recorded value passes through unchanged.
+        let recorded = [[0, 4096], [PERSISTING_L2_CACHE_LIMIT, 25_165_824]];
+        let mut requested = Vec::new();
+        apply_context_limits(
+            &recorded,
+            None,
+            || Ok(20_971_520),
+            |limit, value| {
+                requested.push((limit, value));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            requested,
+            [(0, 4096), (PERSISTING_L2_CACHE_LIMIT as i32, 20_971_520)]
+        );
+    }
+
+    #[test]
+    fn the_device_maximum_is_read_only_for_a_recorded_persisting_l2_size() {
+        let mut requested = Vec::new();
+        apply_context_limits(
+            &[[0, 4096]],
+            None,
+            || panic!("no persisting L2 size is recorded"),
+            |limit, value| {
+                requested.push((limit, value));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(requested, [(0, 4096)]);
+    }
+
+    #[test]
+    fn skipped_limit_is_omitted_while_persisting_l2_size_is_still_bounded() {
+        let recorded = [
+            [stack_limit::STACK_LIMIT_ID, 4096],
+            [1, 1_048_576],
+            [PERSISTING_L2_CACHE_LIMIT, 25_165_824],
+        ];
+        let mut requested = Vec::new();
+        apply_context_limits(
+            &recorded,
+            Some(stack_limit::STACK_LIMIT_ID),
+            || Ok(20_971_520),
+            |limit, value| {
+                requested.push((limit, value));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            requested,
+            [(1, 1_048_576), (PERSISTING_L2_CACHE_LIMIT as i32, 20_971_520)]
+        );
     }
 }

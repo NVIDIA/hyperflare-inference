@@ -18,6 +18,8 @@ use std::sync::atomic::AtomicUsize;
 
 #[path = "response_lifecycle_tests.rs"]
 mod response_lifecycle_tests;
+#[path = "responses_websocket_tests.rs"]
+mod responses_websocket_tests;
 
 struct Fixture {
     config: ModelConfig,
@@ -167,6 +169,7 @@ impl Fixture {
             graph.estimated_duration_ns = 1000;
         }
         scheduler.measured_graph_durations(&graphs).unwrap();
+        let (_admin_tx, admin_rx) = mpsc::channel();
         let mut worker = Worker::new(
             &self.config,
             &self.frontend,
@@ -174,6 +177,9 @@ impl Fixture {
             &self.metrics,
             scheduler,
             receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
             4,
         );
         worker.inputs = Some(
@@ -216,6 +222,7 @@ impl Fixture {
             ignore_eos: false,
             grammar: None,
             grammar_reasoning: None,
+            tml_guard: None,
         }
     }
 
@@ -257,6 +264,7 @@ impl Fixture {
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
+                one_shot_mask: None,
             },
             Generation {
                 events: receiver,
@@ -1905,6 +1913,7 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
         sender.send(vec![incoming]).unwrap();
         generations.push(generation);
     }
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         &fixture.config,
         &fixture.frontend,
@@ -1912,6 +1921,9 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
         &fixture.metrics,
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -2063,6 +2075,8 @@ struct FakeStore {
     hit: Option<flare_selene::HostHit>,
     pool_hit: Option<flare_selene::HostHit>,
     reject_fetch: bool,
+    max_inbound: Option<usize>,
+    lookup_calls: usize,
     store_outcomes: VecDeque<flare_selene::StoreOutcome>,
     progress: u64,
     inbound_in_flight: usize,
@@ -2113,6 +2127,8 @@ impl FakeStore {
             pool_hit: None,
             copies: Default::default(),
             reject_fetch: false,
+            max_inbound: None,
+            lookup_calls: 0,
             store_outcomes: VecDeque::new(),
             progress: 0,
             inbound_in_flight: 0,
@@ -2242,6 +2258,7 @@ impl flare_selene::HostStore for FakeStore {
         resident: u64,
         before: u64,
     ) -> Option<flare_selene::HostHit> {
+        self.lookup_calls += 1;
         self.hit.clone().filter(|hit| {
             history.key_at(hit.consumed_tokens) == Some(hit.key)
                 && hit.consumed_tokens > resident
@@ -2268,12 +2285,19 @@ impl flare_selene::HostStore for FakeStore {
             .as_ref()
             .is_none_or(|ready| ready.contains(&checkpoint.id))
     }
+    fn can_fetch(&self, _hit: &flare_selene::HostHit) -> bool {
+        self.max_inbound
+            .is_none_or(|limit| self.inbound_in_flight < limit)
+    }
+    fn inbound_in_flight(&self) -> usize {
+        self.inbound_in_flight
+    }
     fn fetch(
         &mut self,
         hit: flare_selene::HostHit,
         ticket: flare_selene::InboundTicket,
     ) -> flare_selene::Result<()> {
-        if self.reject_fetch {
+        if self.reject_fetch || !self.can_fetch(&hit) {
             return Err("fetch rejected".into());
         }
         self.fetched.push((hit, ticket));
@@ -2718,6 +2742,7 @@ fn completion_reuse_follows_copy_settlement_and_precedes_store_submission() {
     struct OrderStore(MemoryStore, mpsc::Sender<(&'static str, PrefixKey)>);
     impl HostStore for OrderStore {
         fn lookup(&mut self, h: &dyn History, r: u64, b: u64) -> Option<HostHit> { self.0.lookup(h, r, b) }
+        fn can_fetch(&self, h: &HostHit) -> bool { self.0.can_fetch(h) }
         fn fetch(&mut self, h: HostHit, t: InboundTicket) -> StoreResult<()> { self.0.fetch(h, t) }
         fn stats(&self) -> StoreStats { self.0.stats() }
         fn close(&mut self) -> StoreResult<()> { self.0.close() }
@@ -2933,6 +2958,270 @@ fn host_restore_wait_expires_without_a_resource_change() {
         Some(crate::offload::LookupOutcome::CapacityRejected)
     ));
     assert!(fake_store(&mut worker).fetched.is_empty());
+}
+
+#[test]
+fn host_restore_waits_for_free_inbound_slot_and_restores() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (first, _g0, hit0) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let (second, _g1, hit1) = incoming_with_hit(&fixture, vec![1; 70], 4, 70);
+    let (unrelated, _g2) = fixture.incoming(vec![2; 70], 4);
+    let mut store = FakeStore::new(Some(hit0.clone()));
+    store.max_inbound = Some(1);
+    worker.attach_store(Some(Box::new(store)));
+
+    // First request fills the single inbound restore slot.
+    sender.send(vec![first]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    fake_store(&mut worker).inbound_in_flight = 1;
+    fake_store(&mut worker).hit = Some(hit1.clone());
+
+    // Second request sees the busy store, defers without blocking unrelated work,
+    // and does not consume a lookup count or scheduler slot while waiting.
+    sender.send(vec![second, unrelated]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].restore_wait.started.is_some());
+    assert!(worker.pending[0].restore_wait.retry_at.is_some());
+    // Lookup count reflects `first` (Admitted) + `unrelated` (NoMatch), not the deferred `second`.
+    assert_eq!(worker.scheduler.stats().host_lookups, 2);
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    assert!(worker.active.iter().flatten().any(|a| a.incoming.prompt.tokens == vec![2; 70]));
+
+    // Completing the first inbound restore frees the slot and wakes the waiting request.
+    {
+        let store = fake_store(&mut worker);
+        store.inbound_in_flight = 0;
+        store.events.push_back(flare_selene::StoreEvent::Fetched {
+            key: hit0.key,
+            result: Ok(hit0.bytes),
+        });
+    }
+    worker.service_store().unwrap();
+    assert!(worker.pending[0].blocked.is_none());
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 2);
+    assert_eq!(fake_store(&mut worker).fetched[1].0.key, hit1.key);
+    assert_eq!(worker.scheduler.stats().host_lookups, 3);
+    let restored = worker
+        .active
+        .iter()
+        .flatten()
+        .find(|a| a.incoming.prompt.tokens == vec![1; 70])
+        .unwrap();
+    assert_eq!(
+        worker.scheduler.request(restored.request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+    assert!(matches!(
+        restored.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::Admitted)
+    ));
+}
+
+#[test]
+fn host_restore_inbound_slot_wait_expires_to_enqueue_rejected() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let mut store = FakeStore::new(Some(hit));
+    store.max_inbound = Some(1);
+    store.inbound_in_flight = 1;
+    worker.attach_store(Some(Box::new(store)));
+    sender.send(vec![incoming]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.scheduler.stats().host_lookups, 0);
+
+    let expired = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    worker.pending[0].restore_wait.started = Some(expired);
+    worker.pending[0].restore_wait.retry_at = Some(expired);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    let active = worker.active[0].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active.request).unwrap().phase,
+        RequestPhase::Initialize
+    );
+    assert!(matches!(
+        active.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::EnqueueRejected)
+    ));
+    assert_eq!(worker.scheduler.stats().host_lookups, 1);
+    assert!(fake_store(&mut worker).fetched.is_empty());
+}
+
+#[test]
+fn host_restore_does_not_wait_when_store_is_busy_with_zero_in_flight() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let mut store = FakeStore::new(Some(hit));
+    store.max_inbound = Some(0);
+    store.inbound_in_flight = 0;
+    worker.attach_store(Some(Box::new(store)));
+    sender.send(vec![incoming]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    let active = worker.active[0].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active.request).unwrap().phase,
+        RequestPhase::Initialize
+    );
+    assert!(matches!(
+        active.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::EnqueueRejected)
+    ));
+}
+
+#[test]
+fn host_restore_same_key_waiter_attaches_when_inbound_slots_full() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (first, _g0, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let (second, _g1) = fixture.incoming(vec![0; 70], 4);
+    let mut store = FakeStore::new(Some(hit));
+    store.max_inbound = Some(1);
+    worker.attach_store(Some(Box::new(store)));
+    sender.send(vec![first]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    fake_store(&mut worker).inbound_in_flight = 1;
+
+    // A second request for the same in-flight prefix attaches to the existing ticket
+    // without needing another inbound fetch slot.
+    sender.send(vec![second]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let waiter = worker.active[1].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(waiter.request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+    assert!(matches!(
+        waiter.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::Admitted)
+    ));
+}
+
+#[test]
+fn host_restore_store_inbound_waiter_stays_blocked_across_gpu_steps_and_stores() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (first, _g0, hit0) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let (waiter, _g1, hit1) = incoming_with_hit(&fixture, vec![1; 70], 4, 70);
+    let (runner, _g2) = fixture.incoming(vec![2; 70], 4);
+    let mut store = FakeStore::new(Some(hit0.clone()));
+    store.max_inbound = Some(1);
+    worker.attach_store(Some(Box::new(store)));
+
+    sender.send(vec![first]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    fake_store(&mut worker).inbound_in_flight = 1;
+    fake_store(&mut worker).hit = Some(hit1.clone());
+
+    sender.send(vec![waiter, runner]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::StoreInbound)
+    ));
+    let lookups_after_defer = fake_store(&mut worker).lookup_calls;
+    let cost_samples = || -> u64 {
+        fixture
+            .metrics
+            .render()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("flare_host_cache_missing_tokens_count ")
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .unwrap()
+    };
+    // Only `first` (Admitted) recorded a lookup cost sample; `waiter` deferred and `runner` missed.
+    assert_eq!(cost_samples(), 1);
+
+    // Advance GPU steps on the unrelated running request until it publishes a checkpoint:
+    // `scheduler.completed()` increments must NOT wake or re-probe the store-inbound waiter.
+    let completed_before = worker.scheduler.completed();
+    let mut seq = 0u64;
+    for _ in 0..8 {
+        fake_store(&mut worker)
+            .store_outcomes
+            .push_back(flare_selene::StoreOutcome::Queued);
+        let step = worker.plan().unwrap().0.expect("runner step must plan");
+        seq += 1;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let token = matches!(step.kind, GraphKind::Decode | GraphKind::Resume).then_some(7);
+        let frame = completion(&worker, &step, seq, token);
+        worker.complete(step.kind, frame).unwrap();
+        worker.service_store().unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+        if !fake_store(&mut worker).stored.is_empty() {
+            break;
+        }
+    }
+    assert!(worker.scheduler.completed() > completed_before);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::StoreInbound)
+    ));
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_after_defer);
+    assert_eq!(cost_samples(), 1);
+
+    // An unrelated StoreEvent::Stored unpin for a real copy-out checkpoint must NOT wake
+    // the store-inbound waiter.
+    let stored = fake_store(&mut worker)
+        .stored
+        .pop()
+        .expect("runner must publish a checkpoint for copy-out");
+    fake_store(&mut worker).events.push_back(flare_selene::StoreEvent::Stored {
+        checkpoint: stored.id,
+        key: stored.key,
+        result: Ok(0),
+    });
+    worker.service_store().unwrap();
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::StoreInbound)
+    ));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_after_defer);
+    assert_eq!(cost_samples(), 1);
+
+    // Completing the in-flight fetch wakes the store-inbound waiter, restores it, and records
+    // its host_lookup_cost sample exactly once.
+    {
+        let store = fake_store(&mut worker);
+        store.inbound_in_flight = 0;
+        store.events.push_back(flare_selene::StoreEvent::Fetched {
+            key: hit0.key,
+            result: Ok(hit0.bytes),
+        });
+    }
+    worker.service_store().unwrap();
+    assert!(worker.pending[0].blocked.is_none());
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 2);
+    assert_eq!(fake_store(&mut worker).fetched[1].0.key, hit1.key);
+    assert_eq!(cost_samples(), 2);
 }
 
 #[test]
@@ -3497,12 +3786,12 @@ fn a_first_pool_lookup_starts_while_blocked_and_retries_when_selected() {
     let (mut incoming, _generation) = fixture.incoming(vec![0; 70], 4);
     incoming.prompt_score_end = 70;
     let stats = worker.scheduler.stats();
-    incoming.blocked = Some((
+    incoming.blocked = Some(AdmissionBlock::Capacity((
         worker.scheduler.completed(),
         stats.free_pages,
         stats.free_snapshots,
         stats.free_slots,
-    ));
+    )));
     worker.enqueue(vec![incoming]);
     assert!(fake_store(&mut worker).begun.is_empty());
     worker.pending[0].prompt_scored = 70;
@@ -3718,7 +4007,7 @@ fn late_pool_replies_retry_all_capacity_blocked_requests() {
         stats.free_slots,
     );
     for incoming in &worker.pending {
-        assert_eq!(incoming.blocked, Some(resources));
+        assert_eq!(incoming.blocked, Some(AdmissionBlock::Capacity(resources)));
         incoming
             .pool_lookup
             .as_ref()
@@ -4040,11 +4329,16 @@ fn group_runtime(
     capacity: usize,
 ) -> (ModelRuntime, mpsc::Receiver<Vec<Incoming>>) {
     let (sender, receiver) = mpsc::sync_channel(2);
+    let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
     (
         ModelRuntime {
             sender,
+            admin_tx,
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
+            sleep_controller: Arc::new(Mutex::new(None)),
+            sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            sleep_transitioning: Arc::new(AtomicBool::new(false)),
             config: Arc::new(fixture.config.clone()),
             event_capacity: 16,
             capacity: Arc::new(tokio::sync::Semaphore::new(capacity)),
@@ -4561,10 +4855,15 @@ fn http_state_for(
         &[],
     )
     .unwrap();
+    let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
     let model = Arc::new(ModelRuntime {
         sender,
+        admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller: Arc::new(Mutex::new(None)),
+        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
@@ -4588,6 +4887,7 @@ fn http_state_for(
         grammar: Arc::new(grammar),
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -4601,6 +4901,8 @@ fn http_state_for(
         started: std::time::Instant::now(),
         generated: Default::default(),
         accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
     })
 }
 
@@ -6629,6 +6931,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
     scheduler
         .measured_graph_durations(&manifest.graphs)
         .unwrap();
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         &fixture.config,
         &fixture.frontend,
@@ -6636,6 +6939,9 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         &fixture.metrics,
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -9860,6 +10166,10 @@ async fn http_preparation_failures_preserve_typed_error_codes_and_protocol_envel
             json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}]}),
         ),
         (
+            "/v1/responses",
+            json!({"input": [{"type": "agent_message", "author": "/root", "recipient": "/root/worker", "content": [{"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"}, {"type": "encrypted_content", "encrypted_content": "opaque"}]}]}),
+        ),
+        (
             "/v1/messages",
             json!({"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]}], "max_tokens": 4}),
         ),
@@ -10093,6 +10403,7 @@ fn host_restore_cold_fallback_works_when_prefill_costs_are_unmeasured() {
         crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
     )
     .unwrap();
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         &fixture.config,
         &fixture.frontend,
@@ -10100,6 +10411,9 @@ fn host_restore_cold_fallback_works_when_prefill_costs_are_unmeasured() {
         &fixture.metrics,
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     assert_eq!(
@@ -11119,6 +11433,7 @@ fn worker_for_http_state<'a>(
         graph.estimated_duration_ns = 1000;
     }
     scheduler.measured_graph_durations(&graphs).unwrap();
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         config,
         &state.frontend,
@@ -11126,6 +11441,9 @@ fn worker_for_http_state<'a>(
         state.model.metrics(),
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(config, &manifest).unwrap());
@@ -12568,4 +12886,2032 @@ fn grammar_constrained_request_honors_string_stops_and_flushes_on_eos() {
         finished2,
         Some((3, "stop", crate::output::Termination::Eos, None))
     );
+}
+
+const TML_TEST_SPECIALS: &[&str] = &[
+    "<eos>",
+    "<|message_model|>",
+    "<|message_user|>",
+    "<|message_system|>",
+    "<|message_tool|>",
+    "<|content_text|>",
+    "<|content_thinking|>",
+    "<|content_invoke_tool_json|>",
+    "<|content_invoke_tool_text|>",
+    "<|content_tool_error|>",
+    "<|content_xml|>",
+    "<|content_image|>",
+    "<|end_message|>",
+    "<|content_model_end_sampling|>",
+    "<|begin_of_text|>",
+];
+
+struct TmlTestIds {
+    eos: u32,
+    model: u32,
+    text: u32,
+    think: u32,
+    json_call: u32,
+    end: u32,
+    controls: Vec<(u32, String)>,
+}
+
+fn tml_test_fixture(speculative: bool, bind_grammar_enabled: bool) -> (Fixture, TmlTestIds) {
+    use crate::model::contract::{GraphOperation, InputIndexing, ValueBinding, ValueSource};
+
+    let mut fixture = Fixture::with_template(
+        b"{% mark %}{{ messages[0].content }}",
+        TML_TEST_SPECIALS,
+        &[],
+    );
+    if speculative {
+        fixture.config.speculative_widths = vec![1, 8];
+        fixture.config.speculative_fixed_width = Some(8);
+    }
+    if bind_grammar_enabled {
+        for graph in &mut fixture.config.contract.graphs {
+            if matches!(
+                graph.kind,
+                GraphOperation::Prefill
+                    | GraphOperation::TerminalPrefill
+                    | GraphOperation::ScoredPrefill
+                    | GraphOperation::Decode
+                    | GraphOperation::Speculative
+                    | GraphOperation::Mixed
+                    | GraphOperation::Resume
+            ) {
+                graph.inputs.push(ValueBinding {
+                    buffer: "sampling_grammar_enabled".into(),
+                    source: ValueSource::GrammarEnabled,
+                    indexing: InputIndexing::RequestRow,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: String::new(),
+                });
+            }
+        }
+    }
+    let tok = fixture.frontend.tokenizer();
+    let id = |s: &str| tok.token_to_id(s).unwrap();
+    let controls = TML_TEST_SPECIALS[1..]
+        .iter()
+        .map(|&s| (id(s), s.to_owned()))
+        .collect();
+    let ids = TmlTestIds {
+        eos: id("<eos>"),
+        model: id("<|message_model|>"),
+        text: id("<|content_text|>"),
+        think: id("<|content_thinking|>"),
+        json_call: id("<|content_invoke_tool_json|>"),
+        end: id("<|end_message|>"),
+        controls,
+    };
+    (fixture, ids)
+}
+
+fn advance_eos(worker: &mut Worker<'_>, kind: GraphKind, sequence: u64, eos: u32) {
+    let step = planned(worker, kind, sequence);
+    let mut frame = completion(worker, &step, sequence, Some(eos));
+    frame.records[step.lanes[0].request.slot as usize].status = 2;
+    worker.complete(kind, frame).unwrap();
+}
+
+#[test]
+fn tml_frame_guard_injects_text_and_recovers_from_bash_invoke_burst() {
+    let (fixture, ids) = tml_test_fixture(true, false);
+    let guard = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        false,
+        false,
+    )
+    .unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 24);
+    incoming.prompt.tml_guard = Some(guard);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+
+    // Starts unconstrained (grammar_constrained == false, full speculative width).
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h0 = worker.active[0].as_ref().unwrap().request;
+    let s0 = h0.slot as usize;
+    assert!(!worker.scheduler.request(h0).unwrap().grammar_constrained);
+    assert!(matches!(
+        worker.admissions[s0].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Disabled
+    ));
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    // Frame 1: model attempts THINK in a speculative burst -> caught, TEXT injected!
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
+    assert_eq!(step.lanes[0].tokens, 8);
+    let live = worker.scheduler.request(h0).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        4,
+        s0,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[ids.think, 1, 2],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_eq!(worker.parked.len(), 1);
+    let (parked_in, _) = worker.parked.front().unwrap();
+    assert_eq!(parked_in.prompt.tokens, vec![0, ids.end, ids.model, ids.text]);
+    assert!(parked_in.one_shot_mask.is_none());
+
+    // Readmits unconstrained!
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h1 = worker.active.iter().flatten().next().unwrap().request;
+    let s1 = h1.slot as usize;
+    assert!(!worker.scheduler.request(h1).unwrap().grammar_constrained);
+    assert!(matches!(
+        worker.admissions[s1].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Disabled
+    ));
+
+    advance(&mut worker, GraphKind::Restore, 5, None);
+    advance(&mut worker, GraphKind::Prefill, 6, Some(1));
+    if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 7, None);
+    }
+
+    // Frame 2: preface ends, model emits END, MODEL, then hallucinates 'Bash' (4) + JSON_CALL loop!
+    let step = planned(&mut worker, GraphKind::Speculative, 8);
+    assert_eq!(step.lanes[0].tokens, 8);
+    let live = worker.scheduler.request(h1).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        8,
+        s1,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[ids.end, ids.model, 4, ids.json_call, ids.json_call],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_eq!(worker.parked.len(), 1);
+    let (parked_in, _) = worker.parked.front().unwrap();
+    assert_eq!(
+        parked_in.prompt.tokens,
+        vec![0, ids.end, ids.model, ids.text, 1, ids.end, ids.model, ids.text]
+    );
+    assert!(parked_in.one_shot_mask.is_none());
+
+    // Readmits unconstrained and completes cleanly.
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h2 = worker.active.iter().flatten().next().unwrap().request;
+    let s2 = h2.slot as usize;
+    assert!(!worker.scheduler.request(h2).unwrap().grammar_constrained);
+    advance(&mut worker, GraphKind::Restore, 9, None);
+    advance(&mut worker, GraphKind::Prefill, 10, Some(2));
+    if worker.scheduler.request(h2).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 11, None);
+    }
+    let step = planned(&mut worker, GraphKind::Speculative, 12);
+    let live = worker.scheduler.request(h2).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        12,
+        s2,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[ids.end, ids.eos],
+        true,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    if worker.scheduler.request(h2).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 13, None);
+    }
+    assert!(worker.publish().unwrap());
+
+    let mut tokens = Vec::new();
+    let mut finished = None;
+    while let Ok(event) = generation.events.try_recv() {
+        match event {
+            GenerationEvent::Token(t) => tokens.push(t),
+            GenerationEvent::ObservedToken { .. } => {}
+            GenerationEvent::Finished { generated_tokens, reason, .. } => {
+                finished = Some((generated_tokens, reason))
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(
+        tokens,
+        vec![ids.model, ids.text, 1, ids.end, ids.model, ids.text, 2, ids.end, ids.eos]
+    );
+    assert_eq!(finished, Some((9, "stop")));
+}
+
+#[test]
+fn tml_frame_guard_one_shot_mask_clears_in_place_on_non_speculative_and_bound_speculative_cores() {
+    // 1. Non-speculative core: one-shot mask clears in place without parking.
+    {
+        let (fixture, ids) = tml_test_fixture(false, false);
+        let guard = crate::output::tml::TmlFrameGuard::new(
+            crate::output::tagged::OutputStart::RecipientFrame,
+            &ids.controls,
+            &[ids.eos],
+            fixture.config.contract.vocabulary,
+            false,
+            true,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 16);
+        incoming.prompt.tml_guard = Some(guard);
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        assert!(worker.can_toggle_grammar_in_place);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        // Illegal header token 4 triggers MaskSingleStep({TEXT, THINK}).
+        advance(&mut worker, GraphKind::Decode, 4, Some(4));
+        assert_eq!(worker.parked.len(), 1);
+        assert!(worker.parked.front().unwrap().0.one_shot_mask.is_some());
+
+        // Readmit constrained for 1 token; Prefill emits TEXT and clears in place!
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let h1 = worker.active.iter().flatten().next().unwrap().request;
+        let s1 = h1.slot as usize;
+        assert!(worker.scheduler.request(h1).unwrap().grammar_constrained);
+        assert!(matches!(
+            worker.admissions[s1].as_ref().unwrap().grammar,
+            crate::model::AdmissionGrammar::Masked(_)
+        ));
+        advance(&mut worker, GraphKind::Restore, 5, None);
+        advance(&mut worker, GraphKind::Prefill, 6, Some(ids.text));
+        assert!(worker.parked.is_empty(), "non-speculative core must clear one-shot mask in place");
+        assert!(!worker.scheduler.request(h1).unwrap().grammar_constrained);
+        assert!(matches!(
+            worker.admissions[s1].as_ref().unwrap().grammar,
+            crate::model::AdmissionGrammar::Disabled
+        ));
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, 7, None);
+        }
+        advance(&mut worker, GraphKind::Decode, 8, Some(2));
+        advance(&mut worker, GraphKind::Decode, 9, Some(ids.end));
+        advance_eos(&mut worker, GraphKind::Decode, 10, ids.eos);
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, 11, None);
+        }
+        assert!(worker.publish().unwrap());
+        let mut tokens = Vec::new();
+        while let Ok(event) = generation.events.try_recv() {
+            if let GenerationEvent::Token(t) = event {
+                tokens.push(t);
+            }
+        }
+        assert_eq!(tokens, vec![ids.model, ids.text, 2, ids.end, ids.eos]);
+    }
+
+    // 2. Speculative core binding ValueSource::GrammarEnabled: clears in place and immediately
+    //    resumes full width-8 speculative decode without parking.
+    {
+        let (fixture, ids) = tml_test_fixture(true, true);
+        let guard = crate::output::tml::TmlFrameGuard::new(
+            crate::output::tagged::OutputStart::RecipientFrame,
+            &ids.controls,
+            &[ids.eos],
+            fixture.config.contract.vocabulary,
+            false,
+            true,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 16);
+        incoming.prompt.tml_guard = Some(guard);
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert!(worker.can_toggle_grammar_in_place);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let h0 = worker.active[0].as_ref().unwrap().request;
+        let s0 = h0.slot as usize;
+
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+        let step = planned(&mut worker, GraphKind::Speculative, 4);
+        let live = worker.scheduler.request(h0).unwrap();
+        let frame = speculative_burst_frame(
+            &worker,
+            &step,
+            4,
+            s0,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[4, ids.json_call],
+            false,
+        );
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+        assert_eq!(worker.parked.len(), 1);
+        let mask = worker.parked.front().unwrap().0.one_shot_mask.as_ref().unwrap();
+        assert_eq!(((mask[ids.text as usize / 32] as u32) >> (ids.text % 32)) & 1, 1);
+        assert_eq!(((mask[ids.think as usize / 32] as u32) >> (ids.think % 32)) & 1, 1);
+        assert_eq!(((mask[4 / 32] as u32) >> (4 % 32)) & 1, 0);
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let h1 = worker.active.iter().flatten().next().unwrap().request;
+        let s1 = h1.slot as usize;
+        assert!(worker.scheduler.request(h1).unwrap().grammar_constrained);
+        assert!(matches!(
+            worker.admissions[s1].as_ref().unwrap().grammar,
+            crate::model::AdmissionGrammar::Masked(_)
+        ));
+        advance(&mut worker, GraphKind::Restore, 5, None);
+        advance(&mut worker, GraphKind::Prefill, 6, Some(ids.text));
+        assert!(worker.parked.is_empty(), "bound speculative core must clear one-shot mask in place");
+        assert!(!worker.scheduler.request(h1).unwrap().grammar_constrained);
+        assert!(matches!(
+            worker.admissions[s1].as_ref().unwrap().grammar,
+            crate::model::AdmissionGrammar::Disabled
+        ));
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, 7, None);
+        }
+        let step = planned(&mut worker, GraphKind::Speculative, 8);
+        assert_eq!(step.lanes[0].tokens, 8);
+        let live = worker.scheduler.request(h1).unwrap();
+        let frame = speculative_burst_frame(
+            &worker,
+            &step,
+            8,
+            s1,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[2, ids.end, ids.eos],
+            true,
+        );
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, 9, None);
+        }
+        assert!(worker.publish().unwrap());
+
+        let mut tokens = Vec::new();
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::Token(t) => tokens.push(t),
+                GenerationEvent::ObservedToken { .. } => {}
+                GenerationEvent::Finished { generated_tokens, reason, .. } => {
+                    finished = Some((generated_tokens, reason))
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(tokens, vec![ids.model, ids.text, 2, ids.end, ids.eos]);
+        assert_eq!(finished, Some((5, "stop")));
+    }
+}
+
+#[test]
+fn tml_frame_guard_one_shot_mask_checkpoint_parks_when_in_place_toggle_unavailable() {
+    let (fixture, ids) = tml_test_fixture(true, false);
+    let guard = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        false,
+        true,
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 16);
+    incoming.prompt.tml_guard = Some(guard);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert!(!worker.can_toggle_grammar_in_place);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h0 = worker.active[0].as_ref().unwrap().request;
+    let s0 = h0.slot as usize;
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
+    let live = worker.scheduler.request(h0).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        4,
+        s0,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[4, ids.json_call],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_eq!(worker.parked.len(), 1);
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h1 = worker.active.iter().flatten().next().unwrap().request;
+    let s1 = h1.slot as usize;
+    advance(&mut worker, GraphKind::Restore, 5, None);
+    advance(&mut worker, GraphKind::Prefill, 6, Some(ids.text));
+    // Without ValueSource::GrammarEnabled, decide_grammar_transition chooses CheckpointPark
+    // so KV state is preserved across the terminal snapshot before readmitting unconstrained.
+    assert!(worker.active[s1].as_ref().unwrap().pending_grammar_park.is_some());
+    if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 7, None);
+    }
+    assert!(worker.publish().unwrap());
+    assert_eq!(worker.parked.len(), 1);
+    assert!(worker.parked.front().unwrap().0.one_shot_mask.is_none());
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h2 = worker.active.iter().flatten().next().unwrap().request;
+    let s2 = h2.slot as usize;
+    assert!(!worker.scheduler.request(h2).unwrap().grammar_constrained);
+    assert!(matches!(
+        worker.admissions[s2].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Disabled
+    ));
+    advance(&mut worker, GraphKind::Restore, 8, None);
+    advance(&mut worker, GraphKind::Prefill, 9, Some(2));
+    if worker.scheduler.request(h2).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 10, None);
+    }
+    let step = planned(&mut worker, GraphKind::Speculative, 11);
+    assert_eq!(step.lanes[0].tokens, 8);
+    let live = worker.scheduler.request(h2).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        11,
+        s2,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[ids.end, ids.eos],
+        true,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    if worker.scheduler.request(h2).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 12, None);
+    }
+    assert!(worker.publish().unwrap());
+
+    let mut tokens = Vec::new();
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Token(t) = event {
+            tokens.push(t);
+        }
+    }
+    assert_eq!(tokens, vec![ids.model, ids.text, 2, ids.end, ids.eos]);
+}
+
+#[test]
+fn tml_frame_guard_preemption_coincident_with_one_shot_mask_does_not_crash_worker() {
+    // Under zero-free-page pressure, h0 and h1 both decode with 0 free pages. When h0 crosses
+    // into page 3 on the exact step h1 completes a `one_shot_mask` token (`pending == 0`,
+    // `skipped == 0`, `can_toggle_in_place == true`), `complete_inner` -> `refill_reservations()`
+    // -> `preempt_newest()` transitions h1 to preempted Finishing/Snapshot before Worker::complete
+    // clears the mask. Worker::complete must skip `set_grammar_constrained` rather than failing.
+    let (mut fixture, ids) = tml_test_fixture(false, false);
+    let caps = crate::model::scheduler_capabilities(&fixture.config);
+    let page_tokens = caps.page_tokens;
+    fixture.config.prepared_sequence_tokens = page_tokens * 8;
+    fixture.config.limits.max_sequence_tokens = page_tokens * 8;
+    fixture.config.limits.pages = 4;
+
+    let guard = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        false,
+        true,
+    )
+    .unwrap();
+    let mut mask = vec![0i32; fixture.config.contract.vocabulary.div_ceil(32)];
+    mask[ids.text as usize / 32] |= (1u32 << (ids.text % 32)) as i32;
+    mask[ids.think as usize / 32] |= (1u32 << (ids.think % 32)) as i32;
+
+    let (sender, receiver) = mpsc::channel();
+    let (older, _older_gen) = fixture.incoming(vec![0; page_tokens], (page_tokens * 2) as u32);
+    let (mut newer, mut newer_gen) = fixture.incoming(vec![1; page_tokens], (page_tokens * 2) as u32);
+    newer.prompt.tml_guard = Some(guard);
+    sender.send(vec![older, newer]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    assert!(worker.can_toggle_grammar_in_place);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert_eq!(worker.scheduler.free_page_count(), 0);
+    let h0 = worker.active[0].as_ref().unwrap().request;
+    let h1 = worker.active[1].as_ref().unwrap().request;
+
+    // Advance both into Decode (h1 emits MODEL on Prefill -> guard is in ModelHeaderStart).
+    let begin = fixture
+        .frontend
+        .tokenizer()
+        .token_to_id("<|begin_of_text|>")
+        .unwrap();
+    let mut seq = 1u64;
+    for _ in 0..16 {
+        if worker.scheduler.request(h0).unwrap().phase == RequestPhase::Decode
+            && worker.scheduler.request(h1).unwrap().phase == RequestPhase::Decode
+        {
+            break;
+        }
+        let step = worker.plan().unwrap().0.expect("warmup step");
+        let kind = step.kind;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let token = (kind.is_prefill() || kind == GraphKind::Decode).then_some(0);
+        let mut frame = completion(&worker, &step, seq, token);
+        if token.is_some() {
+            for lane in &step.lanes {
+                if lane.request == h1 {
+                    frame.records[h1.slot as usize].token_id = i64::from(if kind.is_prefill() {
+                        ids.model
+                    } else {
+                        begin
+                    });
+                }
+            }
+        }
+        worker.complete(kind, frame).unwrap();
+        seq += 1;
+    }
+    assert_eq!(worker.scheduler.request(h0).unwrap().phase, RequestPhase::Decode);
+    assert_eq!(worker.scheduler.request(h1).unwrap().phase, RequestPhase::Decode);
+
+    // Decode both together until the step where h0 crossing page 2 preempts h1; on that exact
+    // step, arm `one_shot_mask` on h1 so `was_one_shot_mask` coincides with `live.preempted()`.
+    let mut tokens = Vec::new();
+    let mut drain_tokens = |gen_events: &mut Generation| {
+        while let Ok(event) = gen_events.events.try_recv() {
+            if let GenerationEvent::Token(t) = event {
+                tokens.push(t);
+            }
+        }
+    };
+    let mut saw_preempt = false;
+    for _ in 0..page_tokens * 2 {
+        let r0 = worker.scheduler.request(h0).unwrap();
+        let will_preempt = r0.consumed_tokens as usize + 1 + 2 > page_tokens * 2;
+        if will_preempt {
+            worker.scheduler.set_grammar_constrained(h1, true).unwrap();
+            worker.active[h1.slot as usize]
+                .as_mut()
+                .unwrap()
+                .incoming
+                .one_shot_mask = Some(mask.clone());
+            worker.admissions[h1.slot as usize]
+                .as_mut()
+                .unwrap()
+                .set_grammar(crate::model::AdmissionGrammar::Masked(mask.clone()));
+        }
+        let step = worker.plan().unwrap().0.expect("decode step");
+        let kind = step.kind;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let mut frame = completion(&worker, &step, seq, Some(0));
+        for lane in &step.lanes {
+            if lane.request == h1 {
+                frame.records[h1.slot as usize].token_id =
+                    i64::from(if will_preempt { ids.text } else { begin });
+            }
+        }
+        // Must NOT return Err from set_grammar_constrained when h1 is preempted!
+        worker.complete(kind, frame).unwrap();
+        drain_tokens(&mut newer_gen);
+        seq += 1;
+        if worker.scheduler.request(h1).is_ok_and(|r| r.preempted()) {
+            saw_preempt = true;
+            break;
+        }
+    }
+    assert!(saw_preempt, "test setup must preempt h1 on its one-shot masked Prefill token");
+    assert!(
+        worker.active[h1.slot as usize]
+            .as_ref()
+            .unwrap()
+            .pending_grammar_park
+            .is_none(),
+        "preempted one-shot mask request must not schedule a grammar park"
+    );
+
+    if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, seq, None);
+        seq += 1;
+    }
+    assert!(worker.publish().unwrap());
+    assert_eq!(worker.parked.len(), 1);
+    let (parked_h1, _) = worker.parked.front().unwrap();
+    assert!(parked_h1.one_shot_mask.is_none(), "preempted request must readmit unconstrained");
+
+    // Finish h0 so pages free up, then verify h1 readmits unconstrained and completes cleanly.
+    worker.scheduler.cancel(h0).unwrap();
+    worker.clear_active_slot(h0.slot as usize);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h1_resumed = worker.active.iter().flatten().next().unwrap().request;
+    let s1_resumed = h1_resumed.slot as usize;
+    assert!(!worker.scheduler.request(h1_resumed).unwrap().grammar_constrained);
+    assert!(matches!(
+        worker.admissions[s1_resumed].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Disabled
+    ));
+    advance(&mut worker, GraphKind::Restore, seq, None);
+    advance_eos(&mut worker, GraphKind::Prefill, seq + 1, ids.eos);
+    if worker.scheduler.request(h1_resumed).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, seq + 2, None);
+    }
+    assert!(worker.publish().unwrap());
+    drain_tokens(&mut newer_gen);
+    assert_eq!(tokens.first(), Some(&ids.model));
+    assert!(tokens.ends_with(&[ids.text, ids.eos]));
+}
+
+#[test]
+fn tml_frame_guard_allow_tools_recovers_repeated_json_call_in_place() {
+    let (fixture, ids) = tml_test_fixture(false, false);
+    let guard = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        true,
+        true,
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 16);
+    incoming.prompt.tml_guard = Some(guard);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    // Tool name token (1) + JSON_CALL allowed when allow_tools == true.
+    advance(&mut worker, GraphKind::Decode, 4, Some(1));
+    advance(&mut worker, GraphKind::Decode, 5, Some(ids.json_call));
+    assert!(worker.parked.is_empty());
+    // Repeated JSON_CALL inside Body::Call triggers MaskSingleStep banning JSON_CALL.
+    advance(&mut worker, GraphKind::Decode, 6, Some(ids.json_call));
+    assert_eq!(worker.parked.len(), 1);
+    let mask = worker.parked.front().unwrap().0.one_shot_mask.as_ref().unwrap();
+    assert_eq!(((mask[ids.json_call as usize / 32] as u32) >> (ids.json_call % 32)) & 1, 0);
+    assert_eq!(((mask[2 / 32] as u32) >> (2 % 32)) & 1, 1);
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h1 = worker.active.iter().flatten().next().unwrap().request;
+    let s1 = h1.slot as usize;
+    advance(&mut worker, GraphKind::Restore, 7, None);
+    advance(&mut worker, GraphKind::Prefill, 8, Some(2));
+    assert!(worker.parked.is_empty());
+    assert!(!worker.scheduler.request(h1).unwrap().grammar_constrained);
+    assert!(matches!(
+        worker.admissions[s1].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Disabled
+    ));
+    if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 9, None);
+    }
+    advance(&mut worker, GraphKind::Decode, 10, Some(ids.end));
+    advance_eos(&mut worker, GraphKind::Decode, 11, ids.eos);
+    if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 12, None);
+    }
+    assert!(worker.publish().unwrap());
+    let mut tokens = Vec::new();
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Token(t) = event {
+            tokens.push(t);
+        }
+    }
+    assert_eq!(tokens, vec![ids.model, 1, ids.json_call, 2, ids.end, ids.eos]);
+}
+
+#[test]
+fn tml_frame_guard_flushes_text_stops_and_continues_thinking_budget_on_inject() {
+    // 1. Output-limit guard termination must flush buffered TextStops prefix ("b" held for "bc").
+    {
+        let (fixture, ids) = tml_test_fixture(false, false);
+        let guard = crate::output::tml::TmlFrameGuard::new(
+            crate::output::tagged::OutputStart::Content,
+            &ids.controls,
+            &[ids.eos],
+            fixture.config.contract.vocabulary,
+            false,
+            false,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        // max_new_tokens = 4: emit "b" (1), END, MODEL -> 3 emitted (remaining=1), then illegal
+        // THINK triggers InjectToken with remaining == 1 and no reasoning_cut -> OutputLimit flush!
+        let (mut incoming, mut generation) = fixture.incoming(vec![0], 4);
+        incoming.prompt.stop_strings = vec!["bc".to_owned()];
+        incoming.prompt.tml_guard = Some(guard);
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(1)); // "b" held as prefix of "bc"
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        advance(&mut worker, GraphKind::Decode, 4, Some(ids.end));
+        advance(&mut worker, GraphKind::Decode, 5, Some(ids.model));
+        advance(&mut worker, GraphKind::Decode, 6, Some(ids.think));
+
+        let mut pieces = Vec::new();
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::Protocol(chunk) => pieces.extend(chunk),
+                GenerationEvent::Finished { generated_tokens, reason, termination, .. } => {
+                    finished = Some((generated_tokens, reason, termination));
+                }
+                GenerationEvent::ObservedToken { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(
+            pieces.iter().any(|p| matches!(p, crate::output::Piece::Text(t) if t.contains('b'))),
+            "held TextStops prefix 'b' must be flushed on OutputLimit guard termination: {pieces:?}"
+        );
+        assert_eq!(finished, Some((3, "length", crate::output::Termination::OutputLimit)));
+    }
+
+    // 2. Guard Terminate (8 empty frames) also flushes buffered TextStops and emits stop/Eos.
+    {
+        let (fixture, ids) = tml_test_fixture(false, false);
+        let guard = crate::output::tml::TmlFrameGuard::new(
+            crate::output::tagged::OutputStart::Content,
+            &ids.controls,
+            &[ids.eos],
+            fixture.config.contract.vocabulary,
+            false,
+            false,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0], 32);
+        incoming.prompt.stop_strings = vec!["bc".to_owned()];
+        incoming.prompt.tml_guard = Some(guard);
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(1)); // "b" buffered
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        advance(&mut worker, GraphKind::Decode, 4, Some(ids.end)); // closes non-empty body
+        // 8 consecutive empty END frames trigger Terminate.
+        for i in 0..8u64 {
+            advance(&mut worker, GraphKind::Decode, 5 + i, Some(ids.end));
+        }
+
+        let mut pieces = Vec::new();
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::Protocol(chunk) => pieces.extend(chunk),
+                GenerationEvent::Finished { generated_tokens, reason, termination, .. } => {
+                    finished = Some((generated_tokens, reason, termination));
+                }
+                GenerationEvent::ObservedToken { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(
+            pieces.iter().any(|p| matches!(p, crate::output::Piece::Text(t) if t.contains('b'))),
+            "held TextStops prefix 'b' must be flushed on Terminate: {pieces:?}"
+        );
+        assert_eq!(finished, Some((9, "stop", crate::output::Termination::ProtocolStop)));
+    }
+
+    // 3. InjectToken on the final token (remaining == 1) of a thinking_token_budget pass must
+    //    consume reasoning_cut and continue into cut.after answer tokens instead of aborting.
+    {
+        let (fixture, ids) = tml_test_fixture(false, false);
+        let guard = crate::output::tml::TmlFrameGuard::new(
+            crate::output::tagged::OutputStart::RecipientFrame,
+            &ids.controls,
+            &[ids.eos],
+            fixture.config.contract.vocabulary,
+            false,
+            false,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        // Budget pass has max_new_tokens = 2: token 1 is MODEL (remaining=1), token 2 is illegal
+        // THINK -> InjectToken(TEXT) must transition into cut.after = 6 answer tokens!
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 2);
+        incoming.prompt.tml_guard = Some(guard);
+        incoming.prompt.reasoning_cut = Some(ReasoningCut {
+            close: vec![ids.end, ids.model, ids.text],
+            after: 6,
+            output: None,
+        });
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        advance(&mut worker, GraphKind::Decode, 4, Some(ids.think));
+
+        assert_eq!(worker.parked.len(), 1, "must park into cut.after answer budget");
+        let (parked_in, _) = worker.parked.front().unwrap();
+        assert_eq!(parked_in.prompt.tokens, vec![0, ids.end, ids.model, ids.text]);
+        assert_eq!(parked_in.prompt.max_new_tokens, 6);
+        assert!(parked_in.prompt.reasoning_cut.is_none());
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let h1 = worker.active.iter().flatten().next().unwrap().request;
+        advance(&mut worker, GraphKind::Restore, 5, None);
+        advance(&mut worker, GraphKind::Prefill, 6, Some(2));
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, 7, None);
+        }
+        advance(&mut worker, GraphKind::Decode, 8, Some(ids.end));
+        advance_eos(&mut worker, GraphKind::Decode, 9, ids.eos);
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, 10, None);
+        }
+        assert!(worker.publish().unwrap());
+
+        let mut tokens = Vec::new();
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::Token(t) => tokens.push(t),
+                GenerationEvent::Finished { generated_tokens, reason, .. } => {
+                    finished = Some((generated_tokens, reason));
+                }
+                GenerationEvent::ObservedToken { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(tokens, vec![ids.model, ids.text, 2, ids.end, ids.eos]);
+        assert_eq!(finished, Some((5, "stop")));
+    }
+}
+
+#[test]
+fn tml_frame_guard_multi_slot_concurrent_transitions_and_validate_prompt_rejection() {
+    let (fixture, ids) = tml_test_fixture(true, true);
+
+    // validate_prompt must reject combining request grammar with tml_guard.
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let (mut invalid, _) = fixture.incoming(vec![0], 8);
+    invalid.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+    invalid.prompt.tml_guard = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        false,
+        true,
+    );
+    let err = crate::model::admission::validate_prompt(&fixture.config, &invalid.prompt)
+        .err()
+        .expect("grammar + tml_guard must be rejected");
+    assert!(err.to_string().contains("TMLv0 frame guarding"), "{err}");
+
+    // Two slots in the same speculative step: slot 0 triggers InjectToken(TEXT) while slot 1
+    // triggers MaskSingleStep({TEXT, THINK}). Both must park independently and resume cleanly.
+    let guard0 = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        false,
+        false,
+    )
+    .unwrap();
+    let guard1 = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        false,
+        true,
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut req0, mut gen0) = fixture.incoming(vec![0, ids.end], 16);
+    let (mut req1, mut gen1) = fixture.incoming(vec![1, ids.end], 16);
+    req0.prompt.tml_guard = Some(guard0);
+    req1.prompt.tml_guard = Some(guard1);
+    sender.send(vec![req0, req1]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    // Prefer Init/Prefill/Snapshot over Speculative so both slots reach Decode together.
+    let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
+    for graph in &mut graphs {
+        graph.estimated_duration_ns = if matches!(
+            graph.kind,
+            GraphKind::Init | GraphKind::Prefill | GraphKind::Snapshot
+        ) {
+            1_000
+        } else {
+            10_000_000_000
+        };
+    }
+    worker.scheduler.measured_graph_durations(&graphs).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h0 = worker.active[0].as_ref().unwrap().request;
+    let h1 = worker.active[1].as_ref().unwrap().request;
+
+    let begin = fixture
+        .frontend
+        .tokenizer()
+        .token_to_id("<|begin_of_text|>")
+        .unwrap();
+    let mut seq = 1u64;
+    for _ in 0..32 {
+        if worker.scheduler.request(h0).unwrap().phase == RequestPhase::Decode
+            && worker.scheduler.request(h1).unwrap().phase == RequestPhase::Decode
+        {
+            break;
+        }
+        let step = worker.plan().unwrap().0.expect("warmup step");
+        let kind = step.kind;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let token = kind.is_prefill().then_some(ids.model);
+        let frame = if kind == GraphKind::Speculative {
+            let lane = &step.lanes[0];
+            let r = worker.scheduler.request(lane.request).unwrap();
+            speculative_burst_frame(
+                &worker,
+                &step,
+                seq,
+                lane.request.slot as usize,
+                r.consumed_tokens as i64,
+                r.generated_tokens as i64,
+                &[begin],
+                false,
+            )
+        } else {
+            completion(&worker, &step, seq, token)
+        };
+        worker.complete(kind, frame).unwrap();
+        seq += 1;
+    }
+    assert_eq!(worker.scheduler.request(h0).unwrap().phase, RequestPhase::Decode);
+    assert_eq!(worker.scheduler.request(h1).unwrap().phase, RequestPhase::Decode);
+
+    // One speculative step where BOTH slots violate concurrently.
+    let step = planned(&mut worker, GraphKind::Speculative, seq);
+    assert_eq!(step.lanes.len(), 2);
+    let mut frame = completion(&worker, &step, seq, Some(0));
+    for (lane_idx, lane) in step.lanes.iter().enumerate() {
+        let r = worker.scheduler.request(lane.request).unwrap();
+        let burst: &[u32] = if lane.request == h0 {
+            &[ids.think, 2]
+        } else {
+            &[4, ids.json_call]
+        };
+        let count = burst.len() as i64;
+        let rec = &mut frame.records[lane.request.slot as usize];
+        rec.consumed_tokens = r.consumed_tokens as i64 + count;
+        rec.generated_tokens = i64::from(r.generated_tokens) + count;
+        rec.token_id = i64::from(*burst.last().unwrap());
+        rec.status = 1;
+        let mut vec_tokens = vec![-1i64; 16];
+        for (i, &t) in burst.iter().enumerate() {
+            vec_tokens[i] = i64::from(t);
+        }
+        rec.vector = Some(crate::execution::TokenVector {
+            verification_width: step.token_capacity as i64,
+            offered_drafts: step.lanes[lane_idx].tokens as i64 - 1,
+            emitted_count: count,
+            accepted_drafts: (count - 1).max(0),
+            draft_cache_consumed: rec.consumed_tokens - 1,
+            tokens: vec_tokens,
+            ..Default::default()
+        });
+    }
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert!(worker.active.iter().all(Option::is_none));
+    assert_eq!(worker.parked.len(), 2);
+    // Slot 0 injected TEXT (unconstrained); Slot 1 parked with one_shot_mask ({TEXT, THINK}).
+    let p0 = worker
+        .parked
+        .iter()
+        .find(|(inc, _)| inc.prompt.tokens.first() == Some(&0))
+        .unwrap();
+    let p1 = worker
+        .parked
+        .iter()
+        .find(|(inc, _)| inc.prompt.tokens.first() == Some(&1))
+        .unwrap();
+    assert_eq!(p0.0.prompt.tokens.last(), Some(&ids.text));
+    assert!(!p0.0.prompt.tokens.contains(&ids.think));
+    assert!(p0.0.one_shot_mask.is_none());
+    assert!(!p1.0.prompt.tokens.contains(&4));
+    assert!(!p1.0.prompt.tokens.contains(&ids.json_call));
+    assert!(p1.0.one_shot_mask.is_some());
+
+    // Confirm slot 0 emitted injected TEXT without any leaked THINK token, and slot 1 leaked neither 4 nor JSON_CALL.
+    let mut t0 = Vec::new();
+    while let Ok(event) = gen0.events.try_recv() {
+        if let GenerationEvent::Token(t) = event {
+            t0.push(t);
+        }
+    }
+    let mut t1 = Vec::new();
+    while let Ok(event) = gen1.events.try_recv() {
+        if let GenerationEvent::Token(t) = event {
+            t1.push(t);
+        }
+    }
+    assert_eq!(t0.first(), Some(&ids.model));
+    assert_eq!(t0.last(), Some(&ids.text));
+    assert!(!t0.contains(&ids.think));
+    assert_eq!(t1.first(), Some(&ids.model));
+    assert!(!t1.contains(&4));
+    assert!(!t1.contains(&ids.json_call));
+}
+
+#[test]
+fn worker_complete_and_health_fail_active_request_on_faulted_async_transfer() {
+    use crate::async_transfer::{ChannelState, ErrorCode, validate_channel_health};
+    use crate::execution::{AsyncTransferHealth, RankPeers};
+    use std::sync::atomic::AtomicU32;
+
+    let fault = Arc::new(AtomicU32::new(ErrorCode::Ok as u32));
+    let fault_check = fault.clone();
+    let health_hook = AsyncTransferHealth::new(Arc::new(move || {
+        let raw = fault_check.load(Ordering::Acquire);
+        let code = ErrorCode::from_u32(raw).filter(|c| c.is_fatal_transfer_fault());
+        let state = if code.is_some() {
+            ChannelState::Stopped
+        } else {
+            ChannelState::Running
+        };
+        validate_channel_health("experts", 1, state, code)
+    }));
+
+    // Verify collect_async_transfer_health aggregates rank 0 and threaded peer manifests.
+    let mut fixture = Fixture::new();
+    let mut rank0 = crate::model::testing::manifest(&fixture.config);
+    let mut rank1 = rank0.clone();
+    rank0.async_transfers = Some(AsyncTransferHealth::new(Arc::new(|| Ok(()))));
+    rank1.async_transfers = Some(health_hook.clone());
+    let peers = RankPeers::Threads(vec![rank1]);
+    let collected = collect_async_transfer_health(&rank0, Some(&peers));
+    assert_eq!(collected.len(), 2);
+
+    Arc::get_mut(&mut fixture.metrics)
+        .unwrap()
+        .async_transfer_health = collected;
+    assert!(check_async_transfers_health(&fixture.metrics).is_ok());
+
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    let (incoming, mut generation) = fixture.incoming(vec![0, 1], 4);
+    worker.enqueue(vec![incoming]);
+    assert!(matches!(worker.admit().unwrap(), ControlFlow::Continue(true)));
+
+    // Healthy channel allows Init + Prefill completion and emits the first token.
+    let init = planned(&mut worker, GraphKind::Init, 1);
+    let init_frame = completion(&worker, &init, 1, None);
+    worker.complete(GraphKind::Init, init_frame).unwrap();
+
+    let prefill = planned(&mut worker, GraphKind::Prefill, 2);
+    let prefill_frame = completion(&worker, &prefill, 2, Some(2));
+    worker.complete(GraphKind::Prefill, prefill_frame).unwrap();
+    let mut emitted_before_fault = Vec::new();
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Token(token) = event {
+            emitted_before_fault.push(token);
+        }
+    }
+    assert_eq!(emitted_before_fault, vec![2]);
+
+    // Complete the post-prefill Snapshot, then schedule Decode and fault the peer async transfer
+    // channel before the decode completion arrives.
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let decode = planned(&mut worker, GraphKind::Decode, 4);
+    let decode_frame = completion(&worker, &decode, 4, Some(3));
+    fault.store(ErrorCode::IoFailure as u32, Ordering::Release);
+
+    // Health check degrades immediately (driving /health -> 503 and admission rejection).
+    let health_err = check_async_transfers_health(&fixture.metrics)
+        .expect_err("faulted async transfer channel must degrade runtime health");
+    assert!(health_err.to_string().contains("IoFailure"));
+
+    // Worker::complete must reject the completion BEFORE publishing token 3.
+    let err = worker
+        .complete(GraphKind::Decode, decode_frame)
+        .expect_err("Worker::complete must fail when an async transfer channel faulted");
+    assert!(err.to_string().contains("IoFailure"));
+    assert!(
+        generation.events.try_recv().is_err(),
+        "corrupted decode token must not be published after channel fault"
+    );
+
+    // Worker::run teardown fails all active requests with GenerationEvent::Error instead of tokens.
+    worker.fail_all(&err);
+    let terminal = generation
+        .events
+        .try_recv()
+        .expect("failed request must deliver GenerationEvent::Error");
+    assert!(
+        matches!(terminal, GenerationEvent::Error(ref e) if e.to_string().contains("IoFailure")),
+        "expected GenerationEvent::Error with IoFailure, got {terminal:?}"
+    );
+    assert!(
+        generation.events.try_recv().is_err(),
+        "failed request must not emit further events"
+    );
+    let recorded = generation.failure.lock().unwrap().clone();
+    assert!(
+        recorded
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("IoFailure")),
+        "active request must record the async transfer fault: {recorded:?}"
+    );
+    assert!(rank0.check_async_transfers().is_ok());
+}
+
+#[test]
+fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fails_stopped_or_fault()
+{
+    use crate::async_transfer::{
+        ChannelState, ErrorCode, validate_channel_health, validate_channel_health_paused,
+    };
+    use crate::execution::AsyncTransferHealth;
+    use std::sync::atomic::AtomicU32;
+
+    let state = Arc::new(AtomicU32::new(ChannelState::Running as u32));
+    let fault = Arc::new(AtomicU32::new(ErrorCode::Ok as u32));
+    let hook = {
+        let state = state.clone();
+        let fault = fault.clone();
+        AsyncTransferHealth::with_pause_mode(Arc::new(move |allow_paused| {
+            let st = ChannelState::from_u32(state.load(Ordering::Acquire));
+            let code = ErrorCode::from_u32(fault.load(Ordering::Acquire))
+                .filter(|c| c.is_fatal_transfer_fault());
+            if allow_paused {
+                validate_channel_health_paused("experts", 0, st, code)
+            } else {
+                validate_channel_health("experts", 0, st, code)
+            }
+        }))
+    };
+
+    let mut fixture = Fixture::new();
+    Arc::get_mut(&mut fixture.metrics)
+        .unwrap()
+        .async_transfer_health = vec![hook];
+
+    let (sender, _rx) = mpsc::sync_channel(4);
+    let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
+    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let sleep_transitioning = Arc::new(AtomicBool::new(false));
+    let model = ModelRuntime {
+        sender,
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller: Arc::new(Mutex::new(None)),
+        sleep_state: sleep_state.clone(),
+        sleep_transitioning: sleep_transitioning.clone(),
+        config: Arc::new(fixture.config.clone()),
+        event_capacity: 16,
+        capacity: Arc::new(tokio::sync::Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(Some(Shutdown {
+            drained: true,
+            error: None,
+        })),
+        finished: Arc::new((Mutex::new(true), Condvar::new())),
+        metrics: fixture.metrics.clone(),
+        input_store: None,
+    };
+
+    // Running is healthy in both awake and paused checks.
+    assert!(check_async_transfers_health(&fixture.metrics).is_ok());
+    assert!(check_async_transfers_fatal_only(&fixture.metrics).is_ok());
+    assert!(model.healthy());
+
+    // Draining and Idle fail the awake check but stay healthy while sleep_transitioning is set
+    // (before sleep_state.is_sleeping becomes true) and while is_sleeping is true.
+    for paused_state in [ChannelState::Draining, ChannelState::Idle] {
+        state.store(paused_state as u32, Ordering::Release);
+        assert!(check_async_transfers_health(&fixture.metrics).is_err());
+        assert!(check_async_transfers_fatal_only(&fixture.metrics).is_ok());
+        assert!(!model.healthy());
+        {
+            let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
+            assert!(model.healthy());
+            let err = model
+                .generate(Fixture::prompt_for(vec![1], 1, PromptData::default()))
+                .err()
+                .expect("in-process generate must reject synchronously during sleep transitions");
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Unavailable(_))),
+                "{err:?}"
+            );
+        }
+        assert!(!model.healthy());
+        sleep_state.lock().unwrap().is_sleeping = true;
+        assert!(model.healthy());
+        sleep_state.lock().unwrap().is_sleeping = false;
+    }
+
+    // Stopped and FailedDrain fail both checks even during sleep or transition.
+    for terminal_state in [ChannelState::Stopped, ChannelState::FailedDrain] {
+        state.store(terminal_state as u32, Ordering::Release);
+        assert!(check_async_transfers_health(&fixture.metrics).is_err());
+        assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
+        let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
+        assert!(!model.healthy());
+    }
+
+    // A latched fatal error fails both checks even if state reports Idle while sleeping.
+    state.store(ChannelState::Idle as u32, Ordering::Release);
+    fault.store(ErrorCode::IoFailure as u32, Ordering::Release);
+    sleep_state.lock().unwrap().is_sleeping = true;
+    assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
+    assert!(!model.healthy());
+}
+
+#[tokio::test]
+async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drain_rollback() {
+    use super::super::HttpState;
+    use tokio::sync::Semaphore;
+
+    struct MockSleep {
+        status: Mutex<crate::execution::SleepStatus>,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl MockSleep {
+        fn new() -> Self {
+            Self {
+                status: Mutex::new(crate::execution::SleepStatus::default()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl crate::execution::SleepController for MockSleep {
+        fn validate(&self, level: crate::execution::SleepLevel) -> Result<()> {
+            let status = self.status.lock().unwrap();
+            if status.is_sleeping
+                && status.level == Some(2)
+                && level == crate::execution::SleepLevel::Level1
+            {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "cannot transition from sleep level 2 to level 1",
+                ));
+            }
+            Ok(())
+        }
+
+        fn sleep(
+            &self,
+            level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            self.validate(level)?;
+            let mut status = self.status.lock().unwrap();
+            let mut calls = self.calls.lock().unwrap();
+            match level {
+                crate::execution::SleepLevel::Level1 => {
+                    calls.push("sleep_l1");
+                    status.is_sleeping = true;
+                    status.level = Some(1);
+                    status.reclaimed_bytes = 8 << 30;
+                    status.kept_mapped_bytes = 32 << 20;
+                    status.host_backup_bytes = 6 << 30;
+                }
+                crate::execution::SleepLevel::Level2 => {
+                    calls.push("sleep_l2");
+                    status.is_sleeping = true;
+                    status.level = Some(2);
+                    status.reclaimed_bytes = 8 << 30;
+                    status.kept_mapped_bytes = 32 << 20;
+                    status.host_backup_bytes = 0;
+                }
+            }
+            Ok(crate::execution::SleepOutcome {
+                level: status.level.unwrap(),
+                reclaimed_bytes: status.reclaimed_bytes,
+                kept_mapped_bytes: status.kept_mapped_bytes,
+                host_backup_bytes: status.host_backup_bytes,
+            })
+        }
+
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            let mut status = self.status.lock().unwrap();
+            if !status.is_sleeping {
+                return Ok(crate::execution::WakeOutcome { restored_bytes: 0 });
+            }
+            self.calls.lock().unwrap().push("wake");
+            *status = crate::execution::SleepStatus::default();
+            Ok(crate::execution::WakeOutcome {
+                restored_bytes: 8 << 30,
+            })
+        }
+
+        fn status(&self) -> crate::execution::SleepStatus {
+            *self.status.lock().unwrap()
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
+        Arc::new(Mutex::new(None));
+    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let mock_sleep = Arc::new(MockSleep::new());
+    let controller_for_worker: Arc<dyn crate::execution::SleepController> = mock_sleep.clone();
+    let state_for_worker = sleep_state.clone();
+    let worker_handle = std::thread::spawn(move || {
+        while let Ok(command) = admin_rx.recv() {
+            match command {
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport {
+                        evicted_checkpoints: 3,
+                        evicted_pages: 12,
+                        evicted_snapshots: 3,
+                        remaining_checkpoints: 1,
+                    }));
+                }
+                AdminCommand::Sleep {
+                    level,
+                    timeout: _,
+                    reply,
+                } => {
+                    let result = controller_for_worker.sleep(level).map(|outcome| {
+                        let status = controller_for_worker.status();
+                        *state_for_worker.lock().unwrap() = status;
+                        SleepReport {
+                            level: outcome.level,
+                            reclaimed_bytes: outcome.reclaimed_bytes,
+                            kept_mapped_bytes: outcome.kept_mapped_bytes,
+                            host_backup_bytes: outcome.host_backup_bytes,
+                            evicted_checkpoints: 2,
+                            evicted_pages: 8,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+                AdminCommand::Wake(reply) => {
+                    let result = controller_for_worker.wake().map(|outcome| {
+                        let status = controller_for_worker.status();
+                        *state_for_worker.lock().unwrap() = status;
+                        WakeReport {
+                            restored_bytes: outcome.restored_bytes,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state,
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config),
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    model.attach_sleep_controller(mock_sleep.clone());
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        model,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        grammar: Arc::new(grammar),
+        frontend_slots: Arc::new(Semaphore::new(1)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        max_body_bytes: 65536,
+        frontend_capacity: 1,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: Some("secret-admin-key".into()),
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: std::time::Instant::now(),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+    });
+    let app = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let send = move |method: &'static str,
+                     path: &'static str,
+                     auth: Option<&'static str>,
+                     body: &'static str| async move {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+            if let Some(token) = auth {
+                req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+            }
+            if !body.is_empty() {
+                req.push_str("Content-Type: application/json\r\n");
+            }
+            req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_str(payload).unwrap();
+            (status, json)
+        })
+        .await
+        .unwrap()
+    };
+
+    // 1. Admin routes enforce API key authentication while /health remains unauthenticated.
+    let (code, body) = send("GET", "/health", None, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["status"], "ok");
+
+    for (method, uri) in [
+        ("GET", "/v1/sleep"),
+        ("POST", "/v1/sleep"),
+        ("POST", "/v1/wake_up"),
+        ("POST", "/v1/cache/reset"),
+    ] {
+        let (code, _) = send(method, uri, None, "").await;
+        assert_eq!(code, 401, "{method} {uri} must require auth");
+    }
+
+    // 2. GET /v1/sleep reports awake state and POST /v1/cache/reset reports eviction counts.
+    let (code, body) = send("GET", "/v1/sleep", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["is_sleeping"], false);
+    assert!(body.get("sleeping").is_none());
+    assert_eq!(body["host_backup_bytes"], 0);
+    assert!(body["level"].is_null());
+
+    let (code, body) = send("POST", "/v1/cache/reset", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["reset"], true);
+    assert_eq!(body["evicted_checkpoints"], 3);
+    assert_eq!(body["evicted_pages"], 12);
+    assert_eq!(body["remaining_checkpoints"], 1);
+
+    // 3. Active ingress permit causes POST /v1/sleep to time out with 409 and resume admission.
+    let held_permit = state.ingress_slots.clone().try_acquire_owned().unwrap();
+    let (code, body) = send(
+        "POST",
+        "/v1/sleep",
+        Some("secret-admin-key"),
+        r#"{"level":1,"timeout_seconds":1}"#,
+    )
+    .await;
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        *state.accepting.lock().unwrap(),
+        "admission must resume after timeout rollback"
+    );
+    assert!(!state.model.sleep_status().is_sleeping);
+    drop(held_permit);
+
+    // 4. POST /v1/sleep (level 1) succeeds, pauses admission, updates /health, and blocks completions with 503.
+    let (code, body) = send(
+        "POST",
+        "/v1/sleep",
+        Some("secret-admin-key"),
+        r#"{"level":1}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["is_sleeping"], true);
+    assert_eq!(body["level"], 1);
+    assert_eq!(body["reclaimed_bytes"], 8u64 << 30);
+    assert_eq!(body["host_backup_bytes"], 6u64 << 30);
+
+    let (code, body) = send("GET", "/health", None, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["status"], "sleeping");
+    assert_eq!(body["level"], 1);
+
+    let (code, body) = send(
+        "POST",
+        "/v1/completions",
+        Some("secret-admin-key"),
+        r#"{"prompt":"a","max_tokens":1}"#,
+    )
+    .await;
+    assert_eq!(code, 503, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("sleeping"));
+
+    // 5. Downgrade level 1 -> level 2 succeeds; upgrade level 2 -> level 1 returns 400.
+    let (code, body) = send("POST", "/v1/sleep?level=2", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["level"], 2);
+
+    let (code, body) = send(
+        "POST",
+        "/v1/sleep",
+        Some("secret-admin-key"),
+        r#"{"level":1}"#,
+    )
+    .await;
+    assert_eq!(code, 400, "{body}");
+
+    // 6. POST /v1/wake_up restores state and resumes admission; second wake is idempotent.
+    let (code, body) = send("POST", "/v1/wake_up", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["is_sleeping"], false);
+    assert_eq!(body["restored_bytes"], 8u64 << 30);
+    assert!(*state.accepting.lock().unwrap());
+
+    let (code, body) = send("GET", "/health", None, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["status"], "ok");
+
+    let (code, body) = send("POST", "/v1/wake_up", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["is_sleeping"], false);
+    assert_eq!(body["restored_bytes"], 0);
+
+    // 7. Operator pause_admission() must NOT be overridden by POST /v1/wake_up (idempotent or after sleep).
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(false, Ordering::Release);
+    let (code, _) = send("POST", "/v1/wake_up", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200);
+    assert!(
+        !*state.accepting.lock().unwrap(),
+        "idempotent wake_up must preserve explicit operator pause_admission()"
+    );
+    let (code, _) = send("POST", "/v1/sleep", Some("secret-admin-key"), r#"{"level":1}"#).await;
+    assert_eq!(code, 200);
+    let (code, _) = send("POST", "/v1/wake_up", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200);
+    assert!(
+        !*state.accepting.lock().unwrap(),
+        "wake_up after sleep must preserve pre-existing explicit operator pause_admission()"
+    );
+
+    assert_eq!(
+        *mock_sleep.calls.lock().unwrap(),
+        vec!["sleep_l1", "sleep_l2", "wake", "sleep_l1", "wake"]
+    );
+    serving.abort();
+    let _ = serving.await;
+    drop(state);
+    worker_handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
+    use super::super::HttpState;
+    use crate::error::{AdmissionError, Failure};
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+    use tokio::sync::Semaphore;
+
+    struct FaultySleep {
+        status: Mutex<SleepStatus>,
+        next_sleep_error: Mutex<Option<AdmissionError>>,
+        next_wake_error: Mutex<Option<AdmissionError>>,
+    }
+
+    impl SleepController for FaultySleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            if let Some(err) = self.next_sleep_error.lock().unwrap().take() {
+                return Err(Error::Admission(err));
+            }
+            let mut status = self.status.lock().unwrap();
+            status.is_sleeping = true;
+            status.level = Some(level.as_u8());
+            status.reclaimed_bytes = 4 << 30;
+            status.host_backup_bytes = if level == SleepLevel::Level1 { 2 << 30 } else { 0 };
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: status.reclaimed_bytes,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: status.host_backup_bytes,
+            })
+        }
+
+        fn wake(&self) -> Result<WakeOutcome> {
+            if let Some(err) = self.next_wake_error.lock().unwrap().take() {
+                return Err(Error::Admission(err));
+            }
+            *self.status.lock().unwrap() = SleepStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 4 << 30,
+            })
+        }
+
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn SleepController>>>> = Arc::new(Mutex::new(None));
+    let sleep_state = Arc::new(Mutex::new(SleepStatus::default()));
+    let faulty = Arc::new(FaultySleep {
+        status: Mutex::new(SleepStatus::default()),
+        next_sleep_error: Mutex::new(Some(AdmissionError::Conflict(Failure::new(
+            "injected drain timeout",
+        )))),
+        next_wake_error: Mutex::new(Some(AdmissionError::Capacity(Failure::new(
+            "injected wake OOM",
+        )))),
+    });
+    let ctrl_worker: Arc<dyn SleepController> = faulty.clone();
+    let state_worker = sleep_state.clone();
+    let worker_handle = std::thread::spawn(move || {
+        while let Ok(command) = admin_rx.recv() {
+            match command {
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                }
+                AdminCommand::Sleep {
+                    level,
+                    timeout: _,
+                    reply,
+                } => {
+                    let result = ctrl_worker.sleep(level).map(|outcome| {
+                        *state_worker.lock().unwrap() = ctrl_worker.status();
+                        SleepReport {
+                            level: outcome.level,
+                            reclaimed_bytes: outcome.reclaimed_bytes,
+                            kept_mapped_bytes: outcome.kept_mapped_bytes,
+                            host_backup_bytes: outcome.host_backup_bytes,
+                            evicted_checkpoints: 0,
+                            evicted_pages: 0,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+                AdminCommand::Wake(reply) => {
+                    let result = ctrl_worker.wake().map(|outcome| {
+                        *state_worker.lock().unwrap() = ctrl_worker.status();
+                        WakeReport {
+                            restored_bytes: outcome.restored_bytes,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state,
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config),
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    model.attach_sleep_controller(faulty.clone());
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        model,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        grammar: Arc::new(grammar),
+        frontend_slots: Arc::new(Semaphore::new(1)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        max_body_bytes: 65536,
+        frontend_capacity: 1,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: None,
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: std::time::Instant::now(),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+    });
+    let app = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let send = move |method: &'static str, path: &'static str, body: &'static str| async move {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+            if !body.is_empty() {
+                req.push_str("Content-Type: application/json\r\n");
+            }
+            req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_str(payload).unwrap();
+            (status, json)
+        })
+        .await
+        .unwrap()
+    };
+
+    // 1. Worker-side AdmissionError::Conflict (e.g., Selene drain timeout) maps to HTTP 409 and resumes admission.
+    let (code, body) = send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(code, 409, "{body}");
+    assert!(*state.accepting.lock().unwrap());
+    assert!(!state.model.sleep_status().is_sleeping);
+
+    // 2. Worker-side AdmissionError::Capacity (host OOM) maps to HTTP 503 and leaves server healthy and awake.
+    *faulty.next_sleep_error.lock().unwrap() =
+        Some(AdmissionError::Capacity(Failure::new("injected host OOM")));
+    let (code, body) = send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(code, 503, "{body}");
+    assert!(*state.accepting.lock().unwrap());
+    assert!(!state.model.sleep_status().is_sleeping);
+
+    // 3. Subsequent sleep succeeds.
+    let (code, body) = send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(state.model.sleep_status().is_sleeping);
+    assert!(!*state.accepting.lock().unwrap());
+
+    // 4. Worker-side wake OOM (AdmissionError::Capacity) returns HTTP 503 while preserving sleeping state for retry.
+    let (code, body) = send("POST", "/v1/wake_up", "").await;
+    assert_eq!(code, 503, "{body}");
+    assert!(state.model.sleep_status().is_sleeping);
+    assert!(!*state.accepting.lock().unwrap());
+
+    // 5. Retry wake succeeds and resumes admission.
+    let (code, body) = send("POST", "/v1/wake_up", "").await;
+    assert_eq!(code, 200, "{body}");
+    assert!(!state.model.sleep_status().is_sleeping);
+    assert!(*state.accepting.lock().unwrap());
+
+    serving.abort();
+    let _ = serving.await;
+    drop(state);
+    worker_handle.join().unwrap();
+}
+
+#[test]
+fn sleep_step_breaks_on_request_or_admin_channel_disconnect() {
+    let fixture = Fixture::new();
+    let manifest = crate::model::testing::manifest(&fixture.config);
+    let make_worker = |receiver: mpsc::Receiver<Vec<Incoming>>,
+                       admin_rx: mpsc::Receiver<AdminCommand>| {
+        let mut scheduler = RequestScheduler::new(
+            fixture.config.identity,
+            fixture.config.limits,
+            crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+        )
+        .unwrap();
+        let mut graphs = manifest.graphs.clone();
+        for graph in &mut graphs {
+            graph.estimated_duration_ns = 1000;
+        }
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus {
+            is_sleeping: true,
+            level: Some(1),
+            reclaimed_bytes: 1 << 30,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 1 << 30,
+        }));
+        Worker::new(
+            &fixture.config,
+            &fixture.frontend,
+            &fixture.stop,
+            &fixture.metrics,
+            scheduler,
+            receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            sleep_state,
+            4,
+        )
+    };
+
+    // 1. Disconnected request channel rejects buffered stray requests and breaks the sleep loop.
+    let (sender, receiver) = mpsc::channel();
+    let (admin_tx, admin_rx) = mpsc::channel();
+    let (incoming, mut generation) = fixture.incoming(vec![1, 2], 4);
+    sender.send(vec![incoming]).unwrap();
+    drop(sender);
+    let mut worker = make_worker(receiver, admin_rx);
+    let flow = worker
+        .poll_sleep_channels(|_, _| panic!("admin handler must not run after request disconnect"))
+        .unwrap();
+    assert_eq!(flow, ControlFlow::Break(()));
+    let rejected = generation
+        .admission
+        .try_recv()
+        .expect("buffered request must be rejected before exit");
+    assert!(
+        matches!(rejected, Err(Error::Admission(AdmissionError::Unavailable(_)))),
+        "expected Unavailable sleeping rejection, got {rejected:?}"
+    );
+    drop(admin_tx);
+
+    // 2. Disconnected admin channel breaks the sleep loop immediately without spinning.
+    let (sender, receiver) = mpsc::channel();
+    let (admin_tx, admin_rx) = mpsc::channel();
+    drop(admin_tx);
+    let mut worker = make_worker(receiver, admin_rx);
+    let flow = worker
+        .poll_sleep_channels(|_, _| panic!("admin handler must not run on disconnected admin_rx"))
+        .unwrap();
+    assert_eq!(flow, ControlFlow::Break(()));
+    drop(sender);
+
+    // 3. Connected channels with an admin command invoke the handler and keep looping.
+    let (sender, receiver) = mpsc::channel();
+    let (admin_tx, admin_rx) = mpsc::channel();
+    let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+    admin_tx.send(AdminCommand::Wake(reply_tx)).unwrap();
+    let mut worker = make_worker(receiver, admin_rx);
+    let mut handled = false;
+    let flow = worker
+        .poll_sleep_channels(|_, command| {
+            assert!(matches!(command, AdminCommand::Wake(_)));
+            handled = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(handled);
+    assert_eq!(flow, ControlFlow::Continue(()));
+    drop(sender);
+    drop(admin_tx);
+}
+
+#[test]
+fn server_resume_admission_while_sleeping_defers_until_wake() {
+    use super::super::{HttpControl, IngressRejection, Server};
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let state = http_state(sender, None);
+    let server = Server {
+        address: "127.0.0.1:0".parse().unwrap(),
+        model: state.model.clone(),
+        control: Mutex::new(HttpControl {
+            stop: None,
+            thread: None,
+        }),
+        shutdown: Mutex::new(None),
+        dashboard: Mutex::new(None),
+        state: state.clone(),
+        http_alive: Arc::new(AtomicBool::new(true)),
+    };
+
+    // Enter sleeping state with sleep-owned admission pause.
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(true, Ordering::Release);
+    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+        is_sleeping: true,
+        level: Some(1),
+        reclaimed_bytes: 4 << 30,
+        kept_mapped_bytes: 0,
+        host_backup_bytes: 2 << 30,
+    };
+
+    // Cancelled model switch calls pause_admission() then resume_admission() while sleeping.
+    server.pause_admission();
+    server.resume_admission();
+    let sleeping_snap = server.snapshot();
+    assert!(sleeping_snap.healthy);
+    assert!(!sleeping_snap.accepting);
+    assert!(!sleeping_snap.ready);
+    assert!(matches!(
+        super::super::acquire_ingress(&state.accepting, &state.ingress_slots),
+        Err(IngressRejection::Paused)
+    ));
+    assert!(
+        state.sleep_paused_admission.load(Ordering::Acquire),
+        "resume_admission while sleeping must defer admission restore until wake"
+    );
+
+    // Completing wake restores admission because resume_admission requested it.
+    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    super::super::restore_sleep_paused_admission(&state);
+    let awake_snap = server.snapshot();
+    assert!(awake_snap.healthy);
+    assert!(awake_snap.accepting);
+    assert!(awake_snap.ready);
+
+    // Explicitly pausing while sleeping without calling resume_admission stays paused on wake.
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(true, Ordering::Release);
+    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+        is_sleeping: true,
+        level: Some(1),
+        reclaimed_bytes: 4 << 30,
+        kept_mapped_bytes: 0,
+        host_backup_bytes: 2 << 30,
+    };
+    server.pause_admission();
+    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    super::super::restore_sleep_paused_admission(&state);
+    let paused_snap = server.snapshot();
+    assert!(paused_snap.healthy);
+    assert!(!paused_snap.accepting);
+    assert!(!paused_snap.ready);
 }

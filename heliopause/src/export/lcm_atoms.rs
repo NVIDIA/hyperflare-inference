@@ -1618,12 +1618,27 @@ fn unique_dedup_placeholder(
 pub(crate) fn assemble_lcm_deployments(
     request: &LcmAssembleRequest<'_>,
 ) -> Result<LcmAssembleReport> {
-    assemble_lcm_deployments_with_target(request, PACKED_GROUP_TARGET_BYTES)
+    assemble_lcm_deployments_excluding(request, &[])
+}
+
+pub(crate) fn assemble_lcm_deployments_excluding(
+    request: &LcmAssembleRequest<'_>,
+    exclude_deployments: &[(usize, String)],
+) -> Result<LcmAssembleReport> {
+    assemble_lcm_deployments_with_options(request, PACKED_GROUP_TARGET_BYTES, exclude_deployments)
 }
 
 fn assemble_lcm_deployments_with_target(
     request: &LcmAssembleRequest<'_>,
     packed_group_target_bytes: u64,
+) -> Result<LcmAssembleReport> {
+    assemble_lcm_deployments_with_options(request, packed_group_target_bytes, &[])
+}
+
+fn assemble_lcm_deployments_with_options(
+    request: &LcmAssembleRequest<'_>,
+    packed_group_target_bytes: u64,
+    exclude_deployments: &[(usize, String)],
 ) -> Result<LcmAssembleReport> {
     if packed_group_target_bytes == 0 {
         return Err(invalid("packed group target bytes must be positive"));
@@ -1640,8 +1655,9 @@ fn assemble_lcm_deployments_with_target(
         )));
     }
 
+    let mut matched_exclusions: BTreeSet<(usize, String)> = BTreeSet::new();
     let mut sources = Vec::with_capacity(request.sources.len());
-    for source_path in request.sources {
+    for (source_idx, source_path) in request.sources.iter().enumerate() {
         if conversion::form(source_path)? != Some(Form::Directory) {
             return Err(invalid(format!(
                 "LCM assembly source {} must be a directory core",
@@ -1684,6 +1700,13 @@ fn assemble_lcm_deployments_with_target(
                 .deployment()
                 .cloned()
                 .ok_or_else(|| invalid("source core has no prepared deployment"))?;
+            if exclude_deployments
+                .iter()
+                .any(|(idx, id)| *idx == source_idx && id == &body.deployment_id)
+            {
+                matched_exclusions.insert((source_idx, body.deployment_id));
+                continue;
+            }
             catalog.insert_all(&body.payloads)?;
             let mut ranks = verified.ranks().to_vec();
             ranks.sort_by_key(|rank| rank.rank);
@@ -1719,6 +1742,14 @@ fn assemble_lcm_deployments_with_target(
             locations,
             deployments,
         });
+    }
+
+    for (src_idx, dep_id) in exclude_deployments {
+        if !matched_exclusions.contains(&(*src_idx, dep_id.clone())) {
+            return Err(invalid(format!(
+                "excluded deployment ({src_idx}, {dep_id:?}) was not found in source cores"
+            )));
+        }
     }
 
     // Order deployments canonically and verify cross-deployment compatibility.
@@ -1771,6 +1802,11 @@ fn assemble_lcm_deployments_with_target(
                 deployment_id: deployment.body.deployment_id.clone(),
             });
         }
+    }
+    if entries.is_empty() {
+        return Err(invalid(
+            "LCM deployment assembly has no remaining deployments after exclusions",
+        ));
     }
     entries.sort_by(|left, right| {
         (
@@ -5171,5 +5207,110 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn assemble_lcm_deployments_excluding_filters_selected_and_validates_errors() {
+        let scratch = tempfile::tempdir().unwrap();
+        let atom_dir = scratch.path().join("atoms");
+        let (publisher, pub_info) = test_publisher();
+
+        let shared_buf = vec![0x11u8; 64];
+        let views = vec![make_view(
+            "shared.weight",
+            "layer-0",
+            0x1000,
+            64,
+            Some(PartitionSpec::Replicated),
+        )];
+        let alloc = vec![WeightAllocationInput {
+            name: "weights".into(),
+            address: 0x1000,
+            nbytes: shared_buf.len() as u64,
+        }];
+        let retained = BTreeSet::from(["weights"]);
+        let atoms = extract_atoms(&atom_dir, &views, &alloc, &retained, &mut |_, off, dst| {
+            dst.copy_from_slice(&shared_buf[off as usize..off as usize + dst.len()]);
+            Ok(())
+        })
+        .unwrap();
+
+        let tp1_dir = scratch.path().join("child-tp1");
+        let tp2_dir = scratch.path().join("child-tp2");
+        publish_synthetic_lcm_core(
+            &tp1_dir,
+            &atom_dir,
+            &publisher,
+            "sm120-tp1",
+            &[shared_buf.clone()],
+            &[atoms.clone()],
+            b"tp1-state",
+        );
+        publish_synthetic_lcm_core(
+            &tp2_dir,
+            &atom_dir,
+            &publisher,
+            "sm120-tp2",
+            &[shared_buf.clone(), shared_buf.clone()],
+            &[atoms.clone(), atoms],
+            b"tp2-state",
+        );
+
+        let sources = [tp1_dir, tp2_dir];
+
+        // Excluding source 1's TP2 deployment leaves only source 0's TP1 deployment.
+        let filtered_out = scratch.path().join("filtered-out");
+        let report = assemble_lcm_deployments_excluding(
+            &LcmAssembleRequest {
+                sources: &sources,
+                output: &filtered_out,
+                publishers: std::slice::from_ref(&pub_info),
+                accepted: "t",
+                target_accepted: "t",
+                key: publisher.signing_key(),
+                fail_on_divergence: true,
+            },
+            &[(1, "sm120-tp2".to_owned())],
+        )
+        .unwrap();
+        assert_eq!(report.deployments, 1);
+
+        // Unmatched exclusion fails explicitly without writing output.
+        let unmatched_out = scratch.path().join("unmatched-out");
+        let err = assemble_lcm_deployments_excluding(
+            &LcmAssembleRequest {
+                sources: &sources,
+                output: &unmatched_out,
+                publishers: std::slice::from_ref(&pub_info),
+                accepted: "t",
+                target_accepted: "t",
+                key: publisher.signing_key(),
+                fail_on_divergence: true,
+            },
+            &[(0, "missing-dep".to_owned())],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("was not found in source cores"), "{err}");
+        assert!(!unmatched_out.exists());
+
+        // Excluding every deployment fails explicitly without writing output.
+        let empty_out = scratch.path().join("empty-out");
+        let err = assemble_lcm_deployments_excluding(
+            &LcmAssembleRequest {
+                sources: &sources,
+                output: &empty_out,
+                publishers: std::slice::from_ref(&pub_info),
+                accepted: "t",
+                target_accepted: "t",
+                key: publisher.signing_key(),
+                fail_on_divergence: true,
+            },
+            &[(0, "sm120-tp1".to_owned()), (1, "sm120-tp2".to_owned())],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no remaining deployments after exclusions"), "{err}");
+        assert!(!empty_out.exists());
     }
 }

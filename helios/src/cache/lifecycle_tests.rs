@@ -95,6 +95,7 @@ impl Fixture {
                 unready_checkpoints: cache.unready_checkpoints,
                 tail_pages: cache.tail_pages,
                 ready_tail_pages: cache.ready_tail_pages,
+                direct_pinned_checkpoints: cache.direct_pinned_checkpoints,
                 evicted_pages: cache.evicted_pages,
                 evicted_checkpoints: cache.evicted_checkpoints,
             },
@@ -416,6 +417,11 @@ impl Fixture {
         }
         assert_eq!(pages, self.cache.owned_pages);
         assert_eq!(snapshots, self.cache.owned_snapshots);
+        assert_eq!(
+            self.cache.has_pins(),
+            self.cache.nodes.values().any(|node| node.direct_pins != 0),
+            "has_pins drifted from direct_pins"
+        );
     }
 
     fn assert_rejections_transactional(&self) {

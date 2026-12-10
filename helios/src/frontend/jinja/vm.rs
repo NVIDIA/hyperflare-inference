@@ -371,11 +371,17 @@ impl<'a> Vm<'a> {
                             }
                             I::Filter(_) => {
                                 let v = self.pop();
-                                filter(name, v, args, &kwargs, !self.hint_texts.is_empty())?
+                                self.hinted(filter(
+                                    name,
+                                    v,
+                                    args,
+                                    &kwargs,
+                                    !self.hint_texts.is_empty(),
+                                )?)
                             }
                             _ => {
                                 let v = self.pop();
-                                method(name, v, args, &kwargs)?
+                                self.hinted(method(name, v, args, &kwargs)?)
                             }
                         };
                         self.stack.push(result);
