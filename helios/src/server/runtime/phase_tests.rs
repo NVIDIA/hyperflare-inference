@@ -223,7 +223,6 @@ impl Fixture {
             logprobs: false,
             logprob_token_ids: vec![],
             prompt_logprobs: false,
-            tools: false,
             preserve_message_anchor: false,
             ignore_eos: false,
             grammar: None,
@@ -2817,7 +2816,6 @@ fn evict_with_prompt(worker: &mut Worker<'_>, prompt: Vec<u32>) {
         .admit(RequestSpec {
             prompt,
             message_boundaries: vec![],
-            tools: false,
             preserve_message_anchor: false,
             conditioning: vec![],
             max_new_tokens: 1,
@@ -4818,7 +4816,6 @@ fn exercise_text_preemption(
                 prompt: vec![3; page_tokens * 5],
                 max_new_tokens: 1,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
                 message_boundaries: vec![],
                 conditioning: vec![],
@@ -6684,7 +6681,6 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
                     grammar_constrained: false,
                     prompt_logprobs: false,
                     growable_output: true,
-                    tools: false,
                     preserve_message_anchor: false,
                 })
                 .unwrap();
@@ -7437,7 +7433,6 @@ fn unpinned_checkpoint(
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: true,
-        tools: false,
         preserve_message_anchor: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
@@ -7600,7 +7595,6 @@ fn publication_copy_pins_survive_ancestor_compaction() {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: true,
-        tools: false,
         preserve_message_anchor: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
@@ -7775,7 +7769,6 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: true,
-            tools: false,
             preserve_message_anchor: false,
         };
         worker.scheduler.admit(spec).unwrap();
@@ -8465,7 +8458,6 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: true,
-        tools: false,
         preserve_message_anchor: false,
     };
     let running = worker
@@ -11841,7 +11833,6 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
                     prompt: vec![3; page_tokens * 5],
                     max_new_tokens: 1,
                     growable_output: false,
-                    tools: false,
                     preserve_message_anchor: false,
                     message_boundaries: vec![],
                     conditioning: vec![],

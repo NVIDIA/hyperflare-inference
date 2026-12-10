@@ -720,7 +720,6 @@ pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: false,
-        tools: false,
         preserve_message_anchor: false,
     }
 }
@@ -2908,7 +2907,6 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();

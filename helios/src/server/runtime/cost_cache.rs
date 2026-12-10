@@ -7,7 +7,11 @@
 //! Persistent, stale graph duration priors for authenticated single-device and
 //! in-process multi-GPU (local TP) cores.
 
-use crate::{execution::ExecutionManifest, model::ModelConfig, scheduler::RequestScheduler};
+use crate::{
+    execution::ExecutionManifest,
+    model::ModelConfig,
+    scheduler::{RequestScheduler, RetainedGraphCost},
+};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,27 +23,8 @@ use std::{
 };
 
 type CacheResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 const MAX_BYTES: u64 = 1024 * 1024;
-pub(super) const PROFILER_ENV_VARS: [&str; 3] = [
-    "NSYS_PROFILING_SESSION_ID",
-    "CUDA_INJECTION64_PATH",
-    "NVTX_INJECTION64_PATH",
-];
-
-fn profiler_active_in_env<F>(mut get_var: F) -> bool
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    PROFILER_ENV_VARS
-        .iter()
-        .any(|name| get_var(name).is_some_and(|v| !v.trim().is_empty()))
-}
-
-pub(super) fn profiler_active() -> bool {
-    static PROFILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PROFILED.get_or_init(|| profiler_active_in_env(|name| std::env::var(name).ok()))
-}
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Scope {
@@ -60,7 +45,7 @@ struct Scope {
 struct Stored {
     schema: u32,
     scope: Scope,
-    costs: Vec<(String, u64)>,
+    costs: Vec<RetainedGraphCost>,
 }
 
 pub(super) struct Cache {
@@ -152,7 +137,7 @@ impl Cache {
         Ok(Self { path, scope })
     }
 
-    fn read_records(&self) -> CacheResult<Option<Vec<(String, u64)>>> {
+    fn read_records(&self) -> CacheResult<Option<Vec<RetainedGraphCost>>> {
         let file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -177,8 +162,11 @@ impl Cache {
         }
     }
 
-    fn write_records(&self, costs: &[(String, u64)]) -> CacheResult<usize> {
-        let count = costs.iter().filter(|(_, nanos)| *nanos != 0).count();
+    fn write_records(&self, costs: &[RetainedGraphCost]) -> CacheResult<usize> {
+        let count = costs
+            .iter()
+            .filter(|cost| cost.nanos != 0 || cost.spec_deep_nanos.is_some_and(|d| d != 0))
+            .count();
         if count == 0 {
             return Ok(0);
         }
@@ -222,19 +210,8 @@ impl Cache {
         Ok(count)
     }
 
-    fn write_records_if_unprofiled(
-        &self,
-        costs: &[(String, u64)],
-        profiled: bool,
-    ) -> CacheResult<usize> {
-        if profiled {
-            return Ok(0);
-        }
-        self.write_records(costs)
-    }
-
     pub(super) fn save(&self, scheduler: &RequestScheduler) -> CacheResult<usize> {
-        self.write_records_if_unprofiled(&scheduler.retained_graph_costs(), profiler_active())
+        self.write_records(&scheduler.retained_graph_costs())
     }
 
     #[cfg(test)]
@@ -297,17 +274,39 @@ mod tests {
         (directory, cache)
     }
 
+    fn cost(key: &str, nanos: u64) -> RetainedGraphCost {
+        RetainedGraphCost {
+            key: key.into(),
+            nanos,
+            spec_deep_nanos: None,
+            prefill_context_slope_ns: None,
+        }
+    }
+
     #[test]
     fn graph_cost_cache_round_trips_and_replaces_a_complete_file() {
         let (_directory, cache) = fixture();
         assert!(cache.read_records().unwrap().is_none());
-        let first = vec![("Decode:1".into(), 100), ("Decode:2".into(), 0)];
+        let first = vec![cost("Decode:1", 100), cost("Decode:2", 0)];
         assert_eq!(cache.write_records(&first).unwrap(), 1);
         assert_eq!(cache.read_records().unwrap(), Some(first));
-        let second = vec![("Decode:1".into(), 200), ("Decode:2".into(), 300)];
+        let second = vec![
+            RetainedGraphCost {
+                key: "Speculative:4:1:2:0:8".into(),
+                nanos: 200,
+                spec_deep_nanos: Some(350),
+                prefill_context_slope_ns: None,
+            },
+            RetainedGraphCost {
+                key: "Prefill:1:0:4096:0:0".into(),
+                nanos: 300,
+                spec_deep_nanos: None,
+                prefill_context_slope_ns: Some(42.5),
+            },
+        ];
         assert_eq!(cache.write_records(&second).unwrap(), 2);
         assert_eq!(cache.read_records().unwrap(), Some(second.clone()));
-        assert_eq!(cache.write_records(&[("Decode:1".into(), 0)]).unwrap(), 0);
+        assert_eq!(cache.write_records(&[cost("Decode:1", 0)]).unwrap(), 0);
         assert_eq!(cache.read_records().unwrap(), Some(second));
         assert_eq!(
             fs::read_dir(cache.path.parent().unwrap()).unwrap().count(),
@@ -318,7 +317,7 @@ mod tests {
     #[test]
     fn graph_cost_cache_rejects_changed_identity_topology_and_corrupt_or_oversized_records() {
         let (_directory, mut cache) = fixture();
-        let costs = vec![("Decode:1".into(), 100)];
+        let costs = vec![cost("Decode:1", 100)];
         cache.write_records(&costs).unwrap();
         cache.scope.core[0] ^= 1;
         assert!(cache.read_records().unwrap().is_none());
@@ -347,34 +346,12 @@ mod tests {
         assert!(cache.read_records().unwrap().is_none());
         cache.scope.graphs.pop();
         assert_eq!(cache.read_records().unwrap(), Some(costs.clone()));
-        let too_large = vec![("x".repeat(MAX_BYTES as usize), 1)];
+        let too_large = vec![cost(&"x".repeat(MAX_BYTES as usize), 1)];
         assert!(cache.write_records(&too_large).is_err());
         assert_eq!(cache.read_records().unwrap(), Some(costs));
         fs::write(&cache.path, b"{").unwrap();
         assert!(cache.read_records().is_err());
         fs::write(&cache.path, vec![0; MAX_BYTES as usize + 1]).unwrap();
         assert!(cache.read_records().is_err());
-    }
-
-    #[test]
-    fn cost_cache_profiler_auto_skip() {
-        assert!(!profiler_active_in_env(|_| None));
-        assert!(!profiler_active_in_env(|_| Some("   ".into())));
-        for var in PROFILER_ENV_VARS {
-            assert!(
-                profiler_active_in_env(|name| (name == var).then(|| "1".into())),
-                "{var} must trigger profiler auto-skip"
-            );
-        }
-
-        let (_directory, cache) = fixture();
-        let baseline = vec![("Decode:1".into(), 100)];
-        assert_eq!(cache.write_records_if_unprofiled(&baseline, false).unwrap(), 1);
-        assert_eq!(cache.read_records().unwrap(), Some(baseline.clone()));
-
-        // Under profiler, save must auto-skip and leave the clean baseline untouched.
-        let inflated = vec![("Decode:1".into(), 999)];
-        assert_eq!(cache.write_records_if_unprofiled(&inflated, true).unwrap(), 0);
-        assert_eq!(cache.read_records().unwrap(), Some(baseline));
     }
 }

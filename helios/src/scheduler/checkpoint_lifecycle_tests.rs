@@ -1006,7 +1006,6 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -1161,7 +1160,6 @@ fn chained_deferred_prefill_tail_reservations_match_lifecycle_model() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
