@@ -614,10 +614,10 @@ fn commit_gathered_misses_to_error(
     .is_err()
     {
         on_panic();
-        *error
+        error
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some("Engram reader panicked".into());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_or_insert_with(|| "Engram reader panicked".into());
         stop.store(true, Ordering::Release);
     }
 }
@@ -1420,10 +1420,11 @@ fn serve<S: StagingSlot>(
             if !direct_host_used {
                 output.fill(0);
             }
-            *buffers
+            buffers
                 .error()
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_or_insert(error);
             stop.store(true, Ordering::Release);
             false
         }
@@ -1679,11 +1680,11 @@ fn run_multi_lane_worker<S: StagingSlot>(
                             }
                         }
                         for &(lane, frame, _) in &job_meta {
-                            *all_buffers[lane][frame]
+                            all_buffers[lane][frame]
                                 .error()
                                 .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                Some(error.clone());
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .get_or_insert_with(|| error.clone());
                         }
                         stop.store(true, Ordering::Release);
                         warm.clear();
@@ -1706,11 +1707,11 @@ fn run_multi_lane_worker<S: StagingSlot>(
                         warm.clear();
                         let err: Error = "Engram reader panicked".into();
                         for &(lane, frame, _) in &job_meta {
-                            *all_buffers[lane][frame]
+                            all_buffers[lane][frame]
                                 .error()
                                 .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                Some(err.clone());
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .get_or_insert_with(|| err.clone());
                         }
                         stop.store(true, Ordering::Release);
                     }
@@ -1796,10 +1797,11 @@ fn run_multi_lane_worker<S: StagingSlot>(
                         if !direct_host_used {
                             output.fill(0);
                         }
-                        *buffers
+                        buffers
                             .error()
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .get_or_insert(error);
                         stop.store(true, Ordering::Release);
                         warm.clear();
                         false
@@ -4390,6 +4392,129 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn poison_layer_root_cause_error_is_not_clobbered_by_queued_cancelled_job() {
+        let rows = 16usize;
+        let w_row = 32usize;
+        let data = vec![0x5Au8; rows * w_row];
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-poison-preserve-{}-{:?}.bin",
+            std::process::id(),
+            thread::current().id()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes = Planes::single(Plane::single(0, 0, rows * w_row, w_row));
+        let mut reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            true,
+            0,
+            8,
+            Arc::default(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        let mut b0 = vec![0xAAu8; 2 * w_row];
+        let mut b1 = vec![0xBBu8; 2 * w_row];
+        let mut b2 = vec![0xCCu8; 2 * w_row];
+        let mut b3 = vec![0xDDu8; 2 * w_row];
+        let all_buffers = vec![
+            Arc::new([TestStaging::new(&mut b0), TestStaging::new(&mut b1)]),
+            Arc::new([TestStaging::new(&mut b2), TestStaging::new(&mut b3)]),
+        ];
+        let targets = HostTargets::new(2, false);
+        let stop = AtomicBool::new(false);
+
+        // Simulate `poison_layer` latching a root-cause disk-reader error and setting `stop`.
+        poison_layer(&all_buffers, &stop, "disk reader poisoned: EIO".into());
+
+        // Drain queued jobs through `run_multi_lane_worker`: every job hits `stop == true`
+        // ("n-gram request cancelled"), must signal completion, and must preserve the root error.
+        let (tx, rx) = mpsc::sync_channel::<Job>(4);
+        tx.send(Job {
+            lane: 0,
+            frame: 0,
+            generation: 1,
+            sequence: 1,
+            requests: Requests::Host(vec![1, 2]),
+        })
+        .unwrap();
+        tx.send(Job {
+            lane: 1,
+            frame: 1,
+            generation: 2,
+            sequence: 2,
+            requests: Requests::Host(vec![3, 4]),
+        })
+        .unwrap();
+        drop(tx);
+        run_multi_lane_worker(
+            &mut reader,
+            &planes,
+            &all_buffers,
+            &targets,
+            2,
+            8,
+            8,
+            0,
+            w_row,
+            &stop,
+            &rx,
+        );
+        assert_eq!(all_buffers[0][0].ready.load(Ordering::Acquire), 1);
+        assert_eq!(all_buffers[1][1].ready.load(Ordering::Acquire), 2);
+        for (lane, frame) in [(0, 0), (1, 1)] {
+            let err = all_buffers[lane][frame]
+                .error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let msg = err.as_ref().expect("root error must remain set").to_string();
+            assert!(
+                msg.contains("disk reader poisoned: EIO"),
+                "root error was clobbered: {msg}"
+            );
+        }
+
+        // Same check through `run_per_rank_worker` (`serve`).
+        let (tx2, rx2) = mpsc::sync_channel::<Job>(2);
+        tx2.send(Job {
+            lane: 0,
+            frame: 1,
+            generation: 3,
+            sequence: 3,
+            requests: Requests::Host(vec![0, 1]),
+        })
+        .unwrap();
+        drop(tx2);
+        run_per_rank_worker(
+            &mut reader,
+            &planes,
+            all_buffers[0].as_ref(),
+            &targets,
+            w_row,
+            8,
+            &stop,
+            &rx2,
+        );
+        assert_eq!(all_buffers[0][1].ready.load(Ordering::Acquire), 3);
+        let msg = all_buffers[0][1]
+            .error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("root error must remain set")
+            .to_string();
+        assert!(
+            msg.contains("disk reader poisoned: EIO"),
+            "root error was clobbered in serve(): {msg}"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

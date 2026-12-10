@@ -29,8 +29,7 @@ const BLOCK: usize = 4096;
 const CHUNK: usize = 64 << 10;
 const DEPTH: usize = 128;
 const LOAD_CHUNK: usize = 8 << 20;
-const LOAD_READERS: usize = 16;
-pub(crate) const MAX_LOAD_READERS: usize = LOAD_READERS;
+pub(crate) const MAX_LOAD_READERS: usize = 16;
 /// Upper bound on preallocated uncached coalesced disk gather scratch bytes per table.
 const DISK_BATCH_SCRATCH_MAX_BYTES: usize = 8 << 20;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
@@ -292,9 +291,9 @@ pub(crate) struct Resident {
     storage: ResidentMapping,
     #[cfg(windows)]
     storage: Aligned,
-    /// The sealed memfd behind a shareable plane; `None` for a process-private plane.
+    /// The sealed memfd backing this shareable resident plane.
     #[cfg(unix)]
-    file: Option<File>,
+    file: File,
     skip: usize,
     nbytes: usize,
 }
@@ -468,7 +467,7 @@ impl Resident {
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
-        let readers = readers.clamp(1, LOAD_READERS);
+        let readers = readers.clamp(1, MAX_LOAD_READERS);
         let fill = |address: usize, extent: usize, required: usize| -> Result<()> {
             if let [seg] = plane.segments.as_slice() {
                 Self::read_single_segment(
@@ -510,7 +509,7 @@ impl Resident {
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        let readers = readers.clamp(1, LOAD_READERS);
+        let readers = readers.clamp(1, MAX_LOAD_READERS);
         let mut destination = 0usize;
         for seg in &plane.segments {
             let end = destination
@@ -639,7 +638,7 @@ impl Resident {
                 address,
                 extent,
                 required,
-                LOAD_READERS,
+                MAX_LOAD_READERS,
                 None,
                 None,
                 None,
@@ -664,7 +663,7 @@ impl Resident {
         let skip = (seg_offset % BLOCK as u64) as usize;
         let offset = seg_offset - skip as u64;
         let worker_count = readers
-            .clamp(1, LOAD_READERS)
+            .clamp(1, MAX_LOAD_READERS)
             .min(extent.div_ceil(LOAD_CHUNK))
             .max(1);
         let run_worker = |reader: usize| -> Result<()> {
@@ -841,7 +840,7 @@ impl Resident {
             seal_resident_seals(&backing, RESIDENT_FUTURE_SEALS)?;
             Ok(Self {
                 storage,
-                file: Some(backing),
+                file: backing,
                 skip,
                 nbytes: plane.nbytes,
             })
@@ -880,15 +879,15 @@ impl Resident {
         }
         Ok(Self {
             storage: ResidentMapping::new(&file, extent, false, ThpAdvice::Default)?,
-            file: Some(file),
+            file,
             skip,
             nbytes: plane.nbytes,
         })
     }
 
     #[cfg(unix)]
-    pub(super) fn descriptor(&self) -> Option<i32> {
-        self.file.as_ref().map(AsRawFd::as_raw_fd)
+    pub(super) fn descriptor(&self) -> i32 {
+        self.file.as_raw_fd()
     }
 
     fn bytes(&self) -> &[u8] {
@@ -1395,6 +1394,7 @@ impl DiskReader {
                             std::thread::Builder::new()
                                 .name(format!("flare-table-io-{}", index + 1))
                                 .spawn_scoped(scope, move || {
+                                    crate::os::unpin_current_thread();
                                     lane.gather(reads, fragments, output, stats)
                                 })
                                 .map_err(|e| format!("start embedding read worker: {e}"))?,
@@ -1540,6 +1540,7 @@ fn copy_cached_hits(
         let first = parts.next().unwrap_or(&[]);
         for part in parts {
             scope.spawn(move || {
+                crate::os::unpin_current_thread();
                 copy_cached_hits_slice(part, requests, output_base, scale_base, weights, scales);
             });
         }
@@ -2274,8 +2275,14 @@ impl GatherPool {
         let local_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             copy_rows(data, row_bytes, &ids[..end0], &mut output[..end0 * row_bytes]);
         }));
+        let mut spins = 0u32;
         while self.shared.remaining.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
+            if spins < 4096 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
         }
         if let Err(payload) = local_res {
             std::panic::resume_unwind(payload);
@@ -2345,8 +2352,14 @@ impl GatherPool {
                 &mut out_scales[..end0 * scale_row_bytes],
             );
         }));
+        let mut spins = 0u32;
         while self.shared.remaining.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
+            if spins < 4096 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
         }
         if let Err(payload) = local_res {
             std::panic::resume_unwind(payload);
@@ -2700,7 +2713,7 @@ impl Reader {
             resident_scales,
             DEPTH,
             ThpAdvice::Default,
-            LOAD_READERS,
+            MAX_LOAD_READERS,
             None,
             None,
             None,
@@ -2732,7 +2745,7 @@ impl Reader {
             resident_scales,
             total_depth,
             ThpAdvice::Default,
-            LOAD_READERS,
+            MAX_LOAD_READERS,
             None,
             None,
             None,
@@ -2804,7 +2817,7 @@ impl Reader {
         {
             return Err("embedding plane references an unknown file".into());
         }
-        let load_readers = load_readers.clamp(1, LOAD_READERS);
+        let load_readers = load_readers.clamp(1, MAX_LOAD_READERS);
         let data = if resident {
             if let Some(scale_plane) = &planes.scales {
                 // Load weights and scales planes concurrently while respecting the shared
@@ -3537,7 +3550,7 @@ mod tests {
         let shared = (
             Arc::new(
                 Resident::from_shared(
-                    original.0.file.as_ref().unwrap().try_clone().unwrap(),
+                    original.0.file.try_clone().unwrap(),
                     &planes.weights,
                 )
                 .unwrap(),
@@ -3549,8 +3562,6 @@ mod tests {
                         .as_ref()
                         .unwrap()
                         .file
-                        .as_ref()
-                        .unwrap()
                         .try_clone()
                         .unwrap(),
                     planes.scales.as_ref().unwrap(),
@@ -3602,9 +3613,9 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let plane = Plane::single(0, 97, 8192, 128);
         let original = Resident::load(&open_file(&path).unwrap(), &plane).unwrap();
-        let original_file = original.file.as_ref().unwrap();
+        let original_file = &original.file;
         let peer = Resident::from_shared(original_file.try_clone().unwrap(), &plane).unwrap();
-        let peer_file = peer.file.as_ref().unwrap();
+        let peer_file = &peer.file;
         use std::os::unix::fs::MetadataExt;
         assert_eq!(
             original_file.metadata().unwrap().ino(),
@@ -3615,7 +3626,7 @@ mod tests {
         assert_eq!(
             unsafe {
                 libc::pwrite(
-                    original.descriptor().unwrap(),
+                    original.descriptor(),
                     (&value as *const u8).cast(),
                     1,
                     97,
@@ -4279,7 +4290,7 @@ mod tests {
         let file = unsealed_resident_file();
         let plane = Plane::single(0, 0, BLOCK, 64);
         let resident = Resident::load(&file, &plane).unwrap();
-        let fd = resident.file.as_ref().unwrap().as_raw_fd();
+        let fd = resident.file.as_raw_fd();
         let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
         assert_eq!(seals & RESIDENT_FUTURE_SEALS, RESIDENT_FUTURE_SEALS);
 
@@ -4520,5 +4531,60 @@ mod tests {
         assert_eq!(single_plane.locate_row(8), None);
         assert_eq!(single_plane.locate_row(u64::MAX), None);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_caller_disk_gather_and_cached_hits_unpin_scoped_helpers() {
+        // Run from a freshly spawned thread pinned to a single CPU so we exercise both
+        // `DiskReader::gather` (`workers = 2` scoped `flare-table-io-*` helpers) and
+        // `copy_cached_hits` (`hits.len() >= 2048` scoped fan-out helpers) with
+        // `crate::os::unpin_current_thread()` on worker entry.
+        let rows = 64usize;
+        let row_bytes = 64usize;
+        let data: Vec<u8> = (0..rows * row_bytes)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-pinned-helpers-{}-{:?}.bin",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(open_file(&path).unwrap());
+        let planes = Planes::single(Plane::single(0, 0, rows * row_bytes, row_bytes));
+        let ids: Vec<i64> = (0..2560usize).map(|i| (i % rows) as i64).collect();
+        let mut expected = vec![0u8; ids.len() * row_bytes];
+        for (slot, &id) in ids.iter().enumerate() {
+            let r = id as usize;
+            expected[slot * row_bytes..(slot + 1) * row_bytes]
+                .copy_from_slice(&data[r * row_bytes..(r + 1) * row_bytes]);
+        }
+
+        let handle = std::thread::spawn(move || {
+            crate::os::pin_current_thread(0);
+            let mut reader = Reader::from_files(
+                std::slice::from_ref(&file),
+                &planes,
+                false,
+                512 << 10,
+                ids.len(),
+                Arc::default(),
+                2,
+                false,
+            )
+            .unwrap();
+            // First gather populates disk lanes (`flare-table-io-1`) + row cache.
+            let mut out1 = vec![0xAAu8; expected.len()];
+            reader.gather(&planes, &ids, &mut out1).unwrap();
+            assert_eq!(out1, expected);
+            // Second gather hits the row cache for all 2560 rows (>= 2048 -> `copy_cached_hits` fan-out).
+            let mut out2 = vec![0xBBu8; expected.len()];
+            reader.gather(&planes, &ids, &mut out2).unwrap();
+            assert_eq!(out2, expected);
+            crate::os::unpin_current_thread();
+        });
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

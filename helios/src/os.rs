@@ -172,4 +172,40 @@ mod tests {
         }
         assert_eq!(decode_cpu_set(&set), expected);
     }
+
+    #[test]
+    fn unpin_current_thread_restores_multi_cpu_affinity_in_scoped_child() {
+        let allowed = allowed_cpus();
+        if allowed.len() < 8 {
+            return;
+        }
+        let current_cpus = || {
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set)
+            };
+            assert_eq!(rc, 0);
+            decode_cpu_set(&set)
+        };
+        std::thread::scope(|outer| {
+            outer.spawn(|| {
+                pin_current_thread(0);
+                let pinned = current_cpus();
+                assert_eq!(pinned, vec![allowed[0]]);
+                std::thread::scope(|inner| {
+                    let inherited = inner.spawn(|| current_cpus()).join().unwrap();
+                    assert_eq!(inherited, vec![allowed[0]]);
+                    let unpinned = inner
+                        .spawn(|| {
+                            unpin_current_thread();
+                            current_cpus()
+                        })
+                        .join()
+                        .unwrap();
+                    assert_eq!(unpinned.as_slice(), allowed);
+                });
+                unpin_current_thread();
+            });
+        });
+    }
 }
