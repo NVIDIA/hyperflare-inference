@@ -330,6 +330,23 @@ class CoreStorage:
             torch.cuda.synchronize(self.device)
             pinned = active_blocks()
         if pinned:
+            from .memory_inventory import _cublas_workspace_sizes
+
+            ws_sizes = _cublas_workspace_sizes()
+            clear_ws = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+            no_captured_graphs = not _pool_memory_snapshot(self.device, self.graph_pool.id) and (
+                self._cublas_workspace_pool is None
+                or not _pool_memory_snapshot(self.device, self._cublas_workspace_pool.id)
+            )
+            if (
+                callable(clear_ws)
+                and no_captured_graphs
+                and any(size in ws_sizes for _, size, _ in pinned)
+            ):
+                clear_ws()
+                torch.cuda.synchronize(self.device)
+                pinned = active_blocks()
+        if pinned:
             total = sum(size for _, size, _ in pinned)
             sample = ", ".join(
                 f"{addr:#x} ({size} B, {state})" for addr, size, state in pinned[:4]
