@@ -10,7 +10,7 @@
 mod socket_tests;
 #[cfg(test)]
 mod tests;
-mod wire;
+pub(super) mod wire;
 
 use std::{
     collections::VecDeque,
@@ -168,6 +168,21 @@ trait ParallelRankEngine {
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
     }
+    fn migrate_kv_pages(
+        &mut self,
+        _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn needs_collective_rollover(&self) -> bool {
+        false
+    }
+    fn pause_collectives(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn reset_collectives(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -216,6 +231,21 @@ impl ParallelRankEngine for GraphExecutor {
     fn synchronize_idle(&self) -> Result<()> {
         GraphExecutor::synchronize_idle(self)
     }
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        GraphExecutor::migrate_kv_pages(self, pairs)
+    }
+    fn needs_collective_rollover(&self) -> bool {
+        GraphExecutor::needs_collective_rollover(self)
+    }
+    fn pause_collectives(&mut self) -> Result<()> {
+        GraphExecutor::pause_collectives(self)
+    }
+    fn reset_collectives(&mut self) -> Result<()> {
+        GraphExecutor::reset_collectives(self)
+    }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
     }
@@ -230,6 +260,7 @@ struct ParallelCoordinator<E: ParallelRankEngine> {
     pending: VecDeque<Pending>,
     watchdog_state: Arc<WatchdogState>,
     watchdog: Option<RankWedgeWatchdog>,
+    reset_pending: bool,
     poison: Option<Error>,
     shutdown: Option<Shutdown>,
     timeout: Duration,
@@ -269,6 +300,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         if !manifest.persistent_workers.is_empty() {
             return Err(invalid(
                 "persistent workers are only supported on single-rank cores",
+            ));
+        }
+        if manifest.has_peer_output_readbacks() {
+            return Err(invalid(
+                "multi-rank output_bindings require rank_zero_only = true",
             ));
         }
         manifest.validate()?;
@@ -372,6 +408,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             pending: VecDeque::with_capacity(2),
             watchdog_state,
             watchdog: Some(watchdog),
+            reset_pending: false,
             poison: None,
             shutdown: None,
             timeout: TIMEOUT,
@@ -447,6 +484,14 @@ impl TensorParallelExecutor {
         self.0.wake_peers(current_level, timeout)
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        self.0.migrate_kv_pages(pairs)
+    }
+
     pub fn close(&mut self) -> Shutdown {
         self.0.close()
     }
@@ -514,6 +559,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     fn can_submit(&self, grammar: bool) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()
+            && !(self.reset_pending && !self.pending.is_empty())
             && window_available(&self.pending, grammar, self.local.manifest())
             && self.local.can_submit(grammar)
     }
@@ -551,8 +597,13 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 .manifest()
                 .graphs
                 .get(graph)
-                .is_some_and(|g| g.kind.pipelines());
+                .is_some_and(super::GraphDescriptor::can_pipeline);
         if !self.can_submit(barrier) { return Ok(None); }
+        if self.pending.is_empty()
+            && (self.reset_pending || self.local.needs_collective_rollover())
+        {
+            self.rollover_collectives()?;
+        }
         let Some(fence) = self.local.validate_submission(graph, uploads, grammar)? else {
             return Ok(None);
         };
@@ -578,7 +629,72 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         Ok(Some(fence))
     }
 
+    #[cfg(any(feature = "server", test))]
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("tensor-parallel executor is closed"));
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+            return Err(invalid("cannot migrate KV pages while frames are outstanding"));
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
+        let payload = encode_page_pairs(pairs);
+        let mut first_error: Option<Error> = None;
+        let mut sent = vec![false; self.peers.len()];
+        for (peer, did_send) in self.peers.iter_mut().zip(&mut sent) {
+            match peer.channel.send(MIGRATE_KV, &payload) {
+                Ok(()) => *did_send = true,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        let local_result = if first_error.is_none() {
+            self.local.migrate_kv_pages(pairs)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = local_result {
+            first_error.get_or_insert(error);
+        }
+        for (peer, did_send) in self.peers.iter_mut().zip(sent) {
+            if !did_send {
+                continue;
+            }
+            match peer.channel.receive(MIGRATED_KV) {
+                Ok(reply) if reply.is_empty() => {}
+                Ok(_) => {
+                    first_error.get_or_insert_with(|| {
+                        invalid("unexpected rank KV migration reply payload")
+                    });
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        self.watchdog_state.record_progress();
+        if let Some(error) = first_error {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        self.poll_inner(true)
+    }
+
+    fn poll_inner(&mut self, allow_rollover: bool) -> Result<Option<FrameCompletion>> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
@@ -587,7 +703,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
         let mut wd_guard =
             WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
-        let outcome = match self.poll_ranks() {
+        let outcome = match self.poll_ranks(allow_rollover) {
             Ok(None) => Ok(None),
             Ok(Some(completion)) => {
                 self.watchdog_state.record_progress();
@@ -602,7 +718,10 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         outcome
     }
 
-    fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
+    fn poll_ranks(&mut self, allow_rollover: bool) -> Result<Option<FrameCompletion>> {
+        if allow_rollover && self.reset_pending && self.pending.is_empty() {
+            self.rollover_collectives()?;
+        }
         if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
             let elapsed = frame.dispatched.elapsed();
             (elapsed > self.timeout).then_some((frame, elapsed))
@@ -638,6 +757,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         }
                         let completion = FrameCompletion {
                             logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
+                            outputs: Vec::new(),
                             fence, graph_index: graph, timing,
                             records: super::transport::decode_records(reader.0, fence,
                                 self.local.manifest().request_capacity(), self.local.manifest().completion_fields())?,
@@ -690,7 +810,75 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
         root.timing.queued = frame.queued;
         root.timing.wall_ns = frame.dispatched.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        if allow_rollover && self.local.needs_collective_rollover() {
+            self.reset_pending = true;
+        }
         Ok(Some(root))
+    }
+
+    /// Coordinate a two-phase collective sequence rollover across rank zero and all peers while
+    /// idle: first pause and drain every rank's GPU stream and RDMA proxy, then reset device
+    /// counters, host control/flag regions, and proxy workers before resuming submissions.
+    fn rollover_collectives(&mut self) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+            let error = invalid("cannot roll over collectives while frames are outstanding");
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        self.watchdog_state.record_progress();
+        let operation = (|| -> Result<()> {
+            let deadline = Instant::now() + self.timeout.max(Duration::from_secs(1));
+
+            // Barrier 1: pause and drain every rank before any rank zeroes control/flag memory
+            // or device counters.
+            for peer in &mut self.peers {
+                peer.channel.nonblocking(false)?;
+                peer.channel.send(PAUSE_ROCE, &[])?;
+            }
+            self.local.pause_collectives()?;
+            for peer in &mut self.peers {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(|| invalid("tensor-parallel RoCE pause deadline expired"))?;
+                let reply = peer.channel.receive_with_timeout(PAUSED_ROCE, remaining)?;
+                if !reply.is_empty() {
+                    return Err(invalid("unexpected rank RoCE pause reply payload"));
+                }
+            }
+            self.watchdog_state.record_progress();
+
+            // Barrier 2: every rank is now paused with zero GPU kernels and zero RDMA WRs in
+            // flight. Reset counters, zero host control/flag slices, and restart all proxies.
+            for peer in &mut self.peers {
+                peer.channel.nonblocking(false)?;
+                peer.channel.send(RESET_ROCE, &[])?;
+            }
+            self.local.reset_collectives()?;
+            for peer in &mut self.peers {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(|| invalid("tensor-parallel RoCE reset deadline expired"))?;
+                let reply = peer.channel.receive_with_timeout(RESUMED_ROCE, remaining)?;
+                if !reply.is_empty() {
+                    return Err(invalid("unexpected rank RoCE reset reply payload"));
+                }
+            }
+            self.watchdog_state.record_progress();
+            Ok(())
+        })();
+        match operation {
+            Ok(()) => {
+                self.reset_pending = false;
+                Ok(())
+            }
+            Err(error) => {
+                self.poison = Some(error.clone());
+                Err(error)
+            }
+        }
     }
 
     fn synchronize_idle(&self) -> Result<()> {
@@ -953,7 +1141,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         self.watchdog_state.begin_close();
         let pending_result = (|| -> Result<()> {
             while !self.pending.is_empty() {
-                self.poll()?;
+                self.poll_inner(false)?;
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
             Ok(())
@@ -1110,6 +1298,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
     let mut ready_pending = false;
     let mut prepared_at: Option<Instant> = None;
     let mut started = VecDeque::new();
+    let mut roce_paused = false;
     loop {
         let active = executor.outstanding() != 0 || prepared.is_some();
         if active {
@@ -1149,6 +1338,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     return Ok(());
                 }
                 PREPARE | PREPARE_MORE => {
+                    if roce_paused {
+                        return Err(invalid("rank prepare arrived while RoCE collectives are paused"));
+                    }
                     if prepared.is_some() { return Err(invalid("rank already has a prepared frame")); }
                     let (fence, graph, grammar, owned) =
                         receive_prepare(channel, executor.manifest(), tag, bytes)?;
@@ -1169,6 +1361,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     watchdog_state.record_progress();
                 }
                 COMMIT => {
+                    if roce_paused {
+                        return Err(invalid("rank commit arrived while RoCE collectives are paused"));
+                    }
                     if ready_pending {
                         return Err(invalid("rank commit arrived before READY"));
                     }
@@ -1198,6 +1393,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     watchdog_state.record_progress();
                 }
                 SLEEP => {
+                    if roce_paused {
+                        return Err(invalid("rank sleep arrived while RoCE collectives are paused"));
+                    }
                     if active {
                         return Err(invalid("rank sleep arrived with outstanding frames"));
                     }
@@ -1249,6 +1447,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     watchdog_state.record_progress();
                 }
                 WAKE if bytes.is_empty() => {
+                    if roce_paused {
+                        return Err(invalid("rank wake arrived while RoCE collectives are paused"));
+                    }
                     if active {
                         return Err(invalid("rank wake arrived with outstanding frames"));
                     }
@@ -1274,6 +1475,42 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         Err(err) => return Err(err),
                     };
                     channel.send(WOKEN, &reply)?;
+                    watchdog_state.record_progress();
+                }
+                MIGRATE_KV => {
+                    if roce_paused {
+                        return Err(invalid("rank KV migration arrived while RoCE collectives are paused"));
+                    }
+                    if active {
+                        return Err(invalid("rank KV migration arrived with outstanding frames"));
+                    }
+                    let pairs = decode_page_pairs(&bytes)?;
+                    executor.migrate_kv_pages(&pairs)?;
+                    channel.send(MIGRATED_KV, &[])?;
+                    watchdog_state.record_progress();
+                }
+                PAUSE_ROCE if bytes.is_empty() => {
+                    if active {
+                        return Err(invalid("rank RoCE pause arrived with outstanding frames"));
+                    }
+                    if roce_paused {
+                        return Err(invalid("duplicate rank RoCE pause"));
+                    }
+                    executor.pause_collectives()?;
+                    roce_paused = true;
+                    channel.send(PAUSED_ROCE, &[])?;
+                    watchdog_state.record_progress();
+                }
+                RESET_ROCE if bytes.is_empty() => {
+                    if active {
+                        return Err(invalid("rank RoCE reset arrived with outstanding frames"));
+                    }
+                    if !roce_paused {
+                        return Err(invalid("rank RoCE reset arrived without prior pause"));
+                    }
+                    executor.reset_collectives()?;
+                    roce_paused = false;
+                    channel.send(RESUMED_ROCE, &[])?;
                     watchdog_state.record_progress();
                 }
                 _ => return Err(invalid("unexpected rank command")),
@@ -1345,6 +1582,14 @@ pub unsafe fn serve_rank_with_sleep(
             )),
         };
     }
+    if manifest.has_peer_output_readbacks() {
+        return Shutdown {
+            drained: true,
+            error: Some(invalid(
+                "multi-rank output_bindings require rank_zero_only = true",
+            )),
+        };
+    }
     if let Err(error) = manifest.validate().and_then(|_| wire::validate_completion_packet(&manifest)) {
         return Shutdown { drained: true, error: Some(error) };
     }
@@ -1352,7 +1597,7 @@ pub unsafe fn serve_rank_with_sleep(
         manifest.offload.as_ref().and_then(|b| b.copy_gate()),
         manifest.peer_copy_graphs.clone(),
     );
-    let mut executor = match unsafe { GraphExecutor::new_unstarted(manifest) } {
+    let executor = match unsafe { GraphExecutor::new_unstarted_peer(manifest) } {
         Ok(executor) => executor,
         Err(error) => {
             return Shutdown {
@@ -1361,7 +1606,6 @@ pub unsafe fn serve_rank_with_sleep(
             };
         }
     };
-    executor.copy_logprobs = false;
     serve_rank_with_controller(socket, rank, world, leases, executor, sleep_controller)
 }
 
@@ -1432,6 +1676,7 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
                     std::process::abort();
                 },
             )?);
+            flare_eos::prefer_high_capacity_cpus();
             serve_rank_loop(
                 &mut executor,
                 &mut channel,

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use clap::{ArgMatches, parser::ValueSource};
 use flare_helios::{
     offload::{parse_drain_on_shutdown, parse_max_age},
-    runtime_core::{MemoryLimit, PoolMemoryLimit},
+    runtime_core::{KvCacheExtend, MemoryLimit, PoolMemoryLimit},
 };
 
 use crate::cli;
@@ -93,6 +93,15 @@ impl Configuration {
                             value
                                 .parse::<PoolMemoryLimit>()
                                 .map_err(|error| format!("memory.pool_ram: {error}"))
+                        })
+                        .transpose()?;
+                }
+                if serving.kv_cache_extend.is_none() {
+                    serving.kv_cache_extend = nonempty(self.memory.kv_cache_extend.as_deref())
+                        .map(|value| {
+                            value
+                                .parse::<KvCacheExtend>()
+                                .map_err(|error| format!("memory.kv_cache_extend: {error}"))
                         })
                         .transpose()?;
                 }
@@ -1003,6 +1012,43 @@ namespace = "publisher"
             assert!(
                 Configuration::parse(&format!("[memory]\npool_ram = '{invalid}'")).is_err(),
                 "pool_ram={invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn kv_cache_extend_configuration_and_flag_precedence() {
+        let args = ["flare", "run", "model.safetensors"];
+        let (_, empty) = configured("", &args, &[]);
+        assert_eq!(empty.kv_cache_extend, None);
+
+        let text = "[memory]\nkv_cache_extend = 'auto'\n";
+        let (_, from_cfg) = configured(text, &args, &[]);
+        assert_eq!(from_cfg.kv_cache_extend, Some(KvCacheExtend::Auto));
+
+        let (_, overridden) = configured(
+            text,
+            &[
+                "flare",
+                "run",
+                "model.safetensors",
+                "--kv-cache-extend",
+                "2M",
+            ],
+            &[],
+        );
+        assert_eq!(
+            overridden.kv_cache_extend,
+            Some("2M".parse::<KvCacheExtend>().unwrap())
+        );
+
+        let (_, blank) = configured("[memory]\nkv_cache_extend = '  '\n", &args, &[]);
+        assert_eq!(blank.kv_cache_extend, None);
+
+        for invalid in ["0", "0M", "-1M", "1.5M", "2G", "disk"] {
+            assert!(
+                Configuration::parse(&format!("[memory]\nkv_cache_extend = '{invalid}'")).is_err(),
+                "kv_cache_extend={invalid}"
             );
         }
     }

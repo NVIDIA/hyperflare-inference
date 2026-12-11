@@ -7,7 +7,7 @@
 //! Fixed-capacity graph execution over two pinned transport frames.
 
 mod manifest;
-pub(crate) use manifest::valid_packed_prefill_geometry;
+pub(crate) use manifest::{checked_output_readback_bytes, valid_packed_prefill_geometry};
 mod parallel;
 mod rank_stream;
 mod ranks;
@@ -32,8 +32,8 @@ mod worker;
 pub use parallel::{TensorParallelExecutor, serve_rank, serve_rank_with_sleep};
 pub(crate) use ranks::RankExecutor;
 pub use transport::{
-    CompletionRecord, ExecutionTiming, FrameCompletion, GraphExecutor, PromptLogprobs, TokenLogprobs,
-    TokenVector, Upload,
+    BufferReadback, CompletionRecord, ExecutionTiming, FrameCompletion, GraphExecutor,
+    PromptLogprobs, TokenLogprobs, TokenVector, Upload,
 };
 pub use worker::{ExecutionWorker, OwnedUpload};
 
@@ -41,11 +41,11 @@ pub use worker::{ExecutionWorker, OwnedUpload};
 mod tests;
 
 pub use manifest::{
-    ABI_VERSION, AsyncTransferHealth, BufferDescriptor, CollectiveHealth, Dtype, ExecutionManifest,
-    GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind, PersistentWorkerControl,
-    PersistentWorkerDescriptor, PersistentWorkerReader, PersistentWorkerSnapshot, PrefixAllocation,
-    InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS, DEFAULT_COMPLETION_TOKEN_CAPACITY,
-    COMPLETION_METADATA_FIELDS, resolve_completion_token_capacity,
-    MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS, PROMPT_FIELDS, REQUEST_LANES, SamplingMode,
-    WorkerState,
+    ABI_VERSION, AsyncTransferHealth, BufferDescriptor, CollectiveHandle, CollectiveTransport,
+    Dtype, ExecutionManifest, GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind,
+    OutputReadback, PersistentWorkerControl, PersistentWorkerDescriptor, PersistentWorkerReader,
+    PersistentWorkerSnapshot, PrefixAllocation, InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS,
+    DEFAULT_COMPLETION_TOKEN_CAPACITY, COMPLETION_METADATA_FIELDS,
+    resolve_completion_token_capacity, MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS, PROMPT_FIELDS,
+    REQUEST_LANES, SamplingMode, WorkerState,
 };

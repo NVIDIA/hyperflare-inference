@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Helios ABI-14 RoCE collectives backed by ``flare_heliopause.RoceProxy``."""
+"""Helios ABI-15 RoCE collectives backed by ``flare_heliopause.RoceProxy``."""
 
 from __future__ import annotations
 

@@ -1680,3 +1680,84 @@ fn evict_all_unpinned_clears_idle_entries_and_preserves_pinned_branches() {
     assert_eq!(cache.stats().published_checkpoints, 0);
     assert_eq!(cache.stats().cached_pages, 0);
 }
+
+#[test]
+fn demotion_priority_ranks_recency_before_retention_role() {
+    let mut cache = cache();
+    let old_anchor = cache
+        .publish_with_retention(
+            &history(1, 100),
+            &proposal(None, 64, &[0], 0, 0),
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    let mid_message = cache
+        .publish_with_retention(
+            &history(1, 200),
+            &proposal(None, 64, &[1], 1, 0),
+            RetentionRole::Message,
+            2,
+        )
+        .unwrap()
+        .id();
+    let fresh_endpoint = cache
+        .publish_with_retention(
+            &history(1, 300),
+            &proposal(None, 64, &[2], 2, 0),
+            RetentionRole::Endpoint,
+            3,
+        )
+        .unwrap()
+        .id();
+
+    let ranked = cache.demotable_device_checkpoints_excluding(8, None);
+    assert_eq!(ranked, vec![old_anchor, mid_message, fresh_endpoint]);
+    assert_eq!(
+        cache.demotable_device_checkpoint_excluding(8, None),
+        Some(old_anchor)
+    );
+}
+
+#[test]
+fn demotion_priority_keeps_hot_leaf_ahead_of_cold_session_ancestor() {
+    let mut cache = cache();
+    let cold_hist = history(2, 100);
+    let cold_root = cache
+        .publish_with_retention(
+            &cold_hist,
+            &proposal(None, 64, &[0], 0, 0),
+            RetentionRole::Anchor,
+            10,
+        )
+        .unwrap()
+        .id();
+    let cold_leaf = cache
+        .publish_with_retention(
+            &cold_hist,
+            &proposal(Some(cold_root), 128, &[1], 1, 0),
+            RetentionRole::Endpoint,
+            10,
+        )
+        .unwrap()
+        .id();
+    let hot_leaf = cache
+        .publish_with_retention(
+            &history(1, 500),
+            &proposal(None, 64, &[2], 2, 0),
+            RetentionRole::Endpoint,
+            10_000,
+        )
+        .unwrap()
+        .id();
+
+    // Cold leaf demotes before its own ancestor (equal subtree_accessed=10), and both demote
+    // before the much hotter just-finished session leaf (accessed=10_000).
+    let ranked = cache.demotable_device_checkpoints_excluding(8, None);
+    assert_eq!(ranked, vec![cold_leaf, cold_root, hot_leaf]);
+    assert_eq!(
+        cache.demotable_device_checkpoint_excluding(8, None),
+        Some(cold_leaf)
+    );
+}

@@ -674,7 +674,7 @@ impl RequestScheduler {
         assert!(self.free_snapshots.remove(&id));
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
             for page in range.clone() {
-                self.free_pages.remove(&PageId(page));
+                self.remove_free_page(PageId(page));
                 if self.page_snapshot_refs[page as usize] == 0 {
                     self.stats.snapshot_backing_pages += 1;
                 }
@@ -1244,7 +1244,7 @@ impl RequestScheduler {
                 *count = count.checked_sub(1).expect("snapshot alias ownership");
                 if *count == 0 {
                     self.stats.snapshot_backing_pages -= 1;
-                    assert!(self.free_pages.insert(PageId(page)));
+                    assert!(self.insert_free_page(PageId(page)));
                 }
             }
         }

@@ -51,6 +51,7 @@ pub(super) fn config() -> ModelConfig {
         speculative_fixed_width: None,
         speculative_token_capacity: 512,
         decode_weight_bytes: 0,
+        device_pages: None,
     }
 }
 
@@ -313,6 +314,7 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
         embedding_tables: vec![],
         pending_token: None,
         tuned_bindings: vec![],
+        outputs: vec![],
     });
     let mut vision_manifest = manifest.clone();
     vision_manifest.graphs.push(crate::execution::GraphDescriptor {
@@ -324,6 +326,7 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
         prefill_capacity: 0,
         draft_tokens: 0,
         confidence_width: 0,
+        output_bindings: vec![],
         sampling_mode: crate::execution::SamplingMode::General,
         handle: 0,
         input_bindings: vec![crate::execution::InputBinding {
@@ -1409,6 +1412,7 @@ fn mixed_manifest(config: &mut ModelConfig, width: usize) -> crate::execution::E
         config.contract.graphs.push(semantics);
         manifest.graphs.push(GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0,
             packed_token_capacity: 0,
+            output_bindings: vec![],
             name,
             kind: GraphKind::Mixed,
             sampling_mode: SamplingMode::General,

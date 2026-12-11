@@ -62,22 +62,34 @@ persistent-worker cores without GPU compression, 2-way `(codec, compute)` for
 non-worker cores with GPU compression, or 3-way `(worker, codec, compute)` when
 both are enabled. `cuDevSmResourceSplit` rounds the worker group up to the
 device's co-scheduled SM alignment and assigns remaining co-scheduled SMs to an
-explicit structured compute group. The compute partition preserves
-driver-reported co-scheduled SM alignment and satisfies the maximum
-`min_compute_sms` and `max_cluster_size` declared across non-worker graphs in
-the rank bundle (`0` denotes unspecified); both bounds and per-node cluster
-dimensions are also enforced against the physical device's SM count when no
-green context partition is active.
+explicit structured compute group. Before reserving virtual addresses for a
+partitioned load, Helios resolves the maximum `min_compute_sms` and
+`max_cluster_size` across non-worker graphs. For each graph with zero
+`max_cluster_size`, it scans recorded regular cluster dimensions (attribute 4).
+Structured partitions must also satisfy the required co-scheduled alignment;
+both bounds and per-node cluster dimensions are also enforced against the
+physical device's SM count when no green context partition is active.
 
 Helios applies recorded CUDA context limits and cache configuration to the
-primary context and every active green context, loads all modules, and
-instantiates and uploads every graph executable under its partition's green
-context and non-blocking stream—clamping cooperative launch grids with
-`CLAMP_LARGEST_AXIS` or `UNSPECIFIED` policy to that partition's SM count,
-rejecting `COOPERATIVE_GRID_POLICY_FIXED` cooperative kernels exceeding
-resident CTA capacity, and validating kernel cluster dimensions against the
-partition's SM count and co-scheduled alignment—before any persistent worker
-starts. Serving and copy streams open on the compute green context via
+primary context and every active green context. Modules load on the primary
+context; each graph is instantiated and uploaded using its partition's context
+and stream. On a count-based compute partition a regular cluster wider than
+the reported alignment requires sufficient potential width and positive active
+residency. Cooperative clustered kernels require enough active clusters for
+the final grid even within alignment. Required occupancy queries fail closed;
+only invalid context (201) or invalid handle (400) on the compute stream permits
+one null-stream retry in the same context. If setting a kernel-node attribute
+or instantiating a partitioned graph rejects the cluster size (912), the loader
+reports the graph and partition geometry.
+
+Cooperative capacity is `blocks_per_sm * available_sms`, limited further to
+`active_clusters * regular_cluster_size` for clustered cooperative nodes on a
+count-based compute partition. `FIXED` rejects oversized grids rather than
+changing them. `CLAMP_LARGEST_AXIS` and `UNSPECIFIED` may reduce only the
+largest axis; on the count-based clustered path its reduced extent must fit a
+positive multiple of the preferred (if effective) or regular cluster dimension.
+These checks finish before any persistent worker starts. Serving and copy
+streams open on the compute green context via
 `cuCtxFromGreenCtx`, GPU KV-codec streams open on the codec green context, and
 the worker graph launches once on a dedicated non-blocking stream inside the
 worker green context after startup tuning finishes
@@ -207,7 +219,8 @@ overlap. Captured weights and scratch need not appear in this I/O manifest but
 must remain in the resource owner.
 
 Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
-`scored_prefill`, `decode`, `speculative`, `mixed`, `resume`, and `vision`:
+`scored_prefill`, `decode`, `speculative`, `mixed`, `resume`, `vision`,
+`diffusion_encode`, `diffusion_denoise`, and `diffusion_decode`:
 
 - `decode`, `speculative`, `resume`, and state-maintenance graphs enumerate
   available batch capacities directly from the manifest in `1..=request_slots`
@@ -232,6 +245,27 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 - `vision` uses `batch_capacity = 1` and positive patch capacities listed in
   increasing order in `vision.patch_capacities`, each a multiple of
   `patches_per_feature`.
+- `diffusion_encode`, `diffusion_denoise`, and `diffusion_decode` use
+  `batch_capacity` in `1..=request_slots` (at most 64), `speculation_enabled`
+  disabled or absent, and positive `token_capacity` (prompt token capacity for
+  `diffusion_encode`; latent `patch_tokens` for `diffusion_denoise` and
+  `diffusion_decode`).
+
+Any `ExecutionGraph` may declare bulk host readbacks in
+`ExecutionGraph.output_bindings` (`repeated OutputReadback`, field 16:
+`buffer_name`, `rank_zero_only`). Each named buffer must be a registered
+contiguous device buffer distinct from reserved transport buffers and graph
+inputs, with `shape[0] == batch_capacity` and `nbytes` divisible by
+`batch_capacity`. Participating ranks copy the buffer to a preallocated pinned
+host staging buffer after `frame.produced` and return each copy in
+`FrameCompletion.outputs` (`Vec<BufferReadback>`); non-zero ranks skip copies
+marked `rank_zero_only = true`. Multi-rank deployments (`world_size > 1`)
+currently require `rank_zero_only = true` on every `OutputReadback` and reject
+`rank_zero_only = false` at load and executor startup; cross-rank output
+gathering and agreement for `rank_zero_only = false` is designed, not
+implemented. Because bulk readback buffers are single-buffered on device, any
+graph with non-empty `output_bindings` drains in-flight frames before launch
+and blocks subsequent frames until its transfer completes.
 
 `request_slots` equals `max_active.next_power_of_two()`; runtime admission may
 use a smaller `SchedulerLimits.max_active` while transport buffers retain their
@@ -325,7 +359,8 @@ vision require an active completion for every submitted live lane.
 The executor allocates two pinned input frames and two pinned completion frames
 over a model stream and a copy stream synchronized by production and completion
 events. A frame stays occupied until its transfer finishes and its completion is
-consumed. `decode`, complete `speculative`, and non-terminal `prefill` (when no
+consumed. `decode`, complete `speculative`, `diffusion_denoise` (when it
+declares no `output_bindings`), and non-terminal `prefill` (when no
 active age-priced stream, checkpoint capture barrier, prompt-logprobs barrier,
 or prompt/prefill-limit boundary exists) can occupy both frames.
 `terminal_prefill` and sampling `prefill` tail chunks block following steps
@@ -334,8 +369,9 @@ non-feedback `prefill` frame on single-rank `GraphExecutor` and same-process
 `ThreadedExecutor` when no age-priced stream, grammar, prompt-logprobs,
 already-armed checkpoint capture, completion-input, probe, or stale-cost barrier
 is active (multi-process `TensorParallelExecutor` conservatively drains the
-window before replay). `scored_prefill`, `mixed`, `resume`, `vision`, and state
-operations drain the window before replay. Among stop constraints, only device
+window before replay). `scored_prefill`, `mixed`, `resume`, `vision`,
+`diffusion_encode`, `diffusion_decode`, any graph with non-empty
+`output_bindings`, and state operations drain the window before replay. Among stop constraints, only device
 grammar enforcement requires an empty window; host string and token-sequence
 stops do not force single-frame serialization. Scheduler dependencies also serialize host-fed
 pending tokens, committed cursors, history inputs, unknown or stale costs,

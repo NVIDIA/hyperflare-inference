@@ -146,16 +146,22 @@ fail the corresponding Rust assertion or TLA+ admission invariant.
 
 ## Rank coordination
 
-`RankProtocol.tla` checks two submissions, three graph identities (`0 = Decode`,
-`1 = Prefill`, `2 = TerminalPrefill`), and three ranks.
+`RankProtocol.tla` checks two submissions, five graph identities (`0 = Decode`,
+`1 = Prefill`, `2 = TerminalPrefill`, `3 = DiffusionDenoise`, and
+`4 = DiffusionDenoise` declaring `output_bindings`), and three ranks.
 Readiness is tracked for both peers; completion is tracked for every rank.
 Preparing frames occupy execution-window slots. A second reservation requires
 the preceding frame to be committed and non-blocking (`barrier = 0`).
-Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill`
-frames) either occupy the window exclusively or chain in queue slot 2 behind a
-committed non-blocking `Prefill` frame (`graph = 1, barrier = 0`) when the
-trailing frame is itself `Prefill` or `TerminalPrefill`. Queue removal requires
-every rank's completion for the oldest frame.
+Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill` and
+`output_bindings` frames) occupy the window exclusively unless they chain in
+queue slot 2 behind a matching committed non-blocking predecessor: `Prefill` or
+`TerminalPrefill` behind `Prefill` (`graph = 1, barrier = 0`), or
+`DiffusionDenoise` without `output_bindings` (`graph = 3`) behind
+`DiffusionDenoise` (`graph = 3, barrier = 0`). Graphs with `output_bindings`
+(`graph = 4`) always drain the queue before launch (`Len(queue) = 0`) and set
+`barrier = 1` so single-buffered readback storage cannot be overwritten while a
+copy is in flight. Queue removal requires every rank's completion for the oldest
+frame.
 
 The Rust tests call the private helpers in
 `helios/src/execution/threaded/protocol.rs` shared by
@@ -464,6 +470,19 @@ Harnesses live behind `#[cfg(kani)]` beside the production code they prove (enum
 - `helios/src/output/tagged/kani_proofs.rs`: `partial_marker` ASCII oracle and UTF-8 char boundaries, `TaggedTools::eos_decision` (uses `mem::forget` on empty `Arc` fixture to isolate the borrowed method), and `select_candidate` up to the 1 MiB parser bound.
 
 Automatic safety, overflow, and unwinding checks remain enabled. Vector geometries above 16 (except the 65-token mask harness), cursor lags above `u32::MAX`, manifest lookup, allocation failures, resource destruction, concurrency, and GPU state are outside these proofs.
+
+## Two-tier KV page migration
+
+`KvMigration.tla` checks bounded two-tier KV checkpoint page migration across five physical pages (device VRAM `{0, 1}` and host VMM `{2, 3, 4}`, with page `4` snapshot-aliased) and one published checkpoint under concurrent reader pinning, GPU last-use fencing, completion advancement, demotion/promotion commit (`remap_tail_pages`), drained abort (`abort_kv_migration(..., true)`), and unconfirmed-drain abort (`abort_kv_migration(..., false)`).
+
+| Model operation | Rust implementation |
+|---|---|
+| `BeginDemote`, `CommitDemote` | `RequestScheduler::begin_device_demotion`, `commit_device_demotion`, `PrefixCheckpointCache::remap_tail_pages` |
+| `BeginPromote`, `CommitPromote` | `RequestScheduler::begin_device_promotion`, `commit_device_promotion`, `PrefixCheckpointCache::remap_tail_pages` |
+| `AbortDrained`, `AbortUnconfirmed` | `RequestScheduler::abort_kv_migration(plan, true/false)` |
+| `PinReader`, `UseReader`, `UnpinReader`, `Complete` | `PrefixCheckpointCache::pin`, `mark_used`, `unpin`, `advance_completed` |
+
+The invariants require exact physical page conservation and disjointness across checkpoint ownership, `free_pages`, reserved migration destinations, and unconfirmed-abort quarantined pages (`PagePartition`), checkpoint pin retention and tier direction during migration (`MigrationHoldsPinAndTier`), GPU quiescence before migration (`MigrationRequiresQuiescence`), and exclusion of snapshot-aliased pages (`AliasedPageNeverMigrated`). `scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model` explores reachable scheduler transitions, asserts transactional rejection of pinned/non-quiescent `remap_tail_pages` and snapshot-aliased destinations, and emits 10-integer observed edges checked against `KvMigration.tla`.
 
 ## Mutation coverage with cargo-mutants
 

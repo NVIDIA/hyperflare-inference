@@ -4,8 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Frozen kernel-visible shared-memory ABI (`PROXY_ABI = 14`), layout geometry,
-//! and wire blob types shared between Helios's RoCE proxy and captured GPU kernels.
+//! Kernel-visible shared-memory ABIs (`ROCE_ABI_VERSION_V14 = 14` for legacy
+//! 32-bit sequence cores at ABIs 9, 10, 11, and 14 over a 4 KiB control page;
+//! `ROCE_ABI_VERSION = 15` for 64-bit sequence cores over an 8 KiB control
+//! page), layout geometry, and wire blob types shared between Helios's RoCE
+//! proxy and captured GPU kernels.
 
 pub const ROCE_MAX_PEERS: usize = 16;
 pub const ROCE_MAX_HCAS: usize = 4;
@@ -24,16 +27,137 @@ pub const ROCE_SEND_DEPTH: u32 = 512;
 pub const ROCE_RELAY_OPS: u32 = ROCE_SEND_DEPTH / 8;
 pub const ROCE_RESERVE_OPS: u32 = 48;
 
-pub const ROCE_ABI_VERSION: u32 = 14;
+pub const ROCE_ABI_VERSION_V14: u32 = 14;
+pub const ROCE_ABI_VERSION: u32 = 15;
 pub const ROCE_DEFAULT_LANES: usize = 4;
 pub const ROCE_MAX_CHUNKS: usize = 64;
 pub const ROCE_VARLEN_MAX_CHUNKS: usize = 512;
-pub const ROCE_CTRL_BYTES: u64 = 4096;
+pub const ROCE_CTRL_BYTES_V14: u64 = 4096;
+pub const ROCE_CTRL_BYTES_V15: u64 = 8192;
+pub const ROCE_CTRL_BYTES: u64 = ROCE_CTRL_BYTES_V15;
 
-// Control page u32 word offsets.
+/// Sequence width and control-page layout variant shared between captured GPU
+/// kernels and the native Rust RoCE proxy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoceSeqAbi {
+    /// Legacy 32-bit sequences over a 4 KiB control page (core proxy ABIs 9, 10, 11, and 14).
+    V14U32,
+    /// 64-bit sequences over an 8 KiB control page (core proxy ABI 15).
+    V15U64,
+}
+
+impl RoceSeqAbi {
+    /// Map a core's recorded `proxy_abi` to the corresponding shared-memory ABI.
+    ///
+    /// ABI 9, 10, 11, and 14 share the 32-bit sequence and 4 KiB control-page layout.
+    /// ABI 15 widens sequences, readiness flags, and credits to 64-bit over an 8 KiB
+    /// control page. ABI 12, 13, and versions above 15 are unsupported.
+    #[inline]
+    pub const fn from_core_abi(abi: u32) -> Option<Self> {
+        match abi {
+            9 | 10 | 11 | 14 => Some(Self::V14U32),
+            15 => Some(Self::V15U64),
+            _ => None,
+        }
+    }
+
+    /// Normalized wire ABI tag carried in queue-pair rendezvous records.
+    #[inline]
+    pub const fn wire_abi(self) -> u32 {
+        match self {
+            Self::V14U32 => ROCE_ABI_VERSION_V14,
+            Self::V15U64 => ROCE_ABI_VERSION,
+        }
+    }
+
+    /// Size in bytes of the control page at `ctrl_off`.
+    #[inline]
+    pub const fn ctrl_bytes(self) -> u64 {
+        match self {
+            Self::V14U32 => ROCE_CTRL_BYTES_V14,
+            Self::V15U64 => ROCE_CTRL_BYTES_V15,
+        }
+    }
+
+    /// Byte width of inline RDMA readiness and credit writes (`4` for V14, `8` for V15).
+    #[inline]
+    pub const fn flag_bytes(self) -> u32 {
+        match self {
+            Self::V14U32 => 4,
+            Self::V15U64 => 8,
+        }
+    }
+
+    /// Highest valid collective sequence before exhaustion (`i32::MAX` for V14, `i64::MAX` for V15).
+    #[inline]
+    pub const fn max_seq(self) -> u64 {
+        match self {
+            Self::V14U32 => i32::MAX as u64,
+            Self::V15U64 => i64::MAX as u64,
+        }
+    }
+
+    /// Control-page byte offsets for this ABI.
+    #[inline]
+    pub(crate) const fn ctrl_offsets(self) -> &'static RoceCtrlOffsets {
+        match self {
+            Self::V14U32 => &CTRL_OFFSETS_V14,
+            Self::V15U64 => &CTRL_OFFSETS_V15,
+        }
+    }
+}
+
+/// Byte offsets of control-page fields for a given [`RoceSeqAbi`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RoceCtrlOffsets {
+    pub seq: usize,
+    pub error: usize,
+    pub pipe_done: usize,
+    pub slot_nbytes: usize,
+    pub slot_kind: usize,
+    pub slot_chunk_packs: usize,
+    pub slot_chunks: usize,
+    pub ready_rs: usize,
+    pub ready_ag: usize,
+    pub ready_vl: usize,
+    pub credit: usize,
+}
+
+const CTRL_OFFSETS_V14: RoceCtrlOffsets = RoceCtrlOffsets {
+    seq: CTRL_SEQ * 4,
+    error: CTRL_ERROR * 4,
+    pipe_done: CTRL_PIPE_DONE * 4,
+    slot_nbytes: CTRL_SLOT_NBYTES * 4,
+    slot_kind: CTRL_SLOT_KIND * 4,
+    slot_chunk_packs: CTRL_SLOT_CHUNK_PACKS * 4,
+    slot_chunks: CTRL_SLOT_CHUNKS * 4,
+    ready_rs: CTRL_READY_RS * 4,
+    ready_ag: CTRL_READY_AG * 4,
+    ready_vl: CTRL_READY_VL * 4,
+    credit: CTRL_CREDIT * 4,
+};
+
+const CTRL_OFFSETS_V15: RoceCtrlOffsets = RoceCtrlOffsets {
+    seq: CTRL15_SEQ,
+    error: CTRL15_ERROR,
+    pipe_done: CTRL15_PIPE_DONE,
+    slot_nbytes: CTRL15_SLOT_NBYTES,
+    slot_kind: CTRL15_SLOT_KIND,
+    slot_chunk_packs: CTRL15_SLOT_CHUNK_PACKS,
+    slot_chunks: CTRL15_SLOT_CHUNKS,
+    ready_rs: CTRL15_READY_RS,
+    ready_ag: CTRL15_READY_AG,
+    ready_vl: CTRL15_READY_VL,
+    credit: CTRL15_CREDIT,
+};
+
+// Legacy ABI 9/10/11/14 control-page u32 word offsets (`ROCE_CTRL_BYTES_V14 = 4096`).
 pub const CTRL_SEQ: usize = 0;
 pub const CTRL_ERROR: usize = 2;
+pub const CTRL_ERROR_PEER: usize = 3;
 pub const CTRL_SLOT_NBYTES: usize = 4;
+pub const CTRL_ERROR_HCA: usize = 6;
+pub const CTRL_ERROR_KIND: usize = 7;
 pub const CTRL_SLOT_KIND: usize = 8;
 pub const CTRL_SLOT_CHUNK_PACKS: usize = 10;
 pub const CTRL_SLOT_CHUNKS: usize = 12;
@@ -42,6 +166,24 @@ pub const CTRL_READY_RS: usize = 64;
 pub const CTRL_READY_AG: usize = 128;
 pub const CTRL_READY_VL: usize = 256;
 pub const CTRL_CREDIT: usize = 768;
+
+// ABI 15 control-page byte offsets (`ROCE_CTRL_BYTES_V15 = 8192`).
+// Sequence words are u64; per-slot descriptors and error diagnostics are u32.
+pub const CTRL15_SEQ: usize = 0x0000;
+pub const CTRL15_ERROR: usize = 0x0008;
+pub const CTRL15_SLOT_NBYTES: usize = 0x0010;
+pub const CTRL15_SLOT_KIND: usize = 0x0018;
+pub const CTRL15_SLOT_CHUNK_PACKS: usize = 0x0020;
+pub const CTRL15_SLOT_CHUNKS: usize = 0x0028;
+pub const CTRL15_ERROR_PEER: usize = 0x0030;
+pub const CTRL15_ERROR_HCA: usize = 0x0034;
+pub const CTRL15_ERROR_KIND: usize = 0x0038;
+pub const CTRL15_RESERVED: usize = 0x003C;
+pub const CTRL15_PIPE_DONE: usize = 0x0080;
+pub const CTRL15_READY_RS: usize = 0x0100;
+pub const CTRL15_READY_AG: usize = 0x0300;
+pub const CTRL15_READY_VL: usize = 0x0500;
+pub const CTRL15_CREDIT: usize = 0x1500;
 
 // Start-of-op credit phase masks.
 pub const CREDIT_RS: u32 = 1;
@@ -85,7 +227,42 @@ const _: () = assert!(
     CTRL_CREDIT >= CTRL_READY_VL + ROCE_VARLEN_MAX_CHUNKS
         && ((CTRL_CREDIT + ROCE_MAX_PEERS) as u64) * 4
             + ((ROCE_MAX_RAILS - 1) as u64) * ROCE_FLAG_STRIDE
-            <= ROCE_CTRL_BYTES
+            <= ROCE_CTRL_BYTES_V14
+);
+const _: () = assert!(CTRL15_SEQ % 8 == 0 && CTRL15_SEQ + 8 <= CTRL15_ERROR);
+const _: () = assert!(CTRL15_ERROR % 8 == 0 && CTRL15_ERROR + 8 <= CTRL15_SLOT_NBYTES);
+const _: () = assert!(CTRL15_SLOT_NBYTES % 4 == 0 && CTRL15_SLOT_NBYTES + 8 <= CTRL15_SLOT_KIND);
+const _: () =
+    assert!(CTRL15_SLOT_KIND % 4 == 0 && CTRL15_SLOT_KIND + 8 <= CTRL15_SLOT_CHUNK_PACKS);
+const _: () =
+    assert!(CTRL15_SLOT_CHUNK_PACKS % 4 == 0 && CTRL15_SLOT_CHUNK_PACKS + 8 <= CTRL15_SLOT_CHUNKS);
+const _: () = assert!(CTRL15_SLOT_CHUNKS % 4 == 0 && CTRL15_SLOT_CHUNKS + 8 <= CTRL15_ERROR_PEER);
+const _: () = assert!(CTRL15_ERROR_PEER % 4 == 0 && CTRL15_ERROR_PEER + 4 <= CTRL15_ERROR_HCA);
+const _: () = assert!(CTRL15_ERROR_HCA % 4 == 0 && CTRL15_ERROR_HCA + 4 <= CTRL15_ERROR_KIND);
+const _: () = assert!(CTRL15_ERROR_KIND % 4 == 0 && CTRL15_ERROR_KIND + 4 <= CTRL15_RESERVED);
+const _: () = assert!(CTRL15_RESERVED % 4 == 0 && CTRL15_RESERVED + 4 <= CTRL15_PIPE_DONE);
+const _: () = assert!(
+    CTRL15_PIPE_DONE % (ROCE_FLAG_STRIDE as usize) == 0
+        && CTRL15_PIPE_DONE + (ROCE_FLAG_STRIDE as usize) <= CTRL15_READY_RS
+);
+const _: () = assert!(
+    CTRL15_READY_RS % 8 == 0 && CTRL15_READY_RS + ROCE_MAX_CHUNKS * 8 <= CTRL15_READY_AG
+);
+const _: () = assert!(
+    CTRL15_READY_AG % 8 == 0 && CTRL15_READY_AG + ROCE_MAX_CHUNKS * 8 <= CTRL15_READY_VL
+);
+const _: () = assert!(
+    CTRL15_READY_VL % 8 == 0 && CTRL15_READY_VL + ROCE_VARLEN_MAX_CHUNKS * 8 <= CTRL15_CREDIT
+);
+const _: () = assert!(
+    ROCE_FLAG_STRIDE % 8 == 0 && (ROCE_MAX_PEERS as u64) * 8 <= ROCE_FLAG_STRIDE
+);
+const _: () = assert!(
+    CTRL15_CREDIT % 8 == 0
+        && (CTRL15_CREDIT as u64)
+            + (ROCE_MAX_PEERS as u64) * 8
+            + ((ROCE_MAX_RAILS - 1) as u64) * ROCE_FLAG_STRIDE
+            <= ROCE_CTRL_BYTES_V15
 );
 const _: () = assert!((RING2_SIGNAL_STRIDE & (RING2_SIGNAL_STRIDE - 1)) == 0);
 const _: () = assert!(HAIRPIN_MAX_INFLIGHT_SEGS < ROCE_RESERVE_OPS);
@@ -95,6 +272,7 @@ const _: () = assert!(
 const _: () = assert!(
     RING2_MAX_OUTSTANDING * (RING2_SIGNAL_STRIDE as u32) * 2
         + ((RING2_SIGNAL_STRIDE as u32) - 1) * 2
+        + 1
         + ROCE_RELAY_OPS * 3
         + 4 * (RING_WINDOW as u32)
         <= ROCE_SEND_DEPTH
@@ -272,8 +450,9 @@ impl RoceLayout {
     }
 }
 
-/// Compute the 17-word pinned-region layout matching GPU kernels at `PROXY_ABI = 14`.
-pub fn roce_layout(
+/// Compute the 17-word pinned-region layout matching GPU kernels for `abi`.
+pub fn roce_layout_for_abi(
+    abi: RoceSeqAbi,
     world: usize,
     slot_bytes: u64,
     pipe_bytes: u64,
@@ -298,7 +477,7 @@ pub fn roce_layout(
     let send_bytes = slots_u64.checked_mul(slot_bytes)?;
     let send_off = recv_bytes.checked_add(flag_bytes)?;
     let ctrl_off = send_off.checked_add(send_bytes)?;
-    let pipe_send_off = ctrl_off.checked_add(ROCE_CTRL_BYTES)?;
+    let pipe_send_off = ctrl_off.checked_add(abi.ctrl_bytes())?;
 
     let shard_packs = (pipe_bytes / 16)
         .checked_add(world_u64 - 1)?

@@ -795,7 +795,7 @@ fn publish_inner(
                 schema::MAX_BODY,
             )));
         }
-        schema::validate_deployment(&body, &mut catalog)?;
+        schema::validate_deployment(&core, &body, &mut catalog)?;
         core.deployments.push(wire::DeploymentCommitment {
             deployment_id: body.deployment_id.clone(),
             body_digest: crate::core::protection::sha256(&encoded).to_vec(),

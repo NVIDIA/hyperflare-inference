@@ -1489,10 +1489,11 @@ unsafe fn runtime_input(
     Ok(flare::settings::RuntimeSettings {
         gpu: s.gpu,
         memory_limit: copy(s.memory_limit)?,
-        // Desktop settings do not yet expose pool limits; retain existing values on save.
+        // Desktop settings do not yet expose pool limits or KV extension; retain existing values on save.
         pool_vram: preserved.pool_vram.clone(),
         pool_ram: preserved.pool_ram.clone(),
         kv_cache_limit: copy(s.kv_cache_limit)?,
+        kv_cache_extend: preserved.kv_cache_extend.clone(),
         host: copy(s.host)?,
         port: u16::try_from(s.port).map_err(|_| "Listen port must be 1 through 65535")?,
         max_concurrency: optional(s.has_max_concurrency, s.max_concurrency)?,

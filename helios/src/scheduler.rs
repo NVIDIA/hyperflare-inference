@@ -45,6 +45,38 @@ pub struct RequestHandle {
 
 pub use flare_selene::StateSlotId;
 
+/// Reserved inter-tier KV page migration batch for one idle pinned checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvPageMigrationPlan {
+    pub checkpoint: CheckpointId,
+    /// `(source_page, destination_page)` pairs to copy across all KV planes.
+    pub pairs: Vec<(PageId, PageId)>,
+}
+
+/// Coalesced multi-checkpoint demotion batch sharing one GPU copy submission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvPageMigrationBatch {
+    pub plans: Vec<KvPageMigrationPlan>,
+    /// Flat concatenation of all `plans[*].pairs` with mutually disjoint sources and destinations.
+    pub pairs: Vec<(PageId, PageId)>,
+}
+
+/// Minimum expected decode tokens before promoting host VMM prefix pages back into device
+/// VRAM. Very short replies (e.g. `max_new_tokens == 1`) and `prompt_logprobs` requests attend
+/// directly to host VMM pages rather than paying bulk PCIe promotion bandwidth for a single step.
+pub const MIN_PROMOTE_DECODE_TOKENS: u32 = 8;
+
+/// Read-only device VRAM residency summary for a validated candidate admission plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceAdmissionDemand {
+    pub hit_checkpoint: Option<CheckpointId>,
+    /// Private/reserved pages admission will allocate beyond the matched prefix (including
+    /// inbound host-store restore pages when creating a new restore ticket).
+    pub tail_pages: usize,
+    /// Unpinned host VMM pages along `hit_checkpoint`'s ancestor chain eligible for promotion.
+    pub promotable_host_pages: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SchedulerLimits {
     pub max_active: usize,
@@ -123,6 +155,14 @@ pub struct SchedulerStats {
     pub free_slots: usize,
     pub retiring_slots: usize,
     pub free_pages: usize,
+    /// Free KV pages backed by device VRAM (`page_id < device_pages`).
+    pub free_device_pages: usize,
+    /// Free KV pages backed by host VMM (`page_id >= device_pages`).
+    pub free_host_pages: usize,
+    /// Idle checkpoint KV pages migrated from device VRAM to host VMM.
+    pub device_pages_demoted: u64,
+    /// Prefix-hit checkpoint KV pages promoted from host VMM back into device VRAM.
+    pub device_pages_promoted: u64,
     pub free_snapshots: usize,
     pub snapshot_capacity: usize,
     pub snapshot_backing_pages: usize,
@@ -695,6 +735,12 @@ pub struct RequestScheduler {
     cache: PrefixCheckpointCache,
     slots: Vec<Slot>,
     free_pages: BTreeSet<PageId>,
+    /// Physical page boundary separating device VRAM pages (`0..device_pages`) from
+    /// host VMM pages (`device_pages..limits.pages`).
+    device_pages: u32,
+    /// Incremental count of pages in `free_pages` with `page.0 < device_pages`, kept in sync
+    /// on every `free_pages` mutation so `stats()` and `free_device_page_count()` stay O(1).
+    free_device_pages: usize,
     free_image_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
@@ -804,6 +850,8 @@ impl RequestScheduler {
                 })
                 .collect(),
             free_pages: (0..limits.pages).map(PageId).collect(),
+            device_pages: limits.pages,
+            free_device_pages: limits.pages as usize,
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
@@ -1435,6 +1483,8 @@ impl RequestScheduler {
     }
     pub fn stats(&self) -> SchedulerStats {
         let cache = self.cache.stats();
+        let free_device_pages = self.free_device_page_count();
+        debug_assert!(free_device_pages <= self.free_pages.len());
         SchedulerStats {
             active_requests: self
                 .slots
@@ -1444,6 +1494,8 @@ impl RequestScheduler {
             free_slots: self.free_slot_count(),
             retiring_slots: self.slots.iter().filter(|slot| slot.retiring).count(),
             free_pages: self.free_pages.len(),
+            free_device_pages,
+            free_host_pages: self.free_pages.len().saturating_sub(free_device_pages),
             free_snapshots: self.free_snapshots.len(),
             checkpoint_anchor_guards: self.slots.iter().filter_map(|slot| slot.request.as_ref()).filter(|request| request.anchor_guard.is_some()).count(),
             snapshot_capacity: self.limits.snapshots as usize,
@@ -1469,6 +1521,453 @@ impl RequestScheduler {
     }
     pub fn free_page_count(&self) -> usize {
         self.free_pages.len()
+    }
+    /// Number of currently admitted requests occupying scheduler slots.
+    pub fn active_request_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.request.is_some())
+            .count()
+    }
+    /// Sets the device VRAM page boundary (`0..device_pages` in device VRAM;
+    /// `device_pages..pages` in host-backed CUDA VMM). Active requests allocate lowest page IDs
+    /// first via `BTreeSet::pop_first`, so device VRAM pages are consumed first and host VMM
+    /// pages absorb overflow and parked snapshot aliases.
+    pub fn set_device_pages(&mut self, device_pages: u32) {
+        self.device_pages = device_pages.min(self.limits.pages);
+        self.free_device_pages = if self.device_pages >= self.limits.pages {
+            self.free_pages.len()
+        } else {
+            self.free_pages.range(..PageId(self.device_pages)).count()
+        };
+    }
+    pub fn device_page_capacity(&self) -> u32 {
+        self.device_pages
+    }
+    pub fn free_device_page_count(&self) -> usize {
+        if self.device_pages >= self.limits.pages {
+            self.free_pages.len()
+        } else {
+            self.free_device_pages
+        }
+    }
+    pub(super) fn insert_free_page(&mut self, page: PageId) -> bool {
+        let inserted = self.free_pages.insert(page);
+        if inserted && page.0 < self.device_pages {
+            self.free_device_pages += 1;
+        }
+        inserted
+    }
+    pub(super) fn extend_free_pages(&mut self, pages: impl IntoIterator<Item = PageId>) {
+        for page in pages {
+            self.insert_free_page(page);
+        }
+    }
+    pub(super) fn remove_free_page(&mut self, page: PageId) -> bool {
+        let removed = self.free_pages.remove(&page);
+        if removed && page.0 < self.device_pages {
+            self.free_device_pages -= 1;
+        }
+        removed
+    }
+    pub(super) fn pop_free_page(&mut self) -> Option<PageId> {
+        let page = self.free_pages.pop_first()?;
+        if page.0 < self.device_pages {
+            self.free_device_pages -= 1;
+        }
+        Some(page)
+    }
+    fn release_unaliased_destinations(&mut self, pairs: &[(PageId, PageId)]) {
+        for &(_, dst) in pairs {
+            if self.page_snapshot_refs[dst.0 as usize] == 0 {
+                self.insert_free_page(dst);
+            }
+        }
+    }
+    /// Read-only feasibility check matching `admit_planned_with_checkpoint_accounting` so
+    /// inter-tier KV migration never mutates device VRAM for an admission that will fail
+    /// validation or capacity checks.
+    pub fn can_admit_planned(
+        &self,
+        spec: &RequestSpec,
+        plan: &AdmissionPlan,
+        inbound: Option<&InboundRequest>,
+    ) -> bool {
+        let page_tokens = self.capabilities.page_tokens as u64;
+        if let Some(inbound) = inbound {
+            let consumed = inbound.consumed_tokens;
+            if inbound.key.consumed_tokens != consumed
+                || consumed <= plan.lookup.consumed_tokens
+                || plan.history.key_at(consumed) != Some(inbound.key)
+                || inbound.pages as u64
+                    != consumed / page_tokens - plan.lookup.consumed_tokens / page_tokens
+            {
+                return false;
+            }
+        }
+        if self.free_slot().is_err() {
+            return false;
+        }
+        let consumed = inbound.map_or(plan.lookup.consumed_tokens, |i| i.consumed_tokens);
+        let creating = inbound.is_some_and(|i| !self.tickets.contains_key(&i.key));
+        let reserved_count = self.admission_pages(
+            spec.prompt.len(),
+            spec.max_new_tokens,
+            spec.growable_output,
+            consumed,
+        );
+        if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
+            return false;
+        }
+        if spec.growable_output && self.has_starved_request() {
+            return false;
+        }
+        let (ticket_pages, ticket_snapshots) = match inbound {
+            Some(inbound) if creating => (inbound.pages, 1),
+            _ => (0, 0),
+        };
+        let needed_pages = reserved_count + ticket_pages;
+        let snapshot_ok = ticket_snapshots == 0 || self.available_snapshot(needed_pages).is_some();
+        if self.free_pages.len() >= needed_pages && snapshot_ok {
+            return true;
+        }
+        if self.pending_resources(needed_pages, ticket_snapshots) {
+            return false;
+        }
+        let pinned = if inbound.is_none() || creating {
+            plan.lookup.checkpoint
+        } else {
+            None
+        };
+        let reclaimable = match pinned {
+            Some(id) => match self.cache.reclaimable_if_pinned(id) {
+                Ok(rec) => rec,
+                Err(_) => return false,
+            },
+            None => self.cache.reclaimable_unpinned(),
+        };
+        self.projected_fits_after(&reclaimable, needed_pages, ticket_snapshots)
+    }
+    /// Computes a validated admission plan's device VRAM page demand without re-hashing
+    /// `PrefixHistory` or mutating scheduler state.
+    ///
+    /// Returns `None` on single-tier pools, while any active request or GPU submission is
+    /// live (so synchronous inter-tier copies never stall concurrent decoders), or when the
+    /// planned admission cannot currently succeed.
+    pub fn device_admission_demand_for_plan(
+        &self,
+        spec: &RequestSpec,
+        plan: &AdmissionPlan,
+        inbound: Option<&InboundRequest>,
+    ) -> Option<DeviceAdmissionDemand> {
+        if self.device_pages >= self.limits.pages
+            || self.active_request_count() != 0
+            || !self.submissions.is_empty()
+            || !self.can_admit_planned(spec, plan, inbound)
+        {
+            return None;
+        }
+        let consumed = inbound.map_or(plan.lookup.consumed_tokens, |i| i.consumed_tokens);
+        let creating = inbound.is_some_and(|i| !self.tickets.contains_key(&i.key));
+        let inbound_pages = if creating {
+            inbound.map_or(0, |i| i.pages)
+        } else {
+            0
+        };
+        let tail_pages = self
+            .admission_pages(
+                spec.prompt.len(),
+                spec.max_new_tokens,
+                spec.growable_output,
+                consumed,
+            )
+            .saturating_add(inbound_pages);
+        let promotable_host_pages = if !spec.prompt_logprobs
+            && spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
+        {
+            plan.lookup
+                .checkpoint
+                .map(|leaf| self.cache.promotable_host_page_count(leaf, self.device_pages))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        Some(DeviceAdmissionDemand {
+            hit_checkpoint: plan.lookup.checkpoint,
+            tail_pages,
+            promotable_host_pages,
+        })
+    }
+    /// Reserves up to `max_pages` unaliased host VMM destination slots and pins the lowest-priority
+    /// idle checkpoint holding device VRAM pages so the executor can copy its KV planes out of VRAM.
+    pub fn begin_device_demotion(&mut self, max_pages: usize) -> Result<Option<KvPageMigrationPlan>> {
+        self.begin_device_demotion_excluding(max_pages, None)
+    }
+    /// Same as [`Self::begin_device_demotion`], excluding `exclude_leaf` and its ancestors so an
+    /// imminent prefix-hit admission does not evict its own hot device VRAM pages.
+    pub fn begin_device_demotion_excluding(
+        &mut self,
+        max_pages: usize,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> Result<Option<KvPageMigrationPlan>> {
+        if max_pages == 0 || self.device_pages >= self.limits.pages {
+            return Ok(None);
+        }
+        let Some(checkpoint) = self
+            .cache
+            .demotable_device_checkpoint_excluding(self.device_pages, exclude_leaf)
+        else {
+            return Ok(None);
+        };
+        let sources: Vec<PageId> = self
+            .cache
+            .checkpoint(checkpoint)?
+            .tail_pages()
+            .iter()
+            .copied()
+            .filter(|p| p.0 < self.device_pages)
+            .take(max_pages)
+            .collect();
+        if sources.is_empty() {
+            return Ok(None);
+        }
+        let destinations: Vec<PageId> = self
+            .free_pages
+            .range(PageId(self.device_pages)..)
+            .copied()
+            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+            .take(sources.len())
+            .collect();
+        if destinations.is_empty() {
+            return Ok(None);
+        }
+        self.cache.pin(checkpoint)?;
+        let count = destinations.len();
+        for &dst in &destinations {
+            self.remove_free_page(dst);
+        }
+        let pairs = sources
+            .into_iter()
+            .take(count)
+            .zip(destinations)
+            .collect();
+        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))
+    }
+    /// Completes a device-VRAM-to-host-VMM checkpoint page migration after GPU copy completion,
+    /// updating the checkpoint's page table and returning its freed device pages to `free_pages`.
+    pub fn commit_device_demotion(&mut self, plan: KvPageMigrationPlan) -> Result<usize> {
+        let moved = self.commit_kv_migration_plan(plan)?;
+        self.stats.device_pages_demoted =
+            self.stats.device_pages_demoted.saturating_add(moved as u64);
+        Ok(moved)
+    }
+    /// Reserves up to `max_pages` unaliased device VRAM destination slots and pins the nearest idle
+    /// ancestor of `leaf` holding host VMM pages (most-recent pages first) so the executor can
+    /// promote its KV planes back into VRAM before a prefix-hit request runs.
+    pub fn begin_device_promotion(
+        &mut self,
+        leaf: CheckpointId,
+        max_pages: usize,
+    ) -> Result<Option<KvPageMigrationPlan>> {
+        if max_pages == 0 || self.device_pages >= self.limits.pages {
+            return Ok(None);
+        }
+        let Some(checkpoint) = self.cache.promotable_host_checkpoint(leaf, self.device_pages) else {
+            return Ok(None);
+        };
+        let sources: Vec<PageId> = self
+            .cache
+            .checkpoint(checkpoint)?
+            .tail_pages()
+            .iter()
+            .rev()
+            .copied()
+            .filter(|p| p.0 >= self.device_pages)
+            .take(max_pages)
+            .collect();
+        if sources.is_empty() {
+            return Ok(None);
+        }
+        let destinations: Vec<PageId> = self
+            .free_pages
+            .range(..PageId(self.device_pages))
+            .copied()
+            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+            .take(sources.len())
+            .collect();
+        if destinations.is_empty() {
+            return Ok(None);
+        }
+        self.cache.pin(checkpoint)?;
+        let count = destinations.len();
+        for &dst in &destinations {
+            self.remove_free_page(dst);
+        }
+        let pairs = sources
+            .into_iter()
+            .take(count)
+            .zip(destinations)
+            .collect();
+        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))
+    }
+    /// Completes a host-VMM-to-device-VRAM checkpoint page promotion after GPU copy completion,
+    /// updating the checkpoint's page table and returning its freed host VMM pages to `free_pages`.
+    pub fn commit_device_promotion(&mut self, plan: KvPageMigrationPlan) -> Result<usize> {
+        let moved = self.commit_kv_migration_plan(plan)?;
+        self.stats.device_pages_promoted =
+            self.stats.device_pages_promoted.saturating_add(moved as u64);
+        Ok(moved)
+    }
+    /// Rolls back a planned inter-tier migration on copy error. Destination pages are returned
+    /// to `free_pages` only when the caller confirms the GPU stream drained cleanly.
+    pub fn abort_kv_migration(&mut self, plan: KvPageMigrationPlan, drained: bool) -> Result<()> {
+        self.cache.unpin(plan.checkpoint)?;
+        if drained {
+            self.release_unaliased_destinations(&plan.pairs);
+        }
+        Ok(())
+    }
+    fn commit_kv_migration_plan(&mut self, plan: KvPageMigrationPlan) -> Result<usize> {
+        let moved = plan.pairs.len();
+        self.cache.unpin(plan.checkpoint)?;
+        if let Err(error) = self.cache.remap_tail_pages(plan.checkpoint, &plan.pairs) {
+            self.release_unaliased_destinations(&plan.pairs);
+            return Err(error);
+        }
+        for &(old, _) in &plan.pairs {
+            debug_assert_eq!(self.page_snapshot_refs[old.0 as usize], 0);
+            self.insert_free_page(old);
+        }
+        Ok(moved)
+    }
+    /// Scans the prefix tree once and coalesces up to `max_pages` device-VRAM pages across one or
+    /// more cold idle checkpoints (excluding `exclude_leaf` and its ancestors) into a single GPU
+    /// copy batch.
+    pub fn begin_device_demotion_batch_excluding(
+        &mut self,
+        max_pages: usize,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> Result<Option<KvPageMigrationBatch>> {
+        if max_pages == 0 || self.device_pages >= self.limits.pages {
+            return Ok(None);
+        }
+        let candidates = self
+            .cache
+            .demotable_device_checkpoints_excluding(self.device_pages, exclude_leaf);
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let destinations: Vec<PageId> = self
+            .free_pages
+            .range(PageId(self.device_pages)..)
+            .copied()
+            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+            .take(max_pages)
+            .collect();
+        if destinations.is_empty() {
+            return Ok(None);
+        }
+        let mut dst_iter = destinations.into_iter();
+        let mut remaining = dst_iter.len();
+        let mut plans: Vec<KvPageMigrationPlan> = Vec::new();
+        let mut all_pairs = Vec::new();
+        for checkpoint in candidates {
+            if remaining == 0 {
+                break;
+            }
+            let sources: Vec<PageId> = self
+                .cache
+                .checkpoint(checkpoint)?
+                .tail_pages()
+                .iter()
+                .copied()
+                .filter(|p| p.0 < self.device_pages)
+                .take(remaining)
+                .collect();
+            if sources.is_empty() {
+                continue;
+            }
+            if let Err(error) = self.cache.pin(checkpoint) {
+                for prior in &plans {
+                    let _ = self.cache.unpin(prior.checkpoint);
+                    self.release_unaliased_destinations(&prior.pairs);
+                }
+                return Err(error);
+            }
+            let mut pairs = Vec::with_capacity(sources.len());
+            for src in sources {
+                let dst = dst_iter.next().expect("remaining bounded by dst_iter length");
+                self.remove_free_page(dst);
+                pairs.push((src, dst));
+                all_pairs.push((src, dst));
+                remaining -= 1;
+            }
+            plans.push(KvPageMigrationPlan { checkpoint, pairs });
+        }
+        if plans.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(KvPageMigrationBatch {
+            plans,
+            pairs: all_pairs,
+        }))
+    }
+    /// Completes a coalesced multi-checkpoint demotion batch after GPU copy completion.
+    ///
+    /// Unpins every checkpoint in the batch before remapping so ancestor-descendant pairs
+    /// demoted together both return to zero pins before `remap_tail_pages`.
+    pub fn commit_device_demotion_batch(&mut self, batch: KvPageMigrationBatch) -> Result<usize> {
+        for (index, plan) in batch.plans.iter().enumerate() {
+            if let Err(error) = self.cache.unpin(plan.checkpoint) {
+                for rest in &batch.plans[index + 1..] {
+                    let _ = self.cache.unpin(rest.checkpoint);
+                }
+                for p in &batch.plans {
+                    self.release_unaliased_destinations(&p.pairs);
+                }
+                return Err(error);
+            }
+        }
+        let mut total_moved = 0usize;
+        for (index, plan) in batch.plans.iter().enumerate() {
+            if let Err(error) = self.cache.remap_tail_pages(plan.checkpoint, &plan.pairs) {
+                for unremapped in &batch.plans[index..] {
+                    self.release_unaliased_destinations(&unremapped.pairs);
+                }
+                self.stats.device_pages_demoted = self
+                    .stats
+                    .device_pages_demoted
+                    .saturating_add(total_moved as u64);
+                return Err(error);
+            }
+            for &(old, _) in &plan.pairs {
+                debug_assert_eq!(self.page_snapshot_refs[old.0 as usize], 0);
+                self.insert_free_page(old);
+            }
+            total_moved += plan.pairs.len();
+        }
+        self.stats.device_pages_demoted = self
+            .stats
+            .device_pages_demoted
+            .saturating_add(total_moved as u64);
+        Ok(total_moved)
+    }
+    /// Rolls back a coalesced demotion batch on copy error.
+    pub fn abort_kv_migration_batch(
+        &mut self,
+        batch: KvPageMigrationBatch,
+        drained: bool,
+    ) -> Result<()> {
+        let mut first_err = None;
+        for plan in batch.plans {
+            if let Err(error) = self.abort_kv_migration(plan, drained) {
+                first_err.get_or_insert(error);
+            }
+        }
+        match first_err {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
     pub fn free_snapshot_count(&self) -> usize {
         self.free_snapshots.len()
@@ -1665,7 +2164,7 @@ impl RequestScheduler {
             let take = want.min(self.free_pages.len());
             // Reserved pages are taken from the back, so new pages go behind the remaining ones.
             let mut pages: Vec<_> = (0..take)
-                .map(|_| self.free_pages.pop_first().unwrap())
+                .map(|_| self.pop_free_page().unwrap())
                 .rev()
                 .collect();
             let request = self.slots[slot].request.as_mut().unwrap();
@@ -1742,7 +2241,7 @@ impl RequestScheduler {
         };
         let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
         let unused = std::mem::take(&mut request.reserved_pages);
-        self.free_pages.extend(unused);
+        self.extend_free_pages(unused);
         if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_tokens))? {
             let request = self.request_mut(handle)?;
             request.terminal_snapshot = Some(snapshot);
@@ -1850,7 +2349,7 @@ impl RequestScheduler {
     }
 
     /// Recheck GPU residency in place without cloning the queued history or core parameters.
-    #[cfg(feature = "server")]
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn refresh_admission_plan_in_place(&mut self, plan: &mut AdmissionPlan) -> Result<()> {
         plan.lookup = self.cache.lookup(&plan.history)?;
         Ok(())
@@ -1990,7 +2489,7 @@ impl RequestScheduler {
                     .reserve_snapshot(reserved_count + ticket_pages)
                     .unwrap();
                 let pages: Vec<_> = (0..inbound.pages)
-                    .map(|_| self.free_pages.pop_first().unwrap())
+                    .map(|_| self.pop_free_page().unwrap())
                     .collect();
                 self.tickets.insert(
                     inbound.key,
@@ -2018,7 +2517,7 @@ impl RequestScheduler {
             }
         }
         let mut reserved_pages: Vec<_> = (0..reserved_count)
-            .map(|_| self.free_pages.pop_first().unwrap())
+            .map(|_| self.pop_free_page().unwrap())
             .collect();
         reserved_pages.reverse();
         let (phase, prefix, prefix_snapshot, shared_pages) = if inbound.is_some() {
@@ -2182,7 +2681,7 @@ impl RequestScheduler {
         let (id, ready) = match result {
             PublishResult::Created { id, ready } => (id, ready),
             PublishResult::Existing { id, ready } => {
-                self.free_pages.extend(ticket.pages.iter().copied());
+                self.extend_free_pages(ticket.pages.iter().copied());
                 self.release_snapshot(ticket.snapshot);
                 (id, ready)
             }
@@ -2226,7 +2725,7 @@ impl RequestScheduler {
     }
 
     fn fail_ticket(&mut self, ticket: Ticket) -> Result<Vec<RequestHandle>> {
-        self.free_pages.extend(ticket.pages);
+        self.extend_free_pages(ticket.pages);
         self.release_snapshot(ticket.snapshot);
         if let Some(parent) = ticket.parent {
             self.cache.unpin(parent)?;
@@ -2342,7 +2841,7 @@ impl RequestScheduler {
         for id in update.published {
             self.record_publication(id);
         }
-        self.free_pages.extend(update.reusable.pages);
+        self.extend_free_pages(update.reusable.pages);
         for snapshot in update.reusable.snapshots {
             self.release_snapshot(snapshot);
         }
@@ -2559,7 +3058,7 @@ impl RequestScheduler {
             // Unsubmitted page reservations may be rebound around the snapshot's backing pages.
             let pages = std::mem::take(&mut self.request_mut(handle)?.reserved_pages);
             let count = pages.len();
-            self.free_pages.extend(pages);
+            self.extend_free_pages(pages);
             let resources = self.ensure_resources(count, 1);
             let snapshot = if resources.is_ok() {
                 self.reserve_snapshot(count)
@@ -2567,7 +3066,7 @@ impl RequestScheduler {
                 None
             };
             let mut reserved: Vec<_> = (0..count)
-                .map(|_| self.free_pages.pop_first().unwrap())
+                .map(|_| self.pop_free_page().unwrap())
                 .collect();
             reserved.reverse();
             self.request_mut(handle)?.reserved_pages = reserved;
@@ -3293,7 +3792,7 @@ impl RequestScheduler {
                 let request = self.request_mut(handle)?;
                 if request.pending == 0 {
                     let unused = std::mem::take(&mut request.reserved_pages);
-                    self.free_pages.extend(unused);
+                    self.extend_free_pages(unused);
                 }
             }
             let armed = if matches!(kind, Some(BoundaryKind::ConditionedWindow)) { None }
@@ -3450,7 +3949,7 @@ impl RequestScheduler {
                 if let Some(slot) = retired.image_slot {
                     self.free_image_slots.insert(slot);
                 }
-                self.free_pages.extend(retired.pages);
+                self.extend_free_pages(retired.pages);
                 for snapshot in retired.snapshots.into_iter().flatten() {
                     self.release_snapshot(snapshot);
                 }
@@ -3685,6 +4184,8 @@ mod policy_tests;
 #[cfg(test)]
 mod vision_window_tests;
 
+#[cfg(test)]
+mod kv_migration_lifecycle_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 
