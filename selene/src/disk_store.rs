@@ -2715,6 +2715,7 @@ impl DiskStore {
                 || root.pinned()
                 || root.children() == 0
                 || protected_chain.contains(&root.key)
+                || !self.drain_node_reclaimable(root)
             {
                 continue;
             }
@@ -3232,7 +3233,11 @@ impl DiskStore {
     }
 
     pub(crate) fn preserves_all_committed(&self) -> bool {
-        self.preserve_committed && self.drain_eviction.is_none()
+        self.preserve_committed
+            && self
+                .drain_eviction
+                .as_ref()
+                .is_none_or(|drain| drain.cutoff_accessed == 0)
     }
 
     fn drain_node_reclaimable(&self, node: &Node<DiskRecord>) -> bool {
@@ -3252,19 +3257,26 @@ impl DiskStore {
         if drain.cutoff_accessed == 0 {
             return false;
         }
-        let mut available = self.free_retention_bytes();
-        if available >= bytes {
+        let effective_limit = self
+            .budget
+            .as_ref()
+            .map_or(self.limit, |budget| budget.checkpoint_limit())
+            .min(self.limit);
+        if bytes > effective_limit {
+            return false;
+        }
+        let needed = self
+            .used
+            .saturating_add(bytes)
+            .saturating_sub(effective_limit);
+        if needed == 0 {
             return true;
         }
         let mut eligible: Vec<&Node<DiskRecord>> = self
             .index
             .ordered()
-            .filter(|node| {
-                node.ready
-                    && !node.pinned()
-                    && node.accessed() < drain.cutoff_accessed
-                    && !drain.protected.contains(&node.key)
-            })
+            .take_while(|node| node.accessed() < drain.cutoff_accessed)
+            .filter(|node| node.ready && !node.pinned() && !drain.protected.contains(&node.key))
             .collect();
         if eligible.is_empty() {
             return false;
@@ -3273,6 +3285,7 @@ impl DiskStore {
         // propagates bottom-up in one pass.
         eligible.sort_unstable_by(|a, b| b.key.consumed_tokens.cmp(&a.key.consumed_tokens));
         let mut whole_evictable: HashSet<PrefixKey> = HashSet::with_capacity(eligible.len());
+        let mut reclaimed = 0u64;
         for node in &eligible {
             if node
                 .child_keys()
@@ -3280,8 +3293,8 @@ impl DiskStore {
                 .all(|child| whole_evictable.contains(child))
             {
                 whole_evictable.insert(node.key);
-                available = available.saturating_add(node.location.bytes);
-                if available >= bytes {
+                reclaimed = reclaimed.saturating_add(node.location.bytes);
+                if reclaimed >= needed {
                     return true;
                 }
             }
@@ -3294,9 +3307,7 @@ impl DiskStore {
             }
             let can_thin = node.row
                 && node.location.header.capture_role() == crate::CaptureRole::Endpoint
-                && (node.parent.is_some()
-                    || (self.thinning.contains(&node.key)
-                        && self.index.row_redundant(&node.key, true)))
+                && node.parent.is_some()
                 && self.index.has_row_below(&node.key, |desc| {
                     desc.ready && desc.row && !whole_evictable.contains(&desc.key)
                 });
@@ -3305,8 +3316,8 @@ impl DiskStore {
                     .location
                     .bytes
                     .saturating_sub(node.location.header.row_segment);
-                available = available.saturating_add(freed);
-                if available >= bytes {
+                reclaimed = reclaimed.saturating_add(freed);
+                if reclaimed >= needed {
                     return true;
                 }
             }
@@ -3373,14 +3384,10 @@ impl DiskStore {
             return Ok(false);
         }
         if self.free_retention_bytes() < bytes {
-            if self.preserve_committed {
-                if !self.drain_can_reclaim(bytes) {
-                    return Ok(false);
-                }
-                self.thin_rows_for(bytes);
-            } else {
-                self.thin_rows_for(bytes);
+            if self.preserve_committed && !self.drain_can_reclaim(bytes) {
+                return Ok(false);
             }
+            self.thin_rows_for(bytes);
         }
         while self.free_retention_bytes() < bytes {
             if self.preserves_all_committed() {
@@ -3468,7 +3475,7 @@ impl DiskStore {
                     .min(self.limit))
     }
 
-    fn pending_bytes(&self) -> u64 {
+    pub(crate) fn pending_bytes(&self) -> u64 {
         self.maintenance
             .values()
             .map(|reclaim| match reclaim.kind {
