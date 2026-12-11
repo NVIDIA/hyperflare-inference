@@ -1780,13 +1780,37 @@ pub(super) fn cache_sizing(
     capture: bool,
 ) -> Result<CacheSizingSummary> {
     let reserve = headroom(server_config)?;
-    let page_tokens = server_config["page_tokens"]
-        .as_u64()
-        .filter(|&tokens| tokens != 0)
-        .ok_or_else(|| invalid("model requires physical page geometry"))?;
     let mut contract: crate::model::PreparedContract =
         serde_json::from_value(server_config["model_contract"].clone())
             .map_err(|error| invalid(format!("invalid prepared storage contract: {error}")))?;
+    let has_kv_planes = cores.iter().any(|core| {
+        core.allocations
+            .iter()
+            .any(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 1))
+    });
+    let raw_page_tokens = server_config["page_tokens"].as_u64().unwrap_or(0);
+    let zero_kv = !has_kv_planes && raw_page_tokens == 0 && contract.cache.page_tokens == 0;
+    if zero_kv {
+        if options.prefix_cache.enabled()
+            || options.prefix_cache.compression != crate::offload::KvCompression::Off
+        {
+            return Err(invalid(
+                "prefix cache offload is not supported for models without a KV cache",
+            ));
+        }
+        if options.kv_cache_limit != KvCacheLimit::Memory {
+            return Err(invalid(
+                "KV cache limits are not supported for models without a KV cache",
+            ));
+        }
+    }
+    let page_tokens = if zero_kv {
+        0
+    } else {
+        NonZeroU64::new(raw_page_tokens)
+            .ok_or_else(|| invalid("model requires physical page geometry"))?
+            .get()
+    };
     let execution = cores
         .first()
         .and_then(|core| core.execution.as_ref())
@@ -1816,11 +1840,12 @@ pub(super) fn cache_sizing(
     let context = server_config["max_sequence_tokens"]
         .as_u64()
         .ok_or_else(|| invalid("model requires a prepared context ceiling"))?;
-    let ceiling = page_ceiling(options.kv_cache_limit, context, active as u64, &contract)?;
-    let minimum_pages = ceiling.map_or(
-        active as u64 * 8192u64.div_ceil(page_tokens),
-        |limit| limit.minimum,
-    );
+    let minimum_pages = if zero_kv {
+        0
+    } else {
+        let ceiling = page_ceiling(options.kv_cache_limit, context, active as u64, &contract)?;
+        minimum_kv_pages(active as u64, page_tokens, ceiling)?
+    };
     let (offload_bytes, offload_host) = if options.prefix_cache.enabled() {
         let codec_layout = if options.prefix_cache.compression != crate::offload::KvCompression::Off {
             Some(contract.cache.codec_layout.as_ref().ok_or_else(|| {
@@ -1829,7 +1854,7 @@ pub(super) fn cache_sizing(
         } else {
             None
         };
-        let geometry = cores
+        let mut geometry = cores
             .iter()
             .map(|core| {
                 cache_geometry(
@@ -1847,6 +1872,9 @@ pub(super) fn cache_sizing(
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+        for g in &mut geometry {
+            g.placement = options.prefix_cache.compression;
+        }
         let staging = input_window;
         let max_seq_pages = NonZeroU64::new(context)
             .map(|c| max_sequence_pages(c, contract.cache.page_tokens))

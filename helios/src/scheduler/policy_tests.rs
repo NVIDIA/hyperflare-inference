@@ -12680,6 +12680,7 @@ fn restored_deep_only_speculative_refresh_commits_and_skips_shallow_refresh() {
             estimated_duration_ns: 0,
             input_bindings: vec![],
             tuned_bindings: vec![],
+            output_bindings: Vec::new(),
         });
         graphs.push(GraphDescriptor {
             name: "spec-b4-w4".into(),
@@ -12695,6 +12696,7 @@ fn restored_deep_only_speculative_refresh_commits_and_skips_shallow_refresh() {
             estimated_duration_ns: 0,
             input_bindings: vec![],
             tuned_bindings: vec![],
+            output_bindings: Vec::new(),
         });
         graphs
     };
@@ -12864,6 +12866,7 @@ fn coalescing_prefill_log_bonus_matches_reference_and_bounds_powered_evaluations
             estimated_duration_ns: 0,
             input_bindings: vec![],
             tuned_bindings: vec![],
+            output_bindings: Vec::new(),
         });
     }
     let mut policy = PolicyConfig::default();
@@ -13028,6 +13031,7 @@ fn mixed_shallow_and_deep_speculative_cohorts_price_each_bin_consistently_and_al
         estimated_duration_ns: 0,
         input_bindings: vec![],
         tuned_bindings: vec![],
+        output_bindings: Vec::new(),
     };
     let build = |graphs: &[GraphDescriptor]| {
         let mut s = RequestScheduler::new(
@@ -13332,6 +13336,7 @@ fn speculative_refresh_probes_opposite_bin_of_winning_ordinary_shape() {
         estimated_duration_ns: 0,
         input_bindings: vec![],
         tuned_bindings: vec![],
+        output_bindings: Vec::new(),
     };
     let build = |graphs: &[GraphDescriptor]| {
         let mut s = RequestScheduler::new(
@@ -13496,4 +13501,174 @@ fn speculative_refresh_probes_opposite_bin_of_winning_ordinary_shape() {
     assert_eq!(refresh_shallow.selected_cost.freshness, CostFreshness::Stale);
     sym.commit(&refresh_shallow, Fence(1))
         .expect("committing shallow opposite-bin RefreshStart on deep ordinary winner must succeed");
+}
+
+#[test]
+fn ttft_max_chunk_survives_resize_prefill_on_refused_interior_cut() {
+    use crate::execution::GraphDescriptor;
+
+    let build = |with_mixed: bool, policy: PolicyConfig| {
+        let caps = [512usize, 1024, 2048, 4096, 8192];
+        let mut s = RequestScheduler::new(
+            [7; 32],
+            SchedulerLimits {
+                max_active: 4,
+                request_slots: 4,
+                max_sequence_tokens: 32_768,
+                prefill_chunk_size: 8_192,
+                pages: 4_096,
+                snapshots: 2,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 1,
+                vocabulary: 1024,
+                page_tokens: 128,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.policy = policy;
+        s.prefill_graphs(&caps).unwrap();
+        s.terminal_prefill_graphs(&caps).unwrap();
+        let mk = |name: String,
+                  kind: GraphKind,
+                  batch: usize,
+                  cap: usize,
+                  prefill: usize,
+                  handle: usize,
+                  ns: u64| GraphDescriptor {
+            name,
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: prefill,
+            estimated_duration_ns: ns,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+        };
+        let mut graphs = vec![
+            mk("init-1".into(), GraphKind::Init, 1, 1, 0, 1, MS),
+            mk("decode-1".into(), GraphKind::Decode, 1, 1, 0, 2, 20 * MS),
+            mk("snap-1".into(), GraphKind::Snapshot, 1, 1, 0, 3, MS),
+        ];
+        for (i, &c) in caps.iter().enumerate() {
+            let ms = 10 + (c as u64) / 32;
+            graphs.push(mk(format!("p-{c}"), GraphKind::Prefill, 1, c, 0, 100 + i, ms * MS));
+            graphs.push(mk(
+                format!("t-{c}"),
+                GraphKind::TerminalPrefill,
+                1,
+                c,
+                0,
+                200 + i,
+                (ms + 2) * MS,
+            ));
+        }
+        if with_mixed {
+            let mixed_caps = [(2usize, 1usize, 1024usize), (2, 1, 2048), (2, 1, 8192)];
+            for (i, &(b, w, p)) in mixed_caps.iter().enumerate() {
+                // Keep Mixed strictly faster than pure prefill so the TTFT guard selects Mixed.
+                let ms = 8 + (p as u64) / 64;
+                graphs.push(mk(format!("m-{p}"), GraphKind::Mixed, b, w, p, 300 + i, ms * MS));
+            }
+            s.mixed_graphs(&mixed_caps).unwrap();
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        s
+    };
+
+    // Case 1: Pure prefill with age_price == 0.0 (no active decoders) under ttft_max_chunk = 2048.
+    // Interior checkpoint cut at 768 passes estimated_checkpoint_cut but fails snapshot quoting once
+    // free_snapshots is exhausted; resize_prefill must stay within ttft_max_chunk instead of
+    // expanding to 8192.
+    let mut pure = build(
+        false,
+        PolicyConfig {
+            ttft_target_ms: 50.0,
+            ttft_max_chunk: 2048,
+            checkpoint_extra_work_fraction: 1.0,
+            ..PolicyConfig::default()
+        },
+    );
+    let prompt = add(&mut pure, 1, 24_000, 64);
+    pure.request_mut(prompt).unwrap().message_boundaries = vec![768, 24_000];
+    initialize(&mut pure, prompt);
+    pure.now_ns = 100 * MS;
+    pure.free_snapshots.clear();
+    {
+        let req = pure.request(prompt).unwrap();
+        assert_eq!(pure.estimated_checkpoint_cut(req), Some(768));
+        assert_eq!(pure.checkpoint_cut(req), Some(24_000));
+    }
+    let (_, age_price, _) = pure.lane_values(pure.window_remaining().unwrap());
+    assert_eq!(age_price, 0.0);
+    let plan = pure.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Prefill);
+    assert!(
+        plan.token_capacity <= 2048 && plan.lanes[0].tokens <= 2048,
+        "pure prefill resize_prefill must respect ttft_max_chunk=2048 when age_price==0, got cap={} tokens={}",
+        plan.token_capacity,
+        plan.lanes[0].tokens
+    );
+
+    // Case 2: Mixed graph under ttft_max_chunk = 2048, both with age_price > 0 and age_price == 0.
+    for (label, policy) in [
+        (
+            "balanced (age_price > 0)",
+            PolicyConfig {
+                ttft_target_ms: 50.0,
+                ttft_max_chunk: 2048,
+                checkpoint_extra_work_fraction: 1.0,
+                ..PolicyConfig::default()
+            },
+        ),
+        (
+            "throughput (age_price == 0)",
+            PolicyConfig {
+                ttft_target_ms: 50.0,
+                ttft_max_chunk: 2048,
+                checkpoint_extra_work_fraction: 1.0,
+                ..PolicyConfig::throughput()
+            },
+        ),
+    ] {
+        let mut mixed = build(true, policy);
+        let decoder = add(&mut mixed, 1, 256, 128);
+        ready(&mut mixed, &[decoder]);
+        let overdue = add(&mut mixed, 2, 24_000, 64);
+        mixed.request_mut(overdue).unwrap().message_boundaries = vec![768, 24_000];
+        initialize(&mut mixed, overdue);
+        mixed.now_ns = 100 * MS;
+        mixed.free_snapshots.clear();
+        {
+            let req = mixed.request(overdue).unwrap();
+            assert_eq!(mixed.estimated_checkpoint_cut(req), Some(768));
+            assert_eq!(mixed.checkpoint_cut(req), Some(24_000));
+        }
+        let plan = mixed.plan().unwrap();
+        assert_eq!(
+            plan.kind,
+            GraphKind::Mixed,
+            "{label}: expected Mixed plan for overdue prompt with active decoder"
+        );
+        let mixed_step = plan.step.mixed.as_ref().unwrap();
+        let prefill_tokens = plan.lanes[mixed_step.prefill_row.unwrap()].tokens;
+        assert!(
+            mixed_step.prefill_capacity <= 2048 && prefill_tokens <= 2048,
+            "{label}: Mixed resize_prefill must respect ttft_max_chunk=2048, got prefill_cap={} tokens={}",
+            mixed_step.prefill_capacity,
+            prefill_tokens
+        );
+    }
 }

@@ -1182,7 +1182,7 @@ impl NativeModel {
             prepared,
             peer_readers,
             mut engram,
-            mut engram_tokens,
+            engram_tokens,
             has_scale_planes,
             staging_bytes,
         } = catalog.stage(devices, phase)?;

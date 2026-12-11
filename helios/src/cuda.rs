@@ -2074,6 +2074,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "runtime-core")]
     #[test]
     #[ignore = "requires CUDA device 0"]
     fn write_then_wait_value_round_trips_on_gpu() {

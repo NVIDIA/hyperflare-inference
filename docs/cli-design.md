@@ -181,7 +181,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   when omitted, uses each GPU's CUDA driver total minus the 606 MiB idle reserve;
   when live GPUs are visible, assumed free memory cannot exceed device total;
   when no GPU is visible, e.g. `CUDA_VISIBLE_DEVICES=""`, the explicit free size
-  also stands in for device total).
+  also stands in for device total). The planner models discrete GPUs only (it
+  does not model integrated-GPU shared-memory budgets) and refuses prefix-cache
+  pools, multi-host cores, `--kv-cache-extend` modes other than `off`, and cores
+  declaring `Capacity::DEVICE_POOL` allocations (`--pool-vram`) or
+  `Execution.async_transfers` channels (`--pool-ram`).
 - **Scheduler controls.** `--scheduler-policy balanced|throughput|interactive`
   (default `balanced`) preserves token-service fairness; `interactive` uses
   `balanced` coefficients with a `50 ms` first-token wait target
