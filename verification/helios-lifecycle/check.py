@@ -1276,13 +1276,19 @@ def main():
                 "scheduler::policy_tests::packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting",
                 [
                     ("snapshot quote pool eviction advance bypass",
-                     "        for &id in &quote.victims {\n"
-                     "            let _ = self.cache.evict_checkpoint(id);\n"
-                     "        }",
-                     "        let _ = &quote.victims;",
+                     "                for &id in &quote.victims {\n"
+                     "                    let _ = cache.evict_checkpoint(id);\n"
+                     "                }",
+                     "                let _ = &quote.victims;",
+                     "self.free_snapshots.remove(&id)"),
+                    ("snapshot quote pool cache advance guard bypass",
+                     "        let needs_cache_advance = !quote.victims.is_empty()\n"
+                     "            || !self.cache().pending_retirement().is_empty()\n"
+                     "            || self.cache().completed() < self.scheduler.completed;",
+                     "        let needs_cache_advance = false;",
                      "self.free_snapshots.remove(&id)"),
                     ("snapshot quote pool alias backing accounting bypass",
-                     "                    if let Some(slot) = self.backing.get_mut(page as usize)\n"
+                     "                    if let Some(slot) = aliases.backing.get_mut(page as usize)\n"
                      "                        && *slot\n"
                      "                    {\n"
                      "                        *slot = false;\n"
