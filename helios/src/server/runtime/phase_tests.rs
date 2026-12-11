@@ -16,6 +16,10 @@ use sha2::{Digest, Sha256};
 use std::ops::ControlFlow;
 use std::sync::atomic::AtomicUsize;
 
+#[cfg(target_os = "linux")]
+#[path = "capture_pressure_tests.rs"]
+mod capture_pressure_tests;
+
 #[path = "response_lifecycle_tests.rs"]
 mod response_lifecycle_tests;
 #[path = "responses_websocket_tests.rs"]

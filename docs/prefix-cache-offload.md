@@ -539,6 +539,12 @@ CLI flags and configuration-file precedence are defined in
 `helios/src/server/metrics.rs`. Host retention is off by default until the
 Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
 
+- **Outbound queue retries:** After store progress, one resident queue-deferred
+  checkpoint may precede ordinary publications. Prefer the deepest consumed prefix,
+  breaking ties by arrival order. After a promoted copy is queued, at least one
+  ordinary copy must queue before another promotion. Waiting holds no pin and
+  does not reserve capacity against restores or admission; an evicted candidate
+  is still abandoned. Prefix depth is not a measurement of prefill time saved.
 - **Disk limit default:** when `--prefix-cache-disk` (`[paths] prefix_cache`) is
   set without `--prefix-cache-disk-limit` (`[prefix_cache] disk_limit`), the
   limit defaults to **10% of free space** on that filesystem at startup; an

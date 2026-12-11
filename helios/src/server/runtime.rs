@@ -1870,6 +1870,7 @@ struct Worker<'a> {
     store: Option<Box<dyn flare_selene::HostStore>>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     store_progress: u64,
+    yield_capture_priority: bool,
     deferred_copyouts: Vec<crate::cache::CheckpointId>,
     copyout_resources: Option<CopyoutResources>,
     /// The checkpoint each served export pins, until its `ExportEnded`: the only
@@ -1941,6 +1942,7 @@ impl<'a> Worker<'a> {
             store: None,
             deferred_stores: Vec::new(),
             store_progress: 0,
+            yield_capture_priority: false,
             deferred_copyouts: Vec::new(),
             copyout_resources: None,
             exports: HashMap::new(),
@@ -4683,6 +4685,20 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        // Give one scarce record slot to the deepest queue retry. Preserve FIFO
+        // among equal depths; another ordinary admission must succeed before
+        // a retry can jump the line again. Reordering takes no checkpoint pin.
+        let mut promoted = None;
+        if retry && !self.yield_capture_priority {
+            let best = pending.list.iter().enumerate().rev()
+                .filter(|(_, p)| !p.fresh && p.prior_retry == Some(StoreReason::Queue))
+                .max_by_key(|(_, p)| p.publication.key.consumed_tokens)
+                .map(|(i, _)| i);
+            if let Some(i) = best.filter(|&i| i != 0) {
+                pending.list[..=i].rotate_right(1);
+                promoted = Some(pending.list[0].publication.id);
+            }
+        }
         for PendingStore {
             mut publication,
             prior_retry,
@@ -4753,6 +4769,7 @@ impl<'a> Worker<'a> {
                 self.metrics.host_store_outcome(outcome);
                 match outcome {
                     StoreOutcome::Queued => {
+                        self.yield_capture_priority = promoted == Some(publication.id);
                         self.store_outbound_in_flight += 1;
                         progress = true;
                     }
