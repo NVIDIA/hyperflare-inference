@@ -20704,3 +20704,578 @@ fn async_kv_migration_budgets_host_store_inbound_pages_before_restore_admission(
         "host-store inbound pages must land in device VRAM"
     );
 }
+
+struct RecordingKvExecutor {
+    manifest: ExecutionManifest,
+    events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+    zeroed_pages: std::rc::Rc<std::cell::RefCell<Vec<u32>>>,
+    migrated_pairs: std::rc::Rc<std::cell::RefCell<Vec<(crate::cache::PageId, crate::cache::PageId)>>>,
+    supports_migration: bool,
+    inject_zero_error: bool,
+    pending: bool,
+    ready: bool,
+}
+
+impl RuntimeExecutor for RecordingKvExecutor {
+    fn manifest(&self) -> &ExecutionManifest {
+        &self.manifest
+    }
+    fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+        false
+    }
+    fn next_fence(&self) -> Result<Fence> {
+        Ok(Fence(100))
+    }
+    fn submit_step(
+        &mut self,
+        _graph: usize,
+        _uploads: &[crate::execution::Upload<'_>],
+        _empty: bool,
+        _feedback: bool,
+    ) -> Result<Option<Fence>> {
+        Ok(None)
+    }
+    fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        Ok(None)
+    }
+    fn park(&self) -> bool {
+        false
+    }
+    fn outstanding(&self) -> usize {
+        0
+    }
+    fn has_copy_gate(&self) -> bool {
+        false
+    }
+    fn set_offload_background_urgent(&self, _urgent: bool) {}
+    fn supports_kv_page_migration(&self) -> bool {
+        self.supports_migration
+    }
+    fn start_kv_migration(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        _priority: crate::offload::OffloadPriority,
+        _required_fence: Fence,
+    ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+        assert!(!self.pending, "overlapping migration submitted");
+        self.events.borrow_mut().push("migrate");
+        self.migrated_pairs.borrow_mut().extend_from_slice(pairs);
+        self.pending = true;
+        self.ready = false;
+        Ok(crate::execution::kv_migration::KvMigrationStart::Pending)
+    }
+    fn poll_kv_migration(
+        &mut self,
+    ) -> Result<Option<crate::execution::kv_migration::KvMigrationOutcome>> {
+        if self.pending && self.ready {
+            self.pending = false;
+            return Ok(Some(crate::execution::kv_migration::KvMigrationOutcome::ok()));
+        }
+        Ok(None)
+    }
+    fn zero_kv_pages(&mut self, pages: &mut [u32]) -> Result<()> {
+        self.events.borrow_mut().push("zero");
+        self.zeroed_pages.borrow_mut().extend_from_slice(pages);
+        if self.inject_zero_error {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "injected zero_kv_pages failure",
+            ));
+        }
+        Ok(())
+    }
+    fn close(&mut self) -> Shutdown {
+        Shutdown {
+            drained: true,
+            error: None,
+        }
+    }
+}
+
+fn publish_checkpoint_for_zero_test(
+    worker: &mut Worker<'_>,
+    prompt: Vec<u32>,
+    fence: &mut u64,
+) -> crate::cache::CheckpointId {
+    let prompt_len = prompt.len() as u64;
+    let h = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt,
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let init = worker.scheduler.plan().unwrap();
+    *fence += 1;
+    worker.scheduler.commit(&init, Fence(*fence)).unwrap();
+    worker
+        .scheduler
+        .complete(
+            Fence(*fence),
+            &completion(worker, &init, *fence, None).records,
+            Default::default(),
+        )
+        .unwrap();
+    loop {
+        let step = worker.scheduler.plan().unwrap();
+        *fence += 1;
+        worker.scheduler.commit(&step, Fence(*fence)).unwrap();
+        let sampled = (step.kind == GraphKind::TerminalPrefill
+            || (step.kind == GraphKind::Prefill
+                && step.lanes[0].start_position + step.lanes[0].tokens as u64 >= prompt_len))
+            .then_some(2);
+        let mut emitted = worker
+            .scheduler
+            .complete(
+                Fence(*fence),
+                &completion(worker, &step, *fence, sampled).records,
+                Default::default(),
+            )
+            .unwrap();
+        for out in emitted.drain(..) {
+            worker
+                .scheduler
+                .published_output(out.request, Fence(*fence))
+                .unwrap();
+        }
+        if step.kind == GraphKind::Snapshot {
+            break;
+        }
+    }
+    worker.scheduler.finish(h).unwrap().unwrap()
+}
+
+#[test]
+fn admit_with_host_store_zeros_reclaimed_snapshot_pages_before_fetch() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct RecordingStore {
+        inner: FakeStore,
+        events: Rc<RefCell<Vec<&'static str>>>,
+        fetched_pages: Rc<RefCell<Vec<Vec<crate::cache::PageId>>>>,
+    }
+    impl flare_selene::HostStore for RecordingStore {
+        fn lookup(
+            &mut self,
+            h: &dyn flare_selene::History,
+            r: u64,
+            b: u64,
+        ) -> Option<flare_selene::HostHit> {
+            self.inner.lookup(h, r, b)
+        }
+        fn fetch(
+            &mut self,
+            hit: flare_selene::HostHit,
+            ticket: flare_selene::InboundTicket,
+        ) -> flare_selene::Result<()> {
+            self.events.borrow_mut().push("fetch");
+            self.fetched_pages.borrow_mut().push(ticket.pages.clone());
+            self.inner.fetch(hit, ticket)
+        }
+        fn store(
+            &mut self,
+            p: &flare_selene::PublishedCheckpoint,
+        ) -> flare_selene::Result<flare_selene::StoreOutcome> {
+            self.inner.store(p)
+        }
+        fn poll(
+            &mut self,
+            events: &mut Vec<flare_selene::StoreEvent>,
+        ) -> flare_selene::Result<()> {
+            self.inner.poll(events)
+        }
+        fn stats(&self) -> flare_selene::StoreStats {
+            self.inner.stats()
+        }
+        fn close(&mut self) -> flare_selene::Result<()> {
+            self.inner.close()
+        }
+    }
+
+    for inject_zero_error in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.max_sequence_tokens = 512;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = prompt_capture_worker(&fixture, receiver);
+        let manifest = crate::model::testing::manifest(&fixture.config);
+        let mut graphs = manifest.graphs.clone();
+        for graph in &mut graphs {
+            graph.estimated_duration_ns = if graph.kind == GraphKind::Snapshot {
+                10
+            } else if graph.kind.is_prefill() {
+                30_000_000_000
+            } else {
+                1000
+            };
+        }
+        worker.scheduler.measured_graph_durations(&graphs).unwrap();
+        // Snapshots 0 and 1 each alias 6 disjoint KV pages (4..10 and 10..16), while
+        // remaining snapshots alias 4..16, so two cached checkpoints tie up pages 4..16
+        // and leave only 2 free KV pages.
+        let mut aliases = vec![4..16; 16];
+        aliases[0] = 4..10;
+        aliases[1] = 10..16;
+        worker.scheduler.share_snapshot_pages(&aliases).unwrap();
+
+        // Populate and retire two cached checkpoints holding snapshots 0 and 1 (backing 4..16).
+        let _gen1 = capture_store_prompt(&fixture, &mut worker, &sender, 7, 1, 1);
+        assert!(worker.publish().unwrap());
+        let _gen2 = capture_store_prompt(&fixture, &mut worker, &sender, 8, 1, 10);
+        assert!(worker.publish().unwrap());
+        assert!(worker.active.iter().all(Option::is_none));
+        assert_eq!(worker.scheduler.stats().snapshot_backing_pages, 12);
+        assert_eq!(worker.scheduler.free_page_count(), 2);
+        assert!(worker.scheduler.take_reclaimed_snapshot_pages().is_empty());
+
+        // Admit a 320-token (5-page) host hit: allocating its 5 pages requires evicting
+        // snapshots 0 and 1, reclaiming pages 4..16.
+        let (incoming, gen3, hit) = incoming_with_hit(&fixture, vec![9; 320], 4, 320);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let fetched_pages = Rc::new(RefCell::new(Vec::new()));
+        let zeroed_pages = Rc::new(RefCell::new(Vec::<u32>::new()));
+        let store = RecordingStore {
+            inner: FakeStore::new(Some(hit)),
+            events: Rc::clone(&events),
+            fetched_pages: Rc::clone(&fetched_pages),
+        };
+        worker.attach_store(Some(Box::new(store)));
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let failed_before = worker.metrics.failed.load(Ordering::Relaxed);
+        let mut executor = RecordingKvExecutor {
+            manifest,
+            events: Rc::clone(&events),
+            zeroed_pages: Rc::clone(&zeroed_pages),
+            migrated_pairs: Rc::new(RefCell::new(Vec::new())),
+            supports_migration: false,
+            inject_zero_error,
+            pending: false,
+            ready: false,
+        };
+        let result = worker.admit_with_executor(&mut executor);
+
+        let mut actual_zeroed = zeroed_pages.borrow().clone();
+        actual_zeroed.sort_unstable();
+        let expected_reclaimed: Vec<u32> = (4..16).collect();
+        assert_eq!(
+            actual_zeroed,
+            expected_reclaimed,
+            "admission_err={:?}",
+            result.as_ref().err()
+        );
+        assert!(worker.scheduler.take_reclaimed_snapshot_pages().is_empty());
+        if inject_zero_error {
+            // Zeroing failures must propagate out of admit_with_executor as fatal worker errors
+            // rather than being swallowed by incoming.reject_admission, and must still
+            // deliver the failure to the triggering request and record metrics.failed.
+            assert!(
+                matches!(result, Err(Error::Execution(ExecutionError::State(_)))),
+                "expected fatal ExecutionError::State, got {result:?}"
+            );
+            assert!(
+                gen3.failure()
+                    .to_string()
+                    .contains("injected zero_kv_pages failure"),
+                "expected triggering request to receive zeroing error, got {:?}",
+                gen3.failure()
+            );
+            assert_eq!(
+                worker.metrics.failed.load(Ordering::Relaxed),
+                failed_before + 1
+            );
+            assert_eq!(*events.borrow(), vec!["zero"]);
+            assert!(fetched_pages.borrow().is_empty());
+            assert!(worker.active.iter().all(Option::is_none));
+        } else {
+            assert_eq!(result.unwrap(), ControlFlow::Continue(true));
+            assert_eq!(worker.metrics.failed.load(Ordering::Relaxed), failed_before);
+            assert_eq!(*events.borrow(), vec!["zero", "fetch"]);
+            assert_eq!(fetched_pages.borrow().len(), 1);
+            // The inbound ticket reused pages reclaimed from the evicted snapshots, which were already zeroed.
+            let pages = &fetched_pages.borrow()[0];
+            assert!(
+                pages.iter().any(|&p| (4..16).contains(&p.0)),
+                "expected inbound restore to allocate at least one reclaimed snapshot page, got {pages:?}"
+            );
+            let handle = worker.active[0].as_ref().unwrap().request;
+            assert_eq!(
+                worker.scheduler.request(handle).unwrap().phase,
+                RequestPhase::Inbound
+            );
+        }
+    }
+}
+
+#[test]
+fn admit_with_migration_zeros_reclaimed_snapshot_pages_before_migrate() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // Case 1: Demotion reuses reclaimed host-tier snapshot pages (4..8) as migration destinations.
+    // Case 2: Promotion reuses reclaimed device-tier snapshot pages (3..5) as migration destinations.
+    for promote_case in [false, true] {
+        for inject_zero_error in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.config.limits.max_sequence_tokens = 256;
+            let (sender, receiver) = mpsc::channel();
+            let mut worker = fixture.worker(receiver);
+            let mut fence = 0u64;
+
+            let (reclaimed_range, incoming_pair) = if promote_case {
+                // 16 total pages: [0..5) device VRAM, [5..16) host VMM.
+                worker.scheduler.set_device_pages(5);
+                let mut aliases = vec![3..5; 16];
+                aliases[0] = 0..0;
+                aliases[1] = 0..0;
+                worker.scheduler.share_snapshot_pages(&aliases).unwrap();
+
+                // Publish 3-page checkpoint A (snapshot 0 = 0..0) and demote it to host [5..8).
+                let cp_a = publish_checkpoint_for_zero_test(&mut worker, vec![1; 192], &mut fence);
+                let demote = worker.scheduler.begin_device_demotion(3).unwrap().unwrap();
+                worker.scheduler.commit_device_demotion(demote).unwrap();
+                assert_eq!(worker.scheduler.free_device_page_count(), 5);
+
+                // Keep checkpoint C on device page 0 (snapshot 1 = 0..0), and publish checkpoint B
+                // on device page 1 holding snapshot 2 (aliasing device pages 3..5).
+                let cp_c = publish_checkpoint_for_zero_test(&mut worker, vec![3; 64], &mut fence);
+                let _cp_b = publish_checkpoint_for_zero_test(&mut worker, vec![2; 64], &mut fence);
+                assert_eq!(worker.scheduler.stats().snapshot_backing_pages, 2);
+
+                // Evict only B via reset_prefix_cache so device pages 3..5 are reclaimed into
+                // free_pages and queued in reclaimed_snapshot_pages.
+                worker.scheduler.pin_checkpoint(cp_a).unwrap();
+                worker.scheduler.pin_checkpoint(cp_c).unwrap();
+                let reset = worker.scheduler.reset_prefix_cache().unwrap();
+                assert_eq!(reset.evicted_checkpoints, 1);
+                worker.scheduler.unpin_checkpoint(cp_c).unwrap();
+                worker.scheduler.unpin_checkpoint(cp_a).unwrap();
+                assert_eq!(worker.scheduler.free_device_page_count(), 4);
+
+                // Decode-bound prefix hit promotes A's 3 host pages into device pages 1, 2, 3,
+                // reusing reclaimed snapshot page 3 as a migration destination.
+                (3..5, fixture.incoming(vec![1; 193], 16))
+            } else {
+                // 16 total pages: [0..4) device VRAM, [4..16) host VMM.
+                worker.scheduler.set_device_pages(4);
+                let mut aliases = vec![4..8; 16];
+                aliases[0] = 0..0;
+                worker.scheduler.share_snapshot_pages(&aliases).unwrap();
+
+                // Publish 2-page checkpoint A on device [0..2) (snapshot 0 = 0..0), and checkpoint B
+                // on device page 2 holding snapshot 1 (aliasing host pages 4..8).
+                let cp_a = publish_checkpoint_for_zero_test(&mut worker, vec![1; 128], &mut fence);
+                let _cp_b = publish_checkpoint_for_zero_test(&mut worker, vec![2; 64], &mut fence);
+                assert_eq!(worker.scheduler.stats().snapshot_backing_pages, 4);
+
+                // Evict only B via reset_prefix_cache so host pages 4..8 are reclaimed into
+                // free_pages and queued in reclaimed_snapshot_pages.
+                worker.scheduler.pin_checkpoint(cp_a).unwrap();
+                let reset = worker.scheduler.reset_prefix_cache().unwrap();
+                assert_eq!(reset.evicted_checkpoints, 1);
+                worker.scheduler.unpin_checkpoint(cp_a).unwrap();
+                assert_eq!(worker.scheduler.free_device_page_count(), 2);
+
+                // 192-token (+1 decode) request needs 4 device pages, demoting A's 2 pages into
+                // reclaimed host pages 4..6.
+                (4..8, fixture.incoming(vec![9; 192], 1))
+            };
+
+            let (incoming, generation) = incoming_pair;
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let zeroed_pages = Rc::new(RefCell::new(Vec::<u32>::new()));
+            let migrated_pairs = Rc::new(RefCell::new(Vec::new()));
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+            let failed_before = worker.metrics.failed.load(Ordering::Relaxed);
+            let mut executor = RecordingKvExecutor {
+                manifest: crate::model::testing::manifest(&fixture.config),
+                events: Rc::clone(&events),
+                zeroed_pages: Rc::clone(&zeroed_pages),
+                migrated_pairs: Rc::clone(&migrated_pairs),
+                supports_migration: true,
+                inject_zero_error,
+                pending: false,
+                ready: false,
+            };
+            let result = worker.admit_with_executor(&mut executor);
+
+            let mut actual_zeroed = zeroed_pages.borrow().clone();
+            actual_zeroed.sort_unstable();
+            let expected_reclaimed: Vec<u32> = reclaimed_range.clone().collect();
+            assert_eq!(
+                actual_zeroed,
+                expected_reclaimed,
+                "promote_case={promote_case} inject_zero_error={inject_zero_error}"
+            );
+            // Queue is drained at the migration barrier so subsequent submit/fetch cannot
+            // overwrite freshly migrated KV pages with zeros.
+            assert!(worker.scheduler.take_reclaimed_snapshot_pages().is_empty());
+
+            if inject_zero_error {
+                assert!(
+                    matches!(result, Err(Error::Execution(ExecutionError::State(_)))),
+                    "expected fatal ExecutionError::State, got {result:?}"
+                );
+                assert!(
+                    generation
+                        .failure()
+                        .to_string()
+                        .contains("injected zero_kv_pages failure"),
+                    "expected triggering request to receive zeroing error, got {:?}",
+                    generation.failure()
+                );
+                assert_eq!(
+                    worker.metrics.failed.load(Ordering::Relaxed),
+                    failed_before + 1
+                );
+                assert_eq!(*events.borrow(), vec!["zero"]);
+                assert!(migrated_pairs.borrow().is_empty());
+                assert!(worker.kv_migration.is_none());
+                assert!(worker.active.iter().all(Option::is_none));
+                assert!(
+                    !worker.scheduler.cache().has_pins(),
+                    "failed pre-migration zeroing must abort and unpin migration checkpoints"
+                );
+            } else {
+                assert_eq!(result.unwrap(), ControlFlow::Continue(true));
+                assert_eq!(worker.metrics.failed.load(Ordering::Relaxed), failed_before);
+                assert_eq!(*events.borrow(), vec!["zero", "migrate"]);
+                assert!(worker.kv_migration.is_some());
+                assert_eq!(worker.pending.len(), 1);
+                assert!(matches!(
+                    worker.pending[0].blocked,
+                    Some(AdmissionBlock::KvMigration)
+                ));
+                assert!(
+                    migrated_pairs
+                        .borrow()
+                        .iter()
+                        .any(|&(_, dst)| reclaimed_range.contains(&dst.0)),
+                    "expected migration destination in reclaimed range {reclaimed_range:?}, got {:?}",
+                    *migrated_pairs.borrow()
+                );
+                executor.ready = true;
+                assert!(worker.poll_kv_migration(&mut executor).unwrap());
+                assert!(worker.kv_migration.is_none());
+                assert_eq!(
+                    worker.admit_with_executor(&mut executor).unwrap(),
+                    ControlFlow::Continue(true)
+                );
+                assert!(worker.pending.is_empty());
+                assert_eq!(*events.borrow(), vec!["zero", "migrate"]);
+                if promote_case {
+                    assert_eq!(worker.scheduler.stats().device_pages_promoted, 3);
+                    let handle = worker.active[0].as_ref().unwrap().request;
+                    assert!(
+                        worker
+                            .scheduler
+                            .request(handle)
+                            .unwrap()
+                            .pages()
+                            .any(|p| reclaimed_range.contains(&p.0)),
+                        "promoted request should bind the zeroed reclaimed device page"
+                    );
+                } else {
+                    assert_eq!(worker.scheduler.stats().device_pages_demoted, 2);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn proactive_demotion_zeros_reclaimed_snapshot_pages_before_start() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for inject_zero_error in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.max_sequence_tokens = 256;
+        let (_sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let mut fence = 0u64;
+
+        // 16 total pages: [0..4) device VRAM, [4..16) host VMM.
+        worker.scheduler.set_device_pages(4);
+        let mut aliases = vec![4..8; 16];
+        aliases[0] = 0..0;
+        worker.scheduler.share_snapshot_pages(&aliases).unwrap();
+
+        let cp_a = publish_checkpoint_for_zero_test(&mut worker, vec![1; 128], &mut fence);
+        let _cp_b = publish_checkpoint_for_zero_test(&mut worker, vec![2; 64], &mut fence);
+        worker.scheduler.pin_checkpoint(cp_a).unwrap();
+        let reset = worker.scheduler.reset_prefix_cache().unwrap();
+        assert_eq!(reset.evicted_checkpoints, 1);
+        worker.scheduler.unpin_checkpoint(cp_a).unwrap();
+        assert_eq!(worker.scheduler.free_device_page_count(), 2);
+
+        // Occupy the remaining 2 device pages so free device VRAM drops below the 10% watermark.
+        worker
+            .scheduler
+            .admit(RequestSpec {
+                prompt: vec![9; 127],
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 1,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        assert_eq!(worker.scheduler.free_device_page_count(), 0);
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let zeroed_pages = Rc::new(RefCell::new(Vec::<u32>::new()));
+        let migrated_pairs = Rc::new(RefCell::new(Vec::new()));
+        let mut executor = RecordingKvExecutor {
+            manifest: crate::model::testing::manifest(&fixture.config),
+            events: Rc::clone(&events),
+            zeroed_pages: Rc::clone(&zeroed_pages),
+            migrated_pairs: Rc::clone(&migrated_pairs),
+            supports_migration: true,
+            inject_zero_error,
+            pending: false,
+            ready: false,
+        };
+        let result = worker.maybe_start_proactive_demotion(&mut executor);
+
+        let mut actual_zeroed = zeroed_pages.borrow().clone();
+        actual_zeroed.sort_unstable();
+        assert_eq!(actual_zeroed, vec![4, 5, 6, 7]);
+        assert!(worker.scheduler.take_reclaimed_snapshot_pages().is_empty());
+
+        if inject_zero_error {
+            assert!(
+                matches!(result, Err(Error::Execution(ExecutionError::State(_)))),
+                "expected fatal ExecutionError::State, got {result:?}"
+            );
+            assert_eq!(*events.borrow(), vec!["zero"]);
+            assert!(migrated_pairs.borrow().is_empty());
+            assert!(worker.kv_migration.is_none());
+            assert!(!worker.scheduler.cache().has_pins());
+        } else {
+            assert!(result.unwrap());
+            assert_eq!(*events.borrow(), vec!["zero", "migrate"]);
+            assert!(
+                migrated_pairs
+                    .borrow()
+                    .iter()
+                    .any(|&(_, dst)| (4..8).contains(&dst.0)),
+                "expected proactive demotion destination in 4..8, got {:?}",
+                *migrated_pairs.borrow()
+            );
+            assert!(worker.kv_migration.is_some());
+            executor.ready = true;
+            assert!(worker.poll_kv_migration(&mut executor).unwrap());
+            assert!(worker.kv_migration.is_none());
+            assert_eq!(worker.scheduler.stats().device_pages_demoted, 1);
+            assert_eq!(worker.scheduler.free_device_page_count(), 1);
+        }
+    }
+}
