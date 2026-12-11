@@ -623,7 +623,8 @@ against the signed payload digest. The transport and installed paths share
 storage. Cross-filesystem installs and other container layouts stream payloads
 into the installed cache. The transport keeps incomplete files for resume.
 Cleanup removes consumed transport links and preserves files referenced by
-another transport snapshot.
+another transport snapshot. A failed scan leaves the installed commit's
+snapshot available for a later cleanup attempt.
 `gc --downloads` skips the shared root if `acquisition.lock` is held; otherwise
 it keeps root/`version`/`acquisition.lock`/scopes/`*.lock`/unknown/foreign
 entries, locking each `<key>.lock` exclusively before removing complete,

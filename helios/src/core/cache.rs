@@ -45,8 +45,8 @@ thread_local! {
 }
 use crate::Result;
 use crate::core::container::{
-    COMPANION_TENSOR, Container, PAYLOAD_FORMAT, Slice, Source, Writer, link_companion,
-    open_relative, validate_relative_path, write_companion,
+    COMPANION_TENSOR, Container, PAYLOAD_FORMAT, Slice, Source, Writer, link_companion_wrapper,
+    open_relative, validate_relative_path, verify_companion, write_companion,
 };
 
 const MAX_NAME: usize = 128;
@@ -559,7 +559,7 @@ impl CompanionAdoption {
     fn allows(&self, slice: &Slice) -> bool {
         match self {
             Self::Copy => false,
-            Self::All => true,
+            Self::All => cfg!(target_os = "linux"),
             Self::OwnedFiles(files) => super::container::file_identity(slice.file())
                 .is_some_and(|identity| files.contains(&identity)),
         }
@@ -567,7 +567,7 @@ impl CompanionAdoption {
 }
 
 impl AcquisitionPlan<'_> {
-    /// Adopt canonical companion wrapper files from the source directory by
+    /// On Linux, adopt canonical companion wrapper files from the source directory by
     /// hardlinking instead of copying when installing into the cache.
     ///
     /// Callers must own the synced source companion files and must not modify
@@ -586,10 +586,28 @@ impl AcquisitionPlan<'_> {
             files
                 .into_iter()
                 .filter_map(|path| {
-                    if !fs::symlink_metadata(&path).ok()?.is_file() {
+                    let metadata = fs::symlink_metadata(&path).ok()?;
+                    if !metadata.is_file() {
                         return None;
                     }
-                    super::container::file_identity(&File::open(path).ok()?)
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        Some((metadata.dev(), metadata.ino()))
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+                        let file = OpenOptions::new()
+                            .read(true)
+                            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                            .open(path)
+                            .ok()?;
+                        super::container::file_identity(&file)
+                    }
+                    #[cfg(not(any(unix, windows)))]
+                    None
                 })
                 .collect(),
         );
@@ -2232,11 +2250,11 @@ impl Root {
         progress: Option<&progress::AcquisitionProgress>,
     ) -> Result<PayloadObject> {
         if adopt
-            && let Some(object) = self.adopt_companion(identity, &slice, label)?
+            && let Some(object) =
+                self.adopt_companion_with(identity, &slice, label, progress, make_immutable)?
         {
             if let Some(progress) = progress {
                 progress.record_local_source_bytes(slice.len());
-                progress.record_verification_bytes(slice.len());
             }
             return Ok(object);
         }
@@ -2254,11 +2272,9 @@ impl Root {
     /// a payload object without copying it.
     ///
     /// The opened file is linked into staging only when it is byte-for-byte
-    /// the wrapper `store_slice` would write; the linked file must then hash to
-    /// `declared`, and publication verifies the installed object again. `None`
-    /// means the file is not that canonical wrapper or the filesystem refuses
-    /// the link, and the caller stores its slice instead. A mismatched identity
-    /// is an error. An already cached identity returns the cached object. The
+    /// the wrapper `store_slice` would write. The linked file is sealed and
+    /// verified against `declared` before publishing. `None` asks the caller to
+    /// copy when the wrapper cannot be linked or sealing is denied. The
     /// caller must have synced the file under `slice` and must not modify it
     /// afterwards: it becomes the object. `label` names the payload in errors.
     pub fn adopt_companion(
@@ -2267,23 +2283,41 @@ impl Root {
         slice: &Slice,
         label: &str,
     ) -> Result<Option<PayloadObject>> {
+        self.adopt_companion_with(declared, slice, label, None, make_immutable)
+    }
+
+    fn adopt_companion_with(
+        &self,
+        declared: PayloadId,
+        slice: &Slice,
+        label: &str,
+        progress: Option<&progress::AcquisitionProgress>,
+        seal: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<Option<PayloadObject>> {
         let transaction = Transaction::begin(self)?;
         let staged = transaction.staging_file("wrapped")?;
-        if !link_companion(slice, declared, &staged, label)? {
+        let Some(linked) = link_companion_wrapper(slice, &staged)? else {
             return Ok(None);
-        }
-        let cached = self.cached_slice(declared, slice.len());
-        if !matches!(cached, Ok(None)) {
-            remove_file(&staged).map_err(failure)?;
-            return cached;
-        }
+        };
         // A shared download directory can permit hardlinks while denying
         // permission to seal the source file.
-        if make_immutable(&staged).is_err() {
+        if let Err(error) = seal(&staged) {
+            drop(linked);
+            if error.kind() != io::ErrorKind::PermissionDenied {
+                let _ = remove_file(&staged);
+                return Err(failure(error));
+            }
             remove_file(&staged).map_err(failure)?;
             return Ok(None);
         }
-        self.publish_payload(&transaction, &staged, declared, slice.len()).map(Some)
+        let verified = verify_companion(&linked, declared, label, progress);
+        drop(linked);
+        if let Err(error) = verified {
+            let _ = remove_file(&staged);
+            return Err(error);
+        }
+        self.publish_verified_payload(&transaction, &staged, declared, slice.len())
+            .map(Some)
     }
 
     /// A cached object for `id`, verified, when one is already installed.
@@ -3693,7 +3727,7 @@ impl Root {
         id: PayloadId,
         length: u64,
     ) -> Result<bool> {
-        make_immutable(staged)?;
+        make_immutable(staged).map_err(failure)?;
         match fs::hard_link(staged, destination) {
             Ok(()) => {
                 remove_file(staged).map_err(failure)?;
@@ -3709,7 +3743,7 @@ impl Root {
                     .into());
                 }
                 verify_slice(&slice, id, None)?;
-                make_immutable(destination)?;
+                make_immutable(destination).map_err(failure)?;
                 remove_file(staged).map_err(failure)?;
                 Ok(false)
             }
@@ -3719,7 +3753,7 @@ impl Root {
 
     /// Install one legacy container after hashing its complete bytes.
     fn install_legacy(&self, staged: &Path, destination: &Path, id: PayloadId) -> Result<()> {
-        make_immutable(staged)?;
+        make_immutable(staged).map_err(failure)?;
         match fs::hard_link(staged, destination) {
             Ok(()) => {
                 remove_file(staged).map_err(failure)?;
@@ -3727,7 +3761,7 @@ impl Root {
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 verify_file(destination, id)?;
-                make_immutable(destination)?;
+                make_immutable(destination).map_err(failure)?;
                 remove_file(staged).map_err(failure)
             }
             Err(error) => Err(failure(error)),
@@ -4954,7 +4988,10 @@ pub fn remove_file(path: &Path) -> io::Result<()> {
         FileDispositionInfoEx, SetFileInformationByHandle,
     };
     if !fs::symlink_metadata(path)?.permissions().readonly() {
-        return fs::remove_file(path);
+        match fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+            result => return result,
+        }
     }
     let file = OpenOptions::new()
         .access_mode(DELETE)
@@ -5041,15 +5078,15 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn make_immutable(path: &Path) -> Result<()> {
-    let mut permissions = fs::metadata(path).map_err(failure)?.permissions();
+fn make_immutable(path: &Path) -> io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
     // A staging tree can hardlink a read-only payload owned by another user.
     // Linking and reading it do not grant permission to change its inode mode.
     if permissions.readonly() {
         return Ok(());
     }
     permissions.set_readonly(true);
-    fs::set_permissions(path, permissions).map_err(failure)
+    fs::set_permissions(path, permissions)
 }
 
 /// Copy one file to a new destination with the source's permissions, and flush the copy.
@@ -5114,7 +5151,7 @@ fn seal(directory: &Path) -> Result<()> {
         if metadata.is_dir() {
             seal(&item)?;
         } else if metadata.is_file() {
-            make_immutable(&item)?;
+            make_immutable(&item).map_err(failure)?;
         } else {
             return Err(format!("staged entry is not a regular file: {}", item.display()).into());
         }
@@ -6213,6 +6250,16 @@ mod tests {
         assert!(staging_is_empty());
 
         // The canonical wrapper becomes the object itself: no copy is written.
+        #[cfg(unix)]
+        let object = {
+            let (object, bytes_read) = super::super::container::count_payload_reads(
+                std::slice::from_ref(&received),
+                || adopt(id, &received),
+            );
+            assert_eq!(bytes_read, bytes.len() as u64);
+            object.unwrap().unwrap()
+        };
+        #[cfg(not(unix))]
         let object = adopt(id, &received).unwrap().unwrap();
         assert_eq!(object.id(), id);
         assert_eq!(object.length(), bytes.len() as u64);
@@ -6236,6 +6283,107 @@ mod tests {
             .install_remote_slice(id, framed_slice, "test", true, None)
             .unwrap();
         assert_ne!(inode(copied.path()).unwrap(), inode(&framed).unwrap());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn acquisition_only_adopts_owned_companions() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let directory = temporary.0.join("source");
+        let owned = "weights/owned.safetensors";
+        let foreign = "weights/foreign.safetensors";
+        let owned_id = PayloadId::of(b"abcdefgh");
+        let foreign_id = PayloadId::of(b"ijklmnop");
+        let publisher = publish_fixture(
+            &directory,
+            &[("owned", b"abcdefgh"), ("foreign", b"ijklmnop")],
+            &[(owned_id, 0), (foreign_id, 8)],
+        );
+        let source = CoreSource::open(
+            &directory,
+            &[publisher],
+            protection::Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )
+        .unwrap();
+        let plan = root
+            .plan_acquisition(source, &derivation::Limits::default())
+            .unwrap()
+            .adopt_companions_from([directory.join(owned)]);
+        root.install_planned(plan, "fixture", "entry").unwrap();
+        let owned_source = directory.join(owned);
+        let foreign_source = directory.join(foreign);
+        let installed_owned = root.payload(owned_id).unwrap().unwrap();
+        let installed_foreign = root.payload(foreign_id).unwrap().unwrap();
+        assert_eq!(
+            inode(&owned_source).unwrap(),
+            inode(installed_owned.path()).unwrap()
+        );
+        assert_ne!(
+            inode(&foreign_source).unwrap(),
+            inode(installed_foreign.path()).unwrap()
+        );
+        assert!(owned_source.metadata().unwrap().permissions().readonly());
+        assert!(!foreign_source.metadata().unwrap().permissions().readonly());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn adoption_only_falls_back_on_seal_permission_denied() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let source = temporary.0.join("source.safetensors");
+        let bytes = b"original wrapper content";
+        let id = PayloadId::of(bytes);
+        let mut writer = Writer::new(File::create(&source).unwrap(), PAYLOAD_FORMAT).unwrap();
+        writer
+            .add(
+                COMPANION_TENSOR,
+                bytes.len() as u64,
+                Source::Bytes(bytes.to_vec()),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        let payload = Container::open(&source)
+            .unwrap()
+            .tensor(COMPANION_TENSOR)
+            .unwrap();
+        let error = |kind| {
+            move |path: &Path| {
+                assert_eq!(inode(&source).unwrap(), inode(path).unwrap());
+                Err(io::Error::from(kind))
+            }
+        };
+        // Denied seals leave the caller's source writable for the copy path.
+        assert!(
+            root.adopt_companion_with(
+                id,
+                &payload,
+                "test",
+                None,
+                error(io::ErrorKind::PermissionDenied)
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!payload.file().metadata().unwrap().permissions().readonly());
+        let error = root
+            .adopt_companion_with(id, &payload, "test", None, |_| {
+                Err(io::Error::other("seal I/O error"))
+            })
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("seal I/O error"));
+        assert!(root.payload(id).unwrap().is_none());
+        assert_eq!(
+            fs::read_dir(root.path().join("staging/wrapped"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]
