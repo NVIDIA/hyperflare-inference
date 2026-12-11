@@ -163,17 +163,27 @@ PeerWaitTimeout(before, after) ==
     /\ PeerNeedsWait(before)
     /\ after = [before EXCEPT !.peerWaiting = @ - 1]
 
-PeerExit(before, after) ==
+PeerExitWithCredits(before, after, extraBgCredits) ==
     /\ before.peerActive > 0
+    /\ extraBgCredits \in 0..MaxBackgroundStreak
+    /\ (before.peerActive > 1 \/ before.poisoned \/ before.bgWaiting = 0) => extraBgCredits = 0
     /\ LET dec == [before EXCEPT !.peerActive = @ - 1]
        IN IF dec.peerActive > 0 \/ dec.poisoned
           THEN after = dec
-          ELSE LET armed == MaybeArmOffloadWave(dec)
-               IN IF armed # dec
+          ELSE LET credited ==
+                       IF dec.bgWaiting > 0 /\ extraBgCredits > 0
+                       THEN [dec EXCEPT !.bgPeerStreak = Min(@ + extraBgCredits, MaxBackgroundStreak)]
+                       ELSE dec
+                   armed == MaybeArmOffloadWave(credited)
+               IN IF armed # credited
                   THEN after = armed
-                  ELSE IF dec.urgentWaiting = 0 /\ dec.bgWaiting = 0 /\ dec.waveRemaining = 0
-                       THEN after = [dec EXCEPT !.turn = PeerTurn]
-                       ELSE after = dec
+                  ELSE IF credited.urgentWaiting = 0 /\ credited.bgWaiting = 0 /\ credited.waveRemaining = 0
+                       THEN after = [credited EXCEPT !.turn = PeerTurn]
+                       ELSE after = credited
+
+PeerExit(before, after) ==
+    \E extraBgCredits \in 0..MaxBackgroundStreak :
+        PeerExitWithCredits(before, after, extraBgCredits)
 
 OffloadEnterImmediate(before, after, prio) ==
     /\ ~before.poisoned
@@ -382,7 +392,7 @@ AllowedEdge(edge) ==
          [] action[1] = 2 -> PeerWaitStart(before, after)
          [] action[1] = 3 -> PeerWakeAndEnter(before, after)
          [] action[1] = 4 -> PeerWaitTimeout(before, after)
-         [] action[1] = 5 -> PeerExit(before, after)
+         [] action[1] = 5 -> PeerExitWithCredits(before, after, action[2])
          [] action[1] = 6 -> OffloadEnterImmediate(before, after, action[2])
          [] action[1] = 7 -> OffloadWaitStart(before, after, action[2])
          [] action[1] = 8 -> OffloadWakeAndEnter(before, after, action[2])

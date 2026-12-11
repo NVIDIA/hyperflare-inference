@@ -2367,12 +2367,21 @@ impl<'a> Worker<'a> {
             return;
         }
         let outbound_active = self.store_outbound_in_flight > 0 || !self.exports.is_empty();
-        let urgent = outbound_active
-            && self.scheduler.has_pinned_checkpoints()
-            && (!self.deferred_copyouts.is_empty()
-                || self.scheduler.has_pinned_eviction_pressure()
-                || self.pending.iter().any(|r| r.blocked.is_some())
-                || self.parked.iter().any(|(r, _)| r.blocked.is_some()));
+        let store_backpressure = self.deferred_stores.iter().any(|(_, reason)| {
+            matches!(
+                reason,
+                flare_selene::StoreReason::Queue | flare_selene::StoreReason::Slabs
+            )
+        });
+        let trigger = !self.exports.is_empty()
+            || store_backpressure
+            || !self.deferred_copyouts.is_empty()
+            || self.scheduler.has_pinned_eviction_pressure()
+            || self.pending.iter().any(|r| r.blocked.is_some())
+            || self.parked.iter().any(|(r, _)| r.blocked.is_some());
+        let sustain = self.offload_background_urgent && self.store_outbound_in_flight > 0;
+        let urgent =
+            outbound_active && self.scheduler.has_pinned_checkpoints() && (trigger || sustain);
         if urgent != self.offload_background_urgent {
             self.offload_background_urgent = urgent;
             executor.set_offload_background_urgent(urgent);
