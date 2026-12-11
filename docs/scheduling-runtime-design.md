@@ -158,7 +158,10 @@ bonus valuing the `K -> K + m` decode-batch throughput surplus at intrinsic
 (`coalescing_horizon_tokens`, default `64.0`, clamping each decoder's remaining
 budget and expected speculative output to the prefiller's post-prefill budget
 and configured horizon), amortized uniformly across `initial_prefill` uncached
-tokens (1x total regardless of chunking; zero when saturated or
+tokens (1x total regardless of chunking; except when the remaining prompt suffix
+is an indivisible completing tail fitting the smallest eligible prefill capacity
+with no remaining interior cut or prefill limit, where the completing launch
+receives the full unlocked surplus; zero when saturated or
 `max_new_tokens == 1`).
 
 Only excluded decoders pay linear waiting cost `c_j*(A_j*T + T^2/2)` over `T`
@@ -199,8 +202,9 @@ on partial chunks (propagated through `Init`/`Restore`/`Vision`/`Snapshot`
 lookahead). `first_output_wait_ns` is preserved across progress on (1) an armed
 interior `RetentionRole::Anchor` split and boundary snapshot when the pre-chunk
 remainder fits in one eligible prefill graph (even if anchor equals chosen
-capacity), and (2) an age-priced non-terminal `Prefill` chunk without capture
-when the admission uncached prompt fit in one eligible prefill graph; if a
+capacity), and (2) an age-priced intermediate `Prefill` or `TerminalPrefill`
+chunk without capture when the admission uncached prompt fit in one eligible
+prefill graph; if a
 `deferred_prefill` request lands `TerminalPrefill` on an interior cut before
 `prompt_tokens`, `first_output_value` credits `(end - prefix_tokens) /
 initial_prefill` while token credit stays proportional to chunk tokens.

@@ -55,7 +55,9 @@ when splitting prefill adds predicted work within
 when it does not; retaining a budgeted interior anchor charges its split
 overhead against that allowance while its single anchor snapshot copy remains
 uncharged. Earlier complete-message boundaries compete in reverse message order,
-followed by a distinct prompt end, with no capture-count cap or fixed
+followed by a distinct prompt end (omitted from checkpoint selection and
+zero-decode terminal capture when an interior anchor is preserved for an
+open-reasoning prompt), with no capture-count cap or fixed
 per-request snapshot share.
 
 Extra captures share that request-local work allowance, charging the extra
