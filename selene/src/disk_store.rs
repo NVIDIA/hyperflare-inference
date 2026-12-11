@@ -2200,6 +2200,19 @@ struct Replacement {
     row: bool,
 }
 
+/// Controls how committed disk records respond to disk space pressure.
+#[derive(Debug, Default)]
+enum CommittedRetention {
+    /// Normal operation: evict cold committed records and thin rows as needed.
+    #[default]
+    Evict,
+    /// Shutdown without active local drain (or post-drain teardown): preserve committed records.
+    Preserve,
+    /// Active local shutdown drain: caller-scoped drain spills may evict cold committed records
+    /// while records committed during this pass retain their write pins until the drain ends.
+    ShutdownDrain(Vec<PrefixKey>),
+}
+
 pub struct DiskStore {
     index: Index<DiskRecord>,
     identity: [u8; 32],
@@ -2229,7 +2242,7 @@ pub struct DiskStore {
     announce: Option<Announce>,
     /// Eviction hands records to the pool's manager instead of unlinking them.
     spill: bool,
-    pub(crate) preserve_committed: bool,
+    committed_retention: CommittedRetention,
     /// Records chosen for the manager and not yet taken by the pool store.
     retiring: Vec<Retiring>,
     /// Records held in place until their move ends, with the bytes freed when
@@ -2416,7 +2429,7 @@ impl DiskStore {
             active_inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             announce: None,
             spill: false,
-            preserve_committed: false,
+            committed_retention: CommittedRetention::Evict,
             retiring: Vec::new(),
             held: HashMap::new(),
             finishing: Vec::new(),
@@ -2601,9 +2614,12 @@ impl DiskStore {
     }
 
     fn reclaim_inputs(&mut self) {
+        if self.preserves_committed() {
+            return;
+        }
         let pressure = self.budget.as_ref().map_or(0, |b| b.checkpoint_pressure());
         if pressure != 0 {
-            let _ = self.make_room_inner(pressure, false);
+            let _ = self.make_room_inner(pressure, false, false);
         }
     }
 
@@ -2671,6 +2687,10 @@ impl DiskStore {
 
     pub(crate) fn has_pending_reclaim(&self, key: PrefixKey) -> bool {
         self.maintenance.values().any(|job| job.key == key)
+    }
+
+    pub(crate) fn has_pending_maintenance(&self) -> bool {
+        !self.maintenance.is_empty()
     }
 
     pub(crate) fn has_held_spills(&self) -> bool {
@@ -2963,6 +2983,7 @@ impl DiskStore {
     /// The parent is pinned while room is made, so eviction neither
     /// unlinks nor compacts it, and removing its other children never cascades
     /// into it, before the record names it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reserve_capture(
         &mut self,
         key: PrefixKey,
@@ -2972,6 +2993,30 @@ impl DiskStore {
         row: bool,
         reserve: bool,
         capture_role: crate::CaptureRole,
+    ) -> Result<Option<(Header, PathBuf, PathBuf)>> {
+        self.reserve_capture_with_policy(
+            key,
+            parent,
+            bucket,
+            tail_pages,
+            row,
+            reserve,
+            capture_role,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reserve_capture_with_policy(
+        &mut self,
+        key: PrefixKey,
+        parent: Option<PrefixKey>,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        row: bool,
+        reserve: bool,
+        capture_role: crate::CaptureRole,
+        allow_shutdown_eviction: bool,
     ) -> Result<Option<(Header, PathBuf, PathBuf)>> {
         if self.has_pending_reclaim(key) {
             return Ok(None);
@@ -3032,7 +3077,7 @@ impl DiskStore {
             self.index.pin(&key)?;
         }
         let room = if reserve {
-            self.make_room(bytes)
+            self.make_room_inner(bytes, true, allow_shutdown_eviction)
         } else {
             Ok(true)
         };
@@ -3184,7 +3229,7 @@ impl DiskStore {
                 }
             };
             self.index.set_ready(&key, ready)?;
-            self.index.unpin(&key)?;
+            self.release_write_pin(key, result.is_ok())?;
             if !prior_readable {
                 self.evicted.push(key);
                 if self.index.node(&key).unwrap().children() == 0 {
@@ -3198,7 +3243,7 @@ impl DiskStore {
         match result {
             Ok(bytes) => {
                 self.index.set_ready(&key, true)?;
-                self.index.unpin(&key)?;
+                self.release_write_pin(key, true)?;
                 if bytes > 0 {
                     self.reserved_records -= 1;
                     self.reserved_bytes -= bytes;
@@ -3217,8 +3262,51 @@ impl DiskStore {
         Ok(())
     }
 
+    fn release_write_pin(&mut self, key: PrefixKey, committed: bool) -> Result<()> {
+        if committed
+            && let CommittedRetention::ShutdownDrain(pins) = &mut self.committed_retention
+        {
+            pins.push(key);
+            Ok(())
+        } else {
+            self.index.unpin(&key)
+        }
+    }
+
+    pub(crate) fn preserves_committed(&self) -> bool {
+        !matches!(self.committed_retention, CommittedRetention::Evict)
+    }
+
+    pub(crate) fn allows_shutdown_eviction(&self, allow_shutdown_eviction: bool) -> bool {
+        allow_shutdown_eviction
+            && matches!(self.committed_retention, CommittedRetention::ShutdownDrain(_))
+    }
+
+    pub(crate) fn set_preserve_committed(&mut self) {
+        if matches!(self.committed_retention, CommittedRetention::Evict) {
+            self.committed_retention = CommittedRetention::Preserve;
+        }
+    }
+
+    pub(crate) fn begin_shutdown_drain(&mut self) {
+        if !matches!(self.committed_retention, CommittedRetention::ShutdownDrain(_)) {
+            self.committed_retention = CommittedRetention::ShutdownDrain(Vec::new());
+        }
+    }
+
+    pub(crate) fn end_shutdown_drain(&mut self) {
+        let prev = std::mem::replace(&mut self.committed_retention, CommittedRetention::Preserve);
+        if let CommittedRetention::ShutdownDrain(pins) = prev {
+            for key in pins {
+                self.index
+                    .unpin(&key)
+                    .expect("shutdown drain owns the write pin");
+            }
+        }
+    }
+
     pub(crate) fn thin_rows(&mut self) {
-        if !self.preserve_committed {
+        if !self.preserves_committed() {
             self.thin_rows_for(self.layout.row_record_bytes.saturating_mul(2));
         }
     }
@@ -3267,31 +3355,38 @@ impl DiskStore {
     /// Evict until `bytes` more fit under the limit; false when nothing
     /// evictable remains, and false before evicting anything when `bytes`
     /// alone exceed the limit.
+    #[cfg(test)]
     fn make_room(&mut self, bytes: u64) -> Result<bool> {
-        self.make_room_inner(bytes, true)
+        self.make_room_inner(bytes, true, false)
     }
 
-    fn make_room_inner(&mut self, bytes: u64, request_input_reclaim: bool) -> Result<bool> {
+    fn make_room_inner(
+        &mut self,
+        bytes: u64,
+        request_input_reclaim: bool,
+        allow_shutdown_eviction: bool,
+    ) -> Result<bool> {
         if bytes > self.limit {
             return Ok(false);
         }
-        if !self.preserve_committed && self.free_retention_bytes() < bytes {
+        let shutdown_drain = self.allows_shutdown_eviction(allow_shutdown_eviction);
+        if !self.preserves_committed() && self.free_retention_bytes() < bytes {
             self.thin_rows_for(bytes);
         }
         while self.free_retention_bytes() < bytes {
-            if self.preserve_committed {
+            if self.preserves_committed() && !shutdown_drain {
                 return Ok(false);
             }
-            if self.spill && self.retire_for(bytes) {
+            if !shutdown_drain && self.spill && self.retire_for(bytes) {
                 return Ok(false);
             }
             // At the truncate cap, whole-record eviction can precede further row reclaim.
-            let spill = self.spill;
+            let spill = self.spill && !shutdown_drain;
             let announce = self.announce.as_ref();
             let layout = &self.layout;
             let policy = self.pool_spill_policy;
             match self.index.evict(
-                true,
+                !self.preserves_committed(),
                 |node| {
                     node.children() == 0
                         || (node.parent.is_some()
@@ -3309,7 +3404,7 @@ impl DiskStore {
                 },
             ) {
                 Some(Eviction::Leaves(nodes)) => {
-                    if self.spill
+                    if spill
                         && let Some(announce) = self.announce.as_ref()
                     {
                         for node in &nodes {
@@ -3373,7 +3468,7 @@ impl DiskStore {
 
     pub(crate) fn maintain(&mut self) {
         let progress = self.stats().progress;
-        if !self.preserve_committed && self.spill && self.maintenance_progress != progress {
+        if !self.preserves_committed() && self.spill && self.maintenance_progress != progress {
             self.maintenance_progress = progress;
             let target = crate::store::headroom(self.limit, self.largest)
                 .saturating_add(self.pending_bytes());
@@ -10203,6 +10298,48 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn shutdown_drain_excludes_new_commits_from_pool_retirement() {
+        use crate::store::TierStore;
+
+        let full = history(256);
+        let bytes = endpoint_header(&geometry(), &full, 64, None).length_with_row();
+        let (mut store, log) = store_with(Vec::new(), bytes);
+        let announcer = Announcer::new(Arc::new(tokio::sync::Notify::new()));
+        announcer.begin_session();
+        store.announce_to(announcer);
+        store.set_spill(true);
+        store.begin_shutdown_drain();
+        let cp = checkpoint(
+            &mut Ids::new(),
+            &full,
+            64,
+            None,
+            pages(0..1),
+            1,
+            StateSlotId(1),
+        );
+        assert_eq!(store.store(&cp).unwrap(), StoreOutcome::Queued);
+        let id = last_job_id(&log);
+        complete(
+            &log,
+            TransportEvent::Stored {
+                id,
+                result: Ok(bytes),
+                header: None,
+            },
+            &mut store,
+        );
+        store.flush_announcements();
+        assert!(!store.retire_for(1));
+        store.index_mut().pin(&cp.key).unwrap();
+        store.end_shutdown_drain();
+        assert!(!store.retire_for(1));
+        store.index_mut().unpin(&cp.key).unwrap();
+        assert!(store.retire_for(1));
+        assert!(store.held.contains_key(&cp.key));
     }
 
     #[test]
