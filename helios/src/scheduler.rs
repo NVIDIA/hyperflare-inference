@@ -3516,10 +3516,7 @@ impl RequestScheduler {
                 return None;
             }
             let tail = remaining - cap;
-            if tail <= self.terminal_prefill_window()
-                || tail <= Self::SUFFIX_REPLAY_WINDOW
-                || tail > max_final_cap
-            {
+            if tail <= Self::SUFFIX_REPLAY_WINDOW || tail > max_final_cap {
                 return None;
             }
             let end = start.saturating_add(cap);

@@ -871,6 +871,7 @@ impl DeploymentCapabilities {
             return Ok(PrefixCachePlan {
                 codec_profile: None,
                 device_bytes: 0,
+                offload_host: mem,
                 tier_host: mem,
                 host_future,
             });
