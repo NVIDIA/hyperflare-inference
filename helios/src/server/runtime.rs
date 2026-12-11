@@ -121,10 +121,20 @@ const OUTCOME_FAILED: u8 = 5;
 /// Atomic outcome state shared between the model worker (`Incoming`) and the
 /// response consumer (`Generation`). Each request increments at most one of
 /// `completed`, `cancelled`, or `failed` without decrementing counters.
+#[derive(Clone, Copy, Debug)]
+struct CompletedTimings {
+    first_step_ns: Option<u64>,
+    first_token_ns: Option<u64>,
+    last_token_ns: Option<u64>,
+    prompt_tokens: usize,
+    generated_tokens: u32,
+}
+
 #[derive(Clone)]
 struct RequestOutcome {
     state: Arc<AtomicU8>,
     metrics: Arc<super::metrics::Metrics>,
+    completion_timings: Arc<Mutex<Option<CompletedTimings>>>,
     /// When true, normal worker completion parks in `OUTCOME_GENERATED` until
     /// the response consumer confirms output processing succeeded, rejects
     /// output as failed, or drops the reader.
@@ -136,8 +146,16 @@ impl RequestOutcome {
         Self {
             state: Arc::new(AtomicU8::new(OUTCOME_PENDING)),
             metrics,
+            completion_timings: Arc::new(Mutex::new(None)),
             defer_completion,
         }
+    }
+
+    fn stage_completion_timings(&self, timings: CompletedTimings) {
+        *self
+            .completion_timings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(timings);
     }
 
     fn transition<'a>(&'a self, next: impl Fn(u8) -> Option<(u8, Option<&'a AtomicU64>)>) {
@@ -152,6 +170,27 @@ impl RequestOutcome {
                 Ok(_) => {
                     if let Some(counter) = counter {
                         counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if target == OUTCOME_COMPLETED {
+                        if let Some(timings) = self
+                            .completion_timings
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            self.metrics.observe_request_completed(
+                                timings.first_step_ns,
+                                timings.first_token_ns,
+                                timings.last_token_ns,
+                                timings.prompt_tokens,
+                                timings.generated_tokens,
+                            );
+                        }
+                    } else if matches!(target, OUTCOME_CANCELLED | OUTCOME_FAILED) {
+                        self.completion_timings
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
                     }
                     return;
                 }
@@ -620,7 +659,12 @@ impl Incoming {
     fn record_cancelled(&self) {
         self.outcome.record_cancelled();
     }
+    #[cfg(test)]
     fn emit_finished(&self, event: GenerationEvent) {
+        self.emit_finished_with_timings(event, Carried::default());
+    }
+
+    fn emit_finished_with_timings(&self, event: GenerationEvent, carried: Carried) {
         if self
             .failure
             .lock()
@@ -629,16 +673,38 @@ impl Incoming {
         {
             return;
         }
+        let timings = if let GenerationEvent::Finished {
+            prompt_tokens,
+            generated_tokens,
+            ..
+        } = &event
+        {
+            Some(CompletedTimings {
+                first_step_ns: carried.first_step_ns,
+                first_token_ns: carried.first_token_ns,
+                last_token_ns: carried.last_token_ns,
+                prompt_tokens: *prompt_tokens,
+                generated_tokens: *generated_tokens,
+            })
+        } else {
+            None
+        };
         match self.events.try_reserve() {
             Ok(permit) => {
-                // Record worker completion after reserving the channel slot so
-                // an event-budget overflow fails instead of marking completed,
-                // and before sending so the consumer observes the settled state.
+                // Stage timings and record worker completion after reserving the channel slot so
+                // an event-budget overflow fails instead of marking completed, and before sending
+                // so the consumer observes the settled state.
+                if let Some(timings) = timings {
+                    self.outcome.stage_completion_timings(timings);
+                }
                 self.outcome.record_generated();
                 permit.send(event);
             }
             Err(async_mpsc::error::TrySendError::Closed(())) => {
                 self.cancelled.store(true, Ordering::Release);
+                if let Some(timings) = timings {
+                    self.outcome.stage_completion_timings(timings);
+                }
                 // Settles `READER_DROPPED -> CANCELLED` when `defer_completion` is true
                 // and preserves `READER_DROPPED -> COMPLETED` for direct `generate`/`generate_many` callers.
                 self.outcome.record_generated();
@@ -809,6 +875,47 @@ struct Carried {
     /// Most recent output publication time carried across preemption/readmission so
     /// readmitted streams do not inherit stale pre-generation arrival age.
     last_output_ns: Option<u64>,
+    /// First scheduled GPU execution step timestamp, carried across preemption/readmission.
+    first_step_ns: Option<u64>,
+    /// First committed output token timestamp, carried across preemption/readmission.
+    first_token_ns: Option<u64>,
+    /// Most recent committed output token timestamp, carried across preemption/readmission.
+    last_token_ns: Option<u64>,
+}
+
+impl Carried {
+    fn record_step(&mut self, now_ns: u64) -> bool {
+        if self.first_step_ns.is_none() {
+            self.first_step_ns = Some(now_ns);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_token(&mut self, now_ns: u64) {
+        self.first_token_ns.get_or_insert(now_ns);
+        self.last_token_ns = Some(now_ns);
+    }
+}
+
+fn is_request_execution_step(kind: GraphKind) -> bool {
+    match kind {
+        GraphKind::Init
+        | GraphKind::Restore
+        | GraphKind::Vision
+        | GraphKind::Prefill
+        | GraphKind::TerminalPrefill
+        | GraphKind::ScoredPrefill
+        | GraphKind::Decode
+        | GraphKind::Speculative
+        | GraphKind::Mixed
+        | GraphKind::Resume => true,
+        GraphKind::Snapshot
+        | GraphKind::DiffusionEncode
+        | GraphKind::DiffusionDenoise
+        | GraphKind::DiffusionDecode => false,
+    }
 }
 
 /// The sampling seed of a preempted request's continuation after `generated` tokens.
@@ -900,6 +1007,7 @@ impl Active<'_> {
         }
         self.incoming.observe_token(close, reused_prompt_tokens);
         self.last_token = Some(close);
+        self.carried.record_token(super::observation::monotonic_ns());
         self.carried.generated_tokens += 1;
         self.emit_output(close, eos, None)
     }
@@ -3889,7 +3997,7 @@ impl<'a> Worker<'a> {
             } else {
                 (default_reason, default_termination)
             };
-            request.incoming.emit_finished(GenerationEvent::Finished {
+            request.incoming.emit_finished_with_timings(GenerationEvent::Finished {
                 prompt_tokens: request.carried.prompt_tokens.unwrap_or(prompt_tokens),
                 generated_tokens: request.carried.generated_tokens + emitted,
                 reused_prompt_tokens: request.carried.reused_prompt_tokens.unwrap_or(reused),
@@ -3899,7 +4007,7 @@ impl<'a> Worker<'a> {
                     .text_stops
                     .as_ref()
                     .and_then(|s| s.matched().map(str::to_owned)),
-            });
+            }, request.carried);
         };
         let mut stopped = Vec::new();
         let mut transitions: Vec<(usize, RequestHandle, GrammarPark)> = Vec::new();
@@ -3970,6 +4078,7 @@ impl<'a> Worker<'a> {
                                     request.carried.reused_prompt_tokens.unwrap_or(reused),
                                 );
                                 request.last_token = Some(injected);
+                                request.carried.record_token(completed_at_ns);
                                 if let Some(reasoning) = &mut request.reasoning {
                                     if let Err(error) = reasoning.push(injected) {
                                         request.incoming.fail(error);
@@ -3997,7 +4106,7 @@ impl<'a> Worker<'a> {
                                         .published_output(token.request, completion.fence)?;
                                 }
                                 if stop {
-                                    request.incoming.emit_finished(GenerationEvent::Finished {
+                                    request.incoming.emit_finished_with_timings(GenerationEvent::Finished {
                                         prompt_tokens: request
                                             .carried
                                             .prompt_tokens
@@ -4015,7 +4124,7 @@ impl<'a> Worker<'a> {
                                             .text_stops
                                             .as_ref()
                                             .and_then(|s| s.matched().map(str::to_owned)),
-                                    });
+                                    }, request.carried);
                                     stopped.push(token.request);
                                 } else {
                                     if budget_after > 0 {
@@ -4175,6 +4284,7 @@ impl<'a> Worker<'a> {
                     })
                 })?;
                 request.last_token = Some(token.token);
+                request.carried.record_token(completed_at_ns);
                 let was_open = request
                     .reasoning
                     .as_ref()
@@ -4299,7 +4409,7 @@ impl<'a> Worker<'a> {
                     let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
                     request
                         .incoming
-                        .emit_finished(GenerationEvent::Finished {
+                        .emit_finished_with_timings(GenerationEvent::Finished {
                             prompt_tokens: request
                                 .carried
                                 .prompt_tokens
@@ -4316,7 +4426,7 @@ impl<'a> Worker<'a> {
                                 .text_stops
                                 .as_ref()
                                 .and_then(|s| s.matched().map(str::to_owned)),
-                        });
+                        }, request.carried);
                     stopped.push(token.request);
                 } else if speculative_grammar && !is_open {
                     let grammar_stopped = request
@@ -4763,7 +4873,7 @@ impl<'a> Worker<'a> {
                         let reason = if user_stop || eos { "stop" } else { "length" };
                         request
                             .incoming
-                            .emit_finished(GenerationEvent::Finished {
+                            .emit_finished_with_timings(GenerationEvent::Finished {
                                 prompt_tokens: request
                                     .carried
                                     .prompt_tokens
@@ -4785,7 +4895,7 @@ impl<'a> Worker<'a> {
                                 } else {
                                     crate::output::Termination::OutputLimit
                                 },
-                            });
+                            }, request.carried);
                         if user_stop {
                             let handle = request.request;
                             self.scheduler.cancel(handle)?;
@@ -4944,6 +5054,7 @@ impl<'a> Worker<'a> {
                 generated_tokens,
                 seed: Some(seed),
                 last_output_ns,
+                ..active.carried
             },
         };
         self.parked.push_back((incoming, parked));
@@ -5019,6 +5130,24 @@ impl<'a> Worker<'a> {
 
     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
         self.scheduler.commit(step, fence)?;
+        if is_request_execution_step(step.kind) {
+            let mut step_ns = None;
+            for lane in &step.lanes {
+                if let Some(request) = self.active[lane.request.slot as usize]
+                    .as_mut()
+                    .filter(|active| active.request == lane.request)
+                    && request.carried.first_step_ns.is_none()
+                {
+                    let now_ns = *step_ns.get_or_insert_with(super::observation::monotonic_ns);
+                    if request.carried.record_step(now_ns) {
+                        request
+                            .incoming
+                            .metrics
+                            .observe_request_queue(now_ns.saturating_sub(request.incoming.arrival_ns));
+                    }
+                }
+            }
+        }
         let inputs = self
             .inputs
             .as_mut()
@@ -7375,7 +7504,7 @@ mod tests {
             generation.outcome = outcome;
             incoming.emit_token(1);
             incoming.emit_token(2);
-            incoming.emit_finished(finished_event());
+            incoming.emit_finished_with_timings(finished_event(), Carried { first_step_ns: Some(1_000), first_token_ns: Some(2_000), last_token_ns: Some(5_000), ..Carried::default() });
             assert!(incoming.cancelled.load(Ordering::Acquire));
             incoming.record_cancelled();
             assert_eq!(
@@ -7403,7 +7532,7 @@ mod tests {
             incoming.emit_token(1);
             incoming.emit_token(2);
             assert!(matches!(generation.events.try_recv(), Ok(GenerationEvent::Token(1))));
-            incoming.emit_finished(finished_event());
+            incoming.emit_finished_with_timings(finished_event(), Carried { first_step_ns: Some(1_000), first_token_ns: Some(2_000), last_token_ns: Some(5_000), ..Carried::default() });
             assert!(generation.events.try_recv().is_err());
             assert_eq!(incoming.metrics.failed.load(Ordering::Relaxed), 1);
             assert_eq!(incoming.metrics.completed.load(Ordering::Relaxed), 0);

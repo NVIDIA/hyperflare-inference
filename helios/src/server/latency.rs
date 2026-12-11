@@ -102,11 +102,18 @@ pub(super) struct FirstResponse {
     recorded: bool,
 }
 impl FirstResponse {
-    pub(super) fn output(&mut self) {
+    pub(super) fn output(&mut self) -> Option<Duration> {
         if !self.recorded {
-            let mut samples = self.samples.0.lock().unwrap_or_else(|e| e.into_inner());
-            samples.record(self.started, Instant::now());
+            let elapsed = {
+                let mut samples = self.samples.0.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                samples.record(self.started, now);
+                now.saturating_duration_since(self.started)
+            };
             self.recorded = true;
+            Some(elapsed)
+        } else {
+            None
         }
     }
 }
@@ -212,8 +219,8 @@ mod tests {
         drop(samples.observe(Instant::now()));
         assert_eq!(samples.snapshot().samples, 0);
         let mut response = samples.observe(Instant::now());
-        response.output();
-        response.output();
+        assert!(response.output().is_some());
+        assert!(response.output().is_none());
         assert_eq!(samples.snapshot().samples, 1);
         assert!(samples.snapshot().median_seconds.is_some());
     }

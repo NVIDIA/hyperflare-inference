@@ -312,7 +312,8 @@ async fn handle_text_frame(
     };
     state.runtime.metrics().http_requests[Protocol::Responses.request_metric(false)]
         .fetch_add(1, Ordering::Relaxed);
-    let mut first_response = state.first_response.observe(Instant::now());
+    let admitted_at = Instant::now();
+    let mut first_response = state.first_response.observe(admitted_at);
     let ingress_ns = super::observation::monotonic_ns();
     let started = match http::start_generation(
         state.clone(),
@@ -355,8 +356,13 @@ async fn handle_text_frame(
                         pending_cache = Some(cached);
                     }
                     Some(http::Delivery::Frame(frame)) => {
-                        if super::latency::stream_text(&frame.data) {
-                            first_response.output();
+                        if super::latency::stream_text(&frame.data)
+                            && let Some(elapsed) = first_response.output()
+                        {
+                            state
+                                .runtime
+                                .metrics()
+                                .observe_time_to_first_response(elapsed);
                         }
                         if let Some(seq) = frame.data.get("sequence_number").and_then(Value::as_u64) {
                             next_sequence = seq.saturating_add(1);
@@ -373,6 +379,10 @@ async fn handle_text_frame(
                             return false;
                         }
                         if terminal {
+                            state
+                                .runtime
+                                .metrics()
+                                .observe_request_e2e(admitted_at.elapsed());
                             if let Some(cached) = pending_cache.take() {
                                 if cached.estimated_bytes <= local_max_bytes {
                                     *local_cache = Some(cached);

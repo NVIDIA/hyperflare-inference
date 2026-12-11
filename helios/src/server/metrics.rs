@@ -206,6 +206,161 @@ const HOST_TIME_BUCKETS: [u64; 8] = [
     100_000_000_000,
     u64::MAX,
 ];
+const REQUEST_LATENCY_BOUNDS_NS: [u64; 15] = [
+    5_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    100_000_000,
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_500_000_000,
+    5_000_000_000,
+    10_000_000_000,
+    30_000_000_000,
+    60_000_000_000,
+    120_000_000_000,
+    300_000_000_000,
+];
+const REQUEST_LATENCY_LABELS: [&str; 15] = [
+    "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60",
+    "120", "300",
+];
+const QUEUE_LATENCY_BOUNDS_NS: [u64; 14] = [
+    1_000_000,
+    5_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    100_000_000,
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_500_000_000,
+    5_000_000_000,
+    10_000_000_000,
+    30_000_000_000,
+    60_000_000_000,
+];
+const QUEUE_LATENCY_LABELS: [&str; 14] = [
+    "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30",
+    "60",
+];
+const TPOT_BOUNDS_NS: [u64; 14] = [
+    1_000_000,
+    2_500_000,
+    5_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    75_000_000,
+    100_000_000,
+    150_000_000,
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_500_000_000,
+    5_000_000_000,
+];
+const TPOT_LABELS: [&str; 14] = [
+    "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.075", "0.1", "0.15", "0.25", "0.5",
+    "1", "2.5", "5",
+];
+const PROMPT_TOKEN_BOUNDS: [u64; 16] = [
+    32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288,
+    1048576,
+];
+
+/// Lock-free fixed-bucket Prometheus histogram.
+///
+/// Seconds histograms accumulate `_sum` in `f64` bits (so aggregate sums never wrap
+/// at `u64::MAX` nanoseconds on long-running servers); unit histograms accumulate `u64`.
+/// Bucket counts and `_sum` use independent relaxed atomics (standard lock-free Prometheus
+/// trade-off: `_bucket{le="+Inf"}` always equals `_count`, while a concurrent observation
+/// may appear in `_sum` one scrape ahead of `_count`).
+struct Histogram<const N: usize> {
+    buckets: [AtomicU64; N],
+    inf: AtomicU64,
+    sum_bits: AtomicU64,
+}
+
+impl<const N: usize> Default for Histogram<N> {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            inf: AtomicU64::new(0),
+            sum_bits: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<const N: usize> Histogram<N> {
+    fn observe_seconds(&self, elapsed_ns: u64, bounds_ns: &[u64; N]) {
+        let index = bounds_ns.partition_point(|&limit| limit < elapsed_ns);
+        if index < N {
+            self.buckets[index].fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.inf.fetch_add(1, Ordering::Relaxed);
+        }
+        let add_secs = elapsed_ns as f64 / 1e9;
+        let mut current = self.sum_bits.load(Ordering::Relaxed);
+        loop {
+            let next = (f64::from_bits(current) + add_secs).to_bits();
+            match self.sum_bits.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn observe_units(&self, value: u64, bounds: &[u64; N]) {
+        let index = bounds.partition_point(|&limit| limit < value);
+        if index < N {
+            self.buckets[index].fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.inf.fetch_add(1, Ordering::Relaxed);
+        }
+        self.sum_bits.fetch_add(value, Ordering::Relaxed);
+    }
+
+    fn render_seconds(&self, text: &mut String, name: &str, help: &str, labels: &[&str; N]) {
+        let _ = writeln!(text, "# HELP flare_{name} {help}\n# TYPE flare_{name} histogram");
+        let mut cumulative = 0u64;
+        for (bucket, label) in self.buckets.iter().zip(labels) {
+            cumulative += bucket.load(Ordering::Relaxed);
+            let _ = writeln!(text, r#"flare_{name}_bucket{{le="{label}"}} {cumulative}"#);
+        }
+        cumulative += self.inf.load(Ordering::Relaxed);
+        let _ = writeln!(text, r#"flare_{name}_bucket{{le="+Inf"}} {cumulative}"#);
+        let sum = f64::from_bits(self.sum_bits.load(Ordering::Relaxed));
+        let _ = writeln!(text, "flare_{name}_sum {sum}");
+        let _ = writeln!(text, "flare_{name}_count {cumulative}");
+    }
+
+    fn render_units(&self, text: &mut String, name: &str, help: &str, bounds: &[u64; N]) {
+        let _ = writeln!(text, "# HELP flare_{name} {help}\n# TYPE flare_{name} histogram");
+        let mut cumulative = 0u64;
+        for (bucket, bound) in self.buckets.iter().zip(bounds) {
+            cumulative += bucket.load(Ordering::Relaxed);
+            let _ = writeln!(text, r#"flare_{name}_bucket{{le="{bound}"}} {cumulative}"#);
+        }
+        cumulative += self.inf.load(Ordering::Relaxed);
+        let _ = writeln!(text, r#"flare_{name}_bucket{{le="+Inf"}} {cumulative}"#);
+        let _ = writeln!(
+            text,
+            "flare_{name}_sum {}",
+            self.sum_bits.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(text, "flare_{name}_count {cumulative}");
+    }
+}
+
 const HOST_TOKEN_BUCKETS: [u64; 8] = [64, 256, 1024, 4096, 16384, 65536, 262144, u64::MAX];
 
 #[derive(Default)]
@@ -329,6 +484,13 @@ pub(super) struct Metrics {
     host_pool_inbound_rates: [AtomicU64; 4],
     host_inbound_waiting: AtomicU64,
     learned_draft_steps: AtomicU64,
+    request_e2e_ns: Histogram<15>,
+    request_queue_ns: Histogram<14>,
+    request_prefill_ns: Histogram<15>,
+    request_decode_ns: Histogram<15>,
+    time_per_output_token_ns: Histogram<14>,
+    time_to_first_response_ns: Histogram<15>,
+    request_prompt_tokens: Histogram<16>,
 }
 
 impl Metrics {
@@ -371,6 +533,53 @@ impl Metrics {
         self.persistent_worker
             .as_ref()
             .map(crate::execution::PersistentWorkerReader::snapshot)
+    }
+
+    pub(super) fn observe_request_e2e(&self, elapsed: std::time::Duration) {
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.request_e2e_ns
+            .observe_seconds(ns, &REQUEST_LATENCY_BOUNDS_NS);
+    }
+
+    pub(super) fn observe_time_to_first_response(&self, elapsed: std::time::Duration) {
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.time_to_first_response_ns
+            .observe_seconds(ns, &REQUEST_LATENCY_BOUNDS_NS);
+    }
+
+    pub(super) fn observe_request_queue(&self, queue_ns: u64) {
+        self.request_queue_ns
+            .observe_seconds(queue_ns, &QUEUE_LATENCY_BOUNDS_NS);
+    }
+
+    pub(super) fn observe_request_completed(
+        &self,
+        first_step_ns: Option<u64>,
+        first_token_ns: Option<u64>,
+        last_token_ns: Option<u64>,
+        prompt_tokens: usize,
+        generated_tokens: u32,
+    ) {
+        self.request_prompt_tokens
+            .observe_units(prompt_tokens as u64, &PROMPT_TOKEN_BOUNDS);
+        if let (Some(step_ns), Some(first_tok_ns)) = (first_step_ns, first_token_ns) {
+            self.request_prefill_ns.observe_seconds(
+                first_tok_ns.saturating_sub(step_ns),
+                &REQUEST_LATENCY_BOUNDS_NS,
+            );
+        }
+        if generated_tokens >= 1
+            && let (Some(first_tok_ns), Some(last_tok_ns)) = (first_token_ns, last_token_ns)
+        {
+            let decode_ns = last_tok_ns.saturating_sub(first_tok_ns);
+            self.request_decode_ns
+                .observe_seconds(decode_ns, &REQUEST_LATENCY_BOUNDS_NS);
+            if generated_tokens >= 2 {
+                let tpot_ns = decode_ns / u64::from(generated_tokens - 1);
+                self.time_per_output_token_ns
+                    .observe_seconds(tpot_ns, &TPOT_BOUNDS_NS);
+            }
+        }
     }
 
     pub fn snapshot(&self, learned_drafter: bool) -> Snapshot {
@@ -1576,6 +1785,49 @@ impl Metrics {
         ] {
             metric(&mut text, name, "gauge", help, value);
         }
+        self.request_e2e_ns.render_seconds(
+            &mut text,
+            "request_e2e_seconds",
+            "End-to-end latency of completed generation requests from HTTP or WebSocket admission to final response offer.",
+            &REQUEST_LATENCY_LABELS,
+        );
+        self.request_queue_ns.render_seconds(
+            &mut text,
+            "request_queue_seconds",
+            "Queueing latency from runtime arrival to first scheduled GPU step.",
+            &QUEUE_LATENCY_LABELS,
+        );
+        self.request_prefill_ns.render_seconds(
+            &mut text,
+            "request_prefill_seconds",
+            "Prefill latency of completed requests from first scheduled GPU step to first generated token.",
+            &REQUEST_LATENCY_LABELS,
+        );
+        self.request_decode_ns.render_seconds(
+            &mut text,
+            "request_decode_seconds",
+            "Decode duration of completed requests from first generated token to last generated token.",
+            &REQUEST_LATENCY_LABELS,
+        );
+        self.time_per_output_token_ns.render_seconds(
+            &mut text,
+            "time_per_output_token_seconds",
+            "Mean inter-token decode latency per completed request (decode duration divided by generated_tokens - 1).",
+            &TPOT_LABELS,
+        );
+        self.time_to_first_response_ns.render_seconds(
+            &mut text,
+            "time_to_first_response_seconds",
+            "Server-side HTTP or WebSocket admission to first offered answer or reasoning text.",
+            &REQUEST_LATENCY_LABELS,
+        );
+        self.request_prompt_tokens.render_units(
+            &mut text,
+            "request_prompt_tokens",
+            "Total prompt tokens (computed plus prefix-cache reused) per completed request.",
+            &PROMPT_TOKEN_BOUNDS,
+        );
+        super::process_metrics::render(&mut text);
         text
     }
 }
@@ -2348,4 +2600,96 @@ fn copy_gate_metrics_render_live_stats_when_attached() {
         .expect("missing wait metric");
     let wait_ns: u64 = wait_line.split_whitespace().nth(1).unwrap().parse().unwrap();
     assert!(wait_ns > 0);
+}
+
+#[cfg(test)]
+#[test]
+fn request_latency_histograms_and_process_metrics_render_with_exact_buckets() {
+    let metrics = Metrics::new(100, 128, 0, 16);
+    metrics.observe_request_e2e(std::time::Duration::from_millis(120));
+    metrics.observe_time_to_first_response(std::time::Duration::from_millis(35));
+    metrics.observe_request_queue(3_000_000);
+    metrics.observe_request_queue(500_000);
+    // Request 1: prefill=40ms, decode=80ms across 5 generated tokens (TPOT=20ms), prompt=256.
+    metrics.observe_request_completed(
+        Some(1_003_000_000),
+        Some(1_043_000_000),
+        Some(1_123_000_000),
+        256,
+        5,
+    );
+    // Request 2: single generated token (generated_tokens == 1) records decode=0s and omits TPOT.
+    metrics.observe_request_completed(
+        Some(2_000_500_000),
+        Some(2_010_500_000),
+        Some(2_010_500_000),
+        64,
+        1,
+    );
+    // Request 3: exact boundary + overflow (+Inf) check: prompt=65 (>64 -> le=128) and >1048576 (+Inf).
+    metrics.observe_request_completed(None, None, None, 65, 0);
+    metrics.observe_request_completed(None, None, None, 2_000_000, 0);
+
+    let text = metrics.render();
+    for line in [
+        "# TYPE flare_request_e2e_seconds histogram",
+        r#"flare_request_e2e_seconds_bucket{le="0.1"} 0"#,
+        r#"flare_request_e2e_seconds_bucket{le="0.25"} 1"#,
+        r#"flare_request_e2e_seconds_bucket{le="+Inf"} 1"#,
+        "flare_request_e2e_seconds_count 1",
+        "flare_request_e2e_seconds_sum 0.12",
+        "# TYPE flare_time_to_first_response_seconds histogram",
+        r#"flare_time_to_first_response_seconds_bucket{le="0.025"} 0"#,
+        r#"flare_time_to_first_response_seconds_bucket{le="0.05"} 1"#,
+        "flare_time_to_first_response_seconds_count 1",
+        "flare_time_to_first_response_seconds_sum 0.035",
+        "# TYPE flare_request_queue_seconds histogram",
+        r#"flare_request_queue_seconds_bucket{le="0.001"} 1"#,
+        r#"flare_request_queue_seconds_bucket{le="0.005"} 2"#,
+        "flare_request_queue_seconds_count 2",
+        "# TYPE flare_request_prefill_seconds histogram",
+        r#"flare_request_prefill_seconds_bucket{le="0.01"} 1"#,
+        r#"flare_request_prefill_seconds_bucket{le="0.05"} 2"#,
+        "flare_request_prefill_seconds_count 2",
+        "# TYPE flare_request_decode_seconds histogram",
+        r#"flare_request_decode_seconds_bucket{le="0.005"} 1"#,
+        r#"flare_request_decode_seconds_bucket{le="0.1"} 2"#,
+        "flare_request_decode_seconds_count 2",
+        "flare_request_decode_seconds_sum 0.08",
+        "# TYPE flare_time_per_output_token_seconds histogram",
+        r#"flare_time_per_output_token_seconds_bucket{le="0.01"} 0"#,
+        r#"flare_time_per_output_token_seconds_bucket{le="0.025"} 1"#,
+        "flare_time_per_output_token_seconds_count 1",
+        "flare_time_per_output_token_seconds_sum 0.02",
+        "# TYPE flare_request_prompt_tokens histogram",
+        r#"flare_request_prompt_tokens_bucket{le="64"} 1"#,
+        r#"flare_request_prompt_tokens_bucket{le="128"} 2"#,
+        r#"flare_request_prompt_tokens_bucket{le="256"} 3"#,
+        r#"flare_request_prompt_tokens_bucket{le="1048576"} 3"#,
+        r#"flare_request_prompt_tokens_bucket{le="+Inf"} 4"#,
+        "flare_request_prompt_tokens_sum 2000385",
+        "flare_request_prompt_tokens_count 4",
+    ] {
+        assert!(text.lines().any(|value| value == line), "missing {line}");
+    }
+    #[cfg(target_os = "linux")]
+    for prefix in [
+        "process_cpu_seconds_total ",
+        "process_resident_memory_bytes ",
+        "process_open_fds ",
+        "process_start_time_seconds ",
+    ] {
+        assert!(
+            text.lines().any(|value| value.starts_with(prefix)),
+            "missing {prefix}"
+        );
+    }
+
+    // Verify seconds histogram `_sum` does not wrap across the u64::MAX nanosecond boundary.
+    let huge = Histogram::<15>::default();
+    let ten_trillion_ns = 10_000_000_000_000_000_000u64;
+    huge.observe_seconds(ten_trillion_ns, &REQUEST_LATENCY_BOUNDS_NS);
+    huge.observe_seconds(ten_trillion_ns, &REQUEST_LATENCY_BOUNDS_NS);
+    let sum_secs = f64::from_bits(huge.sum_bits.load(Ordering::Relaxed));
+    assert!(sum_secs > 1.9e10 && sum_secs < 2.1e10, "sum_secs={sum_secs}");
 }

@@ -82,6 +82,14 @@ pub(crate) struct Frame {
     pub done: bool,
 }
 impl Frame {
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.done
+            || matches!(
+                self.event.as_deref(),
+                Some("message_stop" | "response.completed" | "response.incomplete")
+            )
+    }
+
     fn json(data: Value) -> Self {
         Self {
             event: None,

@@ -1007,17 +1007,43 @@ pub(super) async fn generate(
     if streaming {
         let request_id = id.clone();
         let log_to_stderr = state.log_to_stderr;
+        let metrics_state = state.clone();
+        let mut e2e_recorded = false;
         let events = delivery.filter_map(move |event| {
             let event = match event {
                 Delivery::Frame(frame) => {
-                    if super::latency::stream_text(&frame.data) { first_response.output(); }
+                    if super::latency::stream_text(&frame.data)
+                        && let Some(elapsed) = first_response.output()
+                    {
+                        metrics_state
+                            .runtime
+                            .metrics()
+                            .observe_time_to_first_response(elapsed);
+                    }
+                    if frame.is_terminal() && !e2e_recorded {
+                        e2e_recorded = true;
+                        metrics_state
+                            .runtime
+                            .metrics()
+                            .observe_request_e2e(admitted_at.elapsed());
+                    }
                     Some(Ok::<_, Infallible>(frame.sse()))
                 }
                 Delivery::Failed(error, frame) => {
                     if log_to_stderr { log_failure(&request_id, "stream", &error); }
                     Some(Ok::<_, Infallible>(frame.sse()))
                 }
-                Delivery::Cached(_) | Delivery::Complete(_) => None,
+                Delivery::Complete(_) => {
+                    if !e2e_recorded {
+                        e2e_recorded = true;
+                        metrics_state
+                            .runtime
+                            .metrics()
+                            .observe_request_e2e(admitted_at.elapsed());
+                    }
+                    None
+                }
+                Delivery::Cached(_) => None,
             };
             std::future::ready(event)
         });
@@ -1033,10 +1059,25 @@ pub(super) async fn generate(
                 Delivery::Complete(body) => {
                     let visible = super::latency::response_text(&body);
                     let response = with_request_id(Json(body).into_response(), &id);
-                    if !visible { return response; }
                     let (parts, body) = response.into_parts();
+                    let metrics_state = state.clone();
+                    let mut e2e_recorded = false;
                     let body = body.into_data_stream().map(move |chunk| {
-                        if chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()) { first_response.output(); }
+                        if chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+                            if visible && let Some(elapsed) = first_response.output() {
+                                metrics_state
+                                    .runtime
+                                    .metrics()
+                                    .observe_time_to_first_response(elapsed);
+                            }
+                            if !e2e_recorded {
+                                e2e_recorded = true;
+                                metrics_state
+                                    .runtime
+                                    .metrics()
+                                    .observe_request_e2e(admitted_at.elapsed());
+                            }
+                        }
                         chunk
                     });
                     return Response::from_parts(parts, axum::body::Body::from_stream(body));

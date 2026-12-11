@@ -176,6 +176,28 @@ offload, and async-transfer series. Key invariants:
 - **First-response window (`first_response`).** `median_seconds` (null when
   empty), `samples`, `window_seconds` (60 s), `capacity` (4,096), `truncated`
   (HTTP admission to first offered answer or reasoning text).
+- **Request latency histograms and standard process metrics.** Prometheus
+  scrapes expose fixed-bucket histograms for monitoring and SLO parity with
+  vLLM: `flare_request_e2e_seconds` (server-side HTTP or WebSocket admission
+  to final response frame or body chunk offer, excluding failed or aborted
+  requests), `flare_request_queue_seconds` (runtime arrival to first scheduled
+  GPU step, recorded once per scheduled request even if it later cancels or
+  fails), `flare_request_prefill_seconds` (first scheduled GPU step to first
+  generated token on completed requests), `flare_request_decode_seconds` (first
+  generated token to last generated token on completed requests with at least
+  one generated token; single-token completions record 0 s),
+  `flare_time_per_output_token_seconds` (decode duration divided by
+  `generated_tokens - 1`, recorded on completed requests with
+  `generated_tokens >= 2`), `flare_time_to_first_response_seconds` (matching
+  the exact start and end points of `flare_first_response_median_seconds`,
+  which remains for compatibility), and `flare_request_prompt_tokens` (total
+  computed plus reused prompt tokens per completed request). Completion
+  histograms track the exact same `completed` terminal transition as
+  `flare_requests_completed_total`. Standard process collector series
+  (`process_cpu_seconds_total`, `process_resident_memory_bytes`,
+  `process_open_fds`, and `process_start_time_seconds` on Linux; available
+  OS-measured subset on other platforms, omitting unmeasured series rather than
+  fabricating values) are emitted alongside `flare_*` metrics.
 - **Dashboard `DEPTH`.** `Δverification_drafts / Δverification_rounds` over the
   window (planned per-request draft lengths including zero-draft rounds,
   excluding prefill, resume sampling, padding, failed lanes, and non-progressing

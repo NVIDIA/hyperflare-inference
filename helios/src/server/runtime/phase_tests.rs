@@ -6515,6 +6515,7 @@ fn failed_host_restore_replans_all_images_from_the_shallower_prefix() {
         generated_tokens: 7,
         seed: Some(99),
         last_output_ns: None,
+        ..Carried::default()
     };
     worker.active[0].as_mut().unwrap().last_token = Some(2);
     let (_, ticket) = fake_store(&mut worker).fetched.pop().unwrap();
@@ -15619,4 +15620,333 @@ fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags
     let undrained: Arc<dyn crate::execution::SleepController> = Arc::new(UndrainedMock(true));
     apply_sleep_undrained_shutdown(&mut shutdown, Some(&undrained));
     assert!(!shutdown.drained);
+}
+
+
+#[test]
+fn worker_completed_request_records_latency_and_prompt_token_histograms_and_excludes_cancelled() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+
+    // 1. Complete a multi-token generation (4 prompt tokens, 2 generated tokens).
+    let (incoming, _generation) = fixture.incoming(vec![0, 1, 2, 3], 2);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert!(matches!(
+        worker.admit().unwrap(),
+        ControlFlow::Continue(true)
+    ));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let decode_step = planned(&mut worker, GraphKind::Decode, 4);
+    let mut decode_frame = completion(&worker, &decode_step, 4, Some(2));
+    decode_frame.records[0].status = 2;
+    worker.complete(GraphKind::Decode, decode_frame).unwrap();
+    let mut next_fence = 5u64;
+    while let (Some(step), _) = worker.plan().unwrap() {
+        worker.reserve_and_pack(&step, Fence(next_fence)).unwrap();
+        let frame = completion(&worker, &step, next_fence, None);
+        worker.complete(step.kind, frame).unwrap();
+        next_fence += 1;
+    }
+    assert!(worker.publish().unwrap());
+    assert!(worker.active.iter().all(Option::is_none));
+
+    let rendered = worker.metrics.render();
+    for expected in [
+        "flare_request_queue_seconds_count 1",
+        "flare_request_prefill_seconds_count 1",
+        "flare_request_decode_seconds_count 1",
+        "flare_time_per_output_token_seconds_count 1",
+        "flare_request_prompt_tokens_count 1",
+        "flare_request_prompt_tokens_sum 4",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+
+    // 2. Cancelled request after Init records queue latency (no survivorship bias)
+    //    but MUST NOT increment completion histograms (prefill, decode, tpot, prompt_tokens).
+    let (cancelled_in, cancelled_gen) = fixture.incoming(vec![0, 1, 2], 2);
+    sender
+        .send(WorkerMessage::Text(vec![cancelled_in]))
+        .unwrap();
+    assert!(matches!(
+        worker.admit().unwrap(),
+        ControlFlow::Continue(true)
+    ));
+    advance(&mut worker, GraphKind::Init, next_fence, None);
+    cancelled_gen.cancelled.store(true, Ordering::Release);
+    assert!(matches!(
+        worker.admit().unwrap(),
+        ControlFlow::Continue(true)
+    ));
+
+    let after_cancel = worker.metrics.render();
+    for expected in [
+        "flare_request_queue_seconds_count 2",
+        "flare_request_prefill_seconds_count 1",
+        "flare_request_decode_seconds_count 1",
+        "flare_time_per_output_token_seconds_count 1",
+        "flare_request_prompt_tokens_count 1",
+    ] {
+        assert!(
+            after_cancel.lines().any(|line| line == expected),
+            "cancelled request violated `{expected}`"
+        );
+    }
+}
+
+#[test]
+fn deferred_outcome_records_completion_histograms_only_when_completed_wins() {
+    let fixture = Fixture::new();
+    let carried = Carried {
+        first_step_ns: Some(1_000_000),
+        first_token_ns: Some(2_000_000),
+        last_token_ns: Some(6_000_000),
+        ..Carried::default()
+    };
+    let finished = || GenerationEvent::Finished {
+        prompt_tokens: 16,
+        generated_tokens: 3,
+        reused_prompt_tokens: 0,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::Eos,
+    };
+
+    // Case 1: Deferred HTTP request fails output validation after worker emit_finished -> 0 histogram counts.
+    let (mut inc, mut generation) = fixture.incoming(vec![0, 1], 3);
+    let m1 = Arc::new(crate::server::metrics::Metrics::new(16, 64, 0, 16));
+    let o1 = RequestOutcome::new(m1.clone(), true);
+    inc.metrics = m1.clone();
+    inc.outcome = o1.clone();
+    generation.outcome = o1;
+    inc.emit_finished_with_timings(finished(), carried);
+    assert!(m1.render().lines().any(|l| l == "flare_request_prefill_seconds_count 0"));
+    generation.fail_output();
+    assert!(m1.render().lines().any(|l| l == "flare_request_prefill_seconds_count 0"));
+    assert!(m1.render().lines().any(|l| l == "flare_request_prompt_tokens_count 0"));
+
+    // Case 2: Deferred HTTP request drops reader after worker emit_finished -> cancelled, 0 histogram counts.
+    let (mut inc, mut generation) = fixture.incoming(vec![0, 1], 3);
+    let m2 = Arc::new(crate::server::metrics::Metrics::new(16, 64, 0, 16));
+    let o2 = RequestOutcome::new(m2.clone(), true);
+    inc.metrics = m2.clone();
+    inc.outcome = o2.clone();
+    generation.outcome = o2;
+    inc.emit_finished_with_timings(finished(), carried);
+    drop(generation);
+    assert!(m2.render().lines().any(|l| l == "flare_request_prefill_seconds_count 0"));
+    assert!(m2.render().lines().any(|l| l == "flare_request_prompt_tokens_count 0"));
+
+    // Case 3: Deferred HTTP request confirms output validation -> records all completion histograms ONCE.
+    let (mut inc, mut generation) = fixture.incoming(vec![0, 1], 3);
+    let m3 = Arc::new(crate::server::metrics::Metrics::new(16, 64, 0, 16));
+    let o3 = RequestOutcome::new(m3.clone(), true);
+    inc.metrics = m3.clone();
+    inc.outcome = o3.clone();
+    generation.outcome = o3;
+    inc.emit_finished_with_timings(finished(), carried);
+    assert!(m3.render().lines().any(|l| l == "flare_request_prefill_seconds_count 0"));
+    generation.complete_output();
+    let r3 = m3.render();
+    for expected in [
+        "flare_request_prefill_seconds_count 1",
+        "flare_request_decode_seconds_count 1",
+        "flare_time_per_output_token_seconds_count 1",
+        "flare_request_prompt_tokens_count 1",
+        "flare_request_prompt_tokens_sum 16",
+    ] {
+        assert!(r3.lines().any(|l| l == expected), "missing `{expected}`");
+    }
+
+    // Case 4: Direct caller drops reader before emit_finished -> settles COMPLETED and records ONCE.
+    let (mut inc, generation) = fixture.incoming(vec![0, 1], 3);
+    let m4 = Arc::new(crate::server::metrics::Metrics::new(16, 64, 0, 16));
+    let o4 = RequestOutcome::new(m4.clone(), false);
+    inc.metrics = m4.clone();
+    inc.outcome = o4.clone();
+    drop(generation);
+    inc.emit_finished_with_timings(finished(), carried);
+    let r4 = m4.render();
+    assert!(r4.lines().any(|l| l == "flare_request_prefill_seconds_count 1"));
+    assert!(r4.lines().any(|l| l == "flare_request_prompt_tokens_count 1"));
+}
+
+#[tokio::test]
+async fn http_metrics_records_e2e_and_first_response_histograms_for_stream_and_buffered() {
+    use std::io::{Read, Write};
+
+    let (sender, receiver) = mpsc::sync_channel(8);
+    let state = http_state(sender, None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::super::router(state.clone(), &[], 65536);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let get_metrics = move || async move {
+        tokio::task::spawn_blocking(move || {
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            socket
+                .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut raw = String::new();
+            socket.read_to_string(&mut raw).unwrap();
+            let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+            body.to_owned()
+        })
+        .await
+        .unwrap()
+    };
+
+    let initial = get_metrics().await;
+    assert!(initial.lines().any(|l| l == "flare_request_e2e_seconds_count 0"));
+    assert!(
+        initial
+            .lines()
+            .any(|l| l == "flare_time_to_first_response_seconds_count 0")
+    );
+
+    // 1. Streaming chat completion: client reads through [DONE] -> records e2e and ttfr.
+    let stream_client = tokio::task::spawn_blocking(move || {
+        let mut socket = std::net::TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 2,
+            "stream": true
+        })
+        .to_string();
+        write!(
+            socket,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut raw = String::new();
+        socket.read_to_string(&mut raw).unwrap();
+        assert!(raw.contains("data: [DONE]"), "{raw}");
+    });
+    let (receiver, stream_in) = tokio::task::spawn_blocking(move || {
+        let first = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .into_text();
+        (receiver, first)
+    })
+    .await
+    .unwrap();
+    stream_in[0].notify_admission(Ok(()));
+    stream_in[0].observe_token(1, 0);
+    stream_in[0].emit_token(1);
+    stream_in[0].emit_finished_with_timings(
+        GenerationEvent::Finished {
+            prompt_tokens: 1,
+            generated_tokens: 1,
+            reused_prompt_tokens: 0,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::Eos,
+        },
+        Carried::default(),
+    );
+    stream_client.await.unwrap();
+
+    // 2. Buffered chat completion -> records e2e (>= ttfr) and ttfr when body chunk is delivered.
+    let buffered_client = tokio::task::spawn_blocking(move || {
+        let mut socket = std::net::TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 2,
+            "stream": false
+        })
+        .to_string();
+        write!(
+            socket,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut raw = String::new();
+        socket.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+    });
+    let buffered_in = tokio::task::spawn_blocking(move || {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .into_text()
+    })
+    .await
+    .unwrap();
+    buffered_in[0].notify_admission(Ok(()));
+    buffered_in[0].observe_token(1, 0);
+    buffered_in[0].emit_token(1);
+    buffered_in[0].emit_finished_with_timings(
+        GenerationEvent::Finished {
+            prompt_tokens: 1,
+            generated_tokens: 1,
+            reused_prompt_tokens: 0,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::Eos,
+        },
+        Carried::default(),
+    );
+    buffered_client.await.unwrap();
+
+    // 3. Invalid 400 request must NOT increment e2e or ttfr.
+    tokio::task::spawn_blocking(move || {
+        let mut socket = std::net::TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        socket
+            .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n{")
+            .unwrap();
+        let mut raw = String::new();
+        socket.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 400"), "{raw}");
+    })
+    .await
+    .unwrap();
+
+    let after = get_metrics().await;
+    for expected in [
+        "flare_request_e2e_seconds_count 2",
+        "flare_time_to_first_response_seconds_count 2",
+        "flare_first_response_samples 2",
+    ] {
+        assert!(
+            after.lines().any(|line| line == expected),
+            "missing `{expected}` in:\n{after}"
+        );
+    }
+    let e2e_sum: f64 = after
+        .lines()
+        .find_map(|l| l.strip_prefix("flare_request_e2e_seconds_sum "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let ttfr_sum: f64 = after
+        .lines()
+        .find_map(|l| l.strip_prefix("flare_time_to_first_response_seconds_sum "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(e2e_sum >= ttfr_sum, "e2e_sum={e2e_sum} < ttfr_sum={ttfr_sum}");
+    assert!(after.contains("\nflare_first_response_median_seconds "));
+    server.abort();
 }
