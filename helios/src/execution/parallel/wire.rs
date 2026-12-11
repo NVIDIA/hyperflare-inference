@@ -7,7 +7,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
 
-use crate::cache::Fence;
+use crate::cache::{Fence, PageId};
 use crate::execution::{ExecutionManifest, FrameCompletion, OwnedUpload, RankStream, Upload};
 use crate::{Error, ExecutionError, Failure, Result};
 
@@ -34,6 +34,8 @@ pub(super) const PAUSE_ROCE: u8 = 20;
 pub(super) const PAUSED_ROCE: u8 = 21;
 pub(super) const RESET_ROCE: u8 = 22;
 pub(super) const RESUMED_ROCE: u8 = 23;
+pub(super) const ZERO_KV_PAGES: u8 = 24;
+pub(super) const ZEROED_KV_PAGES: u8 = 25;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
@@ -242,7 +244,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        10,
+        11,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,
@@ -323,15 +325,25 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
 }
 
 /// Split validated uploads into bounded packets while preserving element alignment.
+/// The terminal packet carries the cleared page ids.
 pub(super) fn prepare(
     manifest: &ExecutionManifest,
     fence: Fence,
     graph: usize,
     grammar: bool,
     uploads: &[Upload<'_>],
+    cleared_pages: &[PageId],
     mut send: impl FnMut(u8, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let capacity = uploads.iter().fold(32usize, |size, upload| {
+    let clears = cleared_pages
+        .len()
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(8))
+        .ok_or_else(|| invalid("cleared pages exceed the rank control packet"))?;
+    if 32 + clears > MAX_PACKET {
+        return Err(invalid("cleared pages exceed the rank control packet"));
+    }
+    let capacity = uploads.iter().fold(32 + clears, |size, upload| {
         size.saturating_add(24).saturating_add(upload.bytes.len())
     }).min(MAX_PACKET);
     let mut packet = Vec::with_capacity(capacity);
@@ -369,6 +381,13 @@ pub(super) fn prepare(
             bytes = &bytes[size..];
         }
     }
+    if packet.len() + clears > MAX_PACKET {
+        flush(&mut packet, &mut count, PREPARE_MORE)?;
+    }
+    number(&mut packet, cleared_pages.len());
+    for page in cleared_pages {
+        number(&mut packet, page.0 as usize);
+    }
     flush(&mut packet, &mut count, PREPARE)
 }
 
@@ -377,7 +396,7 @@ pub(super) fn receive_prepare(
     manifest: &ExecutionManifest,
     mut tag: u8,
     mut bytes: Vec<u8>,
-) -> Result<(Fence, usize, bool, Vec<OwnedUpload>)> {
+) -> Result<(Fence, usize, bool, Vec<OwnedUpload>, Vec<PageId>)> {
     let mut identity = None;
     let mut remaining = manifest.input_frame_bytes;
     let mut owned: Vec<OwnedUpload> = Vec::new();
@@ -399,7 +418,6 @@ pub(super) fn receive_prepare(
         }
         identity = Some(received);
         let part = uploads(manifest, &mut reader, &mut remaining)?;
-        reader.end()?;
         if tag == PREPARE_MORE && part.is_empty() {
             return Err(invalid("empty rank prepare continuation"));
         }
@@ -414,8 +432,25 @@ pub(super) fn receive_prepare(
             }
         }
         if tag == PREPARE {
-            return Ok((fence, graph, grammar, owned));
+            let count = reader.number()?;
+            let capacity = manifest.cache.as_ref().map_or(0, |cache| cache.page_capacity);
+            if count > reader.0.len() / 8 {
+                return Err(invalid("invalid rank cleared page count"));
+            }
+            let mut cleared = Vec::with_capacity(count);
+            for _ in 0..count {
+                let page = reader.number()?;
+                if page as u64 >= capacity {
+                    return Err(invalid("rank cleared page id is outside the cache"));
+                }
+                let page = u32::try_from(page)
+                    .map_err(|_| invalid("rank cleared page id exceeds u32 range"))?;
+                cleared.push(PageId(page));
+            }
+            reader.end()?;
+            return Ok((fence, graph, grammar, owned, cleared));
         }
+        reader.end()?;
         (tag, bytes) = channel.wait(false)?;
     }
 }
@@ -558,4 +593,36 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
         wall_ns,
         queued: queued == 1,
     })
+}
+
+#[cfg(any(feature = "server", test))]
+pub(super) fn encode_page_ids(pages: &[u32]) -> Result<Vec<u8>> {
+    let byte_len = pages
+        .len()
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(size_of::<u64>()))
+        .filter(|&n| n <= MAX_PACKET)
+        .ok_or_else(|| invalid("zero_kv_pages packet exceeds its size limit"))?;
+    let mut bytes = Vec::with_capacity(byte_len);
+    number(&mut bytes, pages.len());
+    for &page in pages {
+        number(&mut bytes, page as usize);
+    }
+    Ok(bytes)
+}
+
+pub(super) fn decode_page_ids(bytes: &[u8]) -> Result<Vec<u32>> {
+    let mut reader = Reader(bytes);
+    let count = reader.number()?;
+    if count > reader.0.len() / size_of::<u64>() {
+        return Err(invalid("truncated zero_kv_pages control packet"));
+    }
+    let mut pages = Vec::with_capacity(count);
+    for _ in 0..count {
+        let page = u32::try_from(reader.number()?)
+            .map_err(|_| invalid("zero_kv_pages page id exceeds u32 range"))?;
+        pages.push(page);
+    }
+    reader.end()?;
+    Ok(pages)
 }

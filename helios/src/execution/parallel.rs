@@ -26,7 +26,10 @@ use super::{
         RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard, WatchdogState,
     },
 };
-use crate::{AdmissionError, Error, Result, Shutdown, cache::Fence};
+use crate::{
+    AdmissionError, Error, Result, Shutdown,
+    cache::{Fence, PageId},
+};
 use wire::*;
 
 fn encode_recoverable_error(err: &Error) -> Vec<u8> {
@@ -72,6 +75,7 @@ struct Pending {
     graph: usize,
     grammar: bool,
     uploads: Vec<OwnedUpload>,
+    cleared_pages: Vec<PageId>,
     dispatched: Instant,
     committed: bool,
     queued: bool,
@@ -150,14 +154,17 @@ trait ParallelRankEngine {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>>;
     fn submit(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>>;
+    fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()>;
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
         Ok(())
@@ -207,17 +214,22 @@ impl ParallelRankEngine for GraphExecutor {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        GraphExecutor::validate_submission(self, graph, uploads, grammar)
+        GraphExecutor::validate_submission(self, graph, uploads, cleared_pages, grammar)
     }
     fn submit(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        GraphExecutor::submit(self, graph, uploads, grammar)
+        GraphExecutor::submit(self, graph, uploads, cleared_pages, grammar)
+    }
+    fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        GraphExecutor::zero_kv_pages(self, pages)
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
         GraphExecutor::poll(self)
@@ -252,6 +264,57 @@ impl ParallelRankEngine for GraphExecutor {
     fn abandon(&mut self, error: Error) -> Shutdown {
         GraphExecutor::abandon(self, error)
     }
+}
+
+fn apply_peer_message(
+    pending: &mut VecDeque<Pending>,
+    manifest: &ExecutionManifest,
+    index: usize,
+    tag: u8,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    if tag == READY {
+        let (fence, graph) = read_identity(&bytes)?;
+        ready_frame(pending, index, fence, graph)?;
+    } else if tag == COMPLETE {
+        let mut reader = Reader(&bytes);
+        let fence = Fence(reader.number()? as u64);
+        let graph = reader.number()?;
+        let timing = wire::timing(&mut reader)?;
+        let proposal_confidence = wire::proposal_confidence(
+            &mut reader,
+            manifest.request_capacity(),
+            manifest.completion_token_capacity,
+        )?;
+        let speculative_survival = wire::speculative_survival(
+            &mut reader,
+            manifest.request_capacity(),
+            manifest.completion_token_capacity,
+        )?;
+        if reader.0.len() != manifest.completion_bytes() {
+            return Err(invalid("rank completion size differs from its ABI"));
+        }
+        let completion = FrameCompletion {
+            logprobs: None,
+            prompt_logprobs: None,
+            proposal_confidence,
+            speculative_survival,
+            outputs: Vec::new(),
+            fence,
+            graph_index: graph,
+            timing,
+            records: super::transport::decode_records(
+                reader.0,
+                fence,
+                manifest.request_capacity(),
+                manifest.completion_fields(),
+            )?,
+        };
+        protocol::record_peer_completion(pending, index, completion)?;
+    } else {
+        return Err(invalid("unexpected rank message"));
+    }
+    Ok(())
 }
 
 struct ParallelCoordinator<E: ParallelRankEngine> {
@@ -443,9 +506,10 @@ impl TensorParallelExecutor {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        self.0.submit(graph, uploads, grammar)
+        self.0.submit(graph, uploads, cleared_pages, grammar)
     }
 
     pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -492,6 +556,11 @@ impl TensorParallelExecutor {
         self.0.migrate_kv_pages(pairs)
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        self.0.zero_kv_pages(pages)
+    }
+
     pub fn close(&mut self) -> Shutdown {
         self.0.close()
     }
@@ -524,13 +593,29 @@ fn drain_peers_on_close(
         if !did_send {
             continue;
         }
-        match peer.channel.receive(DRAINED) {
-            Ok(bytes) if bytes.is_empty() => {}
-            Ok(_) => {
-                first_error.get_or_insert_with(|| invalid("unexpected rank drain payload"));
-            }
-            Err(error) => {
-                first_error.get_or_insert(error);
+        loop {
+            match peer.channel.wait(false) {
+                Ok((ZEROED_KV_PAGES, bytes)) if bytes.is_empty() => {
+                    if let Some(watchdog) = watchdog {
+                        watchdog.record_progress();
+                    }
+                    continue;
+                }
+                Ok((DRAINED, bytes)) if bytes.is_empty() => break,
+                Ok((DRAINED, _)) => {
+                    first_error.get_or_insert_with(|| invalid("unexpected rank drain payload"));
+                    break;
+                }
+                Ok((tag, _)) => {
+                    first_error.get_or_insert_with(|| {
+                        invalid(format!("expected rank message {DRAINED}, received {tag}"))
+                    });
+                    break;
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    break;
+                }
             }
         }
         if let Some(watchdog) = watchdog {
@@ -577,10 +662,90 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
     }
 
+    #[cfg(any(feature = "server", test))]
+    fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("tensor-parallel executor is closed"));
+        }
+        struct RestoreBlocking<'a>(&'a mut [Peer]);
+        impl Drop for RestoreBlocking<'_> {
+            fn drop(&mut self) {
+                for peer in self.0.iter_mut() {
+                    let _ = peer.channel.nonblocking(false);
+                }
+            }
+        }
+        let _wd_guard =
+            WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
+        let result = (|| -> Result<()> {
+            if let Some(cache) = self.local.manifest().cache.as_ref() {
+                let _ = super::transport::coalesce_page_runs(pages, cache.page_capacity)?;
+            }
+            let payload = wire::encode_page_ids(pages)?;
+            for peer in &mut self.peers {
+                peer.channel.nonblocking(false)?;
+                peer.channel.send(ZERO_KV_PAGES, &payload)?;
+            }
+            self.local.zero_kv_pages(pages)?;
+            let manifest = self.local.manifest();
+            let deadline = Instant::now() + self.timeout;
+            let mut remaining = self.peers.len();
+            let mut done = vec![false; self.peers.len()];
+            let guard = RestoreBlocking(&mut self.peers);
+            for peer in guard.0.iter_mut() {
+                peer.channel.nonblocking(true)?;
+            }
+            while remaining > 0 {
+                let mut progressed = false;
+                for (index, peer) in guard.0.iter_mut().enumerate() {
+                    if done[index] {
+                        continue;
+                    }
+                    while let Some((tag, bytes)) = peer.channel.poll()? {
+                        progressed = true;
+                        if tag == ZEROED_KV_PAGES {
+                            if !bytes.is_empty() {
+                                return Err(invalid("unexpected zero_kv_pages reply payload"));
+                            }
+                            self.watchdog_state.record_progress();
+                            done[index] = true;
+                            remaining -= 1;
+                            break;
+                        }
+                        apply_peer_message(&mut self.pending, manifest, index, tag, bytes)?;
+                        self.watchdog_state.record_progress();
+                    }
+                }
+                if remaining == 0 {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(invalid("rank zero_kv_pages deadline expired"));
+                }
+                if !progressed {
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            }
+            drop(guard);
+            Ok(())
+        })();
+        if let Err(error) = &result {
+            self.poison = Some(error.clone());
+        }
+        result
+    }
+
     fn submit(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
         if let Some(error) = &self.poison {
@@ -604,7 +769,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         {
             self.rollover_collectives()?;
         }
-        let Some(fence) = self.local.validate_submission(graph, uploads, grammar)? else {
+        let Some(fence) = self.local.validate_submission(graph, uploads, cleared_pages, grammar)? else {
             return Ok(None);
         };
         let queued = !self.pending.is_empty();
@@ -613,10 +778,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             uploads: uploads.iter().map(|u| OwnedUpload {
                 buffer: u.buffer.to_owned(), offset: u.offset, bytes: u.bytes.to_vec(),
             }).collect(),
+            cleared_pages: cleared_pages.to_vec(),
             ready: vec![false; self.peers.len()],
             completions: (0..=self.peers.len()).map(|_| None).collect(),
         });
-        let result = wire::prepare(self.local.manifest(), fence, graph, grammar, uploads, |tag, bytes| {
+        let result = wire::prepare(self.local.manifest(), fence, graph, grammar, uploads, cleared_pages, |tag, bytes| {
             for peer in &mut self.peers { peer.channel.send(tag, bytes)?; }
             Ok(())
         });
@@ -737,34 +903,13 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             protocol::record_local_completion(&mut self.pending, completion)?;
             self.watchdog_state.record_progress();
         }
+        let manifest = self.local.manifest();
         for (index, peer) in self.peers.iter_mut().enumerate() {
             peer.channel.nonblocking(true)?;
             let result = (|| -> Result<()> {
                 while let Some((tag, bytes)) = peer.channel.poll()? {
-                    if tag == READY {
-                        let (fence, graph) = read_identity(&bytes)?;
-                        ready_frame(&mut self.pending, index, fence, graph)?;
-                        self.watchdog_state.record_progress();
-                    } else if tag == COMPLETE {
-                        let mut reader = Reader(&bytes);
-                        let fence = Fence(reader.number()? as u64);
-                        let graph = reader.number()?;
-                        let timing = wire::timing(&mut reader)?;
-                        let proposal_confidence = wire::proposal_confidence(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
-                        let speculative_survival = wire::speculative_survival(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
-                        if reader.0.len() != self.local.manifest().completion_bytes() {
-                            return Err(invalid("rank completion size differs from its ABI"));
-                        }
-                        let completion = FrameCompletion {
-                            logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
-                            outputs: Vec::new(),
-                            fence, graph_index: graph, timing,
-                            records: super::transport::decode_records(reader.0, fence,
-                                self.local.manifest().request_capacity(), self.local.manifest().completion_fields())?,
-                        };
-                        protocol::record_peer_completion(&mut self.pending, index, completion)?;
-                        self.watchdog_state.record_progress();
-                    } else { return Err(invalid("unexpected rank message")); }
+                    apply_peer_message(&mut self.pending, manifest, index, tag, bytes)?;
+                    self.watchdog_state.record_progress();
                 }
                 Ok(())
             })();
@@ -775,7 +920,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             if frame.committed { continue; }
             if !protocol::ready_to_commit(frame) { break; }
             let uploads = frame.uploads();
-            if self.local.validate_submission(frame.graph, &uploads, frame.grammar)? != Some(frame.fence) {
+            if self.local.validate_submission(frame.graph, &uploads, &frame.cleared_pages, frame.grammar)? != Some(frame.fence) {
                 return Err(invalid("rank-zero reservation changed before commit"));
             }
             let payload = identity(frame.fence, frame.graph);
@@ -783,7 +928,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 &mut self.peers,
                 |peer| peer.channel.send(COMMIT, &payload),
                 || {
-                    if self.local.submit(frame.graph, &uploads, frame.grammar)?
+                    if self.local.submit(frame.graph, &uploads, &frame.cleared_pages, frame.grammar)?
                         != Some(frame.fence)
                     {
                         return Err(invalid(
@@ -1294,7 +1439,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
     timeout: Duration,
     sleep_controller: Option<&Arc<dyn SleepController>>,
 ) -> Result<()> {
-    let mut prepared: Option<(Fence, usize, bool, Vec<OwnedUpload>)> = None;
+    let mut prepared: Option<(Fence, usize, bool, Vec<OwnedUpload>, Vec<PageId>)> = None;
     let mut ready_pending = false;
     let mut prepared_at: Option<Instant> = None;
     let mut started = VecDeque::new();
@@ -1342,15 +1487,15 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         return Err(invalid("rank prepare arrived while RoCE collectives are paused"));
                     }
                     if prepared.is_some() { return Err(invalid("rank already has a prepared frame")); }
-                    let (fence, graph, grammar, owned) =
+                    let (fence, graph, grammar, owned, cleared) =
                         receive_prepare(channel, executor.manifest(), tag, bytes)?;
                     let uploads: Vec<_> = owned.iter().map(|upload| Upload {
                         buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
                     }).collect();
-                    if executor.validate_submission(graph, &uploads, grammar)? != Some(fence) {
+                    if executor.validate_submission(graph, &uploads, &cleared, grammar)? != Some(fence) {
                         return Err(invalid("rank submission sequence or capacity differs"));
                     }
-                    prepared = Some((fence, graph, grammar, owned));
+                    prepared = Some((fence, graph, grammar, owned, cleared));
                     if leases.should_drain_for_offload() {
                         ready_pending = true;
                         prepared_at = None;
@@ -1369,7 +1514,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     }
                     let (fence, graph) = read_identity(&bytes)?;
                     prepared_at = None;
-                    let (expected, expected_graph, grammar, owned) = prepared.take()
+                    let (expected, expected_graph, grammar, owned, cleared) = prepared.take()
                         .ok_or_else(|| invalid("rank commit arrived without preparation"))?;
                     if fence != expected || graph != expected_graph {
                         return Err(invalid("rank commit identity differs"));
@@ -1381,7 +1526,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         graph,
                         executor,
                         |executor| {
-                            if executor.submit(graph, &uploads, grammar)? != Some(fence) {
+                            if executor.submit(graph, &uploads, &cleared, grammar)? != Some(fence) {
                                 return Err(invalid("rank lost its prepared submission"));
                             }
                             Ok(Some(fence))
@@ -1513,6 +1658,15 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     channel.send(RESUMED_ROCE, &[])?;
                     watchdog_state.record_progress();
                 }
+                ZERO_KV_PAGES => {
+                    if roce_paused {
+                        return Err(invalid("rank KV zeroing arrived while RoCE collectives are paused"));
+                    }
+                    let pages = wire::decode_page_ids(&bytes)?;
+                    executor.zero_kv_pages(&pages)?;
+                    channel.send(ZEROED_KV_PAGES, &[])?;
+                    watchdog_state.record_progress();
+                }
                 _ => return Err(invalid("unexpected rank command")),
             }
         }
@@ -1523,7 +1677,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             watchdog_state.record_progress();
         }
         if ready_pending && !leases.should_drain_for_offload() {
-            if let Some((fence, graph, _, _)) = prepared.as_ref() {
+            if let Some((fence, graph, _, _, _)) = prepared.as_ref() {
                 channel.send(READY, &identity(*fence, *graph))?;
                 prepared_at = Some(Instant::now());
                 watchdog_state.record_progress();

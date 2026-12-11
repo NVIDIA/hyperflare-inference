@@ -802,7 +802,7 @@ fn waiting_prefills_do_not_simulate_checkpoint_storage() {
     assert!(scheduler.slots.iter().filter_map(|slot| slot.request.as_ref()).all(|r| r.consumed_tokens >= 1024));
 }
 
-fn init(scheduler: &mut RequestScheduler, fence: u64) {
+pub(super) fn init(scheduler: &mut RequestScheduler, fence: u64) {
     let step = scheduler.plan().unwrap();
     assert!(matches!(step.kind, GraphKind::Init | GraphKind::Restore));
     scheduler.commit(&step, Fence(fence)).unwrap();

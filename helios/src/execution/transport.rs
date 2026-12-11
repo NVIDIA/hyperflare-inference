@@ -8,7 +8,7 @@ use std::{marker::PhantomData, rc::Rc, time::Instant};
 
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
-    cache::Fence,
+    cache::{Fence, PageId},
     cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
 };
 
@@ -595,6 +595,7 @@ impl InputCopyBatches {
 struct Resources {
     model: Stream,
     copy: Stream,
+    zero: Stream,
     frames: [Frame; 2],
     output_readback: Option<PinnedHost>,
     engram: Option<crate::engram::Transfers>,
@@ -690,6 +691,7 @@ impl GraphExecutor {
             .saturating_mul(manifest.request_capacity());
         let model = Stream::open(manifest.context, manifest.device)?;
         let copy = Stream::open(manifest.context, manifest.device)?;
+        let zero = Stream::open(manifest.context, manifest.device)?;
         #[cfg(not(windows))]
         let queued_copy = None;
         #[cfg(windows)]
@@ -821,6 +823,7 @@ impl GraphExecutor {
             resources: Some(Resources {
                 model,
                 copy,
+                zero,
                 frames,
                 output_readback,
                 engram,
@@ -1231,6 +1234,7 @@ impl GraphExecutor {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
         let requires_empty_queue = grammar
@@ -1239,13 +1243,14 @@ impl GraphExecutor {
                 .graphs
                 .get(graph)
                 .is_some_and(GraphDescriptor::can_pipeline);
-        self.validate_submission_step(graph, uploads, requires_empty_queue, grammar)
+        self.validate_submission_step(graph, uploads, cleared_pages, requires_empty_queue, grammar)
     }
 
     pub(super) fn validate_submission_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
@@ -1255,6 +1260,7 @@ impl GraphExecutor {
             return Err(error);
         }
         validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
+        validate_cleared_pages(&self.manifest, cleared_pages)?;
         let (must_be_empty, _) =
             self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
         if !self.can_submit(must_be_empty) {
@@ -1283,10 +1289,12 @@ impl GraphExecutor {
     }
 
     /// Returns None on frame or grammar backpressure without changing CUDA state.
+    /// Pages in `cleared_pages` are zeroed in every cache plane before the graph reads them.
     pub fn submit(
         &mut self,
         graph_index: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar_constrained: bool,
     ) -> Result<Option<Fence>> {
         let requires_empty_queue = grammar_constrained
@@ -1295,7 +1303,13 @@ impl GraphExecutor {
                 .graphs
                 .get(graph_index)
                 .is_some_and(GraphDescriptor::can_pipeline);
-        self.submit_step(graph_index, uploads, requires_empty_queue, grammar_constrained)
+        self.submit_step(
+            graph_index,
+            uploads,
+            cleared_pages,
+            requires_empty_queue,
+            grammar_constrained,
+        )
     }
 
     /// Submit a graph separating whether it requires an empty queue ahead of it from
@@ -1304,6 +1318,7 @@ impl GraphExecutor {
         &mut self,
         graph_index: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
@@ -1337,6 +1352,7 @@ impl GraphExecutor {
             uploads,
             &mut self.resolved_uploads,
         )?;
+        validate_cleared_pages(&self.manifest, cleared_pages)?;
         if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
             || resources
                 .frames
@@ -1414,6 +1430,12 @@ impl GraphExecutor {
                     // SAFETY: Destinations are disjoint; CUDA consumes the descriptor slices on submission.
                     unsafe { resources.model.copy_batch(dst, src, sizes) }
                 })?;
+            }
+            if let Some(cache) = &self.manifest.cache {
+                // SAFETY: Validated pages lie inside every plane. The scheduler
+                // clears a page only when it enters a request at this fence, so no
+                // queued work or other stream references its bytes.
+                unsafe { clear_pages(&resources.model, cache, cleared_pages)? };
             }
             resources.model.record(&frame.started)?;
             if crate::engram::consumes(graph.kind) {
@@ -1758,7 +1780,7 @@ impl GraphExecutor {
         }))
     }
 
-    /// Synchronize model and copy streams (and any Engram queue) while no frames are in flight.
+    /// Synchronize model, copy, and zero streams (plus any Engram queue) while no frames are in flight.
     pub(crate) fn synchronize_idle(&self) -> Result<()> {
         if self.outstanding() != 0 {
             return Err(Error::execution(
@@ -1772,6 +1794,7 @@ impl GraphExecutor {
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         resources.model.synchronize().map_err(Error::drain)?;
         resources.copy.synchronize().map_err(Error::drain)?;
+        resources.zero.synchronize().map_err(Error::drain)?;
         if let Some(engram) = &resources.engram {
             engram.drain().map_err(Error::drain)?;
         }
@@ -1872,6 +1895,42 @@ impl GraphExecutor {
         Ok(())
     }
 
+    pub(super) fn enqueue_zero_kv_pages(&mut self, pages: &[u32]) -> Result<bool> {
+        if pages.is_empty() {
+            return Ok(false);
+        }
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        let Some(cache) = self.manifest.cache.as_ref() else {
+            return Ok(false);
+        };
+        let Some(resources) = self.resources.as_ref() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        let runs = coalesce_page_runs(pages, cache.page_capacity)?;
+        enqueue_zero_cache_pages(cache, &resources.zero, &runs)?;
+        Ok(!cache.planes.is_empty())
+    }
+
+    pub(super) fn sync_zero_kv_pages(&self) -> Result<()> {
+        let Some(resources) = self.resources.as_ref() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        resources.zero.with_context(|| resources.zero.synchronize())
+    }
+
+    pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        if self.enqueue_zero_kv_pages(pages)? {
+            self.sync_zero_kv_pages()?;
+        }
+        Ok(())
+    }
+
     pub fn close(&mut self) -> Shutdown {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();
@@ -1882,6 +1941,7 @@ impl GraphExecutor {
         }
         let compute = resources.model.synchronize().map_err(Error::drain);
         let copy = resources.copy.synchronize().map_err(Error::drain);
+        let zero = resources.zero.synchronize().map_err(Error::drain);
         let engram = resources
             .engram
             .as_ref()
@@ -1894,10 +1954,15 @@ impl GraphExecutor {
             .and_then(|worker| worker.control.as_ref())
             .map_or(Ok(()), |control| control.stop())
             .map_err(Error::drain);
-        let drained = compute.is_ok() && copy.is_ok() && engram.is_ok() && worker.is_ok();
+        let drained = compute.is_ok()
+            && copy.is_ok()
+            && zero.is_ok()
+            && engram.is_ok()
+            && worker.is_ok();
         let error = compute
             .err()
             .or(copy.err())
+            .or(zero.err())
             .or(engram.err())
             .or(worker.err())
             .or(self.poison.take());
@@ -1910,6 +1975,74 @@ impl GraphExecutor {
         self.shutdown = Some(shutdown.clone());
         shutdown
     }
+}
+
+pub(super) fn coalesce_page_runs(pages: &[u32], capacity: u64) -> Result<Vec<(u64, u64)>> {
+    if pages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sorted = pages.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for page in sorted {
+        let page = u64::from(page);
+        if page >= capacity {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!("reclaimed KV page {page} exceeds cache page capacity {capacity}"),
+            ));
+        }
+        if let Some((start, count)) = runs.last_mut()
+            && *start + *count == page
+        {
+            *count += 1;
+        } else {
+            runs.push((page, 1));
+        }
+    }
+    Ok(runs)
+}
+
+pub(super) fn enqueue_zero_cache_pages(
+    cache: &flare_selene::CacheGeometry,
+    stream: &Stream,
+    runs: &[(u64, u64)],
+) -> Result<()> {
+    if runs.is_empty() || cache.planes.is_empty() {
+        return Ok(());
+    }
+    stream.with_context(|| {
+        for plane in &cache.planes {
+            if plane.unit_bytes == 0 {
+                continue;
+            }
+            for &(start, count) in runs {
+                let offset = start.checked_mul(plane.unit_bytes).ok_or_else(|| {
+                    Error::execution(ExecutionError::State, "KV page address offset overflow")
+                })?;
+                let dst = plane.address.checked_add(offset).ok_or_else(|| {
+                    Error::execution(ExecutionError::State, "KV page address overflow")
+                })?;
+                let total_bytes = count.checked_mul(plane.unit_bytes).ok_or_else(|| {
+                    Error::execution(ExecutionError::State, "KV page zero byte length overflow")
+                })?;
+                let nbytes = usize::try_from(total_bytes).map_err(|_| {
+                    Error::execution(
+                        ExecutionError::State,
+                        "KV page zero byte length exceeds usize",
+                    )
+                })?;
+                // SAFETY: `start + count <= cache.page_capacity`, all reclaimed pages were retired
+                // past their last GPU fence before `release_snapshot` freed them, and no new kernel
+                // or host restore has been submitted against them yet.
+                unsafe {
+                    stream.memset_d8_async(dst, 0, nbytes)?;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 fn check_collectives_for_poll(
@@ -1999,6 +2132,38 @@ impl ResolvedUploads<'_, '_, '_> {
             .copied()
             .chain([self.frame_index, self.submission_sequence])
     }
+}
+
+fn validate_cleared_pages(manifest: &ExecutionManifest, pages: &[PageId]) -> Result<()> {
+    if pages.is_empty() {
+        return Ok(());
+    }
+    let capacity = manifest.cache.as_ref().map_or(0, |cache| cache.page_capacity);
+    if pages.iter().any(|page| u64::from(page.0) >= capacity) {
+        return Err(Error::execution(
+            ExecutionError::Upload,
+            "cleared page id is outside the cache page capacity",
+        ));
+    }
+    Ok(())
+}
+
+/// Zeroes every plane of each page, coalescing consecutive ids into one fill per plane.
+///
+/// # Safety
+/// Every page lies inside `cache`, and no queued or concurrent work may access
+/// those pages until `stream` passes the fills.
+pub(crate) unsafe fn clear_pages(
+    stream: &Stream,
+    cache: &flare_selene::CacheGeometry,
+    pages: &[PageId],
+) -> Result<()> {
+    if pages.is_empty() {
+        return Ok(());
+    }
+    let page_ids: Vec<u32> = pages.iter().map(|page| page.0).collect();
+    let runs = coalesce_page_runs(&page_ids, cache.page_capacity)?;
+    enqueue_zero_cache_pages(cache, stream, &runs)
 }
 
 /// Resolve one command against an already validated, immutable manifest.
@@ -2758,6 +2923,37 @@ mod confidence_tests {
     }
 
     #[test]
+    fn coalesce_page_runs_sorts_dedups_merges_and_bounds_checks() {
+        assert_eq!(
+            coalesce_page_runs(&[], 16).unwrap(),
+            Vec::<(u64, u64)>::new()
+        );
+        assert_eq!(
+            coalesce_page_runs(&[5, 2, 3, 2, 7, 4, 8], 16).unwrap(),
+            vec![(2, 4), (7, 2)]
+        );
+        assert_eq!(
+            coalesce_page_runs(&[0, 15], 16).unwrap(),
+            vec![(0, 1), (15, 1)]
+        );
+        assert!(
+            coalesce_page_runs(&[0, 16], 16).is_err(),
+            "coalesce_page_runs must reject page >= capacity"
+        );
+    }
+
+    #[test]
+    fn coalesce_page_runs_merges_descending_lifo_page_ids_into_single_run() {
+        assert_eq!(coalesce_page_runs(&[], 16).unwrap(), Vec::<(u64, u64)>::new());
+        // Scheduler pops LIFO descending IDs ([7, 6, 5, 4]); sorting merges them into 1 run.
+        assert_eq!(coalesce_page_runs(&[7, 6, 5, 4], 16).unwrap(), vec![(4, 4)]);
+        assert_eq!(
+            coalesce_page_runs(&[10, 3, 4, 3, 9], 16).unwrap(),
+            vec![(3, 2), (9, 2)]
+        );
+    }
+
+    #[test]
     #[ignore = "requires a CUDA device selected through CUDA_VISIBLE_DEVICES"]
     fn cuda_output_readback_serializes_and_copies_exact_bytes() {
         use super::super::{
@@ -2968,10 +3164,10 @@ mod confidence_tests {
         }];
 
         // Submit frame 1; back-to-back submission must block until frame 1 completes.
-        let fence1 = executor.submit(0, &upload1, false).unwrap().unwrap();
+        let fence1 = executor.submit(0, &upload1, &[], false).unwrap().unwrap();
         assert_eq!(fence1, Fence(1));
         assert!(
-            executor.submit(0, &upload2, false).unwrap().is_none(),
+            executor.submit(0, &upload2, &[], false).unwrap().is_none(),
             "output_bindings graph must serialize until its readback completes"
         );
         let completion1 = loop {
@@ -2988,7 +3184,7 @@ mod confidence_tests {
         assert_eq!(completion1.outputs[0].bytes, frame1);
 
         // Once frame 1 finishes, frame 2 submits and returns its exact untorn payload.
-        let fence2 = executor.submit(0, &upload2, false).unwrap().unwrap();
+        let fence2 = executor.submit(0, &upload2, &[], false).unwrap().unwrap();
         assert_eq!(fence2, Fence(2));
         let completion2 = loop {
             if let Some(done) = executor.poll().unwrap() {

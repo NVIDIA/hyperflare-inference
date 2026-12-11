@@ -652,6 +652,7 @@ pub enum UnifiedPlan {
 
 struct TextSubmission {
     step: ScheduledStep,
+    cleared_pages: Vec<PageId>,
     expected_tokens: [f64; REQUEST_LANES],
     origin: PlanOrigin,
     timing: SubmittedTiming,
@@ -827,6 +828,9 @@ pub struct RequestScheduler {
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
+    reclaimed_snapshot_pages: Vec<u32>,
+    /// Released alias pages whose bytes hold snapshot rows, not KV planes, until zeroed.
+    page_holds_row_bytes: Vec<bool>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
     retired: Vec<RetiredRequest>,
@@ -933,6 +937,8 @@ impl RequestScheduler {
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
+            reclaimed_snapshot_pages: Vec::new(),
+            page_holds_row_bytes: vec![false; limits.pages as usize],
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(
                 cache_memory::ProjectionScratch::default(),
@@ -1560,6 +1566,15 @@ impl RequestScheduler {
             .map(|submission| &submission.step)
             .ok_or_else(|| "unknown scheduled submission".into())
     }
+    /// KV pages newly entering a request at `fence` whose backing previously held aliased snapshot
+    /// rows and must be zeroed on the model stream before launching the graph.
+    pub fn cleared_pages(&self, fence: Fence) -> Result<&[PageId]> {
+        self.submissions
+            .get(&fence)
+            .and_then(|submission| submission.as_text())
+            .map(|submission| submission.cleared_pages.as_slice())
+            .ok_or_else(|| "unknown scheduled submission".into())
+    }
     pub fn cache(&self) -> &PrefixCheckpointCache {
         &self.cache
     }
@@ -1923,6 +1938,8 @@ impl RequestScheduler {
             debug_assert_eq!(self.page_snapshot_refs[old.0 as usize], 0);
             self.insert_free_page(old);
         }
+        let dsts: Vec<u32> = plan.pairs.iter().map(|&(_, dst)| dst.0).collect();
+        self.clear_dirty_reclaimed_pages(&dsts);
         Ok(moved)
     }
     /// Scans the prefix tree once and coalesces up to `max_pages` device-VRAM pages across one or
@@ -2029,6 +2046,8 @@ impl RequestScheduler {
                 debug_assert_eq!(self.page_snapshot_refs[old.0 as usize], 0);
                 self.insert_free_page(old);
             }
+            let dsts: Vec<u32> = plan.pairs.iter().map(|&(_, dst)| dst.0).collect();
+            self.clear_dirty_reclaimed_pages(&dsts);
             total_moved += plan.pairs.len();
         }
         self.stats.device_pages_demoted = self
@@ -3643,12 +3662,13 @@ impl RequestScheduler {
             step.token_capacity,
             step.packed_token_capacity,
         );
+        let mut cleared_pages = Vec::new();
         for (handle, pages, next_consumed_ceiling) in needed {
             let request = self.request_mut(handle)?;
             let allocated: Vec<_> = (0..pages)
                 .map(|_| request.reserved_pages.pop().unwrap())
                 .collect();
-            request.private_pages.extend(allocated);
+            request.private_pages.extend(allocated.iter().copied());
             request.scheduled_consumed = next_consumed_ceiling;
             if non_terminal_prefill {
                 request.deferred_prefill = true;
@@ -3658,6 +3678,17 @@ impl RequestScheduler {
             if let Some(prefix) = request.prefix {
                 self.cache.mark_used(prefix, fence)?;
             }
+            for page in allocated {
+                if std::mem::take(&mut self.page_holds_row_bytes[page.0 as usize]) {
+                    cleared_pages.push(page);
+                }
+            }
+        }
+        if !cleared_pages.is_empty() && !self.reclaimed_snapshot_pages.is_empty() {
+            let mut cleared_ids: Vec<u32> = cleared_pages.iter().map(|page| page.0).collect();
+            cleared_ids.sort_unstable();
+            self.reclaimed_snapshot_pages
+                .retain(|page| cleared_ids.binary_search(page).is_err());
         }
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
@@ -3675,6 +3706,7 @@ impl RequestScheduler {
             Submission {
                 payload: SubmissionPayload::Text(TextSubmission {
                     step: ScheduledStep { requires_feedback: feedback, ..step.clone() },
+                    cleared_pages,
                     expected_tokens,
                     origin,
                     timing: submitted_timing,

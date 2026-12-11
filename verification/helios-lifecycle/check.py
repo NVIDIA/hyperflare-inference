@@ -1425,6 +1425,90 @@ def main():
                      "queued lane lost slot ownership before completion"),
                 ],
             )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/parallel/wire.rs",
+                "execution::parallel::tests::wire_prepare_rejects_cleared_page_outside_cache_capacity",
+                [
+                    ("wire prepare accepts cleared page outside cache capacity",
+                     "                if page as u64 >= capacity {\n"
+                     "                    return Err(invalid(\"rank cleared page id is outside the cache\"));\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return Err(invalid(\"rank cleared page id is outside the cache\"));\n"
+                     "                }",
+                     "receive_prepare must reject cleared page id >= cache page_capacity"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/transport.rs",
+                "execution::transport::confidence_tests::coalesce_page_runs_sorts_dedups_merges_and_bounds_checks",
+                [
+                    ("coalesce_page_runs accepts page >= capacity",
+                     "        if page >= capacity {\n"
+                     "            return Err(Error::execution(",
+                     "        if false {\n"
+                     "            return Err(Error::execution(",
+                     "coalesce_page_runs must reject page >= capacity"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::zero_kv_pages_validates_bounds_before_broadcast_and_drains_stray_reply_on_local_error",
+                [
+                    ("ParallelCoordinator::zero_kv_pages skips pre-broadcast bounds check",
+                     "            if let Some(cache) = self.local.manifest().cache.as_ref() {\n"
+                     "                let _ = super::transport::coalesce_page_runs(pages, cache.page_capacity)?;\n"
+                     "            }",
+                     "            let _ = self.local.manifest().cache.as_ref();",
+                     "zero_kv_pages must reject out-of-bounds page before broadcast"),
+                    ("drain_peers_on_close fails on stray ZEROED_KV_PAGES reply",
+                     "                Ok((ZEROED_KV_PAGES, bytes)) if bytes.is_empty() => {\n"
+                     "                    if let Some(watchdog) = watchdog {\n"
+                     "                        watchdog.record_progress();\n"
+                     "                    }\n"
+                     "                    continue;\n"
+                     "                }",
+                     "                Ok((ZEROED_KV_PAGES, _)) if false => continue,",
+                     "expected rank message 7, received 25"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::cache_memory::tests::commit_removes_reused_snapshot_pages_from_take_reclaimed_snapshot_pages",
+                [
+                    ("scheduler commit skips recording cleared_pages for reused snapshot pages",
+                     "            for page in allocated {\n"
+                     "                if std::mem::take(&mut self.page_holds_row_bytes[page.0 as usize]) {\n"
+                     "                    cleared_pages.push(page);\n"
+                     "                }\n"
+                     "            }",
+                     "            for page in allocated {\n"
+                     "                if false {\n"
+                     "                    cleared_pages.push(page);\n"
+                     "                }\n"
+                     "            }",
+                     "assertion `left == right` failed"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::host_store_restore_zeroes_only_dirty_reclaimed_pages_and_preserves_dirty_bits_on_error",
+                [
+                    ("admit_with_host_store skips zeroing dirty reclaimed ticket pages",
+                     "        let dirty_reclaimed = scheduler.dirty_reclaimed_pages(&ticket.pages);\n"
+                     "        if !dirty_reclaimed.is_empty() {\n"
+                     "            exec_ops.zero_kv_pages(&dirty_reclaimed)?;\n"
+                     "            scheduler.clear_dirty_reclaimed_pages(&dirty_reclaimed);\n"
+                     "        }",
+                     "        let _ = &ticket.pages;",
+                     "assertion `left == right` failed"),
+                ],
+            )
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 

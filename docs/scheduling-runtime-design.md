@@ -567,6 +567,46 @@ analogous diffusion scheduling parameters:
 | `two_stage_lookahead` | `true` | Score encode candidates with lookahead over their immediate denoise step |
 | `coalescing_bonus` | `true` | Add batch-coalescing bonus to queued encode candidates sharing a resolution |
 
+## Reclaimed snapshot-aliased KV page zeroing
+
+Prefix-cache snapshots can alias storage pages shared with the KV cache. Those
+snapshot rows hold non-FP8 recurrent or continuation state whose bytes may
+contain `0x7F` or `0xFF`, which decode as NaN in FP8 E4M3FN KV planes if an
+unwritten page tail is later read by attention. When the last aliased snapshot
+reference on a page drops to zero in `RequestScheduler::release_snapshot`
+(`helios/src/scheduler/cache_memory.rs`), the scheduler marks that page dirty
+(`page_holds_row_bytes`) until a single owner clears every cache plane:
+
+- **In-stream zeroing on GPU allocation (`PREPARE` `cleared_pages`):** When
+  `RequestScheduler::commit` assigns reserved pages to a request's private page
+  table, it consumes their dirty bits into `TextSubmission::cleared_pages`
+  (exposed via `RequestScheduler::cleared_pages`) and passes the list to the
+  executor. Every rank coalesces contiguous page IDs into runs
+  (`coalesce_page_runs`) and enqueues `cuMemsetD8Async` across all cache planes
+  on its model stream (`resources.model`) immediately before the launching
+  graph, avoiding any blocking `cuStreamSynchronize` on the normal allocation
+  path. On multi-process tensor-parallel clusters (control protocol version
+  **11**, `helios/src/execution/parallel/wire.rs`), the terminal `PREPARE`
+  packet appends the `cleared_pages` count and `u64` page IDs; peers reject
+  page IDs outside `cache.page_capacity`.
+- **Explicit zero-stream zeroing before host prefix restores (`ZERO_KV_PAGES = 24` / `ZEROED_KV_PAGES = 25`):**
+  When host prefix admission (`admit_with_host_store` in
+  `helios/src/server/runtime.rs`) allocates inbound pages for
+  `HostStore::fetch`, it peeks dirty reclaimed pages
+  (`dirty_reclaimed_pages(&ticket.pages)`). If any are dirty, every rank zeroes
+  those runs on a dedicated `zero` CUDA stream (`resources.zero` on rank zero
+  and `peer_zeros` on same-process threaded ranks, or coordinated via
+  `ZERO_KV_PAGES` / `ZEROED_KV_PAGES` on multi-process socket ranks against a
+  shared timeout while applying interleaved `READY` / `COMPLETE` messages for
+  in-flight frames). Dirty bits are cleared via `clear_dirty_reclaimed_pages`
+  only after GPU zeroing succeeds, so failed zeroing leaves scheduler state
+  intact and unrelated reclaimed pages stay dirty for zero-sync in-stream
+  clearing on `commit()`.
+- **Full-page two-tier KV migration:** Committing a two-tier KV migration plan
+  (`commit_kv_migration_plan`, `commit_device_demotion_batch`) overwrites every
+  byte of each destination page from a live KV checkpoint and clears any
+  remaining dirty reclaimed bit on those destination pages.
+
 ## Mixed execution contract
 
 Mixed graphs declare `batch_capacity` in `2..=request_slots` (`<= 64`,

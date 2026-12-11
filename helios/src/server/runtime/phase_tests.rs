@@ -15527,11 +15527,21 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
     let mut hit = host_hit(&history, 128);
     hit.pages = 1;
     let mut store = FakeStore::new(Some(hit));
+    struct MigrateOnlyOps<'a>(&'a mut Vec<(crate::cache::PageId, crate::cache::PageId)>);
+    impl KvAdmissionOps for MigrateOnlyOps<'_> {
+        fn with_migrate<R>(&mut self, f: impl FnOnce(Option<KvMigrateFn<'_, '_>>) -> R) -> R {
+            let mut cb = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
+                self.0.extend_from_slice(pairs);
+                Ok(())
+            };
+            f(Some(&mut cb))
+        }
+        fn zero_kv_pages(&mut self, _pages: &[u32]) -> Result<()> {
+            Ok(())
+        }
+    }
     let mut migrated = Vec::new();
-    let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
-        migrated.extend_from_slice(pairs);
-        Ok(())
-    };
+    let mut exec_ops = MigrateOnlyOps(&mut migrated);
     let spec = RequestSpec {
         prompt: tokens,
         message_boundaries: vec![],
@@ -15546,6 +15556,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
     let mut row_latency = RowRestoreLatency::default();
     let result = admit_with_host_store(
         &mut worker.scheduler,
+        &mut exec_ops,
         &mut store,
         HostAdmissionProbe {
             spec,
@@ -15561,7 +15572,6 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
         &mut row_latency,
         &fixture.metrics,
         &mut restore_wait,
-        Some(&mut migrate),
     )
     .unwrap();
     let HostAdmission::Admitted(handle, Some(crate::offload::LookupOutcome::Admitted)) = result
@@ -15619,4 +15629,186 @@ fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags
     let undrained: Arc<dyn crate::execution::SleepController> = Arc::new(UndrainedMock(true));
     apply_sleep_undrained_shutdown(&mut shutdown, Some(&undrained));
     assert!(!shutdown.drained);
+}
+
+#[test]
+fn host_store_restore_zeroes_only_dirty_reclaimed_pages_and_preserves_dirty_bits_on_error() {
+    struct ZeroSpyOps {
+        zeroed: Vec<Vec<u32>>,
+        fail: Option<String>,
+    }
+    impl KvAdmissionOps for ZeroSpyOps {
+        fn with_migrate<R>(&mut self, f: impl FnOnce(Option<KvMigrateFn<'_, '_>>) -> R) -> R {
+            f(None)
+        }
+        fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+            self.zeroed.push(pages.to_vec());
+            if let Some(msg) = &self.fail {
+                return Err(crate::Error::execution(
+                    crate::ExecutionError::State,
+                    msg.clone(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    for fail in [None, Some("injected zero_kv_pages failure")] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 6;
+        fixture.config.limits.snapshots = 2;
+        fixture.config.limits.max_sequence_tokens = 512;
+        let (_sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+        // Snapshot 0 aliases KV pages [4..6); snapshot 1 is unaliased (0..0).
+        // First checkpoint picks snapshot 1 (0 excluded pages); second checkpoint picks snapshot 0
+        // while pages [4..6) are free.
+        worker.scheduler.share_snapshot_pages(&[4..6, 0..0]).unwrap();
+
+        let mut fence = 1u64;
+        for prompt_token in [1u32, 2u32] {
+            let h = worker
+                .scheduler
+                .admit(RequestSpec {
+                    prompt: vec![prompt_token; 64],
+                    message_boundaries: vec![],
+                    conditioning: vec![],
+                    max_new_tokens: 1,
+                    grammar_constrained: false,
+                    prompt_logprobs: false,
+                    growable_output: false,
+                    preserve_message_anchor: false,
+                })
+                .unwrap();
+            let init = worker.scheduler.plan().unwrap();
+            worker.scheduler.commit(&init, Fence(fence)).unwrap();
+            worker
+                .scheduler
+                .complete(
+                    Fence(fence),
+                    &completion(&worker, &init, fence, None).records,
+                    Default::default(),
+                )
+                .unwrap();
+            fence += 1;
+            let prefill = worker.scheduler.plan().unwrap();
+            worker.scheduler.commit(&prefill, Fence(fence)).unwrap();
+            for out in worker
+                .scheduler
+                .complete(
+                    Fence(fence),
+                    &completion(&worker, &prefill, fence, Some(2)).records,
+                    Default::default(),
+                )
+                .unwrap()
+            {
+                worker
+                    .scheduler
+                    .published_output(out.request, Fence(fence))
+                    .unwrap();
+            }
+            fence += 1;
+            let snap = worker.scheduler.plan().unwrap();
+            assert_eq!(snap.kind, GraphKind::Snapshot);
+            worker.scheduler.commit(&snap, Fence(fence)).unwrap();
+            worker
+                .scheduler
+                .complete(
+                    Fence(fence),
+                    &completion(&worker, &snap, fence, None).records,
+                    Default::default(),
+                )
+                .unwrap();
+            fence += 1;
+            let _cp = worker.scheduler.finish(h).unwrap().unwrap();
+        }
+
+        // Admitting an inbound restore with 5 pages + 1 reserved page evicts both checkpoints
+        // (reclaiming dirty aliased pages 4 and 5), reserves unaliased snapshot 1, and allocates
+        // ticket pages [0, 1, 2, 3, 4] (4 clean + 1 dirty reclaimed page 4), leaving reclaimed
+        // page 5 dirty for zero-sync commit() cleared_pages.
+        let tokens = vec![9; 320];
+        let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+        history.append(&tokens, &[]).unwrap();
+        let mut hit = host_hit(&history, 320);
+        hit.pages = 5;
+        let mut store = FakeStore::new(Some(hit));
+        let mut exec_ops = ZeroSpyOps {
+            zeroed: Vec::new(),
+            fail: fail.map(str::to_owned),
+        };
+        let spec = RequestSpec {
+            prompt: tokens,
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        };
+        let mut restore_wait = RestoreWait::default();
+        let mut row_latency = RowRestoreLatency::default();
+        let result = admit_with_host_store(
+            &mut worker.scheduler,
+            &mut exec_ops,
+            &mut store,
+            HostAdmissionProbe {
+                spec,
+                prefill_spans: &[],
+                conditioned_images: &[],
+                core_parameters: &Default::default(),
+                pool_lookup: None,
+                queued_plan: None,
+                plan_refreshed: false,
+                accounting: None,
+            },
+            1.0,
+            &mut row_latency,
+            &fixture.metrics,
+            &mut restore_wait,
+        );
+        let all_pages = [
+            crate::cache::PageId(0),
+            crate::cache::PageId(1),
+            crate::cache::PageId(2),
+            crate::cache::PageId(3),
+            crate::cache::PageId(4),
+            crate::cache::PageId(5),
+        ];
+        if let Some(expected_err) = fail {
+            let err = result
+                .err()
+                .expect("expected zero_kv_pages failure")
+                .to_string();
+            assert!(err.contains(expected_err), "{err}");
+            assert!(
+                store.fetched.is_empty(),
+                "store.fetch must not run when zero_kv_pages fails"
+            );
+            assert_eq!(exec_ops.zeroed, vec![vec![4]]);
+            assert_eq!(
+                worker.scheduler.dirty_reclaimed_pages(&all_pages),
+                vec![4, 5],
+                "dirty bits must stay intact after zero_kv_pages error"
+            );
+        } else {
+            let HostAdmission::Admitted(handle, Some(crate::offload::LookupOutcome::Admitted)) =
+                result.unwrap()
+            else {
+                panic!("expected Selene inbound admission");
+            };
+            assert_eq!(store.fetched.len(), 1);
+            let fetched_pages: Vec<u32> = store.fetched[0].1.pages.iter().map(|p| p.0).collect();
+            assert_eq!(fetched_pages, vec![0, 1, 2, 3, 4]);
+            assert_eq!(exec_ops.zeroed, vec![vec![4]]);
+            assert_eq!(
+                worker.scheduler.dirty_reclaimed_pages(&all_pages),
+                vec![5],
+                "ticket page 4 must be cleared while unrelated reclaimed page 5 stays dirty"
+            );
+            worker.scheduler.cancel(handle).unwrap();
+        }
+    }
 }

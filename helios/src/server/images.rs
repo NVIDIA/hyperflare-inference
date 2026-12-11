@@ -3373,6 +3373,7 @@ mod tests {
             &mut self,
             graph: usize,
             uploads: &[crate::execution::Upload<'_>],
+            _cleared_pages: &[crate::cache::PageId],
             requires_empty_queue: bool,
             blocks_following: bool,
         ) -> Result<Option<crate::cache::Fence>> {
