@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::execution::{CompletionRecord, GraphKind, TokenVector};
+use crate::execution::{CompletionRecord, GraphKind, SleepStatus, TokenVector};
 use crate::offload::{CopyEngineGate, OffloadPriority, PeerGraphLeases};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +117,9 @@ struct EngineState {
     fail_close_drained: bool,
     close_calls: usize,
     abandon_calls: usize,
+    wake_tuning_runs: Vec<usize>,
+    fail_wake_tuning: Option<(usize, String)>,
+    wake_tuning_barrier: Option<Arc<TimedBarrier>>,
     shutdown: Option<Shutdown>,
 }
 
@@ -369,6 +372,26 @@ impl ParallelRankEngine for MockEngine {
         let mut state = self.control.state.lock().unwrap();
         state.tuning_runs.push(index);
         if let Some((fail_index, message)) = &state.fail_tuning
+            && *fail_index == index
+        {
+            return Err(invalid(message.clone()));
+        }
+        Ok(())
+    }
+    fn replay_wake_tuning_graph(&mut self, index: usize, _deadline: Instant) -> Result<()> {
+        self.manifest.check_async_transfers()?;
+        let barrier = {
+            let mut state = self.control.state.lock().unwrap();
+            state.wake_tuning_runs.push(index);
+            state.wake_tuning_barrier.clone()
+        };
+        if let Some(barrier) = barrier {
+            // Model a cross-host collective inside the tuning graph: it completes only while
+            // every rank replays the same graph, otherwise the bounded barrier fails.
+            barrier.wait()?;
+        }
+        let state = self.control.state.lock().unwrap();
+        if let Some((fail_index, message)) = &state.fail_wake_tuning
             && *fail_index == index
         {
             return Err(invalid(message.clone()));
@@ -2495,4 +2518,702 @@ fn peer_wake_partial_oom_rolls_back_woken_peers_and_poisons_on_failed_resleep() 
     drop(coord);
     let _ = t1.join().unwrap();
     let _ = t2.join().unwrap();
+}
+
+/// Two pipelined decode graphs whose tuned bindings reference two startup tuning graphs: the
+/// shape of a core whose pool directories have to be rebuilt on every wake.
+fn wake_tuning_manifest() -> ExecutionManifest {
+    use crate::execution::{BufferDescriptor, Dtype, TunedBinding, TuningGraphDescriptor};
+    let mut value = pipelined_manifest();
+    for (name, address, dtype, nbytes) in [
+        ("choice", 0x10000, Dtype::Int64, 8),
+        ("choice2", 0x10020, Dtype::Int64, 8),
+        ("tuning_status", 0x10010, Dtype::Int32, 4),
+        ("tuning_status2", 0x10030, Dtype::Int32, 4),
+    ] {
+        value.buffers.push(BufferDescriptor {
+            name: name.into(),
+            address,
+            nbytes,
+            dtype,
+            shape: vec![1],
+            strides: vec![1],
+        });
+    }
+    value.tuning_graphs = [
+        TuningGraphDescriptor {
+            name: "select".into(),
+            handle: 0x90000,
+            outputs: vec!["choice".into()],
+            status_buffer: "tuning_status".into(),
+        },
+        TuningGraphDescriptor {
+            name: "prime".into(),
+            handle: 0xA0000,
+            outputs: vec!["choice2".into()],
+            status_buffer: "tuning_status2".into(),
+        },
+    ]
+    .into();
+    let select = || TunedBinding {
+        buffer: "choice".into(),
+        tuning_graph: "select".into(),
+    };
+    value.graphs[0].tuned_bindings = vec![select()];
+    value.graphs[1].tuned_bindings = vec![
+        select(),
+        TunedBinding {
+            buffer: "choice2".into(),
+            tuning_graph: "prime".into(),
+        },
+    ];
+    value.validate().unwrap();
+    assert_eq!(value.referenced_tuning_graphs(), vec![0, 1]);
+    value
+}
+
+/// A core that declares `Execution.async_transfers` with healthy channels and two referenced
+/// startup tuning graphs.
+fn async_transfer_manifest() -> ExecutionManifest {
+    let mut value = wake_tuning_manifest();
+    value.async_transfers = Some(crate::execution::AsyncTransferHealth::new(Arc::new(
+        || Ok(()),
+    )));
+    value
+}
+
+/// Peer VMM sleep controller that records its transitions and can reject sleep or wake with a
+/// recoverable capacity error.
+struct RecordingPeerSleep {
+    log: Mutex<Vec<&'static str>>,
+    status: Mutex<SleepStatus>,
+    fail_sleep: std::sync::atomic::AtomicBool,
+    fail_wake: std::sync::atomic::AtomicBool,
+}
+
+impl RecordingPeerSleep {
+    fn new() -> Self {
+        Self {
+            log: Mutex::new(Vec::new()),
+            status: Mutex::new(SleepStatus::default()),
+            fail_sleep: std::sync::atomic::AtomicBool::new(false),
+            fail_wake: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl SleepController for RecordingPeerSleep {
+    fn validate(&self, _level: SleepLevel) -> Result<()> {
+        Ok(())
+    }
+
+    fn status(&self) -> SleepStatus {
+        *self.status.lock().unwrap()
+    }
+
+    fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+        self.log.lock().unwrap().push("sleep");
+        if self.fail_sleep.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::admission(
+                AdmissionError::Capacity,
+                "insufficient host RAM for level-1 backup",
+            ));
+        }
+        let mut status = self.status.lock().unwrap();
+        status.is_sleeping = true;
+        status.level = Some(level.as_u8());
+        status.reclaimed_bytes = 2 << 30;
+        status.host_backup_bytes = u64::from(level == SleepLevel::Level1) << 30;
+        Ok(SleepOutcome {
+            level: level.as_u8(),
+            reclaimed_bytes: 2 << 30,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: status.host_backup_bytes,
+        })
+    }
+
+    fn wake(&self) -> Result<WakeOutcome> {
+        self.log.lock().unwrap().push("wake");
+        if self.fail_wake.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::admission(
+                AdmissionError::Capacity,
+                "insufficient GPU memory to wake rank",
+            ));
+        }
+        *self.status.lock().unwrap() = SleepStatus::default();
+        Ok(WakeOutcome {
+            restored_bytes: 2 << 30,
+        })
+    }
+}
+
+/// `TUNE` payload naming startup tuning graph `index`.
+fn tuning_command(index: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(8);
+    number(&mut bytes, index);
+    bytes
+}
+
+/// Coordinator-side half of the startup handshake with a peer that has `tuning` referenced
+/// startup tuning graphs: HELLO, every `TUNE`/`TUNED` pair, READY, and STARTED.
+fn handshake_tuning_coordinator(channel: &mut Channel, tuning: &[usize]) {
+    assert_eq!(wait_channel_message(channel).unwrap().0, HELLO);
+    for index in tuning {
+        let bytes = tuning_command(*index);
+        channel.send(TUNE, &bytes).unwrap();
+        assert_eq!(channel.receive(TUNED).unwrap(), bytes);
+    }
+    channel.send(READY, &[]).unwrap();
+    assert!(channel.receive(STARTED).unwrap().is_empty());
+}
+
+/// Peer-side half of the same handshake, driven by a raw test peer.
+fn handshake_tuning_peer(
+    channel: &mut Channel,
+    manifest: &ExecutionManifest,
+    rank: usize,
+    world: usize,
+    tuning: &[usize],
+) {
+    let mut hello = Vec::new();
+    number(&mut hello, rank);
+    number(&mut hello, world);
+    hello.extend(layout(manifest));
+    channel.send(HELLO, &hello).unwrap();
+    for index in tuning {
+        let command = tuning_command(*index);
+        assert_eq!(wait_channel_message(channel).unwrap(), (TUNE, command.clone()));
+        channel.send(TUNED, &command).unwrap();
+    }
+    assert!(channel.receive(READY).unwrap().is_empty());
+    channel.send(STARTED, &[]).unwrap();
+}
+
+fn start_coordinator_with_raw_tuning_peers(
+    manifest: ExecutionManifest,
+    local_control: Arc<MockControl>,
+    peer_count: usize,
+) -> (ParallelCoordinator<MockEngine>, Vec<Channel>) {
+    let world = peer_count + 1;
+    let mut root_sockets = Vec::with_capacity(peer_count);
+    let mut peer_channels = Vec::with_capacity(peer_count);
+    for _ in 0..peer_count {
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        root_sockets.push(root_stream);
+        peer_channels.push(Channel::new(peer_stream).unwrap());
+    }
+    let peer_manifest = manifest.clone();
+    let tuning = manifest.referenced_tuning_graphs();
+    let handshake = thread::spawn(move || {
+        for (index, channel) in peer_channels.iter_mut().enumerate() {
+            handshake_tuning_peer(channel, &peer_manifest, index + 1, world, &tuning);
+        }
+        peer_channels
+    });
+    let coordinator = ParallelCoordinator::new_with(manifest, root_sockets, move |m| {
+        Ok(MockEngine::new(m, local_control))
+    })
+    .unwrap();
+    let peers = handshake.join().unwrap();
+    (coordinator, peers)
+}
+
+/// Rank zero and two socket peers with recorded engine state and recorded peer sleep state.
+struct ThreeRankCluster {
+    coord: ParallelCoordinator<MockEngine>,
+    controls: [Arc<MockControl>; 3],
+    sleeps: [Arc<RecordingPeerSleep>; 2],
+    peers: [thread::JoinHandle<Shutdown>; 2],
+}
+
+impl ThreeRankCluster {
+    fn start(manifest: &ExecutionManifest) -> Self {
+        let controls = [MockControl::new(), MockControl::new(), MockControl::new()];
+        let sleeps = [Arc::new(RecordingPeerSleep::new()), Arc::new(RecordingPeerSleep::new())];
+        let (root1, peer1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (root2, peer2) = crate::execution::rank_stream::test_pair().unwrap();
+        let spawn_peer = |socket: RankStream,
+                          rank: usize,
+                          control: Arc<MockControl>,
+                          sleep: Arc<RecordingPeerSleep>| {
+            let manifest = manifest.clone();
+            thread::spawn(move || {
+                serve_rank_with_controller(
+                    socket,
+                    rank,
+                    3,
+                    PeerGraphLeases::new(None, Vec::new()),
+                    MockEngine::new(manifest, control),
+                    Some(sleep as Arc<dyn SleepController>),
+                )
+            })
+        };
+        let peers = [
+            spawn_peer(peer1, 1, controls[1].clone(), sleeps[0].clone()),
+            spawn_peer(peer2, 2, controls[2].clone(), sleeps[1].clone()),
+        ];
+        let local = controls[0].clone();
+        let coord = ParallelCoordinator::new_with(
+            manifest.clone(),
+            vec![root1, root2],
+            move |m| Ok(MockEngine::new(m, local)),
+        )
+        .unwrap();
+        Self {
+            coord,
+            controls,
+            sleeps,
+            peers,
+        }
+    }
+
+    /// Join both peer threads and assert each ended with the given drain outcome.
+    fn join_peers(self, drained: bool) {
+        let Self {
+            coord,
+            peers,
+            ..
+        } = self;
+        drop(coord);
+        for peer in peers {
+            let shutdown = peer.join().unwrap();
+            assert_eq!(
+                shutdown.drained, drained,
+                "peer shutdown {shutdown:?} must have drained = {drained}"
+            );
+            assert_eq!(shutdown.error.is_none(), drained, "{shutdown:?}");
+        }
+    }
+}
+
+#[test]
+fn wake_tuning_replay_runs_each_graph_concurrently_on_every_rank() {
+    let manifest = async_transfer_manifest();
+    let mut cluster = ThreeRankCluster::start(&manifest);
+    // Each rank's replay rendezvous requires rank 0 and both peers inside the same graph at
+    // once: the participation a tuning graph with a cross-host collective needs.
+    let replay_barrier = TimedBarrier::new(3);
+    for control in &cluster.controls {
+        control.state.lock().unwrap().wake_tuning_barrier = Some(replay_barrier.clone());
+    }
+
+    cluster
+        .coord
+        .sleep_peers(SleepLevel::Level1, Duration::from_secs(30))
+        .unwrap();
+    cluster
+        .coord
+        .wake_peers(SleepLevel::Level1, Duration::from_secs(60))
+        .unwrap();
+    // Waking remaps every rank and restarts its channels without rebuilding any pool.
+    for control in &cluster.controls {
+        assert!(control.state.lock().unwrap().wake_tuning_runs.is_empty());
+    }
+    for sleep in &cluster.sleeps {
+        assert_eq!(*sleep.log.lock().unwrap(), vec!["sleep", "wake"]);
+    }
+
+    cluster
+        .coord
+        .replay_wake_tuning_graphs(Duration::from_secs(600))
+        .unwrap();
+    for control in &cluster.controls {
+        assert_eq!(control.state.lock().unwrap().wake_tuning_runs, vec![0, 1]);
+    }
+    assert_eq!(replay_barrier.arrivals(), 6);
+
+    // The protocol stays aligned after the replay: a frame still commits and completes.
+    assert_eq!(cluster.coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    while cluster.controls[0].state.lock().unwrap().submitted.is_empty() {
+        assert!(cluster.coord.poll().unwrap().is_none());
+        thread::sleep(Duration::from_millis(1));
+    }
+    cluster.controls[1].wait_submitted(1);
+    cluster.controls[2].wait_submitted(1);
+    for (index, control) in cluster.controls.iter().enumerate() {
+        control.complete_frame(default_completion(&manifest, Fence(1), 0, 100 + index as u64));
+    }
+    assert_eq!(poll_until_some(&mut cluster.coord).fence, Fence(1));
+    let shutdown = cluster.coord.close();
+    assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+    cluster.join_peers(true);
+}
+
+#[test]
+fn wake_tuning_replay_fails_closed_when_any_rank_fails_a_graph() {
+    use crate::error::ExecutionError;
+    for (failing, rank) in [(0usize, 0usize), (1, 1), (2, 2)] {
+        let mut cluster = ThreeRankCluster::start(&async_transfer_manifest());
+        cluster.controls[failing]
+            .state
+            .lock()
+            .unwrap()
+            .fail_wake_tuning = Some((1, "pool directory status 7".into()));
+        cluster
+            .coord
+            .sleep_peers(SleepLevel::Level1, Duration::from_secs(30))
+            .unwrap();
+        cluster
+            .coord
+            .wake_peers(SleepLevel::Level1, Duration::from_secs(60))
+            .unwrap();
+        let err = cluster
+            .coord
+            .replay_wake_tuning_graphs(Duration::from_secs(600))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Execution(ExecutionError::Worker(_))),
+            "rank {rank}: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!("on rank {rank}"))
+                && message.contains("pool directory status 7"),
+            "rank {rank}: {message}"
+        );
+        assert!(cluster.coord.poison.is_some(), "rank {rank}");
+        assert!(!cluster.coord.can_submit(false), "rank {rank}");
+        assert!(cluster.coord.next_fence().is_err(), "rank {rank}");
+        // Graph 0 completed everywhere; graph 1 was attempted on every rank and left the
+        // cluster unusable rather than partially initialized.
+        for control in &cluster.controls {
+            assert_eq!(control.state.lock().unwrap().wake_tuning_runs, vec![0, 1]);
+        }
+        let shutdown = cluster.coord.close();
+        assert!(!shutdown.drained && shutdown.error.is_some(), "rank {rank}");
+        cluster.join_peers(false);
+    }
+}
+
+#[test]
+fn wake_tuning_replay_fails_closed_on_unconfirmed_or_mismatched_peer_completion() {
+    // 1. A peer that never confirms `TUNED` exhausts the shared reply deadline.
+    {
+        let local_ctrl = MockControl::new();
+        let (mut coord, mut peers) =
+            start_coordinator_with_raw_tuning_peers(async_transfer_manifest(), local_ctrl.clone(), 1);
+        let mut peer = peers.remove(0);
+        let err = coord
+            .replay_wake_tuning_graphs(Duration::from_secs(1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "wake tuning graph 0 completion unconfirmed on rank 1: tensor-parallel control deadline expired"
+            ),
+            "{err}"
+        );
+        assert!(coord.poison.is_some());
+        assert_eq!(local_ctrl.state.lock().unwrap().wake_tuning_runs, vec![0]);
+        assert!(!coord.can_submit(false));
+        assert_eq!(
+            wait_channel_message(&mut peer).unwrap(),
+            (TUNE, tuning_command(0))
+        );
+        let shutdown = close_poisoned_idle_coordinator(&mut coord, peer);
+        assert!(!shutdown.drained && shutdown.error.is_some());
+    }
+
+    // 2. A completion naming another graph or carrying an error poisons the coordinator.
+    let expect_poison = |reply: Vec<u8>, expected: &str| {
+        let local_ctrl = MockControl::new();
+        let (mut coord, mut peers) =
+            start_coordinator_with_raw_tuning_peers(async_transfer_manifest(), local_ctrl.clone(), 1);
+        let mut peer = peers.remove(0);
+        let responder = thread::spawn(move || {
+            assert_eq!(
+                wait_channel_message(&mut peer).unwrap(),
+                (TUNE, tuning_command(0))
+            );
+            peer.send(TUNED, &reply).unwrap();
+            peer
+        });
+        let err = coord
+            .replay_wake_tuning_graphs(Duration::from_secs(30))
+            .unwrap_err()
+            .to_string();
+        let peer = responder.join().unwrap();
+        assert!(err.contains(expected), "{err}");
+        assert!(coord.poison.is_some(), "{expected}");
+        assert_eq!(
+            local_ctrl.state.lock().unwrap().wake_tuning_runs,
+            vec![0],
+            "replay must stop at the graph whose completion is unconfirmed"
+        );
+        let shutdown = close_poisoned_idle_coordinator(&mut coord, peer);
+        assert!(!shutdown.drained && shutdown.error.is_some());
+    };
+    expect_poison(
+        tuning_command(1),
+        "wake tuning graph 0 completion identity differs on rank 1",
+    );
+    let mut failed = tuning_command(0);
+    failed.extend_from_slice(b"pool directory status 7");
+    expect_poison(
+        failed,
+        "wake tuning graph 0 failed on rank 1: pool directory status 7",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wake_tuning_dispatch_failure_poisons_before_local_replay() {
+    let local_ctrl = MockControl::new();
+    let (mut coord, mut peers) =
+        start_coordinator_with_raw_tuning_peers(async_transfer_manifest(), local_ctrl.clone(), 1);
+    let peer = peers.remove(0);
+    // Linux AF_UNIX SHUT_RD fails the coordinator's write with EPIPE before any local replay.
+    peer.stream.shutdown(NetShutdown::Read).unwrap();
+    let err = coord
+        .replay_wake_tuning_graphs(Duration::from_secs(30))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("wake tuning graph 0 dispatch to rank 1 failed")
+            && err.contains("control socket failed"),
+        "{err}"
+    );
+    assert!(coord.poison.is_some());
+    assert!(
+        local_ctrl.state.lock().unwrap().wake_tuning_runs.is_empty(),
+        "local replay must not run after a failed dispatch"
+    );
+    drop(coord);
+    drop(peer);
+}
+
+#[test]
+fn peer_accepts_wake_tuning_only_as_the_post_wake_graph_sequence() {
+    let manifest = async_transfer_manifest();
+    let start_peer = |manifest: &ExecutionManifest| {
+        let peer_ctrl = MockControl::new();
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer_manifest = manifest.clone();
+        let peer_control = peer_ctrl.clone();
+        let peer_thread = thread::spawn(move || {
+            serve_rank_with_controller(
+                peer_stream,
+                1,
+                2,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(peer_manifest, peer_control),
+                Some(Arc::new(RecordingPeerSleep::new()) as Arc<dyn SleepController>),
+            )
+        });
+        let mut root_chan = Channel::new(root_stream).unwrap();
+        handshake_tuning_coordinator(&mut root_chan, &manifest.referenced_tuning_graphs());
+        (root_chan, peer_ctrl, peer_thread)
+    };
+
+    for (case, expected) in [
+        (
+            "tuning_before_wake",
+            "unexpected rank wake tuning command outside wake replay",
+        ),
+        ("tuning_out_of_order", "rank wake tuning order differs"),
+        (
+            "tuning_with_trailing_bytes",
+            "trailing tensor-parallel control bytes",
+        ),
+        (
+            "prepare_before_replay_completes",
+            "rank prepare arrived before post-wake tuning replay completed",
+        ),
+    ] {
+        let (mut root_chan, peer_ctrl, peer_thread) = start_peer(&manifest);
+        if case != "tuning_before_wake" {
+            root_chan
+                .send(SLEEP, &[SLEEP_OP_EXECUTE, SleepLevel::Level1.as_u8()])
+                .unwrap();
+            assert_eq!(root_chan.receive(SLEPT).unwrap()[0], REPLY_OK);
+            root_chan.send(WAKE, &[]).unwrap();
+            assert_eq!(root_chan.receive(WOKEN).unwrap()[0], REPLY_OK);
+        }
+        let reply_tag = if case == "prepare_before_replay_completes" {
+            wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+                root_chan.send(tag, bytes)
+            })
+            .unwrap();
+            READY
+        } else {
+            let command = match case {
+                "tuning_out_of_order" => tuning_command(1),
+                "tuning_with_trailing_bytes" => {
+                    let mut bytes = tuning_command(0);
+                    bytes.push(0);
+                    bytes
+                }
+                _ => tuning_command(0),
+            };
+            root_chan.send(TUNE, &command).unwrap();
+            TUNED
+        };
+        let err = root_chan.receive(reply_tag).unwrap_err().to_string();
+        assert!(err.contains(expected), "{case}: {err}");
+        assert!(
+            peer_ctrl.state.lock().unwrap().wake_tuning_runs.is_empty(),
+            "{case} must not replay a graph"
+        );
+        let shutdown = peer_thread.join().unwrap();
+        assert!(
+            !shutdown.drained && shutdown.error.is_some(),
+            "{case}: {shutdown:?}"
+        );
+    }
+
+    // A peer that wakes and replays every graph in order serves frames again and drains.
+    let (mut root_chan, peer_ctrl, peer_thread) = start_peer(&manifest);
+    root_chan
+        .send(SLEEP, &[SLEEP_OP_EXECUTE, SleepLevel::Level1.as_u8()])
+        .unwrap();
+    let slept = root_chan.receive(SLEPT).unwrap();
+    let mut slept = Reader(decode_recoverable_status(1, &slept).unwrap());
+    assert_eq!(slept.number().unwrap(), 2 << 30);
+    assert_eq!(slept.number().unwrap(), 0);
+    assert_eq!(slept.number().unwrap(), 1 << 30);
+    slept.end().unwrap();
+    root_chan.send(WAKE, &[]).unwrap();
+    let woken = root_chan.receive(WOKEN).unwrap();
+    let mut woken = Reader(decode_recoverable_status(1, &woken).unwrap());
+    assert_eq!(woken.number().unwrap(), 2 << 30);
+    woken.end().unwrap();
+    for index in [0usize, 1] {
+        root_chan.send(TUNE, &tuning_command(index)).unwrap();
+        assert_eq!(root_chan.receive(TUNED).unwrap(), tuning_command(index));
+    }
+    assert_eq!(peer_ctrl.state.lock().unwrap().wake_tuning_runs, vec![0, 1]);
+    wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+        root_chan.send(tag, bytes)
+    })
+    .unwrap();
+    assert_eq!(
+        read_identity(&root_chan.receive(READY).unwrap()).unwrap(),
+        (Fence(1), 0)
+    );
+    root_chan.send(COMMIT, &identity(Fence(1), 0)).unwrap();
+    peer_ctrl.wait_submitted(1);
+    peer_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 200));
+    assert_eq!(wait_channel_message(&mut root_chan).unwrap().0, COMPLETE);
+    root_chan.send(DRAIN, &[]).unwrap();
+    assert!(root_chan.receive(DRAINED).unwrap().is_empty());
+    root_chan.send(RELEASE, &[]).unwrap();
+    let shutdown = peer_thread.join().unwrap();
+    assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+}
+
+#[test]
+fn peer_sleep_partial_rejection_fails_closed_on_async_transfer_cluster() {
+    use crate::error::ExecutionError;
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    for async_transfers in [true, false] {
+        let manifest = if async_transfers {
+            async_transfer_manifest()
+        } else {
+            wake_tuning_manifest()
+        };
+        let mut cluster = ThreeRankCluster::start(&manifest);
+        cluster.sleeps[1].fail_sleep.store(true, AtomicOrdering::Release);
+        let err = cluster
+            .coord
+            .sleep_peers(SleepLevel::Level1, Duration::from_secs(30))
+            .unwrap_err();
+        assert!(!cluster.sleeps[1].status().is_sleeping);
+        if async_transfers {
+            // Waking the peer that slept would leave its pool unrebuilt, so the cluster fails
+            // closed instead of resuming with one awake rank and one sleeping rank.
+            assert!(
+                matches!(err, Error::Execution(ExecutionError::Worker(_))),
+                "{err:?}"
+            );
+            assert!(
+                err.to_string().contains(
+                    "partial sleep split peer ranks with Execution.async_transfers"
+                ),
+                "{err}"
+            );
+            assert!(cluster.coord.poison.is_some());
+            assert!(cluster.sleeps[0].status().is_sleeping);
+            assert_eq!(*cluster.sleeps[0].log.lock().unwrap(), vec!["sleep"]);
+        } else {
+            assert!(matches!(err, Error::Admission(AdmissionError::Capacity(_))), "{err:?}");
+            assert!(cluster.coord.poison.is_none());
+            assert_eq!(*cluster.sleeps[0].log.lock().unwrap(), vec!["sleep", "wake"]);
+            assert!(!cluster.sleeps[0].status().is_sleeping);
+        }
+        let shutdown = cluster.coord.close();
+        assert_eq!(shutdown.drained, !async_transfers, "{shutdown:?}");
+        cluster.join_peers(!async_transfers);
+    }
+}
+
+#[test]
+fn peer_resleep_after_a_partial_wake_rollback_rearms_the_next_wake_replay() {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    let manifest = async_transfer_manifest();
+    let mut cluster = ThreeRankCluster::start(&manifest);
+    cluster
+        .coord
+        .sleep_peers(SleepLevel::Level1, Duration::from_secs(30))
+        .unwrap();
+
+    // Peer 1 wakes and arms its replay, then peer 2 hits CUDA OOM and the coordinator puts
+    // peer 1 back to sleep. That re-sleep must clear the armed replay.
+    cluster.sleeps[1].fail_wake.store(true, AtomicOrdering::Release);
+    let err = cluster
+        .coord
+        .wake_peers(SleepLevel::Level1, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Admission(AdmissionError::Capacity(_))),
+        "{err:?}"
+    );
+    assert!(cluster.coord.poison.is_none());
+    assert!(cluster.sleeps[0].status().is_sleeping);
+    assert_eq!(
+        *cluster.sleeps[0].log.lock().unwrap(),
+        vec!["sleep", "wake", "sleep"]
+    );
+    assert!(
+        cluster.controls[1]
+            .state
+            .lock()
+            .unwrap()
+            .wake_tuning_runs
+            .is_empty()
+    );
+
+    // The retry wakes both peers and every rank replays both graphs. A replay left armed by
+    // the first wake would have rejected the second WAKE as a duplicate.
+    cluster.sleeps[1].fail_wake.store(false, AtomicOrdering::Release);
+    cluster
+        .coord
+        .wake_peers(SleepLevel::Level1, Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(
+        *cluster.sleeps[0].log.lock().unwrap(),
+        vec!["sleep", "wake", "sleep", "wake"]
+    );
+    cluster
+        .coord
+        .replay_wake_tuning_graphs(Duration::from_secs(600))
+        .unwrap();
+    for control in &cluster.controls {
+        assert_eq!(control.state.lock().unwrap().wake_tuning_runs, vec![0, 1]);
+    }
+
+    // The protocol stays aligned after the rollback and replay.
+    assert_eq!(cluster.coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    while cluster.controls[0].state.lock().unwrap().submitted.is_empty() {
+        assert!(cluster.coord.poll().unwrap().is_none());
+        thread::sleep(Duration::from_millis(1));
+    }
+    cluster.controls[1].wait_submitted(1);
+    cluster.controls[2].wait_submitted(1);
+    for (index, control) in cluster.controls.iter().enumerate() {
+        control.complete_frame(default_completion(&manifest, Fence(1), 0, 100 + index as u64));
+    }
+    assert_eq!(poll_until_some(&mut cluster.coord).fence, Fence(1));
+    let shutdown = cluster.coord.close();
+    assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+    cluster.join_peers(true);
 }

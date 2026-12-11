@@ -174,6 +174,13 @@ impl RankExecutorInner {
         }
     }
 
+    fn replay_wake_tuning_graphs(&mut self, timeout: std::time::Duration) -> Result<()> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(()),
+            Self::Parallel(executor) => executor.replay_wake_tuning_graphs(timeout),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -357,6 +364,14 @@ impl RankExecutor {
         timeout: std::time::Duration,
     ) -> Result<Option<WakeOutcome>> {
         self.inner.wake_peers(current_level, timeout)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn replay_wake_tuning_graphs(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        self.inner.replay_wake_tuning_graphs(timeout)
     }
 
     #[cfg(feature = "server")]

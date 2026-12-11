@@ -232,7 +232,6 @@ impl RankVmmState {
             poisoned: self.poisoned,
             has_non_vmm_device_allocations: self.has_non_vmm_device_allocations,
             integrated: self.integrated,
-            multi_host: self.multi_host,
             has_async_transfers: !self.async_transfers.is_empty(),
             has_wake_tuning_graphs: !self.wake_tuning_graphs.is_empty(),
             has_unhealthy_async_transfers,
@@ -285,18 +284,25 @@ impl RankVmmState {
     }
 
     /// Reset async-transfer rings and completions, start transfer workers, replay referenced
-    /// startup tuning graphs to rebuild pool directories under one aggregate per-rank deadline,
+    /// startup tuning graphs on single-host runtimes under one aggregate per-rank deadline,
     /// and start any persistent worker.
+    ///
+    /// On a multi-host cluster the rank-local wake stops after restarting its async-transfer
+    /// channels: every rank remaps first, then the rank coordinator replays each referenced
+    /// graph concurrently on all ranks through its `TUNE`/`TUNED` exchange, because a tuning
+    /// graph may launch cross-host collectives.
     fn wake_workers_and_tuning(&mut self) -> Result<()> {
         if !self.async_transfers.is_empty() {
             for channel in &self.async_transfers {
                 channel.reset_control_for_wake()?;
                 channel.start()?;
             }
-            let deadline = Instant::now() + WAKE_TUNING_TIMEOUT;
-            for idx in 0..self.wake_tuning_graphs.len() {
-                let graph = self.wake_tuning_graphs[idx].clone();
-                self.replay_wake_tuning_graph(&graph, deadline)?;
+            if !self.multi_host {
+                let deadline = Instant::now() + WAKE_TUNING_TIMEOUT;
+                for idx in 0..self.wake_tuning_graphs.len() {
+                    let graph = self.wake_tuning_graphs[idx].clone();
+                    self.replay_wake_tuning_graph(&graph, deadline)?;
+                }
             }
         }
         if let Some(worker) = self.persistent_worker.as_ref() {
@@ -900,7 +906,6 @@ struct SleepValidationInput {
     poisoned: bool,
     has_non_vmm_device_allocations: bool,
     integrated: bool,
-    multi_host: bool,
     has_async_transfers: bool,
     has_wake_tuning_graphs: bool,
     has_unhealthy_async_transfers: bool,
@@ -919,12 +924,6 @@ fn validate_sleepable_state(input: SleepValidationInput) -> Result<()> {
         return Err(Error::admission(
             AdmissionError::Feature,
             "GPU sleep requires fixed-address CUDA VMM device allocations; non-VMM cuMemAlloc_v2 allocations are unsupported",
-        ));
-    }
-    if input.multi_host && input.has_async_transfers {
-        return Err(Error::admission(
-            AdmissionError::Feature,
-            "GPU sleep for cores declaring Execution.async_transfers is unsupported on multi-host distributed clusters because wake-time startup tuning replay is not yet coordinated across hosts",
         ));
     }
     if input.has_async_transfers && !input.has_wake_tuning_graphs {
@@ -1659,7 +1658,6 @@ mod tests {
             poisoned: false,
             has_non_vmm_device_allocations: false,
             integrated: false,
-            multi_host: false,
             has_async_transfers: false,
             has_wake_tuning_graphs: false,
             has_unhealthy_async_transfers: false,
@@ -1679,29 +1677,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
 
-        // Multi-host distributed clusters with async transfers reject sleep at both levels even
-        // when referenced tuning graphs exist (wake tuning replay is not yet cross-host coordinated).
-        for level in [SleepLevel::Level1, SleepLevel::Level2] {
-            let err = validate_sleepable_state(SleepValidationInput {
-                multi_host: true,
-                has_async_transfers: true,
-                has_wake_tuning_graphs: true,
-                ..base_validation_input(level)
-            })
-            .unwrap_err();
-            assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
-            assert!(err.to_string().contains("multi-host"), "{err}");
-
-            // Multi-host clusters WITHOUT async transfers stay sleepable.
-            assert!(
-                validate_sleepable_state(SleepValidationInput {
-                    multi_host: true,
-                    ..base_validation_input(level)
-                })
-                .is_ok()
-            );
-        }
-
         // Async transfers without referenced startup tuning graphs stay rejected at both levels.
         for level in [SleepLevel::Level1, SleepLevel::Level2] {
             let err = validate_sleepable_state(SleepValidationInput {
@@ -1714,7 +1689,8 @@ mod tests {
         }
 
         // Async transfers WITH referenced startup tuning graphs are sleepable at both levels on
-        // single-host discrete GPUs, and at level 2 on integrated GPUs.
+        // discrete GPUs (single-host and multi-host clusters alike) and at level 2 on
+        // integrated GPUs.
         assert!(
             validate_sleepable_state(SleepValidationInput {
                 has_async_transfers: true,

@@ -300,14 +300,21 @@
     under level-2 sleep (including an `Execution.async_transfers` core). Close
     when verified on physical GB10 or Jetson hardware.
 
-[ ] Support GPU sleep and wake for `Execution.async_transfers` cores on
-    multi-host distributed clusters (`RankExecutor::Parallel`) by splitting
-    multi-host wake into a cross-host VMM remap/channel-start barrier followed
-    by concurrent per-graph `TUNE`/`TUNED` replay with collective health
-    polling, then removing the multi-host `async_transfers` sleep admission
-    rejection in `helios/src/runtime_core/sleep.rs` and
-    `helios/src/server/runtime.rs`. Close when verified end-to-end on a
-    multi-host RoCE cluster.
+[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`) for
+    `Execution.async_transfers` cores on a physical multi-host RoCE cluster
+    (`RankExecutor::Parallel`): cross-host VMM remap and channel start on every
+    rank, concurrent per-graph `TUNE`/`TUNED` wake tuning replay with collective
+    health polling, and post-wake serving parity with the pre-sleep output. The
+    path has CPU protocol coverage only. Close when verified end-to-end on
+    multi-host RoCE hardware.
+
+[ ] Roll back a split sleep on multi-host `Execution.async_transfers` clusters
+    (a peer rejects after another peer slept, or rank 0 rejects after a peer
+    slept). The request currently fails closed, because waking the sleeping
+    ranks would leave their pool directories unrebuilt while rank 0 cannot
+    replay a tuning graph over its still-live pool. Close when every rank
+    returns to one consistent awake or sleeping state, covered by coordinator
+    tests and verified on multi-host RoCE hardware.
 
 [ ] Implement serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
     `AUDIO_PCM_F32`. Close each modality when implemented, covered by
