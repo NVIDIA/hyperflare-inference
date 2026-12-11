@@ -1770,7 +1770,6 @@ fn demotion_priority_keeps_hot_leaf_ahead_of_cold_session_ancestor() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn gdsf_eviction_protects_high_prefill_cost_session_until_host_offload_completes() {
     let mut cache = PrefixCheckpointCache::new([7; 32], 32, 16, 64).unwrap();
     // Long coding session: 4 pages, quadratic prefill cost (400 ms -> 100 ms/page).
@@ -2021,25 +2020,29 @@ fn preserved_boundary_anchor_blocks_cost_zero_compaction_while_normal_anchor_com
     let (mut preserved, pres_root, _pres_child) = anchor_chain(100, true);
     assert!(preserved.checkpoint(pres_root).unwrap().preserves_boundary());
 
-    // At epoch 3 (age = 2), age-discounted cost is 512 / (1 + 2) = 170 > 64 -> refused.
+    // Default fallback prefill cost is 512 * FALLBACK_NS_PER_TOKEN = 64_000_000 ns.
+    // At epoch 3 (age = 2), age-discounted cost is 64_000_000 / (1 + 2) = 21_333_333 ns.
+    let tight_budget = 64 * FALLBACK_NS_PER_TOKEN;
+    let epoch3_cost = (512 * FALLBACK_NS_PER_TOKEN) / 3;
+    let epoch10_cost = (512 * FALLBACK_NS_PER_TOKEN) / 10;
     assert_eq!(
-        preserved.eviction_candidate_within_budget(Some(rank), true, Some(64)),
+        preserved.eviction_candidate_within_budget(Some(rank), true, Some(tight_budget)),
         None,
         "preserved boundary Anchor -> Anchor must not compact at cost 0 under tight budget"
     );
     assert_eq!(
-        preserved.eviction_candidate_within_budget(Some(rank), true, Some(170)),
-        Some((pres_root, 170)),
+        preserved.eviction_candidate_within_budget(Some(rank), true, Some(epoch3_cost)),
+        Some((pres_root, epoch3_cost)),
         "preserved boundary Anchor must compact once budget covers its age-discounted cost"
     );
-    // Aging to epoch 10 lowers cost to 512 / (1 + 9) = 51 <= 64 -> compacts without leaking.
+    // Aging to epoch 10 lowers cost to 64_000_000 / (1 + 9) = 6_400_000 <= 8_000_000 -> compacts.
     let aged_rank = RetentionRank {
         use_epoch: 10,
         ..rank
     };
     assert_eq!(
-        preserved.eviction_candidate_within_budget(Some(aged_rank), true, Some(64)),
-        Some((pres_root, 51))
+        preserved.eviction_candidate_within_budget(Some(aged_rank), true, Some(tight_budget)),
+        Some((pres_root, epoch10_cost))
     );
     // Mandatory eviction (unbudgeted) still compacts cleanly.
     assert_eq!(preserved.eviction_candidate(None, false), Some(pres_root));

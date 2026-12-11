@@ -219,10 +219,11 @@ value, pending-token delivery value, value per target row) priced with their
 causal allocation. `prune_padding` discards physically dominated shapes for the
 same kind, cohort, prefill row, and logical prefixes (plus `D` for speculative
 and prompt work for mixed), as well as strictly wider padded GPU-allocated
-ragged speculative batches when a strictly tighter batch fits the active cohort
-with identical `(W, D)` and `packed_token_capacity >= min(lane_ceilings_sum,
-larger.packed_token_capacity)`, keeping dominated candidates only in the tail for
-timing refresh.
+ragged speculative batches when a surviving (non-dominated, ascending-batch)
+strictly tighter witness covers the active cohort (including strict superset
+cohorts) with identical `(W, D)` and `packed_token_capacity >=
+min(lane_ceilings_sum, larger.packed_token_capacity)`, keeping dominated
+candidates only in the tail for timing refresh.
 
 Prefill planning predicts checkpoint-cut work without quoting storage (estimate
 and quote selections cache separately per planning scope, reusing entries with

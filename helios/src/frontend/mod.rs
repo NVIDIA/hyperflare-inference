@@ -1839,20 +1839,20 @@ impl Frontend {
         let mut text_cuts = Vec::new();
         let mut dirty_tokens = Vec::new();
         let mut seg_meta = Vec::new();
-        if segmented {
-            let mut remaining = text.len();
-            let mut byte_start = 0usize;
-            let mut active = Vec::with_capacity(segments.len());
-            for segment in &mut segments {
-                segment.text.truncate(remaining.min(segment.text.len()));
-                let len = segment.text.len();
-                remaining -= len;
-                active.push((byte_start, segment.text.as_str(), segment.allow_special));
-                byte_start += len;
-                if remaining == 0 {
-                    break;
-                }
+        let mut remaining = text.len();
+        let mut byte_start = 0usize;
+        let mut active = Vec::with_capacity(segments.len());
+        for segment in &mut segments {
+            segment.text.truncate(remaining.min(segment.text.len()));
+            let len = segment.text.len();
+            remaining -= len;
+            active.push((byte_start, segment.text.as_str(), segment.allow_special));
+            byte_start += len;
+            if remaining == 0 {
+                break;
             }
+        }
+        if segmented {
             let inputs: Vec<_> = active.iter().map(|&(_, s, allow)| (s, allow)).collect();
             let encoded = self.encode_spans(&inputs)?;
             let total: usize = encoded.iter().map(|(ids, _)| ids.len()).sum();
@@ -1868,27 +1868,19 @@ impl Frontend {
                 }
             }
         } else {
-            let mut remaining = text.len();
-            let mut byte_start = 0usize;
-            for segment in &mut segments {
-                segment.text.truncate(remaining.min(segment.text.len()));
-                remaining -= segment.text.len();
-                let tokenizer = if segment.allow_special {
+            for (start, seg_text, allow_special) in active {
+                let tokenizer = if allow_special {
                     &self.tokenizer
                 } else {
                     &self.ordinary_tokenizer
                 };
-                let (seg_ids, seg_offsets) = encode_with_budget(
-                    tokenizer,
-                    &segment.text,
-                    false,
-                    &self.encode_threads,
-                )?;
+                let (seg_ids, seg_offsets) =
+                    encode_with_budget(tokenizer, seg_text, false, &self.encode_threads)?;
                 let first = token_ids.len();
                 token_ids.reserve(seg_ids.len().saturating_add(64));
                 offsets.reserve(seg_offsets.len().saturating_add(64));
                 self.push_segment(
-                    &segment.text,
+                    seg_text,
                     &ordinary,
                     &seg_ids,
                     &seg_offsets,
@@ -1899,11 +1891,7 @@ impl Frontend {
                     build_prefix.then_some(&mut dirty_tokens),
                 )?;
                 for span in &mut offsets[first..] {
-                    *span = (byte_start + span.0, byte_start + span.1);
-                }
-                byte_start += segment.text.len();
-                if remaining == 0 {
-                    break;
+                    *span = (start + span.0, start + span.1);
                 }
             }
         }

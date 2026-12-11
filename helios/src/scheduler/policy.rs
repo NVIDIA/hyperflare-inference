@@ -249,6 +249,73 @@ impl PrefillCoverCatalog {
         })
     }
 
+    pub(super) fn from_catalog_costs(
+        catalog: &[checkpoints::PrefillCatalogCost],
+        terminal_window: usize,
+    ) -> Option<Self> {
+        if catalog.is_empty() {
+            return None;
+        }
+        let has_terminal_catalog = catalog.iter().any(|entry| entry.has_terminal);
+        let mut shapes = Vec::with_capacity(catalog.len());
+        let mut largest_units = 0usize;
+        let mut all_constant = true;
+        let mut max_terminal_capacity = 0usize;
+        for entry in catalog {
+            if !entry.capacity.is_multiple_of(PREFILL_COVER_UNIT) {
+                return None;
+            }
+            let units = entry.capacity / PREFILL_COVER_UNIT;
+            let prefill = entry.non_terminal.filter(|p| p.has_positive_fill());
+            let terminal = if entry.has_terminal {
+                max_terminal_capacity = max_terminal_capacity.max(entry.capacity);
+                entry.terminal.filter(|p| p.has_positive_fill())
+            } else {
+                None
+            };
+            if let Some(p) = prefill {
+                largest_units = largest_units.max(units);
+                if p.full_chunk_affine().exact_constant_ns.is_none() {
+                    all_constant = false;
+                }
+            }
+            if let Some(p) = terminal {
+                largest_units = largest_units.max(units);
+                if p.full_chunk_affine().exact_constant_ns.is_none() {
+                    all_constant = false;
+                }
+            }
+            shapes.push(PrefillCoverShape {
+                capacity: entry.capacity,
+                units,
+                in_terminal: entry.has_terminal,
+                prefill,
+                terminal,
+            });
+        }
+        if largest_units == 0 {
+            return None;
+        }
+        Some(Self {
+            shapes,
+            has_terminal_catalog,
+            terminal_window: if has_terminal_catalog {
+                terminal_window
+            } else {
+                0
+            },
+            max_capacity: catalog.last().unwrap().capacity,
+            max_terminal_capacity,
+            largest_units,
+            all_constant,
+        })
+    }
+
+    pub(super) fn tail_units(&self) -> usize {
+        (3 * self.largest_units)
+            .max(self.terminal_window.div_ceil(PREFILL_COVER_UNIT) + self.largest_units)
+    }
+
     pub(super) fn solve_dp(&self, start: usize, end: usize, age_price: f64) -> Vec<[u64; 2]> {
         let rem = end.saturating_sub(start);
         let units = rem.div_ceil(PREFILL_COVER_UNIT);
@@ -312,7 +379,9 @@ impl PrefillCoverCatalog {
                     if ns == 0 {
                         continue;
                     }
-                    best = best.min(ns.saturating_add(tail));
+                    if let Some(sum) = ns.checked_add(tail) {
+                        best = best.min(sum);
+                    }
                 }
                 dp[idx][def_idx] = best;
             }
@@ -369,8 +438,8 @@ impl PrefillCoverCatalog {
             }
         }
         let tail_idx = (pos - tail_start) / PREFILL_COVER_UNIT;
-        let tail = tail_dp.get(tail_idx).copied().unwrap_or([0, 0])
-            [usize::from(self.has_terminal_catalog && cur_deferred)];
+        let tail =
+            tail_dp.get(tail_idx).copied()?[usize::from(self.has_terminal_catalog && cur_deferred)];
         (tail != u64::MAX).then_some(total.saturating_add(tail))
     }
 }
@@ -431,7 +500,8 @@ impl PrefillCoverCache {
         let start_def_idx = usize::from(has_terminal_catalog && start_deferred);
         let next_def_idx = usize::from(has_terminal_catalog && next_deferred);
         if self.slots[slot].is_none() {
-            let computed = if units <= 3 * slot_entry.largest_units {
+            let tail_units = slot_entry.tail_units();
+            let computed = if units <= tail_units {
                 let dp = slot_entry.solve_dp(start, end, age_price);
                 if dp[0][start_def_idx] == u64::MAX {
                     SlotCover::Unavailable
@@ -439,8 +509,7 @@ impl PrefillCoverCache {
                     SlotCover::Exact { dp }
                 }
             } else {
-                let tail_start =
-                    start + (units - 3 * slot_entry.largest_units) * PREFILL_COVER_UNIT;
+                let tail_start = start + (units - tail_units) * PREFILL_COVER_UNIT;
                 let tail_dp = slot_entry.solve_dp(tail_start, end, age_price);
                 match slot_entry.bulk_cover_with_tail_ns(start, tail_start, &tail_dp, start_deferred)
                 {

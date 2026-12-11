@@ -7823,7 +7823,7 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
     let mut s = interactive_engine(4, false);
     s.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
     s.configure_policy(PolicyConfig {
-        checkpoint_extra_work_fraction: 0.5,
+        checkpoint_extra_work_fraction: 0.8,
         ..Default::default()
     })
     .unwrap();
@@ -9406,7 +9406,7 @@ fn first_output_wait_preserved_across_age_priced_non_terminal_prefill_chunks() {
     let mut plain = interactive_engine(4, false);
     plain.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
     plain.configure_policy(PolicyConfig {
-        checkpoint_extra_work_fraction: 0.5,
+        checkpoint_extra_work_fraction: 0.8,
         ..Default::default()
     }).unwrap();
     set_cost(&mut plain, GraphKind::Prefill, 1, 64, 5 * MS);
