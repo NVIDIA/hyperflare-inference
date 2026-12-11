@@ -172,48 +172,43 @@ pub(super) struct PrefillCoverCatalog {
 }
 
 impl PrefillCoverCatalog {
-    pub(super) fn build(scheduler: &RequestScheduler, prompt_logprobs: bool) -> Option<Self> {
-        let (catalog, kind, has_terminal_catalog) = if prompt_logprobs {
-            (&scheduler.scored_prefill_catalog, GraphKind::ScoredPrefill, false)
-        } else {
-            (
-                &scheduler.prefill_catalog,
-                GraphKind::Prefill,
-                !scheduler.terminal_prefill_catalog.is_empty(),
-            )
-        };
-        if catalog.is_empty() {
+    fn from_shape_predictors(
+        entries: impl ExactSizeIterator<
+            Item = (
+                usize,
+                bool,
+                Option<cost::PrefillPredictor>,
+                Option<cost::PrefillPredictor>,
+            ),
+        >,
+        terminal_window: usize,
+    ) -> Option<Self> {
+        if entries.len() == 0 {
             return None;
         }
-        let mut shapes = Vec::with_capacity(catalog.len());
+        let mut shapes = Vec::with_capacity(entries.len());
+        let mut has_terminal_catalog = false;
+        let mut max_capacity = 0usize;
+        let mut max_terminal_capacity = 0usize;
         let mut largest_units = 0usize;
         let mut all_constant = true;
-        for &capacity in catalog {
+        for (capacity, in_terminal, prefill, terminal) in entries {
             if !capacity.is_multiple_of(PREFILL_COVER_UNIT) {
                 return None;
             }
             let units = capacity / PREFILL_COVER_UNIT;
-            let in_terminal = has_terminal_catalog
-                && scheduler.terminal_prefill_catalog.binary_search(&capacity).is_ok();
-            let prefill = scheduler
-                .costs
-                .prefill_predictor(kind, capacity)
-                .filter(|p| p.has_positive_fill());
+            max_capacity = max_capacity.max(capacity);
+            if in_terminal {
+                has_terminal_catalog = true;
+                max_terminal_capacity = max_terminal_capacity.max(capacity);
+            }
+            let prefill = prefill.filter(|p| p.has_positive_fill());
             let terminal = if in_terminal {
-                scheduler
-                    .costs
-                    .prefill_predictor(GraphKind::TerminalPrefill, capacity)
-                    .filter(|p| p.has_positive_fill())
+                terminal.filter(|p| p.has_positive_fill())
             } else {
                 None
             };
-            if let Some(p) = prefill {
-                largest_units = largest_units.max(units);
-                if p.full_chunk_affine().exact_constant_ns.is_none() {
-                    all_constant = false;
-                }
-            }
-            if let Some(p) = terminal {
+            for p in prefill.into_iter().chain(terminal) {
                 largest_units = largest_units.max(units);
                 if p.full_chunk_affine().exact_constant_ns.is_none() {
                     all_constant = false;
@@ -234,81 +229,61 @@ impl PrefillCoverCatalog {
             shapes,
             has_terminal_catalog,
             terminal_window: if has_terminal_catalog {
-                scheduler.terminal_prefill_window()
+                terminal_window
             } else {
                 0
             },
-            max_capacity: *catalog.last().unwrap(),
-            max_terminal_capacity: if has_terminal_catalog {
-                *scheduler.terminal_prefill_catalog.last().unwrap()
-            } else {
-                0
-            },
+            max_capacity,
+            max_terminal_capacity,
             largest_units,
             all_constant,
         })
+    }
+
+    pub(super) fn build(scheduler: &RequestScheduler, prompt_logprobs: bool) -> Option<Self> {
+        let (catalog, kind, has_terminal_catalog) = if prompt_logprobs {
+            (&scheduler.scored_prefill_catalog, GraphKind::ScoredPrefill, false)
+        } else {
+            (
+                &scheduler.prefill_catalog,
+                GraphKind::Prefill,
+                !scheduler.terminal_prefill_catalog.is_empty(),
+            )
+        };
+        let terminal_window = if has_terminal_catalog {
+            scheduler.terminal_prefill_window()
+        } else {
+            0
+        };
+        Self::from_shape_predictors(
+            catalog.iter().map(|&capacity| {
+                let in_terminal = has_terminal_catalog
+                    && scheduler.terminal_prefill_catalog.binary_search(&capacity).is_ok();
+                let prefill = scheduler.costs.prefill_predictor(kind, capacity);
+                let terminal = in_terminal
+                    .then(|| scheduler.costs.prefill_predictor(GraphKind::TerminalPrefill, capacity))
+                    .flatten();
+                (capacity, in_terminal, prefill, terminal)
+            }),
+            terminal_window,
+        )
     }
 
     pub(super) fn from_catalog_costs(
         catalog: &[checkpoints::PrefillCatalogCost],
         terminal_window: usize,
     ) -> Option<Self> {
-        if catalog.is_empty() {
-            return None;
-        }
-        let has_terminal_catalog = catalog.iter().any(|entry| entry.has_terminal);
-        let mut shapes = Vec::with_capacity(catalog.len());
-        let mut largest_units = 0usize;
-        let mut all_constant = true;
-        let mut max_terminal_capacity = 0usize;
-        for entry in catalog {
-            if !entry.capacity.is_multiple_of(PREFILL_COVER_UNIT) {
-                return None;
-            }
-            let units = entry.capacity / PREFILL_COVER_UNIT;
-            let prefill = entry.non_terminal.filter(|p| p.has_positive_fill());
-            let terminal = if entry.has_terminal {
-                max_terminal_capacity = max_terminal_capacity.max(entry.capacity);
-                entry.terminal.filter(|p| p.has_positive_fill())
-            } else {
-                None
-            };
-            if let Some(p) = prefill {
-                largest_units = largest_units.max(units);
-                if p.full_chunk_affine().exact_constant_ns.is_none() {
-                    all_constant = false;
-                }
-            }
-            if let Some(p) = terminal {
-                largest_units = largest_units.max(units);
-                if p.full_chunk_affine().exact_constant_ns.is_none() {
-                    all_constant = false;
-                }
-            }
-            shapes.push(PrefillCoverShape {
-                capacity: entry.capacity,
-                units,
-                in_terminal: entry.has_terminal,
-                prefill,
-                terminal,
-            });
-        }
-        if largest_units == 0 {
-            return None;
-        }
-        Some(Self {
-            shapes,
-            has_terminal_catalog,
-            terminal_window: if has_terminal_catalog {
-                terminal_window
-            } else {
-                0
-            },
-            max_capacity: catalog.last().unwrap().capacity,
-            max_terminal_capacity,
-            largest_units,
-            all_constant,
-        })
+        Self::from_shape_predictors(
+            catalog.iter().map(|entry| {
+                (
+                    entry.capacity,
+                    entry.has_terminal,
+                    entry.non_terminal,
+                    entry.terminal,
+                )
+            }),
+            terminal_window,
+        )
     }
 
     pub(super) fn tail_units(&self) -> usize {
@@ -399,7 +374,7 @@ impl PrefillCoverCatalog {
         let mut total = 0u64;
         let mut steps = 0usize;
         while pos < tail_start {
-            let mut best: Option<(usize, usize, u64, bool)> = None;
+            let mut best: Option<(usize, usize, u64, cost::FullChunkAffine, bool)> = None;
             for shape in &self.shapes {
                 if self.has_terminal_catalog && cur_deferred && !shape.in_terminal {
                     continue;
@@ -412,22 +387,85 @@ impl PrefillCoverCatalog {
                     continue;
                 }
                 let next_deferred = self.has_terminal_catalog && shape.in_terminal;
-                let better = best.is_none_or(|(b_cap, _, b_ns, _)| {
+                let better = best.is_none_or(|(b_cap, _, b_ns, _, _)| {
                     let lhs = u128::from(ns) * (b_cap as u128);
                     let rhs = u128::from(b_ns) * (shape.capacity as u128);
                     lhs < rhs || (lhs == rhs && shape.capacity < b_cap)
                 });
                 if better {
-                    best = Some((shape.capacity, shape.units, ns, next_deferred));
+                    best = Some((
+                        shape.capacity,
+                        shape.units,
+                        ns,
+                        pred.full_chunk_affine(),
+                        next_deferred,
+                    ));
                 }
             }
-            let (best_cap, best_units, best_ns, best_next_deferred) = best?;
-            if self.all_constant && best_next_deferred == cur_deferred {
-                let rem_units = (tail_start - pos) / PREFILL_COVER_UNIT;
-                let repeats = rem_units.div_ceil(best_units);
-                total = total.saturating_add(best_ns.saturating_mul(repeats as u64));
-                pos += repeats * best_cap;
-                break;
+            let (best_cap, best_units, best_ns, best_aff, best_next_deferred) = best?;
+            if best_next_deferred == cur_deferred {
+                if self.all_constant {
+                    let rem_units = (tail_start - pos) / PREFILL_COVER_UNIT;
+                    let repeats = rem_units.div_ceil(best_units);
+                    total = total.saturating_add(best_ns.saturating_mul(repeats as u64));
+                    pos += repeats * best_cap;
+                    break;
+                }
+                let win_inv_cap = 1.0 / best_cap as f64;
+                let win_intercept = best_aff.intercept_ns * win_inv_cap;
+                let win_slope = best_aff.slope_per_pos_ns * win_inv_cap;
+                let mut limit_pos = tail_start;
+                for shape in &self.shapes {
+                    if shape.capacity == best_cap
+                        || (self.has_terminal_catalog && cur_deferred && !shape.in_terminal)
+                    {
+                        continue;
+                    }
+                    let Some(pred) = shape.prefill else {
+                        continue;
+                    };
+                    let other = pred.full_chunk_affine();
+                    let other_inv_cap = 1.0 / shape.capacity as f64;
+                    let other_slope = other.slope_per_pos_ns * other_inv_cap;
+                    if other_slope < win_slope {
+                        let diff_intercept = other.intercept_ns * other_inv_cap - win_intercept;
+                        let diff_slope = win_slope - other_slope;
+                        if diff_intercept <= 0.0 {
+                            limit_pos = pos;
+                            break;
+                        }
+                        let cross = (diff_intercept / diff_slope).floor();
+                        if cross < limit_pos as f64 {
+                            limit_pos = cross.max(pos as f64) as usize;
+                        }
+                    }
+                }
+                let chunks = if limit_pos >= tail_start {
+                    ((tail_start - pos) / PREFILL_COVER_UNIT).div_ceil(best_units)
+                } else {
+                    limit_pos.saturating_sub(pos) / best_cap
+                };
+                if chunks > 0 {
+                    let step_ns = if let Some(nanos) = best_aff.exact_constant_ns {
+                        nanos.saturating_mul(chunks as u64)
+                    } else {
+                        let m = chunks as f64;
+                        let sum = m * best_aff.intercept_ns
+                            + best_aff.slope_per_pos_ns
+                                * (m * pos as f64 + best_cap as f64 * (m * (m - 1.0) * 0.5));
+                        if !sum.is_finite() || sum >= u64::MAX as f64 {
+                            return None;
+                        }
+                        sum.floor().max(m) as u64
+                    };
+                    total = total.saturating_add(step_ns);
+                    pos += chunks * best_cap;
+                    steps += 1;
+                    if steps > 2048 {
+                        return None;
+                    }
+                    continue;
+                }
             }
             total = total.saturating_add(best_ns);
             pos += best_cap;

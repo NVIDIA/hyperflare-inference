@@ -283,11 +283,12 @@ impl RequestScheduler {
         let all_affine = constant_stride.is_none()
             && !catalog.is_empty()
             && catalog.iter().all(|entry| entry.non_terminal.is_some());
-        let max_terminal_cap = if has_terminal_catalog {
-            catalog.last().map_or(0, |entry| entry.capacity)
-        } else {
-            0
-        };
+        let max_terminal_cap = catalog
+            .iter()
+            .filter(|entry| entry.has_terminal)
+            .map(|entry| entry.capacity)
+            .max()
+            .unwrap_or(0);
         let mut total = 0u64;
         let mut cur_deferred = false;
         #[cfg(test)]
@@ -335,21 +336,27 @@ impl RequestScheduler {
                 }
                 continue;
             }
-            let terminal_only = has_terminal_catalog
-                && catalog.last().is_some_and(|last| {
-                    let mut through = start.saturating_add(last.capacity).min(limit);
-                    if let Some(span) = prefill_spans
-                        .iter()
-                        .find(|span| span.start < through && through < span.end)
-                    {
-                        through = span.start;
-                    }
-                    through >= limit && step_remaining <= last.capacity
-                })
-                && catalog
+            let cap_reaches_limit = |cap: usize| {
+                let mut through = start.saturating_add(cap).min(limit);
+                if let Some(span) = prefill_spans
                     .iter()
-                    .find(|entry| entry.capacity >= step_remaining)
-                    .is_some_and(|entry| entry.has_terminal);
+                    .find(|span| span.start < through && through < span.end)
+                {
+                    through = span.start;
+                }
+                through >= limit && step_remaining <= cap
+            };
+            let terminal_only = has_terminal_catalog
+                && if cur_deferred {
+                    max_terminal_cap > 0 && cap_reaches_limit(max_terminal_cap)
+                } else {
+                    max_catalog_cap > 0
+                        && cap_reaches_limit(max_catalog_cap)
+                        && catalog
+                            .iter()
+                            .find(|entry| entry.capacity >= step_remaining)
+                            .is_some_and(|entry| entry.has_terminal)
+                };
             if !terminal_only
                 && (constant_stride.is_some() || all_affine)
                 && !prefill_spans
@@ -462,9 +469,22 @@ impl RequestScheduler {
                     }
                 }
             }
-            let mut best: Option<(usize, u64)> = None;
+            let eligible_pricing_capacity = if has_terminal_catalog && cur_deferred {
+                catalog
+                    .iter()
+                    .filter(|entry| entry.has_terminal)
+                    .map(|entry| entry.capacity)
+                    .find(|&capacity| capacity >= step_remaining)
+                    .or((max_terminal_cap > 0).then_some(max_terminal_cap))
+            } else {
+                pricing_capacity
+            };
+            let mut best: Option<(usize, u64, bool)> = None;
             let mut max_work = 0usize;
             for entry in catalog {
+                if has_terminal_catalog && cur_deferred && !entry.has_terminal {
+                    continue;
+                }
                 let mut through = start.saturating_add(entry.capacity).min(limit);
                 if let Some(span) = prefill_spans
                     .iter()
@@ -494,17 +514,24 @@ impl RequestScheduler {
                 // unknown: the pricing capacity covers at least as much work, so the
                 // skip loses no capacity that could cover more.
                 let Some(predictor) = predictor else {
-                    if !adds_work || Some(entry.capacity) != pricing_capacity {
+                    if !adds_work || Some(entry.capacity) != eligible_pricing_capacity {
                         continue;
                     }
                     return None;
                 };
                 let nanos = predictor.predict(work, start as u64);
-                if cheaper(work, nanos, best) {
-                    best = Some((work, nanos));
+                let next_deferred = if !has_terminal_catalog || is_terminal {
+                    false
+                } else if entry.has_terminal {
+                    true
+                } else {
+                    cur_deferred
+                };
+                if cheaper(work, nanos, best.map(|(w, n, _)| (w, n))) {
+                    best = Some((work, nanos, next_deferred));
                 }
             }
-            let (work, nanos) = best?;
+            let (work, nanos, next_deferred) = best?;
             start += work;
             if start >= limit {
                 cur_deferred = false;
@@ -512,6 +539,8 @@ impl RequestScheduler {
                 {
                     did_stride = false;
                 }
+            } else {
+                cur_deferred = next_deferred;
             }
             total = total.checked_add(nanos)?;
         }
@@ -6436,5 +6465,78 @@ mod tests {
             Some(300)
         );
         sched2.cancel(h2).unwrap();
+    }
+
+    #[test]
+    fn interval_prefill_fallback_preserves_deferred_state_on_partial_terminal_catalog() {
+        // Subcase A: `all_affine` with a partial terminal catalog (`prefill = [256, 512]`,
+        // `terminal = [512]`) where 512 is cheaper per token at pos=0 but crosses over to 256
+        // before pos=512 (`chunks == 0`), forcing the fallback loop at start=0. Taking non-terminal
+        // 512 must set `cur_deferred = true` so subsequent steps cannot select non-terminal 256.
+        let mut sched = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &[512]);
+        sched.prefill_graphs(&[256, 512]).unwrap();
+        sched
+            .advance_to(sched.now_ns + sched.policy.estimate_ttl_ns + 1)
+            .unwrap();
+        // 256: flat 100 ns/tok (25_600 ns at all depths).
+        observe_prefill(&mut sched, 256, 256, 0, 25_600);
+        observe_prefill(&mut sched, 256, 64, 0, 6_400);
+        observe_prefill(&mut sched, 256, 256, 4096, 25_600);
+        // 512: cheaper at pos=0 (46_080 ns = 90 ns/tok), steeper depth slope so it crosses 256
+        // around pos=256 (< 512), making `all_affine` yield `chunks == 0` at start=0.
+        observe_prefill(&mut sched, 512, 512, 0, 46_080);
+        observe_prefill(&mut sched, 512, 128, 0, 11_520);
+        observe_prefill(&mut sched, 512, 512, 1024, 46_080 + 20_480);
+        measure(&mut sched, GraphKind::TerminalPrefill, 512, 60_000);
+
+        let catalog = sched.prefill_catalog_costs_for(false);
+        let cover = policy::PrefillCoverCatalog::from_catalog_costs(&catalog, 0).unwrap();
+        let end = 4096usize;
+        let got = RequestScheduler::interval_prefill_ns_for(&[], &[], &catalog, 0, 0, end)
+            .expect("affine partial terminal catalog must price");
+        // Starting with 512 at pos=0 sets `cur_deferred = true`, forcing every remaining chunk
+        // to use 512 (ending with terminal 512) rather than crossing over to non-terminal 256.
+        let deferred_from_512 = catalog[1].non_terminal.unwrap().predict(512, 0)
+            + cover.solve_dp(512, end, 0.0)[0][1];
+        let illegal_with_256 = catalog[1].non_terminal.unwrap().predict(512, 0)
+            + cover.solve_dp(512, end, 0.0)[0][0];
+        assert!(
+            deferred_from_512 > illegal_with_256 + 10_000,
+            "test setup must separate legal deferred-512 cost ({deferred_from_512}) from illegal 256 crossover ({illegal_with_256})"
+        );
+        assert!(
+            got.abs_diff(deferred_from_512) <= 8,
+            "fallback loop must propagate cur_deferred=true after 512 (got={got}, expected={deferred_from_512}, illegal={illegal_with_256})"
+        );
+
+        // Subcase B: `prefill_spans` disables `cover_ready`. Partial terminal catalog
+        // `prefill = [128, 256, 512]`, `terminal = [256]` (`max_terminal_cap = 256 < 512`).
+        // `constant_stride` picks 256 (cheapest per token, `has_terminal = true`) through 1024
+        // and sets `cur_deferred = true`. The fallback loop over 1024..1280 (spanning 1024..1088)
+        // must skip 128 and 512 (`!has_terminal`) and price 256 terminally.
+        let mut sched_span =
+            scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &[128, 256, 512]);
+        sched_span.terminal_prefill_graphs(&[256]).unwrap();
+        measure(&mut sched_span, GraphKind::Prefill, 128, 30_000);
+        measure(&mut sched_span, GraphKind::Prefill, 256, 40_000);
+        measure(&mut sched_span, GraphKind::Prefill, 512, 90_000);
+        measure(&mut sched_span, GraphKind::TerminalPrefill, 256, 75_000);
+
+        let span_catalog = sched_span.prefill_catalog_costs_for(false);
+        let spans = [1024..1088];
+        let got_span = RequestScheduler::interval_prefill_ns_for(
+            &[],
+            &spans,
+            &span_catalog,
+            0,
+            0,
+            1280,
+        )
+        .expect("span fallback must price deferred terminal tail");
+        assert_eq!(
+            got_span,
+            4 * 40_000 + 75_000,
+            "deferred span fallback must skip non-terminal 128/512 and run terminal 256"
+        );
     }
 }

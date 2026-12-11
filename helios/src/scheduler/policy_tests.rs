@@ -13460,3 +13460,45 @@ fn bulk_slot_cover_reuses_shared_tail_dp_across_candidate_capacities() {
         assert!(matches!(cache.slots[0], Some(super::policy::SlotCover::Bulk { .. })));
     }
 }
+
+#[test]
+fn bulk_slot_cover_affine_stride_handles_segments_past_2048_chunks() {
+    let mut s = cold_engine(1, false);
+    s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+    // Positive depth slope (`theta[2] > 0`) so `all_constant == false`, with 64 cheaper at
+    // shallow depth and 128 cheaper after crossover (leaving 256/512 unmeasured so only 64/128
+    // participate in the bulk cover).
+    let observe = |s: &mut RequestScheduler, cap: usize, work: usize, start: usize, ns: u64| {
+        let step = ScheduledStep {
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position: start as u64,
+                tokens: work,
+            }],
+            mixed: None,
+            requires_feedback: false,
+        };
+        s.costs.observe(&step, gpu_time(ns));
+    };
+    observe(&mut s, 64, 64, 0, 6_000);
+    observe(&mut s, 64, 16, 0, 1_500);
+    observe(&mut s, 64, 64, 65_536, 12_000);
+    observe(&mut s, 128, 128, 0, 14_000);
+    observe(&mut s, 128, 32, 0, 3_500);
+    observe(&mut s, 128, 128, 65_536, 16_000);
+
+    // 2500 chunks of 64 exceeds the prior 2048-step loop limit.
+    let segment = 64 * 2500 + 32;
+    let mut cache = super::policy::PrefillCoverCache::default();
+    let (best_ns, rest_ns, has_terminal) = cache
+        .cover_pair(&s, 0, false, 0, segment, false, 64, false, 0.0)
+        .expect("affine bulk stride must resolve segments needing >2048 chunks");
+    assert!(!has_terminal);
+    assert!(rest_ns < best_ns && rest_ns > 0);
+    assert!(matches!(cache.slots[0], Some(super::policy::SlotCover::Bulk { .. })));
+}
