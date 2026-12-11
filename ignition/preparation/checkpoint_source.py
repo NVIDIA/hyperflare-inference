@@ -159,6 +159,20 @@ def row_extent(size, offset, width, rows, stride):
     return extent
 
 
+LOCAL_CHECKPOINT_MODES = ("require", "prefer")
+
+
+@dataclass(frozen=True)
+class LocalFile:
+    """One peer-local safetensors file verified against rank zero's catalog."""
+
+    path: Path
+    identity: tuple
+    bytes: int
+    header_bytes: int
+    sha256: str
+
+
 @dataclass
 class HeldFile:
     path: Path
@@ -184,10 +198,183 @@ def file_identity_path(path):
 
 def release_read_pages(descriptor, offset=0, length=0):
     """Release completed buffered reads from the integrated GPU's shared RAM budget."""
+    if not hasattr(os, "posix_fadvise"):
+        return
     page = os.sysconf("SC_PAGESIZE")
     first = offset // page * page
     size = ((offset + length + page - 1) // page * page - first) if length else 0
     os.posix_fadvise(descriptor, first, size, os.POSIX_FADV_DONTNEED)
+
+
+def _validate_local_checkpoint_mode(mode):
+    if mode is not None and mode not in LOCAL_CHECKPOINT_MODES:
+        raise ValueError(f"local_checkpoint must be None, 'require', or 'prefer', got {mode!r}")
+    return mode
+
+
+def _resolve_local_snapshots(checkpoint, hub_cache, *, remote_snapshot=None):
+    """Resolve candidate peer-local directories for rank zero's pinned 40-hex Hub commit."""
+    from ignition.registry import is_commit_sha, revision_snapshots
+
+    repository = checkpoint.repository
+    revision = checkpoint.revision
+    if not isinstance(repository, str) or not repository:
+        return (), "checkpoint assignment has no repository"
+    if Path(repository).is_absolute():
+        return (), "local checkpoint mode requires a pinned Hub repository revision, not a directory path"
+    if hub_cache is None:
+        return (), "hub cache directory is not configured"
+    if not is_commit_sha(revision):
+        return (), f"checkpoint revision is not a pinned 40-hex commit SHA: {revision!r}"
+    if "\\" in repository or "\x00" in repository:
+        return (), f"invalid checkpoint repository {repository!r}"
+    parts = repository.split("/")
+    if any(not part or part in (".", "..") for part in parts):
+        return (), f"invalid checkpoint repository {repository!r}"
+    try:
+        hub_root = Path(hub_cache).expanduser()
+        if not hub_root.is_dir():
+            return (), f"hub cache directory does not exist: {hub_root}"
+        remote_root = None if remote_snapshot is None else Path(remote_snapshot).resolve(strict=False)
+    except (OSError, RuntimeError) as error:
+        return (), f"cannot access local checkpoint snapshot ({error})"
+
+    repo_dir_name = f"models--{'--'.join(parts)}"
+    repo_dirs = [hub_root / repo_dir_name]
+    access_error = None
+    try:
+        for entry in sorted(hub_root.iterdir()):
+            if entry.name != repo_dir_name and entry.name.casefold() == repo_dir_name.casefold():
+                repo_dirs.append(entry)
+    except (OSError, RuntimeError) as error:
+        access_error = f"cannot access local checkpoint snapshot ({error})"
+
+    roots = []
+    seen = set()
+    rejection_reason = None
+    for repo_dir in repo_dirs:
+        snapshots_dir = repo_dir / "snapshots"
+        try:
+            candidates = revision_snapshots(snapshots_dir, revision)
+        except (OSError, RuntimeError) as error:
+            if access_error is None:
+                access_error = f"cannot access local checkpoint snapshot ({error})"
+            continue
+        for candidate in candidates:
+            try:
+                if not candidate.is_dir():
+                    continue
+                if (candidate / MARKER).exists():
+                    if rejection_reason is None:
+                        rejection_reason = f"local checkpoint directory is a metadata-only remote source: {candidate}"
+                    continue
+                resolved = candidate.resolve()
+            except (OSError, RuntimeError) as error:
+                if access_error is None:
+                    access_error = f"cannot access local checkpoint snapshot ({error})"
+                continue
+            if remote_root is not None and (resolved == remote_root or resolved.is_relative_to(remote_root)):
+                if rejection_reason is None:
+                    rejection_reason = f"local checkpoint directory overlaps remote metadata directory: {resolved}"
+                continue
+            if resolved not in seen:
+                seen.add(resolved)
+                roots.append(resolved)
+
+    if roots:
+        return tuple(roots), None
+    if rejection_reason is not None:
+        return (), rejection_reason
+    if access_error is not None:
+        return (), access_error
+    return (), f"local checkpoint snapshot not found: {hub_root / repo_dir_name / 'snapshots' / revision}"
+
+
+def _set_random_fadvise(descriptor):
+    """Disable kernel read-ahead outside selective checkpoint ranges when supported."""
+    if hasattr(os, "posix_fadvise"):
+        os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_RANDOM)
+
+
+def _pread_held_rows(held, offset, width, rows, stride, *, truncated_message):
+    """Validate identity before and after reading strided rows and release page cache."""
+    extent = row_extent(held.identity[2], offset, width, rows, stride)
+    held.validate()
+    raw = os.pread(held.descriptor, extent, offset)
+    if len(raw) != extent:
+        raise ConnectionError(truncated_message)
+    held.validate()
+    result = b"".join(raw[index * stride:index * stride + width] for index in range(rows))
+    release_read_pages(held.descriptor, offset, extent)
+    return result
+
+
+def _probe_direct_open(path, expected_identity):
+    """Verify a candidate file can be opened with O_DIRECT on Linux without identity drift."""
+    if os.name == "nt" or not hasattr(os, "O_DIRECT"):
+        raise OSError("O_DIRECT is not supported on this platform")
+    flags = os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+    dfd = os.open(path, flags)
+    try:
+        if file_identity(dfd) != expected_identity or file_identity_path(path) != expected_identity:
+            raise RuntimeError("file changed during direct I/O probe")
+    finally:
+        os.close(dfd)
+
+
+def _admit_local_file(local_root, name, entry, *, remote_snapshot=None):
+    """Verify one peer-local safetensors file against rank zero's catalog size and header SHA-256."""
+    candidate = local_root / name
+    try:
+        resolved_candidate = candidate.resolve(strict=False)
+        remote_root = None if remote_snapshot is None else Path(remote_snapshot).resolve(strict=False)
+    except (OSError, RuntimeError) as error:
+        return None, f"cannot resolve path ({error})"
+    if remote_root is not None and resolved_candidate.is_relative_to(remote_root):
+        return None, "path resolves inside remote metadata directory"
+    try:
+        st = os.stat(candidate)
+    except FileNotFoundError:
+        return None, "file missing"
+    except OSError as error:
+        return None, f"cannot stat ({error.strerror or error})"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "checkpoint source must be a regular file"
+    open_flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(candidate, open_flags)
+    except OSError as error:
+        return None, f"cannot open ({error.strerror or error})"
+    try:
+        _set_random_fadvise(fd)
+        identity = file_identity(fd)
+        if file_identity_path(candidate) != identity:
+            return None, "file identity changed while opening"
+        if identity[2] != entry["bytes"]:
+            return None, f"size mismatch (local {identity[2]} bytes, rank zero {entry['bytes']} bytes)"
+        header_bytes = entry["header_bytes"]
+        digest = hashlib.sha256()
+        for offset in range(0, header_bytes, BLOCK_BYTES):
+            want = min(BLOCK_BYTES, header_bytes - offset)
+            data = os.pread(fd, want, offset)
+            if len(data) != want:
+                return None, "truncated safetensors header read"
+            digest.update(data)
+        if file_identity(fd) != identity or file_identity_path(candidate) != identity:
+            return None, "file changed while verifying header"
+        release_read_pages(fd)
+        actual_sha = digest.hexdigest()
+        if actual_sha != entry["sha256"]:
+            return None, "header sha256 mismatch"
+    except (OSError, ValueError) as error:
+        return None, str(error)
+    finally:
+        os.close(fd)
+    try:
+        _probe_direct_open(candidate, identity)
+    except (OSError, ValueError, RuntimeError) as error:
+        return None, f"direct I/O open failed ({error})"
+    return LocalFile(candidate, identity, entry["bytes"], entry["header_bytes"], entry["sha256"]), None
 
 
 class RootSource:
@@ -209,7 +396,7 @@ class RootSource:
                 self.files[name] = held
                 # Selective reads release their completed ranges; read-ahead outside those ranges
                 # would remain cached in the same DRAM needed by the integrated GPU.
-                os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_RANDOM)
+                _set_random_fadvise(descriptor)
                 size = held.identity[2]
                 header = None
                 if name.endswith(".safetensors"):
@@ -240,15 +427,8 @@ class RootSource:
 
     def read(self, name, offset, width, rows=1, stride=0):
         held = self.files[relative_name(name)]
-        extent = row_extent(held.identity[2], offset, width, rows, stride)
-        held.validate()
-        raw = os.pread(held.descriptor, extent, offset)
-        if len(raw) != extent:
-            raise ConnectionError("checkpoint source read was truncated")
-        held.validate()
-        result = b"".join(raw[index * stride:index * stride + width] for index in range(rows))
-        release_read_pages(held.descriptor, offset, extent)
-        return result
+        return _pread_held_rows(held, offset, width, rows, stride,
+                                truncated_message="checkpoint source read was truncated")
 
     def close(self):
         for held in self.files.values():
@@ -335,7 +515,9 @@ class SourceServer:
 class RemoteSource:
     """A scoped source directory containing real metadata and no tensor files."""
 
-    def __init__(self, connection, key, rank, identity, checkpoint, *, directory=None, on_created=None, fabric=None):
+    def __init__(self, connection, key, rank, identity, checkpoint, *, directory=None, on_created=None,
+                 fabric=None, hub_cache=None, local_checkpoint=None):
+        _validate_local_checkpoint_mode(local_checkpoint)
         self.channel, digest = authenticate(connection, key, rank=rank, identity=identity)
         admission, payload = self.channel.receive("catalog")
         if hashlib.sha256(payload).hexdigest() != digest:
@@ -376,6 +558,11 @@ class RemoteSource:
         self.stats_lock = threading.Lock()
         self.streams = 1
         self.read_started = self.read_finished = None
+        self.local_checkpoint = local_checkpoint
+        self.local_files = {}
+        self.local_files_total = sum(1 for entry in self.files.values() if entry["header_bytes"] is not None)
+        self.local_stats = dict(payload_bytes=0, requests=0)
+        self.local_read_started = self.local_read_finished = None
         self.finished = False
         (self.snapshot / MARKER).write_text(json.dumps(dict(catalog_sha256=digest)))
         try:
@@ -392,6 +579,8 @@ class RemoteSource:
                     target = self.snapshot / name
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(content)
+            if self.local_checkpoint is not None:
+                self._admit_local_checkpoint(checkpoint, hub_cache)
             if admission.get("transport") is not None:
                 self._connect_fabric(fabric, admission["transport"], key, rank, identity, digest)
             self.channel.send("ready")
@@ -399,6 +588,63 @@ class RemoteSource:
         except BaseException:
             self.close()
             raise
+
+    def _admit_local_checkpoint(self, checkpoint, hub_cache):
+        local_roots, root_error = _resolve_local_snapshots(checkpoint, hub_cache, remote_snapshot=self.snapshot)
+        tensor_names = sorted(name for name, entry in self.files.items() if entry["header_bytes"] is not None)
+        if not local_roots:
+            if self.local_checkpoint == "require":
+                raise RuntimeError(f"local checkpoint required but unavailable: {root_error}")
+            return
+        rejected_count = 0
+        rejected_sample = []
+        for name in tensor_names:
+            admitted = None
+            reason = None
+            for local_root in local_roots:
+                admitted, candidate_reason = _admit_local_file(
+                    local_root, name, self.files[name], remote_snapshot=self.snapshot
+                )
+                if admitted is not None:
+                    break
+                if reason is None or (reason == "file missing" and candidate_reason != "file missing"):
+                    reason = candidate_reason
+            if admitted is not None:
+                self.local_files[name] = admitted
+            else:
+                rejected_count += 1
+                if len(rejected_sample) < 5:
+                    rejected_sample.append(f"{name}: {reason}")
+        if rejected_count and self.local_checkpoint == "require":
+            details = "; ".join(rejected_sample)
+            if rejected_count > len(rejected_sample):
+                details += f" (+{rejected_count - len(rejected_sample)} more)"
+            raise RuntimeError(f"local checkpoint required but {rejected_count}/{len(tensor_names)} "
+                               f"safetensors files did not match rank zero: {details}")
+
+    def record_local_read(self, nbytes, *, requests=1, started=None, finished=None):
+        with self.stats_lock:
+            self.local_stats["payload_bytes"] += nbytes
+            self.local_stats["requests"] += requests
+            if nbytes and started is not None:
+                self.local_read_started = (started if self.local_read_started is None
+                                           else min(self.local_read_started, started))
+                end = time.monotonic() if finished is None else finished
+                self.local_read_finished = (end if self.local_read_finished is None
+                                            else max(self.local_read_finished, end))
+
+    def _read_local(self, name, local_file, offset, width, rows, stride):
+        started = time.monotonic()
+        fd = os.open(local_file.path, os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0))
+        try:
+            _set_random_fadvise(fd)
+            held = HeldFile(local_file.path, fd, local_file.identity, name)
+            result = _pread_held_rows(held, offset, width, rows, stride,
+                                      truncated_message="local checkpoint read was truncated")
+        finally:
+            os.close(fd)
+        self.record_local_read(len(result), requests=1, started=started, finished=time.monotonic())
+        return result
 
     def _connect_fabric(self, fabric, transport, key, rank, identity, digest):
         streams = transport["streams"]
@@ -439,8 +685,12 @@ class RemoteSource:
     def read(self, name, offset, width, rows=1, stride=0):
         if self.finished:
             raise RuntimeError("checkpoint reader has already drained")
-        entry = self.files[relative_name(name)]
+        canonical = relative_name(name)
+        entry = self.files[canonical]
         row_extent(entry["bytes"], offset, width, rows, stride)
+        local_file = self.local_files.get(canonical)
+        if local_file is not None and entry["header_bytes"] is not None and offset >= entry["header_bytes"]:
+            return self._read_local(canonical, local_file, offset, width, rows, stride)
         channel, stats = self.channels.get() if self.channels is not None else (self.channel, self.control_stats)
         started = time.monotonic()
         try:
@@ -464,7 +714,16 @@ class RemoteSource:
             if self.channels is not None:
                 self.channels.put((channel, stats))
 
+    def validate_local_files(self):
+        for name, local_file in self.local_files.items():
+            try:
+                if file_identity_path(local_file.path) != local_file.identity:
+                    raise RuntimeError(f"local checkpoint source changed after admission: {name}")
+            except OSError as error:
+                raise RuntimeError(f"local checkpoint source changed after admission: {name}") from error
+
     def finish(self, *, keep_transport=False):
+        self.validate_local_files()
         total = {field: sum(stats[field] for _, stats in [*self.channel_stats, (self.channel, self.control_stats)])
                  for field in self.stats}
         if total != self.stats:
@@ -484,9 +743,23 @@ class RemoteSource:
 
     def report(self):
         seconds = 0 if self.read_started is None else self.read_finished - self.read_started
-        return dict(self.stats, transport="fabric-tcp" if self.channels is not None else "rendezvous-tcp",
-                    streams=self.streams, payload_seconds=seconds,
-                    payload_gbps=self.stats["payload_bytes"] * 8 / seconds / 1e9 if seconds else 0)
+        local_seconds = (0 if self.local_read_started is None or self.local_read_finished is None
+                         else self.local_read_finished - self.local_read_started)
+        local_bytes = self.local_stats["payload_bytes"]
+        return dict(
+            self.stats,
+            transport="fabric-tcp" if self.channels is not None else "rendezvous-tcp",
+            streams=self.streams,
+            payload_seconds=seconds,
+            payload_gbps=self.stats["payload_bytes"] * 8 / seconds / 1e9 if seconds else 0,
+            local_checkpoint=self.local_checkpoint,
+            local_files_admitted=len(self.local_files),
+            local_files_total=self.local_files_total,
+            local_payload_bytes=local_bytes,
+            local_requests=self.local_stats["requests"],
+            local_payload_seconds=local_seconds,
+            local_payload_gbps=local_bytes * 8 / local_seconds / 1e9 if local_seconds else 0,
+        )
 
     def abort_reads(self):
         """Wake all concurrent reads before their owners release transfer buffers."""
