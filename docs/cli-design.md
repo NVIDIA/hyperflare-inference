@@ -21,8 +21,12 @@ and mDNS records, see [native inference APIs](api.md).
   pre-set `TRITON_PTXAS_PATH` and prepends `<toolkit>/include` to `CPATH`);
   Hub auth when `--token-file` is omitted (`HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`,
   `HF_TOKEN_PATH`, `HF_HOME` — never `HF_HUB_CACHE` or `HF_ENDPOINT`);
-  `TERM=dumb` (disables styling/animation); and `TMPDIR` (fallback scratch,
-  including `kv_codec` cubins when `[paths] kernel_cache` is unset/unwritable).
+  `TERM=dumb` (disables styling/animation); `TMPDIR` (fallback scratch,
+  including `kv_codec` cubins when `[paths] kernel_cache` is unset/unwritable);
+  and on Unix, `HOME` solely as a home-directory fallback when the running UID
+  has no system user-database entry (validated as a non-empty absolute path
+  without `..` components; see
+  [serving container](packaging-and-release.md#serving-container)).
 - **Estimate before load, size from the device.** Preparation estimates GPU
   memory to pick GPUs and reject infeasible plans pre-load; page pools size
   from free device memory at load time.
