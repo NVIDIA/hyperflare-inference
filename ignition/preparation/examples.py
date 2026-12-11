@@ -20,7 +20,6 @@ class _DeclarationPoolState:
     pool: Any
     exclude_prefixes: tuple[str, ...] = ()
     pool_keys: set[Any] = field(default_factory=set)
-    bytes_allocated: int = 0
     retired_pools: list[Any] = field(default_factory=list)
 
 
@@ -32,25 +31,35 @@ def set_declaration_pool(
 ):
     """Route subsequent declaration_tensor allocations into a ScratchPool (except excluded prefixes).
 
-    Passing ``pool=None`` clears the active declaration pool binding without retiring prior pools.
+    Passing ``pool=None`` clears the active declaration pool binding without retiring prior pools,
+    retaining any previously bound or flushed pools for :func:`retire_declaration_pools`.
     Callers that need bounded declaration VRAM across phases should call
     :func:`flush_declaration_pool` at phase boundaries once all caller-held operands from the
     current pool are no longer accessed on GPU.
     """
     if examples is None:
         return
+    prior = examples.get(_POOL_STATE)
     if pool is None:
-        examples.pop(_POOL_STATE, None)
+        if isinstance(prior, _DeclarationPoolState):
+            if prior.pool is not None and prior.pool not in prior.retired_pools:
+                prior.retired_pools.append(prior.pool)
+            prior.pool = None
+            if not prior.retired_pools and not prior.pool_keys:
+                examples.pop(_POOL_STATE, None)
         return
     prefixes = tuple(exclude_prefixes)
     if any(not isinstance(prefix, str) for prefix in prefixes):
         raise TypeError("exclude_prefixes entries must be strings")
-    prior = examples.get(_POOL_STATE)
-    retired = list(prior.retired_pools) if isinstance(prior, _DeclarationPoolState) else []
+    if isinstance(prior, _DeclarationPoolState):
+        if prior.pool is not None and prior.pool is not pool and prior.pool not in prior.retired_pools:
+            prior.retired_pools.append(prior.pool)
+        prior.pool = pool
+        prior.exclude_prefixes = prefixes
+        return
     examples[_POOL_STATE] = _DeclarationPoolState(
         pool=pool,
         exclude_prefixes=prefixes,
-        retired_pools=retired,
     )
 
 
@@ -82,14 +91,13 @@ def flush_declaration_pool(
     for stale_key in tuple(state.pool_keys):
         examples.pop(stale_key, None)
     state.pool_keys.clear()
-    state.bytes_allocated = 0
     gc.collect()
     if old_pool is not None:
         if hasattr(old_pool, "release_backing") and not getattr(old_pool, "unbacked", None):
             old_pool.release_backing()
         if retire and hasattr(old_pool, "retire"):
             old_pool.retire(discard_unbacked=True)
-        else:
+        elif old_pool not in state.retired_pools:
             state.retired_pools.append(old_pool)
     if next_pool is None:
         if state.retired_pools:
@@ -111,17 +119,29 @@ def retire_declaration_pools(examples) -> None:
     for stale_key in tuple(state.pool_keys):
         examples.pop(stale_key, None)
     state.pool_keys.clear()
-    state.bytes_allocated = 0
     pools = list(state.retired_pools)
     if state.pool is not None and state.pool not in pools:
         pools.append(state.pool)
-    state.retired_pools.clear()
     state.pool = None
-    examples.pop(_POOL_STATE, None)
     gc.collect()
+    failed_pools = []
+    first_error: BaseException | None = None
     for pool in pools:
-        if hasattr(pool, "retire"):
+        if not hasattr(pool, "retire"):
+            continue
+        try:
             pool.retire(discard_unbacked=True)
+        except BaseException as exc:
+            failed_pools.append(pool)
+            if first_error is None:
+                first_error = exc
+            else:
+                first_error.add_note(f"additional declaration pool retirement failure: {exc!r}")
+    state.retired_pools[:] = failed_pools
+    if not failed_pools:
+        examples.pop(_POOL_STATE, None)
+    if first_error is not None:
+        raise first_error
 
 
 def declaration_tensor(examples, role, shape, dtype, device):
@@ -148,7 +168,8 @@ def declaration_tensor(examples, role, shape, dtype, device):
                 storage = examples[storage_key] = torch.zeros(shape, dtype=dtype, device=device)
             if use_pool:
                 state.pool_keys.add(storage_key)
-                state.bytes_allocated += storage.nbytes
+            elif isinstance(state, _DeclarationPoolState):
+                state.pool_keys.discard(storage_key)
         examples[key] = storage.view(-1)[:elements].view(shape)
         if isinstance(state, _DeclarationPoolState) and storage_key in state.pool_keys:
             state.pool_keys.add(key)

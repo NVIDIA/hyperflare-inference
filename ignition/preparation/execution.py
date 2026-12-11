@@ -225,8 +225,7 @@ def set_graph_instantiation_flags(graph, flags: int | None) -> int | None:
     any explicit override.
     """
     from .runtime_core import (
-        PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS,
-        _executable_instantiation_flags,
+        _validated_executable_instantiation_flags,
         validate_instantiation_flags,
         validate_retained_template,
     )
@@ -245,13 +244,7 @@ def set_graph_instantiation_flags(graph, flags: int | None) -> int | None:
         except RuntimeError:
             has_exec = False
         if has_exec:
-            prior_flags = _executable_instantiation_flags(graph)
-            if (
-                type(prior_flags) is not int
-                or prior_flags < 0
-                or prior_flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS
-            ):
-                raise ValueError("captured graph executable carries unsupported CUDA instantiation flags")
+            prior_flags = _validated_executable_instantiation_flags(graph)
     combined = prior_flags | flags
     graph._flare_instantiation_flags = combined
     return combined

@@ -281,6 +281,18 @@ def _executable_instantiation_flags(graph) -> int:
     return int(flags.value)
 
 
+def _validated_executable_instantiation_flags(graph) -> int:
+    """Read and validate the CUDA instantiation bitmask on a live ``CUgraphExec`` handle."""
+    prior_flags = _executable_instantiation_flags(graph)
+    if (
+        type(prior_flags) is not int
+        or prior_flags < 0
+        or prior_flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS
+    ):
+        raise ValueError("captured graph executable carries unsupported CUDA instantiation flags")
+    return prior_flags
+
+
 def validate_instantiation_flags(flags: int) -> int:
     """Validate CUDA graph instantiation flags permitted by Helios export."""
     if type(flags) is not int or flags < 0 or flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS:
@@ -341,13 +353,7 @@ def record_export_graph(
     if hasattr(graph, "_flare_instantiation_flags"):
         delattr(graph, "_flare_instantiation_flags")
     if instantiation_flags is not None:
-        prior_flags = _executable_instantiation_flags(graph)
-        if (
-            type(prior_flags) is not int
-            or prior_flags < 0
-            or prior_flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS
-        ):
-            raise ValueError("captured graph executable carries unsupported CUDA instantiation flags")
+        prior_flags = _validated_executable_instantiation_flags(graph)
         graph._flare_instantiation_flags = prior_flags | instantiation_flags
     return graph
 

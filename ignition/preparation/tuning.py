@@ -156,7 +156,10 @@ class RecordedPreparationSession(PreparationSession):
         for stream in items:
             if stream is None:
                 continue
-            if not (hasattr(stream, "cuda_stream") or callable(getattr(stream, "synchronize", None))):
+            if not (
+                type(getattr(stream, "cuda_stream", None)) is int
+                and callable(getattr(stream, "synchronize", None))
+            ):
                 raise TypeError(f"auxiliary stream must be a CUDA stream object, got {type(stream).__name__}")
             if stream not in extra:
                 extra.append(stream)

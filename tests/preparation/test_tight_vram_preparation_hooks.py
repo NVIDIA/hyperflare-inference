@@ -142,6 +142,35 @@ def test_scratch_pool_retire_discard_unbacked_inactive_live_and_stale_va(monkeyp
     assert materialized == []
     assert len(synced) == 1
 
+    # discard_unbacked=True flushes inactive segments via empty_cache() BEFORE checking live_bytes / materialize().
+    order: list[str] = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev=None: order.append("sync"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: order.append("empty_cache"))
+    p_mixed = object.__new__(core_storage.ScratchPool)
+    p_mixed.storage = SimpleNamespace(
+        device=torch.device("cpu"),
+        gpudirect=False,
+        cuda=None,
+        mappings={},
+        error=None,
+    )
+    p_mixed.pool = object()
+    p_mixed.pool_id = (1, 3)
+    p_mixed.unbacked = [(0x1000, 4096), (0x2000, 8192)]
+    p_mixed.materialize = lambda: (order.append("materialize"), p_mixed.unbacked.clear())
+    monkeypatch.setattr(
+        core_storage,
+        "_pool_memory_snapshot",
+        lambda device, pool_id: (
+            order.append("snapshot"),
+            [{"address": 0x2000, "blocks": [{"state": "active_allocated", "size": 8192}]}],
+        )[1],
+    )
+    p_mixed.retire(discard_unbacked=True)
+    assert order == ["sync", "empty_cache", "snapshot", "materialize", "empty_cache"]
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev=None: synced.append(dev))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(True))
+
     # discard_unbacked=True propagates sticky CoreStorage error after empty_cache().
     p_err = _make_pool("inactive", storage_error=RuntimeError("sticky unmap error"))
     with pytest.raises(RuntimeError, match="sticky unmap error"):
@@ -235,6 +264,81 @@ def test_declaration_pool_explicit_flush_and_retire():
     examples.retire_declaration_pools(ex)
     assert "retire:0:True" in events
     assert "retire:1:True" in events
+
+
+def test_declaration_pool_rebind_clear_unpooled_realloc_and_error_recovery():
+    events: list[str] = []
+
+    class _FakePool:
+        def __init__(self, idx: int, *, fail_once: bool = False):
+            self.idx = idx
+            self.unbacked: list[tuple[int, int]] = []
+            self.fail_once = fail_once
+
+        def __enter__(self):
+            events.append(f"enter:{self.idx}")
+            return self
+
+        def __exit__(self, *exc):
+            events.append(f"exit:{self.idx}")
+
+        def release_backing(self):
+            events.append(f"release:{self.idx}")
+            self.unbacked.append((self.idx, 64))
+
+        def retire(self, *, discard_unbacked=False):
+            events.append(f"retire:{self.idx}:{discard_unbacked}")
+            if self.fail_once:
+                self.fail_once = False
+                raise RuntimeError(f"retire failed on pool {self.idx}")
+            self.unbacked.clear()
+
+    # 1. Rebinding the same pool preserves prior pool_keys so flush still evicts earlier tensors.
+    ex: dict = {}
+    p0 = _FakePool(0)
+    examples.set_declaration_pool(ex, p0, exclude_prefixes=("keep.",))
+    t0 = examples.declaration_tensor(ex, "a.buf", (8,), torch.float32, "cpu")
+    examples.set_declaration_pool(ex, p0, exclude_prefixes=("keep.", "other."))
+    examples.flush_declaration_pool(ex)
+    t0_after = examples.declaration_tensor(ex, "a.buf", (8,), torch.float32, "cpu")
+    assert t0_after.data_ptr() != t0.data_ptr()
+
+    # 2. Switching to a different pool or clearing with pool=None retains prior pools for retirement,
+    #    and an unpooled reallocation clears the pooled storage_key tracking.
+    p1 = _FakePool(1)
+    examples.set_declaration_pool(ex, p1)
+    t1 = examples.declaration_tensor(ex, "grow.buf", (8,), torch.float32, "cpu")
+    examples.set_declaration_pool(ex, None)
+    # Reallocating grow.buf larger while unpooled replaces storage_key outside any pool.
+    t_unpooled = examples.declaration_tensor(ex, "grow.buf", (16,), torch.float32, "cpu")
+    assert t_unpooled.data_ptr() != t1.data_ptr()
+    examples.retire_declaration_pools(ex)
+    assert "retire:0:True" in events
+    assert "retire:1:True" in events
+    # Unpooled growth tensor must survive pool retirement; older smaller pooled view is evicted.
+    assert examples.declaration_tensor(ex, "grow.buf", (16,), torch.float32, "cpu").data_ptr() == t_unpooled.data_ptr()
+
+    # 3. retire_declaration_pools attempts all pools even when an earlier pool fails, preserves
+    #    only failed pools for retry, and attaches secondary errors via add_note.
+    ex2: dict = {}
+    pf0 = _FakePool(10, fail_once=True)
+    pok = _FakePool(11, fail_once=False)
+    pf2 = _FakePool(12, fail_once=True)
+    examples.set_declaration_pool(ex2, pf0)
+    examples.flush_declaration_pool(ex2, next_pool=pok)
+    examples.flush_declaration_pool(ex2, next_pool=pf2)
+    with pytest.raises(RuntimeError, match="retire failed on pool 10") as exc_info:
+        examples.retire_declaration_pools(ex2)
+    assert any("pool 12" in note for note in getattr(exc_info.value, "__notes__", ()))
+    assert "retire:11:True" in events
+    assert examples._POOL_STATE in ex2
+    assert ex2[examples._POOL_STATE].retired_pools == [pf0, pf2]
+
+    # Retrying succeeds and clears _POOL_STATE without re-retiring pool 11.
+    count_11_before = events.count("retire:11:True")
+    examples.retire_declaration_pools(ex2)
+    assert events.count("retire:11:True") == count_11_before
+    assert examples._POOL_STATE not in ex2
 
 
 def test_worker_device_bytes_override_and_tuning_growth_bytes_override(monkeypatch):
@@ -355,6 +459,21 @@ def test_session_auxiliary_streams_and_multi_stream_seeding(monkeypatch):
 
     with pytest.raises(TypeError, match="CUDA stream"):
         session.add_auxiliary_streams("not-a-stream")
+
+    class _SyncOnlyEvent:
+        def synchronize(self):
+            pass
+
+    class _BoolStreamHandle:
+        cuda_stream = True
+
+        def synchronize(self):
+            pass
+
+    with pytest.raises(TypeError, match="CUDA stream"):
+        session.add_auxiliary_streams(_SyncOnlyEvent())
+    with pytest.raises(TypeError, match="CUDA stream"):
+        session.add_auxiliary_streams(_BoolStreamHandle())
 
     session.add_auxiliary_streams((s1, s2, s1, None))
     assert capture._explicit_side_stream_handles(session) == (101, 202, 303)
