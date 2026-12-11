@@ -329,9 +329,17 @@ class HostRendezvous:
         if local.is_absolute():
             if snapshot.resolve() != local.resolve():
                 raise ValueError(f"local checkpoint directory differs from its declared source: {snapshot}")
-        elif snapshot.parent.name != "snapshots" or snapshot.name != checkpoint.revision:
-            raise ValueError("multi-host preparation sends peers a Hugging Face checkpoint from the hub cache, "
-                             f"not the directory {snapshot}")
+        else:
+            from ignition.registry import is_commit_sha
+
+            revision_matches = (
+                snapshot.name.lower() == checkpoint.revision.lower()
+                if is_commit_sha(checkpoint.revision)
+                else snapshot.name == checkpoint.revision
+            )
+            if snapshot.parent.name != "snapshots" or not revision_matches:
+                raise ValueError("multi-host preparation sends peers a Hugging Face checkpoint from the hub cache, "
+                                 f"not the directory {snapshot}")
         controls = [self.peers[rank].control for rank in range(1, self.world)]
         _watch_until_closed(controls, self.stopping, "a tensor-parallel peer disconnected before shutdown")
         from .checkpoint_source import RootSource, SourceServer, token
@@ -632,7 +640,8 @@ def knock(address, rank, world, *, identity, topology, timeout=600.0, report=Non
 
 def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, export_staging=None,
                core_cache=None, kernel_cache=None,
-               checkpoint_token_file="~/.config/flare/agent.token", identity=None):
+               checkpoint_token_file="~/.config/flare/agent.token", identity=None,
+               local_checkpoint=None):
     """Prepare one peer from owned checkpoint metadata and requested source ranges, report
     memory, and serve until coordinated drain.
 
@@ -662,9 +671,21 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         if not (isinstance(command, tuple) and command[0] == "checkpoint-source"):
             raise RuntimeError(f"rank zero sent {command!r} before its checkpoint")
         _, checkpoint = command
+        source_kwargs = dict(directory=export_staging, on_created=owned_sources.append, fabric=fabric)
+        if local_checkpoint is not None:
+            source_kwargs["hub_cache"] = hub_cache
+            source_kwargs["local_checkpoint"] = local_checkpoint
         source = RemoteSource(control, token(checkpoint_token_file), rank,
                               source_identity() if identity is None else identity, checkpoint,
-                              directory=export_staging, on_created=owned_sources.append, fabric=fabric)
+                              **source_kwargs)
+        if progress is not None and local_checkpoint is not None:
+            admitted = len(getattr(source, "local_files", {}))
+            total = getattr(source, "local_files_total", admitted)
+            if admitted == total:
+                progress(f"admitted {admitted}/{total} local checkpoint shards ({local_checkpoint})")
+            else:
+                progress(f"admitted {admitted}/{total} local checkpoint shards ({local_checkpoint}; "
+                         f"{total - admitted} via rank zero)")
         source_scope = source.activate()
         snapshot = source_scope.__enter__()
         assignment = receive_object(control)
@@ -711,12 +732,26 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             else:
                 model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD, progress=progress)
         source.finish(keep_transport=bool(assignment.get("exporting")))
-        model.memory_report["checkpoint_source"] = source.report()
+        report = source.report()
+        model.memory_report["checkpoint_source"] = report
         if progress is not None:
-            report = source.report()
-            progress(f"received {source.stats['payload_bytes'] / (1 << 30):.2f} GiB of checkpoint ranges "
-                     f"via {report['transport']} ({source.streams} streams, "
-                     f"{report['payload_seconds']:.2f}s, {report['payload_gbps']:.2f} Gbit/s)")
+            if report.get("local_checkpoint") is not None:
+                local_bytes = report.get("local_payload_bytes", 0)
+                local_seconds = report.get("local_payload_seconds", 0.0)
+                local_gbps = report.get("local_payload_gbps", 0.0)
+                admitted = report.get("local_files_admitted", 0)
+                total = report.get("local_files_total", admitted)
+                progress(
+                    f"loaded {local_bytes / (1 << 30):.2f} GiB from local checkpoint "
+                    f"({admitted}/{total} shards, {local_seconds:.2f}s, {local_gbps:.2f} Gbit/s) "
+                    f"and received {source.stats['payload_bytes'] / (1 << 30):.2f} GiB via "
+                    f"{report['transport']} ({source.streams} streams, "
+                    f"{report['payload_seconds']:.2f}s, {report['payload_gbps']:.2f} Gbit/s)"
+                )
+            else:
+                progress(f"received {source.stats['payload_bytes'] / (1 << 30):.2f} GiB of checkpoint ranges "
+                         f"via {report['transport']} ({source.streams} streams, "
+                         f"{report['payload_seconds']:.2f}s, {report['payload_gbps']:.2f} Gbit/s)")
         if getattr(config, "retain_graphs", False):
             model.export_manifest()
         else:

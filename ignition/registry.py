@@ -62,6 +62,25 @@ def active_prog(prog: str):
         _ACTIVE_PROG.reset(token)
 
 
+def revision_snapshots(snapshots_dir: Path, revision: str) -> list[Path]:
+    """Return the exact revision path and matching ASCII-hex snapshot variants."""
+    exact = snapshots_dir / revision
+    candidates = [exact]
+    if is_commit_sha(revision):
+        lower = revision.lower()
+        if lower != revision:
+            candidates.append(snapshots_dir / lower)
+        if snapshots_dir.is_dir():
+            try:
+                for entry in sorted(snapshots_dir.iterdir()):
+                    if (entry.name not in (revision, lower) and is_commit_sha(entry.name)
+                            and entry.name.lower() == lower):
+                        candidates.append(entry)
+            except OSError:
+                pass
+    return candidates
+
+
 def snapshot_directory(hub_cache: Path, checkpoint: Checkpoint) -> Path:
     """Resolve a checkpoint's local source or pinned hub-cache directory."""
     if Path(checkpoint.repository).is_absolute():
@@ -69,13 +88,16 @@ def snapshot_directory(hub_cache: Path, checkpoint: Checkpoint) -> Path:
     hub_cache = Path(hub_cache)
     name = f"models--{checkpoint.repository.replace('/', '--')}"
     exact = hub_cache / name / "snapshots" / checkpoint.revision
-    if _snapshot_cached(exact, checkpoint.overlay) or not hub_cache.is_dir():
+    if not hub_cache.is_dir():
         return exact
+    for snapshot in revision_snapshots(hub_cache / name / "snapshots", checkpoint.revision):
+        if _snapshot_cached(snapshot, checkpoint.overlay):
+            return snapshot
     for repository in sorted(hub_cache.iterdir()):
         if repository.name != name and repository.name.casefold() == name.casefold():
-            snapshot = repository / "snapshots" / checkpoint.revision
-            if _snapshot_cached(snapshot, checkpoint.overlay):
-                return snapshot
+            for snapshot in revision_snapshots(repository / "snapshots", checkpoint.revision):
+                if _snapshot_cached(snapshot, checkpoint.overlay):
+                    return snapshot
     return exact
 
 
@@ -416,7 +438,8 @@ def _resolve_replacement(recipe: Recipe, qualified: Checkpoint, metadata: Path, 
     return inspected
 
 
-def _is_commit_sha(revision: str | None) -> bool:
+def is_commit_sha(revision: str | None) -> bool:
+    """Return whether `revision` is a pinned 40-hex Hub commit SHA."""
     return (
         isinstance(revision, str)
         and len(revision) == 40
@@ -430,12 +453,12 @@ def _snapshot_commit(downloaded: Path, filename: str) -> str | None:
     if depth < 0 or depth >= len(downloaded.parents):
         return None
     candidate = downloaded.parents[depth].name
-    return candidate if _is_commit_sha(candidate) else None
+    return candidate if is_commit_sha(candidate) else None
 
 
 def _pin_hub_revision(revision: str | None, downloaded: Path, filename: str) -> str | None:
     """Pin an unset or mutable Hub revision to the resolved 40-hex snapshot commit SHA."""
-    if _is_commit_sha(revision):
+    if is_commit_sha(revision):
         return revision
     return _snapshot_commit(downloaded, filename) or revision
 
@@ -516,7 +539,7 @@ def _hub_overlay_metadata(
             else:
                 before = rev_box[0]
                 rev_box[0] = _pin_hub_revision(before, manifest_path, overlay.manifest)
-                if not _is_commit_sha(before) and _is_commit_sha(rev_box[0]):
+                if not is_commit_sha(before) and is_commit_sha(rev_box[0]):
                     for key in [name for name, value in parsed_by_name.items() if value is None]:
                         del parsed_by_name[key]
                 try:
@@ -679,7 +702,7 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
         else:
             before = active_revision[0]
             active_revision[0] = _pin_hub_revision(before, config_path, "config.json")
-            if not _is_commit_sha(before) and _is_commit_sha(active_revision[0]):
+            if not is_commit_sha(before) and is_commit_sha(active_revision[0]):
                 for key in [name for name, value in manifest_cache.items() if value is None]:
                     del manifest_cache[key]
             try:
@@ -712,7 +735,7 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
                 else:
                     # The hub cache stores each file under its commit hash.
                     snapshot_revision = config_path.parent.name
-                    hub_revision = snapshot_revision if _is_commit_sha(snapshot_revision) else active_revision[0]
+                    hub_revision = snapshot_revision if is_commit_sha(snapshot_revision) else active_revision[0]
                     replacement = _resolve_replacement(
                         recipe, qualified, config_path.parent, repository, snapshot_revision,
                         _stored_bytes(
@@ -726,7 +749,7 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
     matched_overlay = qualified.overlay
     depth = len(PurePosixPath(matched_overlay.assets_subdir).parts) if matched_overlay.assets_subdir else 0
     snapshot_root = config_path.parents[depth]
-    hub_revision = snapshot_root.name if _is_commit_sha(snapshot_root.name) else active_revision[0]
+    hub_revision = snapshot_root.name if is_commit_sha(snapshot_root.name) else active_revision[0]
     hub_prefix = f"{matched_overlay.assets_subdir}/" if matched_overlay.assets_subdir else ""
     stored = (
         _stored_bytes(

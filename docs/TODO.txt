@@ -309,6 +309,15 @@
     `helios/src/server/runtime.rs`. Close when verified end-to-end on a
     multi-host RoCE cluster.
 
+[ ] Qualify `ignition join --local-checkpoint [require|prefer]` on multi-host
+    GPU hardware against an equivalent base export, recording per-rank weight
+    load time, local and wire bytes, and peak shared memory (including a
+    mixed-shard `prefer` run with both local and remote shards) and serving
+    the exported core with `flare run` to verify output correctness. Close
+    when the multi-host qualification run passes and its measurements are
+    recorded alongside the maintainer decision on pinned-revision payload
+    trust (issue #126).
+
 [ ] Implement serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
     `AUDIO_PCM_F32`. Close each modality when implemented, covered by
     scheduler/API and lifecycle tests, and the corresponding `designed, not
