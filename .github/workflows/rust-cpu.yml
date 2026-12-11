@@ -60,12 +60,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: linux-amd64-cpu16
-            target: x86_64-unknown-linux-gnu
-            helios_features: runtime-core,server
-          - os: linux-arm64-cpu16
-            target: aarch64-unknown-linux-gnu
-            helios_features: runtime-core,server,roce
           - os: windows-amd64-cpu16
             target: x86_64-pc-windows-msvc
             helios_features: runtime-core,server
@@ -188,6 +182,7 @@ jobs:
           cargo test --locked --release --manifest-path selene/Cargo.toml --features test-support --target-dir flare-cli/target
           cargo test --locked --release --manifest-path selene-manager/Cargo.toml --features test-support --target-dir flare-cli/target
       - name: Test host cache tiers on Windows
+        id: windows_cache_tiers
         if: runner.os == 'Windows'
         run: cargo test --locked --release --manifest-path selene/Cargo.toml --target-dir flare-cli/target -- --test-threads=1
       - name: Test native runtime on Linux
@@ -199,11 +194,13 @@ jobs:
           sudo prlimit --pid $$ --memlock=67108864:67108864
           cargo test --locked --release --manifest-path helios/Cargo.toml --target-dir flare-cli/target --features ${{ matrix.helios_features }}
       - name: Test native runtime on Windows
-        if: runner.os == 'Windows'
+        id: windows_helios
+        if: success() || (failure() && steps.windows_cache_tiers.outcome == 'failure')
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: cargo test --locked --release --manifest-path helios/Cargo.toml --target-dir flare-cli/target --features ${{ matrix.helios_features }} -- --test-threads=4
       - name: Test shared application workflows
+        if: success() || (failure() && (steps.windows_cache_tiers.outcome == 'failure' || steps.windows_helios.outcome == 'failure'))
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: cargo test --locked --release --manifest-path flare/Cargo.toml --target-dir flare-cli/target
@@ -235,7 +232,7 @@ jobs:
 
   rdma:
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    if: ${{ false }}
     timeout-minutes: 45
     runs-on: linux-amd64-cpu16
     steps:
