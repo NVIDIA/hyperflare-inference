@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use llguidance::api::{GrammarWithLexer, ParserLimits, TopLevelGrammar};
 use llguidance::toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
@@ -17,8 +18,15 @@ use tokenizers::Tokenizer;
 
 use crate::{AdmissionError, Error, Failure, Result};
 
+mod forced_span;
 #[cfg(feature = "server")]
 pub(crate) mod strict;
+
+pub use forced_span::{
+    DivergenceReason, ForcedSpanOutcome, ForcedSpanProposal, GrammarCheckpoint, SamplingInvariance,
+};
+
+static NEXT_GRAMMAR_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_GRAMMAR_BYTES: usize = 262_144;
 const MAX_SCHEMA_NODES: usize = 8_192;
@@ -600,6 +608,7 @@ impl GrammarCompiler {
             ));
         }
         let mut request = RequestGrammar {
+            owner_id: NEXT_GRAMMAR_OWNER_ID.fetch_add(1, Ordering::Relaxed),
             matcher,
             mask: vec![0; self.model_vocab.div_ceil(32)],
             tokenizer_vocab: self.tokenizer_vocab,
@@ -666,6 +675,7 @@ impl TextGrammar {
 /// Per-generation parser. Advance once per sampled completion before uploading
 /// the following mask; prompt tokens and consumed pending tokens do not advance it.
 pub struct RequestGrammar {
+    owner_id: u64,
     matcher: Matcher,
     mask: Vec<i32>,
     tokenizer_vocab: usize,
@@ -704,6 +714,49 @@ impl RequestGrammar {
     /// True after a permitted EOS token was consumed, not merely at a valid prefix.
     pub fn is_stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Extracts a non-mutating deterministic forced-span speculative proposal from the current
+    /// parser state under `sampling`.
+    pub fn forced_span_proposal(
+        &self,
+        max_tokens: usize,
+        sampling: SamplingInvariance,
+    ) -> Result<Option<ForcedSpanProposal>> {
+        forced_span::extract_forced_span_proposal(self, max_tokens, sampling)
+    }
+
+    /// Verifies an autoregressively exact burst of emitted target tokens against this grammar,
+    /// advancing strictly through the accepted prefix and syncing the mask on exit.
+    pub fn verify_autoregressive_burst(
+        &mut self,
+        emitted: &[u32],
+        sampling: SamplingInvariance,
+    ) -> Result<ForcedSpanOutcome> {
+        forced_span::verify_autoregressive_burst(self, emitted, sampling)
+    }
+
+    /// Verifies a parallel-scored burst conditioned on `proposed` against this grammar, stopping
+    /// at the first mismatch with `proposed` so no token conditioned on a rejected prefix is
+    /// accepted.
+    pub fn verify_proposed_prefix_burst(
+        &mut self,
+        proposed: &[u32],
+        target_tokens: &[u32],
+        sampling: SamplingInvariance,
+    ) -> Result<ForcedSpanOutcome> {
+        forced_span::verify_proposed_prefix_burst(self, proposed, target_tokens, sampling)
+    }
+
+    /// Captures an owner-bound rollback snapshot of the parser and cached mask state.
+    pub fn checkpoint(&self) -> GrammarCheckpoint {
+        forced_span::checkpoint_grammar(self)
+    }
+
+    /// Restores the parser and cached mask state from a prior [`GrammarCheckpoint`] created by
+    /// this same `RequestGrammar` instance.
+    pub fn restore(&mut self, checkpoint: GrammarCheckpoint) -> Result<()> {
+        forced_span::restore_grammar(self, checkpoint)
     }
 
     /// Recomputes the vocabulary mask when `try_advance_unmasked` deferred it.

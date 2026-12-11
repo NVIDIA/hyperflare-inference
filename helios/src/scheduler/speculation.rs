@@ -181,6 +181,123 @@ pub(super) fn observed_prefixes(offered: usize, accepted: usize, rejected: bool,
     (0..observed).map(move |depth| (depth, survival.map_or(f64::from(depth < accepted), |p| f64::from(p[depth]))))
 }
 
+/// Initial acceptance prior for deterministic forced-span syntax tokens (high prior reflecting
+/// constrained literal runs, with low initial weight `2.0` so realized observations dominate).
+const FORCED_SPAN_ACCEPTANCE_PRIOR: f64 = 0.95;
+/// Upper-confidence-bound floor below which repeated forced-span divergence throttles extra
+/// tokens to zero until context aging restores exploration.
+const FORCED_SPAN_BACKOFF_FLOOR: f64 = 0.25;
+
+/// Scheduler-level observability counters for grammar forced-span speculative rounds.
+///
+/// `disarms` counts explicit clears, cancellations, parks, and grammar-mode toggles that cleared
+/// an armed width before execution; normal post-completion disarming is not counted as a disarm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForcedSpanMetrics {
+    pub proposals_armed: u64,
+    pub rounds_scheduled: u64,
+    pub tokens_offered: u64,
+    pub tokens_accepted: u64,
+    pub divergence_rollbacks: u64,
+    pub disarms: u64,
+}
+
+/// Request-local forced-span speculative width controller with Bayesian acceptance tracking
+/// and exponential divergence backoff.
+#[derive(Clone, Debug)]
+pub(super) struct ForcedSpanTracker {
+    /// Armed speculative verify width (`0` when disarmed; `>= 2` when armed).
+    armed_verify_width: usize,
+    /// Running acceptance estimate for forced-span rounds on this request.
+    acceptance: PrefixEstimate,
+    /// Consecutive diverged forced-span rounds; resets to zero after any non-diverged round.
+    consecutive_divergences: u32,
+}
+
+impl ForcedSpanTracker {
+    pub fn new() -> Self {
+        Self {
+            armed_verify_width: 0,
+            acceptance: PrefixEstimate::new(FORCED_SPAN_ACCEPTANCE_PRIOR, 0),
+            consecutive_divergences: 0,
+        }
+    }
+
+    /// Arms a forced-span verify width (`<= 1` disarms to `0`).
+    /// Returns true when the tracker transitions into an armed state (`>= 2`).
+    pub fn arm(&mut self, exact_verify_width: usize) -> bool {
+        if exact_verify_width <= 1 {
+            self.armed_verify_width = 0;
+            false
+        } else {
+            self.armed_verify_width = exact_verify_width;
+            true
+        }
+    }
+
+    /// Clears any armed width. Returns true if a previously armed width was cleared.
+    pub fn disarm(&mut self) -> bool {
+        let was_armed = self.armed_verify_width > 1;
+        self.armed_verify_width = 0;
+        was_armed
+    }
+
+    pub fn armed_width(&self) -> usize {
+        self.armed_verify_width
+    }
+
+    pub fn consecutive_divergences(&self) -> u32 {
+        self.consecutive_divergences
+    }
+
+    /// Resolves the effective per-lane speculative width for a request.
+    ///
+    /// Unconstrained requests receive `width` unchanged. Grammar-constrained requests receive
+    /// `1` when disarmed, and up to `min(width, armed_verify_width)` throttled by divergence
+    /// backoff when armed.
+    pub fn effective_width(
+        &self,
+        width: usize,
+        grammar_constrained: bool,
+        generated: u32,
+    ) -> usize {
+        if !grammar_constrained {
+            return width;
+        }
+        if self.armed_verify_width <= 1 || width <= 1 {
+            return width.min(1);
+        }
+        let extra = self.armed_verify_width - 1;
+        let throttled = if self.consecutive_divergences == 0 {
+            extra
+        } else if self.acceptance.upper(generated) < FORCED_SPAN_BACKOFF_FLOOR {
+            0
+        } else {
+            extra >> self.consecutive_divergences.min(8)
+        };
+        width.min(1 + throttled)
+    }
+
+    /// Records the realized outcome of a completed forced-span speculative round.
+    pub fn observe_outcome(
+        &mut self,
+        generated: u32,
+        offered: usize,
+        accepted: usize,
+        diverged: bool,
+    ) {
+        if offered > 0 {
+            let ratio = (accepted.min(offered) as f64 / offered as f64).clamp(0.0, 1.0);
+            self.acceptance.observe(ratio, generated);
+        }
+        if diverged {
+            self.consecutive_divergences = self.consecutive_divergences.saturating_add(1);
+        } else {
+            self.consecutive_divergences = 0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,5 +407,58 @@ fn acceptance_profiles_follow_core_capacity() {
         profile.observe(0, capacity - 1, capacity - 1, false, None);
         assert_eq!(profile.rounds(), u64::from(capacity > 1));
         assert!(profile.prefix_probability(capacity - 1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod forced_span_tracker_tests {
+    use super::*;
+
+    #[test]
+    fn disarmed_tracker_preserves_existing_width_rules() {
+        let tracker = ForcedSpanTracker::new();
+        assert_eq!(tracker.armed_width(), 0);
+        assert_eq!(tracker.effective_width(8, false, 0), 8);
+        assert_eq!(tracker.effective_width(8, true, 0), 1);
+        assert_eq!(tracker.effective_width(1, true, 0), 1);
+    }
+
+    #[test]
+    fn armed_tracker_widens_grammar_lane_and_backs_off_on_divergence() {
+        let mut tracker = ForcedSpanTracker::new();
+        assert!(tracker.arm(5));
+        assert_eq!(tracker.effective_width(8, true, 0), 5);
+        assert_eq!(tracker.effective_width(4, true, 0), 4);
+
+        // First divergence halves extra tokens (4 -> 2 -> width 3).
+        tracker.disarm();
+        tracker.observe_outcome(4, 4, 2, true);
+        assert_eq!(tracker.armed_width(), 0);
+        assert_eq!(tracker.effective_width(8, true, 4), 1);
+
+        assert!(tracker.arm(5));
+        assert_eq!(tracker.effective_width(8, true, 4), 3);
+
+        // Second consecutive divergence halves again (4 -> 1 -> width 2).
+        tracker.disarm();
+        tracker.observe_outcome(6, 2, 0, true);
+        assert!(tracker.arm(5));
+        assert_eq!(tracker.effective_width(8, true, 6), 2);
+
+        // Clean non-diverged round resets divergence backoff (including zero-offer rounds).
+        tracker.disarm();
+        tracker.observe_outcome(8, 0, 0, false);
+        assert_eq!(tracker.consecutive_divergences(), 0);
+        assert!(tracker.arm(5));
+        assert_eq!(tracker.effective_width(8, true, 8), 5);
+    }
+
+    #[test]
+    fn arming_width_one_or_zero_disarms_cleanly() {
+        let mut tracker = ForcedSpanTracker::new();
+        assert!(tracker.arm(4));
+        assert!(!tracker.arm(1));
+        assert_eq!(tracker.armed_width(), 0);
+        assert!(!tracker.disarm());
     }
 }
