@@ -218,7 +218,10 @@ and adaptive GPU ragged checks cohort prefixes under three orderings (total
 value, pending-token delivery value, value per target row) priced with their
 causal allocation. `prune_padding` discards physically dominated shapes for the
 same kind, cohort, prefill row, and logical prefixes (plus `D` for speculative
-and prompt work for mixed), keeping dominated candidates only in the tail for
+and prompt work for mixed), as well as strictly wider padded GPU-allocated
+ragged speculative batches when a strictly tighter batch fits the active cohort
+with identical `(W, D)` and `packed_token_capacity >= min(lane_ceilings_sum,
+larger.packed_token_capacity)`, keeping dominated candidates only in the tail for
 timing refresh.
 
 Prefill planning predicts checkpoint-cut work without quoting storage (estimate
