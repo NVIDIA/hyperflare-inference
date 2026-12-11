@@ -539,9 +539,11 @@ pub(super) fn render_with_prefix(
                 frontend,
                 &rendered.prompt,
                 &rendered.special_ranges[matched..],
-                cut_byte,
-                cut_tok,
-                prefix_images,
+                DeepseekSegmentPrefix {
+                    start_byte: cut_byte,
+                    token_base: cut_tok,
+                    initial_images: prefix_images,
+                },
                 image_sources.len(),
                 build_prefix.then_some(&mut special_cuts),
             )?;
@@ -621,9 +623,7 @@ pub(super) fn render_with_prefix(
         frontend,
         &rendered.prompt,
         &rendered.special_ranges,
-        0,
-        0,
-        0,
+        DeepseekSegmentPrefix::default(),
         image_sources.len(),
         build_prefix.then_some(&mut special_cuts),
     )?;
@@ -662,21 +662,25 @@ pub(super) fn render_with_prefix(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy, Default)]
+struct DeepseekSegmentPrefix {
+    start_byte: usize,
+    token_base: usize,
+    initial_images: usize,
+}
+
 fn encode_deepseek_segment(
     frontend: &Frontend,
     prompt: &str,
     special_ranges: &[std::ops::Range<usize>],
-    start_byte: usize,
-    token_base: usize,
-    initial_images: usize,
+    prefix: DeepseekSegmentPrefix,
     expected_images: usize,
     mut special_cuts: Option<&mut Vec<(usize, usize, usize, bool)>>,
 ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
     let mut special_ids = Vec::with_capacity(special_ranges.len());
     let mut ordinary_spans = Vec::new();
-    let mut start = start_byte;
-    let mut image_count = initial_images;
+    let mut start = prefix.start_byte;
+    let mut image_count = prefix.initial_images;
     let added = frontend.tokenizer.get_added_vocabulary().get_vocab();
     for range in special_ranges {
         if start < range.start {
@@ -711,7 +715,7 @@ fn encode_deepseek_segment(
     let mut token_ids = Vec::with_capacity(total);
     let mut offsets = Vec::with_capacity(total);
     let mut span_idx = 0usize;
-    let mut pos = start_byte;
+    let mut pos = prefix.start_byte;
     for (range, (id, is_image)) in special_ranges.iter().zip(special_ids) {
         if pos < range.start {
             let (ref part_ids, ref part_offsets) = encoded[span_idx];
@@ -719,14 +723,19 @@ fn encode_deepseek_segment(
             offsets.extend(
                 part_offsets
                     .iter()
-                    .map(|&(a, b)| (pos + a - start_byte, pos + b - start_byte)),
+                    .map(|&(a, b)| (pos + a - prefix.start_byte, pos + b - prefix.start_byte)),
             );
             span_idx += 1;
         }
         token_ids.push(id);
-        offsets.push((range.start - start_byte, range.end - start_byte));
+        offsets.push((range.start - prefix.start_byte, range.end - prefix.start_byte));
         if let Some(cuts) = special_cuts.as_deref_mut() {
-            cuts.push((range.start, range.end, token_base + token_ids.len(), is_image));
+            cuts.push((
+                range.start,
+                range.end,
+                prefix.token_base + token_ids.len(),
+                is_image,
+            ));
         }
         pos = range.end;
     }
@@ -736,7 +745,7 @@ fn encode_deepseek_segment(
         offsets.extend(
             part_offsets
                 .iter()
-                .map(|&(a, b)| (pos + a - start_byte, pos + b - start_byte)),
+                .map(|&(a, b)| (pos + a - prefix.start_byte, pos + b - prefix.start_byte)),
         );
     }
     Ok((token_ids, offsets))

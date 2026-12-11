@@ -653,36 +653,37 @@ impl RequestScheduler {
                 }
             }
             // Reject padded GPU-allocated ragged speculative batch capacities when a strictly
-            // tighter prepared batch fits the active cohort with at least as much usable target
-            // token capacity (even when ragged token grids differ across batch buckets).
-            for (index, candidate) in candidates.iter().enumerate() {
-                if dominated[index]
-                    || candidate.kind != GraphKind::Speculative
-                    || candidate.packed_token_capacity == 0
-                    || !self.gpu_prefix_allocation(
-                        candidate.batch,
-                        candidate.draft_tokens,
-                        candidate.capacity,
-                        candidate.packed_token_capacity,
-                    )
-                {
-                    continue;
-                }
+            // tighter surviving prepared batch covers the candidate's active cohort with at least
+            // as much usable target token capacity (even when ragged token grids differ across
+            // batch buckets). Process in ascending batch order so a dominated intermediate batch
+            // can never prune a wider cohort that no surviving tighter batch covers.
+            let mut ragged_order: Vec<usize> = (0..candidates.len())
+                .filter(|&index| {
+                    !dominated[index]
+                        && candidates[index].kind == GraphKind::Speculative
+                        && candidates[index].packed_token_capacity != 0
+                        && self.gpu_prefix_allocation(
+                            candidates[index].batch,
+                            candidates[index].draft_tokens,
+                            candidates[index].capacity,
+                            candidates[index].packed_token_capacity,
+                        )
+                })
+                .collect();
+            ragged_order.sort_unstable_by_key(|&index| candidates[index].batch);
+            for &index in &ragged_order {
+                let candidate = &candidates[index];
                 let lanes = candidate.mask.count_ones() as usize;
                 let needed = length(index).iter().sum::<usize>().min(candidate.packed_token_capacity);
-                dominated[index] = candidates.iter().any(|other| {
-                    other.kind == GraphKind::Speculative
+                dominated[index] = ragged_order.iter().any(|&other_idx| {
+                    let other = &candidates[other_idx];
+                    !dominated[other_idx]
                         && other.batch >= lanes
                         && other.batch < candidate.batch
                         && other.capacity == candidate.capacity
                         && other.draft_tokens == candidate.draft_tokens
                         && other.packed_token_capacity >= needed
-                        && self.gpu_prefix_allocation(
-                            other.batch,
-                            other.draft_tokens,
-                            other.capacity,
-                            other.packed_token_capacity,
-                        )
+                        && (other.mask & candidate.mask) == candidate.mask
                 });
             }
             dominated

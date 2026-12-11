@@ -207,6 +207,94 @@ fn wider_speculative_batch_is_retained_when_tighter_batch_lacks_token_capacity()
 }
 
 #[test]
+fn prune_padding_gpu_ragged_requires_surviving_witness_covering_cohort() {
+    let mut s = engine(8, true);
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+    s.capabilities.speculative_allocations = vec![
+        (2, 7, 8, 12, crate::execution::PrefixAllocation::Gpu),
+        (4, 7, 8, 12, crate::execution::PrefixAllocation::Gpu),
+        (8, 7, 8, 12, crate::execution::PrefixAllocation::Gpu),
+    ];
+    for &(b, ns) in &[(2usize, 6_500_000u64), (4, 5 * MS), (8, 6 * MS)] {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 7,
+            draft_tokens: 7,
+            packed_token_capacity: 12,
+            name: format!("packed-speculative{b}x8-drafts7-tokens12"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: 8,
+            prefill_capacity: 0,
+            estimated_duration_ns: ns,
+            input_bindings: vec![],
+            output_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.enable_speculation(&[1, 8]).unwrap();
+
+    let handles = (0..4).map(|id| add(&mut s, id, 64, 4096)).collect::<Vec<_>>();
+    ready(&mut s, &handles);
+    let m01 = (1u64 << handles[0].slot) | (1u64 << handles[1].slot);
+    let m012 = m01 | (1u64 << handles[2].slot);
+    let m0123 = m012 | (1u64 << handles[3].slot);
+    let m2 = 1u64 << handles[2].slot;
+
+    let make = |batch, mask| Candidate {
+        kind: GraphKind::Speculative,
+        batch,
+        capacity: 8,
+        prefill_capacity: 0,
+        draft_tokens: 7,
+        packed_token_capacity: 12,
+        prefill_slot: None,
+        mask,
+        host_lengths: None,
+        work: 0,
+        duration_ns: 6 * MS,
+        feedback: false,
+        cold_seed_prefill: false,
+        rate: ValueRate::new(6 * MS, 10.0, 0.0),
+    };
+
+    // Dead-witness chain S2 -> S4 -> S8: S4 is dominated by S2 on {0,1} and must not prune S8 on
+    // {0,1,2} because no surviving tighter batch covers {0,1,2}.
+    let mut chain = vec![make(2, m01), make(4, m01), make(8, m012)];
+    let count = s.prune_padding(&mut chain);
+    let retained = &chain[..count];
+    assert!(retained.iter().any(|c| c.batch == 2 && c.mask == m01));
+    assert!(!retained.iter().any(|c| c.batch == 4), "S4 must be pruned by S2");
+    assert!(
+        retained.iter().any(|c| c.batch == 8 && c.mask == m012),
+        "S8 must survive when only already-dominated S4 has batch >= 3"
+    );
+
+    // Disjoint masks: a tighter batch on {2} must not prune a wider batch on {0,1}.
+    let mut disjoint = vec![make(4, m2), make(8, m01)];
+    let count = s.prune_padding(&mut disjoint);
+    let retained = &disjoint[..count];
+    assert!(retained.iter().any(|c| c.batch == 4 && c.mask == m2));
+    assert!(
+        retained.iter().any(|c| c.batch == 8 && c.mask == m01),
+        "disjoint tighter batch must not prune wider cohort"
+    );
+
+    // Superset cohort: a surviving tighter batch covering {0,1,2,3} still prunes B=8 on {0,1,2}.
+    let mut superset = vec![make(4, m0123), make(8, m012)];
+    let count = s.prune_padding(&mut superset);
+    let retained = &superset[..count];
+    assert!(retained.iter().any(|c| c.batch == 4 && c.mask == m0123));
+    assert!(
+        !retained.iter().any(|c| c.batch == 8 && c.mask == m012),
+        "surviving tighter batch covering candidate mask must prune wider padded batch"
+    );
+}
+
+#[test]
 fn prefill_keeps_candidate_without_resized_duration() {
     let mut s = engine(1, false);
     s.prefill_graphs(&[128, 256, 512]).unwrap();
