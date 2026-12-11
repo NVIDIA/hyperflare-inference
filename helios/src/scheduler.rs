@@ -5001,6 +5001,7 @@ mod tail_balance_tests {
             estimated_duration_ns: ns,
             input_bindings: Vec::new(),
             tuned_bindings: Vec::new(),
+            output_bindings: Vec::new(),
         };
         let mut graphs = vec![
             mk_graph("init_b1".into(), GraphKind::Init, 1, 100_000),
@@ -5415,6 +5416,7 @@ mod tail_balance_tests {
             epochs: vec![sched.request(req_a).unwrap().epoch],
             checkpoint_plans: Vec::new(),
             estimated_duration_ns: 1_000_000,
+            rate: ValueRate::new(1_000_000, 0.0, 0.0),
             selection_value_rate: 0.0,
             selection_log_scale: 0.0,
             origin: PlanOrigin::Ordinary,
@@ -5443,6 +5445,7 @@ mod tail_balance_tests {
             epochs: vec![sched.request(req_b).unwrap().epoch],
             checkpoint_plans: Vec::new(),
             estimated_duration_ns: 500_000,
+            rate: ValueRate::new(500_000, 0.0, 0.0),
             selection_value_rate: 0.0,
             selection_log_scale: 0.0,
             origin: PlanOrigin::Ordinary,
@@ -5474,6 +5477,7 @@ mod tail_balance_tests {
             epochs: vec![sched.request(req_a).unwrap().epoch],
             checkpoint_plans: Vec::new(),
             estimated_duration_ns: 500_000,
+            rate: ValueRate::new(500_000, 0.0, 0.0),
             selection_value_rate: 0.0,
             selection_log_scale: 0.0,
             origin: PlanOrigin::Ordinary,
@@ -5510,6 +5514,7 @@ mod tail_balance_tests {
                     estimated_duration_ns: 0,
                     input_bindings: vec![],
                     tuned_bindings: vec![],
+                    output_bindings: Vec::new(),
                 })
                 .chain([
                     GraphDescriptor {
@@ -5526,6 +5531,7 @@ mod tail_balance_tests {
                         estimated_duration_ns: 0,
                         input_bindings: vec![],
                         tuned_bindings: vec![],
+                        output_bindings: Vec::new(),
                     },
                     GraphDescriptor {
                         name: "decode".into(),
@@ -5541,6 +5547,7 @@ mod tail_balance_tests {
                         estimated_duration_ns: 0,
                         input_bindings: vec![],
                         tuned_bindings: vec![],
+                        output_bindings: Vec::new(),
                     },
                 ])
                 .collect::<Vec<_>>(),

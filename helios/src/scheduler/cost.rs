@@ -1060,7 +1060,7 @@ impl ActionCosts {
         self.entries.len()
     }
 
-    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+    #[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
     pub fn cost_revision(&self) -> u64 {
         self.revision
     }
@@ -2527,6 +2527,7 @@ mod tests {
             estimated_duration_ns: 0,
             input_bindings: vec![],
             tuned_bindings: vec![],
+            output_bindings: Vec::new(),
         };
         let prefill_graph = |name: &str, tokens| GraphDescriptor {
             name: name.into(),
@@ -2542,6 +2543,7 @@ mod tests {
             estimated_duration_ns: 0,
             input_bindings: vec![],
             tuned_bindings: vec![],
+            output_bindings: Vec::new(),
         };
         let graphs = vec![
             spec_graph("s_w2", 1, 2),
@@ -2643,6 +2645,7 @@ mod tests {
             estimated_duration_ns: 0,
             input_bindings: vec![],
             tuned_bindings: vec![],
+            output_bindings: Vec::new(),
         };
         let graphs = vec![make("w2", 1, 2), make("w4", 3, 4)];
         let step = |drafts, width, pos| ScheduledStep {
@@ -2716,6 +2719,7 @@ mod tests {
             estimated_duration_ns: 0,
             input_bindings: vec![],
             tuned_bindings: vec![],
+            output_bindings: Vec::new(),
         };
         let graphs = vec![make("w2", 1, 2), make("w6", 5, 6)];
         let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();

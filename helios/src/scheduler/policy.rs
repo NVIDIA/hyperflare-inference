@@ -4057,6 +4057,7 @@ impl RequestScheduler {
                 log_scale,
                 PlanOrigin::Discovery,
                 defer_empty_queue_check,
+                None,
             );
         }
         // An overdue first token outranks cost refresh and acceptance probes, not discovery.
@@ -4081,6 +4082,7 @@ impl RequestScheduler {
             if let Some((_, forced)) = forced[..count].iter()
                 .filter_map(|c| progress(c).map(|work| (work, c)))
                 .max_by(|(x, a), (y, b)| x.cmp(y).then_with(|| compare(a, b))) {
+                let max_prefill_capacity = (self.policy.ttft_max_chunk > 0).then_some(chunk);
                 return self.available_plan_inner(
                     *forced,
                     values,
@@ -4088,6 +4090,7 @@ impl RequestScheduler {
                     log_scale,
                     PlanOrigin::Ordinary,
                     defer_empty_queue_check,
+                    max_prefill_capacity,
                 );
             }
         }
@@ -4196,6 +4199,7 @@ impl RequestScheduler {
                     log_scale,
                     PlanOrigin::RefreshStart(target),
                     defer_empty_queue_check,
+                    None,
                 );
             }
         }
@@ -4208,6 +4212,7 @@ impl RequestScheduler {
                     log_scale,
                     PlanOrigin::AcceptanceStart(ordinary.duration_ns),
                     defer_empty_queue_check,
+                    None,
                 );
             }
         }
@@ -4218,6 +4223,7 @@ impl RequestScheduler {
             log_scale,
             PlanOrigin::Ordinary,
             defer_empty_queue_check,
+            None,
         )
     }
 
@@ -4370,7 +4376,7 @@ impl RequestScheduler {
         log_scale: f64,
         origin: PlanOrigin,
     ) -> Option<ScheduledPlan> {
-        self.available_plan_inner(candidate, values, age_price, log_scale, origin, false)
+        self.available_plan_inner(candidate, values, age_price, log_scale, origin, false, None)
     }
 
     fn available_plan_inner(
@@ -4381,6 +4387,7 @@ impl RequestScheduler {
         log_scale: f64,
         mut origin: PlanOrigin,
         defer_empty_queue_check: bool,
+        max_prefill_capacity: Option<usize>,
     ) -> Option<ScheduledPlan> {
         if ((candidate.kind.is_prefill() && candidate.batch == 1)
             || candidate.prefill_slot.is_some())
@@ -4402,9 +4409,14 @@ impl RequestScheduler {
                             request, cut, age_price,
                         )));
             if actual_work != work || kind_changed {
-                if let Some(resized) =
-                    self.resize_prefill(candidate, request, cut, values, age_price)
-                {
+                if let Some(resized) = self.resize_prefill(
+                    candidate,
+                    request,
+                    cut,
+                    values,
+                    age_price,
+                    max_prefill_capacity,
+                ) {
                     candidate = resized;
                     origin = if candidate.duration_ns == 0 {
                         PlanOrigin::Discovery
@@ -4574,13 +4586,20 @@ impl RequestScheduler {
         cut: Option<usize>,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
+        max_prefill_capacity: Option<usize>,
     ) -> Option<Candidate> {
         let mixed = candidate.kind == GraphKind::Mixed;
         let (kind, capacity, prefill, work) = if mixed {
             let catalog = self.mixed_catalog.iter()
                 .filter(|&&(batch, width, _)| batch == candidate.batch && width == candidate.capacity)
-                .map(|&(_, _, prefill)| prefill);
-            let work = self.prefill_work_through(request, catalog.clone().max()?, cut);
+                .map(|&(_, _, prefill)| prefill)
+                .filter(|&prefill| max_prefill_capacity.is_none_or(|cap| prefill <= cap));
+            let max_prefill = if age_price > 0.0 {
+                candidate.prefill_capacity.min(catalog.clone().max()?)
+            } else {
+                catalog.clone().max()?
+            };
+            let work = self.prefill_work_through(request, max_prefill, cut);
             let prefill = catalog.filter(|&capacity| capacity >= work).min()?;
             (candidate.kind, candidate.capacity, prefill, work)
         } else {
@@ -4590,14 +4609,20 @@ impl RequestScheduler {
                 request.prefill_kind(),
                 terminal_only,
             );
+            let ceiling = catalog
+                .iter()
+                .copied()
+                .filter(|&capacity| max_prefill_capacity.is_none_or(|cap| capacity <= cap))
+                .last()?;
             let max_capacity = if age_price > 0.0 && !terminal_only {
-                candidate.capacity.min(*catalog.last()?)
+                candidate.capacity.min(ceiling)
             } else {
-                *catalog.last()?
+                ceiling
             };
             let work = self.prefill_work_through(request, max_capacity, cut);
             let capacity = *catalog.iter().find(|&&capacity| {
-                capacity >= work
+                max_prefill_capacity.is_none_or(|cap| capacity <= cap)
+                    && capacity >= work
                     && (!request.deferred_prefill
                         || self.terminal_prefill_catalog.binary_search(&capacity).is_ok()
                         || self.completes_deferred_prefill(GraphKind::Prefill, capacity, work))

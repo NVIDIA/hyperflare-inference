@@ -13,10 +13,11 @@
 //! is estimated from the module and graph counts the core declares.
 
 use super::{
-    AuthorizedCore, KvCacheLimit, LoadOptions, MemoryLimit,
+    AuthorizedCore, KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit,
     format::{Core, Memory, invalid},
     memory::{self, CacheSizingSummary, MemorySnapshot},
     model::Staged,
+    protobuf::wire::Capacity,
 };
 use crate::{Result, startup::StartupProgress};
 
@@ -176,8 +177,10 @@ pub(super) struct EmbeddingAccounting {
 /// Plan `authorized` on `devices` under `options` without initializing CUDA.
 ///
 /// Every device is treated as discrete: an integrated GPU's shared-memory budget is not modeled.
-/// A multi-host core and a prefix cache pool are refused, because their capacities depend on
-/// rank agreement and pool registration at startup.
+/// A multi-host core, a prefix cache pool, `--kv-cache-extend` modes other than `off`, and cores
+/// declaring `Capacity::DEVICE_POOL` allocations or `Execution.async_transfers` channels are
+/// refused, because their capacities depend on rank agreement, pool registration, or host-RAM /
+/// dynamic-pool sizing at startup.
 pub fn plan_memory(
     authorized: AuthorizedCore,
     devices: &[PlannedDevice],
@@ -191,6 +194,11 @@ pub fn plan_memory(
             "the memory dry run does not model a prefix cache pool; its device charges are known only at registration",
         ));
     }
+    if options.kv_cache_extend != KvCacheExtend::Off {
+        return Err(invalid(
+            "the memory dry run does not model --kv-cache-extend; two-tier host KV extension depends on host RAM and live VMM sizing",
+        ));
+    }
     let options = LoadOptions {
         device_labels: Some(devices.iter().map(|device| device.label).collect()),
         ..options.clone()
@@ -202,29 +210,31 @@ pub fn plan_memory(
             "the memory dry run plans a single-host core; multi-host ranks agree on capacity at rendezvous",
         ));
     }
-    let engram_weight_bytes = staged.engram.iter().try_fold(0u64, |total, (index, _)| {
-        index
-            .tables
-            .iter()
-            .try_fold(total, |t, table| {
-                t.checked_add(table.planes.weights.nbytes as u64)
-            })
-            .ok_or_else(|| invalid("embedding table weight size overflow"))
-    })?;
-    let engram_scale_bytes = staged.engram.iter().try_fold(0u64, |total, (index, _)| {
-        index
-            .tables
-            .iter()
-            .try_fold(total, |t, table| {
-                t.checked_add(table.planes.scales.as_ref().map_or(0, |s| s.nbytes as u64))
-            })
-            .ok_or_else(|| invalid("embedding table scale size overflow"))
-    })?;
-    let engram_prefetch_queue_bytes = staged.engram.iter().try_fold(0u64, |total, (index, _)| {
-        total
-            .checked_add(crate::engram::prefetch_queue_bytes(index)?)
-            .ok_or_else(|| invalid("Engram prefetch queue size overflow"))
-    })?;
+    let engram_weight_bytes = staged
+        .engram
+        .iter()
+        .flat_map(|(index, _)| &index.tables)
+        .try_fold(0u64, |bytes, table| {
+            bytes
+                .checked_add(table.planes.weights.resident_bytes()? as u64)
+                .ok_or_else(|| invalid("embedding table weight size overflow"))
+        })?;
+    let engram_scale_bytes = staged
+        .engram
+        .iter()
+        .flat_map(|(index, _)| &index.tables)
+        .filter_map(|table| table.planes.scales.as_ref())
+        .try_fold(0u64, |bytes, plane| {
+            bytes
+                .checked_add(plane.resident_bytes()? as u64)
+                .ok_or_else(|| invalid("embedding table scale size overflow"))
+        })?;
+    let engram_prefetch_queue_bytes =
+        staged.engram.iter().try_fold(0u64, |total, (index, ranks)| {
+            total
+                .checked_add(crate::engram::prefetch_queue_bytes(index, ranks.len())?)
+                .ok_or_else(|| invalid("Engram prefetch queue size overflow"))
+        })?;
     let engram_plan = memory::plan_engram_host_memory(
         !staged.engram.is_empty(),
         staged.has_scale_planes,
@@ -263,6 +273,37 @@ pub(super) fn plan_ranks(
     if cores.len() != devices.len() {
         return Err(invalid(
             "planned device count must match the core's ranks",
+        ));
+    }
+    if options.prefix_cache.pool.is_some() {
+        return Err(invalid(
+            "the memory dry run does not model a prefix cache pool; its device charges are known only at registration",
+        ));
+    }
+    if options.kv_cache_extend != KvCacheExtend::Off {
+        return Err(invalid(
+            "the memory dry run does not model --kv-cache-extend; two-tier host KV extension depends on host RAM and live VMM sizing",
+        ));
+    }
+    if cores.iter().any(|core| {
+        core.allocations.iter().any(|allocation| {
+            allocation
+                .sizing
+                .as_ref()
+                .is_some_and(|sizing| sizing.capacity == Capacity::DevicePool as i32)
+        })
+    }) {
+        return Err(invalid(
+            "the memory dry run does not model cores declaring Capacity::DEVICE_POOL allocations (--pool-vram)",
+        ));
+    }
+    if cores.iter().any(|core| {
+        core.execution
+            .as_ref()
+            .is_some_and(|execution| !execution.async_transfers.is_empty())
+    }) {
+        return Err(invalid(
+            "the memory dry run does not model cores declaring Execution.async_transfers channels (--pool-ram)",
         ));
     }
     for device in devices {
@@ -340,7 +381,11 @@ pub(super) fn plan_ranks(
     let context = server_config["max_sequence_tokens"]
         .as_u64()
         .ok_or_else(|| invalid("model requires a prepared context ceiling"))?;
-    let ceiling = memory::page_ceiling(options.kv_cache_limit, context, active as u64, &contract)?;
+    let ceiling = if page_tokens == 0 {
+        None
+    } else {
+        memory::page_ceiling(options.kv_cache_limit, context, active as u64, &contract)?
+    };
     let (rows, pages, snapshots) = memory::capacities(
         cores,
         &available,
@@ -789,6 +834,89 @@ mod tests {
         assert!(
             err.contains("exceeds total device memory"),
             "unexpected error for free_bytes > total_bytes: {err}"
+        );
+    }
+
+    #[test]
+    fn plan_rejects_kv_cache_extend_and_dynamic_pool_cores() {
+        let cores = [core(10 * GIB as usize, 4096, 1 << 20)];
+        let devices = [device(0, 20 * GIB)];
+        let config = server_config();
+
+        for extend in [
+            KvCacheExtend::Auto,
+            KvCacheExtend::Ram,
+            KvCacheExtend::Tokens(std::num::NonZeroU64::new(65_536).unwrap()),
+        ] {
+            let err = plan_ranks(
+                &cores,
+                &config,
+                &LoadOptions {
+                    kv_cache_extend: extend,
+                    ..Default::default()
+                },
+                4,
+                &devices,
+                Default::default(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("--kv-cache-extend"),
+                "expected --kv-cache-extend refusal for {extend:?}, got: {err}"
+            );
+        }
+
+        let mut device_pool_core = core(10 * GIB as usize, 4096, 1 << 20);
+        device_pool_core.allocations.push(allocation(
+            "expert-pool",
+            0,
+            Memory::Device,
+            Some(wire::Sizing {
+                capacity: Capacity::DevicePool as i32,
+                unit_bytes: 1 << 20,
+                minimum: 16,
+                maximum: 1024,
+            }),
+        ));
+        let err = plan_ranks(
+            &[device_pool_core],
+            &config,
+            &LoadOptions::default(),
+            4,
+            &devices,
+            Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("DEVICE_POOL"),
+            "expected DEVICE_POOL refusal, got: {err}"
+        );
+
+        let mut async_transfer_core = core(10 * GIB as usize, 4096, 1 << 20);
+        async_transfer_core
+            .execution
+            .as_mut()
+            .unwrap()
+            .async_transfers
+            .push(wire::AsyncTransfer {
+                name: "experts".into(),
+                ..Default::default()
+            });
+        let err = plan_ranks(
+            &[async_transfer_core],
+            &config,
+            &LoadOptions::default(),
+            4,
+            &devices,
+            Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("async_transfers"),
+            "expected async_transfers refusal, got: {err}"
         );
     }
 }
