@@ -4961,6 +4961,112 @@ mod tests {
     }
 
     #[test]
+    fn qwen_special_token_call_delimiters_follow_or_end_reasoning() {
+        let tokenizer = byte_tokenizer_with_special(&["<tool_call>", "</tool_call>", "</think>"]);
+        let open = tokenizer.token_to_id("<tool_call>").unwrap();
+        let close = tokenizer.token_to_id("</tool_call>").unwrap();
+        let think_close = tokenizer.token_to_id("</think>").unwrap();
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &[]).unwrap();
+        let schema = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false});
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec!["<tool_call>".into()],
+        });
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let config = OutputConfig {
+            syntax,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Reasoning,
+                tools: vec![json!({"type":"function","function":{
+                    "name":"weather","strict":true,"parameters":schema
+                }})],
+            },
+        };
+        let env = OutputPipeline::grammar_envelope(&config).unwrap();
+        assert!(env.tool_ends_reasoning);
+        // \x01, \x02, and \x03 stand for the <tool_call>, </tool_call>, and </think> tokens.
+        let ids = |text: &str| -> Vec<u32> {
+            text.bytes()
+                .map(|byte| match byte {
+                    1 => open,
+                    2 => close,
+                    3 => think_close,
+                    byte => u32::from(byte),
+                })
+                .collect()
+        };
+        let call = "\x01<function=weather><parameter=city>Berlin</parameter></function>\x02";
+        for require_call in [false, true] {
+            let plan = ToolGrammarPlan {
+                tools: vec![StrictToolSpec {
+                    name: "weather".into(),
+                    strict_schema: Some(&schema),
+                }],
+                syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: !require_call,
+                require_call,
+                single_call: true,
+            };
+            for (text, accepted) in [
+                (format!("Plan.\x03{call}"), true),
+                (format!("Plan.\x03Checking. {call}"), true),
+                (format!("Plan.{call}"), true),
+                ("Plan.\x03Hello.".to_owned(), !require_call),
+                (
+                    format!(
+                        "Plan.{}",
+                        call.replace('\x01', "<tool_call>")
+                            .replace('\x02', "</tool_call>")
+                    ),
+                    false,
+                ),
+            ] {
+                let mut grammar = compiler
+                    .compile_with_strict_tools(None, Some(&env), &plan)
+                    .unwrap();
+                let result = ids(&text)
+                    .into_iter()
+                    .chain([256])
+                    .all(|id| grammar.advance(id).is_ok());
+                assert_eq!(result, accepted, "{text:?} {require_call}");
+            }
+        }
+
+        let mut parser = OutputPipeline::new(config);
+        let mut events = Vec::new();
+        for id in ids(&format!("Plan.{call}")) {
+            events.extend(parser.push(Input::Token(id)).unwrap());
+            let decoded = tokenizer.decode(&[id], false).unwrap();
+            events.extend(parser.push(Input::Text(&decoded)).unwrap());
+        }
+        events.extend(parser.finish(Termination::Eos).unwrap());
+        let arguments: String = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolArguments { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            json!({"city":"Berlin"})
+        );
+    }
+
+    #[test]
     fn qwen_prose_may_mention_the_function_tag() {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         let schema = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false});
