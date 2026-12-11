@@ -451,6 +451,7 @@ driver! {
     graph_event_wait: "cuGraphAddEventWaitNode"(*mut Handle, Handle, *const Handle, usize, Handle);
     graph_attribute: "cuGraphKernelNodeSetAttribute"(Handle, c_int, *const c_void);
     graph_edges: "cuGraphAddDependencies_v2"(Handle, *const Handle, *const Handle, *const [u8; 8], usize);
+    graph_get_edges: "cuGraphGetEdges_v2"(Handle, *mut Handle, *mut Handle, *mut [u8; 8], *mut usize);
     graph_instantiate: "cuGraphInstantiateWithFlags"(*mut Handle, Handle, u64);
     executable_destroy: "cuGraphExecDestroy"(Handle);
     tensor_map_replace: "cuTensorMapReplaceAddress"(*mut TensorMap, *mut c_void);

@@ -968,6 +968,29 @@ fn encode_kernel(
     })
 }
 
+/// Reject an edge annotation that the replay side would refuse.
+///
+/// `CUgraphEdgeData` is eight bytes: `from_port`, `to_port`, dependency type,
+/// and five reserved bytes. A captured programmatic dependent launch carries
+/// `from_port = 1` (programmatic) or `2` (launch order), `to_port = 0`, and
+/// `type = 1` (programmatic). The driver silently accepts a malformed
+/// annotation when the dependencies are added in a mixed batch, so the capture
+/// checks it here, where the graph name is still known.
+fn check_edge_annotation(graph: &str, edge: &wire::Edge) -> ExportResult<()> {
+    if edge.data.len() != 8
+        || edge.data[0] > 2
+        || edge.data[1] != 0
+        || edge.data[2] > 1
+        || edge.data[3..].iter().any(|byte| *byte != 0)
+    {
+        return Err(invalid(format!(
+            "graph {graph}: edge {} -> {} has annotation {:?}",
+            edge.source, edge.destination, edge.data
+        )));
+    }
+    Ok(())
+}
+
 fn capture_graph(
     cuda: &Cuda,
     name: &str,
@@ -1074,6 +1097,9 @@ fn capture_graph(
             "graph {name}: cooperative_grid_policy handle {:#x} matched no cooperative kernel node",
             unmatched[0]
         )));
+    }
+    for edge in &recorded.edges {
+        check_edge_annotation(name, edge)?;
     }
     Ok((nodes, recorded.edges.clone(), recorded.flags))
 }
@@ -5455,7 +5481,7 @@ mod tests {
             edges: vec![wire::Edge {
                 source: 0,
                 destination: 1,
-                data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                data: vec![1, 0, 1, 0, 0, 0, 0, 0],
             }],
         };
         let kernels = vec![Kernel {
@@ -5503,6 +5529,8 @@ mod tests {
         .unwrap();
         assert_eq!(flags, 9);
         assert_eq!(edges, graph.edges);
+        // The programmatic annotation reaches the core unchanged.
+        assert_eq!(edges[0].data, [1, 0, 1, 0, 0, 0, 0, 0]);
         let Some(wire::node::Operation::Kernel(kernel)) = &nodes[0].operation else {
             panic!()
         };
@@ -5558,6 +5586,53 @@ mod tests {
             panic!()
         };
         assert_eq!(event.event, "ready");
+    }
+
+    #[test]
+    fn malformed_edge_annotations_are_rejected_at_capture() {
+        let annotations = [
+            vec![0, 0, 0],
+            vec![3, 0, 0, 0, 0, 0, 0, 0],
+            vec![0, 1, 0, 0, 0, 0, 0, 0],
+            vec![0, 0, 2, 0, 0, 0, 0, 0],
+            vec![0, 0, 0, 1, 0, 0, 0, 0],
+        ];
+        for annotation in annotations {
+            let (mut graph, kernels, layouts) = recorded_kernel_graph();
+            graph.edges[0].data = annotation.clone();
+            let error = capture_graph(
+                &metadata_cuda(),
+                "serving",
+                &graph,
+                &[allocation("buffer", 0x1000, 0x100)],
+                &kernels,
+                &layouts,
+                &HashMap::from([(0x1234, 0)]),
+                &BTreeMap::from([("ready".into(), 0x5555)]),
+                &HashMap::new(),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("annotation"),
+                "{annotation:?} reported {error}"
+            );
+        }
+        // An ordinary dependency with no annotation stays valid.
+        let (mut graph, kernels, layouts) = recorded_kernel_graph();
+        graph.edges[0].data = vec![0; 8];
+        let (_, edges, _) = capture_graph(
+            &metadata_cuda(),
+            "serving",
+            &graph,
+            &[allocation("buffer", 0x1000, 0x100)],
+            &kernels,
+            &layouts,
+            &HashMap::from([(0x1234, 0)]),
+            &BTreeMap::from([("ready".into(), 0x5555)]),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(edges[0].data, [0; 8]);
     }
 
     #[test]
