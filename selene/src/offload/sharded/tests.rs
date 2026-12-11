@@ -541,7 +541,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
 }
 
 #[test]
-fn sharded_pool_with_compression_rejected_at_startup() {
+fn sharded_pool_with_compression_accepted_at_startup() {
     let local = geometry(64, &[("kv", 4096)], 3 * 4096);
     for compression in [offload::KvCompression::Cpu, offload::KvCompression::Gpu] {
         let options = PrefixCacheOffload {
@@ -552,7 +552,10 @@ fn sharded_pool_with_compression_rejected_at_startup() {
             }),
             ..Default::default()
         };
-        let err = offload::prepare_with_inputs(
+        options
+            .validate_topology(true)
+            .expect("sharded --rank + --prefix-cache-pool + compression must be accepted");
+        let prep = offload::prepare_with_inputs(
             &options,
             [1; 32],
             vec![local.clone()],
@@ -566,11 +569,7 @@ fn sharded_pool_with_compression_rejected_at_startup() {
             },
             &IdentityRegistrar,
         )
-        .err()
-        .expect("sharded --ranks + --prefix-cache-pool + compression must be rejected");
-        assert!(
-            err.to_string().contains("multi-host --rank"),
-            "unexpected error: {err}"
-        );
+        .expect("sharded --rank + --prefix-cache-pool + compression must prepare cleanly");
+        assert!(matches!(prep, offload::Preparation::Store(_)));
     }
 }

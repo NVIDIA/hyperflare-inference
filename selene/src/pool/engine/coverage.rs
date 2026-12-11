@@ -17,6 +17,8 @@ pub(crate) struct Coverage {
     pub(crate) expected: Vec<ExpectedRecord>,
     packed: Vec<Option<crate::shared::packed::Layout>>,
     pub(crate) channel_rank: Option<u32>,
+    /// True on outbound transfers (puts/exports): channel legs only own `stored_rank == r`.
+    pub(crate) writer_only: bool,
     taken: Vec<u32>,
     cursor: usize,
     windows: u32,
@@ -27,6 +29,7 @@ impl Coverage {
         Self {
             packed: vec![None; expected.len()],
             channel_rank: None,
+            writer_only: false,
             taken: vec![0; expected.len()],
             expected,
             cursor: 0,
@@ -63,6 +66,33 @@ impl Coverage {
         Ok(())
     }
 
+    /// Install packed layouts for an outbound transfer (export or put) where this side
+    /// supplies already-encoded units rather than decoding them.
+    pub(crate) fn select_outbound_packed(
+        &mut self,
+        records: &[wire::Record],
+        page_tokens: u64,
+        ranks: impl FnOnce() -> Vec<crate::record::RankSizes>,
+    ) -> Result<(), &'static str> {
+        if records.iter().all(|r| r.packed.is_none()) {
+            return Ok(());
+        }
+        let ranks = ranks();
+        for (i, r) in records.iter().enumerate() {
+            let Some(offer) = &r.packed else { continue };
+            let first = (self.expected[i].key.consumed_tokens / page_tokens)
+                .checked_sub(r.pages.into())
+                .ok_or("invalid packed first page")?;
+            let layout = crate::shared::packed::Layout::new(offer.clone(), &ranks, first, r.pages)
+                .map_err(|_| "invalid packed selection")?;
+            if r.row != (layout.row_bytes() != 0) {
+                return Err("incompatible packed selection");
+            }
+            self.packed[i] = Some(layout);
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_packed_layout(&mut self, record: usize, layout: crate::shared::packed::Layout) {
         if let Some(slot) = self.packed.get_mut(record) {
             *slot = Some(layout);
@@ -82,8 +112,9 @@ impl Coverage {
                 .units(first, spec.page_count as usize, spec.row)?
                 .iter()
                 .filter(|u| {
-                    self.channel_rank
-                        .is_none_or(|r| r == u.stored_rank || u.replicas.contains(&r))
+                    self.channel_rank.is_none_or(|r| {
+                        r == u.stored_rank || (!self.writer_only && u.replicas.contains(&r))
+                    })
                 })
                 .cloned()
                 .collect(),

@@ -1065,6 +1065,21 @@ pub fn rank_sizes(geometry: &[CacheGeometry]) -> Vec<RankSizes> {
         .collect()
 }
 
+/// How a disk record's packed layout is exposed to the prefix-cache pool.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WorldPacked {
+    /// Single-host record (local `header.packed` is world-wide), or sharded raw v3 record where
+    /// every rank stored raw v3.
+    #[default]
+    Local,
+    /// Sharded v4 record with a validated merged world-wide packed layout across all ranks.
+    World(Arc<packed::Layout>),
+    /// Sharded record that is locally readable on all ranks (for example mixed raw v3 and packed
+    /// v4 across ranks, or a merged directory exceeding `MAX_UNITS`), so it must not be announced,
+    /// exported, or spilled to the pool.
+    Unexportable,
+}
+
 /// A record found by the startup scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scanned {
@@ -1073,6 +1088,8 @@ pub struct Scanned {
     pub row: bool,
     pub bytes: u64,
     pub modified: SystemTime,
+    /// Pool exportability and merged world-wide packed layout for multi-host sharded records.
+    pub world_packed: WorldPacked,
 }
 
 /// Exclusive ownership of a disk prefix cache, held through pending I/O.
@@ -1629,6 +1646,7 @@ fn validate_decoded_header(
         path: path.to_path_buf(),
         bytes,
         modified: metadata.modified().unwrap_or(UNIX_EPOCH),
+        world_packed: WorldPacked::Local,
     })
 }
 

@@ -404,6 +404,195 @@ pub fn leg_units(
         .filter(move |(_, u)| rank.is_none_or(|r| r == u.stored_rank || u.replicas.contains(&r)))
 }
 
+/// Select the units owned by `rank` for outbound writes while retaining their offsets in the
+/// shared window. Unlike [`leg_units`], replicas are excluded so every byte range in a shared
+/// window has a single writer.
+pub fn write_units(
+    window: &super::wire::PackedWindow,
+    rank: Option<u32>,
+) -> impl Iterator<Item = (u64, &PackedUnit)> {
+    window
+        .units
+        .iter()
+        .scan(0u64, |offset, u| {
+            let at = *offset;
+            *offset = at.checked_add(u.stored_length)?;
+            Some((at, u))
+        })
+        .filter(move |(_, u)| rank.is_none_or(|r| r == u.stored_rank))
+}
+
+/// Checked total byte length written by outbound `rank` (`stored_rank == r`, or all units when
+/// `rank` is `None`). Fails if cumulative window offsets or the rank total overflow `u64`.
+pub fn write_bytes(window: &super::wire::PackedWindow, rank: Option<u32>) -> Result<u64> {
+    let mut total = 0u64;
+    let mut owned = 0u64;
+    for u in &window.units {
+        total = total
+            .checked_add(u.stored_length)
+            .ok_or_else(|| invalid("packed window byte length overflow"))?;
+        if rank.is_none_or(|r| r == u.stored_rank) {
+            owned = owned
+                .checked_add(u.stored_length)
+                .ok_or_else(|| invalid("packed rank byte length overflow"))?;
+        }
+    }
+    Ok(owned)
+}
+
+/// Scatter `rank`'s contiguous outbound packed bytes into their exact disjoint offsets inside
+/// a shared window described by `units`.
+///
+/// # Safety
+/// - `dst` must point to a writable allocation of at least `window_len` bytes across all unit
+///   ranges where `unit.stored_rank == rank`.
+/// - No other thread or process may concurrently read or write the byte ranges of units where
+///   `unit.stored_rank == rank` for the duration of this call.
+/// - The destination byte ranges owned by `rank` must not overlap the live `src` slice.
+pub unsafe fn scatter_packed_disjoint(
+    rank: u32,
+    units: &[PackedUnit],
+    dst: *mut u8,
+    window_len: usize,
+    src: &[u8],
+) -> Result<()> {
+    let mut total = 0usize;
+    let mut owned = 0usize;
+    for unit in units {
+        let len = usize::try_from(unit.stored_length)
+            .map_err(|_| invalid("packed unit length overflows usize"))?;
+        total = total
+            .checked_add(len)
+            .ok_or_else(|| invalid("packed window length overflow"))?;
+        if unit.stored_rank == rank {
+            owned = owned
+                .checked_add(len)
+                .ok_or_else(|| invalid("rank packed length overflow"))?;
+        }
+    }
+    if total != window_len {
+        return Err(invalid("packed window length disagrees with its units"));
+    }
+    if owned != src.len() {
+        return Err(invalid("rank packed payload length disagrees with its units"));
+    }
+    if owned == 0 {
+        return Ok(());
+    }
+    if dst.is_null() {
+        return Err(invalid("null packed window destination"));
+    }
+    let mut dst_cursor = 0usize;
+    let mut src_cursor = 0usize;
+    for unit in units {
+        let len = unit.stored_length as usize;
+        if unit.stored_rank == rank && len > 0 {
+            // SAFETY: caller guarantees `dst..dst + window_len` is writable and `rank`'s unit
+            // spans are disjoint from every other rank's spans; lengths were validated above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(src_cursor),
+                    dst.add(dst_cursor),
+                    len,
+                );
+            }
+            src_cursor += len;
+        }
+        dst_cursor += len;
+    }
+    Ok(())
+}
+
+/// Merge per-rank single-rank packed offers (`0..world`, each locally stored with
+/// `stored_rank == 0`) into one canonical world-wide [`PackedOffer`] ordered by
+/// `(Page, logical_index, stored_rank)` followed by optional `(Row, 0, stored_rank)`.
+pub fn merge_rank_offers(offers: &[&PackedOffer], include_row: bool) -> Result<PackedOffer> {
+    if offers.is_empty() {
+        return Err(invalid("cannot merge empty packed offers"));
+    }
+    if offers.len() > MAX_RANKS {
+        return Err(invalid("too many packed ranks"));
+    }
+    let world = u32::try_from(offers.len()).map_err(|_| invalid("too many packed ranks"))?;
+    let first_page = offers[0].first_page;
+    let mut per_rank_pages: Vec<Vec<&PackedUnit>> = Vec::with_capacity(offers.len());
+    let mut per_rank_rows: Vec<Option<&PackedUnit>> = Vec::with_capacity(offers.len());
+    let mut expected_pages: Option<usize> = None;
+
+    for offer in offers {
+        if offer.first_page != first_page {
+            return Err(invalid("rank packed offers disagree on first_page"));
+        }
+        let mut pages = Vec::new();
+        let mut row = None;
+        for unit in &offer.units {
+            if unit.stored_rank != 0 || !unit.replicas.is_empty() {
+                return Err(invalid("single-rank packed offer must own rank 0 only"));
+            }
+            match Kind::try_from(unit.kind) {
+                Ok(Kind::Page) => {
+                    if row.is_some() {
+                        return Err(invalid("page unit after row in rank packed offer"));
+                    }
+                    let expected_index = first_page
+                        .checked_add(pages.len() as u64)
+                        .ok_or_else(|| invalid("packed page index overflow"))?;
+                    if unit.logical_index != expected_index {
+                        return Err(invalid("out-of-order page in rank packed offer"));
+                    }
+                    pages.push(unit);
+                }
+                Ok(Kind::Row) => {
+                    if unit.logical_index != 0 || row.is_some() {
+                        return Err(invalid("invalid row unit in rank packed offer"));
+                    }
+                    row = Some(unit);
+                }
+                Err(_) => return Err(invalid("unknown packed unit kind")),
+            }
+        }
+        match expected_pages {
+            None => expected_pages = Some(pages.len()),
+            Some(n) if n != pages.len() => {
+                return Err(invalid("rank packed offers disagree on page count"));
+            }
+            Some(_) => {}
+        }
+        if include_row && row.is_none() {
+            return Err(invalid("rank packed offer is missing its row unit"));
+        }
+        per_rank_pages.push(pages);
+        per_rank_rows.push(row);
+    }
+
+    let page_count = expected_pages.unwrap_or(0);
+    if !fits_units(page_count, include_row, offers.len()) {
+        return Err(invalid("merged packed offer exceeds MAX_UNITS"));
+    }
+    let mut units = Vec::with_capacity(
+        (page_count + usize::from(include_row)) * offers.len(),
+    );
+    for page in 0..page_count {
+        for rank in 0..world {
+            let mut u = per_rank_pages[rank as usize][page].clone();
+            u.stored_rank = rank;
+            u.replicas.clear();
+            units.push(u);
+        }
+    }
+    if include_row {
+        for rank in 0..world {
+            let mut u = per_rank_rows[rank as usize]
+                .expect("validated above")
+                .clone();
+            u.stored_rank = rank;
+            u.replicas.clear();
+            units.push(u);
+        }
+    }
+    Ok(PackedOffer { first_page, units })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +640,84 @@ mod tests {
                 .collect();
             assert_eq!(spans, expected);
         }
+    }
+
+    #[test]
+    fn merge_rank_offers_interleaves_ranks_and_scatters_disjointly() {
+        let p0_r0 = b"r0p0";
+        let p1_r0 = b"r0-page1";
+        let row_r0 = b"r0row";
+        let p0_r1 = b"r1-page00";
+        let p1_r1 = b"r1p1";
+        let row_r1 = b"r1-row!!";
+
+        let make_unit = |kind: Kind, logical_index: u64, data: &[u8]| PackedUnit {
+            kind: kind as i32,
+            logical_index,
+            stored_rank: 0,
+            replicas: vec![],
+            representation: 1,
+            profile: vec![4; 32],
+            original_length: 4096,
+            stored_length: data.len() as u64,
+            stored_crc: crc32(data),
+            original_crc: 7,
+            ..Default::default()
+        };
+        let offer0 = PackedOffer {
+            first_page: 3,
+            units: vec![
+                make_unit(Kind::Page, 3, p0_r0),
+                make_unit(Kind::Page, 4, p1_r0),
+                make_unit(Kind::Row, 0, row_r0),
+            ],
+        };
+        let offer1 = PackedOffer {
+            first_page: 3,
+            units: vec![
+                make_unit(Kind::Page, 3, p0_r1),
+                make_unit(Kind::Page, 4, p1_r1),
+                make_unit(Kind::Row, 0, row_r1),
+            ],
+        };
+
+        let merged = merge_rank_offers(&[&offer0, &offer1], true).unwrap();
+        let ranks = vec![
+            RankSizes {
+                planes: vec![4096],
+                row_bytes: 4096,
+            };
+            2
+        ];
+        let layout = Layout::new(merged.clone(), &ranks, 3, 2).unwrap();
+        let window_len = layout.physical_bytes() as usize;
+        let mut window = vec![0u8; window_len];
+
+        let mut r0_bytes = Vec::new();
+        r0_bytes.extend_from_slice(p0_r0);
+        r0_bytes.extend_from_slice(p1_r0);
+        r0_bytes.extend_from_slice(row_r0);
+        let mut r1_bytes = Vec::new();
+        r1_bytes.extend_from_slice(p0_r1);
+        r1_bytes.extend_from_slice(p1_r1);
+        r1_bytes.extend_from_slice(row_r1);
+
+        // SAFETY: window is uniquely owned here and ranks 0 and 1 cover disjoint ranges.
+        unsafe {
+            scatter_packed_disjoint(0, &merged.units, window.as_mut_ptr(), window_len, &r0_bytes)
+                .unwrap();
+            scatter_packed_disjoint(1, &merged.units, window.as_mut_ptr(), window_len, &r1_bytes)
+                .unwrap();
+        }
+        verify_units(&merged.units, &window).unwrap();
+
+        let no_row = merge_rank_offers(&[&offer0, &offer1], false).unwrap();
+        let layout_no_row = Layout::new(no_row, &ranks, 3, 2).unwrap();
+        assert_eq!(layout_no_row.row_bytes(), 0);
+
+        let mut mismatch = offer1.clone();
+        mismatch.first_page = 4;
+        assert!(merge_rank_offers(&[&offer0, &mismatch], true).is_err());
     }
 
     #[test]

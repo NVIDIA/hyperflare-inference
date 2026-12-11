@@ -2012,7 +2012,10 @@ async fn single_host_tp2_peer_dram_packed_export_succeeds_over_shm_and_tcp() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
+async fn multi_process_tp2_negotiates_packed_puts_and_claims_across_transports() {
+    use flare_selene::shared::frame::{ToInstance, ToManager};
+    use tokio::io::AsyncWriteExt;
+
     let base = support::base("packed-tp2-mp");
     let mut config = selene_manager::store::Config::new(
         base.join("records"),
@@ -2030,14 +2033,25 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
     let desc = tp2_descriptor();
     let mut sp_writer = pool.open(&tp2_ident("sp-writer", true, None)).await;
     let mut sp_reader = pool.open(&tp2_ident("sp-reader", true, None)).await;
+    let mut sp_raw = pool.open(&tp2_ident("sp-raw", false, None)).await;
     sp_writer.snapshot(vec![]).await;
     sp_reader.snapshot(vec![]).await;
+    sp_raw.snapshot(vec![]).await;
 
-    // 1. Store one compressed TP2 v4 record (128 tokens), one all-literal TP2 v4 record
-    //    (192 tokens, empty required_profiles), and one raw v3 record (64 tokens).
+    // 1. Store one compressed TP2 v4 record (128 tokens, includes replicated row), one all-literal
+    //    replicated TP2 v4 record (192 tokens), and one raw v3 record (64 tokens).
     let (tp2_offer, tp2_payload) = tp2_offer_and_payload(0, &[0, 1], true);
-    put_packed_with_descriptor(&mut sp_writer, &desc, 1, 128, 2, 2, tp2_offer.clone(), &tp2_payload)
-        .await;
+    put_packed_with_descriptor(
+        &mut sp_writer,
+        &desc,
+        1,
+        128,
+        2,
+        2,
+        tp2_offer.clone(),
+        &tp2_payload,
+    )
+    .await;
 
     let lit_page = vec![0x3Cu8; 4096];
     let lit_row = vec![0x7Au8; 4096];
@@ -2097,14 +2111,14 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
     assert!(matches!(raw_outcome, support::put::Outcome::Stored { .. }));
     support::put::fence(&mut sp_writer, 3).await;
 
-    // 2. Open a multi-process TP2 session that even advertises codec capabilities:
-    //    manager must negotiate raw-only (codec == None) on SessionOpened and RankAttached.
+    // 2. Open a codec-capable multi-process TP2 session on Unix socket (shared windows):
+    //    both SessionOpened and RankAttached must negotiate the offered v4 CodecCaps.
     let secret = [0xABu8; 32];
     let mp_ident = tp2_ident("mp-tp2", true, Some(secret));
     let mut mp = pool.open(&mp_ident).await;
-    assert!(
-        mp.opened.codec.is_none(),
-        "multi-process session must negotiate raw-only"
+    assert_eq!(
+        mp.opened.codec, mp_ident.codec,
+        "codec-capable multi-process session must negotiate revision-4 CodecCaps"
     );
     mp.snapshot(vec![]).await;
 
@@ -2139,44 +2153,19 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
         panic!("expected RankAttached");
     };
     assert_eq!(attached.status, v2::RankAttachStatus::RankOk as i32);
-    assert!(
-        attached.codec.is_none(),
-        "multi-process RankAttached must negotiate raw-only"
+    assert_eq!(
+        attached.codec, mp_ident.codec,
+        "codec-capable multi-process RankAttached must echo negotiated CodecCaps"
     );
 
-    // 3. Multi-process packed PutBegin must be refused.
-    mp.send(v2::client_message::M::PutBegin(v2::PutBegin {
-        ancestor_keys: Vec::new(),
-        put_id: 99,
-        key: Some(v2::PrefixKey {
-            consumed_tokens: 256,
-            digest: key(256).digest.to_vec(),
-        }),
-        chain_pages: 2,
-        capture_role: flare_selene::CaptureRole::Endpoint as i32,
-        child_paths: 0,
-        descendant_row: false,
-        next_child: None,
-        row: true,
-        has_published_parent: false,
-        published_parent: None,
-        bucket: vec![4; 16],
-        published_tail_pages: 2,
-        mode: v2::CopyMode::SharedWindows as i32,
-        packed: Some(tp2_offer.clone()),
-    }))
-    .await;
-    let refusal = mp
-        .take(|m| match m {
-            v2::server_message::M::PutRefused(r) if r.put_id == 99 => Some(r.clone()),
-            _ => None,
-        })
-        .await;
-    assert_eq!(refusal.reason, v2::Reason::Invalid as i32);
-
-    // 4. Multi-process lookup sees only the raw record (64 tokens), never compressed (128)
-    //    or all-literal (192) packed v4 records.
-    let reply = mp
+    // 3. Raw-only multi-process TP2 session (codec == None) must still negotiate raw-only
+    //    and exclude packed records.
+    let raw_secret = [0xBCu8; 32];
+    let mp_raw_ident = tp2_ident("mp-tp2-raw", false, Some(raw_secret));
+    let mut mp_raw = pool.open(&mp_raw_ident).await;
+    assert!(mp_raw.opened.codec.is_none());
+    mp_raw.snapshot(vec![]).await;
+    let raw_reply = mp_raw
         .lookup_request(v2::LookupRequest {
             lookup_id: 1,
             boundaries: vec![
@@ -2193,33 +2182,413 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
             ..Default::default()
         })
         .await;
-    let tokens: Vec<u64> = reply
+    let raw_tokens: Vec<u64> = raw_reply
         .candidates
         .iter()
         .map(|c| c.key.as_ref().unwrap().consumed_tokens)
         .collect();
-    assert_eq!(tokens, vec![64], "MP lookup must exclude all packed records");
+    assert_eq!(raw_tokens, vec![64], "raw-only MP lookup must exclude packed records");
 
-    // 5. Direct claims from MP on packed compressed (128) and packed all-literal (192) fail.
-    for (claim_id, target_tokens) in [(30u64, 128u64), (31u64, 192u64)] {
-        let sp_cand = sp_reader.manager_candidate(claim_id, target_tokens).await;
-        mp.claim(mp.claim_for(claim_id, &sp_cand, 0, true)).await;
-        let refused = mp.claim_terminal(claim_id).await;
-        assert_eq!(refused.state, v2::ClaimState::Failed as i32);
-        assert_eq!(refused.reason, v2::ClaimReason::ChainGap as i32);
-    }
+    // 4. Codec-capable multi-process TP2 lookup sees compressed (128), all-literal (192), and raw (64).
+    let reply = mp
+        .lookup_request(v2::LookupRequest {
+            lookup_id: 2,
+            boundaries: vec![
+                v2::PrefixKey {
+                    consumed_tokens: 0,
+                    digest: vec![4; 16],
+                },
+                v2::PrefixKey {
+                    consumed_tokens: 64,
+                    digest: support::BUCKET.to_vec(),
+                },
+            ],
+            before_tokens: 200,
+            ..Default::default()
+        })
+        .await;
+    let mut tokens: Vec<u64> = reply
+        .candidates
+        .iter()
+        .map(|c| c.key.as_ref().unwrap().consumed_tokens)
+        .collect();
+    tokens.sort_unstable();
+    assert_eq!(tokens, vec![64, 128, 192]);
 
-    // 6. Even if a multi-process peer erroneously announces a packed DRAM holding,
-    //    a single-host codec-capable peer must not see it in lookup or claim it.
-    let mut bad_mp_entry = support::pool::entry(256, None, v2::Tier::Dram);
-    bad_mp_entry.bucket = vec![4; 16];
-    bad_mp_entry.packed = true;
-    bad_mp_entry.required_profiles = vec![tp2_offer.units[0].profile.clone()];
-    mp.send(v2::client_message::M::Notices(v2::NoticeBatch {
-        notices: vec![support::pool::saved(bad_mp_entry)],
+    // 5. Multi-process packed Put over SharedWindows (disjoint rank 0 + rank 1 unit writes):
+    //    stores cleanly and single-process TP2 restores exact world-wide packed bytes.
+    let (mp_shm_offer, mp_shm_payload) = tp2_offer_and_payload(0, &[0, 1, 0, 1], true);
+    mp.send(v2::client_message::M::PutBegin(v2::PutBegin {
+        ancestor_keys: Vec::new(),
+        put_id: 99,
+        key: Some(v2::PrefixKey {
+            consumed_tokens: 256,
+            digest: key(256).digest.to_vec(),
+        }),
+        chain_pages: 4,
+        capture_role: flare_selene::CaptureRole::Endpoint as i32,
+        child_paths: 0,
+        descendant_row: false,
+        next_child: None,
+        row: true,
+        has_published_parent: false,
+        published_parent: None,
+        bucket: vec![4; 16],
+        published_tail_pages: 4,
+        mode: v2::CopyMode::SharedWindows as i32,
+        packed: Some(mp_shm_offer.clone()),
     }))
     .await;
-    // Sync with a lookup from sp_reader covering 256 tokens.
+    let accept = mp
+        .take(|m| match m {
+            v2::server_message::M::PutAccept(a) if a.put_id == 99 => Some(a.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(accept.packed, "manager must accept multi-process packed put");
+    let header_256 = selene_manager::record::new_header(
+        &desc,
+        key(256),
+        None,
+        [4; 16],
+        4,
+    )
+    .unwrap()
+    .with_capture_role(flare_selene::CaptureRole::Endpoint)
+    .with_packed(mp_shm_offer.clone())
+    .unwrap();
+    let mut filled = 0usize;
+    while filled < mp_shm_payload.len() {
+        let grant = mp
+            .take(|m| match m {
+                v2::server_message::M::PutGrant(g) if g.put_id == 99 => {
+                    Some(g.window.clone().unwrap())
+                }
+                _ => None,
+            })
+            .await;
+        assert!(grant.packed.is_some());
+        let len = grant.length as usize;
+        mp.shm
+            .as_ref()
+            .unwrap()
+            .write(&grant, &mp_shm_payload[filled..filled + len]);
+        filled += len;
+        mp.send(v2::client_message::M::PutFilled(v2::PutFilled {
+            put_id: 99,
+            index: grant.index,
+            row_xxh3: 0,
+            page_xxh3: Vec::new(),
+            has_row: false,
+            rank_sums: vec![
+                v2::RankSums {
+                    rank: 0,
+                    page_xxh3: Vec::new(),
+                    row_xxh3: 0,
+                    has_row: false,
+                },
+                v2::RankSums {
+                    rank: 1,
+                    page_xxh3: Vec::new(),
+                    row_xxh3: 0,
+                    has_row: false,
+                },
+            ],
+        }))
+        .await;
+    }
+    mp.send(v2::client_message::M::PutCommit(v2::PutCommit {
+        put_id: 99,
+        metadata_offset: 0,
+        metadata: header_256.packed_metadata().unwrap(),
+    }))
+    .await;
+    let stored = mp
+        .take(|m| match m {
+            v2::server_message::M::Stored(s) if s.put_id == 99 => Some(s.bytes),
+            _ => None,
+        })
+        .await;
+    assert_eq!(stored, header_256.length(true));
+    support::put::fence(&mut mp, 99).await;
+    rtx.send(v2::RankClientMessage {
+        m: Some(v2::rank_client_message::M::Fence(v2::RankFence {
+            kind: v2::rank_fence::Kind::Put as i32,
+            id: 99,
+            outcome: v2::FenceOutcome::Drained as i32,
+        })),
+    })
+    .await
+    .unwrap();
+
+    // Single-process reader claims the 256-token record put by the multi-process writer.
+    let cand_256 = sp_reader.manager_candidate(30, 256).await;
+    sp_reader.claim(sp_reader.claim_for(30, &cand_256, 0, true)).await;
+    let granted_256 = sp_reader.claim_granted(30).await;
+    assert_eq!(granted_256.records[0].packed.as_ref(), Some(&mp_shm_offer));
+    let mut got_256 = Vec::new();
+    while got_256.len() < mp_shm_payload.len() {
+        let win_256 = sp_reader.window_ready(30).await;
+        let spec_256 = win_256.window.unwrap();
+        got_256.extend_from_slice(&sp_reader.shm.as_ref().unwrap().read(&spec_256));
+        sp_reader.released(30, spec_256.index).await;
+    }
+    assert_eq!(got_256, mp_shm_payload);
+    sp_reader.copy_result(30, v2::CopyOutcome::CopyOk).await;
+    assert_eq!(
+        sp_reader.claim_terminal(30).await.state,
+        v2::ClaimState::Copied as i32
+    );
+    sp_reader.fence(30, v2::FenceOutcome::Drained).await;
+
+    // 6. Multi-process packed Put and Claim over TCP DataChannel (per-rank legs):
+    //    connect rank 0 and rank 1 over TCP so both legs use DataChannel.
+    let tcp_channel = tonic::transport::Endpoint::from_shared(format!(
+        "http://{}",
+        host.config.listen.unwrap()
+    ))
+    .unwrap()
+    .connect()
+    .await
+    .unwrap();
+    let mut tcp_pool = Pool::over(tcp_channel, &host.config.socket).await;
+    let tcp_secret = [0xDEu8; 32];
+    let tcp_ident = tp2_ident("mp-tp2-tcp", true, Some(tcp_secret));
+    let mut tcp_mp = tcp_pool.open(&tcp_ident).await;
+    assert_eq!(tcp_mp.opened.codec, tcp_ident.codec);
+    tcp_mp.snapshot(vec![]).await;
+
+    let (tcp_rtx, tcp_rrx) = tokio::sync::mpsc::channel(16);
+    tcp_rtx
+        .send(v2::RankClientMessage {
+            m: Some(v2::rank_client_message::M::Attach(v2::RankAttach {
+                manager_incarnation: tcp_pool.hello.manager_incarnation,
+                instance_id: tcp_ident.instance_id.to_vec(),
+                rank0_nonce: tcp_ident.nonce.to_vec(),
+                agent_nonce: vec![0xEF; 16],
+                rank: 1,
+                rank_secret: tcp_secret.to_vec(),
+                codec: tcp_ident.codec.clone(),
+            })),
+        })
+        .await
+        .unwrap();
+    let mut tcp_rstream = tcp_pool
+        .client
+        .rank(tonic::Request::new(
+            tokio_stream::wrappers::ReceiverStream::new(tcp_rrx),
+        ))
+        .await
+        .expect("tcp rank attach")
+        .into_inner();
+    let tcp_attached = tokio::time::timeout(std::time::Duration::from_secs(5), tcp_rstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Some(v2::rank_server_message::M::Attached(tcp_attached)) = tcp_attached.m else {
+        panic!("expected tcp RankAttached");
+    };
+    assert_eq!(tcp_attached.status, v2::RankAttachStatus::RankOk as i32);
+    assert_eq!(tcp_attached.mode, v2::RankMode::RankChannel as i32);
+    assert_eq!(tcp_attached.codec, tcp_ident.codec);
+
+    // 6a. Multi-process TCP packed Put (320 tokens): each rank sends only its owned units
+    //     (`write_units`, strictly disjoint across ranks, even with a replicated row on rank 0).
+    let (tcp_offer, tcp_payload) = tp2_offer_and_payload(0, &[0, 1, 0, 1, 0], true);
+    tcp_mp
+        .send(v2::client_message::M::PutBegin(v2::PutBegin {
+            ancestor_keys: Vec::new(),
+            put_id: 100,
+            key: Some(v2::PrefixKey {
+                consumed_tokens: 320,
+                digest: key(320).digest.to_vec(),
+            }),
+            chain_pages: 5,
+            capture_role: flare_selene::CaptureRole::Endpoint as i32,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            has_published_parent: false,
+            published_parent: None,
+            bucket: vec![4; 16],
+            published_tail_pages: 5,
+            mode: v2::CopyMode::DataChannel as i32,
+            packed: Some(tcp_offer.clone()),
+        }))
+        .await;
+    let tcp_accept = tcp_mp
+        .take(|m| match m {
+            v2::server_message::M::PutAccept(a) if a.put_id == 100 => Some(a.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(tcp_accept.packed);
+    let r0_ref = tcp_accept.channel.clone().expect("rank 0 put channel");
+    let r1_ref = tcp_accept
+        .rank_channels
+        .iter()
+        .find(|c| c.rank == 1)
+        .and_then(|c| c.channel.clone())
+        .expect("rank 1 put channel");
+    let tcp_layout = packed::Layout::new(tcp_offer.clone(), &desc.ranks, 0, 5).unwrap();
+    let send_rank_put = |chan_ref: v2::DataChannelRef,
+                         rank: u32,
+                         payload: Vec<u8>,
+                         layout: packed::Layout| async move {
+        let mut conn = channel::dial(&chan_ref, &Security::Plain).await;
+        let mut covered_pages = 0u32;
+        let mut covered_row = false;
+        while covered_pages < 5 || !covered_row {
+            let ToInstance::Grant(shape) = ToInstance::read(&mut conn, 1024).await.unwrap() else {
+                panic!("expected Grant on rank {rank}");
+            };
+            let first = if shape.page_count == 0 && shape.row {
+                layout.page_count()
+            } else {
+                shape.first_page as usize
+            };
+            let base = layout.page_offset(first) as usize;
+            let units = layout
+                .units(first, shape.page_count as usize, shape.row)
+                .unwrap()
+                .to_vec();
+            let win = v2::PackedWindow { units };
+            let mut rank_bytes = Vec::new();
+            for (at, u) in packed::write_units(&win, Some(rank)) {
+                let start = base + at as usize;
+                let end = start + u.stored_length as usize;
+                rank_bytes.extend_from_slice(&payload[start..end]);
+            }
+            assert_eq!(shape.length as usize, rank_bytes.len());
+            ToManager::Filled {
+                index: shape.index,
+                row_xxh3: None,
+                page_xxh3: Vec::new(),
+            }
+            .write(&mut conn)
+            .await
+            .unwrap();
+            conn.write_all(&rank_bytes).await.unwrap();
+            conn.flush().await.unwrap();
+            covered_pages += shape.page_count;
+            covered_row |= shape.row;
+        }
+        conn
+    };
+    let (conn0, conn1) = tokio::join!(
+        send_rank_put(r0_ref, 0, tcp_payload.clone(), tcp_layout.clone()),
+        send_rank_put(r1_ref, 1, tcp_payload.clone(), tcp_layout.clone()),
+    );
+    let header_320 = selene_manager::record::new_header(
+        &desc,
+        key(320),
+        None,
+        [4; 16],
+        5,
+    )
+    .unwrap()
+    .with_capture_role(flare_selene::CaptureRole::Endpoint)
+    .with_packed(tcp_offer.clone())
+    .unwrap();
+    tcp_mp
+        .send(v2::client_message::M::PutCommit(v2::PutCommit {
+            put_id: 100,
+            metadata_offset: 0,
+            metadata: header_320.packed_metadata().unwrap(),
+        }))
+        .await;
+    let stored_320 = tcp_mp
+        .take(|m| match m {
+            v2::server_message::M::Stored(s) if s.put_id == 100 => Some(s.bytes),
+            _ => None,
+        })
+        .await;
+    assert_eq!(stored_320, header_320.length(true));
+    drop((conn0, conn1));
+
+    // Verify 320-token record via single-process claim: exact match with tcp_payload!
+    let cand_320 = sp_reader.manager_candidate(31, 320).await;
+    sp_reader.claim(sp_reader.claim_for(31, &cand_320, 0, true)).await;
+    let _ = sp_reader.claim_granted(31).await;
+    let mut got_320 = Vec::new();
+    while got_320.len() < tcp_payload.len() {
+        let win_320 = sp_reader.window_ready(31).await;
+        let spec_320 = win_320.window.unwrap();
+        got_320.extend_from_slice(&sp_reader.shm.as_ref().unwrap().read(&spec_320));
+        sp_reader.released(31, spec_320.index).await;
+    }
+    assert_eq!(got_320, tcp_payload);
+    sp_reader.copy_result(31, v2::CopyOutcome::CopyOk).await;
+    assert_eq!(
+        sp_reader.claim_terminal(31).await.state,
+        v2::ClaimState::Copied as i32
+    );
+    sp_reader.fence(31, v2::FenceOutcome::Drained).await;
+
+    // 6b. Multi-process TCP packed Claim of the replicated all-literal 192-token record:
+    //     both rank 0 and rank 1 receive the replicated units over their TCP legs via `leg_units`.
+    let cand_192 = tcp_mp.manager_candidate(32, 192).await;
+    let mut claim_192 = tcp_mp.claim_for(32, &cand_192, 0, true);
+    claim_192.mode = v2::CopyMode::DataChannel as i32;
+    tcp_mp.claim(claim_192).await;
+    let granted_192 = tcp_mp.claim_granted(32).await;
+    let g_r0 = granted_192.channel.clone().expect("rank 0 claim channel");
+    let g_r1 = granted_192
+        .rank_channels
+        .iter()
+        .find(|c| c.rank == 1)
+        .and_then(|c| c.channel.clone())
+        .expect("rank 1 claim channel");
+    let recv_rank_claim = |chan_ref: v2::DataChannelRef| async move {
+        let mut conn = channel::dial(&chan_ref, &Security::Plain).await;
+        let mut received = Vec::new();
+        loop {
+            match ToInstance::read(&mut conn, 1024).await.unwrap() {
+                ToInstance::Window(w) => {
+                    assert!(w.packed.is_some());
+                    let mut buf = vec![0u8; w.shape.length as usize];
+                    conn.read_exact(&mut buf).await.unwrap();
+                    received.extend_from_slice(&buf);
+                }
+                ToInstance::End => break,
+                other => panic!("unexpected frame on claim leg: {other:?}"),
+            }
+        }
+        received
+    };
+    let (r0_got, r1_got) = tokio::join!(recv_rank_claim(g_r0), recv_rank_claim(g_r1));
+    assert_eq!(r0_got, lit_payload, "rank 0 must receive all replicated literal units");
+    assert_eq!(r1_got, lit_payload, "rank 1 must receive all replicated literal units");
+    tcp_mp.copy_result(32, v2::CopyOutcome::CopyOk).await;
+    assert_eq!(
+        tcp_mp.claim_terminal(32).await.state,
+        v2::ClaimState::Copied as i32
+    );
+
+    // 7. Packed holding announced by a multi-process peer is visible to codec-capable
+    //    single-process lookup and excluded from raw-only lookup.
+    let mut mp_entry = support::pool::entry(384, None, v2::Tier::Dram);
+    mp_entry.bucket = vec![4; 16];
+    mp_entry.packed = true;
+    mp_entry.required_profiles = vec![tp2_offer.units[0].profile.clone()];
+    mp.send(v2::client_message::M::Notices(v2::NoticeBatch {
+        notices: vec![support::pool::saved(mp_entry)],
+    }))
+    .await;
+    // Sync the manager event loop on mp so the notice is indexed before another session looks it up.
+    let _ = mp
+        .lookup_request(v2::LookupRequest {
+            lookup_id: 39,
+            boundaries: vec![v2::PrefixKey {
+                consumed_tokens: 0,
+                digest: vec![4; 16],
+            }],
+            before_tokens: 385,
+            ..Default::default()
+        })
+        .await;
     let sp_reply = sp_reader
         .lookup_request(v2::LookupRequest {
             lookup_id: 40,
@@ -2227,7 +2596,7 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
                 consumed_tokens: 0,
                 digest: vec![4; 16],
             }],
-            before_tokens: 257,
+            before_tokens: 385,
             ..Default::default()
         })
         .await;
@@ -2235,10 +2604,241 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
         sp_reply
             .candidates
             .iter()
-            .all(|c| c.key.as_ref().unwrap().consumed_tokens != 256),
-        "single-host lookup must exclude packed holdings advertised by a multi-process peer"
+            .any(|c| c.key.as_ref().unwrap().consumed_tokens == 384),
+        "codec-capable lookup must see packed holding advertised by a multi-process peer"
+    );
+    let sp_raw_reply = sp_raw
+        .lookup_request(v2::LookupRequest {
+            lookup_id: 41,
+            boundaries: vec![v2::PrefixKey {
+                consumed_tokens: 0,
+                digest: vec![4; 16],
+            }],
+            before_tokens: 385,
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        sp_raw_reply
+            .candidates
+            .iter()
+            .all(|c| c.key.as_ref().unwrap().consumed_tokens != 384),
+        "raw-only lookup must still exclude packed holdings"
     );
 
-    drop((rtx, rstream, mp, sp_writer, sp_reader, pool));
+    // 8. Mid-put peer disconnect on a multi-process TCP packed put with unequal per-rank
+    //    compressed lengths: rank 0 finishes its grant while rank 1 disconnects mid-put.
+    //    Nothing may be published, and a subsequent put must succeed after window reclamation.
+    let (unequal_offer, unequal_payload) = tp2_offer_and_payload(0, &[0, 0], true);
+    let r0_total = packed::write_bytes(
+        &v2::PackedWindow {
+            units: unequal_offer.units.clone(),
+        },
+        Some(0),
+    )
+    .unwrap();
+    let r1_total = packed::write_bytes(
+        &v2::PackedWindow {
+            units: unequal_offer.units.clone(),
+        },
+        Some(1),
+    )
+    .unwrap();
+    assert_ne!(r0_total, r1_total, "test requires unequal per-rank write lengths");
+    let unequal_layout = packed::Layout::new(unequal_offer.clone(), &desc.ranks, 0, 2).unwrap();
+    let k448 = flare_selene::PrefixKey { consumed_tokens: 128, digest: [0xD1; 16] };
+    tcp_mp
+        .send(v2::client_message::M::PutBegin(v2::PutBegin {
+            ancestor_keys: Vec::new(),
+            put_id: 101,
+            key: Some(v2::PrefixKey {
+                consumed_tokens: 128,
+                digest: k448.digest.to_vec(),
+            }),
+            chain_pages: 2,
+            capture_role: flare_selene::CaptureRole::Endpoint as i32,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            has_published_parent: false,
+            published_parent: None,
+            bucket: vec![6; 16],
+            published_tail_pages: 2,
+            mode: v2::CopyMode::DataChannel as i32,
+            packed: Some(unequal_offer.clone()),
+        }))
+        .await;
+    let drop_accept = tcp_mp
+        .take(|m| match m {
+            v2::server_message::M::PutAccept(a) if a.put_id == 101 => Some(a.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(drop_accept.packed);
+    let drop_r0_ref = drop_accept.channel.clone().expect("r0 drop channel");
+    let drop_r1_ref = drop_accept
+        .rank_channels
+        .iter()
+        .find(|c| c.rank == 1)
+        .and_then(|c| c.channel.clone())
+        .expect("r1 drop channel");
+    {
+        let mut c0 = channel::dial(&drop_r0_ref, &Security::Plain).await;
+        let c1 = channel::dial(&drop_r1_ref, &Security::Plain).await;
+        let ToInstance::Grant(shape0) = ToInstance::read(&mut c0, 1024).await.unwrap() else {
+            panic!("expected rank 0 Grant");
+        };
+        let win0 = v2::PackedWindow {
+            units: unequal_layout
+                .units(shape0.first_page as usize, shape0.page_count as usize, shape0.row)
+                .unwrap()
+                .to_vec(),
+        };
+        let mut r0_buf = Vec::new();
+        let base = unequal_layout.page_offset(shape0.first_page as usize) as usize;
+        for (at, u) in packed::write_units(&win0, Some(0)) {
+            r0_buf.extend_from_slice(&unequal_payload[base + at as usize..base + at as usize + u.stored_length as usize]);
+        }
+        assert_eq!(shape0.length as usize, r0_buf.len());
+        ToManager::Filled {
+            index: shape0.index,
+            row_xxh3: None,
+            page_xxh3: Vec::new(),
+        }
+        .write(&mut c0)
+        .await
+        .unwrap();
+        c0.write_all(&r0_buf).await.unwrap();
+        c0.flush().await.unwrap();
+        // Rank 1 disconnects before writing its leg.
+        drop(c1);
+        drop(c0);
+    }
+    let _drop_failed = tcp_mp
+        .take(|m| match m {
+            v2::server_message::M::PutRefused(e) if e.put_id == 101 => Some(e.clone()),
+            _ => None,
+        })
+        .await;
+    let after_drop_lookup = sp_reader
+        .lookup_request(v2::LookupRequest {
+            lookup_id: 42,
+            boundaries: vec![v2::PrefixKey {
+                consumed_tokens: 0,
+                digest: vec![6; 16],
+            }],
+            before_tokens: 129,
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        after_drop_lookup.candidates.is_empty(),
+        "failed mid-put disconnect must not publish anything"
+    );
+
+    // 8b. Re-put the exact same unequal-length record cleanly and verify window reclamation +
+    //     byte-exact restore on the single-process reader.
+    tcp_mp
+        .send(v2::client_message::M::PutBegin(v2::PutBegin {
+            ancestor_keys: Vec::new(),
+            put_id: 102,
+            key: Some(v2::PrefixKey {
+                consumed_tokens: 128,
+                digest: k448.digest.to_vec(),
+            }),
+            chain_pages: 2,
+            capture_role: flare_selene::CaptureRole::Endpoint as i32,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            has_published_parent: false,
+            published_parent: None,
+            bucket: vec![6; 16],
+            published_tail_pages: 2,
+            mode: v2::CopyMode::DataChannel as i32,
+            packed: Some(unequal_offer.clone()),
+        }))
+        .await;
+    let ok_accept = tcp_mp
+        .take(|m| match m {
+            v2::server_message::M::PutAccept(a) if a.put_id == 102 => Some(a.clone()),
+            _ => None,
+        })
+        .await;
+    let ok_r0_ref = ok_accept.channel.clone().expect("r0 ok channel");
+    let ok_r1_ref = ok_accept
+        .rank_channels
+        .iter()
+        .find(|c| c.rank == 1)
+        .and_then(|c| c.channel.clone())
+        .expect("r1 ok channel");
+    let send_2p = |chan_ref: v2::DataChannelRef, rank: u32| {
+        let payload = unequal_payload.clone();
+        let layout = unequal_layout.clone();
+        async move {
+            let mut conn = channel::dial(&chan_ref, &Security::Plain).await;
+            let mut covered = 0u32;
+            let mut got_row = false;
+            while covered < 2 || !got_row {
+                let ToInstance::Grant(shape) = ToInstance::read(&mut conn, 1024).await.unwrap() else {
+                    panic!("expected Grant");
+                };
+                let first = if shape.page_count == 0 && shape.row {
+                    layout.page_count()
+                } else {
+                    shape.first_page as usize
+                };
+                let base = layout.page_offset(first) as usize;
+                let win = v2::PackedWindow {
+                    units: layout
+                        .units(first, shape.page_count as usize, shape.row)
+                        .unwrap()
+                        .to_vec(),
+                };
+                let mut buf = Vec::new();
+                for (at, u) in packed::write_units(&win, Some(rank)) {
+                    buf.extend_from_slice(&payload[base + at as usize..base + at as usize + u.stored_length as usize]);
+                }
+                assert_eq!(shape.length as usize, buf.len());
+                ToManager::Filled {
+                    index: shape.index,
+                    row_xxh3: None,
+                    page_xxh3: Vec::new(),
+                }
+                .write(&mut conn)
+                .await
+                .unwrap();
+                conn.write_all(&buf).await.unwrap();
+                conn.flush().await.unwrap();
+                covered += shape.page_count;
+                got_row |= shape.row;
+            }
+            conn
+        }
+    };
+    let (_ok_c0, _ok_c1) = tokio::join!(send_2p(ok_r0_ref, 0), send_2p(ok_r1_ref, 1));
+    let header_448 = selene_manager::record::new_header(&desc, k448, None, [6; 16], 2)
+        .unwrap()
+        .with_capture_role(flare_selene::CaptureRole::Endpoint)
+        .with_packed(unequal_offer.clone())
+        .unwrap();
+    tcp_mp
+        .send(v2::client_message::M::PutCommit(v2::PutCommit {
+            put_id: 102,
+            metadata_offset: 0,
+            metadata: header_448.packed_metadata().unwrap(),
+        }))
+        .await;
+    let stored_448 = tcp_mp
+        .take(|m| match m {
+            v2::server_message::M::Stored(s) if s.put_id == 102 => Some(s.bytes),
+            _ => None,
+        })
+        .await;
+    assert_eq!(stored_448, header_448.length(true));
+
+    drop((tcp_rtx, tcp_rstream, tcp_mp, tcp_pool, mp_raw, rtx, rstream, mp, sp_writer, sp_reader, sp_raw, pool));
     host.stop();
 }

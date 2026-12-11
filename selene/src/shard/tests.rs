@@ -148,6 +148,7 @@ use std::net::TcpListener;
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                packed_offers: Vec::new(),
                 started: Instant::now(),
             },
         );
@@ -185,6 +186,7 @@ use std::net::TcpListener;
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                packed_offers: Vec::new(),
                 started: Instant::now(),
             },
         );
@@ -224,6 +226,7 @@ use std::net::TcpListener;
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                packed_offers: Vec::new(),
                 started: Instant::now(),
             },
         );
@@ -266,6 +269,7 @@ use std::net::TcpListener;
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                packed_offers: Vec::new(),
                 started: Instant::now(),
             },
         );
@@ -444,6 +448,7 @@ use std::net::TcpListener;
             header,
             row,
             modified: SystemTime::now(),
+            world_packed: crate::record::WorldPacked::Local,
         }
     }
 
@@ -485,6 +490,7 @@ use std::net::TcpListener;
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                packed_offers: Vec::new(),
                 started: Instant::now() - JOB_TIMEOUT - Duration::from_secs(1),
             },
         );
@@ -718,6 +724,7 @@ fn record_read_failure_survives_rank_events_and_aggregation() {
             max_active: Duration::ZERO,
             saw_excluded_wait: false,
             header: None,
+            packed_offers: vec![None; 2],
             started: Instant::now(),
         },
     );
@@ -751,6 +758,7 @@ fn space_pressure_survives_rank_events_and_aggregation() {
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                packed_offers: Vec::new(),
                 started: Instant::now(),
             },
         );
@@ -840,6 +848,7 @@ fn agree_prunes_page_only_leaves_after_row_intersection() {
             row: true,
             bytes: h1.length(true),
             modified: SystemTime::now(),
+            world_packed: crate::record::WorldPacked::Local,
         },
         Scanned {
             path: dir.join("2.ckpt"),
@@ -847,12 +856,27 @@ fn agree_prunes_page_only_leaves_after_row_intersection() {
             row: true,
             bytes: h2.length(true),
             modified: SystemTime::now(),
+            world_packed: crate::record::WorldPacked::Local,
         },
     ];
     let mut peer = HashMap::new();
-    peer.insert(k1, (shape(&h1).unwrap(), true));
+    peer.insert(
+        k1,
+        SummaryEntry {
+            shape: shape(&h1).unwrap(),
+            row: true,
+            packed: SummaryPacked::Raw,
+        },
+    );
     // Peer lacks k2's row: intersecting drops k2's row, leaving k2 as a page-only leaf.
-    peer.insert(k2, (shape(&h2).unwrap(), false));
+    peer.insert(
+        k2,
+        SummaryEntry {
+            shape: shape(&h2).unwrap(),
+            row: false,
+            packed: SummaryPacked::Raw,
+        },
+    );
     let agreed = agree(&scanned, &[peer]).unwrap();
     assert_eq!(agreed.get(&k1), Some(&true));
     assert!(!agreed.contains_key(&k2), "page-only leaf must be pruned");
@@ -875,6 +899,7 @@ fn insert_pending_store(
             max_active: Duration::ZERO,
             saw_excluded_wait: false,
             header: None,
+            packed_offers: vec![None; 2],
             started: Instant::now(),
         },
     );
@@ -997,6 +1022,7 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                packed_offers: Vec::new(),
                 started: Instant::now() - elapsed,
             },
         );
@@ -1086,4 +1112,157 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
 
     drop(peer);
     let _ = transport.close();
+}
+
+
+#[test]
+fn mixed_raw_and_packed_ranks_stay_agreed_as_unexportable_and_chunked_summary_round_trips() {
+    use crate::shared::wire::{
+        PackedOffer, PackedUnit,
+        packed_unit::{Kind as UnitKind, Representation},
+    };
+    let rank_geom = [crate::testing::geometry(64, &[("k", 2048), ("v", 2048)], 4096)];
+    let make_header = |consumed: u64, parent: Option<PrefixKey>| {
+        Header::new(
+            &rank_geom,
+            [0x11; 32],
+            [0x22; 16],
+            PrefixKey {
+                consumed_tokens: consumed,
+                digest: [consumed as u8; 16],
+            },
+            parent,
+            [0x33; 16],
+            2,
+            std::time::SystemTime::UNIX_EPOCH,
+        )
+        .unwrap()
+    };
+    let make_scanned = |h: &Header, row: bool| Scanned {
+        header: h.clone(),
+        path: PathBuf::from(format!("rec-{}", h.key.consumed_tokens)),
+        row,
+        bytes: h.length(row),
+        modified: std::time::SystemTime::UNIX_EPOCH,
+        world_packed: crate::record::WorldPacked::Local,
+    };
+    let raw_h = make_header(128, None);
+    let make_offer = |profile_byte: u8| PackedOffer {
+        first_page: 0,
+        units: vec![
+            PackedUnit {
+                kind: UnitKind::Page as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![profile_byte; 32],
+                stored_length: 100,
+                original_length: raw_h.ranks[0].page_record_bytes(),
+                ..Default::default()
+            },
+            PackedUnit {
+                kind: UnitKind::Page as i32,
+                logical_index: 1,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![profile_byte; 32],
+                stored_length: 120,
+                original_length: raw_h.ranks[0].page_record_bytes(),
+                ..Default::default()
+            },
+            PackedUnit {
+                kind: UnitKind::Row as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![profile_byte; 32],
+                stored_length: 80,
+                original_length: raw_h.ranks[0].row_record_bytes(),
+                ..Default::default()
+            },
+        ],
+    };
+    let packed_h = raw_h.clone().with_packed(make_offer(0xAA)).unwrap();
+    let rec_v4 = make_scanned(&packed_h, true);
+    let rec_v3 = make_scanned(&raw_h, true);
+
+    // Mixed rank 0 = packed v4, rank 1 = raw v3 (all-literal fallback):
+    // agree MUST keep the key so valid local disk files are never deleted,
+    // while agreed_world_packed MUST mark it Unexportable (never leaking rank 0's local offer).
+    let peer_v3 = decode_summary(&summary(&[rec_v3.clone()]).unwrap()[5..]).unwrap();
+    let agreed = agree(&[rec_v4.clone()], &[peer_v3.clone()]).unwrap();
+    assert_eq!(agreed.get(&packed_h.key), Some(&true));
+    let wp = agreed_world_packed(&[rec_v4.clone()], &[peer_v3], &agreed);
+    assert_eq!(
+        wp.get(&packed_h.key),
+        Some(&crate::record::WorldPacked::Unexportable)
+    );
+
+    // Matching packed v4 on both ranks yields a valid World(Layout) covering world = 2.
+    let peer_v4 = decode_summary(&summary(&[rec_v4.clone()]).unwrap()[5..]).unwrap();
+    let wp_both = agreed_world_packed(&[rec_v4.clone()], &[peer_v4], &agreed);
+    match wp_both.get(&packed_h.key) {
+        Some(crate::record::WorldPacked::World(layout)) => {
+            assert_eq!(layout.page_count(), 2);
+            assert_eq!(layout.offer().units.len(), 6);
+        }
+        other => panic!("expected WorldPacked::World, got {other:?}"),
+    }
+
+    // Direct classify_world_packed: all-raw => Local, mixed => Unexportable, all-v4 => World.
+    assert_eq!(
+        classify_world_packed(Some(&raw_h), &[None, None]),
+        crate::record::WorldPacked::Local
+    );
+    assert_eq!(
+        classify_world_packed(Some(&packed_h), &[Some(make_offer(0xAA)), None]),
+        crate::record::WorldPacked::Unexportable
+    );
+    assert!(matches!(
+        classify_world_packed(
+            Some(&packed_h),
+            &[Some(make_offer(0xAA)), Some(make_offer(0xBB))]
+        ),
+        crate::record::WorldPacked::World(_)
+    ));
+
+    // Chunked summary framing over loopback Link with tiny chunk target forces multiple chunks.
+    let raw_h2 = make_header(256, Some(raw_h.key));
+    let rec2 = make_scanned(&raw_h2, true);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let mut tx = Link::new(client).unwrap();
+    let mut rx = Link::new(server).unwrap();
+    let to_send = vec![rec_v4.clone(), rec2.clone()];
+    let sender = std::thread::spawn(move || {
+        send_summary_with_chunk_target(&mut tx, &to_send, 64).unwrap();
+    });
+    let got = recv_summary(&mut rx, Duration::from_secs(5)).unwrap();
+    sender.join().unwrap();
+    assert_eq!(got.len(), 2);
+    assert!(got[&packed_h.key].packed.is_packed());
+    assert!(!got[&raw_h2.key].packed.is_packed());
+
+    // Pre-decode MAX_DIRECTORY bound rejects oversized packed offer in summary and event frames.
+    let oversized = vec![0u8; crate::shared::packed::MAX_DIRECTORY + 1];
+    let mut bad_sum = Writer::new(SUMMARY);
+    bad_sum
+        .u32(1)
+        .key(&packed_h.key)
+        .bytes(&[0u8; 16])
+        .u8(1)
+        .u8(1)
+        .blob(&oversized);
+    assert!(decode_summary(&bad_sum.finish()[5..]).is_err());
+
+    let mut bad_ev = Writer::new(EVENT);
+    bad_ev
+        .u8(Kind::Stored.code())
+        .u64(1)
+        .u8(1)
+        .u64(123)
+        .blob(&oversized);
+    assert!(decode_event_full(&bad_ev.finish()[5..]).is_err());
 }

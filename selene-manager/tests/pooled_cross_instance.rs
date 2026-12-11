@@ -61,21 +61,42 @@ const ENV_MANAGER: &str = "FLARE_CROSS_POOL_MANAGER";
 const ENV_RENDEZVOUS: &str = "FLARE_CROSS_POOL_RENDEZVOUS";
 const ENV_GPU_SEED: &str = "FLARE_CROSS_POOL_GPU_SEED";
 const ENV_DISK_LIMIT: &str = "FLARE_CROSS_POOL_DISK_LIMIT";
+const ENV_COMPRESSED: &str = "FLARE_CROSS_POOL_COMPRESSED";
 
 /// Sentinel prefix separating child protocol lines from libtest output (including single-threaded
 /// libtest formatting where `test rank_worker_process ... ` has no trailing newline).
 const PROTOCOL_PREFIX: &str = "@@FLARE_CROSS_POOL@@ ";
 
 fn local_geometry() -> CacheGeometry {
-    geometry(
+    local_geometry_mode(false)
+}
+
+fn local_geometry_mode(compressed: bool) -> CacheGeometry {
+    let mut g = geometry(
         PAGE_TOKENS,
         &[("k", PLANE_BYTES), ("v", PLANE_BYTES)],
         RANK_ROW_BYTES as u64,
-    )
+    );
+    if compressed {
+        g.placement = offload::KvCompression::Cpu;
+        for plane in g.planes.iter().chain([&g.row]) {
+            g.codec_fields.push(flare_selene::geometry::CodecField {
+                buffer: plane.name.clone(),
+                offset: 0,
+                length: plane.unit_bytes,
+                encoding: 0,
+            });
+        }
+    }
+    g
 }
 
 fn whole_geometry() -> Vec<CacheGeometry> {
     vec![local_geometry(); WORLD]
+}
+
+fn whole_geometry_mode(compressed: bool) -> Vec<CacheGeometry> {
+    vec![local_geometry_mode(compressed); WORLD]
 }
 
 fn record_bytes(geom: &[CacheGeometry]) -> u64 {
@@ -165,18 +186,22 @@ fn gpu_uuid(seed: u8, rank: usize) -> [u8; 16] {
     [seed.wrapping_add(rank as u8); 16]
 }
 
-fn rank_record_dir(root: &Path, rank: usize) -> PathBuf {
+fn rank_record_dir_mode(root: &Path, rank: usize, compressed: bool) -> PathBuf {
     root.join(format!("rank-{rank}"))
         .join(record::directory_name(
             &IDENTITY,
-            &shard_fingerprint(&local_geometry(), rank, WORLD),
+            &shard_fingerprint(&local_geometry_mode(compressed), rank, WORLD),
         ))
 }
 
-fn single_record_dir(root: &Path) -> PathBuf {
+fn rank_record_dir(root: &Path, rank: usize) -> PathBuf {
+    rank_record_dir_mode(root, rank, false)
+}
+
+fn single_record_dir_mode(root: &Path, compressed: bool) -> PathBuf {
     root.join("single").join(record::directory_name(
         &IDENTITY,
-        &fingerprint(&whole_geometry()),
+        &fingerprint(&whole_geometry_mode(compressed)),
     ))
 }
 
@@ -185,10 +210,253 @@ fn say(line: &str) {
     let _ = std::io::stdout().flush();
 }
 
+/// Multi-rank codec-capable test copier supporting both 1-rank (multi-process rank)
+/// and N-rank (single-process TP2) raw + v4 packed transfers over `GpuMemory`.
+struct MultiRankCodecCopier {
+    layout: flare_selene::Layout,
+    world: usize,
+    rank_page_bytes: usize,
+    rank_row_bytes: usize,
+    profile: [u8; 32],
+    page_plan: Arc<flare_selene::shared::codec::Plan>,
+    row_plan: Arc<flare_selene::shared::codec::Plan>,
+    gpu: GpuMemory,
+    replies: Vec<flare_selene::copier::Reply>,
+}
+
+impl MultiRankCodecCopier {
+    fn new(geometry: &[CacheGeometry], gpu: GpuMemory) -> Result<Self> {
+        let layout = flare_selene::Layout::new(geometry)?;
+        let profile = geometry[0]
+            .codec_profile()
+            .ok_or_else(|| Error::new("compressed test geometry lacks codec profile"))?;
+        let rank_page_bytes: usize = geometry[0]
+            .planes
+            .iter()
+            .map(|p| p.unit_bytes as usize)
+            .sum();
+        let rank_row_bytes = geometry[0].row.unit_bytes as usize;
+        let page_plan = Arc::new(
+            flare_selene::shared::codec::Plan::new(rank_page_bytes, &[])
+                .map_err(|e| Error::caused_by("page codec plan", e))?,
+        );
+        let row_plan = Arc::new(
+            flare_selene::shared::codec::Plan::new(rank_row_bytes, &[])
+                .map_err(|e| Error::caused_by("row codec plan", e))?,
+        );
+        Ok(Self {
+            layout,
+            world: geometry.len(),
+            rank_page_bytes,
+            rank_row_bytes,
+            profile,
+            page_plan,
+            row_plan,
+            gpu,
+            replies: Vec::new(),
+        })
+    }
+}
+
+impl PageCopier for MultiRankCodecCopier {
+    fn layout(&self) -> &flare_selene::Layout {
+        &self.layout
+    }
+
+    fn codec_profile(&self) -> Option<[u8; 32]> {
+        Some(self.profile)
+    }
+
+    fn codec_receive_profiles(&self) -> Vec<[u8; 32]> {
+        vec![self.profile]
+    }
+
+    fn submit(&mut self, job: flare_selene::copier::Job) -> Result<()> {
+        use flare_selene::shared::wire::{
+            PackedUnit,
+            packed_unit::{Kind, Representation},
+        };
+        let mut bytes = 0u64;
+        match job.direction {
+            flare_selene::Direction::Out => {
+                if let Some(win) = job.codec.as_ref() {
+                    let cap = win.capture.as_ref().expect("capture slot");
+                    let pages = self.gpu.pages.lock().unwrap();
+                    let rows = self.gpu.rows.lock().unwrap();
+                    let mut buf =
+                        vec![0u8; self.page_plan.max_packet().max(self.row_plan.max_packet())];
+                    for (i, (page, _)) in job.pages.iter().enumerate() {
+                        let whole = &pages[&page.0];
+                        for rank in 0..self.world {
+                            let start = rank * self.rank_page_bytes;
+                            let raw = &whole[start..start + self.rank_page_bytes];
+                            let base = PackedUnit {
+                                kind: Kind::Page as i32,
+                                logical_index: win.first + i as u64,
+                                stored_rank: rank as u32,
+                                original_length: raw.len() as u64,
+                                ..Default::default()
+                            };
+                            let (unit, n) = self
+                                .page_plan
+                                .encode_capture(base, &self.profile, raw, &mut buf, None)
+                                .unwrap();
+                            cap.push(unit, buf[..n].to_vec());
+                            bytes += n as u64;
+                        }
+                    }
+                    if let Some((slot, _)) = &job.row {
+                        let whole = &rows[&slot.0];
+                        for rank in 0..self.world {
+                            let start = rank * self.rank_row_bytes;
+                            let raw = &whole[start..start + self.rank_row_bytes];
+                            let base = PackedUnit {
+                                kind: Kind::Row as i32,
+                                logical_index: 0,
+                                stored_rank: rank as u32,
+                                original_length: raw.len() as u64,
+                                ..Default::default()
+                            };
+                            let (unit, n) = self
+                                .row_plan
+                                .encode_capture(base, &self.profile, raw, &mut buf, None)
+                                .unwrap();
+                            cap.push(unit, buf[..n].to_vec());
+                            bytes += n as u64;
+                        }
+                    }
+                } else {
+                    let pages = self.gpu.pages.lock().unwrap();
+                    let rows = self.gpu.rows.lock().unwrap();
+                    for (pid, addr) in &job.pages {
+                        let src = &pages[&pid.0];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(src.as_ptr(), *addr as *mut u8, src.len());
+                        }
+                        bytes += src.len() as u64;
+                    }
+                    if let Some((slot, addrs)) = &job.row {
+                        let src = &rows[&slot.0];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src.as_ptr(),
+                                addrs[0] as *mut u8,
+                                src.len(),
+                            );
+                        }
+                        bytes += src.len() as u64;
+                    }
+                }
+            }
+            flare_selene::Direction::In => {
+                let mut pages = self.gpu.pages.lock().unwrap();
+                let mut rows = self.gpu.rows.lock().unwrap();
+                if let Some(win) = job.codec.as_ref() {
+                    for pkt in &win.packets {
+                        assert!(
+                            pkt.unit.representation == Representation::Literal as i32
+                                || pkt.unit.profile.as_slice() == self.profile.as_slice(),
+                            "unexpected codec profile in restore packet"
+                        );
+                        let chunks = unsafe { pkt.chunks() };
+                        let is_page = pkt.unit.kind == Kind::Page as i32;
+                        let plan = if is_page {
+                            &self.page_plan
+                        } else {
+                            &self.row_plan
+                        };
+                        let mut raw = vec![0u8; pkt.unit.original_length as usize];
+                        if pkt.unit.representation == Representation::Literal as i32 {
+                            let mut off = 0;
+                            for c in &chunks {
+                                raw[off..off + c.len()].copy_from_slice(c);
+                                off += c.len();
+                            }
+                        } else {
+                            plan.decode_checked(
+                                &chunks,
+                                &mut raw,
+                                pkt.unit.stored_crc,
+                                pkt.unit.original_crc,
+                                None,
+                            )
+                            .unwrap();
+                        }
+                        bytes += pkt.unit.stored_length;
+                        let targets: Vec<usize> = if self.world == 1 {
+                            vec![0]
+                        } else {
+                            std::iter::once(pkt.unit.stored_rank as usize)
+                                .chain(pkt.unit.replicas.iter().map(|&r| r as usize))
+                                .collect()
+                        };
+                        if is_page {
+                            let local = (pkt.unit.logical_index - win.first) as usize;
+                            let pid = job.pages[local].0.0;
+                            let entry = pages
+                                .entry(pid)
+                                .or_insert_with(|| vec![0u8; self.world * self.rank_page_bytes]);
+                            for r in targets {
+                                let start = r * self.rank_page_bytes;
+                                entry[start..start + self.rank_page_bytes].copy_from_slice(&raw);
+                            }
+                        } else if let Some((slot, _)) = &job.row {
+                            let entry = rows
+                                .entry(slot.0)
+                                .or_insert_with(|| vec![0u8; self.world * self.rank_row_bytes]);
+                            for r in targets {
+                                let start = r * self.rank_row_bytes;
+                                entry[start..start + self.rank_row_bytes].copy_from_slice(&raw);
+                            }
+                        }
+                    }
+                } else {
+                    for (pid, addr) in &job.pages {
+                        let len = self.world * self.rank_page_bytes;
+                        let slice = unsafe { std::slice::from_raw_parts(*addr as *const u8, len) };
+                        pages.insert(pid.0, slice.to_vec());
+                        bytes += len as u64;
+                    }
+                    if let Some((slot, addrs)) = &job.row {
+                        let len = self.world * self.rank_row_bytes;
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(addrs[0] as *const u8, len) };
+                        rows.insert(slot.0, slice.to_vec());
+                        bytes += len as u64;
+                    }
+                }
+            }
+        }
+        self.replies.push(flare_selene::copier::Reply {
+            id: job.id,
+            window: job.window,
+            direction: job.direction,
+            result: Ok(()),
+            bytes,
+            elapsed: Duration::from_micros(1),
+            active_elapsed: None,
+        });
+        Ok(())
+    }
+
+    fn poll(&mut self, out: &mut Vec<flare_selene::copier::Reply>) {
+        out.append(&mut self.replies);
+    }
+
+    fn in_flight(&self) -> usize {
+        self.replies.len()
+    }
+
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Shares one `GpuMemory` between `PreparedPool` (`unmapped`) and `DiskStore` (`mapped`).
 #[derive(Default)]
 struct SharedGpuFactory {
     memory: Mutex<Option<GpuMemory>>,
+    compressed: bool,
 }
 
 impl SharedGpuFactory {
@@ -270,7 +538,13 @@ impl CopierFactory for SharedGpuFactory {
         _pool: &flare_selene::slab::SlabPool,
     ) -> Result<SharedCopier> {
         let memory = self.memory();
-        SimulatedGpu::shared_with(&geometry, memory)
+        if self.compressed {
+            Ok(Arc::new(Mutex::new(MultiRankCodecCopier::new(
+                &geometry, memory,
+            )?)))
+        } else {
+            SimulatedGpu::shared_with(&geometry, memory)
+        }
     }
 
     fn unmapped(
@@ -278,9 +552,16 @@ impl CopierFactory for SharedGpuFactory {
         _contexts: &[(usize, i32)],
         geometry: Vec<CacheGeometry>,
     ) -> Result<Box<dyn PageCopier>> {
-        let (copier, memory) = SimulatedGpu::new(&geometry)?;
-        *self.memory.lock().unwrap() = Some(memory);
-        Ok(Box::new(copier))
+        if self.compressed {
+            let memory = GpuMemory::default();
+            let copier = MultiRankCodecCopier::new(&geometry, memory.clone())?;
+            *self.memory.lock().unwrap() = Some(memory);
+            Ok(Box::new(copier))
+        } else {
+            let (copier, memory) = SimulatedGpu::new(&geometry)?;
+            *self.memory.lock().unwrap() = Some(memory);
+            Ok(Box::new(copier))
+        }
     }
 }
 
@@ -459,7 +740,13 @@ fn lookup_pooled(
     }
 }
 
-fn run_spanning_rank_zero(root: &Path, manager_addr: &str, gpu_seed: u8, disk_limit: u64) {
+fn run_spanning_rank_zero(
+    root: &Path,
+    manager_addr: &str,
+    gpu_seed: u8,
+    disk_limit: u64,
+    compressed: bool,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     say(&format!("rendezvous {port}"));
@@ -470,12 +757,12 @@ fn run_spanning_rank_zero(root: &Path, manager_addr: &str, gpu_seed: u8, disk_li
         .map(|(_, remote, local)| (*remote, *local))
         .collect();
 
-    let local = local_geometry();
+    let local = local_geometry_mode(compressed);
     let offer = PoolOffer {
         enabled: true,
         identity: IDENTITY,
         layout: fingerprint(std::slice::from_ref(&local)),
-        codec_profile: None,
+        codec_profile: local.codec_profile(),
         rank: 0,
         world: WORLD,
         gpu_uuid: gpu_uuid(gpu_seed, 0),
@@ -527,6 +814,11 @@ fn run_spanning_rank_zero(root: &Path, manager_addr: &str, gpu_seed: u8, disk_li
         .unwrap();
 
     let options = PrefixCacheOffload {
+        compression: if compressed {
+            offload::KvCompression::Cpu
+        } else {
+            offload::KvCompression::Off
+        },
         memory_bytes: Some(0),
         disk: Some(root.join("rank-0")),
         disk_limit: Some(disk_limit),
@@ -549,7 +841,10 @@ fn run_spanning_rank_zero(root: &Path, manager_addr: &str, gpu_seed: u8, disk_li
     )
     .unwrap();
 
-    let factory = SharedGpuFactory::default();
+    let factory = SharedGpuFactory {
+        memory: Mutex::new(None),
+        compressed,
+    };
     startup.attach(prepared, &factory).unwrap();
 
     join_rank_zero(startup.shared(), &addresses, |offers| {
@@ -730,16 +1025,17 @@ fn run_spanning_peer(
     rendezvous: &str,
     gpu_seed: u8,
     disk_limit: u64,
+    compressed: bool,
 ) {
     let mut stream = TcpStream::connect(rendezvous).unwrap();
     stream.write_all(&(rank as u32).to_le_bytes()).unwrap();
 
-    let local = local_geometry();
+    let local = local_geometry_mode(compressed);
     let offer = PoolOffer {
         enabled: true,
         identity: IDENTITY,
         layout: fingerprint(std::slice::from_ref(&local)),
-        codec_profile: None,
+        codec_profile: local.codec_profile(),
         rank,
         world: WORLD,
         gpu_uuid: gpu_uuid(gpu_seed, rank),
@@ -782,6 +1078,11 @@ fn run_spanning_peer(
         .unwrap();
 
     let options = PrefixCacheOffload {
+        compression: if compressed {
+            offload::KvCompression::Cpu
+        } else {
+            offload::KvCompression::Off
+        },
         memory_bytes: Some(0),
         disk: Some(root.join(format!("rank-{rank}"))),
         disk_limit: Some(disk_limit),
@@ -804,7 +1105,10 @@ fn run_spanning_peer(
     )
     .unwrap();
 
-    let factory = SharedGpuFactory::default();
+    let factory = SharedGpuFactory {
+        memory: Mutex::new(None),
+        compressed,
+    };
     startup.attach(prepared, &factory).unwrap();
 
     let service = join_peer(startup.shared(), rank, &factory, |record| {
@@ -876,15 +1180,24 @@ fn rank_worker_process() {
         .expect("missing disk limit")
         .parse()
         .unwrap();
+    let compressed = std::env::var(ENV_COMPRESSED).ok().as_deref() == Some("1");
     match role.as_str() {
-        "rank0" => run_spanning_rank_zero(&root, &manager, gpu_seed, disk_limit),
+        "rank0" => run_spanning_rank_zero(&root, &manager, gpu_seed, disk_limit, compressed),
         "peer" => {
             let rank: usize = std::env::var(ENV_RANK)
                 .expect("missing peer rank")
                 .parse()
                 .unwrap();
             let rendezvous = std::env::var(ENV_RENDEZVOUS).expect("missing rendezvous");
-            run_spanning_peer(rank, &root, &manager, &rendezvous, gpu_seed, disk_limit);
+            run_spanning_peer(
+                rank,
+                &root,
+                &manager,
+                &rendezvous,
+                gpu_seed,
+                disk_limit,
+                compressed,
+            );
         }
         other => panic!("unknown role {other}"),
     }
@@ -990,14 +1303,26 @@ struct SpanningInstance {
     rank0: RankProcess,
     peers: Vec<RankProcess>,
     root: PathBuf,
+    compressed: bool,
 }
 
 impl SpanningInstance {
     fn start(root: PathBuf, manager_addr: &str, gpu_seed: u8, disk_limit: u64) -> Self {
+        Self::start_mode(root, manager_addr, gpu_seed, disk_limit, false)
+    }
+
+    fn start_mode(
+        root: PathBuf,
+        manager_addr: &str,
+        gpu_seed: u8,
+        disk_limit: u64,
+        compressed: bool,
+    ) -> Self {
         fs::create_dir_all(&root).unwrap();
         let root_str = root.to_str().unwrap().to_owned();
         let gpu_seed_str = gpu_seed.to_string();
         let limit_str = disk_limit.to_string();
+        let comp_str = if compressed { "1" } else { "0" };
         let mut rank0 = RankProcess::spawn(
             format!("spanning(seed={gpu_seed}) rank 0"),
             &[
@@ -1006,6 +1331,7 @@ impl SpanningInstance {
                 (ENV_MANAGER, manager_addr),
                 (ENV_GPU_SEED, &gpu_seed_str),
                 (ENV_DISK_LIMIT, &limit_str),
+                (ENV_COMPRESSED, comp_str),
             ],
         );
         let line = rank0.expect("rendezvous ", Duration::from_secs(30));
@@ -1024,6 +1350,7 @@ impl SpanningInstance {
                     (ENV_RENDEZVOUS, &rendezvous),
                     (ENV_GPU_SEED, &gpu_seed_str),
                     (ENV_DISK_LIMIT, &limit_str),
+                    (ENV_COMPRESSED, comp_str),
                 ],
             ));
         }
@@ -1031,7 +1358,12 @@ impl SpanningInstance {
         for peer in &mut peers {
             peer.expect("ready", Duration::from_secs(30));
         }
-        Self { rank0, peers, root }
+        Self {
+            rank0,
+            peers,
+            root,
+            compressed,
+        }
     }
 
     fn seed(&mut self, seed: u32, pages: [u32; 2], slot: u32) {
@@ -1053,10 +1385,20 @@ impl SpanningInstance {
             .expect(&format!("stored ok {id} "), Duration::from_secs(30));
         let file = record::file_name(&key_for(seed));
         for rank in 0..WORLD {
+            let path = rank_record_dir_mode(&self.root, rank, self.compressed).join(&file);
             assert!(
-                rank_record_dir(&self.root, rank).join(&file).is_file(),
+                path.is_file(),
                 "missing sharded record file on rank {rank}"
             );
+            if self.compressed {
+                let mut f = fs::File::open(&path).unwrap();
+                let meta = Header::read_metadata(&mut f).unwrap();
+                let header = Header::decode(&meta).unwrap();
+                assert!(
+                    header.packed.is_some(),
+                    "expected v4 packed record on rank {rank}"
+                );
+            }
         }
     }
 
@@ -1077,12 +1419,20 @@ impl SpanningInstance {
 
     fn has_any_local_record(&self, seed: u32) -> bool {
         let file = record::file_name(&key_for(seed));
-        (0..WORLD).any(|rank| rank_record_dir(&self.root, rank).join(&file).exists())
+        (0..WORLD).any(|rank| {
+            rank_record_dir_mode(&self.root, rank, self.compressed)
+                .join(&file)
+                .exists()
+        })
     }
 
     fn has_all_local_records(&self, seed: u32) -> bool {
         let file = record::file_name(&key_for(seed));
-        (0..WORLD).all(|rank| rank_record_dir(&self.root, rank).join(&file).is_file())
+        (0..WORLD).all(|rank| {
+            rank_record_dir_mode(&self.root, rank, self.compressed)
+                .join(&file)
+                .is_file()
+        })
     }
 
     fn spill(&mut self, id: u64, trigger_seed: u32, evicted_seed: u32, pages: [u32; 2], slot: u32) {
@@ -1163,7 +1513,17 @@ struct SingleProcessInstance {
 
 impl SingleProcessInstance {
     fn start(root: &Path, manager_addr: &str, gpu_seed: u8, disk_limit: u64) -> Self {
-        let geom = whole_geometry();
+        Self::start_mode(root, manager_addr, gpu_seed, disk_limit, false)
+    }
+
+    fn start_mode(
+        root: &Path,
+        manager_addr: &str,
+        gpu_seed: u8,
+        disk_limit: u64,
+        compressed: bool,
+    ) -> Self {
+        let geom = whole_geometry_mode(compressed);
         let pool_options = PoolOptions {
             address: manager_addr.to_owned(),
             ca: None,
@@ -1193,6 +1553,11 @@ impl SingleProcessInstance {
             .unwrap();
 
         let options = PrefixCacheOffload {
+            compression: if compressed {
+                offload::KvCompression::Cpu
+            } else {
+                offload::KvCompression::Off
+            },
             memory_bytes: Some(0),
             disk: Some(root.join("single")),
             disk_limit: Some(disk_limit),
@@ -1215,7 +1580,10 @@ impl SingleProcessInstance {
         )
         .unwrap();
 
-        let factory = SharedGpuFactory::default();
+        let factory = SharedGpuFactory {
+            memory: Mutex::new(None),
+            compressed,
+        };
         startup.attach(prepared, &factory).unwrap();
         let binding = startup.binding(0).unwrap();
         let store = offload::open(binding.take().unwrap(), &factory).unwrap();
@@ -1224,7 +1592,7 @@ impl SingleProcessInstance {
         Self {
             store,
             factory,
-            dir: single_record_dir(root),
+            dir: single_record_dir_mode(root, compressed),
             exports: ExportTracker::default(),
             pending: VecDeque::new(),
         }
@@ -1472,4 +1840,159 @@ fn multi_process_and_single_process_instances_share_live_exports_both_ways() {
 
     single.close();
     spanning.shutdown();
+}
+
+
+#[test]
+fn multi_process_and_single_process_instances_share_compressed_v4_spilled_records() {
+    let Some(root) = test_directory("pooled", "cross-instance-spill-v4") else {
+        return;
+    };
+    let root = RootGuard(root);
+    let (_manager, manager_addr) = start_tcp_manager();
+
+    // Measure the real v4 compressed file size on rank 0 using a generous initial store so
+    // the second store deterministically triggers disk eviction and pool Put.
+    let probe_dir = root.0.join("probe");
+    let mut probe = SpanningInstance::start_mode(probe_dir.clone(), &manager_addr, 0x05, 1 << 20, true);
+    probe.seed(1, [1, 2], 1);
+    probe.store(1, 1, [1, 2], 1);
+    let rank0_file = rank_record_dir_mode(&probe_dir, 0, true).join(record::file_name(&key_for(1)));
+    let rank_v4_bytes = fs::metadata(&rank0_file).unwrap().len();
+    assert!(
+        rank_v4_bytes < record_bytes(&[local_geometry()]),
+        "v4 compressed rank file ({rank_v4_bytes} B) should be smaller than raw ({} B)",
+        record_bytes(&[local_geometry()])
+    );
+    probe.shutdown();
+
+    // DiskStore reserves uncompressed footprint before compressing, so keep limit >= raw
+    // footprint for one record while ensuring a second record overflows (rank_v4_bytes + raw).
+    let rank_limit = record_bytes(&[local_geometry()]);
+    let whole_limit = record_bytes(&whole_geometry());
+
+    // Direction 1: multi-process TP2 (2 OS processes over TCP with KvCompression::Cpu) stores
+    // compressed v4 records on both ranks' disks, spills seed 111 into selene-manager via a
+    // world-wide packed Put, and shuts down. Single-process TP2 restores seed 111 byte-exact.
+    let mut writer_span = SpanningInstance::start_mode(
+        root.0.join("span-writer-v4"),
+        &manager_addr,
+        0x60,
+        rank_limit,
+        true,
+    );
+    writer_span.seed(111, [1, 2], 1);
+    writer_span.store(1, 111, [1, 2], 1);
+    writer_span.evict_gpu(111);
+    writer_span.seed(112, [3, 4], 2);
+    writer_span.spill(2, 112, 111, [3, 4], 2);
+    writer_span.shutdown();
+
+    let mut single = SingleProcessInstance::start_mode(
+        &root.0.join("single-peer-v4"),
+        &manager_addr,
+        0x70,
+        whole_limit,
+        true,
+    );
+    single.fetch_and_verify(111, Tier::Dram, [10, 11], 3);
+
+    // Direction 2: single-process TP2 writes compressed v4 seed 121, spills it into
+    // selene-manager, and closes. A fresh multi-process TP2 instance (2 fresh OS processes)
+    // claims seed 121 from Tier::Dram and decodes bit-exact pages + row on both ranks.
+    single.seed(121, [20, 21], 4);
+    single.store(3, 121, [20, 21], 4);
+    single.evict_gpu(121);
+    single.seed(122, [22, 23], 5);
+    single.spill(4, 122, 121, [22, 23], 5);
+    single.close();
+
+    let mut reader_span = SpanningInstance::start_mode(
+        root.0.join("span-reader-v4"),
+        &manager_addr,
+        0x80,
+        rank_limit,
+        true,
+    );
+    reader_span.fetch_and_verify(121, "dram", [30, 31], 6);
+    reader_span.shutdown();
+}
+
+#[test]
+fn multi_process_and_single_process_instances_share_compressed_v4_live_exports_and_restart_recovery() {
+    let Some(root) = test_directory("pooled", "cross-instance-live-v4") else {
+        return;
+    };
+    let root = RootGuard(root);
+    let (_manager, manager_addr) = start_tcp_manager();
+    let generous_limit = 1 << 20;
+
+    let span_dir = root.0.join("span-live-v4");
+    let mut spanning = SpanningInstance::start_mode(
+        span_dir.clone(),
+        &manager_addr,
+        0x90,
+        generous_limit,
+        true,
+    );
+    let mut single = SingleProcessInstance::start_mode(
+        &root.0.join("single-live-v4"),
+        &manager_addr,
+        0xA0,
+        generous_limit,
+        true,
+    );
+
+    // Direction 1: multi-process TP2 stores compressed v4 seed 131 to sharded disks, serves a
+    // live Tier::Gpu export while resident, then evicts GPU and serves a live Tier::Nvme packed
+    // host export to single-process TP2.
+    spanning.seed(131, [1, 2], 1);
+    spanning.store(1, 131, [1, 2], 1);
+    single.fetch_and_verify(131, Tier::Gpu, [10, 11], 2);
+    assert_eq!(spanning.exports_served(131), 1);
+    spanning.evict_gpu(131);
+    assert!(spanning.has_all_local_records(131));
+    assert!(!single.has_local_record(131));
+    single.fetch_and_verify(131, Tier::Nvme, [12, 13], 3);
+    assert_eq!(spanning.exports_served(131), 1);
+
+    // Direction 2: single-process TP2 stores compressed v4 seed 141 to local disk, serves a live
+    // Tier::Gpu export while resident, then evicts GPU and serves a live Tier::Nvme packed host
+    // export to multi-process TP2.
+    single.seed(141, [20, 21], 4);
+    single.store(2, 141, [20, 21], 4);
+    spanning.fetch_and_verify_while(141, "gpu", [30, 31], 5, || single.pump_exports());
+    assert_eq!(single.exports_served(141), 1);
+    single.evict_gpu(141);
+    assert!(!spanning.has_any_local_record(141));
+    assert!(single.has_local_record(141));
+    spanning.fetch_and_verify_while(141, "nvme", [32, 33], 6, || single.pump_exports());
+    assert_eq!(single.exports_served(141), 1);
+
+    // Restart recovery: shut down multi-process TP2 and relaunch it on the same sharded disk
+    // directories so `join_rank_zero` + `join_peer` recover and rebuild `world_packed` from
+    // disk summaries, then verify a fresh single-process TP2 restores seed 131 via live Tier::Nvme
+    // packed export from the restarted multi-process instance.
+    single.close();
+    spanning.shutdown();
+
+    let restarted_span = SpanningInstance::start_mode(
+        span_dir,
+        &manager_addr,
+        0xB0,
+        generous_limit,
+        true,
+    );
+    assert!(restarted_span.has_all_local_records(131));
+    let mut fresh_single = SingleProcessInstance::start_mode(
+        &root.0.join("single-after-restart-v4"),
+        &manager_addr,
+        0xC0,
+        generous_limit,
+        true,
+    );
+    fresh_single.fetch_and_verify(131, Tier::Nvme, [40, 41], 7);
+
+    fresh_single.close();
+    restarted_span.shutdown();
 }

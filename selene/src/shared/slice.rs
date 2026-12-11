@@ -274,6 +274,55 @@ impl SliceLayout {
         })
     }
 
+    /// Raw-pointer sibling of [`slice_sums`](Self::slice_sums) for shared multi-process windows
+    /// where sibling ranks may still be writing their own disjoint slices concurrently.
+    ///
+    /// # Safety
+    /// `window` must point to `window_len` readable bytes across rank `rank`'s slices, and no
+    /// other thread or process may concurrently write rank `rank`'s slices during this call.
+    pub unsafe fn slice_sums_disjoint(
+        &self,
+        rank: usize,
+        window: *const u8,
+        window_len: usize,
+        pages: u32,
+        row: bool,
+    ) -> Result<SliceSums> {
+        self.check(rank, window_len, pages, row)?;
+        if self.slice_bytes(rank, pages, row) == 0 {
+            return Ok(SliceSums {
+                pages: vec![checksum(&[]); pages as usize],
+                row: row.then(|| checksum(&[])),
+            });
+        }
+        if window.is_null() {
+            return Err(Error::new("null shared window pointer"));
+        }
+        let mine = &self.ranks[rank];
+        let mut page_sums = Vec::with_capacity(pages as usize);
+        for page in 0..pages {
+            let at = self.page_at(rank, page) as usize;
+            // SAFETY: `check` verified bounds inside `window_len`, and caller guarantees no
+            // concurrent writes to rank `rank`'s disjoint slices.
+            let slice =
+                unsafe { std::slice::from_raw_parts(window.add(at), mine.page_len as usize) };
+            page_sums.push(checksum(slice));
+        }
+        let row_sum = if row {
+            let at = self.row_at(rank, pages) as usize;
+            // SAFETY: as above for rank `rank`'s disjoint row slice.
+            let slice =
+                unsafe { std::slice::from_raw_parts(window.add(at), mine.row_len as usize) };
+            Some(checksum(slice))
+        } else {
+            None
+        };
+        Ok(SliceSums {
+            pages: page_sums,
+            row: row_sum,
+        })
+    }
+
     /// Checksums of a channel window holding one rank's packed records.
     pub fn packed_sums(
         &self,

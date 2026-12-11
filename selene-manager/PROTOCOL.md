@@ -504,13 +504,14 @@ instance (quarantining open transfers on that rank while draining submitted copi
 `OpenSession.codec` / `SessionOpened.codec` and `RankAttach.codec` / `RankAttached.codec`
 negotiate revision 4 and up to 64 sorted 32-byte receive-profile digests (absent acknowledgment
 means raw-only). All ranks of a multi-process instance must offer identical capabilities
-(mismatches refuse before superseding the live rank). Packed negotiation and transfers apply
-exclusively to single-process sessions (`rank_secret` empty, process world size 1, including
-single-host `TP >= 2`). Multi-process sessions negotiate raw-only (`codec` absent in replies),
-refuse `PutBegin.packed`, and exclude packed holdings and offers (including all-literal v4
-records) on lookup, claim, and export on both sides while raw v3 records remain claimable.
+(mismatches refuse before superseding the live rank), and `RankAttached.codec` echoes the
+session's negotiated capabilities. Packed negotiation and transfers apply to both single-process
+and multi-process sessions (`TP >= 2` across processes): on multi-process packed puts and
+exports, each rank writes only the disjoint unit byte ranges where `stored_rank == rank` (over
+shared windows or its data-channel leg), and on multi-process packed claims, each rank receives
+the units where `stored_rank == rank` or `rank` is in `replicas`.
 
-For single-process sessions, holdings may be raw or packed and `PutBegin.packed` supplies
+Holdings may be raw or packed and `PutBegin.packed` supplies
 pre-encoded units (`PutAccept.packed` confirms). Lookup and claim require the receiver to
 advertise every packed profile in the chain; `Record.packed` and `WindowSpec.packed` order units
 by absolute page index and stored rank, then endpoint row ranks, with replica destinations.

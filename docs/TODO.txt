@@ -174,11 +174,6 @@
     prefix-cache-offload.md section 4 must hold before derived host-store
     defaults are implemented.
 
-[ ] Support `--lossless-kv-compression cpu|gpu` with multi-host `--rank` +
-    `--prefix-cache-pool` by building world-wide packed offers and teaching
-    `selene/src/pool/records.rs` v4 headers, directories, and packed slicing
-    (currently rejected at startup in `selene/src/offload.rs`).
-
 [ ] Decide whether durable Selene manager records are isolated by pool name. A
     manager started with a different --name on the same --root recovers the
     records under its own name (selene-manager/src/disk.rs). Close when the

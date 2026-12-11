@@ -246,15 +246,34 @@ const MIN_AHEAD_BYTES: u64 = 2 * 4 << 20;
 pub(crate) struct FileSpan {
     pub path: PathBuf,
     pub header: Header,
+    pub world_packed: crate::record::WorldPacked,
     open: Option<OpenSpan>,
 }
 
 impl FileSpan {
+    #[cfg(test)]
     pub(crate) fn new(path: PathBuf, header: Header) -> Self {
+        Self::with_world_packed(path, header, crate::record::WorldPacked::Local)
+    }
+
+    pub(crate) fn with_world_packed(
+        path: PathBuf,
+        header: Header,
+        world_packed: crate::record::WorldPacked,
+    ) -> Self {
         Self {
             path,
             header,
+            world_packed,
             open: None,
+        }
+    }
+
+    fn pool_packed_layout(&self) -> Option<&Arc<crate::shared::packed::Layout>> {
+        match &self.world_packed {
+            crate::record::WorldPacked::Local => self.header.packed.as_ref(),
+            crate::record::WorldPacked::World(layout) => Some(layout),
+            crate::record::WorldPacked::Unexportable => None,
         }
     }
 }
@@ -294,12 +313,13 @@ impl HostPin for FilePin {
     fn is_packed(&self, record: usize) -> bool {
         self.spans
             .get(record)
-            .is_some_and(|s| s.header.packed.is_some())
+            .is_some_and(|s| s.pool_packed_layout().is_some())
     }
 
     fn packed_offer_for(&self, record: usize) -> Option<crate::shared::wire::PackedOffer> {
         let rec = self.chain.records.get(record)?;
-        let layout = self.spans.get(record)?.header.packed.as_ref()?;
+        let span = self.spans.get(record)?;
+        let layout = span.pool_packed_layout()?;
         let start = layout.offer().first_page + u64::from(rec.first_page);
         let units = layout
             .units(rec.first_page as usize, rec.pages as usize, rec.row)?

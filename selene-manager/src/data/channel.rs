@@ -75,12 +75,12 @@ pub struct WindowOut {
 }
 
 /// A put's window, granted by the store for the instance to fill.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct GrantOut {
     pub shape: Shape,
     pub region: Region,
     pub offset: u64,
-    pub packed: bool,
+    pub packed: Option<flare_selene::shared::wire::PackedWindow>,
 }
 
 /// What a handler reports. `Closed` is always last, unless `Quarantined` withholds it.
@@ -879,10 +879,11 @@ async fn receive_windows(
                 continue;
             }
             for grant in grants {
+                let shape = grant.shape;
                 // Tell the reader first: the instance may answer before this write returns.
                 let _ = expect.send(grant);
                 within(IO_TIMEOUT, "the instance stopped reading", async {
-                    ToInstance::Grant(grant.shape).write(&mut writer).await?;
+                    ToInstance::Grant(shape).write(&mut writer).await?;
                     writer.flush().await
                 })
                 .await?;
@@ -905,7 +906,7 @@ async fn receive_windows(
             else {
                 return Err(invalid("the instance sent a frame a put does not take"));
             };
-            let sums_ok = if grant.packed {
+            let sums_ok = if grant.packed.is_some() {
                 page_xxh3.is_empty() && row_xxh3.is_none()
             } else {
                 page_xxh3.len() == grant.shape.page_count as usize
@@ -915,8 +916,45 @@ async fn receive_windows(
                 return Err(invalid("a filled window does not match its grant"));
             }
             // SAFETY: the handler owns this window until `Closed`; the store leased this window to the put.
-            match entry.slicing.as_ref().filter(|_| !grant.packed) {
-                None => {
+            match (&grant.packed, entry.slicing.as_ref()) {
+                (Some(manifest), Some((layout, rank))) if layout.world() > 1 => {
+                    let expected_len =
+                        flare_selene::shared::packed::write_bytes(manifest, Some(*rank as u32))
+                            .map_err(|error| invalid(error.to_string()))?;
+                    if grant.shape.length != expected_len {
+                        return Err(invalid("a packed rank window's length is not its units'"));
+                    }
+                    let mut buf = vec![0u8; grant.shape.length as usize];
+                    within(
+                        IO_TIMEOUT,
+                        "the instance stopped writing",
+                        reader.read_exact(&mut buf),
+                    )
+                    .await?;
+                    let window_len: u64 = manifest
+                        .units
+                        .iter()
+                        .try_fold(0u64, |acc, u| acc.checked_add(u.stored_length))
+                        .ok_or_else(|| invalid("packed window length overflow"))?;
+                    let (base, len) = inner.regions.ptr_mut(
+                        grant.region,
+                        grant.offset,
+                        window_len,
+                    )?;
+                    // SAFETY: the transfer owns the granted window until fenced, and each rank
+                    // writes only the disjoint byte ranges of units where `stored_rank == rank`.
+                    unsafe {
+                        flare_selene::shared::packed::scatter_packed_disjoint(
+                            *rank as u32,
+                            &manifest.units,
+                            base,
+                            len,
+                            &buf,
+                        )
+                    }
+                    .map_err(|error| invalid(error.to_string()))?;
+                }
+                (Some(_), _) | (None, None) => {
                     let payload = unsafe {
                         inner
                             .regions
@@ -929,7 +967,7 @@ async fn receive_windows(
                     )
                     .await?;
                 }
-                Some((layout, rank)) => {
+                (None, Some((layout, rank))) => {
                     let (pages, row) = (grant.shape.page_count, grant.shape.row);
                     if grant.shape.length != layout.slice_bytes(*rank, pages, row) {
                         return Err(invalid("a rank window's length is not its slice's"));
@@ -1282,7 +1320,7 @@ mod tests {
                     shape: shape(0, 2, true),
                     region: Region::Staging,
                     offset: 4096,
-                    packed: false,
+                    packed: None,
                 },
             );
             let ToInstance::Grant(granted) = ToInstance::read(&mut conn, 64).await.unwrap() else {
@@ -1323,7 +1361,7 @@ mod tests {
                     shape: shape(1, 1, false),
                     region: Region::Staging,
                     offset: 65536,
-                    packed: false,
+                    packed: None,
                 },
             );
             assert!(matches!(
@@ -1429,7 +1467,7 @@ mod tests {
                         shape: rank_shape(&layout, rank, 0, 2, true),
                         region: Region::Staging,
                         offset: 16384,
-                        packed: false,
+                        packed: None,
                     },
                 );
                 let ToInstance::Grant(granted) = ToInstance::read(&mut conn, 64).await.unwrap()
@@ -1471,7 +1509,7 @@ mod tests {
                     shape: shape(0, 2, true),
                     region: Region::Staging,
                     offset: 16384,
-                    packed: false,
+                    packed: None,
                 },
             );
             let ToInstance::Grant(_) = ToInstance::read(&mut conn, 64).await.unwrap() else {
@@ -1511,7 +1549,7 @@ mod tests {
                     shape: shape(0, 2, false),
                     region: Region::Staging,
                     offset: 0,
-                    packed: false,
+                    packed: None,
                 },
             );
             let _ = ToInstance::read(&mut conn, 64).await.unwrap();

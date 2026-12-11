@@ -94,16 +94,11 @@ impl PrefixCacheOffload {
         Ok(())
     }
 
-    /// Reject unsupported multi-host (`--rank`) + pool + compression combinations.
+    /// Validate offload topology settings for single-host and multi-host (`--rank`) launches.
     /// Called both during core selection (for fast startup failure) and during
     /// offload store preparation (for direct callers).
-    pub fn validate_topology(&self, multi_host: bool) -> Result<()> {
-        if multi_host && self.pool.is_some() && self.compression != KvCompression::Off {
-            return Err(
-                "multi-host --rank serving does not support --lossless-kv-compression with --prefix-cache-pool; use --lossless-kv-compression off with a pool or local --prefix-cache-disk without a pool".into(),
-            );
-        }
-        Ok(())
+    pub fn validate_topology(&self, _multi_host: bool) -> Result<()> {
+        self.validate_compression()
     }
 
     fn disk_enabled(&self) -> bool {

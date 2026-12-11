@@ -89,6 +89,32 @@ pub trait RankRecords: Send + 'static {
         row: bool,
         dst: &mut [u8],
     ) -> Result<Checksums>;
+
+    /// Packed v4 counterpart to [`Self::read`], returning the number of bytes written.
+    fn read_packed(
+        &mut self,
+        key: PrefixKey,
+        first_page: u32,
+        pages: u32,
+        row: bool,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let _ = (key, first_page, pages, row, dst);
+        Err(Error::new("packed rank records are not supported"))
+    }
+
+    /// Packed v4 counterpart to [`Self::fill`], returning the number of bytes written.
+    fn fill_packed(
+        &mut self,
+        key: PrefixKey,
+        first_page: u32,
+        pages: u32,
+        row: bool,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let _ = (key, first_page, pages, row, dst);
+        Err(Error::new("packed rank records are not supported"))
+    }
 }
 
 /// What a peer rank's agent is built from. The pool address and CA are this
@@ -901,6 +927,12 @@ impl Agent {
         }
         self.high = xfer;
         let (shared, out) = (open.channel.is_none(), open.out);
+        if out && !open.host && open.records.iter().any(|r| r.packed.is_some()) {
+            return self.reject(
+                xfer,
+                "packed outbound transfers require host-tier rank records",
+            );
+        }
         let att = self.att.as_ref().expect("bound");
         if shared != (att.mode == wire::RankMode::RankShared) {
             return self.reject(xfer, "the transfer's mode is not this attachment's");
@@ -941,25 +973,27 @@ impl Agent {
         }
         let mut coverage = Coverage::new(expected);
         coverage.channel_rank = (!shared).then_some(self.rank as u32);
-        let caps = crate::codec_copy::reader_caps_many(
-            &self.copier.lock().unwrap().codec_receive_profiles(),
-        );
-        if let Err(why) = coverage.select_packed(
-            &open.records,
-            (!out).then_some(&caps),
-            self.page_tokens,
-            || {
-                (0..self.world)
-                    .map(|r| {
-                        let s = self.layout.rank(r);
-                        crate::record::RankSizes {
-                            planes: vec![s.page_len],
-                            row_bytes: s.row_len,
-                        }
-                    })
-                    .collect()
-            },
-        ) {
+        coverage.writer_only = out;
+        let rank_sizes = || {
+            (0..self.world)
+                .map(|r| {
+                    let s = self.layout.rank(r);
+                    crate::record::RankSizes {
+                        planes: vec![s.page_len],
+                        row_bytes: s.row_len,
+                    }
+                })
+                .collect()
+        };
+        let packed_result = if out {
+            coverage.select_outbound_packed(&open.records, self.page_tokens, rank_sizes)
+        } else {
+            let caps = crate::codec_copy::reader_caps_many(
+                &self.copier.lock().unwrap().codec_receive_profiles(),
+            );
+            coverage.select_packed(&open.records, Some(&caps), self.page_tokens, rank_sizes)
+        };
+        if let Err(why) = packed_result {
             return self.reject(xfer, why);
         }
         let mut run = Xfer {
@@ -1040,9 +1074,17 @@ impl Agent {
         let (count, row) = (spec.page_count as usize, spec.row);
         let rank = self.rank;
         if let Some(manifest) = &spec.packed {
-            let bytes = region.bytes(spec.offset, spec.length).expect("checked");
-            let jobs = run.packed_jobs(&spec, manifest, bytes, dest, rank, None);
-            return self.queue(xfer, spec.index, jobs);
+            if !run.out {
+                let bytes = region.bytes(spec.offset, spec.length).expect("checked");
+                let jobs = run.packed_jobs(&spec, manifest, bytes, dest, rank, None);
+                return self.queue(xfer, spec.index, jobs);
+            }
+            if !run.host {
+                return self.fail(
+                    xfer,
+                    "packed outbound windows require host-tier rank records".into(),
+                );
+            }
         }
         if !run.out {
             // Verify this rank's slices against the transfer checksums before copying.
@@ -1129,31 +1171,111 @@ impl Agent {
             .expect("host transfer has records")
             .clone();
         let scatter = slot.is_none().then(|| (self.layout.clone(), self.rank));
+        let rank = self.rank;
+        let spec_for_job = spec.clone();
         let job = FillJob {
             owner: FillOwner::Export(xfer),
             window: spec.index,
             work: Box::new(move || {
-                // The transfer retains its window or staging slot until this read completes.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(address as *mut u8, spec.length as usize)
-                };
                 let mut records = records.lock().unwrap();
+                if let Some(manifest) = &spec_for_job.packed {
+                    let mut read_packed = |bytes: &mut [u8]| {
+                        let written = if put {
+                            records.fill_packed(
+                                key,
+                                first,
+                                spec_for_job.page_count,
+                                spec_for_job.row,
+                                bytes,
+                            )?
+                        } else {
+                            records.read_packed(
+                                key,
+                                first,
+                                spec_for_job.page_count,
+                                spec_for_job.row,
+                                bytes,
+                            )?
+                        };
+                        if written != bytes.len() {
+                            return Err(Error::new(format!(
+                                "packed rank read wrote {written} bytes, expected {}",
+                                bytes.len()
+                            )));
+                        }
+                        Ok(Checksums {
+                            pages: Vec::new(),
+                            row: None,
+                        })
+                    };
+                    if scatter.is_some() {
+                        let rank_len =
+                            crate::shared::packed::write_bytes(manifest, Some(rank as u32))?;
+                        let rank_len = usize::try_from(rank_len)
+                            .map_err(|_| Error::new("packed rank window length overflow"))?;
+                        let mut buf = vec![0u8; rank_len];
+                        let sums = read_packed(&mut buf)?;
+                        // SAFETY: the transfer retains this shared window until drained, and each
+                        // rank writes only its own disjoint unit byte ranges.
+                        unsafe {
+                            crate::shared::packed::scatter_packed_disjoint(
+                                rank as u32,
+                                &manifest.units,
+                                address as *mut u8,
+                                spec_for_job.length as usize,
+                                &buf,
+                            )?;
+                        }
+                        return Ok(sums);
+                    }
+                    // SAFETY: the transfer retains its private staging slot until drained.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            address as *mut u8,
+                            spec_for_job.length as usize,
+                        )
+                    };
+                    return read_packed(dst);
+                }
                 let mut read = |bytes: &mut [u8]| {
                     if put {
-                        records.fill(key, first, spec.page_count, spec.row, bytes)
+                        records.fill(key, first, spec_for_job.page_count, spec_for_job.row, bytes)
                     } else {
-                        records.read(key, first, spec.page_count, spec.row, bytes)
+                        records.read(key, first, spec_for_job.page_count, spec_for_job.row, bytes)
                     }
                 };
                 match scatter {
                     Some((layout, rank)) => {
-                        let mut packed =
-                            vec![0; layout.slice_bytes(rank, spec.page_count, spec.row) as usize];
+                        let mut packed = vec![
+                            0;
+                            layout.slice_bytes(rank, spec_for_job.page_count, spec_for_job.row)
+                                as usize
+                        ];
                         let sums = read(&mut packed)?;
-                        layout.scatter(rank, dst, spec.page_count, spec.row, &packed)?;
+                        // SAFETY: the transfer retains this shared window until drained, and each
+                        // rank writes only its own disjoint slice ranges without overlapping `packed`.
+                        unsafe {
+                            layout.scatter_disjoint(
+                                rank,
+                                address as *mut u8,
+                                spec_for_job.length as usize,
+                                spec_for_job.page_count,
+                                spec_for_job.row,
+                                &packed,
+                            )?;
+                        }
                         Ok(sums)
                     }
-                    None => read(dst),
+                    None => {
+                        // SAFETY: private staging slot retained by this transfer until drained.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                address as *mut u8,
+                                spec_for_job.length as usize,
+                            )
+                        };
+                        read(dst)
+                    }
                 }
             }),
         };
@@ -1388,7 +1510,7 @@ impl Agent {
         if run.shared || !run.out || run.cancelled || run.failed.is_some() {
             return self.release_slot(slot);
         }
-        let spec = wire::WindowSpec {
+        let mut spec = wire::WindowSpec {
             packed: None,
             index: shape.index,
             region: wire::Region::Staging as i32,
@@ -1399,6 +1521,9 @@ impl Agent {
             page_count: shape.page_count,
             row: shape.row,
         };
+        if let Some(units) = run.coverage.pinned_units(&spec) {
+            spec.packed = Some(wire::PackedWindow { units });
+        }
         let dest = match run.coverage.accept(&spec, mine.page_len, mine.row_len) {
             Ok(dest) => dest as usize,
             Err(why) => {
@@ -1411,6 +1536,13 @@ impl Agent {
             .region()
             .address(spec.offset, spec.length)
             .expect("a slot of the staging");
+        if run.out && !run.host && spec.packed.is_some() {
+            self.release_slot(slot);
+            return self.fail(
+                xfer,
+                "packed outbound transfers require host-tier rank records".into(),
+            );
+        }
         if run.host {
             let record = spec.record as usize;
             return self.read_window(xfer, spec, record, base, Some(slot));
@@ -1531,21 +1663,33 @@ impl Agent {
                 self.forget_window(xfer, index);
             }
             (true, true) => {
-                // The slice this rank wrote into the window, hashed after the drain.
-                let region = self
-                    .shared
-                    .as_ref()
-                    .and_then(|(_, regions)| regions.get(spec.region()));
-                let Some(bytes) = region.and_then(|r| r.bytes(spec.offset, spec.length)) else {
-                    return self.fail(xfer, "window outside its region".into());
-                };
+                // Host reads already computed persisted checksums without borrowing the shared
+                // window; GPU exports hash only this rank's disjoint slices after its copy drains.
                 let sums = if let Some(persisted) = persisted {
                     SliceSums {
                         pages: persisted.pages,
                         row: persisted.row,
                     }
                 } else {
-                    match self.layout.slice_sums(rank, bytes, count as u32, row) {
+                    let region = self
+                        .shared
+                        .as_ref()
+                        .and_then(|(_, regions)| regions.get(spec.region()));
+                    let Some(base) = region.and_then(|r| r.address(spec.offset, spec.length))
+                    else {
+                        return self.fail(xfer, "window outside its region".into());
+                    };
+                    // SAFETY: this rank's GPU copy into its disjoint slices has drained, and
+                    // sibling ranks write only their own disjoint slices.
+                    match unsafe {
+                        self.layout.slice_sums_disjoint(
+                            rank,
+                            base as *const u8,
+                            spec.length as usize,
+                            count as u32,
+                            row,
+                        )
+                    } {
                         Ok(sums) => sums,
                         Err(why) => return self.fail(xfer, why.to_string()),
                     }

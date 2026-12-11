@@ -67,19 +67,51 @@ impl Outbound {
             owner,
             window: spec.index,
             work: Box::new(move || {
-                // The transfer keeps the mapped window until this completion is collected.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(address as *mut u8, spec.length as usize)
-                };
+                if let (Some(_), Some(manifest)) = (&scatter, &spec.packed) {
+                    let rank0_len = crate::shared::packed::write_bytes(manifest, Some(0))?;
+                    let rank0_len = usize::try_from(rank0_len)
+                        .map_err(|_| Error::new("packed rank 0 window length overflow"))?;
+                    let mut rank0_bytes = vec![0u8; rank0_len];
+                    let sums = work(&mut rank0_bytes)?;
+                    // SAFETY: the transfer retains the mapped shared window until drained, and
+                    // rank 0 writes only its own disjoint unit byte ranges without overlapping `rank0_bytes`.
+                    unsafe {
+                        crate::shared::packed::scatter_packed_disjoint(
+                            0,
+                            &manifest.units,
+                            address as *mut u8,
+                            spec.length as usize,
+                            &rank0_bytes,
+                        )?;
+                    }
+                    return Ok(sums);
+                }
                 match scatter {
                     Some(layout) => {
                         let mut packed =
                             vec![0; layout.slice_bytes(0, spec.page_count, spec.row) as usize];
                         let sums = work(&mut packed)?;
-                        layout.scatter(0, dst, spec.page_count, spec.row, &packed)?;
+                        // SAFETY: the transfer retains the mapped shared window until drained, and
+                        // rank 0 writes only its own disjoint slice ranges without overlapping `packed`.
+                        unsafe {
+                            layout.scatter_disjoint(
+                                0,
+                                address as *mut u8,
+                                spec.length as usize,
+                                spec.page_count,
+                                spec.row,
+                                &packed,
+                            )?;
+                        }
                         Ok(sums)
                     }
-                    None => work(dst),
+                    None => {
+                        // SAFETY: single-process window or private channel slot retained until drained.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(address as *mut u8, spec.length as usize)
+                        };
+                        work(dst)
+                    }
                 }
             }),
         }

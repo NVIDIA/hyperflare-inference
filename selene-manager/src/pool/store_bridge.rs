@@ -409,15 +409,6 @@ impl Core {
             return Ok(());
         };
         let descriptor = self.scopes[&scope].valid.descriptor.clone();
-        if m.packed.is_some() && self.sessions[&sid].ranks.is_some() {
-            self.put_refusal(
-                sid,
-                put_id,
-                v2::Reason::Invalid,
-                "packed storage is not supported for multi-process puts",
-            );
-            return Ok(());
-        }
         let next_child = match m
             .next_child
             .as_ref()
@@ -839,6 +830,9 @@ impl Core {
         let Some(rec) = self.puts.get_mut(&key) else {
             return;
         };
+        if rec.packed {
+            return self.put_window_filled(key, index, Vec::new(), None);
+        }
         let mp = &mut rec.mp;
         if mp.layout.world() == 1 {
             let whole = stated.into_iter().next().unwrap();
@@ -1061,7 +1055,7 @@ impl Core {
         // A multi-process writer's ranks cannot state whole-page checksums; the record keeps
         // the ones the manager computed over the assembled windows.
         let mut metadata = m.metadata.clone();
-        if rec.mp.layout.world() > 1 {
+        if rec.mp.layout.world() > 1 && !rec.packed {
             let mp = &rec.mp;
             let header = Header::decode(&metadata).expect("validated above");
             let pages: Option<Vec<u64>> = (0..header.tail_pages as usize)

@@ -218,21 +218,26 @@ impl Core {
         let Some(claim) = self.claims.get_mut(&key) else {
             return;
         };
+        let mp = claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1;
         if claim.windows[index].packed.is_some() {
+            let empty = SliceSums {
+                pages: vec![],
+                row: None,
+            };
             let ranks = claim.mp.req.layout.world();
-            return self.deliver(
-                key,
-                index,
-                vec![
-                    SliceSums {
-                        pages: vec![],
-                        row: None
-                    };
-                    ranks
-                ],
+            if !mp {
+                return self.deliver(key, index, vec![empty; ranks]);
+            }
+            claim.mp.deliver.ready.insert(
+                index as u32,
+                PassOut {
+                    whole: empty.clone(),
+                    slices: vec![empty; ranks],
+                },
             );
+            return self.flush_deliver(key);
         }
-        if claim.mp.req.layout.world() == 1 && claim.mp.src.layout.world() == 1 {
+        if !mp {
             return self.deliver(key, index, stated);
         }
         let Some(regions) = self.cfg.regions.clone() else {
@@ -378,6 +383,10 @@ impl Core {
                 return self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
             }
         }
+        self.flush_deliver(key);
+    }
+
+    fn flush_deliver(&mut self, key: ClaimKey) {
         loop {
             let Some(claim) = self.claims.get_mut(&key) else {
                 return;

@@ -885,9 +885,7 @@ impl Core {
         ) else {
             return refuse(self, v2::ClaimReason::ChainGap);
         };
-        let source_mp = matches!(source, SourceId::Instance(_))
-            && self.sessions[&source_sid].ranks.is_some();
-        let packed_caps = super::core::packed_caps(&self.sessions, sid, source_mp);
+        let packed_caps = super::core::packed_caps(&self.sessions, sid);
         if walk.nodes.iter().any(|n| {
             !flare_selene::shared::packed::permits_holding(
                 packed_caps,
@@ -1167,11 +1165,7 @@ impl Core {
             Ok(GetAnswer::Leased {
                 windows, packed, ..
             }) => {
-                let caps = super::core::packed_caps(
-                    &self.sessions,
-                    claim.requester_sid,
-                    claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1,
-                );
+                let caps = super::core::packed_caps(&self.sessions, claim.requester_sid);
                 if packed.iter().flatten().any(|offer| {
                     !flare_selene::shared::packed::permits_offer(caps, offer)
                 }) {
@@ -1423,9 +1417,6 @@ impl Core {
             return bad(self, v2::ClaimReason::RequesterLost);
         };
         let any_packed = ack.records.iter().any(|record| record.packed.is_some());
-        if any_packed && (claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1) {
-            return bad(self, v2::ClaimReason::CopyError);
-        }
         if !any_packed && claim.retained {
             let Some(raw_total) = pages
                 .checked_mul(claim.page_bytes)
@@ -1445,7 +1436,7 @@ impl Core {
             let Some(session) = self.sessions.get(&claim.requester_sid) else {
                 return bad(self, v2::ClaimReason::RequesterLost);
             };
-            let caps = session.codec.as_ref();
+            let caps = super::core::packed_caps(&self.sessions, claim.requester_sid);
             let Some(descriptor) = self
                 .scopes
                 .get(&session.scope)
@@ -1690,10 +1681,10 @@ impl Core {
                     hub.push_grant(
                         *transfer,
                         channel::GrantOut {
-                            shape: shape_for(spec, layout, *rank as usize),
+                            shape: grant_shape_for(spec, layout, *rank as usize),
                             region,
                             offset: spec.offset,
-                            packed: spec.packed.is_some(),
+                            packed: spec.packed.clone(),
                         },
                     );
                 }
@@ -1742,22 +1733,30 @@ impl Core {
             return Err(Violation::new("WindowFilled without a status"));
         }
         if window.packed.is_some() {
-            if !m.page_xxh3.is_empty() || m.has_row || !m.rank_sums.is_empty() {
+            if !m.page_xxh3.is_empty() || m.has_row {
                 self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
                 return Ok(());
             }
-            self.window_parts(
-                ChanOwner::Source(key),
-                m.index,
+            let parts = if claim.mp.src.layout.world() > 1 {
+                if m.rank_sums.is_empty() {
+                    self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
+                    return Ok(());
+                }
+                super::mp::rank_sums(m.rank_sums)
+            } else {
+                if !m.rank_sums.is_empty() {
+                    self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
+                    return Ok(());
+                }
                 vec![(
                     0,
                     SliceSums {
                         pages: Vec::new(),
                         row: None,
                     },
-                )],
-                0,
-            );
+                )]
+            };
+            self.window_parts(ChanOwner::Source(key), m.index, parts, 0);
             return Ok(());
         }
         if claim.mp.src.layout.world() > 1 && (!m.page_xxh3.is_empty() || m.rank_sums.is_empty()) {
@@ -2649,6 +2648,23 @@ pub(super) fn shape_for(
             |_| spec.length,
         ),
     }
+}
+
+/// The shape a write grant has on one rank's leg: for a multi-process packed grant, each
+/// rank writes only the units whose `stored_rank` equals its rank.
+fn grant_shape_for(
+    spec: &v2::WindowSpec,
+    layout: &flare_selene::shared::SliceLayout,
+    rank: usize,
+) -> Shape {
+    let mut shape = shape_for(spec, layout, rank);
+    if layout.world() > 1
+        && let Some(manifest) = &spec.packed
+    {
+        shape.length = flare_selene::shared::packed::write_bytes(manifest, Some(rank as u32))
+            .expect("validated packed window length fits u64");
+    }
+    shape
 }
 
 /// Record shapes for the index's view of a chain.

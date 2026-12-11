@@ -252,11 +252,6 @@ impl Engine {
                 None => u64::from(r.pages) * page_bytes + if r.row { row_bytes } else { 0 },
             })
             .sum();
-        // Multi-process rank agents (`self.ranks.is_some()`) hold single-rank packed records
-        // rather than world-wide offers; CLI startup rejects `--rank` + `--prefix-cache-pool` +
-        // compression in `PrefixCacheOffload::validate_topology`, and direct `PoolClient` callers
-        // are still guarded below by `shared::packed::Layout::new`'s world-wide rank-coverage
-        // check (`ClaimReason::ChainGap`).
         let valid = !expected.is_empty() && row == run.want_row;
         // A GPU export always has its staging reserved; a host export with none
         // reserved streams.
@@ -281,6 +276,8 @@ impl Engine {
             return release(self, pin);
         }
         let mut coverage = Coverage::new(expected.clone());
+        coverage.channel_rank = (run.reference.is_some() && self.ranks.is_some()).then_some(0);
+        coverage.writer_only = true;
         if any_packed {
             let geometry = &self.st.scope.geometry;
             let ranks: Vec<_> = geometry
@@ -545,7 +542,6 @@ impl Engine {
             Pin::Host(pin) => {
                 let pin = pin.clone();
                 let is_packed = spec.packed.is_some();
-                let expected_len = spec.length as usize;
                 run.windows.insert(spec.index, spec.clone());
                 let span = HostWindow {
                     record: spec.record,
@@ -562,9 +558,10 @@ impl Engine {
                     Box::new(move |dst| {
                         if is_packed {
                             let written = pin.lock().unwrap().read_packed(&span, dst)?;
-                            if written != expected_len {
+                            if written != dst.len() {
                                 return Err(crate::Error::new(format!(
-                                    "packed export wrote {written} bytes, expected {expected_len}"
+                                    "packed export wrote {written} bytes, expected {}",
+                                    dst.len()
                                 )));
                             }
                             Ok(Checksums {

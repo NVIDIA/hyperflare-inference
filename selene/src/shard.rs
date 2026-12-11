@@ -389,21 +389,27 @@ impl Link {
         receive_frame(&mut self.stream, &mut self.received).map_err(|error| self.fail(error))
     }
 
-    /// Wait up to `timeout` for a frame tagged `tag`.
-    pub fn expect(&mut self, tag: u8, timeout: Duration) -> Result<Vec<u8>> {
+    /// Wait up to `timeout` for the next frame regardless of tag.
+    pub fn recv_within(&mut self, timeout: Duration) -> Result<(u8, Vec<u8>)> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some((received, payload)) = self.receive()? {
-                if received != tag {
-                    return Err(self.fail(invalid("unexpected prefix record message")));
-                }
-                return Ok(payload);
+            if let Some(frame) = self.receive()? {
+                return Ok(frame);
             }
             if Instant::now() >= deadline {
                 return Err(self.fail(invalid("prefix record peer did not answer in time")));
             }
             std::thread::sleep(IDLE);
         }
+    }
+
+    /// Wait up to `timeout` for a frame tagged `tag`.
+    pub fn expect(&mut self, tag: u8, timeout: Duration) -> Result<Vec<u8>> {
+        let (received, payload) = self.recv_within(timeout)?;
+        if received != tag {
+            return Err(self.fail(invalid("unexpected prefix record message")));
+        }
+        Ok(payload)
     }
 }
 
@@ -460,6 +466,12 @@ const CLOSE: u8 = 8;
 const EVENT: u8 = 9;
 const CLOSED: u8 = 10;
 const STORE_EMPTY: u8 = 11;
+pub const SUMMARY_CHUNK: u8 = 12;
+pub const SUMMARY_END: u8 = 13;
+/// Target payload cap per `SUMMARY_CHUNK` frame (well below `FRAME_LIMIT`).
+const SUMMARY_CHUNK_TARGET: usize = 16 * 1024 * 1024;
+/// Aggregate decoded packed-offer budget retained across peer summaries on rank zero.
+const MAX_SUMMARY_OFFER_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
@@ -578,6 +590,8 @@ struct Pending {
     invalidated: bool,
     /// Rank zero's committed header (carrying packed v4 metadata when compressed).
     header: Option<Box<Header>>,
+    /// Each rank's local single-rank packed offer for a compressed v4 store.
+    packed_offers: Vec<Option<crate::shared::wire::PackedOffer>>,
     /// A store's record file, removed from the ranks that wrote it when another rank failed.
     path: Option<PathBuf>,
     /// The store a cleanup unlink belongs to, with the failure it reports.
@@ -596,6 +610,7 @@ pub struct Sharded {
     local: Staged,
     peers: Vec<Link>,
     pending: HashMap<(Kind, JobId), Pending>,
+    world_packed: HashMap<JobId, crate::record::WorldPacked>,
     events: Vec<TransportEvent>,
     next_internal: u64,
     closed: bool,
@@ -610,6 +625,7 @@ impl Sharded {
             local,
             peers,
             pending: HashMap::new(),
+            world_packed: HashMap::new(),
             events: Vec::new(),
             next_internal: INTERNAL_JOBS,
             closed: false,
@@ -645,6 +661,7 @@ impl Sharded {
                 results,
                 invalidated: false,
                 header: None,
+                packed_offers: vec![None; self.ranks()],
                 path,
                 cleanup: None,
                 max_active: Duration::ZERO,
@@ -661,6 +678,7 @@ impl Sharded {
         rank: usize,
         result: Result<u64>,
         header: Option<Box<Header>>,
+        packed_offer: Option<crate::shared::wire::PackedOffer>,
         excluded_wait: Duration,
     ) {
         if self.poison.is_some() {
@@ -675,6 +693,9 @@ impl Sharded {
         };
         if rank == 0 && header.is_some() {
             pending.header = header;
+        }
+        if packed_offer.is_some() && rank < pending.packed_offers.len() {
+            pending.packed_offers[rank] = packed_offer;
         }
         if pending.results[rank].is_none() {
             pending.invalidated |= invalidated;
@@ -691,6 +712,7 @@ impl Sharded {
         }
     }
 
+    #[cfg(test)]
     fn record(
         &mut self,
         kind: Kind,
@@ -699,7 +721,7 @@ impl Sharded {
         result: Result<u64>,
         excluded_wait: Duration,
     ) {
-        self.record_with_header(kind, id, rank, result, None, excluded_wait);
+        self.record_with_header(kind, id, rank, result, None, None, excluded_wait);
     }
 
     fn finish(&mut self, id: JobId, pending: Pending) {
@@ -739,6 +761,10 @@ impl Sharded {
             } else {
                 Duration::ZERO
             };
+            if pending.kind == Kind::Stored {
+                let wp = classify_world_packed(pending.header.as_deref(), &pending.packed_offers);
+                self.world_packed.insert(id, wp);
+            }
             let event = match pending.kind {
                 Kind::Stored => TransportEvent::Stored {
                     id,
@@ -797,6 +823,7 @@ impl Sharded {
             results,
             invalidated: false,
             header: None,
+            packed_offers: vec![None; self.ranks()],
             path: None,
             cleanup: Some((store, error)),
             max_active: Duration::ZERO,
@@ -819,7 +846,11 @@ impl Sharded {
                 TransportEvent::Stored { header, .. } => header,
                 _ => None,
             };
-            self.record_with_header(kind, id, 0, result, header, excluded_wait);
+            let packed_offer = header
+                .as_ref()
+                .and_then(|h| h.packed.as_ref())
+                .map(|l| l.offer().clone());
+            self.record_with_header(kind, id, 0, result, header, packed_offer, excluded_wait);
         }
     }
 
@@ -830,9 +861,17 @@ impl Sharded {
                 let received = self.peers[index].receive();
                 match received {
                     Ok(None) => break,
-                    Ok(Some((EVENT, payload))) => match decode_event_with_wait(&payload) {
-                        Ok((kind, id, result, excluded_wait)) => {
-                            self.record(kind, id, rank, result, excluded_wait)
+                    Ok(Some((EVENT, payload))) => match decode_event_full(&payload) {
+                        Ok((kind, id, result, excluded_wait, packed_offer)) => {
+                            self.record_with_header(
+                                kind,
+                                id,
+                                rank,
+                                result,
+                                None,
+                                packed_offer,
+                                excluded_wait,
+                            )
                         }
                         Err(error) => {
                             self.peers[index].fail(error);
@@ -894,16 +933,56 @@ impl Sharded {
     }
 }
 
-fn encode_event(kind: Kind, id: JobId, result: &Result<u64>) -> Vec<u8> {
-    encode_event_with_wait(kind, id, result, Duration::ZERO)
+/// Classify pool exportability for a completed sharded store without invalidating valid local
+/// disk files: all-raw yields `Local`, valid all-packed merge yields `World`, and mixed raw/packed
+/// or merged directories exceeding `MAX_UNITS` yield `Unexportable`.
+fn classify_world_packed(
+    header: Option<&Header>,
+    offers: &[Option<crate::shared::wire::PackedOffer>],
+) -> crate::record::WorldPacked {
+    if offers.iter().all(Option::is_none) {
+        return crate::record::WorldPacked::Local;
+    }
+    let Some(header) = header else {
+        return crate::record::WorldPacked::Unexportable;
+    };
+    let Some(local) = header.packed.as_ref() else {
+        return crate::record::WorldPacked::Unexportable;
+    };
+    if header.ranks.len() != 1 {
+        return crate::record::WorldPacked::Unexportable;
+    }
+    let mut refs = Vec::with_capacity(offers.len());
+    for offer in offers {
+        let Some(offer) = offer.as_ref() else {
+            return crate::record::WorldPacked::Unexportable;
+        };
+        refs.push(offer);
+    }
+    let has_row = local.row_bytes() != 0;
+    let Ok(merged) = crate::shared::packed::merge_rank_offers(&refs, has_row) else {
+        return crate::record::WorldPacked::Unexportable;
+    };
+    let first_page = local.offer().first_page;
+    let world_ranks = vec![header.ranks[0].clone(); offers.len()];
+    match crate::shared::packed::Layout::new(merged, &world_ranks, first_page, header.tail_pages) {
+        Ok(layout) => crate::record::WorldPacked::World(Arc::new(layout)),
+        Err(_) => crate::record::WorldPacked::Unexportable,
+    }
 }
 
-fn encode_event_with_wait(
+fn encode_event(kind: Kind, id: JobId, result: &Result<u64>) -> Vec<u8> {
+    encode_event_full(kind, id, result, Duration::ZERO, None)
+}
+
+fn encode_event_full(
     kind: Kind,
     id: JobId,
     result: &Result<u64>,
     excluded_wait: Duration,
+    packed_offer: Option<&crate::shared::wire::PackedOffer>,
 ) -> Vec<u8> {
+    use prost::Message;
     let mut writer = Writer::new(EVENT);
     writer.u8(kind.code()).u64(id.0);
     match result {
@@ -912,6 +991,10 @@ fn encode_event_with_wait(
             if kind == Kind::Fetched && !excluded_wait.is_zero() {
                 let nanos = u64::try_from(excluded_wait.as_nanos()).unwrap_or(u64::MAX);
                 writer.u64(nanos);
+            } else if kind == Kind::Stored
+                && let Some(offer) = packed_offer
+            {
+                writer.blob(&offer.encode_to_vec());
             }
         }
         Err(error) => {
@@ -929,21 +1012,57 @@ fn encode_event_with_wait(
 }
 
 #[cfg(test)]
+fn encode_event_with_wait(
+    kind: Kind,
+    id: JobId,
+    result: &Result<u64>,
+    excluded_wait: Duration,
+) -> Vec<u8> {
+    encode_event_full(kind, id, result, excluded_wait, None)
+}
+
+#[cfg(test)]
 fn decode_event(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>)> {
-    let (kind, id, result, _) = decode_event_with_wait(payload)?;
+    let (kind, id, result, _, _) = decode_event_full(payload)?;
     Ok((kind, id, result))
 }
 
+#[cfg(test)]
 fn decode_event_with_wait(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>, Duration)> {
+    let (kind, id, result, excluded_wait, _) = decode_event_full(payload)?;
+    Ok((kind, id, result, excluded_wait))
+}
+
+fn decode_event_full(
+    payload: &[u8],
+) -> Result<(
+    Kind,
+    JobId,
+    Result<u64>,
+    Duration,
+    Option<crate::shared::wire::PackedOffer>,
+)> {
+    use prost::Message;
     let mut reader = Reader(payload);
     let kind = Kind::decode(reader.u8()?)?;
     let id = JobId(reader.u64()?);
     let mut excluded_wait = Duration::ZERO;
+    let mut packed_offer = None;
     let result = match reader.u8()? {
         1 => {
             let value = reader.u64()?;
             if kind == Kind::Fetched && !reader.0.is_empty() {
                 excluded_wait = Duration::from_nanos(reader.u64()?);
+            } else if kind == Kind::Stored && !reader.0.is_empty() {
+                let bytes = reader.blob()?;
+                if bytes.len() > crate::shared::packed::MAX_DIRECTORY {
+                    return Err(invalid(
+                        "packed offer in prefix record event exceeds directory limit",
+                    ));
+                }
+                let offer = crate::shared::wire::PackedOffer::decode(bytes)
+                    .map_err(|_| invalid("invalid packed offer in prefix record event"))?;
+                packed_offer = Some(offer);
             }
             Ok(value)
         }
@@ -956,7 +1075,7 @@ fn decode_event_with_wait(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>, D
         _ => return Err(invalid("invalid prefix record event result")),
     };
     reader.end()?;
-    Ok((kind, id, result, excluded_wait))
+    Ok((kind, id, result, excluded_wait, packed_offer))
 }
 
 impl DiskTransport for Sharded {
@@ -970,6 +1089,10 @@ impl DiskTransport for Sharded {
 
     fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
         self.local.decode_counters()
+    }
+
+    fn take_world_packed(&mut self, id: JobId) -> crate::record::WorldPacked {
+        self.world_packed.remove(&id).unwrap_or_default()
     }
 
     fn store_empty(
@@ -1129,9 +1252,17 @@ impl DiskTransport for Sharded {
                 let done = match self.peers[index].receive() {
                     Ok(Some((EVENT, payload))) => {
                         progressed = true;
-                        match decode_event_with_wait(&payload) {
-                            Ok((kind, id, result, excluded_wait)) => {
-                                self.record(kind, id, rank, result, excluded_wait);
+                        match decode_event_full(&payload) {
+                            Ok((kind, id, result, excluded_wait, packed_offer)) => {
+                                self.record_with_header(
+                                    kind,
+                                    id,
+                                    rank,
+                                    result,
+                                    None,
+                                    packed_offer,
+                                    excluded_wait,
+                                );
                                 None
                             }
                             Err(error) => Some(Err(self.peers[index].fail(error))),
@@ -1362,8 +1493,20 @@ impl Peer {
         self.staged.poll(&mut events)?;
         for event in &events {
             let (kind, id, result, excluded_wait) = Kind::of(event);
-            self.link
-                .send(&encode_event_with_wait(kind, id, &result, excluded_wait))?;
+            let packed_offer = match event {
+                TransportEvent::Stored { header, .. } => header
+                    .as_ref()
+                    .and_then(|h| h.packed.as_ref())
+                    .map(|l| l.offer()),
+                _ => None,
+            };
+            self.link.send(&encode_event_full(
+                kind,
+                id,
+                &result,
+                excluded_wait,
+                packed_offer,
+            ))?;
         }
         Ok(())
     }
@@ -1450,17 +1593,213 @@ pub fn serve(mut peer: Peer) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 // Joining the ranks before serving
 
-/// What a rank's scan holds, as the agreement compares it.
-pub fn summary(scanned: &[Scanned]) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(SUMMARY);
-    writer.u32(scanned.len() as u32);
-    for record in scanned {
+/// Packed offer state carried in a rank's startup scan summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SummaryPacked {
+    /// Record is stored raw v3 on the peer.
+    Raw,
+    /// Bounded protobuf-encoded `PackedOffer` bytes (`<= MAX_DIRECTORY`), decoded one record at
+    /// a time during world-layout classification.
+    Encoded(Vec<u8>),
+    /// Record is stored packed v4 on the peer, but its offer was not retained (for example no
+    /// prefix-cache pool is configured or the aggregate retained summary byte cap was reached).
+    Omitted,
+}
+
+impl SummaryPacked {
+    pub fn is_packed(&self) -> bool {
+        !matches!(self, Self::Raw)
+    }
+}
+
+/// One record entry in a rank's startup scan summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SummaryEntry {
+    pub shape: [u8; 16],
+    pub row: bool,
+    pub packed: SummaryPacked,
+}
+
+fn encode_summary_entries(tag: u8, entries: &[(&Scanned, [u8; 16], Option<Vec<u8>>)]) -> Vec<u8> {
+    let mut writer = Writer::new(tag);
+    writer.u32(entries.len() as u32);
+    for (record, digest, offer_bytes) in entries {
         writer
             .key(&record.header.key)
-            .bytes(&shape(&record.header)?)
+            .bytes(digest)
             .u8(record.row as u8);
+        match offer_bytes {
+            Some(bytes) => {
+                writer.u8(1).blob(bytes);
+            }
+            None => {
+                writer.u8(0);
+            }
+        }
     }
-    Ok(writer.finish())
+    writer.finish()
+}
+
+/// What a rank's scan holds, as a single frame (used by unit tests and small scans).
+pub fn summary(scanned: &[Scanned]) -> Result<Vec<u8>> {
+    use prost::Message;
+    let mut entries = Vec::with_capacity(scanned.len());
+    for record in scanned {
+        let digest = shape(&record.header)?;
+        let offer_bytes = match &record.header.packed {
+            Some(layout) => {
+                let bytes = layout.offer().encode_to_vec();
+                if bytes.len() > crate::shared::packed::MAX_DIRECTORY {
+                    return Err(invalid("packed offer in rank summary exceeds directory limit"));
+                }
+                Some(bytes)
+            }
+            None => None,
+        };
+        entries.push((record, digest, offer_bytes));
+    }
+    Ok(encode_summary_entries(SUMMARY, &entries))
+}
+
+/// Stream a rank's scan summary over `link` in bounded `SUMMARY_CHUNK` frames followed by
+/// `SUMMARY_END`, so arbitrarily many packed records never exceed `FRAME_LIMIT`.
+pub fn send_summary(link: &mut Link, scanned: &[Scanned]) -> Result<()> {
+    send_summary_with_chunk_target(link, scanned, SUMMARY_CHUNK_TARGET)
+}
+
+fn send_summary_with_chunk_target(
+    link: &mut Link,
+    scanned: &[Scanned],
+    chunk_target: usize,
+) -> Result<()> {
+    use prost::Message;
+    let mut batch: Vec<(&Scanned, [u8; 16], Option<Vec<u8>>)> = Vec::new();
+    let mut batch_bytes = 9usize; // frame header (5) + count (4)
+    for record in scanned {
+        let digest = shape(&record.header)?;
+        let offer_bytes = match &record.header.packed {
+            Some(layout) => {
+                let bytes = layout.offer().encode_to_vec();
+                if bytes.len() > crate::shared::packed::MAX_DIRECTORY {
+                    return Err(invalid("packed offer in rank summary exceeds directory limit"));
+                }
+                Some(bytes)
+            }
+            None => None,
+        };
+        // key (24) + shape (16) + row (1) + packed flag (1) + optional blob len (4) + blob
+        let entry_bytes = 42 + offer_bytes.as_ref().map_or(0, |b| 4 + b.len());
+        if !batch.is_empty() && batch_bytes + entry_bytes > chunk_target {
+            link.send(&encode_summary_entries(SUMMARY_CHUNK, &batch))?;
+            batch.clear();
+            batch_bytes = 9;
+        }
+        batch_bytes += entry_bytes;
+        batch.push((record, digest, offer_bytes));
+    }
+    if !batch.is_empty() {
+        link.send(&encode_summary_entries(SUMMARY_CHUNK, &batch))?;
+    }
+    link.send(&Writer::new(SUMMARY_END).finish())
+}
+
+fn decode_summary_into(
+    payload: &[u8],
+    records: &mut HashMap<PrefixKey, SummaryEntry>,
+    keep: Option<&std::collections::HashSet<PrefixKey>>,
+    offer_bytes: &mut usize,
+    max_offer_bytes: usize,
+) -> Result<()> {
+    let mut reader = Reader(payload);
+    let count = reader.count(42)?;
+    if keep.is_none() {
+        records.reserve(count);
+    }
+    for _ in 0..count {
+        let key = reader.key()?;
+        let shape: [u8; 16] = reader.take(16)?.try_into().unwrap();
+        let row = reader.u8()? != 0;
+        let retain = keep.is_none_or(|allowed| allowed.contains(&key));
+        let packed = match reader.u8()? {
+            0 => SummaryPacked::Raw,
+            1 => {
+                let bytes = reader.blob()?;
+                if bytes.len() > crate::shared::packed::MAX_DIRECTORY {
+                    return Err(invalid(
+                        "packed offer in rank summary exceeds directory limit",
+                    ));
+                }
+                if !retain {
+                    SummaryPacked::Omitted
+                } else if let Some(next) = offer_bytes
+                    .checked_add(bytes.len())
+                    .filter(|&total| total <= max_offer_bytes)
+                {
+                    *offer_bytes = next;
+                    SummaryPacked::Encoded(bytes.to_vec())
+                } else {
+                    // Exceeding the pool summary budget never blocks local disk recovery; this
+                    // record stays agreed on disk and is classified `WorldPacked::Unexportable`.
+                    SummaryPacked::Omitted
+                }
+            }
+            _ => return Err(invalid("invalid packed flag in rank summary")),
+        };
+        if retain
+            && records
+                .insert(key, SummaryEntry { shape, row, packed })
+                .is_some()
+        {
+            return Err(invalid("duplicate record key in rank summary"));
+        }
+    }
+    reader.end()?;
+    Ok(())
+}
+
+/// Receive a rank's scan summary over `link`, accepting either chunked `SUMMARY_CHUNK` +
+/// `SUMMARY_END` framing or a single `SUMMARY` frame (both using the current packed-aware entry
+/// format). When `keep` is `Some`, entries absent on rank zero skip protobuf decoding and are not
+/// retained; retained decoded offers are additionally bounded by `max_offer_bytes`.
+pub fn recv_summary_filtered(
+    link: &mut Link,
+    timeout: Duration,
+    keep: Option<&std::collections::HashSet<PrefixKey>>,
+    max_offer_bytes: usize,
+) -> Result<HashMap<PrefixKey, SummaryEntry>> {
+    let mut records = HashMap::new();
+    let mut offer_bytes = 0usize;
+    let deadline = Instant::now() + timeout;
+    let mut saw_chunk = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(link.fail(invalid("prefix record peer did not answer in time")));
+        }
+        let (tag, payload) = link.recv_within(remaining)?;
+        match tag {
+            SUMMARY if !saw_chunk => {
+                decode_summary_into(&payload, &mut records, keep, &mut offer_bytes, max_offer_bytes)?;
+                return Ok(records);
+            }
+            SUMMARY_CHUNK => {
+                saw_chunk = true;
+                decode_summary_into(&payload, &mut records, keep, &mut offer_bytes, max_offer_bytes)?;
+            }
+            SUMMARY_END => {
+                if !payload.is_empty() {
+                    return Err(link.fail(invalid("unexpected payload in summary end frame")));
+                }
+                return Ok(records);
+            }
+            _ => return Err(link.fail(invalid("unexpected prefix record message"))),
+        }
+    }
+}
+
+/// Receive a rank's scan summary over `link` with the default per-peer offer memory cap.
+pub fn recv_summary(link: &mut Link, timeout: Duration) -> Result<HashMap<PrefixKey, SummaryEntry>> {
+    recv_summary_filtered(link, timeout, None, MAX_SUMMARY_OFFER_BYTES)
 }
 
 /// Canonical raw header describing a record's logical layout without rank-local packed offsets.
@@ -1492,32 +1831,90 @@ fn shape(header: &Header) -> Result<[u8; 16]> {
     Ok(hash.finalize().into())
 }
 
-pub fn decode_summary(payload: &[u8]) -> Result<HashMap<PrefixKey, ([u8; 16], bool)>> {
-    let mut reader = Reader(payload);
-    let count = reader.count(41)?;
-    let mut records = HashMap::with_capacity(count);
-    for _ in 0..count {
-        let key = reader.key()?;
-        let shape: [u8; 16] = reader.take(16)?.try_into().unwrap();
-        records.insert(key, (shape, reader.u8()? != 0));
-    }
-    reader.end()?;
+pub fn decode_summary(payload: &[u8]) -> Result<HashMap<PrefixKey, SummaryEntry>> {
+    let mut records = HashMap::new();
+    let mut offer_bytes = 0usize;
+    decode_summary_into(
+        payload,
+        &mut records,
+        None,
+        &mut offer_bytes,
+        MAX_SUMMARY_OFFER_BYTES,
+    )?;
     Ok(records)
+}
+
+fn classify_scanned_world_packed(
+    record: &Scanned,
+    peers: &[HashMap<PrefixKey, SummaryEntry>],
+    include_row: bool,
+) -> crate::record::WorldPacked {
+    use prost::Message;
+    let any_peer_packed = peers.iter().any(|peer| {
+        peer.get(&record.header.key)
+            .is_some_and(|entry| entry.packed.is_packed())
+    });
+    let Some(local) = record.header.packed.as_ref() else {
+        return if any_peer_packed {
+            crate::record::WorldPacked::Unexportable
+        } else {
+            crate::record::WorldPacked::Local
+        };
+    };
+    if record.header.ranks.len() != 1 {
+        return crate::record::WorldPacked::Unexportable;
+    }
+    // Decode peer offers lazily for this single record so aggregate decoded memory stays bounded.
+    let mut decoded_peers = Vec::with_capacity(peers.len());
+    for peer in peers {
+        let Some(SummaryPacked::Encoded(bytes)) =
+            peer.get(&record.header.key).map(|entry| &entry.packed)
+        else {
+            return crate::record::WorldPacked::Unexportable;
+        };
+        let Ok(offer) = crate::shared::wire::PackedOffer::decode(bytes.as_slice()) else {
+            return crate::record::WorldPacked::Unexportable;
+        };
+        decoded_peers.push(offer);
+    }
+    let mut offers = Vec::with_capacity(peers.len() + 1);
+    offers.push(local.offer());
+    for offer in &decoded_peers {
+        offers.push(offer);
+    }
+    let Ok(merged) = crate::shared::packed::merge_rank_offers(&offers, include_row) else {
+        return crate::record::WorldPacked::Unexportable;
+    };
+    let world_ranks = vec![record.header.ranks[0].clone(); offers.len()];
+    match crate::shared::packed::Layout::new(
+        merged,
+        &world_ranks,
+        local.offer().first_page,
+        record.header.tail_pages,
+    ) {
+        Ok(layout) => crate::record::WorldPacked::World(Arc::new(layout)),
+        Err(_) => crate::record::WorldPacked::Unexportable,
+    }
 }
 
 /// The records every rank holds with equal headers, each with its row when every rank has it,
 /// closed under parents: a record whose parent is not agreed is dropped too.
+///
+/// Local readability is kept separate from pool exportability: a record where one rank wrote
+/// raw v3 (all-literal fallback) and another wrote packed v4, or whose merged packed directory
+/// exceeds `MAX_UNITS`, remains agreed on disk and is classified `WorldPacked::Unexportable`
+/// by [`agreed_world_packed`].
 pub fn agree(
     scanned: &[Scanned],
-    peers: &[HashMap<PrefixKey, ([u8; 16], bool)>],
+    peers: &[HashMap<PrefixKey, SummaryEntry>],
 ) -> Result<HashMap<PrefixKey, bool>> {
     let mut agreed = HashMap::new();
     for record in scanned {
         let shape = shape(&record.header)?;
         let mut row = record.row;
         let everywhere = peers.iter().all(|peer| match peer.get(&record.header.key) {
-            Some((peer_shape, peer_row)) if *peer_shape == shape => {
-                row &= peer_row;
+            Some(entry) if entry.shape == shape => {
+                row &= entry.row;
                 true
             }
             _ => false,
@@ -1560,6 +1957,24 @@ pub fn agree(
             agreed.remove(&key);
         }
     }
+}
+
+/// Classify pool exportability and merged world-wide packed layouts for all agreed records.
+pub fn agreed_world_packed(
+    scanned: &[Scanned],
+    peers: &[HashMap<PrefixKey, SummaryEntry>],
+    agreed: &HashMap<PrefixKey, bool>,
+) -> HashMap<PrefixKey, crate::record::WorldPacked> {
+    let mut out = HashMap::new();
+    for record in scanned {
+        if let Some(&row) = agreed.get(&record.header.key) {
+            out.insert(
+                record.header.key,
+                classify_scanned_world_packed(record, peers, row),
+            );
+        }
+    }
+    out
 }
 
 pub fn encode_agreed(agreed: &HashMap<PrefixKey, bool>) -> Vec<u8> {

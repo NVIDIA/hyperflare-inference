@@ -80,11 +80,27 @@ const MAINTENANCE_DEFER_LIMIT: usize = 8;
 pub struct DiskRecord {
     pub path: PathBuf,
     pub header: Header,
+    /// Pool exportability and merged world-wide packed layout for multi-host sharded records.
+    pub world_packed: crate::record::WorldPacked,
     /// Reserved or committed file length. Unreserved DRAM records and
     /// discarded writes consume zero disk bytes.
     pub bytes: u64,
     /// A failed record remains indexed while its children refer to it.
     failed: bool,
+}
+
+impl DiskRecord {
+    pub(crate) fn pool_exportable(&self) -> bool {
+        !matches!(self.world_packed, crate::record::WorldPacked::Unexportable)
+    }
+
+    pub(crate) fn pool_packed_layout(&self) -> Option<&Arc<crate::shared::packed::Layout>> {
+        match &self.world_packed {
+            crate::record::WorldPacked::Local => self.header.packed.as_ref(),
+            crate::record::WorldPacked::World(layout) => Some(layout),
+            crate::record::WorldPacked::Unexportable => None,
+        }
+    }
 }
 
 /// Completion the transport reports to the disk store.
@@ -169,6 +185,10 @@ pub trait DiskTransport {
     }
     fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
         None
+    }
+    /// Take the pool exportability / merged world-wide packed layout for a stored sharded job.
+    fn take_world_packed(&mut self, _id: super::JobId) -> crate::record::WorldPacked {
+        crate::record::WorldPacked::Local
     }
 }
 
@@ -2265,6 +2285,19 @@ fn disk_pool_eligible_node(
     index: &Index<DiskRecord>,
     node: &Node<DiskRecord>,
 ) -> bool {
+    if !node.location.pool_exportable() {
+        return false;
+    }
+    let mut check_anc = node.parent;
+    while let Some(anc_key) = check_anc {
+        let Some(anc) = index.node(&anc_key) else {
+            break;
+        };
+        if !anc.location.pool_exportable() {
+            return false;
+        }
+        check_anc = anc.parent;
+    }
     if policy.is_none() {
         return true;
     }
@@ -2377,6 +2410,7 @@ impl DiskStore {
                 DiskRecord {
                     path: record.path.clone(),
                     header: record.header.clone(),
+                    world_packed: record.world_packed.clone(),
                     bytes: record.bytes,
                     failed: false,
                 },
@@ -2451,10 +2485,10 @@ impl DiskStore {
     /// memory: the entry a record spilled here is announced as.
     pub fn announced_entry(&self, key: &PrefixKey) -> Option<IndexEntry> {
         let node = self.index.node(key).filter(|node| node.ready)?;
-        if !self.announce.as_ref()?.view.contains(key) {
+        if !self.announce.as_ref()?.view.contains(key) || !node.location.pool_exportable() {
             return None;
         }
-        let (bytes, packed, required_profiles) = match &node.location.header.packed {
+        let (bytes, packed, required_profiles) = match node.location.pool_packed_layout() {
             Some(layout) => (
                 if node.row {
                     layout.physical_bytes()
@@ -2503,9 +2537,9 @@ impl DiskStore {
                     if let Some(node) = self
                         .index
                         .node(&notice.key)
-                        .filter(|n| !n.location.header.replicated())
+                        .filter(|n| !n.location.header.replicated() && n.location.pool_exportable())
                     {
-                        let packed = node.location.header.packed.as_ref().map(|layout| {
+                        let packed = node.location.pool_packed_layout().map(|layout| {
                             let bytes = if notice.row {
                                 layout.physical_bytes()
                             } else {
@@ -2548,7 +2582,7 @@ impl DiskStore {
                 .node(&cursor)
                 .filter(|node| node.ready)
                 .ok_or(ExportRefusal::ChainGap)?;
-            if !a.view.contains(&cursor) {
+            if !a.view.contains(&cursor) || !node.location.pool_exportable() {
                 return Err(ExportRefusal::ChainGap);
             }
             if want_row && cursor == key && !node.row {
@@ -2556,9 +2590,10 @@ impl DiskStore {
             }
             keys.push(cursor);
             nodes.push((cursor, node.tail_pages));
-            spans.push(FileSpan::new(
+            spans.push(FileSpan::with_world_packed(
                 node.location.path.clone(),
                 node.location.header.clone(),
+                node.location.world_packed.clone(),
             ));
             let start =
                 (cursor.consumed_tokens / page_tokens).saturating_sub(node.tail_pages as u64);
@@ -3057,6 +3092,7 @@ impl DiskStore {
         let location = DiskRecord {
             path: path.clone(),
             header: header.clone(),
+            world_packed: crate::record::WorldPacked::Local,
             bytes,
             failed: false,
         };
@@ -3105,7 +3141,13 @@ impl DiskStore {
         result: Result<u64>,
         header: Option<Header>,
     ) -> Result<()> {
-        self.finish_record(key, result, header, true)
+        self.finish_record(
+            key,
+            result,
+            header,
+            crate::record::WorldPacked::Local,
+            true,
+        )
     }
 
     fn finish_record(
@@ -3113,6 +3155,7 @@ impl DiskStore {
         key: PrefixKey,
         result: Result<u64>,
         header: Option<Header>,
+        world_packed: crate::record::WorldPacked,
         prior_readable: bool,
     ) -> Result<()> {
         self.stats.progress += 1;
@@ -3124,6 +3167,7 @@ impl DiskStore {
             if let Some(header) = header {
                 node.location.header = header;
             }
+            node.location.world_packed = world_packed;
             if node.location.header.replicated() {
                 self.stats.packed_records[1] += 1;
             } else {
@@ -3917,10 +3961,19 @@ impl DiskStore {
                 {
                     self.stats.abandoned_stores += 1;
                 }
-                self.finish_outbound(id, result, header.map(|h| *h), true, events);
+                let world_packed = self.transport.take_world_packed(id);
+                self.finish_outbound(id, result, header.map(|h| *h), world_packed, true, events);
             }
             TransportEvent::StoreInvalidated { id, error } => {
-                self.finish_outbound(id, Err(error), None, false, events);
+                let _ = self.transport.take_world_packed(id);
+                self.finish_outbound(
+                    id,
+                    Err(error),
+                    None,
+                    crate::record::WorldPacked::Local,
+                    false,
+                    events,
+                );
             }
             TransportEvent::Fetched {
                 id,
@@ -4060,6 +4113,7 @@ impl DiskStore {
         id: JobId,
         result: Result<u64>,
         header: Option<Header>,
+        world_packed: crate::record::WorldPacked,
         prior_readable: bool,
         events: &mut Vec<StoreEvent>,
     ) {
@@ -4070,7 +4124,13 @@ impl DiskStore {
             self.outbound_rate.observe(*bytes, job.started.elapsed());
         }
         let pressure = result.as_ref().err().is_some_and(Error::no_space);
-        let result = match self.finish_record(job.key, result.clone(), header, prior_readable) {
+        let result = match self.finish_record(
+            job.key,
+            result.clone(),
+            header,
+            world_packed,
+            prior_readable,
+        ) {
             Ok(()) => result,
             Err(error) => Err(error),
         };
@@ -4314,7 +4374,7 @@ impl crate::store::TierStore for DiskStore {
     fn record_is_packed(&self, key: PrefixKey) -> bool {
         self.index
             .node(&key)
-            .is_some_and(|node| node.location.header.packed.is_some())
+            .is_some_and(|node| node.location.pool_packed_layout().is_some())
     }
     fn retirement_predecessor(&self, key: PrefixKey, candidates: bool) -> Option<Retiring> {
         let node = self.index.node(&key)?;
@@ -4430,6 +4490,7 @@ mod tests {
             row,
             bytes,
             modified: SystemTime::now() - Duration::from_secs(50u64.saturating_sub(age)),
+            world_packed: crate::record::WorldPacked::Local,
         }
     }
 
@@ -10654,6 +10715,7 @@ mod tests {
                 DiskRecord {
                     header: p_side.clone(),
                     path: p_side_path,
+                    world_packed: crate::record::WorldPacked::Local,
                     bytes: p_side.length_with_row(),
                     failed: false,
                 },
