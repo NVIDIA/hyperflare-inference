@@ -10,7 +10,7 @@
 mod socket_tests;
 #[cfg(test)]
 mod tests;
-mod wire;
+pub(super) mod wire;
 
 use std::{
     collections::VecDeque,
@@ -592,7 +592,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 .manifest()
                 .graphs
                 .get(graph)
-                .is_some_and(|g| g.kind.pipelines());
+                .is_some_and(super::GraphDescriptor::can_pipeline);
         if !self.can_submit(barrier) { return Ok(None); }
         if self.pending.is_empty()
             && (self.reset_pending || self.local.needs_collective_rollover())
@@ -752,6 +752,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         }
                         let completion = FrameCompletion {
                             logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
+                            outputs: Vec::new(),
                             fence, graph_index: graph, timing,
                             records: super::transport::decode_records(reader.0, fence,
                                 self.local.manifest().request_capacity(), self.local.manifest().completion_fields())?,
@@ -1583,7 +1584,7 @@ pub unsafe fn serve_rank_with_sleep(
         manifest.offload.as_ref().and_then(|b| b.copy_gate()),
         manifest.peer_copy_graphs.clone(),
     );
-    let mut executor = match unsafe { GraphExecutor::new_unstarted(manifest) } {
+    let mut executor = match unsafe { GraphExecutor::new_unstarted_peer(manifest) } {
         Ok(executor) => executor,
         Err(error) => {
             return Shutdown {

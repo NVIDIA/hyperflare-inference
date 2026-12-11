@@ -378,9 +378,6 @@ pub fn validate_core(body: &wire::CoreBody) -> Result<Catalog> {
     if body.frontend.is_none() {
         return Err(invalid("core has no frontend settings"));
     }
-    if body.sampling_defaults.is_none() {
-        return Err(invalid("core has no sampling defaults"));
-    }
     let mut catalog = Catalog::new();
     catalog.insert_all(&body.payloads)?;
     let mut names = BTreeSet::new();
@@ -429,6 +426,67 @@ pub fn effective_tensor_parallel(body: &wire::DeploymentBody) -> Option<u32> {
             .ok()
             .filter(|&ranks| ranks > 0)
     }
+}
+
+/// Whether a protobuf `ModelContract` declares an iterative diffusion serving contract.
+pub fn is_diffusion_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    model.iteration_bounds.is_some()
+        || model.graphs.iter().any(|graph| {
+            matches!(
+                crate::runtime_core::wire::GraphOperation::try_from(graph.kind),
+                Ok(crate::runtime_core::wire::GraphOperation::DiffusionEncode
+                    | crate::runtime_core::wire::GraphOperation::DiffusionDenoise
+                    | crate::runtime_core::wire::GraphOperation::DiffusionDecode)
+            )
+        })
+}
+
+/// Whether a protobuf `ModelContract` declares autoregressive text-forward graphs.
+pub fn has_text_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    model.graphs.iter().any(|graph| {
+        matches!(
+            crate::runtime_core::wire::GraphOperation::try_from(graph.kind),
+            Ok(crate::runtime_core::wire::GraphOperation::Prefill
+                | crate::runtime_core::wire::GraphOperation::TerminalPrefill
+                | crate::runtime_core::wire::GraphOperation::ScoredPrefill
+                | crate::runtime_core::wire::GraphOperation::Resume
+                | crate::runtime_core::wire::GraphOperation::Decode
+                | crate::runtime_core::wire::GraphOperation::Speculative
+                | crate::runtime_core::wire::GraphOperation::Mixed)
+        )
+    })
+}
+
+/// Whether a protobuf `ModelContract` declares diffusion graphs with no text-forward graphs.
+pub fn is_diffusion_only_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    is_diffusion_contract(model) && !has_text_contract(model)
+}
+
+/// Whether a deployment declares an iterative diffusion serving contract.
+pub fn is_diffusion_deployment(body: &wire::DeploymentBody) -> bool {
+    body.contract
+        .as_ref()
+        .and_then(|contract| contract.model_contract.as_ref())
+        .is_some_and(is_diffusion_contract)
+}
+
+/// Whether a deployment declares diffusion graphs with no text-forward graphs.
+pub fn is_diffusion_only_deployment(body: &wire::DeploymentBody) -> bool {
+    body.contract
+        .as_ref()
+        .and_then(|contract| contract.model_contract.as_ref())
+        .is_some_and(is_diffusion_only_contract)
+}
+
+/// Validate that deployments with text generation carry core sampling defaults.
+pub fn validate_core_deployment_sampling(
+    core: &wire::CoreBody,
+    deployment: &wire::DeploymentBody,
+) -> Result<()> {
+    if !is_diffusion_only_deployment(deployment) && core.sampling_defaults.is_none() {
+        return Err(invalid("core has no sampling defaults"));
+    }
+    Ok(())
 }
 
 /// Validate one deployment body and extend the catalog with its payloads.

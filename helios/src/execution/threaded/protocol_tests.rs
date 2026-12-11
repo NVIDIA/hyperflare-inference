@@ -34,6 +34,7 @@ fn completion(fence: u64, graph: usize) -> FrameCompletion {
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
+        outputs: Vec::new(),
     }
 }
 
@@ -196,7 +197,7 @@ fn rank_coordinator_matches_model_edges() {
                         &manifest,
                     )
                 {
-                    let barrier = blocks_following || !manifest.graphs[graph].kind.pipelines();
+                    let barrier = blocks_following || !manifest.graphs[graph].can_pipeline();
                     let mut after = state.fork();
                     after.submitted += 1;
                     after
@@ -616,4 +617,47 @@ fn completion_deadline_error_reports_graph_and_rank_progress() {
     let message =
         format_completion_deadline_error(&unknown, &manifest, Duration::from_secs(120), 1);
     assert!(message.contains("graph=<unknown> (index=99)"));
+}
+
+#[test]
+fn diffusion_denoise_trailing_barrier_chains_only_behind_non_barrier_denoise() {
+    let mut manifest = manifest();
+    manifest.graphs[0].kind = GraphKind::DiffusionEncode;
+    manifest.graphs[1].kind = GraphKind::DiffusionDenoise;
+    manifest.graphs[2].kind = GraphKind::DiffusionDecode;
+    let mut prefill = manifest.graphs[1].clone();
+    prefill.name = "prefill".into();
+    prefill.kind = GraphKind::Prefill;
+    manifest.graphs.push(prefill);
+
+    // Non-barrier denoise pending: another non-barrier denoise AND trailing-barrier denoise may chain.
+    let mut pending = VecDeque::new();
+    let mut denoise_frame = frame(1, 1, false);
+    denoise_frame.committed = true;
+    pending.push_back(denoise_frame);
+
+    assert!(can_submit_pending_step(&pending, 1, false, false, &manifest));
+    assert!(can_submit_pending_step(&pending, 1, false, true, &manifest));
+    // Encode and Decode always require an empty queue.
+    assert!(!can_submit_pending_step(&pending, 0, false, false, &manifest));
+    assert!(!can_submit_pending_step(&pending, 2, false, false, &manifest));
+    // Prefill trailing-barrier must not chain behind DiffusionDenoise.
+    assert!(!can_submit_pending_step(&pending, 3, false, true, &manifest));
+
+    // Trailing-barrier denoise pending blocks everything (including non-barrier denoise).
+    pending[0].blocks_following = true;
+    assert!(!can_submit_pending_step(&pending, 1, false, false, &manifest));
+    assert!(!can_submit_pending_step(&pending, 1, false, true, &manifest));
+    assert!(!can_submit_pending_step(&pending, 2, false, false, &manifest));
+
+    // Non-barrier Prefill pending must not allow trailing-barrier DiffusionDenoise to chain.
+    pending[0].blocks_following = false;
+    pending[0].graph = 3;
+    assert!(!can_submit_pending_step(&pending, 1, false, true, &manifest));
+
+    // Empty queue allows Encode, Denoise, and Decode.
+    pending.clear();
+    assert!(can_submit_pending_step(&pending, 0, false, false, &manifest));
+    assert!(can_submit_pending_step(&pending, 1, false, true, &manifest));
+    assert!(can_submit_pending_step(&pending, 2, false, false, &manifest));
 }

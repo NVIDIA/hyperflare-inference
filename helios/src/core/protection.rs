@@ -635,6 +635,7 @@ impl VerifiedCore {
             .map_err(|_| invalid("invalid deployment body"))?;
         let mut catalog = self.catalog.clone();
         schema::validate_deployment(&decoded, &mut catalog)?;
+        schema::validate_core_deployment_sampling(&self.core, &decoded)?;
         if decoded.deployment_id != commitment.deployment_id {
             return Err(invalid("deployment body disagrees with its commitment"));
         }
@@ -986,6 +987,7 @@ fn verify_deployment_bodies(
     let decoded = wire::DeploymentBody::decode(body.as_ref())
         .map_err(|_| invalid("invalid deployment body"))?;
     let count = schema::validate_deployment(&decoded, catalog)?;
+    schema::validate_core_deployment_sampling(core, &decoded)?;
     if decoded.deployment_id != commitment.deployment_id {
         return Err(invalid("deployment body disagrees with its commitment"));
     }

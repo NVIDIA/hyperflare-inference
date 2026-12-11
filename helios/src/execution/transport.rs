@@ -13,8 +13,9 @@ use crate::{
 };
 
 use super::{
-    COMPLETION_METADATA_FIELDS, CollectiveHandle, DEFAULT_COMPLETION_TOKEN_CAPACITY,
-    ExecutionManifest, GraphKind, REQUEST_LANES, ReadinessIntervals,
+    COMPLETION_METADATA_FIELDS, CollectiveHandle, DEFAULT_COMPLETION_TOKEN_CAPACITY, Dtype,
+    ExecutionManifest, GraphDescriptor, GraphKind, REQUEST_LANES, ReadinessIntervals,
+    output_readback_bytes,
 };
 
 /// Frame-completion wake for integrated GPUs whose CPU and GPU share a SoC power budget.
@@ -367,6 +368,15 @@ pub struct PromptLogprobs {
     pub rank: u32,
 }
 
+/// Host-copied payload for one declared graph output buffer readback.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BufferReadback {
+    pub buffer_name: String,
+    pub dtype: Dtype,
+    pub shape: Vec<usize>,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub struct FrameCompletion {
     pub fence: Fence,
@@ -379,6 +389,8 @@ pub struct FrameCompletion {
     pub proposal_confidence: Option<Vec<Vec<f32>>>,
     /// Verification prefix survival by physical slot; -1 marks an unobserved prefix.
     pub speculative_survival: Option<Vec<Vec<f32>>>,
+    /// Host copies of declared `output_bindings` produced by this graph on participating ranks.
+    pub outputs: Vec<BufferReadback>,
 }
 
 pub(crate) fn validate_speculative_survival(rows: &[Vec<f32>], records: &[CompletionRecord]) -> Result<()> {
@@ -436,11 +448,20 @@ impl ExecutionTiming {
     }
 }
 
+struct PendingOutputReadback {
+    buffer_name: String,
+    dtype: Dtype,
+    shape: Vec<usize>,
+    host_offset: usize,
+    nbytes: usize,
+}
+
 struct Pending {
     logprobs: u64,
     logprob_width: usize,
     logprob_token_ids: Vec<Vec<u32>>,
     prompt_rows: usize,
+    output_readbacks: Vec<PendingOutputReadback>,
     fence: Fence,
     graph_index: usize,
     blocks_following: bool,
@@ -654,6 +675,7 @@ struct Resources {
     model: Stream,
     copy: Stream,
     frames: [Frame; 2],
+    output_readback: Option<PinnedHost>,
     engram: Option<crate::engram::Transfers>,
     input_copies: InputCopyBatches,
     queued_copy: Option<crate::queued_copy::QueuedCopy>,
@@ -663,6 +685,7 @@ struct Resources {
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
 pub struct GraphExecutor {
     manifest: ExecutionManifest,
+    rank_zero: bool,
     pub(super) copy_logprobs: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
@@ -696,7 +719,20 @@ impl GraphExecutor {
 
     /// Construct rank-local streams without launching any collective graphs.
     pub(super) unsafe fn new_unstarted(manifest: ExecutionManifest) -> Result<Self> {
+        unsafe { Self::new_unstarted_for_rank(manifest, true) }
+    }
+
+    /// Construct peer rank streams without allocating rank-0-only readback storage.
+    pub(super) unsafe fn new_unstarted_peer(manifest: ExecutionManifest) -> Result<Self> {
+        unsafe { Self::new_unstarted_for_rank(manifest, false) }
+    }
+
+    unsafe fn new_unstarted_for_rank(
+        manifest: ExecutionManifest,
+        rank_zero: bool,
+    ) -> Result<Self> {
         manifest.validate()?;
+        let max_output_bytes = manifest.max_output_readback_bytes(rank_zero)?;
         let upload_capacity = manifest
             .graphs
             .iter()
@@ -780,6 +816,11 @@ impl GraphExecutor {
             })
         };
         let frames = [frame()?, frame()?];
+        let output_readback = if max_output_bytes > 0 {
+            Some(copy.host_buffer(max_output_bytes)?)
+        } else {
+            None
+        };
         let graph_count = manifest.graphs.len();
         #[cfg(target_os = "linux")]
         let park_mode = if model.is_integrated(manifest.device)? {
@@ -827,11 +868,13 @@ impl GraphExecutor {
             .transpose()?;
         Ok(Self {
             manifest,
-            copy_logprobs: true,
+            rank_zero,
+            copy_logprobs: rank_zero,
             resources: Some(Resources {
                 model,
                 copy,
                 frames,
+                output_readback,
                 engram,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 queued_copy,
@@ -1177,18 +1220,20 @@ impl GraphExecutor {
         })
     }
 
-    fn pending_all_non_feedback_prefill(&self) -> bool {
+    fn pending_matches_predecessor(&self, kind: GraphKind) -> bool {
         let Some(resources) = &self.resources else {
             return false;
         };
-        resources
-            .frames
-            .iter()
-            .filter_map(|frame| frame.pending.as_ref())
-            .all(|pending| {
-                !pending.blocks_following
-                    && self.manifest.graphs[pending.graph_index].kind == GraphKind::Prefill
-            })
+        super::threaded::protocol::trailing_barrier_predecessor(kind).is_some_and(|pred| {
+            resources
+                .frames
+                .iter()
+                .filter_map(|frame| frame.pending.as_ref())
+                .all(|pending| {
+                    !pending.blocks_following
+                        && self.manifest.graphs[pending.graph_index].kind == pred
+                })
+        })
     }
 
     fn submission_step_constraints(
@@ -1200,12 +1245,14 @@ impl GraphExecutor {
         let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
             Error::execution(ExecutionError::State, "graph index out of range")
         })?;
-        let blocks_following = blocks_following || !graph.kind.pipelines();
+        let has_outputs = !graph.output_bindings.is_empty();
+        let blocks_following = blocks_following || !graph.can_pipeline();
+        let requires_empty_queue = requires_empty_queue || has_outputs;
         let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
             graph.kind,
             requires_empty_queue,
             blocks_following,
-            self.pending_all_non_feedback_prefill(),
+            self.pending_matches_predecessor(graph.kind),
         );
         Ok((must_be_empty, blocks_following))
     }
@@ -1240,7 +1287,7 @@ impl GraphExecutor {
                 .manifest
                 .graphs
                 .get(graph)
-                .is_some_and(|g| g.kind.pipelines());
+                .is_some_and(GraphDescriptor::can_pipeline);
         self.validate_submission_step(graph, uploads, requires_empty_queue, grammar)
     }
 
@@ -1296,7 +1343,7 @@ impl GraphExecutor {
                 .manifest
                 .graphs
                 .get(graph_index)
-                .is_some_and(|g| g.kind.pipelines());
+                .is_some_and(GraphDescriptor::can_pipeline);
         self.submit_step(graph_index, uploads, requires_empty_queue, grammar_constrained)
     }
 
@@ -1383,11 +1430,40 @@ impl GraphExecutor {
             }
             bytes / 4
         } else { 0 };
+        let active_batch = graph.batch_capacity;
+        let mut output_readbacks = Vec::new();
+        if !graph.output_bindings.is_empty() {
+            let mut host_offset = 0usize;
+            for binding in &graph.output_bindings {
+                if !self.rank_zero && binding.rank_zero_only {
+                    continue;
+                }
+                let buffer = self.manifest.buffer(&binding.buffer_name)?;
+                let per_item_bytes = buffer.nbytes / graph.batch_capacity;
+                let nbytes = output_readback_bytes(per_item_bytes, active_batch)?;
+                let mut shape = buffer.shape.clone();
+                shape[0] = active_batch;
+                output_readbacks.push(PendingOutputReadback {
+                    buffer_name: binding.buffer_name.clone(),
+                    dtype: buffer.dtype,
+                    shape,
+                    host_offset,
+                    nbytes,
+                });
+                host_offset = host_offset.checked_add(nbytes).ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Manifest,
+                        "output readback byte size overflow",
+                    )
+                })?;
+            }
+        }
         frame.pending = Some(Pending {
             logprobs,
             logprob_width,
             logprob_token_ids,
             prompt_rows,
+            output_readbacks,
             fence,
             graph_index,
             blocks_following,
@@ -1485,6 +1561,24 @@ impl GraphExecutor {
                         )?;
                     }
                 }
+                if !frame.pending.as_ref().unwrap().output_readbacks.is_empty() {
+                    let host = resources.output_readback.as_ref().ok_or_else(|| {
+                        Error::execution(
+                            ExecutionError::State,
+                            "output readback buffer is not allocated",
+                        )
+                    })?;
+                    let base = host.address() as u64;
+                    for item in &frame.pending.as_ref().unwrap().output_readbacks {
+                        let output_buffer = self.manifest.buffer(&item.buffer_name)?;
+                        downloads.push_and_flush(
+                            base + item.host_offset as u64,
+                            output_buffer.address as u64,
+                            item.nbytes,
+                            &mut submit_downloads,
+                        )?;
+                    }
+                }
                 downloads.flush(&mut submit_downloads)?;
                 if logprobs != 0 {
                     let b = self.manifest.buffer("completion_logprobs")?;
@@ -1521,15 +1615,17 @@ impl GraphExecutor {
             .resources
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
-        let frame = resources
+        let Some(frame_idx) = resources
             .frames
-            .iter_mut()
-            .filter(|frame| frame.pending.is_some())
-            .min_by_key(|frame| frame.pending.as_ref().unwrap().fence);
-        let Some(frame) = frame else {
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| frame.pending.is_some())
+            .min_by_key(|(_, frame)| frame.pending.as_ref().unwrap().fence)
+            .map(|(idx, _)| idx)
+        else {
             return Ok(None);
         };
-        match frame.transferred.completed() {
+        match resources.frames[frame_idx].transferred.completed() {
             Ok(false) => {
                 check_collectives_for_poll(
                     self.manifest.collectives.as_ref(),
@@ -1553,6 +1649,31 @@ impl GraphExecutor {
             self.poison = Some(error.clone());
             return Err(error);
         }
+        // Copy declared output buffers out of the pinned readback buffer while
+        // `frame.pending` still guards the slot after `frame.transferred` completes.
+        let outputs = {
+            let pending_ref = resources.frames[frame_idx].pending.as_ref().unwrap();
+            if pending_ref.output_readbacks.is_empty() {
+                Vec::new()
+            } else {
+                let host = resources
+                    .output_readback
+                    .as_ref()
+                    .expect("validated output readback host buffer");
+                let host_bytes = host.bytes();
+                pending_ref
+                    .output_readbacks
+                    .iter()
+                    .map(|item| BufferReadback {
+                        buffer_name: item.buffer_name.clone(),
+                        dtype: item.dtype,
+                        shape: item.shape.clone(),
+                        bytes: host_bytes[item.host_offset..item.host_offset + item.nbytes].to_vec(),
+                    })
+                    .collect()
+            }
+        };
+        let frame = &mut resources.frames[frame_idx];
         let pending = frame.pending.take().unwrap();
         if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
             if let Some(engram) = &resources.engram {
@@ -1691,6 +1812,7 @@ impl GraphExecutor {
             logprobs,
             prompt_logprobs,
             speculative_survival,
+            outputs,
             proposal_confidence: if self.manifest.graphs[pending.graph_index].confidence_width > 0
             {
                 let mut confidence = vec![vec![0.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];

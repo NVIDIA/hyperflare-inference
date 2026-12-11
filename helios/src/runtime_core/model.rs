@@ -592,28 +592,33 @@ impl NativeModel {
                 "a RoCE transport requires its rank's cluster identity",
             ));
         }
+        let serving = descriptor
+            .contract
+            .take()
+            .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
+        let diffusion_only = serving
+            .model_contract
+            .as_ref()
+            .is_some_and(crate::core::schema::is_diffusion_only_contract);
         let mut server_config = protobuf::serving_contract(
-            descriptor
-                .contract
-                .take()
-                .ok_or_else(|| invalid("model core lacks a typed serving contract"))?,
+            serving,
             cores
                 .first()
                 .and_then(|core| core.execution.as_ref())
                 .ok_or_else(|| invalid("model core has no serving contract"))?
                 .max_active,
         )?;
-        server_config["sampling_defaults"] = protobuf::sampling_defaults(
-            descriptor
-                .sampling_defaults
-                .take()
-                .ok_or_else(|| invalid("model core lacks sampling defaults"))?,
-        )?;
-        server_config["frontend"] = protobuf::frontend_settings(
+        if let Some(defaults) = descriptor.sampling_defaults.take() {
+            server_config["sampling_defaults"] = protobuf::sampling_defaults(defaults)?;
+        } else if !diffusion_only {
+            return Err(invalid("model core lacks sampling defaults"));
+        }
+        server_config["frontend"] = protobuf::frontend_settings_for(
             descriptor
                 .frontend
                 .take()
                 .ok_or_else(|| invalid("model core lacks frontend settings"))?,
+            diffusion_only,
         )?;
         let mut assets = serde_json::Map::new();
         for asset in descriptor.assets {
@@ -2217,11 +2222,13 @@ impl NativeModel {
         progress: &StartupProgress,
         max_active: usize,
         planned_host_budget: Option<u64>,
-        max_sequence_pages: NonZeroU64,
+        max_sequence_pages: Option<NonZeroU64>,
     ) -> Result<()> {
         if !options.prefix_cache.enabled() {
             return Ok(());
         }
+        let max_sequence_pages = max_sequence_pages
+            .ok_or_else(|| invalid("prefix cache offload requires a KV cache"))?;
         let phase = progress.phase("Prepare host prefix cache", None);
         let identity = offload_identity(&self.server_config)?;
         let geometry = self
@@ -2827,7 +2834,7 @@ mod tests {
                 ..Default::default()
             };
             unsafe {
-                model.prepare_offload(&options, &progress, 1, None, NonZeroU64::MIN).unwrap();
+                model.prepare_offload(&options, &progress, 1, None, Some(NonZeroU64::MIN)).unwrap();
             }
             assert!(model.offload.shared().is_none());
         }
@@ -2839,7 +2846,7 @@ mod tests {
             ..Default::default()
         };
         let error =
-            unsafe { model.prepare_offload(&options, &progress, 1, None, NonZeroU64::MIN) }.unwrap_err();
+            unsafe { model.prepare_offload(&options, &progress, 1, None, Some(NonZeroU64::MIN)) }.unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }
 

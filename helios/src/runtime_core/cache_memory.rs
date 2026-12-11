@@ -2863,6 +2863,93 @@ impl Layout {
 }
 
 impl NativeResources {
+    /// Allocate and zero only the `Capacity::STATE_ROWS` allocation for zero-KV models.
+    pub(super) unsafe fn allocate_state_rows_only(
+        &mut self,
+        core: &Core,
+        rows: u64,
+    ) -> Result<()> {
+        let allocation = core
+            .allocations
+            .iter()
+            .find(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 0))
+            .ok_or_else(|| invalid("rank lacks a continuation-row allocation"))?;
+        let sizing = allocation.sizing.as_ref().unwrap();
+        let row_address = allocation
+            .address
+            .ok_or_else(|| invalid("continuation-row allocation lacks an address"))?;
+        let row_alignment = allocation.alignment as u64;
+        let row_bytes = sizing.unit_bytes;
+        let fixed_bytes = (rows * row_bytes).div_ceil(row_alignment) * row_alignment;
+        let sentinel_granules = if rows > 0 && row_bytes / row_alignment > 1 {
+            row_bytes / row_alignment
+        } else {
+            0
+        };
+        let count = sentinel_granules.max(1);
+        let granule = if count > 1 {
+            row_alignment
+        } else {
+            fixed_bytes
+        };
+        let tail = fixed_bytes - granule * count;
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            self.allocations.insert(
+                allocation.name.clone(),
+                Storage {
+                    base: 0,
+                    address: row_address,
+                    nbytes: allocation.nbytes,
+                    memory: Memory::Device,
+                    fixed: true,
+                    mappings: Vec::new(),
+                },
+            );
+            let device_properties = AllocationProperties {
+                kind: 1,
+                handles: 0,
+                location: Location {
+                    kind: 1,
+                    device: self.device,
+                },
+                windows: std::ptr::null_mut(),
+                flags: [0; 8],
+            };
+            if granule > 0 {
+                let mappings: Vec<_> = (0..count)
+                    .map(|i| (allocation.name.as_str(), row_address + i * granule, granule))
+                    .collect();
+                self.map_cache_chunk(granule, &device_properties, &mappings)?;
+            }
+            if tail > 0 {
+                let tail_offset = count * granule;
+                self.map_cache_chunk(
+                    tail,
+                    &device_properties,
+                    &[(allocation.name.as_str(), row_address + tail_offset, tail)],
+                )?;
+            }
+            self.grant_storage_access(&allocation.name)?;
+            if granule > 0 {
+                self.driver.check(
+                    "cuMemsetD8_v2",
+                    (self.driver.zero)(row_address, 0, granule as usize),
+                )?;
+            }
+            if tail > 0 {
+                self.driver.check(
+                    "cuMemsetD8_v2",
+                    (self.driver.zero)(row_address + count * granule, 0, tail as usize),
+                )?;
+            }
+            self.driver
+                .check("cuCtxSynchronize", (self.driver.context_sync)())?;
+        }
+        Ok(())
+    }
+
     pub(super) unsafe fn allocate_shared_cache(
         &mut self,
         core: &Core,

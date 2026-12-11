@@ -593,19 +593,22 @@ impl Estimate {
     }
 }
 
-fn kind_index(kind: GraphKind) -> usize {
+fn kind_index(kind: GraphKind) -> Option<usize> {
     match kind {
-        GraphKind::Init => 0,
-        GraphKind::Restore => 1,
-        GraphKind::Snapshot => 2,
-        GraphKind::Prefill => 3,
-        GraphKind::TerminalPrefill => 4,
-        GraphKind::ScoredPrefill => 5,
-        GraphKind::Decode => 6,
-        GraphKind::Speculative => 7,
-        GraphKind::Mixed => 8,
-        GraphKind::Resume => 9,
-        GraphKind::Vision => 10,
+        GraphKind::Init => Some(0),
+        GraphKind::Restore => Some(1),
+        GraphKind::Snapshot => Some(2),
+        GraphKind::Prefill => Some(3),
+        GraphKind::TerminalPrefill => Some(4),
+        GraphKind::ScoredPrefill => Some(5),
+        GraphKind::Decode => Some(6),
+        GraphKind::Speculative => Some(7),
+        GraphKind::Mixed => Some(8),
+        GraphKind::Resume => Some(9),
+        GraphKind::Vision => Some(10),
+        GraphKind::DiffusionEncode
+        | GraphKind::DiffusionDenoise
+        | GraphKind::DiffusionDecode => None,
     }
 }
 
@@ -785,7 +788,9 @@ impl ActionCosts {
         let index = entries.iter().enumerate().map(|(index, (key, _))| (*key, index)).collect();
         let mut batches: [Vec<usize>; 11] = Default::default();
         for (key, _) in &entries {
-            batches[kind_index(key.kind)].push(key.batch);
+            if let Some(slot) = kind_index(key.kind) {
+                batches[slot].push(key.batch);
+            }
         }
         for list in &mut batches {
             list.sort_unstable();
@@ -801,7 +806,7 @@ impl ActionCosts {
     }
 
     pub fn batches(&self, kind: GraphKind) -> &[usize] {
-        &self.batches[kind_index(kind)]
+        kind_index(kind).map_or(&[], |slot| &self.batches[slot])
     }
 
     pub fn advance_to(&mut self, now_ns: u64, ttl_ns: u64) {
@@ -1501,7 +1506,7 @@ mod tests {
 
     #[test]
     fn unmeasured_packed_sibling_does_not_zero_measured_round_duration() {
-        let make = |name: &str, drafts, width, packed| GraphDescriptor {
+        let make = |name: &str, drafts, width, packed| GraphDescriptor { output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Speculative,
             sampling_mode: SamplingMode::General,
@@ -1551,7 +1556,7 @@ mod tests {
     fn snapshot_fixture(batches: &[usize]) -> ActionCosts {
         let graphs: Vec<_> = batches
             .iter()
-            .map(|&batch| GraphDescriptor {
+            .map(|&batch| GraphDescriptor { output_bindings: vec![],
                 name: format!("snapshot-b{batch}"),
                 kind: GraphKind::Snapshot,
                 sampling_mode: SamplingMode::General,
@@ -1642,7 +1647,7 @@ mod tests {
         use crate::execution::ExecutionTiming;
         use crate::scheduler::{RequestHandle, ScheduledLane};
 
-        let make_prefill = |name: &str, cap: usize| GraphDescriptor {
+        let make_prefill = |name: &str, cap: usize| GraphDescriptor { output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
@@ -1747,7 +1752,7 @@ mod tests {
         use crate::execution::ExecutionTiming;
         use crate::scheduler::{RequestHandle, ScheduledLane};
 
-        let make_prefill = |name: &str, cap: usize| GraphDescriptor {
+        let make_prefill = |name: &str, cap: usize| GraphDescriptor { output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
@@ -1830,7 +1835,7 @@ mod tests {
     }
 
     fn make_test_graph(name: &str, kind: GraphKind, batch: usize, cap: usize) -> GraphDescriptor {
-        GraphDescriptor {
+        GraphDescriptor { output_bindings: vec![],
             name: name.into(),
             kind,
             sampling_mode: SamplingMode::General,
@@ -2097,7 +2102,7 @@ mod tests {
     fn mixed_cost_model_tracks_zero_fill_partial_fill_deep_context_and_peer_slope() {
         use crate::scheduler::{MixedStep, RequestHandle, ScheduledLane};
 
-        let make_mixed = |name: &str, batch: usize, width: usize, prefill: usize| GraphDescriptor {
+        let make_mixed = |name: &str, batch: usize, width: usize, prefill: usize| GraphDescriptor { output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Mixed,
             sampling_mode: SamplingMode::General,

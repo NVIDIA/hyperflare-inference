@@ -564,6 +564,7 @@ impl Verified {
                 return Err(invalid("deployment body differs from its commitment"));
             }
             schema::validate_deployment(&body, &mut catalog)?;
+            schema::validate_core_deployment_sampling(&core, &body)?;
             if wanted(signed.index as usize) {
                 scope.insert_all(&body.payloads)?;
             }
@@ -2284,6 +2285,7 @@ fn inject_dependency_descriptors_with_limit(
             }
         }
         schema::validate_deployment(&body, &mut catalog)?;
+        schema::validate_core_deployment_sampling(&core, &body)?;
         let encoded = wire::DeploymentBody::encode_to_vec(&body);
         bodies.push((position, encoded));
     }
@@ -4520,6 +4522,7 @@ pub fn assemble_deployments(
         }
 
         schema::validate_deployment(&dep_body, &mut dep_catalog)?;
+        schema::validate_core_deployment_sampling(&canonical_source.core, &dep_body)?;
         let encoded_dep = wire::DeploymentBody::encode_to_vec(&dep_body);
         core_deployment_commitments.push(wire::DeploymentCommitment {
             deployment_id: deployment_id.clone(),
