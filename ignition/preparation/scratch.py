@@ -316,9 +316,24 @@ class ScratchArena:
                 self._recorded_views = None
             ranks = [None] * dist.get_world_size(group)
             dist.all_gather_object(ranks, (self.nbytes, layouts), group=group)
-            shared = _shared_views([views for _, views in ranks])
-            required = max((sum((prod(shape) * dtype.itemsize + 255) // 256 * 256
-                                for shape, dtype in views) for views in shared), default=0)
+            all_layouts = [views for _, views in ranks]
+            try:
+                shared = _shared_views(all_layouts)
+            except ValueError:
+                if not _compatible_asymmetric_views(all_layouts):
+                    raise
+                # Asymmetric TP row-sharding: rank-local ops have matching call/view structure,
+                # rank, and dtypes while differing in per-rank shard shapes; equalize arena
+                # capacity across ranks and rebind rank-local views.
+                shared = layouts
+            required = max(
+                (
+                    sum((prod(shape) * dtype.itemsize + 255) // 256 * 256 for shape, dtype in views)
+                    for rank_layouts in (all_layouts if shared is layouts else (shared,))
+                    for views in rank_layouts
+                ),
+                default=0,
+            )
             before = self.tensor
             self.reserve(max(required, *(size for size, _ in ranks)))
             if shared != layouts or self.tensor is not before:
@@ -329,6 +344,23 @@ class ScratchArena:
                 finally:
                     self._binding_views = None
         self._finalizers.clear()
+
+
+def _compatible_asymmetric_views(layouts):
+    """True when all ranks share callback/view counts, tensor ndim, and dtypes (differing only in shape)."""
+    if not layouts:
+        return True
+    first = layouts[0]
+    for other in layouts[1:]:
+        if len(other) != len(first):
+            return False
+        for first_call, other_call in zip(first, other):
+            if len(other_call) != len(first_call):
+                return False
+            for (first_shape, first_dtype), (other_shape, other_dtype) in zip(first_call, other_call):
+                if other_dtype != first_dtype or len(other_shape) != len(first_shape):
+                    return False
+    return True
 
 
 def _shared_views(layouts):

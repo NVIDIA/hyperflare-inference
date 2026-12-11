@@ -84,6 +84,8 @@ def forward_source_identity(
     ignition_root = Path(ignition_root).resolve()
     flashinfer_package = Path(flashinfer_package).resolve()
     data = flashinfer_package / "data"
+    resolved_excluded_dirs = [Path(path).resolve() for path in excluded_directories]
+    resolved_excluded_files = [Path(path).resolve() for path in excluded_files]
 
     digest = hashlib.sha256()
 
@@ -95,15 +97,16 @@ def forward_source_identity(
         "ignition",
         flare_heliopause.export_source_identity(
             [ignition_root],
-            excluded_directories=[Path(path).resolve() for path in excluded_directories],
-            excluded_files=[Path(path).resolve() for path in excluded_files],
+            excluded_directories=resolved_excluded_dirs,
+            excluded_files=resolved_excluded_files,
         ),
     )
     mix_hex(
         "flashinfer.python",
         flare_heliopause.export_source_identity(
             [flashinfer_package],
-            excluded_directories=[data],
+            excluded_directories=[data, *resolved_excluded_dirs],
+            excluded_files=resolved_excluded_files,
         ),
     )
     if data.exists():
@@ -116,7 +119,11 @@ def forward_source_identity(
                 )
             mix_hex(
                 f"flashinfer.{name}",
-                flare_heliopause.export_source_identity([native]),
+                flare_heliopause.export_source_identity(
+                    [native],
+                    excluded_directories=resolved_excluded_dirs,
+                    excluded_files=resolved_excluded_files,
+                ),
             )
     elif (flashinfer_package.parent / "include").is_dir() and (
         flashinfer_package.parent / "csrc"
@@ -125,7 +132,9 @@ def forward_source_identity(
             mix_hex(
                 f"flashinfer.{name}",
                 flare_heliopause.export_source_identity(
-                    [(flashinfer_package.parent / name).resolve()]
+                    [(flashinfer_package.parent / name).resolve()],
+                    excluded_directories=resolved_excluded_dirs,
+                    excluded_files=resolved_excluded_files,
                 ),
             )
 
@@ -135,7 +144,11 @@ def forward_source_identity(
             raise ValueError(f"bound source root {label!r} does not exist: {resolved}")
         mix_hex(
             f"extra:{label}",
-            flare_heliopause.export_source_identity([resolved]),
+            flare_heliopause.export_source_identity(
+                [resolved],
+                excluded_directories=resolved_excluded_dirs,
+                excluded_files=resolved_excluded_files,
+            ),
         )
 
     return digest.hexdigest()

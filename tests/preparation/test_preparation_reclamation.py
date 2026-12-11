@@ -449,6 +449,7 @@ def test_prepare_many_stream_releases_warmed_forwards_and_capture_materializes_o
             return dict(deferred_map)
 
     monkeypatch.setattr(capture, "ForwardCache", StreamingCache)
+    monkeypatch.setattr(capture, "retain_compiled_forwards", lambda **kwargs: False)
     session = SimpleNamespace(namespace=SimpleNamespace(to_dict=lambda: {}), capture=nullcontext, autotune=False)
     graphs, compiled = capture.capture_forwards(
         functions, signatures, session=session, device="cuda:0", stream=stream, pool=None,

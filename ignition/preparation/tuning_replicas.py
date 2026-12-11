@@ -29,7 +29,7 @@ class TuningComplete(BaseException):
     """A preparation-only replica finished tuning and may release its model."""
 
 
-def authorization(states, *, replica, rank, tensor_parallel, ranks, share_across_ranks=False):
+def authorization(states, *, replica, rank, tensor_parallel, ranks, share_across_ranks=False, preference=None):
     """Release replica-local collectives and local candidate exchanges across replicas or all ranks."""
     peers = states if share_across_ranks else states[rank::tensor_parallel]
     if all(item[3] is not None for item in peers):
@@ -44,7 +44,7 @@ def authorization(states, *, replica, rank, tensor_parallel, ranks, share_across
                 if share_across_ranks
                 else "corresponding tuning ranks declared different candidate races"
             )
-        results = _tuning_results(value for item in peers for value in item[4])
+        results = _tuning_results((value for item in peers for value in item[4]), preference=preference)
         return {"tuning": results[0] if len(results) == 1 else results}
     if any(item[0] for item in peers) and any(item[3] is not None or item[4] for item in peers):
         raise RuntimeError(
@@ -122,7 +122,8 @@ class ReplicaPreparation:
                     return job.result()
                 allowed = authorization(states, replica=self.role.index, rank=self.rank,
                                         tensor_parallel=self.role.tensor_parallel, ranks=self.ranks,
-                                        share_across_ranks=self.share_across_ranks)
+                                        share_across_ranks=self.share_across_ranks,
+                                        preference=getattr(session, "scratch_preference", None))
         except BaseException as failure:
             if job is not None:
                 try:

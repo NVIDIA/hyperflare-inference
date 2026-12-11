@@ -58,9 +58,20 @@ def replacements():
             )
         return check_event(self, stream_index)
 
+    serialize_guards = _replace(CheckFunctionManager.serialize_guards, ((
+        '            # Just raise the first failed guard name\n'
+        '            raise torch._dynamo.exc.PackageError(\n'
+        '                f"{failed} guard cannot be serialized."\n'
+        '            )',
+        '            raise torch._dynamo.exc.PackageError(\n'
+        '                f"{failed} guard cannot be serialized: name={getattr(guard, \'name\', None)!r} "\n'
+        '                f"type={guard_type!r} derived={derived_guard_types!r}"\n'
+        '            )',
+    ),))
     return [
         (CheckFunctionManager, "__init__", initialize_guards),
         (CheckFunctionManager, "id_ref", id_ref),
+        (CheckFunctionManager, "serialize_guards", serialize_guards),
         (SpeculationLog, "__init__", initialize_speculation_log),
         (OutputGraph, "check_input_mutation_on_current_stream", check_input_mutation_on_current_stream),
         (OutputGraph, "check_event_record_after_input_mutation", check_event_record_after_input_mutation),

@@ -12,8 +12,8 @@ for recipe and frontend contracts, see [model development](model-development.md)
 Each recipe declares its contract by binding a frozen `RecipeParameters`
 (`ignition/parameters.py`) on `Recipe.parameters`. Core `ignition` defines
 universal fields (`max_concurrency`, `prefill_chunk`, `autotune_effort`,
-`compile_workers`, `lock_gpu_clocks`, `compiled_forwards`, `roce_ring`,
-`roce_chain`) and four optional Helios `GraphOperation` ABI groups
+`compile_workers`, `compile_headroom`, `lock_gpu_clocks`, `compiled_forwards`,
+`roce_ring`, `roce_chain`) and four optional Helios `GraphOperation` ABI groups
 (`SpeculationParameters`, `VisionParameters`, `PromptLogprobsParameters`,
 `MixedPrefillParameters`); external recipes add `ParameterGroup` components and
 subclasses via `param(...)` (CLI spelling, bounds, `ParameterScope`, manifest
@@ -298,3 +298,57 @@ aggregate draft rows, inactive lanes, alternating variants in the shared CUDA
 graph pool, and chunked prefill through >= 4,096 tokens. See
 [speculative execution](mtp-design.md) and
 [GPU performance work](performance-work.md).
+
+## Recipe-facing preparation APIs
+
+External recipes in `hyperflare-recipes` should use these public preparation
+interfaces instead of reaching into private Ignition attributes:
+
+- **Host-RAM and worker-VRAM budget controls:** `--compile-headroom` /
+  `[preparation] compile_headroom` sets the host memory left free beside
+  compiler and tuning pools (default: automatic — `8G` on standard hosts and
+  `128M` on `<= 16 GiB` Linux integrated SoCs; any explicit value, including
+  `8G`, is honored verbatim). Recipes may temporarily scope
+  discrete tuning-growth or compiler-worker VRAM estimates via
+  `tuning_growth_bytes_override(nbytes)` (`ignition/preparation/host_memory.py`)
+  and `worker_device_bytes_override(nbytes)` (`ignition/preparation/compile_pool.py`),
+  both backed by `ContextVar` scoping.
+- **Session controls (`RecordedPreparationSession` in `ignition/preparation/tuning.py`):**
+  `add_auxiliary_streams(streams)` registers auxiliary capture streams for
+  workspace inspection; `set_indexer_bench_cap_bytes(nbytes)` caps indexer
+  benchmark allocation sizing; `clear_tuning_owners()` releases benchmark
+  resources, finalizers, and recorded requests after finalization.
+- **Storage, host VMM, and graph flags:** `CoreStorage.host_vmm` and
+  `HostRegion.host_vmm` / `HostVmmRegion.host_vmm` report whether mapped host
+  regions use CUDA VMM; `ScratchPool.retire(discard_unbacked=True)` tears down
+  retired unbacked pools; `persistent_copy(..., preserve_host=True)` retains an
+  already-placed `MappedHost` tensor without copying to VRAM;
+  `set_graph_instantiation_flags(graph, flags)` and
+  `graph_instantiation_flags(graph)` (`ignition/preparation/execution.py`)
+  configure per-graph CUDA instantiation flags.
+- **Peer slabs (`ignition/preparation/peer_storage.py`):** `PeerSlab` packs
+  multiple small symmetric peer-IPC buffers into one VMM allocation via
+  `suballocate(...) -> PeerSlabSlice` or direct `cudaMalloc(...)` bump
+  allocation, and `CudaByteBufferView(ptr, nbytes)` exposes a minimal
+  `__cuda_array_interface__` byte view over raw device pointers.
+- **Recipe declaration sizing controls (`Recipe` in `ignition/declaration.py`):**
+  - `host_offload_bytes: Callable[[int], int] | None`: optional callback invoked
+    with `world_size` returning the nonnegative integer bytes per rank parked in
+    device-visible host memory instead of VRAM (validated for callability,
+    nonnegative `int` return, and clamped at zero against the per-rank weight
+    estimate in `Recipe.base_weights_bytes`).
+  - `exact_rank_counts: frozenset[int]`: declared tensor-parallel sizes that
+    automatic planning selects only when the host has exactly that many
+    supported GPUs (or when `--gpus` explicitly selects that exact count),
+    preventing a padded rank count from displacing an exact partition on larger
+    hosts and raising `CapacityError` when no declared rank count is selectable.
+- **Adaptive forward retention, library scratch, and sidecars:**
+  `retain_compiled_forwards(...)` (`ignition/preparation/export_speed.py`)
+  keeps warmed forwards in host RAM until capture only when minimum available
+  host memory across ranks covers `compile_headroom` plus `1.5x` the catalog's
+  estimated retained footprint (`len(forwards) * COMPILED_FORWARD_BYTES`),
+  retiring each forward immediately after capture; `library_scratch.prime(...)`
+  records cuBLAS scratch ranges into `CaptureRequest.inactive` (paired with
+  Heliopause granule isolation via `external_allocations_isolating`, PR #925);
+  and `model.package_sidecars` writes validated plain-filename JSON sidecars
+  next to `model.safetensors` inside the package cache entry directory.

@@ -1421,6 +1421,19 @@ class RecipeParameters(ParameterGroup):
         default_label="automatic",
         help="CPU compiler process budget per host, shared by local preparation ranks",
     )
+    compile_headroom: str | None = param(
+        None,
+        flag="--compile-headroom",
+        group="advanced options",
+        metavar="SIZE",
+        value_type=str,
+        config_key="preparation.compile_headroom",
+        scope=ParameterScope.NONE,
+        default_label="automatic (8G, or 128M on <= 16 GiB Linux integrated SoCs)",
+        in_dict=False,
+        help="system memory compiler and tuning pools leave free on each host, such as 6G;"
+             " a larger preparation headroom still applies",
+    )
     lock_gpu_clocks: bool = param(
         False,
         flag="--lock-gpu-clocks",
@@ -1526,6 +1539,12 @@ class RecipeParameters(ParameterGroup):
             raise UsageError(f"--autotune-effort must be one of {', '.join(AUTOTUNE_EFFORTS)}")
         if self.compile_workers is not None and (type(self.compile_workers) is not int or self.compile_workers < 1):
             raise UsageError("--compile-workers must be a positive integer")
+        if self.compile_headroom is not None:
+            from ignition.cli.config import parse_size
+
+            if type(self.compile_headroom) is not str:
+                raise UsageError("--compile-headroom must be a memory size such as 6G")
+            parse_size(self.compile_headroom, "--compile-headroom")
         concurrency_limit = (
             context.defaults.max_concurrency_limit
             if context.defaults is not None

@@ -99,6 +99,7 @@ class CoreStorage:
         self._retention_pool = None
         self._warmup_pool = None
         self._cublas_workspace_pool = None
+        self._trial_graph_pools = set()
         self._retained_pool = None
         self._retained_storage_depth = 0
         window = (self.DEVICE_BASE, self.RESERVATION_BYTES)
@@ -140,13 +141,19 @@ class CoreStorage:
         self.HOST_RESERVATION_BYTES = layout["host_extent"]
         self._host_cursor = self.HOST_BASE
         self.low_reservations = []
-        # Bind self.device so driver calls in _reserve_low_window and MemPool creation
-        # run against self.device's CUDA context on both integrated and discrete GPUs.
+        # Bind self.device so driver calls in _reserve_low_window, library scratch priming,
+        # and MemPool creation run against self.device's CUDA context on both integrated
+        # and discrete GPUs.
         torch.cuda.set_device(self.device)
         try:
             # WDDM retains its low allocation pool; export rejects retained storage below the floor.
             if self.integrated and os.name != "nt":
                 self._reserve_low_window()
+            from .library_scratch import prime
+            from .module_images import ModuleImages
+            # Exports only (recorder active), after the low window and before this storage's pools exist: PyTorch's
+            # priming blocks and workspaces are released, not kept in core storage (library_scratch.py).
+            prime(ModuleImages.current(), device)
             allocator = torch.cuda.memory.CUDAPluggableAllocator(
                 native.__file__, "flare_core_allocate", "flare_core_free")
             self._allocator = allocator
@@ -167,6 +174,11 @@ class CoreStorage:
             from .peer_storage import PeerStorage
 
             self.peer_storage = PeerStorage(self)
+
+    @property
+    def host_vmm(self) -> bool:
+        """Whether this core storage backs mapped host allocations with CUDA host VMM."""
+        return bool(self._host_vmm)
 
     def _reserve_low_window(self):
         """Keep library allocations outside the core above the addresses a serving context occupies.
@@ -313,14 +325,17 @@ class CoreStorage:
         ``capture_forwards`` warmup retention (where ``capture.py`` scans active
         side-stream workspaces itself), when any pinned block does not match a
         PyTorch cuBLAS/cuBLASLt workspace size, or when live captured workspaces
-        exist in ``graph_pool``, ``_cublas_workspace_pool``, or any tracked
-        capture pool.
+        exist in ``graph_pool``, ``_cublas_workspace_pool``, any live
+        ``_trial_graph_pools`` entry, or any tracked capture pool.
         """
         import torch
         from . import capture
 
         ws_sizes = capture._cublas_workspace_sizes()
         if not ws_sizes or not all(size in ws_sizes for _, size, _ in pinned):
+            return False, False
+        clear_ws = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+        if not callable(clear_ws):
             return False, False
         warmup_pool = getattr(self, "_warmup_pool", None)
         if getattr(self, "_retention_scope", False) and warmup_pool is not None:
@@ -334,7 +349,7 @@ class CoreStorage:
             cuda_device, getattr(self, "graph_pool", None), self, snapshot=snapshot
         ):
             return False, True
-        torch._C._cuda_clearCublasWorkspaces()
+        clear_ws()
         torch.cuda.synchronize(self.device)
         if warmup_pool is not None:
             capture._seed_warmup_workspaces(
@@ -434,6 +449,20 @@ class CoreStorage:
                     torch.cuda.empty_cache()
                     # Returned segments may reopen low addresses that later library allocations would take.
                     self.seal_low_window()
+
+    def trial_graph_pool(self):
+        """A core-backed graph pool for trial captures that are never exported.
+
+        The caller keeps the only reference; once its graphs are reset and the reference is dropped,
+        ``torch.cuda.empty_cache`` returns its segments. It is registered as a preparation pool: if a block stays
+        live there, the segment's free blocks are unused ranges (zeroed, not stored), as in the other preparation
+        pools. Nothing else allocates from it, so serving graphs never reuse its segments."""
+        import torch
+
+        pool = torch.cuda.MemPool(self._allocator.allocator())
+        self._preparation_pools.add(pool.id)
+        self.__dict__.setdefault("_trial_graph_pools", set()).add(tuple(pool.id))
+        return pool
 
     def scratch_pool(self):
         """Own zero-initialized scratch whose physical backing can be released during compilation."""
@@ -610,7 +639,13 @@ class CoreStorage:
         if self._host_cursor + region.extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             region.close()
             raise MemoryError("native core host-address range exhausted")
-        self._host_cursor += region.extent
+        if self._host_vmm:
+            self._host_cursor += region.extent
+        else:
+            # Leave one unmapped virtual guard page between distinct HostRegions so
+            # export zero-range coalescing (capture.rs merge_ranges) never spans two
+            # separate cuMemHostRegister allocations in one cuMemsetD8_v2 call.
+            self._host_cursor += region.extent + mmap.PAGESIZE
         self.host_regions.append(region)
         return region
 
@@ -692,6 +727,10 @@ class CoreStorage:
 class HostRegion:
     """Registered storage with identical CPU and device addresses."""
 
+    @property
+    def host_vmm(self) -> bool:
+        return False
+
     def __init__(self, cuda, address, extent, shape, dtype, device, *, lock=False):
         """`lock`, for a unified-memory GPU, keeps the region resident: registering host memory there
         does not pin it, and a swapped-out page turns each GPU access into a fault."""
@@ -751,6 +790,10 @@ class _Access(C.Structure):
 
 class HostVmmRegion:
     """Host-backed CUDA VMM storage at one recorded CPU/GPU virtual address."""
+
+    @property
+    def host_vmm(self) -> bool:
+        return True
 
     def __init__(self, cuda, address, extent, shape, dtype, device, *, reserved=False):
         self.cuda, self.address, self.reserved = cuda, address, bool(reserved)
@@ -835,10 +878,41 @@ class ScratchPool:
     def __exit__(self, *exc):
         self.scope.__exit__(*exc)
 
-    def retire(self):
-        """Close allocations and return cached segments after all allocation contexts have exited."""
+    def retire(self, *, discard_unbacked=False):
+        """Close allocations and return cached segments after all allocation contexts have exited.
+
+        When ``discard_unbacked=True`` and every block in the pool is already inactive (all
+        referencing tensors have been released), unbacked segments can be retired directly
+        without re-allocating physical VRAM via ``materialize()``: CUDA VMM ``cuMemUnmap``
+        on an already-unmapped range is a documented no-op, so ``flare_core_free`` reclaims
+        the virtual address range at zero peak physical memory cost.
+        """
         import torch
 
+        if self.unbacked:
+            if not discard_unbacked:
+                raise RuntimeError("cannot retire unbacked ScratchPool; call materialize() first")
+            live_bytes = sum(
+                block["size"]
+                for segment in _pool_memory_snapshot(self.storage.device, self.pool_id)
+                for block in segment["blocks"]
+                if block["state"] != "inactive"
+            )
+            if live_bytes:
+                import sys
+
+                total_unbacked = sum(size for _, size in self.unbacked)
+                free_mib = torch.cuda.mem_get_info(self.storage.device)[0] >> 20
+                print(
+                    f"[ScratchPool.retire] pool_id={self.pool_id} has live_mib={live_bytes >> 20} "
+                    f"unbacked_mib={total_unbacked >> 20} free_mib={free_mib}; materializing",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self.materialize()
+            else:
+                torch.cuda.synchronize(self.storage.device)
+                self.unbacked.clear()
         self.pool = None
         torch.cuda.empty_cache()
 
@@ -862,10 +936,28 @@ class ScratchPool:
 
     def materialize(self):
         """Restore the scratch pool's physical storage at its original addresses."""
-        while self.unbacked:
-            address, size = self.unbacked[-1]
-            DeviceRegion(self.storage.cuda, address, size, self.storage.device)
-            self.unbacked.pop()
+        if not self.unbacked:
+            return
+        import torch
+
+        remapped = False
+        try:
+            while self.unbacked:
+                address, size = self.unbacked[-1]
+                DeviceRegion(
+                    self.storage.cuda,
+                    address,
+                    size,
+                    self.storage.device,
+                    gpudirect=self.storage.gpudirect,
+                )
+                self.unbacked.pop()
+                remapped = True
+        finally:
+            if remapped:
+                # DeviceRegion zeros via cuMemsetD8_v2 (async w.r.t. host on device memory);
+                # drain before any non-blocking stream access or retire() cuMemUnmap.
+                torch.cuda.synchronize(self.storage.device)
 
 
 class DeviceRegion:

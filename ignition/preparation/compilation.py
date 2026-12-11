@@ -113,27 +113,6 @@ def _snapshot_lowering(source):
     return result
 
 
-@torch.library.custom_op('flare::mean', mutates_args=())
-def _mean(source: torch.Tensor, dim: list[int] | None, keepdim: bool = False,
-          dtype: torch.dtype | None = None) -> torch.Tensor:
-    return torch.mean(source, dim, keepdim, dtype=dtype)
-
-
-@_mean.register_fake
-def _fake_mean(source, dim, keepdim=False, dtype=None):
-    return torch.mean(source, dim, keepdim, dtype=dtype)
-
-
-@torch.library.custom_op('flare::sigmoid', mutates_args=())
-def _sigmoid(source: torch.Tensor) -> torch.Tensor:
-    return torch.sigmoid(source)
-
-
-@_sigmoid.register_fake
-def _fake_sigmoid(source):
-    return torch.sigmoid(source)
-
-
 @torch.library.custom_op('flare::native_layer_norm', mutates_args=())
 def _native_layer_norm(source: torch.Tensor, shape: list[int], weight: torch.Tensor | None,
                        bias: torch.Tensor | None, eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -397,10 +376,23 @@ def _lower_storage(module):
     # FP32 rounding differences can cross a BF16 rounding boundary.
     for node in list(graph.nodes):
         if node.op == 'call_function' and node.target is torch.ops.aten.mean.dim:
-            node.target = torch.ops.flare.mean.default
+            value = node.meta['val']
+            with graph.inserting_before(node):
+                destination = graph.call_function(
+                    torch.ops.aten.empty.memory_format,
+                    (list(value.shape),),
+                    {'dtype': value.dtype, 'layout': value.layout, 'device': value.device},
+                )
+                destination.meta = node.meta.copy()
+            node.target = torch.ops.aten.mean.out
+            node.kwargs = {**node.kwargs, 'out': destination}
         elif (node.op == 'call_function' and node.target is torch.ops.aten.sigmoid.default
                 and node.meta['val'].dtype == torch.float32):
-            node.target = torch.ops.flare.sigmoid.default
+            with graph.inserting_before(node):
+                destination = graph.call_function(torch.ops.aten.empty_like.default, (node.args[0],))
+                destination.meta = node.meta.copy()
+            node.target = torch.ops.aten.sigmoid.out
+            node.kwargs = {**node.kwargs, 'out': destination}
         elif (node.op == 'call_function' and node.target is torch.ops.aten.gelu.default
                 and node.kwargs.get('approximate', 'none') == 'none'):
             with graph.inserting_before(node):

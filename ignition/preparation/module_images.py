@@ -39,12 +39,16 @@ def global_symbols(image):
 class ModuleImages:
     """Keep native module images and driver allocation records through export."""
 
+    active = 0
+
     def __init__(self, library=None):
         from flare_heliopause import NativeModuleRecorder
 
         self.native = NativeModuleRecorder(str(cupti_library(library)))
         self._active = False
         self._token = None
+        # cuBLAS's own pool, recorded by library_scratch.prime (export excludes it from reachability).
+        self.library_scratch = []
 
     @classmethod
     def current(cls):

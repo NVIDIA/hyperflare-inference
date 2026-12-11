@@ -99,7 +99,8 @@ for all flags (`--prefill`, `--batches`, `--contexts`, `--verify-width`,
 
 Core `ignition` owns universal `RecipeParameters` (`--max-concurrency`,
 `--prefill-chunk-size`, `--autotune-effort`, `--compile-workers`,
-`--lock-gpu-clocks`, `--no-compile`, `--roce-ring`, `--roce-chain`) and the
+`--compile-headroom`, `--lock-gpu-clocks`, `--no-compile`, `--roce-ring`,
+`--roce-chain`) and the
 four Helios `GraphOperation` ABI groups (`SpeculationParameters`,
 `VisionParameters`, `PromptLogprobsParameters`, `MixedPrefillParameters`).
 Recipes declare model-specific groups directly; undeclared flags raise usage
@@ -414,7 +415,7 @@ below; additional optional keys are accepted when added manually:
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
 | `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_checkpoint_extra_work_fraction` |
 | `[defaults]` | `model`, `max_concurrency` | — |
-| `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file` |
+| `[preparation]` | `compile_workers`, `autotune_effort` | `compile_headroom` ([preparation-development.md](preparation-development.md)), `checkpoint_token_file` |
 | `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `disk_limit`, `drain_on_shutdown`, `max_age`, `compression` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency` |

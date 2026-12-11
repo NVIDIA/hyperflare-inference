@@ -648,6 +648,18 @@ def test_has_live_captured_workspaces_checks_inactive_graph_ws_and_tracked_pools
         "cuda:0", graph_pool, storage,
         snapshot=[{"device": 0, "segment_pool_id": ws_pool.id, "blocks": [{"state": "active_allocated"}]}],
     )
+    # Segment in a storage trial_graph_pool() alone -> must forbid clear.
+    trial_pool = SimpleNamespace(id=(0, 54))
+    storage_with_trial = SimpleNamespace(
+        graph_pool=graph_pool,
+        _cublas_workspace_pool=None,
+        _trial_graph_pools={trial_pool.id},
+    )
+    assert not capture._has_live_captured_workspaces("cuda:0", graph_pool, storage_with_trial, snapshot=[])
+    assert capture._has_live_captured_workspaces(
+        "cuda:0", graph_pool, storage_with_trial,
+        snapshot=[{"device": 0, "segment_pool_id": trial_pool.id, "blocks": [{"state": "inactive"}]}],
+    )
     # Another process-tracked capture pool still live -> must forbid clear on fresh pool.
     capture._record_captured_pool("cuda:0", other_pool)
     assert capture._has_live_captured_workspaces(
@@ -872,3 +884,32 @@ def test_dedicated_capture_stream_does_not_double_destroy_if_device_exit_fails(m
     # Handle was consumed once cuStreamDestroy succeeded; retry must not destroy again.
     release()
     assert events.count(("destroy", 0x6000)) == 1
+
+
+def test_capture_collectives_enters_sequence_once_per_unique_collective():
+    events = []
+
+    class FakeCollective:
+        def __init__(self, label):
+            self.label = label
+
+        @contextmanager
+        def capture(self, *, stream):
+            events.append(("enter", self.label, stream))
+            try:
+                yield
+            finally:
+                events.append(("exit", self.label, stream))
+
+    first = FakeCollective("tp")
+    second = FakeCollective("ep")
+    with capture._capture_collectives([first, None, second, first], stream="s0"):
+        events.append(("body",))
+
+    assert events == [
+        ("enter", "tp", "s0"),
+        ("enter", "ep", "s0"),
+        ("body",),
+        ("exit", "ep", "s0"),
+        ("exit", "tp", "s0"),
+    ]

@@ -5,6 +5,9 @@
 
 import ctypes as C
 from copy import copy
+import inspect
+import itertools
+import math
 import os
 import pickle
 
@@ -83,6 +86,32 @@ class _CudaRuntimeBridge:
             ),
             "cudaMemcpyAsync",
         )
+
+
+DEFAULT_PEER_SLAB_BYTES = 2 << 20
+DEFAULT_PEER_SLAB_ALIGNMENT = 256
+_PEER_SLAB_HANDLE_TAG = b"flare.peer_slab.v1"
+
+
+def _validate_alignment(alignment: int) -> int:
+    if type(alignment) is not int or alignment <= 0 or (alignment & (alignment - 1)) != 0:
+        raise ValueError(f"alignment must be a positive power of two, got {alignment!r}")
+    return alignment
+
+
+class _CudaByteBufferView:
+    """Minimal __cuda_array_interface__ view over a raw device pointer as uint8 bytes."""
+
+    def __init__(self, ptr: int, nbytes: int):
+        self.__cuda_array_interface__ = {
+            "shape": (int(nbytes),),
+            "typestr": "|u1",
+            "data": (int(ptr), False),
+            "version": 3,
+        }
+
+
+CudaByteBufferView = _CudaByteBufferView
 
 
 class _Location(C.Structure):
@@ -219,3 +248,399 @@ class PeerStorage(_CudaRuntimeBridge):
         context, _ = flare_heliopause.current_context()
         ranges = [(address, size) for address, size in self.owned.items() if address not in self.dynamic]
         flare_heliopause.export_reset_peer_storage(context, ranges, self)
+
+
+class PeerSlabSlice(_CudaRuntimeBridge):
+    """Suballocated slice inside a shared :class:`PeerSlab` VMM IPC buffer.
+
+    Exposes ``.owned``, ``.peers``, ``.device_ptr``, ``.byte_offset``, ``.nbytes``,
+    ``.tensor(...)`` and the ``PeerStorage``/``_CudaRuntimeBridge`` IPC interface while
+    keeping ``owned`` pointing to the parent ``PeerStorage.owned`` dict so memory
+    inventory accounts for the parent slab only once.
+    """
+
+    def __init__(self, slab: "PeerSlab", *, byte_offset: int, nbytes: int):
+        self.slab = slab
+        self.storage = slab.storage
+        self.lib = slab.lib
+        self.byte_offset = int(byte_offset)
+        self.nbytes = int(nbytes)
+        self.device_ptr = slab.device_ptr + self.byte_offset
+        self.peers = tuple(base + self.byte_offset for base in slab.peers)
+        self.rank = slab.rank
+        self.world_size = slab.world_size
+        self._allocated = False
+
+    @property
+    def peer_storage(self):
+        return self.slab.peer_storage
+
+    @property
+    def owned(self):
+        return self.slab.owned
+
+    @property
+    def imported(self):
+        return self.slab.imported
+
+    @property
+    def imported_mappings(self):
+        return self.slab.imported_mappings
+
+    @property
+    def dynamic(self):
+        return self.slab.dynamic
+
+    def peer_ptr(self, rank: int) -> int:
+        return self.peers[rank]
+
+    def tensor(self, shape, dtype, *, rank: int | None = None, device=None):
+        """Return a zero-copy ``torch.Tensor`` view over this slice on ``rank`` (default local)."""
+        import torch
+
+        if self.slab._closed:
+            raise RuntimeError("cannot create a tensor view from a closed PeerSlab")
+        shape = tuple(int(dim) for dim in shape)
+        if any(dim < 0 for dim in shape):
+            raise ValueError(f"tensor shape dimensions must be non-negative, got {shape}")
+        numel = math.prod(shape) if shape else 1
+        elem_bytes = torch.empty((), dtype=dtype).element_size()
+        needed = numel * elem_bytes
+        if needed > self.nbytes:
+            raise ValueError(
+                f"tensor view of shape {shape} ({dtype}, {needed} bytes) exceeds slice size {self.nbytes}"
+            )
+        ptr = self.device_ptr if rank is None else self.peers[rank]
+        if device is None:
+            dev_index = getattr(self.storage, "device", None)
+            device = torch.device("cuda", dev_index) if dev_index is not None else torch.device("cuda")
+        raw = torch.as_tensor(_CudaByteBufferView(ptr, needed), device=device)
+        return raw.view(dtype).view(shape)
+
+    def cudaMalloc(self, size: int) -> int:
+        if self.slab._closed:
+            raise RuntimeError("cannot allocate from a closed PeerSlab")
+        if type(size) is not int or size <= 0:
+            raise ValueError(f"allocation size must be a positive int, got {size!r}")
+        if self._allocated:
+            raise MemoryError(
+                "PeerSlabSlice already has an active allocation; free it before allocating again"
+            )
+        if size > self.nbytes:
+            raise MemoryError(f"requested {size} bytes exceeds PeerSlabSlice size {self.nbytes}")
+        self._allocated = True
+        return self.device_ptr
+
+    def cudaFree(self, pointer: int) -> None:
+        if int(pointer) != self.device_ptr:
+            raise KeyError(f"pointer {int(pointer):#x} does not belong to this PeerSlabSlice")
+        self._allocated = False
+
+    def cudaIpcGetMemHandleBytes(self, pointer: int, *, ranks=None) -> bytes:
+        if self.slab._closed:
+            raise RuntimeError("cannot export handle from a closed PeerSlab")
+        if int(pointer) != self.device_ptr:
+            raise KeyError(f"pointer {int(pointer):#x} does not belong to this PeerSlabSlice")
+        return self.slab.cudaIpcGetMemHandleBytes(self.device_ptr, ranks=ranks)
+
+    def cudaIpcOpenMemHandleBytes(self, data: bytes) -> int:
+        return self.slab.cudaIpcOpenMemHandleBytes(data)
+
+    def cudaIpcCloseMemHandle(self, pointer: int) -> None:
+        self.slab.cudaIpcCloseMemHandle(pointer)
+
+
+class PeerSlab(_CudaRuntimeBridge):
+    """Pack multiple small symmetric peer-IPC buffers into ONE VMM allocation.
+
+    Allocates a single ``capacity_bytes`` (default 2 MiB) VMM IPC buffer via
+    ``peer_storage.cudaMalloc(capacity_bytes)`` and exchanges its IPC descriptor
+    once across ``group``.
+
+    Supports two backwards-compatible usage modes:
+    1. Explicit carving via :meth:`suballocate` returning a :class:`PeerSlabSlice`.
+    2. Passing the ``PeerSlab`` directly as ``ipc=`` to b12x collectives; small
+       ``cudaMalloc`` requests bump-allocate out of the slab with zero extra VMM
+       allocations or IPC descriptor exchanges, while oversized requests fall back
+       to ``peer_storage`` when ``fallback=True``.
+
+    ``peer_storage.owned`` records only the single parent slab allocation so
+    ``memory_inventory`` never double-counts suballocated slices.
+    """
+
+    _next_id = itertools.count(1)
+
+    def __init__(
+        self,
+        peer_storage,
+        group=None,
+        capacity_bytes: int = DEFAULT_PEER_SLAB_BYTES,
+        *,
+        alignment: int = DEFAULT_PEER_SLAB_ALIGNMENT,
+        fallback: bool = True,
+        zero_init: bool = False,
+        slab_id: int | None = None,
+    ):
+        if type(capacity_bytes) is not int or capacity_bytes <= 0:
+            raise ValueError(f"capacity_bytes must be a positive int, got {capacity_bytes!r}")
+        self.alignment = _validate_alignment(alignment)
+        self.peer_storage = peer_storage
+        self.storage = getattr(peer_storage, "storage", None)
+        self.lib = getattr(peer_storage, "lib", None)
+        self.group = group
+        self.capacity_bytes = capacity_bytes
+        self.fallback = bool(fallback)
+        local_id = next(self._next_id) if slab_id is None else int(slab_id)
+
+        self.device_ptr = int(peer_storage.cudaMalloc(capacity_bytes))
+        self._remote_ptrs: tuple[int, ...] = ()
+        remote_ptrs: list[int] = []
+        try:
+            if zero_init:
+                self._zero_memory(self.device_ptr, capacity_bytes)
+
+            if group is not None:
+                import torch.distributed as dist
+
+                self.rank = dist.get_rank(group=group)
+                self.world_size = dist.get_world_size(group=group)
+                if self.world_size == 1:
+                    self._slab_id = local_id
+                    self.peers = (self.device_ptr,)
+                else:
+                    get_ranks = getattr(dist, "get_process_group_ranks", None)
+                    group_ranks = None
+                    if callable(get_ranks):
+                        try:
+                            group_ranks = tuple(get_ranks(group))
+                        except Exception:
+                            group_ranks = None
+                    export_fn = peer_storage.cudaIpcGetMemHandleBytes
+                    if group_ranks is not None and "ranks" in inspect.signature(export_fn).parameters:
+                        local_handle = export_fn(self.device_ptr, ranks=group_ranks)
+                    else:
+                        local_handle = export_fn(self.device_ptr)
+                    gathered = [None] * self.world_size
+                    dist.all_gather_object(gathered, (local_id, capacity_bytes, local_handle), group=group)
+                    expected_id = gathered[0][0]
+                    for peer_rank, (_, peer_cap, _) in enumerate(gathered):
+                        if peer_cap != capacity_bytes:
+                            raise ValueError(
+                                f"PeerSlab capacity mismatch on rank {peer_rank}: {peer_cap} != {capacity_bytes}"
+                            )
+                    self._slab_id = expected_id if slab_id is None else int(slab_id)
+                    peers = []
+                    for peer_rank, (_, _, handle) in enumerate(gathered):
+                        if peer_rank == self.rank:
+                            peers.append(self.device_ptr)
+                        else:
+                            opened = int(peer_storage.cudaIpcOpenMemHandleBytes(handle))
+                            peers.append(opened)
+                            remote_ptrs.append(opened)
+                    self.peers = tuple(peers)
+                    self._remote_ptrs = tuple(remote_ptrs)
+            else:
+                self._slab_id = local_id
+                self.rank = 0 if self.storage is None else getattr(self.storage, "rank", 0)
+                self.world_size = 1
+                self.peers = (self.device_ptr,)
+        except BaseException as exc:
+            for ptr in reversed(remote_ptrs):
+                try:
+                    peer_storage.cudaIpcCloseMemHandle(ptr)
+                except BaseException as cleanup_error:
+                    exc.add_note(f"PeerSlab init cleanup failed closing handle {ptr:#x}: {cleanup_error!r}")
+            try:
+                peer_storage.cudaFree(self.device_ptr)
+            except BaseException as cleanup_error:
+                exc.add_note(f"PeerSlab init cleanup failed freeing slab {self.device_ptr:#x}: {cleanup_error!r}")
+            raise
+
+        self._cursor = 0
+        self._slices: list[PeerSlabSlice] = []
+        self._suballocs: dict[int, PeerSlabSlice] = {}
+        self._opened_suballocs: set[int] = set()
+        self._fallback_ptrs: set[int] = set()
+        self._closed = False
+
+    def _zero_memory(self, ptr: int, nbytes: int) -> None:
+        if self.lib is not None:
+            self.cudaMemset(ptr, 0, nbytes)
+        elif callable(getattr(self.peer_storage, "cudaMemset", None)) and (
+            not isinstance(self.peer_storage, _CudaRuntimeBridge)
+            or getattr(self.peer_storage, "lib", None) is not None
+            or "cudaMemset" in getattr(self.peer_storage, "__dict__", ())
+        ):
+            self.peer_storage.cudaMemset(ptr, 0, nbytes)
+        elif self.storage is not None and getattr(self.storage, "cuda", None) is not None:
+            self.storage.cuda.call("cuMemsetD8_v2", C.c_uint64(ptr), C.c_ubyte(0), C.c_size_t(nbytes))
+        else:
+            raise RuntimeError(
+                "PeerSlab(zero_init=True) cannot zero memory: neither cudart cudaMemset "
+                "nor storage.cuda cuMemsetD8_v2 is available"
+            )
+
+    @property
+    def owned(self):
+        return self.peer_storage.owned
+
+    @property
+    def imported(self):
+        return self.peer_storage.imported
+
+    @property
+    def imported_mappings(self):
+        return self.peer_storage.imported_mappings
+
+    @property
+    def dynamic(self):
+        return self.peer_storage.dynamic
+
+    @property
+    def byte_offset(self) -> int:
+        return 0
+
+    @property
+    def nbytes(self) -> int:
+        return self.capacity_bytes
+
+    @property
+    def used_bytes(self) -> int:
+        return self._cursor
+
+    @property
+    def remaining_bytes(self) -> int:
+        return self.capacity_bytes - self._cursor
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def suballocate(self, nbytes: int, alignment: int | None = None) -> PeerSlabSlice:
+        """Carve an aligned slice out of this slab without creating a new VMM allocation."""
+        if self._closed:
+            raise RuntimeError("cannot suballocate from a closed PeerSlab")
+        if type(nbytes) is not int or nbytes <= 0:
+            raise ValueError(f"nbytes must be a positive int, got {nbytes!r}")
+        align = self.alignment if alignment is None else _validate_alignment(alignment)
+        offset = (self._cursor + align - 1) & ~(align - 1)
+        if offset + nbytes > self.capacity_bytes:
+            raise MemoryError(
+                f"PeerSlab exhausted: requested {nbytes} bytes at aligned offset {offset} "
+                f"exceeds capacity {self.capacity_bytes}"
+            )
+        self._cursor = offset + nbytes
+        sl = PeerSlabSlice(self, byte_offset=offset, nbytes=nbytes)
+        self._slices.append(sl)
+        self._suballocs[sl.device_ptr] = sl
+        return sl
+
+    def cudaMalloc(self, size: int) -> int:
+        if self._closed:
+            raise RuntimeError("cannot allocate from a closed PeerSlab")
+        if type(size) is not int or size <= 0:
+            raise ValueError(f"size must be a positive int, got {size!r}")
+        offset = (self._cursor + self.alignment - 1) & ~(self.alignment - 1)
+        if offset + size <= self.capacity_bytes:
+            return self.suballocate(size, alignment=self.alignment).device_ptr
+        if self.fallback:
+            ptr = int(self.peer_storage.cudaMalloc(size))
+            self._fallback_ptrs.add(ptr)
+            return ptr
+        raise MemoryError(
+            f"PeerSlab exhausted: requested {size} bytes at aligned offset {offset} "
+            f"exceeds capacity {self.capacity_bytes}"
+        )
+
+    def cudaFree(self, pointer: int) -> None:
+        ptr = int(pointer)
+        if ptr in self._suballocs:
+            self._suballocs[ptr]._allocated = False
+            return
+        if ptr in self._fallback_ptrs:
+            self._fallback_ptrs.remove(ptr)
+            self.peer_storage.cudaFree(ptr)
+            return
+        raise KeyError(f"pointer {ptr:#x} does not belong to this PeerSlab")
+
+    def cudaIpcGetMemHandleBytes(self, pointer: int, *, ranks=None) -> bytes:
+        ptr = int(pointer)
+        sl = self._suballocs.get(ptr)
+        if sl is not None:
+            return pickle.dumps((_PEER_SLAB_HANDLE_TAG, self._slab_id, self.rank, sl.byte_offset, sl.nbytes))
+        return self.peer_storage.cudaIpcGetMemHandleBytes(ptr, ranks=ranks)
+
+    def cudaIpcOpenMemHandleBytes(self, data: bytes) -> int:
+        payload = pickle.loads(data)
+        if isinstance(payload, tuple) and len(payload) == 5 and payload[0] == _PEER_SLAB_HANDLE_TAG:
+            _, slab_id, src_rank, byte_offset, nbytes = payload
+            if slab_id != self._slab_id:
+                raise ValueError(f"PeerSlab handle mismatch: slab {slab_id} != {self._slab_id}")
+            if not (0 <= src_rank < len(self.peers)):
+                raise ValueError(f"PeerSlab handle rank {src_rank} out of range for world {len(self.peers)}")
+            if byte_offset < 0 or nbytes <= 0 or byte_offset + nbytes > self.capacity_bytes:
+                raise ValueError(
+                    f"PeerSlab handle range [{byte_offset}, {byte_offset + nbytes}) exceeds {self.capacity_bytes}"
+                )
+            remote_ptr = self.peers[src_rank] + byte_offset
+            self._opened_suballocs.add(remote_ptr)
+            return remote_ptr
+        return self.peer_storage.cudaIpcOpenMemHandleBytes(data)
+
+    def cudaIpcCloseMemHandle(self, pointer: int) -> None:
+        ptr = int(pointer)
+        if ptr in self._opened_suballocs:
+            self._opened_suballocs.discard(ptr)
+            return
+        self.peer_storage.cudaIpcCloseMemHandle(ptr)
+
+    def for_group(self, group):
+        if group is self.group:
+            return self
+        raise ValueError("PeerSlab is scoped to its construction process group")
+
+    def reset(self):
+        self.peer_storage.reset()
+
+    def close(self) -> None:
+        """Unmap remote slab peers and free the backing and fallback VMM allocations."""
+        if self._closed:
+            return
+        self._closed = True
+        first_error = None
+        for ptr in reversed(self._remote_ptrs):
+            try:
+                self.peer_storage.cudaIpcCloseMemHandle(ptr)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        self._remote_ptrs = ()
+        self._suballocs.clear()
+        self._opened_suballocs.clear()
+        fallback_ptrs = list(self._fallback_ptrs)
+        self._fallback_ptrs.clear()
+        for ptr in fallback_ptrs:
+            try:
+                self.peer_storage.cudaFree(ptr)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        try:
+            self.peer_storage.cudaFree(self.device_ptr)
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    def __enter__(self) -> "PeerSlab":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc is None:
+            self.close()
+            return
+        try:
+            self.close()
+        except BaseException as cleanup_error:
+            exc.add_note(f"PeerSlab cleanup also failed: {cleanup_error!r}")

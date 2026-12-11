@@ -5,9 +5,11 @@
 """Spawn preparation ranks and transfer their lifetime supervision to Rust."""
 
 import contextlib
+import faulthandler
 import os
 import signal
 import socket
+import sys
 import traceback
 from datetime import timedelta
 from pathlib import Path
@@ -28,6 +30,35 @@ def _use_loopback():
     # Ranks on one host connect over loopback. The hostname can resolve to an address the network
     # later withdraws, such as an expiring IPv6 prefix, which stalls every established connection.
     os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+
+
+def _enable_faulthandler(stream=None):
+    """Re-enable Python's faulthandler so native SIGSEGV handlers (e.g. TVM-FFI) cannot mask tracebacks."""
+    candidates = (stream,) if stream is not None else (sys.stderr, getattr(sys, "__stderr__", None))
+    target = None
+    for candidate in candidates:
+        if candidate is None or getattr(candidate, "closed", False):
+            continue
+        try:
+            fd = candidate.fileno()
+            if fd < 0:
+                continue
+            os.fstat(fd)
+        except (AttributeError, OSError, ValueError):
+            continue
+        target = candidate
+        break
+    if target is None:
+        return False
+    try:
+        if faulthandler.is_enabled():
+            # CPython skips sigaction() when already enabled, leaving any intervening native
+            # handler (such as TVMFFISegFaultHandler) installed until disabled and re-enabled.
+            faulthandler.disable()
+        faulthandler.enable(file=target, all_threads=True)
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def minimum_across_ranks(value, group):
@@ -73,6 +104,7 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
         from .source_identity import source_roots as bind_source_roots
 
         runtime_patches.apply()
+        _enable_faulthandler()
         _use_loopback()
         dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=len(config.devices),
                                 timeout=_PREPARATION_TIMEOUT)
@@ -82,6 +114,8 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
                 from .module_images import ModuleImages
                 from .core_storage import CoreStorage
                 import torch
+
+                _enable_faulthandler()
 
                 # Only an export needs module images; without one, a profiler may own CUPTI.
                 recorder = ModuleImages() if recording else None
@@ -299,6 +333,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
     from .source_identity import current_source_roots
 
     extra_roots = current_source_roots()
+    _enable_faulthandler()
     initial_options = _OPTIONS.get()
     recording = core_storage is not None and ModuleImages.current() is not None
     rendezvous = TemporaryDirectory(prefix="flare-ranks-")
@@ -337,6 +372,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
                                     timeout=_PREPARATION_TIMEOUT)
         model = prepare(snapshot, config, rank=0, group=dist.group.WORLD, progress=progress,
                         **({} if core_storage is None else {"core_storage": core_storage}))
+        _enable_faulthandler()
         if getattr(config, "retain_graphs", False):
             model.export_manifest()
         else:

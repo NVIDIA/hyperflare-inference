@@ -16,13 +16,25 @@ from .completion import (
 )
 
 _VOCAB_TILE = 1024
+_MAX_TILE_GROUP = 16
+_TARGET_REDUCTION_CTAS = 512
 # A global top-20 token is in its tile's top 20; round up to 32 for the merge sort.
 _TILE_CANDIDATES = triton.next_power_of_2(MAX_TOP_LOGPROBS)
 # Merge per-tile candidates in bounded chunks so large vocabularies (e.g. 256k -> 8192 keys)
 # do not unroll an 8192-element bitonic network in Triton/PTX while keeping bit-exact ordering.
 _MERGE_BLOCK = 512
+assert _MERGE_BLOCK > _TILE_CANDIDATES and (_MERGE_BLOCK & (_MERGE_BLOCK - 1)) == 0
 _REDUCTION_WARPS = 4
 _MERGE_WARPS = 4
+
+
+def _tile_group_size(batch: int, width: int, tiles: int) -> int:
+    """Group vocab tiles only when ``batch * width * tiles`` already saturates SMs."""
+    group = 1
+    total = batch * width * tiles
+    while group < _MAX_TILE_GROUP and group < tiles and total // (group * 2) >= _TARGET_REDUCTION_CTAS:
+        group *= 2
+    return group
 
 
 @triton.jit
@@ -55,21 +67,27 @@ def _position(Records, Frame, Requested, Slots, Epochs, Live, row, col,
     return slot, token, valid & (token >= 0)
 
 
-@triton.jit(do_not_specialize=["width"])
+@triton.jit(do_not_specialize=["width", "tile_group"])
 def _statistics(Logits, Records, Frame, Requested, Slots, Epochs, Live, Stats,
                 V: tl.constexpr, width, TILES: tl.constexpr,
-                SLOTS: tl.constexpr, FIELDS: tl.constexpr, BLOCK: tl.constexpr):
-    row, col, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+                SLOTS: tl.constexpr, FIELDS: tl.constexpr, BLOCK: tl.constexpr,
+                tile_group):
+    row, col, group = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     _, _, valid = _position(Records, Frame, Requested, Slots, Epochs, Live, row, col, SLOTS, FIELDS)
-    if valid:
-        pos = row.to(tl.int64) * width + col
-        ids = tile * BLOCK + tl.arange(0, BLOCK)
-        x = tl.load(Logits + pos * V + ids, ids < V, other=-float("inf")).to(tl.float32)
-        maximum = tl.max(x, 0)
-        mass = tl.sum(tl.exp(x - tl.where(maximum == -float("inf"), 0., maximum)), 0)
-        index = pos * TILES + tile
-        tl.store(Stats + index * 2, maximum)
-        tl.store(Stats + index * 2 + 1, mass)
+    if not valid:
+        return
+    pos = row.to(tl.int64) * width + col
+    base_tile = group * tile_group
+    for step in range(tile_group):
+        tile = base_tile + step
+        if tile < TILES:
+            ids = tile * BLOCK + tl.arange(0, BLOCK)
+            x = tl.load(Logits + pos * V + ids, ids < V, other=-float("inf")).to(tl.float32)
+            maximum = tl.max(x, 0)
+            mass = tl.sum(tl.exp(x - tl.where(maximum == -float("inf"), 0., maximum)), 0)
+            index = pos * TILES + tile
+            tl.store(Stats + index * 2, maximum)
+            tl.store(Stats + index * 2 + 1, mass)
 
 
 @triton.jit(do_not_specialize=["width"])
@@ -89,23 +107,29 @@ def _normalization(Records, Frame, Requested, Slots, Epochs, Live, Stats, Lse,
         tl.store(Lse + pos, lse)
 
 
-@triton.jit(do_not_specialize=["width"])
+@triton.jit(do_not_specialize=["width", "tile_group"])
 def _candidates(Logits, Records, Frame, Requested, Slots, Epochs, Live, Lse, Keys,
                 V: tl.constexpr, width, TILES: tl.constexpr,
                 SLOTS: tl.constexpr, FIELDS: tl.constexpr, BLOCK: tl.constexpr,
-                CANDIDATES: tl.constexpr):
-    row, col, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+                CANDIDATES: tl.constexpr, tile_group):
+    row, col, group = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     _, _, valid = _position(Records, Frame, Requested, Slots, Epochs, Live, row, col, SLOTS, FIELDS)
-    if valid:
-        pos = row.to(tl.int64) * width + col
-        ids = tile * BLOCK + tl.arange(0, BLOCK)
-        x = tl.load(Logits + pos * V + ids, ids < V, other=-float("inf")).to(tl.float32)
-        x -= tl.load(Lse + pos)
-        # Rank the reported FP32 values, including ties introduced by subtraction.
-        keys = tl.sort(tl.where(ids < V, _sort_key(x, ids), 0), descending=True)
-        index = pos * TILES + tile
-        k = tl.arange(0, BLOCK)
-        tl.store(Keys + index * CANDIDATES + k, keys, k < CANDIDATES)
+    if not valid:
+        return
+    pos = row.to(tl.int64) * width + col
+    lse = tl.load(Lse + pos)
+    base_tile = group * tile_group
+    k = tl.arange(0, BLOCK)
+    for step in range(tile_group):
+        tile = base_tile + step
+        if tile < TILES:
+            ids = tile * BLOCK + tl.arange(0, BLOCK)
+            x = tl.load(Logits + pos * V + ids, ids < V, other=-float("inf")).to(tl.float32)
+            x -= lse
+            # Rank the reported FP32 values, including ties introduced by subtraction.
+            keys = tl.sort(tl.where(ids < V, _sort_key(x, ids), 0), descending=True)
+            index = pos * TILES + tile
+            tl.store(Keys + index * CANDIDATES + k, keys, k < CANDIDATES)
 
 
 @triton.jit(do_not_specialize=["width"])
@@ -151,6 +175,11 @@ def _finish(Logits, Records, Frame, Requested, Slots, Epochs, Live, Lse, Keys, O
 
 class PreparedLogprobs:
     def __init__(self, logits, completion, slots, epochs, live, frame):
+        self.inert = completion.logprobs is None
+        self.statistics = self.normalization = self.candidates = self.finish = None
+        if self.inert:
+            self.logits, self.row_inputs, self.layout, self._preparation = None, (None, None, None), {}, ()
+            return
         validate_completion_buffers(completion.buffers(), completion.records.shape[1])
         if logits.ndim == 2:
             logits = logits[:, None, :]
@@ -160,6 +189,8 @@ class PreparedLogprobs:
         if not 1 <= width <= completion.token_capacity:
             raise ValueError("raw logprob width exceeds completion token capacity")
         tiles = triton.cdiv(vocab, _VOCAB_TILE)
+        tile_group = _tile_group_size(batch, width, tiles)
+        tile_groups = triton.cdiv(tiles, tile_group)
         merge_block = min(triton.next_power_of_2(tiles * _TILE_CANDIDATES), _MERGE_BLOCK)
         self.logits = logits
         self.row_inputs = (slots, epochs, live)
@@ -173,11 +204,12 @@ class PreparedLogprobs:
         common = (logits, completion.records, frame, completion.requested, slots, epochs, live)
         dimensions = (vocab, width, tiles, completion.records.shape[1], completion.records.shape[2])
         self._preparation = (
-            (_statistics, (*common, self.stats, *dimensions, _VOCAB_TILE), (batch, width, tiles), _REDUCTION_WARPS),
+            (_statistics, (*common, self.stats, *dimensions, _VOCAB_TILE, tile_group),
+                (batch, width, tile_groups), _REDUCTION_WARPS),
             (_normalization, (*common[1:], self.stats, self.lse, *dimensions[1:],
                 triton.next_power_of_2(tiles)), (batch, width, 1), _REDUCTION_WARPS),
             (_candidates, (*common, self.lse, self.keys, *dimensions, _VOCAB_TILE,
-                _TILE_CANDIDATES), (batch, width, tiles), _REDUCTION_WARPS),
+                _TILE_CANDIDATES, tile_group), (batch, width, tile_groups), _REDUCTION_WARPS),
             (_finish, (*common, self.lse, self.keys, completion.logprobs, completion.token_ids,
                 completion.token_id_counts, *dimensions, merge_block, _TILE_CANDIDATES,
                 MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS, completion.token_capacity, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS),
@@ -186,7 +218,7 @@ class PreparedLogprobs:
         self.statistics = self.normalization = self.candidates = self.finish = None
 
     def prepare(self):
-        if self.statistics is not None:
+        if self.inert or self.statistics is not None:
             return
         operations = tuple(prepare_triton(kernel, args, grid, num_warps=warps)
                            for kernel, args, grid, warps in self._preparation)
@@ -208,7 +240,7 @@ class PreparedLogprobs:
 
     def functional(self, *, session=None, dynamic_inputs=False):
         self.release_logits()
-        if dynamic_inputs:
+        if dynamic_inputs and not self.inert:
             self.row_inputs = (None, None, None)
             for operation in (self.statistics, self.normalization, self.candidates, self.finish):
                 start = 3 if operation is self.normalization else 4
@@ -223,6 +255,8 @@ class PreparedLogprobs:
     def run(self, logits, *, slots=None, generations=None, live_rows=None):
         from ignition.preparation.triton import launch_triton
 
+        if self.inert:
+            return
         if self.statistics is None:
             raise RuntimeError("logprob reduction prepare() must finish before capture")
         if logits.ndim == 2:

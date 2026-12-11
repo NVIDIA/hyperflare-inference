@@ -683,3 +683,55 @@ def test_multi_host_topology_preserves_integrated_gpu_flag(monkeypatch):
         restored = host_ranks.topology_gpu(host_ranks.local_topology(gpu), gpu.index)
         assert restored == gpu
 
+
+def test_exact_rank_counts_planning_exact_higher_and_unselectable_hosts():
+    base = _recipe("exact-tp", device_gib=60, ranks=(3, 8))
+    recipe = replace(base, exact_rank_counts=frozenset({3}))
+    ckpt = recipe.checkpoints[0]
+
+    # Exact host match (3 GPUs): selects TP3.
+    three = tuple(_gpu(i) for i in range(3))
+    plan_3 = planning.plan(recipe, ckpt, three)
+    assert plan_3.world_size == 3
+
+    # Larger host with a higher selectable rank (8 GPUs): skips exact-only TP3 and selects TP8.
+    eight = tuple(_gpu(i) for i in range(8))
+    plan_8 = planning.plan(recipe, ckpt, eight)
+    assert plan_8.world_size == 8
+
+    # Intermediate host (4 GPUs) where 3 is exact-only and 8 exceeds host count: raises CapacityError, not ValueError.
+    four = tuple(_gpu(i) for i in range(4))
+    with pytest.raises(CapacityError, match="needs 3 or 8"):
+        planning.plan(recipe, ckpt, four)
+
+    # Explicit --gpus selecting 3 GPUs on a 4-GPU host is still allowed.
+    explicit_3 = planning.plan(recipe, ckpt, four, selected=(0, 1, 2))
+    assert explicit_3.world_size == 3
+
+    # Non-set iterables validate cleanly via ValueError rather than TypeError.
+    with pytest.raises(ValueError, match="exact rank counts"):
+        replace(base, exact_rank_counts=(99,))
+
+
+def test_recipe_host_offload_bytes_validation_and_clamping():
+    base = _recipe("offload", device_gib=60, ranks=(1, 2, 4))
+    ckpt = base.checkpoints[0]
+
+    with pytest.raises(TypeError, match="host_offload_bytes must be callable"):
+        replace(base, host_offload_bytes=1024)
+
+    normal = replace(base, host_offload_bytes=lambda w: (10 * GIB) if w == 2 else 0)
+    full_tp2 = base.base_weights_bytes(ckpt, 2, None)
+    assert normal.base_weights_bytes(ckpt, 2, None) == full_tp2 - 10 * GIB
+    assert normal.base_weights_bytes(ckpt, 4, None) == base.base_weights_bytes(ckpt, 4, None)
+
+    # Oversized offload estimate clamps to zero instead of going negative.
+    oversized = replace(base, host_offload_bytes=lambda w: 1000 * GIB)
+    assert oversized.base_weights_bytes(ckpt, 2, None) == 0
+
+    for bad_value in (-1, 1.5, True, "1G"):
+        bad = replace(base, host_offload_bytes=lambda _w, v=bad_value: v)
+        with pytest.raises(ValueError, match="nonnegative int"):
+            bad.base_weights_bytes(ckpt, 2, None)
+
+

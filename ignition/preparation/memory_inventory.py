@@ -44,6 +44,27 @@ def _source(cls):
     return f"{path}:{line}"
 
 
+@lru_cache(maxsize=1)
+def _non_owner_metadata_types():
+    """Return optional preparation/compiler metadata classes that hold no retained GPU storage."""
+    types = []
+    try:
+        from b12x.preparation import PreparationSession, TuningContract
+        from b12x.preparation.types import FixedMemoryRequirements, MemoryRequirements, Selection
+    except ImportError:
+        pass
+    else:
+        types.extend((PreparationSession, TuningContract, Selection, MemoryRequirements, FixedMemoryRequirements))
+    try:
+        from triton.compiler import CompiledKernel
+        from triton.runtime import JITFunction
+    except ImportError:
+        pass
+    else:
+        types.extend((CompiledKernel, JITFunction))
+    return tuple(types)
+
+
 def owner_claims(prepared):
     """Walk retained fields and function closures, never properties or module globals.
 
@@ -52,15 +73,50 @@ def owner_claims(prepared):
     bounds traversal; overlapping tensor elements use their first owning field.
     """
     import torch
-    from .aot import BoundForward
+    from .aot import (
+        BoundForward,
+        CompiledCompositeForward,
+        DeferredCompiledForward,
+        DeferredCompositeForward,
+        ForwardCache,
+    )
     from .scratch import GraphBufferPool, ScratchArena
+
+    forward_wrappers = (
+        BoundForward,
+        CompiledCompositeForward,
+        DeferredCompiledForward,
+        DeferredCompositeForward,
+    )
+    skip_types = (
+        str,
+        bytes,
+        bytearray,
+        memoryview,
+        int,
+        float,
+        complex,
+        bool,
+        type,
+        ModuleType,
+        Path,
+        range,
+        slice,
+        torch.dtype,
+        torch.device,
+        torch.layout,
+        torch.memory_format,
+        torch.Size,
+        ForwardCache,
+        *_non_owner_metadata_types(),
+    )
 
     seen, covered, result = set(), [], []
     pending = deque()
 
     def enqueue(entries):
         for value, path, source in entries:
-            if id(value) in seen or value is None or isinstance(value, (str, bytes, int, float, bool, type, ModuleType)):
+            if id(value) in seen or value is None or isinstance(value, skip_types):
                 continue
             seen.add(id(value))
             pending.append((value, path, source))
@@ -69,8 +125,8 @@ def owner_claims(prepared):
     enqueue(((prepared.buffers, "buffers", ""),))
     while pending:
         value, path, source = pending.popleft()
-        if isinstance(value, BoundForward):
-            # Runtime operands belong to the bound owner; compiler IR and guards describe them again.
+        if isinstance(value, forward_wrappers):
+            # Runtime operands belong to the bound owner; compiler IR, templates, caches, and guards describe them again.
             enqueue(((value.owner, f"{path}.owner", source),))
             continue
         if isinstance(value, torch.Tensor):
@@ -79,12 +135,20 @@ def owner_claims(prepared):
                 if not value.numel():
                     continue
                 start = value.data_ptr()
-                end = start + value.element_size() * (1 + sum(
-                    (size - 1) * stride for size, stride in zip(value.shape, value.stride())))
-                previous = bisect_right(covered, start, key=lambda span: span[0]) - 1
-                if previous >= 0 and covered[previous][1] >= end:
-                    continue
-                for start, end in tensor_ranges(value):
+                if value.is_contiguous():
+                    end = start + value.nbytes
+                    previous = bisect_right(covered, start, key=lambda span: span[0]) - 1
+                    if previous >= 0 and covered[previous][1] >= end:
+                        continue
+                    ranges = ((start, end),)
+                else:
+                    end = start + value.element_size() * (1 + sum(
+                        (size - 1) * stride for size, stride in zip(value.shape, value.stride())))
+                    previous = bisect_right(covered, start, key=lambda span: span[0]) - 1
+                    if previous >= 0 and covered[previous][1] >= end:
+                        continue
+                    ranges = tensor_ranges(value)
+                for start, end in ranges:
                     first = max(0, bisect_left(covered, start, key=lambda span: span[0]) - 1)
                     stop = bisect_right(covered, end, key=lambda span: span[0])
                     overlaps = covered[first:stop]
@@ -119,12 +183,16 @@ def owner_claims(prepared):
                 enqueue(((child, f"{path}.{name}", source),))
         else:
             cls = type(value)
-            source = _source(cls) or source
-            path = f"{path}<{cls.__name__}>"
+            if cls.__module__.startswith("cutlass._mlir."):
+                continue
             if is_dataclass(value):
                 children = ((f.name, getattr(value, f.name)) for f in fields(value))
+            elif hasattr(value, "__dict__"):
+                children = vars(value).items()
             else:
-                children = vars(value).items() if hasattr(value, "__dict__") else ()
+                continue
+            source = _source(cls) or source
+            path = f"{path}<{cls.__name__}>"
             enqueue((child, f"{path}.{name}", source) for name, child in children)
     return result
 
@@ -175,6 +243,49 @@ def _size(ranges):
     return sum(end - start for start, end in merge_ranges(ranges))
 
 
+def _cublas_workspace_sizes():
+    import torch
+
+    sizes = set()
+    for getter in (
+        getattr(torch._C, "_cuda_getCublasWorkspaceSize", None),
+        getattr(torch._C, "_cuda_getCublasLtWorkspaceSize", None),
+        getattr(torch.backends.cuda, "cublas_workspace_size", None),
+        getattr(torch.backends.cuda, "cublaslt_workspace_size", None),
+    ):
+        if callable(getter):
+            try:
+                size = int(getter())
+            except Exception:  # noqa: BLE001 - no CUDA device (CPU inventory tests): nothing to claim
+                continue
+            if size > 0:
+                sizes.add(size)
+    return sizes
+
+
+def cublas_workspace_claims(segments, sizes, graph_pool):
+    """PyTorch's per-(handle, stream) cuBLAS workspaces: live blocks of exactly the workspace size outside the
+    graph pool. Captured cuBLAS kernels address them (split-K partials), so they are retained; nothing in
+    ``prepared`` holds them (PyTorch keeps them in a C++ map)."""
+    claims = []
+    for segment in segments:
+        if tuple(segment["segment_pool_id"]) == tuple(graph_pool):
+            continue
+        for block in segment["blocks"]:
+            if block["state"] == "active_allocated" and block["requested_size"] in sizes:
+                claims.append(Claim(block["address"], block["address"] + block["requested_size"],
+                                    "cuBLAS workspaces", "per-stream cuBLAS workspace (PyTorch)",
+                                    "torch cublas_handle_stream_to_workspace", 25))
+    return claims
+
+
+def unknown_spans(retained, claims, minimum=1 << 20):
+    """Retained (exported) ranges no claim covers, at least ``minimum`` bytes: the 'Unknown storage' blocks."""
+    covered = merge_ranges([(c.start, c.end) for c in claims if c.end > c.start])
+    return [(start, end - start) for start, end in subtract_ranges(merge_ranges(retained), covered)
+            if end - start >= minimum]
+
+
 def collect_inventory(prepared, storage, core, *, external=()):
     """Join Heliopause's physical snapshot to the graph-reachable core and its owners.
 
@@ -196,6 +307,13 @@ def collect_inventory(prepared, storage, core, *, external=()):
         claims.extend(Claim(start, end, "Graph I/O / persistent state", f"buffers[{name!r}]", priority=40)
                       for start, end in tensor_ranges(tensor))
     segments = [s for s in torch.cuda.memory_snapshot(include_traces=False) if s["device"] == storage.device]
+    sizes = _cublas_workspace_sizes()
+    claims.extend(cublas_workspace_claims(segments, sizes, storage.graph_pool.id))
+    owners = tuple(getattr(core, "owners", None) or ())
+    images = owners[2] if len(owners) > 2 else None
+    claims.extend(Claim(address, address + nbytes, "Library scratch (not exported)", "cuBLAS pool",
+                        "ignition/preparation/library_scratch.py", 20)
+                  for address, nbytes in getattr(images, "library_scratch", ()))
     for segment in segments:
         graph_pool = tuple(segment["segment_pool_id"]) == tuple(storage.graph_pool.id)
         for block in segment["blocks"]:
@@ -264,6 +382,7 @@ def collect_inventory(prepared, storage, core, *, external=()):
                 imported_peer_bytes=(0 if storage.peer_storage is None else sum(
                     size for parts in storage.peer_storage.imported_mappings.values() for _, size in parts)),
                 entries=attribute(retained, claims), preparation_entries=attribute(preparation_only, claims),
+                unknown_spans=unknown_spans(retained, claims),
                 graphs=len(prepared.graphs), **core.export_counts)
 
 
@@ -288,6 +407,8 @@ def format_inventory(reports):
                      f"kernel globals: {display_size(report['kernel_global_bytes'])}")
         if report['core_padding_bytes']:
             lines.append(f"  Additional mapping alignment at load: {display_size(report['core_padding_bytes'])}")
+        for address, size in report.get('unknown_spans', ()):
+            lines.append(f"  Unknown retained span: {display_size(size)} at {address:#x}")
         for title, field in (("Retained storage", "entries"), ("Preparation-only storage", "preparation_entries")):
             categories = defaultdict(list)
             for row in report[field]:
@@ -330,4 +451,7 @@ def print_inventory(reports, *, console=None):
     from rich.console import Console
     import sys
 
+    reports = [report for report in reports if report is not None]
+    if not reports:
+        return
     (console or Console(file=sys.stderr)).print(format_inventory(reports), markup=False, highlight=False)

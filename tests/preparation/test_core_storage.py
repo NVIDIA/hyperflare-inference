@@ -114,7 +114,9 @@ def test_host_allocate_selects_region_by_host_vmm(monkeypatch, host_vmm, expecte
     assert (chosen[0][1], chosen[0][3], chosen[0][4], chosen[0][5]) == (
         storage.HOST_BASE, 0, not host_vmm, host_vmm,
     )
-    assert storage._host_cursor == storage.HOST_BASE + region.extent
+    import mmap
+    expected_guard = 0 if host_vmm else mmap.PAGESIZE
+    assert storage._host_cursor == storage.HOST_BASE + region.extent + expected_guard
 
     if host_vmm:
         # HostVmmRegion rounding up to host-NUMA granularity past HOST_RESERVATION_BYTES closes and fails.
@@ -594,3 +596,182 @@ def test_roce_plan_materialize_routes_prepare_resources_through_retained_storage
     prepared_no_storage = plan._materialize(None, SimpleNamespace(ordinal=0))
     assert prepared_no_storage.runtime is runtime
     assert events == [("prepare_resources", (torch.bfloat16,), True)]
+
+
+def test_scratch_pool_retire_guards_unbacked_and_materialize_syncs_with_gpudirect(monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation import core_storage
+    from ignition.preparation.core_storage import ScratchPool
+
+    synced = []
+    emptied = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: synced.append(device))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(True))
+
+    # retire() rejects an unbacked pool.
+    pool = ScratchPool.__new__(ScratchPool)
+    pool.storage = SimpleNamespace(cuda=object(), device=2, gpudirect=True)
+    pool.pool = object()
+    pool.unbacked = [(0x1000, 4096), (0x2000, 8192)]
+    with pytest.raises(RuntimeError, match="cannot retire unbacked ScratchPool"):
+        pool.retire()
+    assert pool.pool is not None and not emptied
+
+    # Partial OOM during materialize() still synchronizes after >= 1 remapped segment and passes gpudirect.
+    calls = []
+
+    def fake_region(cuda, address, size, device, *, gpudirect=False):
+        calls.append((address, size, device, gpudirect))
+        if len(calls) == 2:
+            raise MemoryError("simulated OOM on second segment")
+
+    monkeypatch.setattr(core_storage, "DeviceRegion", fake_region)
+    with pytest.raises(MemoryError, match="simulated OOM"):
+        pool.materialize()
+    assert calls == [
+        (0x2000, 8192, 2, True),
+        (0x1000, 4096, 2, True),
+    ]
+    assert synced == [2]
+    assert pool.unbacked == [(0x1000, 4096)]
+
+    # OOM on the very first segment (0 remapped) must not spuriously synchronize.
+    synced.clear()
+    monkeypatch.setattr(
+        core_storage,
+        "DeviceRegion",
+        lambda *args, **kwargs: (_ for _ in ()).throw(MemoryError("immediate OOM")),
+    )
+    with pytest.raises(MemoryError, match="immediate OOM"):
+        pool.materialize()
+    assert synced == []
+    assert pool.unbacked == [(0x1000, 4096)]
+
+    # Successful materialization drains unbacked, synchronizes, and allows retire().
+    calls.clear()
+    monkeypatch.setattr(
+        core_storage,
+        "DeviceRegion",
+        lambda cuda, address, size, device, *, gpudirect=False: calls.append((address, size, device, gpudirect)),
+    )
+    pool.materialize()
+    assert calls == [(0x1000, 4096, 2, True)]
+    assert synced == [2]
+    assert pool.unbacked == []
+    pool.retire()
+    assert pool.pool is None and emptied == [True]
+
+
+def test_assert_no_pinned_transient_allocations_clears_cublas_workspaces_only_before_capture(monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation import capture
+    from ignition.preparation.core_storage import CoreStorage
+
+    cleared = []
+    synced = []
+    monkeypatch.setattr(capture, "_captured_cublas_pools", {})
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: synced.append(device))
+    monkeypatch.setattr(capture, "_cublas_workspace_sizes", lambda: frozenset({32 << 20}))
+    monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", lambda: cleared.append(True), raising=False)
+
+    storage = object.__new__(CoreStorage)
+    storage.device = 0
+    storage.graph_pool = SimpleNamespace(id=(0, 10))
+    storage._cublas_workspace_pool = SimpleNamespace(id=(0, 20))
+    storage._preparation_pools = set()
+    storage._trial_graph_pools = set()
+    storage._allocator = SimpleNamespace(allocator=lambda: "fake-alloc")
+    transient_pool = SimpleNamespace(id=(0, 30))
+    other_captured_pool = SimpleNamespace(id=(0, 50))
+
+    # Exercise CoreStorage.trial_graph_pool() registration before any capture occurs.
+    monkeypatch.setattr(torch.cuda, "MemPool", lambda alloc: SimpleNamespace(id=(0, 40)))
+    trial_pool = storage.trial_graph_pool()
+    assert trial_pool.id == (0, 40)
+    assert (0, 40) in storage._preparation_pools
+    assert (0, 40) in storage._trial_graph_pools
+
+    live_segments = []
+
+    def fake_memory_snapshot(*, include_traces=False):
+        if cleared:
+            return [seg for seg in live_segments if tuple(seg["segment_pool_id"]) != transient_pool.id]
+        return list(live_segments)
+
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", fake_memory_snapshot)
+
+    def _pinned_transient(size=32 << 20):
+        return {
+            "device": 0,
+            "segment_pool_id": transient_pool.id,
+            "blocks": [{"address": 0x1000, "requested_size": size, "state": "active_allocated"}],
+        }
+
+    # Case 1: Only a cached 32 MiB cuBLAS workspace is pinned in transient_pool, and all capture
+    # pools (including an unpopulated trial_graph_pool()) are empty -> clears workspaces cleanly
+    # without dropping the unpopulated trial_graph_pool() registration.
+    live_segments[:] = [_pinned_transient()]
+    storage._assert_no_pinned_transient_allocations(transient_pool)
+    assert cleared == [True]
+    assert len(synced) >= 2
+    assert (0, 40) in storage._trial_graph_pools
+
+    # Case 2: If graph_pool already holds captured segments, cuBLAS workspaces MUST NOT be cleared.
+    cleared.clear()
+    live_segments[:] = [
+        _pinned_transient(),
+        {
+            "device": 0,
+            "segment_pool_id": storage.graph_pool.id,
+            "blocks": [{"address": 0x2000, "requested_size": 4096, "state": "inactive"}],
+        },
+    ]
+    with pytest.raises(RuntimeError, match="exited with 1 pinned allocation"):
+        storage._assert_no_pinned_transient_allocations(transient_pool)
+    assert cleared == []
+
+    # Case 3: If trial_graph_pool() holds a live captured segment (even marked "inactive" with
+    # graph_pool and _cublas_workspace_pool both empty), cuBLAS workspaces MUST NOT be cleared.
+    cleared.clear()
+    live_segments[:] = [
+        _pinned_transient(),
+        {
+            "device": 0,
+            "segment_pool_id": trial_pool.id,
+            "blocks": [{"address": 0x4000, "requested_size": 4096, "state": "inactive"}],
+        },
+    ]
+    with pytest.raises(RuntimeError, match="exited with 1 pinned allocation"):
+        storage._assert_no_pinned_transient_allocations(transient_pool)
+    assert cleared == []
+
+    # Case 4: If another pool tracked in capture._captured_cublas_pools holds a live segment on
+    # this device, cuBLAS workspaces MUST NOT be cleared.
+    cleared.clear()
+    capture._record_captured_pool("cuda:0", other_captured_pool)
+    live_segments[:] = [
+        _pinned_transient(),
+        {
+            "device": 0,
+            "segment_pool_id": other_captured_pool.id,
+            "blocks": [{"address": 0x5000, "requested_size": 4096, "state": "inactive"}],
+        },
+    ]
+    with pytest.raises(RuntimeError, match="exited with 1 pinned allocation"):
+        storage._assert_no_pinned_transient_allocations(transient_pool)
+    assert cleared == []
+
+    # Case 5: Once both trial_graph_pool() and tracked capture pools have no live segments left,
+    # stale tracked IDs are pruned and cuBLAS workspaces can be cleared again.
+    cleared.clear()
+    live_segments[:] = [_pinned_transient()]
+    storage._assert_no_pinned_transient_allocations(transient_pool)
+    assert cleared == [True]
+    assert capture._captured_cublas_pools.get(0) == set()
+
+    # Case 6: A non-cuBLAS-sized pinned block is NOT cleared and raises RuntimeError.
+    cleared.clear()
+    live_segments[:] = [_pinned_transient(size=12345)]
+    with pytest.raises(RuntimeError, match="exited with 1 pinned allocation"):
+        storage._assert_no_pinned_transient_allocations(transient_pool)
+    assert cleared == []

@@ -51,6 +51,15 @@ class BasePreparationConfig:
         return self.parameters.compile_workers
 
     @property
+    def compile_headroom_bytes(self) -> int | None:
+        from ignition.cli.config import parse_size
+
+        raw = self.parameters.compile_headroom
+        if raw is None:
+            return None
+        return parse_size(str(raw), "--compile-headroom")
+
+    @property
     def autotune_effort(self) -> str:
         return self.parameters.autotune_effort
 

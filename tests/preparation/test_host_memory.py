@@ -218,9 +218,45 @@ def test_discrete_small_workloads_keep_a_positive_race_budget_without_workers(mo
     import torch
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (768 << 20, 24 << 30))
+    # Small positive usable headroom (2 bytes -> usable // 4 == 0) keeps race == 1 without workers.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: ((2 << 30) + 2, 24 << 30))
     monkeypatch.setattr(host_memory, "available_bytes", lambda: pytest.fail("no compiler pool needs host RAM"))
     assert host_memory.tuning_limits("cuda:0", 0, headroom_bytes=1 << 30) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "free,headroom,growth",
+    [
+        (768 << 20, 1 << 30, 1 << 30),
+        (2 << 30, 1 << 30, 1 << 30),
+        (256 << 20, 0, 256 << 20),
+        (128 << 20, 0, 256 << 20),
+        (0, 0, 0),
+    ],
+)
+def test_discrete_tuning_rejects_nonpositive_usable_memory(monkeypatch, free, headroom, growth):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 24 << 30))
+    with pytest.raises(MemoryError, match="free device memory"):
+        host_memory.tuning_limits("cuda:0", 0, headroom_bytes=headroom, tuning_growth_bytes=growth)
+
+
+def test_tuning_margin_parameters_scale_discrete_budget(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1459 << 20, 96 << 30))
+    assert host_memory.candidate_scratch_limit("cuda:0", headroom_bytes=1 << 30) == 0
+    assert host_memory.candidate_scratch_limit(
+        "cuda:0", headroom_bytes=0, tuning_growth_bytes=256 << 20, pending_persistent_bytes=64 << 20
+    ) == (1459 - 256 - 64) << 20
+    workers, race = host_memory.tuning_limits(
+        "cuda:0", 0, headroom_bytes=0, tuning_growth_bytes=256 << 20
+    )
+    assert workers == 0
+    assert race == ((1459 - 256) << 20) // 4
 
 
 @pytest.mark.parametrize("race_budget,expected_race", [(None, 512 << 20), (1 << 20, 1 << 20)])
@@ -401,3 +437,36 @@ def test_integrated_tuning_keeps_one_worker_when_small_soc_limit_is_zero(
     assert configured == expected_configured
     assert session.compile_workers == expected_final
     assert session.race_budget == 66 << 20
+
+
+def test_small_integrated_explicit_8g_compile_headroom_is_monotonic(monkeypatch):
+    import torch
+
+    available = 10 << 30
+    total = 16 << 30
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (available, total))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: available)
+
+    # Automatic (None) selects the 128 MiB small-SoC headroom; explicit 7G and 8G are honored monotonically.
+    auto_scratch = host_memory.candidate_scratch_limit(0, compile_headroom_bytes=None)
+    scratch_7g = host_memory.candidate_scratch_limit(0, compile_headroom_bytes=7 << 30)
+    scratch_8g = host_memory.candidate_scratch_limit(0, compile_headroom_bytes=8 << 30)
+    assert auto_scratch == (10 << 30) - (128 << 20) - (128 << 20)
+    assert scratch_7g == (3 << 30) - (128 << 20)
+    assert scratch_8g == (2 << 30) - (128 << 20)
+    assert auto_scratch > scratch_7g > scratch_8g
+
+    # tuning_limits also honors explicit 8G verbatim on <= 16 GiB Linux integrated SoCs.
+    workers_7g, race_7g = host_memory.tuning_limits("cuda:0", 8, compile_headroom_bytes=7 << 30)
+    workers_8g, race_8g = host_memory.tuning_limits("cuda:0", 8, compile_headroom_bytes=8 << 30)
+    assert race_7g == scratch_7g // 4
+    assert race_8g == scratch_8g // 4
+    assert workers_7g >= workers_8g
+    assert race_7g > race_8g
+
+    # Reject invalid compile_headroom_bytes consistently.
+    for bad in (-1, True, 1.5, "8G"):
+        with pytest.raises(ValueError, match="compile_headroom_bytes"):
+            host_memory.candidate_scratch_limit(0, compile_headroom_bytes=bad)

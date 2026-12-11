@@ -25,7 +25,7 @@ _SECTIONS = {
                "scheduler_checkpoint_extra_work_fraction": (int, float)},
     "defaults": {"model": str, "max_concurrency": int},
     "memory": {"reserve": str, "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
-    "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str},
+    "preparation": {"compile_workers": int, "compile_headroom": str, "autotune_effort": str, "checkpoint_token_file": str},
     "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
                      "compression": str},
     "paths": {"hub_cache": str, "kernel_cache": str, "core_cache": str, "export_staging": str,
@@ -46,6 +46,7 @@ _BUILT_IN = {
     "memory.pool_ram": "",
     "memory.kv_cache_extend": "",
     "preparation.compile_workers": 0,
+    "preparation.compile_headroom": None,
     "preparation.autotune_effort": "default",
     "preparation.checkpoint_token_file": "~/.config/flare/agent.token",
     "prefix_cache.memory": "", "prefix_cache.disk_limit": "", "prefix_cache.drain_on_shutdown": "", "prefix_cache.max_age": "off",
@@ -169,6 +170,9 @@ class Configuration:
         kv_extend = configuration.get("memory.kv_cache_extend").value
         if kv_extend.strip():
             _validate_kv_cache_extend(kv_extend, "memory kv_cache_extend")
+        compile_headroom = configuration.get("preparation.compile_headroom").value
+        if compile_headroom is not None:
+            parse_size(compile_headroom, "compile_headroom in [preparation]")
         for key in ("prefix_cache.memory", "prefix_cache.disk_limit"):
             if configuration.get(key).value:
                 parse_size(configuration.get(key).value, key.replace(".", " "))

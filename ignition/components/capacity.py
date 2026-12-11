@@ -11,6 +11,37 @@ from math import isqrt
 MAX_CONCURRENCY = 64
 DEFAULT_COMPLETION_TOKEN_CAPACITY = 8
 BATCH_CAPACITIES = (1, 2, 4, 6, 8, 16, 32, 64)
+SM120_SM_COUNT = 188
+# SM120 (188 SMs) wave-aligned packed speculative targets:
+#   - (6, 32): fills the B=6 D=5 gap at 128K context
+#   - (16, 47): exact 47*4=188 CTA single-wave MLA decode for B=16 D=5
+#   - (8, 48) -> (8, 47): avoids the 48*4=192 CTA 2-wave cliff
+#   - (12, 32), (12, 62) (and snaps (12, 31) -> 32, (12, 58) -> 62): aligned intermediate shapes
+SM120_PACKED_ANCHORS: tuple[tuple[int, int], ...] = (
+    (6, 32),
+    (16, 47),
+    (12, 32),
+    (12, 62),
+)
+SM120_PACKED_SNAPS: dict[tuple[int, int], int] = {
+    (8, 48): 47,
+    (12, 31): 32,
+    (12, 58): 62,
+}
+
+
+def sm120_wave_aligned(
+    aligned_sm120: bool | None = None,
+    *,
+    capability: tuple[int, int] | None = None,
+    sm_count: int | None = None,
+) -> bool:
+    """Determine whether SM120 (188 SM) wave-aligned packed targets apply."""
+    if aligned_sm120 is not None:
+        return bool(aligned_sm120)
+    if capability is not None and sm_count is not None:
+        return tuple(capability) == (12, 0) and sm_count == SM120_SM_COUNT
+    return False
 
 
 def sparse_speculative_widths(draft_tokens: int) -> tuple[int, ...]:
@@ -149,21 +180,83 @@ def default_packed_graph_budget(concurrency, width, token_capacity=None) -> int:
     return len(packed_speculative_shapes(concurrency, width, token_capacity, graph_budget=None))
 
 
-def packed_speculative_shapes(concurrency, width, token_capacity=None, graph_budget=None):
+def packed_speculative_shapes(
+    concurrency,
+    width,
+    token_capacity=None,
+    graph_budget=None,
+    *,
+    batches=None,
+    aligned_sm120=None,
+    extra_shapes=(),
+    snap_shapes=None,
+    capability=None,
+    sm_count=None,
+):
     """Cover physical row capacities with a tile-aligned canonical ladder and nested refinement.
 
     Each eligible batch starts at a tile-aligned floor (2 at B=1, 4 at B=2, canonical >= 1.5*B
     at B>=4) and covers up to min(token_capacity, B*width). When `graph_budget` is omitted, each
     batch keeps canonical ladder steps spaced at most 2x apart. Explicit budgets >= endpoint count
-    refine strictly monotonically: canonical 2x points first, then canonical 1.5x points, then
-    integer geometric midpoints across the largest remaining multiplicative gap.
+    refine strictly monotonically: SM120 wave-aligned / extra anchors first (when enabled), then
+    canonical 2x points, then canonical 1.5x points, then integer geometric midpoints across the
+    largest remaining multiplicative gap.
+    ``batches`` restricts the catalog to a subset of the concurrency's batch capacities (default: all of them).
+    When ``aligned_sm120`` is True (or both ``capability=(12, 0)`` and ``sm_count=188`` are
+    explicitly supplied while ``aligned_sm120`` is omitted), seeds SM120 wave-aligned anchors
+    and applies SM120 snap overrides while keeping the graph count within ``graph_budget`` and
+    every shape within ``[lower, upper]``.
     """
-    batches = batch_capacities(concurrency)
+    eligible_batches = batch_capacities(concurrency)
+    max_batch = request_capacity(concurrency)
+    if batches is None:
+        selected_batches = eligible_batches
+    else:
+        selected_batches = tuple(batches)
+        if not selected_batches or any(
+            type(batch) is not int or not 1 <= batch <= max_batch
+            for batch in selected_batches
+        ):
+            raise ValueError("packed verification batches must be positive integers within the concurrency")
+        selected_batches = tuple(dict.fromkeys(selected_batches))
     if type(width) is not int or not 2 <= width < 1 << 31:
         raise ValueError("packed verification width must be an integer from two within Int32 token lengths")
     capacity = speculative_token_capacity(concurrency, width, token_capacity)
+    use_sm120 = sm120_wave_aligned(aligned_sm120, capability=capability, sm_count=sm_count)
+    anchors = list(SM120_PACKED_ANCHORS) if use_sm120 else []
+    if extra_shapes:
+        anchors.extend(extra_shapes)
+    snaps = dict(SM120_PACKED_SNAPS) if use_sm120 else {}
+    if snap_shapes:
+        snaps.update(snap_shapes)
+
     ladder = _canonical_packed_ladder(capacity)
-    bounds = _packed_batch_bounds(batches, width, capacity)
+    bounds = _packed_batch_bounds(selected_batches, width, capacity)
+    bounds_map = {batch: (lower, upper) for batch, lower, upper in bounds}
+    # If an SM120 snap target sits on a mandatory upper endpoint (e.g. (8, 48) at width=6),
+    # preserve the endpoint and seed the wave-aligned target (8, 47) as an anchor instead.
+    for (snap_batch, snap_from), snap_to in snaps.items():
+        bound = bounds_map.get(snap_batch)
+        if bound is not None and snap_from == bound[1] and bound[0] < snap_to < bound[1]:
+            anchors.append((snap_batch, snap_to))
+
+    def _apply_snaps(current: set[tuple[int, int]]) -> set[tuple[int, int]]:
+        if not snaps:
+            return current
+        snapped: set[tuple[int, int]] = set()
+        for batch, tokens in sorted(current):
+            lo, hi = bounds_map[batch]
+            target = snaps.get((batch, tokens), tokens) if lo < tokens < hi else tokens
+            if (
+                type(target) is int
+                and lo <= target <= hi
+                and (batch, target) not in current
+                and (batch, target) not in snapped
+            ):
+                snapped.add((batch, target))
+            else:
+                snapped.add((batch, tokens))
+        return snapped
 
     endpoints = set()
     base_shapes = set()
@@ -180,7 +273,13 @@ def packed_speculative_shapes(concurrency, width, token_capacity=None, graph_bud
         total += upper - lower + 1
 
     if graph_budget is None:
-        return tuple(sorted(base_shapes))
+        shapes = set(base_shapes)
+        for batch, tokens in anchors:
+            if batch in bounds_map and type(tokens) is int:
+                lo, hi = bounds_map[batch]
+                if lo < tokens < hi:
+                    shapes.add((batch, tokens))
+        return tuple(sorted(_apply_snaps(shapes)))
 
     if type(graph_budget) is not int or graph_budget < len(endpoints):
         eligible = len(bounds)
@@ -190,6 +289,14 @@ def packed_speculative_shapes(concurrency, width, token_capacity=None, graph_bud
 
     shapes = set(endpoints)
     target = min(graph_budget, total)
+
+    for batch, tokens in anchors:
+        if batch in bounds_map and type(tokens) is int:
+            lo, hi = bounds_map[batch]
+            if lo < tokens < hi and (batch, tokens) not in shapes and len(shapes) < target:
+                shapes.add((batch, tokens))
+                base_pool[batch].discard(tokens)
+                fine_pool[batch].discard(tokens)
 
     def _refine_from_pool(pool: dict[int, set[int]]):
         while len(shapes) < target:
@@ -239,7 +346,7 @@ def packed_speculative_shapes(concurrency, width, token_capacity=None, graph_bud
             push_interval(batch, lo, middle)
             push_interval(batch, middle, hi)
 
-    return tuple(sorted(shapes))
+    return tuple(sorted(_apply_snaps(shapes)))
 
 
 def proposal_shapes(concurrency, drafts):
@@ -267,7 +374,19 @@ def mixed_shapes(concurrency, chunk_size, widths=(1,), token_capacity=None):
         for prompt in reversed(prompts) if width == 1 or prompt == anchor)
 
 
-def parallel_speculative_shapes(concurrency, widths, token_capacity=None, graph_budget=None, *, fixed_width=None):
+def parallel_speculative_shapes(
+    concurrency,
+    widths,
+    token_capacity=None,
+    graph_budget=None,
+    *,
+    fixed_width=None,
+    aligned_sm120=None,
+    extra_shapes=(),
+    snap_shapes=None,
+    capability=None,
+    sm_count=None,
+):
     """Complete parallel rounds with independent packed target and sampled row capacities."""
     speculative_shapes(concurrency, widths, token_capacity)
     batches = batch_capacities(concurrency)
@@ -277,5 +396,14 @@ def parallel_speculative_shapes(concurrency, widths, token_capacity=None, graph_
     rounds = [(batch, 1, batch) for batch in batches]
     if width > 1:
         rounds.extend((batch, width, packed) for batch, packed in packed_speculative_shapes(
-            concurrency, width, token_capacity, graph_budget))
+            concurrency,
+            width,
+            token_capacity,
+            graph_budget,
+            aligned_sm120=aligned_sm120,
+            extra_shapes=extra_shapes,
+            snap_shapes=snap_shapes,
+            capability=capability,
+            sm_count=sm_count,
+        ))
     return tuple(rounds)

@@ -389,3 +389,51 @@ def test_roce_selection_defaults_to_every_device_and_best_effort_traffic(tmp_pat
     configuration = load(tmp_path, '[roce]\ndevices = ["rocep1s0f1", "roceP2p1s0f1"]\ntraffic_class = 106\n')
     assert configuration.get("roce.devices") == Setting(["rocep1s0f1", "roceP2p1s0f1"], "[roce]")
     assert configuration.get("roce.traffic_class") == Setting(106, "[roce]")
+
+
+def test_compile_headroom_configuration_and_flag_validation(tmp_path):
+    from ignition.preparation.bootstrap import BasePreparationConfig
+
+    base = RecipeParameters()
+    ctx = ParameterContext(root=base, defaults=base)
+
+    # Built-in default is automatic (None); [preparation] compile_headroom overrides default; CLI overrides config.
+    default_params = base.resolve(SimpleNamespace(), load(tmp_path, ""), "m", ctx)
+    default_params.validate(ctx)
+    assert default_params.compile_headroom is None
+    assert BasePreparationConfig(parameters=default_params).compile_headroom_bytes is None
+
+    explicit_8g_config = load(tmp_path, '[preparation]\ncompile_headroom = "8G"\n')
+    explicit_8g_cfg_params = base.resolve(SimpleNamespace(), explicit_8g_config, "m", ctx)
+    explicit_8g_cfg_params.validate(ctx)
+    assert explicit_8g_cfg_params.compile_headroom == "8G"
+    assert BasePreparationConfig(parameters=explicit_8g_cfg_params).compile_headroom_bytes == 8 << 30
+
+    explicit_8g_flag = base.resolve(SimpleNamespace(compile_headroom="8G"), load(tmp_path, ""), "m", ctx)
+    explicit_8g_flag.validate(ctx)
+    assert explicit_8g_flag.compile_headroom == "8G"
+    assert BasePreparationConfig(parameters=explicit_8g_flag).compile_headroom_bytes == 8 << 30
+
+    config = load(tmp_path, '[preparation]\ncompile_headroom = "6G"\n')
+    configured = base.resolve(SimpleNamespace(), config, "m", ctx)
+    configured.validate(ctx)
+    assert configured.compile_headroom == "6G"
+    assert BasePreparationConfig(parameters=configured).compile_headroom_bytes == 6 << 30
+
+    flagged = base.resolve(SimpleNamespace(compile_headroom="4G"), config, "m", ctx)
+    flagged.validate(ctx)
+    assert flagged.compile_headroom == "4G"
+    assert BasePreparationConfig(parameters=flagged).compile_headroom_bytes == 4 << 30
+
+    # Invalid or empty values are rejected in both config.toml and RecipeParameters.validate().
+    for bad in ("", "bogus", "-1G"):
+        with pytest.raises(UsageError, match="compile_headroom"):
+            load(tmp_path, f'[preparation]\ncompile_headroom = "{bad}"\n')
+        bad_params = base.resolve(SimpleNamespace(compile_headroom=bad), config, "m", ctx)
+        with pytest.raises(UsageError, match="--compile-headroom"):
+            bad_params.validate(ctx)
+        with pytest.raises(UsageError, match="--compile-headroom"):
+            _ = BasePreparationConfig(parameters=bad_params).compile_headroom_bytes
+
+    with pytest.raises(UsageError, match="compile_headroom in .* must be str"):
+        load(tmp_path, "[preparation]\ncompile_headroom = 8\n")

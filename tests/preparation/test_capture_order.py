@@ -15,7 +15,7 @@ import pytest
 import torch
 
 from ignition.preparation import aot, compile_pool, inductor_tuning
-from ignition.preparation.capture import _capture_order
+from ignition.preparation.capture import _capture_order, _capture_pool_prime_plan
 
 
 def test_capture_orders_largest_request_before_largest_total_and_preserves_ties():
@@ -357,3 +357,22 @@ def test_prepare_ranks_propagates_allocation_size_failure_without_hanging(tmp_pa
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=10)
+
+
+def test_capture_pool_prime_plan_uses_single_segment_when_monolithic_dominates():
+    mib = 1 << 20
+    # Empty staged peaks -> no priming.
+    assert _capture_pool_prime_plan([], 600 * mib) == (0, 0, 0)
+    # Monolithic graph already covers every staged (work + carry) -> no priming.
+    assert _capture_pool_prime_plan([(300 * mib, 100 * mib)], 500 * mib) == (0, 0, 0)
+    # Monolithic graph dominates largest_overall > staged peak_work, while staged (work + carry)
+    # exceeds largest_overall -> prime ONE unified segment covering max(largest_overall, peak_combined).
+    assert _capture_pool_prime_plan(
+        [(400 * mib, 350 * mib), (200 * mib, 420 * mib)],
+        600 * mib,
+    ) == (750 * mib, 0, 0)
+    # Staged peak_work >= largest_overall -> keep separate work + carry priming.
+    assert _capture_pool_prime_plan(
+        [(500 * mib, 200 * mib)],
+        500 * mib,
+    ) == (0, 500 * mib, 200 * mib)

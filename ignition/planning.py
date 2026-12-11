@@ -288,6 +288,15 @@ class Plan:
         return self.parameters.compile_workers
 
     @property
+    def compile_headroom_bytes(self) -> int | None:
+        from ignition.cli.config import parse_size
+
+        raw = self.parameters.compile_headroom
+        if raw is None:
+            return None
+        return parse_size(str(raw), "--compile-headroom")
+
+    @property
     def autotune_effort(self) -> str:
         return self.parameters.autotune_effort
 
@@ -354,7 +363,8 @@ class Plan:
 
     @property
     def demand_pages(self) -> int:
-        return 0 if self.page_tokens == 0 else self.concurrency * (self.declared_context // self.page_tokens)
+        # Ceil: a context-parallel page (768 positions at three ranks) need not divide the context.
+        return 0 if self.page_tokens == 0 else self.concurrency * -(-self.declared_context // self.page_tokens)
 
     @property
     def page_tokens(self) -> int:
@@ -362,7 +372,7 @@ class Plan:
 
     @property
     def minimum_pages(self) -> int:
-        return 0 if self.page_tokens == 0 else self.concurrency * (MINIMUM_REQUEST_TOKENS // self.page_tokens)
+        return 0 if self.page_tokens == 0 else self.concurrency * -(-MINIMUM_REQUEST_TOKENS // self.page_tokens)
 
     @property
     def free_bytes(self) -> int:
@@ -651,6 +661,10 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     if not plan_sizes:
         raise UsageError(f"no supported tensor-parallel size remains for {checkpoint.alias} with the selected parameters")
     sizes = " or ".join(map(str, plan_sizes))
+    def selectable(size: int) -> bool:
+        """Automatic selection skips rank counts the recipe reserves for hosts with exactly that many GPUs."""
+        return size <= len(supported) and (size not in recipe.exact_rank_counts or size == len(supported))
+
     if chosen is not None:
         if len(chosen) not in plan_sizes:
             # Let parameter validation surface explicit UsageErrors (such as TP restrictions)
@@ -660,7 +674,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
             first = max(0, min(selected[0], len(gpus) - size))
             example = format_gpus(range(first, first + size))
             raise CapacityError(f"{checkpoint.alias} needs {sizes} GPUs; {len(chosen)} selected; use --gpus {example}")
-    elif len(supported) < plan_sizes[0]:
+    elif not [size for size in plan_sizes if selectable(size)]:
         raise CapacityError(f"{checkpoint.alias} needs {sizes} {architectures} GPUs; this host has {len(supported)}")
 
     def fitted(group: tuple[Gpu, ...], candidate_params: RecipeParameters = params, *,
@@ -685,7 +699,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
         candidate_sizes = candidate_params.filter_world_sizes(
             world_sizes, replace(pre_context, root=candidate_params, gpus=filter_gpus)
         )
-        return [automatic(size, candidate_params, flags=flags) for size in candidate_sizes if size <= len(supported)]
+        return [automatic(size, candidate_params, flags=flags) for size in candidate_sizes if selectable(size)]
 
     def attempt(candidate_params: RecipeParameters = params, *, flags: frozenset[str] = frozenset()) -> Plan | None:
         return next((candidate for candidate in candidates(candidate_params, flags=flags) if candidate.fits), None)
@@ -697,7 +711,10 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
                              " this plan allows")
         return result
 
-    closest = min(candidates(params, flags=explicit_flags), key=lambda candidate: (
+    failed = candidates(params, flags=explicit_flags)
+    if not failed:
+        raise CapacityError(f"{checkpoint.alias} needs {sizes} {architectures} GPUs; this host has {len(supported)}")
+    closest = min(failed, key=lambda candidate: (
         candidate.fixed_bytes + candidate.page_bytes - candidate.supply_bytes))
     options: list[str] = []
     if params.reserve_bytes > 0:

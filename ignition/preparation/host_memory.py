@@ -4,6 +4,8 @@
 
 """Physical-memory budgets for preparation workers and kernel tuning."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ctypes
 import gc
 import os
@@ -13,9 +15,15 @@ from pathlib import Path
 _WORKER_BYTES = 2 << 30
 # Conservative concurrency estimate; complete-forward tracing can outgrow kernel tuning workers.
 FORWARD_WORKER_BYTES = 32 << 30
-_HEADROOM_BYTES = 8 << 30
+# System memory left free beside compiler workers and tuning races, unless a larger preparation
+# headroom applies. `[preparation] compile_headroom` and `--compile-headroom` select another value.
+COMPILE_HEADROOM_BYTES = 8 << 30
+_HEADROOM_BYTES = COMPILE_HEADROOM_BYTES
 # Kernel modules and temporary compiler objects retained by each tuning rank.
-_TUNING_GROWTH_BYTES = 1 << 30
+_DEFAULT_TUNING_GROWTH_BYTES = 1 << 30
+_TUNING_GROWTH_BYTES_OVERRIDE: ContextVar[int | None] = ContextVar(
+    "flare_tuning_growth_bytes_override", default=None
+)
 # Linux unified-memory SoCs with <= 16 GiB DRAM (e.g. 8-16 GiB Jetson Orin) use scaled host
 # budgets; > 16 GiB integrated hosts, Windows WDDM iGPUs, and discrete GPUs use the full budgets
 # above. On 8 GiB Orin Nano (7.37 GiB MemTotal), a spawned PyTorch+CUDA worker used 605 MiB RSS
@@ -31,21 +39,65 @@ _SMALL_INTEGRATED_WORKER_BYTES = 1 << 30
 COMPILED_FORWARD_BYTES = 80 << 20
 
 
+def _default_tuning_growth_bytes() -> int:
+    override = _TUNING_GROWTH_BYTES_OVERRIDE.get()
+    return _DEFAULT_TUNING_GROWTH_BYTES if override is None else override
+
+
+@contextmanager
+def tuning_growth_bytes_override(nbytes: int | None):
+    """Temporarily scope the default tuning-growth reservation for a preparation block."""
+    if nbytes is not None and (type(nbytes) is not int or nbytes < 0):
+        raise ValueError("tuning_growth_bytes_override must be None or a nonnegative integer")
+    if nbytes is None:
+        yield
+        return
+    token = _TUNING_GROWTH_BYTES_OVERRIDE.set(nbytes)
+    try:
+        yield
+    finally:
+        _TUNING_GROWTH_BYTES_OVERRIDE.reset(token)
+
+
 def is_small_integrated_memory(total_bytes: int) -> bool:
     """Whether a Linux integrated GPU's total DRAM falls in the <= 16 GiB small-SoC tier."""
     # Windows WDDM reports ~50% of system RAM as GPU total, so a 32 GiB laptop can report <= 16 GiB.
     return os.name != "nt" and total_bytes <= SMALL_INTEGRATED_MEMORY_BYTES
 
 
-def _integrated_tuning_budget(total_bytes: int) -> tuple[int, int, int]:
+def _resolve_compile_headroom_bytes(
+    compile_headroom_bytes: int | None,
+    *,
+    default: int = COMPILE_HEADROOM_BYTES,
+) -> int:
+    """Resolve an automatic (``None``) or explicit nonnegative compile-headroom byte count."""
+    if compile_headroom_bytes is None:
+        return default
+    if type(compile_headroom_bytes) is not int or compile_headroom_bytes < 0:
+        raise ValueError("compile_headroom_bytes must be None or a nonnegative byte count")
+    return compile_headroom_bytes
+
+
+def _integrated_tuning_budget(
+    total_bytes: int,
+    *,
+    compile_headroom_bytes: int | None = None,
+    tuning_growth_bytes=None,
+) -> tuple[int, int, int]:
     """Return (os_headroom, tuning_growth, worker_bytes) for an integrated GPU of total_bytes."""
+    resolved_growth = _default_tuning_growth_bytes() if tuning_growth_bytes is None else tuning_growth_bytes
     if is_small_integrated_memory(total_bytes):
-        return (
-            _SMALL_INTEGRATED_HEADROOM_BYTES,
-            _SMALL_INTEGRATED_TUNING_GROWTH_BYTES,
-            _SMALL_INTEGRATED_WORKER_BYTES,
+        os_headroom = _resolve_compile_headroom_bytes(
+            compile_headroom_bytes, default=_SMALL_INTEGRATED_HEADROOM_BYTES
         )
-    return (_HEADROOM_BYTES, _TUNING_GROWTH_BYTES, _WORKER_BYTES)
+        growth = (
+            _SMALL_INTEGRATED_TUNING_GROWTH_BYTES
+            if resolved_growth == _DEFAULT_TUNING_GROWTH_BYTES
+            else resolved_growth
+        )
+        return (os_headroom, growth, _SMALL_INTEGRATED_WORKER_BYTES)
+    os_headroom = _resolve_compile_headroom_bytes(compile_headroom_bytes)
+    return (os_headroom, resolved_growth, _WORKER_BYTES)
 
 
 def cpu_workers(requested=None, *, pools=1):
@@ -164,50 +216,73 @@ def virtual_device_memory(device, group=None, *, tuning_replica=None):
     return min(int(store.get(key)) for key in keys)
 
 
-def worker_limit(limit, *, pools=1, available=None, device_bytes=0, headroom_bytes=0):
+def worker_limit(limit, *, pools=1, available=None, device_bytes=0, headroom_bytes=0,
+                 compile_headroom_bytes: int | None = None):
     """Estimate a worker cap from RAM after headroom, with at least one worker per pool."""
+    resolved_compile_headroom = _resolve_compile_headroom_bytes(compile_headroom_bytes)
     if limit <= 0 or pools <= 0 or device_bytes < 0 or headroom_bytes < 0:
         raise ValueError("compiler and pool limits must be positive; device bytes and headroom must be nonnegative")
     available = available_bytes() if available is None else available
-    headroom = max(_HEADROOM_BYTES, headroom_bytes)
+    headroom = max(resolved_compile_headroom, headroom_bytes)
     worker_bytes = _WORKER_BYTES + device_bytes
     capacity = (available - headroom) // (pools * worker_bytes)
     return min(limit, max(1, capacity))
 
 
-def candidate_scratch_limit(device, *, pools=1, headroom_bytes=0, pending_persistent_bytes=0):
+def candidate_scratch_limit(device, *, pools=1, headroom_bytes=0, pending_persistent_bytes=0,
+                            compile_headroom_bytes: int | None = None,
+                            tuning_growth_bytes=None):
     """Leave physical memory for tuning fixtures, modules, and pending plan storage."""
     import torch
 
+    _resolve_compile_headroom_bytes(compile_headroom_bytes)
+    resolved_growth = _default_tuning_growth_bytes() if tuning_growth_bytes is None else tuning_growth_bytes
     available, total = device_memory_info(device)
     if torch.cuda.get_device_properties(device).is_integrated:
         if os.name == "nt":
             available = min(available, available_bytes())
-        os_headroom, growth, _ = _integrated_tuning_budget(total)
+        os_headroom, growth, _ = _integrated_tuning_budget(
+            total,
+            compile_headroom_bytes=compile_headroom_bytes,
+            tuning_growth_bytes=resolved_growth,
+        )
         available = (available - max(os_headroom, headroom_bytes)) // pools
     else:
-        growth = _TUNING_GROWTH_BYTES
+        growth = resolved_growth
         available -= headroom_bytes
     return max(0, available - growth - pending_persistent_bytes)
 
 
-def tuning_limits(device, workers, *, pools=1, headroom_bytes=0, race_budget=None):
+def tuning_limits(device, workers, *, pools=1, headroom_bytes=0, race_budget=None,
+                  compile_headroom_bytes: int | None = None,
+                  tuning_growth_bytes=None):
     """Size compiler pools and candidate races against their physical memory supply."""
     import torch
 
+    _resolve_compile_headroom_bytes(compile_headroom_bytes)
+    resolved_growth = _default_tuning_growth_bytes() if tuning_growth_bytes is None else tuning_growth_bytes
     if not torch.cuda.get_device_properties(device).is_integrated:
         free = device_memory_info(device)[0]
         # Candidate fixtures and loaded modules grow after reserving the kernel scratch arena.
         # Bound each device independently; compiler processes still share the host RAM budget.
-        usable = free - headroom_bytes - _TUNING_GROWTH_BYTES
+        usable = free - headroom_bytes - resolved_growth
+        if usable <= 0:
+            raise MemoryError(
+                f"kernel tuning needs more than {(headroom_bytes + resolved_growth) >> 20} MiB "
+                f"free device memory; found {free >> 20} MiB"
+            )
         race = max(1, usable // 4)
         if race_budget is not None:
             race = min(race, race_budget)
-        return worker_limit(workers, pools=pools) if workers else 0, race
+        return worker_limit(workers, pools=pools, compile_headroom_bytes=compile_headroom_bytes) if workers else 0, race
     available, total = device_memory_info(device)
     if os.name == "nt":
         available = min(available, available_bytes())
-    os_headroom, growth, worker_bytes = _integrated_tuning_budget(total)
+    os_headroom, growth, worker_bytes = _integrated_tuning_budget(
+        total,
+        compile_headroom_bytes=compile_headroom_bytes,
+        tuning_growth_bytes=resolved_growth,
+    )
     headroom = max(os_headroom, headroom_bytes)
     usable = (available - headroom) // pools - growth
     if usable <= 0:
