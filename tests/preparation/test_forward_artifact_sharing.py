@@ -964,6 +964,7 @@ def _cross_host_lending_rank(rank, world, store, base_root, outcome, scenario):
     messages = []
     submitted_payloads = []
     seen_stage_isolate = []
+
     try:
         real_compile_pool = compile_pool.CompilePool
 
@@ -983,7 +984,7 @@ def _cross_host_lending_rank(rank, world, store, base_root, outcome, scenario):
                     seen_stage_isolate.append(loaded.isolate_outputs)
                     loaded = loaded.forward
                     payload = forward_metadata.dumps(loaded)
-                if scenario == "remote_worker_failure" and rank == 0:
+                if scenario in ("remote_worker_failure", "remote_worker_cleanup_failure") and rank == 0:
                     if getattr(loaded, "compilation_variant", None) == "consume":
                         future = Future()
                         future.set_exception(RuntimeError("remote borrowed worker failed on rank 0"))
@@ -1016,6 +1017,19 @@ def _cross_host_lending_rank(rank, world, store, base_root, outcome, scenario):
             available_gib = 13 if rank == 0 else 11
             worker_gib = 34
             scope_dir = "scope-gb10"
+        elif scenario == "disjoint_variant_scopes":
+            hosts = ("host-a", "host-b")
+            capacity = 1
+            available_gib = 13
+            worker_gib = 34
+            scope_dir = f"scope-{rank}"
+        elif scenario == "cross_scope_shared_variant":
+            hosts = ("host-a", "host-b", "host-c")
+            capacity = 1 if rank == 0 else 0
+            available_gib = 13 if rank == 0 else 11
+            worker_gib = 34
+            # Ranks 0 and 2 select "consume" with incompatible cache scopes; rank 1 lends it to rank 0.
+            scope_dir = "scope-gb10" if rank < 2 else "scope-other"
         elif scenario == "incompatible_scopes_fails_fast":
             hosts = ("host-a", "host-b")
             capacity = 1 if rank == 0 else 0
@@ -1023,7 +1037,10 @@ def _cross_host_lending_rank(rank, world, store, base_root, outcome, scenario):
             worker_gib = 34
             scope_dir = f"scope-{rank}"
         elif scenario in (
+            "remote_setup_failure",
             "remote_worker_failure",
+            "remote_worker_cleanup_failure",
+            "remote_cleanup_failure",
             "remote_serialization_failure",
             "remote_borrower_disk_failure",
             "remote_borrower_midstream_write_failure",
@@ -1131,6 +1148,32 @@ def _cross_host_lending_rank(rank, world, store, base_root, outcome, scenario):
         cache.compile_workers = None
         cache.lock_gpu_clocks = False
 
+        if scenario == "remote_setup_failure" and rank == 1:
+            real_relative_to = Path.relative_to
+
+            def failing_loan_relative_to(path, other, *args, **kwargs):
+                if Path(other) == cache._share_root:
+                    raise OSError("simulated remote loan setup failure on rank 1")
+                return real_relative_to(path, other, *args, **kwargs)
+
+            Path.relative_to = failing_loan_relative_to
+        if scenario in ("remote_cleanup_failure", "remote_worker_cleanup_failure") and rank == 0:
+            import warnings
+            warnings.simplefilter("error", RuntimeWarning)
+            real_unlink = Path.unlink
+            cleanup_failed = False
+
+            def failing_first_cleanup(path, *args, **kwargs):
+                nonlocal cleanup_failed
+                if (not cleanup_failed and path.parent == cache.root / "lent"
+                        and path.name.startswith("remote-")):
+                    cleanup_failed = True
+                    messages.append("injected cleanup failure")
+                    raise OSError("simulated lent job cleanup failure on rank 0")
+                return real_unlink(path, *args, **kwargs)
+
+            Path.unlink = failing_first_cleanup
+
         variant = "sample" if rank == 0 else "consume"
         if scenario == "remote_staged_forward":
             # Two staged forwards with identical stage key/signature under DIFFERENT namespace_exclude
@@ -1157,6 +1200,12 @@ def _cross_host_lending_rank(rank, world, store, base_root, outcome, scenario):
                 cached_path = cache._path(forward, name=f"{name}.{variant}", signature=name)
                 cached_path.parent.mkdir(parents=True, exist_ok=True)
                 cached_path.write_text(f"{variant} cached on rank 0")
+        if scenario == "cross_scope_shared_variant" and rank == 2:
+            # The incompatible rank needs no compiler; it can only receive the other scope's artifacts.
+            for name, forward in functions.items():
+                cached_path = cache._path(forward, name=f"{name}.{variant}", signature=name)
+                cached_path.parent.mkdir(parents=True, exist_ok=True)
+                cached_path.write_text(f"{variant} cached on rank 2")
 
         coordinator = SimpleNamespace(
             group=dist.group.WORLD,
@@ -1196,8 +1245,13 @@ def _cross_host_lending_rank(rank, world, store, base_root, outcome, scenario):
         "three_hosts_one_capable",
         "three_hosts_rank0_stranded",
         "cached_peer_helps_stranded",
+        "disjoint_variant_scopes",
+        "cross_scope_shared_variant",
         "incompatible_scopes_fails_fast",
+        "remote_setup_failure",
         "remote_worker_failure",
+        "remote_worker_cleanup_failure",
+        "remote_cleanup_failure",
         "remote_serialization_failure",
         "remote_borrower_disk_failure",
         "remote_borrower_midstream_write_failure",
@@ -1206,7 +1260,9 @@ def _cross_host_lending_rank(rank, world, store, base_root, outcome, scenario):
 )
 def test_cross_host_lending_when_peer_host_lacks_compiler_capacity(tmp_path, scenario):
     context = multiprocessing.get_context("fork")
-    world = 3 if scenario in ("three_hosts_one_capable", "three_hosts_rank0_stranded") else 2
+    world = 3 if scenario in (
+        "three_hosts_one_capable", "three_hosts_rank0_stranded", "cross_scope_shared_variant",
+    ) else 2
     base_root = tmp_path / "hosts"
     base_root.mkdir()
     outcome = context.Queue()
@@ -1255,6 +1311,24 @@ def test_cross_host_lending_when_peer_host_lacks_compiler_capacity(tmp_path, sce
                     assert all(hit is False for hit in cache_hits.values())
                     assert submitted == []
             assert results[0][2] == results[1][2]
+        elif scenario in ("remote_cleanup_failure", "disjoint_variant_scopes"):
+            for rank in range(world):
+                status, selected, artifacts, cache_hits, messages, submitted, _ = results[rank]
+                assert status == "ok", results[rank]
+                assert selected == list("abcd")
+                assert len(artifacts) == 8
+                assert all(hit is False for hit in cache_hits.values())
+                if scenario == "disjoint_variant_scopes":
+                    assert [text for _, text in artifacts].count("sample compiled by rank 0") == 4
+                    assert [text for _, text in artifacts].count("consume compiled by rank 1") == 4
+                    assert len(submitted) == 4
+                else:
+                    assert [text for _, text in artifacts].count("sample compiled by rank 0") == 4
+                    assert [text for _, text in artifacts].count("consume compiled by rank 0") == 4
+                    assert len(submitted) == (8 if rank == 0 else 0)
+                    if rank == 0:
+                        assert messages.count("injected cleanup failure") == 1
+            assert results[0][2] == results[1][2]
         elif scenario == "remote_staged_forward":
             for rank in range(world):
                 assert results[rank][0] == "ok", results[rank]
@@ -1276,6 +1350,15 @@ def test_cross_host_lending_when_peer_host_lacks_compiler_capacity(tmp_path, sce
                 else:
                     assert submitted == []
             assert results[0][2] == results[1][2]
+        elif scenario == "cross_scope_shared_variant":
+            for rank in range(world):
+                assert results[rank][0] == "error", results[rank]
+                status, failure, messages, submitted = results[rank]
+                assert "incompatible forward cache scopes" in failure
+                assert submitted == []
+                assert any(msg.startswith("Compile model forwards failed in") for msg in messages)
+                assert not any(msg.startswith("Compile model forwards complete in") for msg in messages)
+            assert not list(base_root.rglob("scope-gb10/*.bin"))
         elif scenario == "incompatible_scopes_fails_fast":
             for rank in range(world):
                 status, failure, messages, submitted = results[rank]
@@ -1285,18 +1368,26 @@ def test_cross_host_lending_when_peer_host_lacks_compiler_capacity(tmp_path, sce
                 assert any(msg.startswith("Compile model forwards failed in") for msg in messages)
                 assert not any(msg.startswith("Compile model forwards complete in") for msg in messages)
             assert not list(base_root.rglob("*.bin"))
-        elif scenario == "remote_worker_failure":
+        elif scenario in ("remote_worker_failure", "remote_worker_cleanup_failure"):
             for rank in range(world):
                 status, failure, messages, _ = results[rank]
                 assert status == "error", results[rank]
                 assert "remote borrowed worker failed on rank 0" in failure
+                assert "simulated lent job cleanup failure" not in failure
                 assert any(msg.startswith("Compile model forwards failed in") for msg in messages)
                 assert not any(msg.startswith("Compile model forwards complete in") for msg in messages)
-        elif scenario == "remote_serialization_failure":
+                if scenario == "remote_worker_cleanup_failure" and rank == 0:
+                    assert messages.count("injected cleanup failure") == 1
+        elif scenario in ("remote_setup_failure", "remote_serialization_failure"):
+            expected_err = (
+                "simulated remote loan setup failure on rank 1"
+                if scenario == "remote_setup_failure"
+                else "unserializable remote forward metadata on rank 1"
+            )
             for rank in range(world):
                 status, failure, messages, submitted = results[rank]
                 assert status == "error", results[rank]
-                assert "unserializable remote forward metadata on rank 1" in failure
+                assert expected_err in failure
                 assert submitted == []
                 assert any(msg.startswith("Compile model forwards failed in") for msg in messages)
                 assert not any(msg.startswith("Compile model forwards complete in") for msg in messages)

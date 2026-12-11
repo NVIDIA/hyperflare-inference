@@ -239,8 +239,9 @@ exchanges within each serving TP replica while sharding independent candidates
 across corresponding ranks of replicas.
 
 Pass the preparation coordinator to `capture_forwards` so each variant compiles
-once across ranks (borrowing idle host workers before closing compiler pools and
-exchanging missing artifacts across hosts). While any rank compiles or closes
+once across ranks. Ranks selecting the same variant must share its forward cache
+scope. Missing forwards use local compiler capacity first; when none is available,
+a peer host with a matching scope can compile them. While any rank compiles or closes
 its compiler pool, all ranks exchange compact heartbeat status tokens on the
 Gloo control group well below its timeout so multi-forward compilations do not
 expire waiting peers while preserving stall bounds, failure propagation, and

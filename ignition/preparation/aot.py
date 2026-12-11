@@ -18,11 +18,12 @@ import warnings
 import zipfile
 import zlib
 from concurrent.futures import FIRST_COMPLETED, wait
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial
+from itertools import chain
 from pathlib import Path
 from threading import Event, RLock, Thread
 from types import MappingProxyType
@@ -2058,10 +2059,9 @@ class ForwardCache:
                        before_run, stream=False):
         """Compile the catalog for a rank group, then bind and warm it on every rank.
 
-        Compiled forwards serve every rank, so the catalog compiles once: each forward variant a
-        rank selects through `compilation_variant` compiles on a rank that selects it, from that
-        rank's own forward, unless an idle rank on the same host borrows it and compiles it from
-        the owner's traced forward metadata. Compiler pools are budgeted for the host's ranks.
+        Ranks that select the same forward variant must share its cache scope. A compiler
+        on the owner's host, or on a compatible peer host when local capacity is exhausted,
+        can compile the owner's traced forward metadata. Worker budgets remain per host.
         Ranks on one host share its cache directory; a rank on another host receives the
         artifacts it lacks from the ranks that compiled them. While any rank compiles or closes
         its compiler pool, all ranks periodically exchange compact status on the process group so
@@ -2194,6 +2194,16 @@ class ForwardCache:
                         raise RuntimeError(f"forward compiler resource collection failed: {failures}")
                     counts = [count for count, _, _, _ in demand]
                     scopes = [scope for _, _, _, scope in demand]
+                    if len(set(scopes)) > 1:
+                        variant_scopes = {}
+                        for chosen, rank_scope in zip(selections, scopes):
+                            for item_key, variant in chosen.items():
+                                previous = variant_scopes.setdefault((item_key, variant), rank_scope)
+                                if previous != rank_scope:
+                                    raise RuntimeError(
+                                        f"forward {item_key!r} variant {variant!r} has incompatible forward cache "
+                                        f"scopes {previous!r} and {rank_scope!r}"
+                                    )
                     workers = allocate_workers(
                         [res for _, res, _, _ in demand],
                         counts,
@@ -2265,9 +2275,10 @@ class ForwardCache:
                 mailed = [None] * len(ranks)
                 dist.all_gather_object(mailed, (sent, remote_manifest, error is not None), group=group)
                 borrowed = [job for local_sent, _, _ in mailed for borrower, job in local_sent if borrower == share]
+                setup_failed = any(failed for _, _, failed in mailed)
                 remote_transfer_failed = False
                 has_remote = any(owner_remotes for _, owner_remotes, _ in mailed)
-                if has_remote and not any(failed for _, _, failed in mailed):
+                if has_remote and not setup_failed:
                     remote_jobs_dir = self.root / 'lent'
                     remote_iter = iter(remote_targets)
                     for owner_idx, (_, owner_remotes, _) in enumerate(mailed):
@@ -2391,7 +2402,7 @@ class ForwardCache:
                 try:
                     if error is not None:
                         raise RuntimeError(error)
-                    if remote_transfer_failed:
+                    if setup_failed or remote_transfer_failed:
                         raise _PeerCompilationFailed
                     pending = []
 
@@ -2504,10 +2515,10 @@ class ForwardCache:
                 outcomes = [None] * len(ranks)
                 dist.all_gather_object(outcomes, outcome, group=group)
             finally:
-                for _, job in sent:
-                    Path(job).unlink(missing_ok=True)
-                for job in borrowed_remote:
-                    Path(job).unlink(missing_ok=True)
+                # Cleanup is rank-local; it must not mask an agreed error or prevent the next collective.
+                for job in chain((job for _, job in sent), borrowed_remote):
+                    with suppress(OSError):
+                        Path(job).unlink(missing_ok=True)
             # Raise inside the phase so it ends as failed rather than complete. Every rank holds the same
             # outcomes, so every rank raises here and none skips a collective.
             failures = [(index, failure) for index, (_, failure) in zip(ranks, outcomes) if failure is not None]
