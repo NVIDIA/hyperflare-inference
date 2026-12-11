@@ -555,25 +555,33 @@ without GPU submission unless prompt scoring is requested.
 ## Image generation and editing
 
 - **`POST /v1/images/generations`.** Enabled on cores whose `CoreCapabilities`
-  declare `image` output. Accepts JSON requests with a nonempty `prompt`,
-  optional `size` (`WxH` snapped to the nearest prepared resolution, or
-  `"auto"` for the core default), `n`, `response_format` (`"b64_json"`),
-  `output_format` (`png`, `jpeg`, `webp`), `output_compression` (`1..=100`),
-  `stream` (progress/completion SSE), `seed`, `num_inference_steps`, and
-  core-declared `core_parameters` (plus top-level numeric aliases for declared
-  parameters such as `guidance_scale` and `true_cfg_scale`).
+  declare `image` output (`IMAGE_RGB_U8` or `IMAGE_RGBA_U8`). Accepts JSON
+  requests with a nonempty `prompt`, optional `size` (`WxH` snapped to the
+  nearest prepared resolution, or `"auto"` for the core default), `n`,
+  `response_format` (`"b64_json"`; `"url"` returns HTTP 400
+  `unsupported_feature`), `output_format` (`png`, `jpeg`, `webp`; PNG and WebP
+  preserve RGBA alpha when the core emits `IMAGE_RGBA_U8`, while JPEG drops
+  alpha), `output_compression` (`1..=100`), `stream` (progress/completion SSE),
+  `seed`, `num_inference_steps`, and core-declared `core_parameters` (plus
+  top-level numeric aliases for any declared parameter name, such as
+  `guidance_scale` and `true_cfg_scale`). Unsupported OpenAI Images fields
+  (`quality`, `style`, `background`, `moderation`, `partial_images`,
+  `input_fidelity`) return HTTP 400 `unsupported_feature`.
 - **`POST /v1/images/edits`.** Enabled when `flare.image_editing` is `true`
-  (derived structurally from enabled vision and a `DIFFUSION_ENCODE` graph
-  binding `IMAGE_FEATURE_SLOT` or `IMAGE_TENSOR`; otherwise returns HTTP 400
-  `unsupported_feature`). Accepts `multipart/form-data` (`image` / `image[]`
-  parts plus form fields) or `application/json` (`image` or `images` as base64
-  / data URIs, or `{"image_url": "..."}` objects) with PNG, JPEG, static WebP,
-  or non-animated GIF inputs. When `size` is omitted or `"auto"`, output
-  dimensions snap to the prepared resolution nearest the first input image's
-  dimensions. Input images exceeding prepared vision patch capacity or the
-  remaining diffusion prompt token budget are bicubically downscaled while
-  preserving aspect ratio. Nonempty `mask` inputs return HTTP 400
-  `unsupported_feature`.
+  (structural vision support paired with a `DIFFUSION_ENCODE` graph binding
+  `IMAGE_FEATURE_SLOT` populated by `VISION` graphs; cores binding direct
+  `IMAGE_TENSOR` on `DIFFUSION_ENCODE` are rejected at runtime startup;
+  otherwise returns HTTP 400 `unsupported_feature`). Accepts
+  `multipart/form-data` (`image` / `image[]` parts plus form fields) or
+  `application/json` (`image` or `images` as base64 / data URIs, or
+  `{"image_url": "..."}` objects) with PNG, JPEG, static WebP, or non-animated
+  GIF inputs. When `size` is omitted or `"auto"`, output dimensions snap to the
+  prepared resolution nearest the first input image's dimensions. Input images
+  exceeding prepared vision patch capacity or the remaining diffusion prompt
+  token budget are bicubically downscaled while preserving aspect ratio.
+  Nonempty `mask` inputs and unsupported OpenAI Images fields (`quality`,
+  `style`, `background`, `moderation`, `partial_images`, `input_fidelity`)
+  return HTTP 400 `unsupported_feature`.
 - **Negative prompts.** User-supplied `negative_prompt` is intentionally
   unsupported on both `/v1/images/generations` and `/v1/images/edits`. Omitted,
   `null`, or empty-string (`""`) `negative_prompt` values are accepted; a
@@ -582,6 +590,15 @@ without GPU submission unless prompt scoring is requested.
   classifier-free guidance (CFG) cores synthesize their unconditional baseline
   internally inside `DIFFUSION_ENCODE` while exposing guidance strength through
   declared `core_parameters` such as `guidance_scale`.
+- **Sleep and cache reset.** Multimodal omni cores (`ServingRuntime::Text`)
+  support `POST /v1/sleep`, `POST /v1/wake_up`, and `POST /v1/cache/reset`,
+  draining both active text and active diffusion requests before sleeping.
+  Pure-diffusion cores (`ServingRuntime::Diffusion`) do not currently implement
+  VMM GPU sleep or prefix-cache reset and return HTTP 400 on `/v1/sleep`,
+  `/v1/wake_up`, and `/v1/cache/reset`.
+- **Scheduler policy.** Configuring `--scheduler-policy throughput` selects
+  both `PolicyConfig::throughput()` for autoregressive text and
+  `DiffusionPolicyConfig::throughput()` for iterative diffusion.
 
 ## Clients and tests
 

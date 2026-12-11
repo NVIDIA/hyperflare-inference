@@ -985,7 +985,7 @@ impl WorkerMessage {
 
 struct OmniDiffusion {
     catalog: Arc<crate::scheduler::DiffusionCatalog>,
-    inputs: Option<super::diffusion_runtime::DiffusionInputs>,
+    inputs: super::diffusion_runtime::DiffusionInputs,
     waiting: VecDeque<super::diffusion_runtime::IncomingDiffusion>,
     active: Vec<Option<super::diffusion_runtime::ActiveDiffusion>>,
 }
@@ -1211,7 +1211,7 @@ fn apply_sleep_undrained_shutdown(
     }
 }
 
-fn check_async_transfers_health(metrics: &super::metrics::Metrics) -> Result<()> {
+pub(super) fn check_async_transfers_health(metrics: &super::metrics::Metrics) -> Result<()> {
     for health in &metrics.async_transfer_health {
         health.check()?;
     }
@@ -1618,6 +1618,32 @@ impl ModelRuntime {
                     let _ = ready_tx.send(Err(error));
                     return shutdown;
                 }
+                let omni_diffusion = if let Some(catalog) = worker_diffusion_catalog {
+                    let inputs = match super::diffusion_runtime::DiffusionInputs::new(
+                        &worker_config,
+                        executor.manifest(),
+                    ) {
+                        Ok(inputs) => inputs,
+                        Err(error) => {
+                            let mut shutdown = executor.close();
+                            close_store(store, &mut shutdown);
+                            shutdown.error.get_or_insert(error.clone());
+                            let _ = ready_tx.send(Err(error));
+                            return shutdown;
+                        }
+                    };
+                    let slots = catalog.state_rows;
+                    let mut active = Vec::with_capacity(slots);
+                    active.resize_with(slots, || None);
+                    Some(OmniDiffusion {
+                        catalog,
+                        inputs,
+                        waiting: VecDeque::new(),
+                        active,
+                    })
+                } else {
+                    None
+                };
                 let mut worker = Worker::new(
                     &worker_config,
                     &frontend,
@@ -1630,17 +1656,7 @@ impl ModelRuntime {
                     worker_sleep_state,
                     queue_capacity,
                 );
-                if let Some(catalog) = worker_diffusion_catalog {
-                    let slots = catalog.state_rows;
-                    let mut active = Vec::with_capacity(slots);
-                    active.resize_with(slots, || None);
-                    worker.omni = Some(OmniDiffusion {
-                        catalog,
-                        inputs: None,
-                        waiting: VecDeque::new(),
-                        active,
-                    });
-                }
+                worker.omni = omni_diffusion;
                 worker.attach_store(store);
                 worker.attach_health(&worker_health);
                 worker.attach_sleep_transitioning(&worker_sleep_transitioning);
@@ -2383,12 +2399,6 @@ impl<'a> Worker<'a> {
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
-        if let Some(omni) = self.omni.as_mut() {
-            omni.inputs = Some(super::diffusion_runtime::DiffusionInputs::new(
-                self.config,
-                executor.manifest(),
-            )?);
-        }
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 if self.sleep_step(executor)?.is_break() {
@@ -4980,94 +4990,21 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         let fence = executor.next_fence()?;
-        if plan.step.kind == GraphKind::Vision {
-            let slot = plan.step.lanes[0].slot;
-            let handle = plan.step.lanes[0].handle;
-            let image_slot = self
-                .scheduler
-                .diffusion_image_slot(handle)?
-                .ok_or("diffusion vision request lacks an image feature slot")?;
-            let token_capacity = executor.manifest().graphs[plan.step.graph_index].token_capacity;
-            let active_diff = omni
-                .active
-                .get_mut(slot)
-                .and_then(Option::as_mut)
-                .filter(|active| active.handle == handle)
-                .ok_or("missing active diffusion vision request")?;
-            let image_index = active_diff.next_image;
-            let destination_feature_offset = active_diff
-                .incoming
-                .request
-                .vision_images
-                .get(image_index)
-                .ok_or("missing diffusion vision image")?
-                .feature_range
-                .start;
-            let prepared = active_diff
-                .prepared_image
-                .as_ref()
-                .ok_or("missing prepared diffusion vision inputs")?;
-            let inputs = self
-                .inputs
-                .as_mut()
-                .expect("worker inputs initialized before submission");
-            inputs.pack_vision_step(
-                token_capacity,
-                self.config,
-                handle,
-                image_slot,
-                prepared,
-                0,
-                destination_feature_offset,
-            )?;
-            self.scheduler.commit_diffusion(plan, fence)?;
-            active_diff.prepared_image = None;
-            active_diff.next_image += 1;
-            self.preparing_image = None;
-            self.scheduler
-                .diffusion_conditioned_inputs_ready(handle, false)?;
-            let uploads = inputs.uploads();
-            let submitted = executor.submit_step(
-                plan.step.graph_index,
-                &uploads,
-                plan.step.requires_empty_queue,
-                plan.step.blocks_following,
-            )?;
-            if submitted != Some(fence) {
-                return Err("executor refused a reserved diffusion vision submission".into());
-            }
-            self.metrics.launched(plan.step.kind);
-            return Ok(true);
-        }
-        let mut request_refs: Vec<Option<&super::diffusion_runtime::DiffusionRequest>> =
-            Vec::with_capacity(omni.active.len());
-        let mut image_slots: Vec<Option<usize>> = Vec::with_capacity(omni.active.len());
-        for slot in &omni.active {
-            if let Some(active) = slot.as_ref() {
-                request_refs.push(Some(&active.incoming.request));
-                image_slots.push(self.scheduler.diffusion_image_slot(active.handle)?);
-            } else {
-                request_refs.push(None);
-                image_slots.push(None);
-            }
-        }
-        let inputs = omni
-            .inputs
-            .as_mut()
-            .expect("diffusion inputs initialized before submission");
-        inputs.pack(&plan.step, &request_refs, &image_slots, &omni.catalog)?;
-        self.scheduler.commit_diffusion(plan, fence)?;
-        let uploads = inputs.uploads();
-        let submitted = executor.submit_step(
-            plan.step.graph_index,
-            &uploads,
-            plan.step.requires_empty_queue,
-            plan.step.blocks_following,
+        super::diffusion_runtime::submit_diffusion_plan(
+            &mut self.scheduler,
+            plan,
+            fence,
+            self.config,
+            &omni.catalog,
+            &mut omni.active,
+            &mut self.preparing_image,
+            self.inputs.as_mut(),
+            &mut omni.inputs,
+            self.metrics,
+            |graph, uploads, requires_empty_queue, blocks_following| {
+                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+            },
         )?;
-        if submitted != Some(fence) {
-            return Err("executor refused a reserved diffusion submission".into());
-        }
-        self.metrics.launched(plan.step.kind);
         Ok(true)
     }
 

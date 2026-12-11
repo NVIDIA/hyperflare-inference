@@ -4893,11 +4893,13 @@ fn http_state_for(
     Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
-        runtime: super::super::ServingRuntime::Text(model),
+        runtime: super::super::ServingRuntime::Text {
+            model,
+            grammar: Arc::new(grammar),
+        },
         capabilities,
         frontend: Arc::new(fixture.frontend),
         images: None,
-        grammar: Some(Arc::new(grammar)),
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -14394,11 +14396,13 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
     let state = Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
-        runtime: super::super::ServingRuntime::Text(model),
+        runtime: super::super::ServingRuntime::Text {
+            model,
+            grammar: Arc::new(grammar),
+        },
         capabilities,
         frontend: Arc::new(fixture.frontend),
         images: None,
-        grammar: Some(Arc::new(grammar)),
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -14728,11 +14732,13 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
     let state = Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
-        runtime: super::super::ServingRuntime::Text(model),
+        runtime: super::super::ServingRuntime::Text {
+            model,
+            grammar: Arc::new(grammar),
+        },
         capabilities,
         frontend: Arc::new(fixture.frontend),
         images: None,
-        grammar: Some(Arc::new(grammar)),
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),

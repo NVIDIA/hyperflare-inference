@@ -56,8 +56,9 @@ pub struct Endpoint {
     pub protocols: String,
 }
 
-/// Derives the comma-separated mDNS `protocols` value from the core's structural capabilities.
-pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> String {
+/// Derives the comma-separated mDNS `protocols` value from the core's structural capabilities,
+/// returning `None` if no supported HTTP serving modality is advertised.
+pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<String> {
     let mut tokens = Vec::new();
     if capabilities.produces(Modality::Text) {
         tokens.extend(TEXT_PROTOCOLS);
@@ -65,7 +66,7 @@ pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> String {
     if capabilities.produces(Modality::Image) {
         tokens.push(IMAGE_PROTOCOL);
     }
-    tokens.join(",")
+    (!tokens.is_empty()).then(|| tokens.join(","))
 }
 
 /// The addresses an advertisement publishes for a listener's bind address.
@@ -139,11 +140,14 @@ impl Advertisement {
     /// Advertises the endpoint `server` serves. Returns `None` when its listener is bound to a
     /// loopback address. An error leaves no mDNS thread behind and does not affect `server`.
     pub fn start(server: &Server) -> Result<Option<Self>, String> {
+        let Some(protocols) = protocols_for_capabilities(server.capabilities()) else {
+            return Ok(None);
+        };
         Self::register(&Endpoint {
             address: server.address(),
             run: server.snapshot().session_id,
             authenticated: server.requires_api_key(),
-            protocols: protocols_for_capabilities(server.capabilities()),
+            protocols,
         })
     }
 
@@ -447,17 +451,18 @@ mod tests {
             iteration_bounds: None,
         };
         assert_eq!(
-            protocols_for_capabilities(&caps(vec![Modality::Text])),
-            "chat-completions,responses,messages,completions,count-tokens"
+            protocols_for_capabilities(&caps(vec![Modality::Text])).as_deref(),
+            Some("chat-completions,responses,messages,completions,count-tokens")
         );
         assert_eq!(
-            protocols_for_capabilities(&caps(vec![Modality::Image])),
-            "images-generations"
+            protocols_for_capabilities(&caps(vec![Modality::Image])).as_deref(),
+            Some("images-generations")
         );
         assert_eq!(
-            protocols_for_capabilities(&caps(vec![Modality::Text, Modality::Image])),
-            "chat-completions,responses,messages,completions,count-tokens,images-generations"
+            protocols_for_capabilities(&caps(vec![Modality::Text, Modality::Image])).as_deref(),
+            Some("chat-completions,responses,messages,completions,count-tokens,images-generations")
         );
+        assert_eq!(protocols_for_capabilities(&caps(vec![Modality::Video])), None);
     }
 
     #[test]

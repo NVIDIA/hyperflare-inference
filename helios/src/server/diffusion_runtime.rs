@@ -251,10 +251,10 @@ impl DiffusionInputs {
         })
     }
 
-    fn resolve_image_slot(&self, slot: Option<usize>) -> Result<i64> {
+    fn resolve_image_slot(feature_slots: usize, slot: Option<usize>) -> Result<i64> {
         match slot {
             Some(s) => {
-                if self.feature_slots == 0 || s >= self.feature_slots {
+                if feature_slots == 0 || s >= feature_slots {
                     return Err("diffusion image feature slot exceeds prepared arena".into());
                 }
                 Ok(s as i64)
@@ -263,12 +263,38 @@ impl DiffusionInputs {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn pack(
         &mut self,
         step: &DiffusionStep,
         requests: &[Option<&DiffusionRequest>],
         image_slots: &[Option<usize>],
         catalog: &DiffusionCatalog,
+    ) -> Result<()> {
+        self.pack_inner(step, catalog, |slot| {
+            let req = requests.get(slot).and_then(|entry| *entry)?;
+            let image_slot = image_slots.get(slot).copied().flatten();
+            Some((req, image_slot))
+        })
+    }
+
+    pub(super) fn pack_active(
+        &mut self,
+        step: &DiffusionStep,
+        active: &[Option<ActiveDiffusion>],
+        catalog: &DiffusionCatalog,
+    ) -> Result<()> {
+        self.pack_inner(step, catalog, |slot| {
+            let entry = active.get(slot).and_then(Option::as_ref)?;
+            Some((&entry.incoming.request, entry.image_slot))
+        })
+    }
+
+    fn pack_inner<'a>(
+        &mut self,
+        step: &DiffusionStep,
+        catalog: &DiffusionCatalog,
+        lookup: impl Fn(usize) -> Option<(&'a DiffusionRequest, Option<usize>)>,
     ) -> Result<()> {
         let graph = self
             .graphs
@@ -281,10 +307,7 @@ impl DiffusionInputs {
         }
         let mut seen = 0u64;
         for lane in &step.lanes {
-            if lane.slot >= self.request_capacity
-                || lane.slot >= requests.len()
-                || requests[lane.slot].is_none()
-            {
+            if lane.slot >= self.request_capacity || lookup(lane.slot).is_none() {
                 return Err("diffusion lane references a missing active request".into());
             }
             if lane.state_row == 0 {
@@ -309,7 +332,7 @@ impl DiffusionInputs {
                     ValueSource::LiveRows => step.lanes.len() as i64,
                     _ => {
                         let lane = step.lanes[0];
-                        let req = requests[lane.slot].unwrap();
+                        let (req, image_slot) = lookup(lane.slot).unwrap();
                         let res = catalog
                             .resolution(lane.resolution_index)
                             .ok_or("diffusion lane references unknown resolution")?;
@@ -324,7 +347,7 @@ impl DiffusionInputs {
                             ValueSource::ImageWidth => res.width as i64,
                             ValueSource::ImageHeight => res.height as i64,
                             ValueSource::ImageFeatureSlot => {
-                                self.resolve_image_slot(image_slots.get(lane.slot).copied().flatten())?
+                                Self::resolve_image_slot(self.feature_slots, image_slot)?
                             }
                             _ => return Err("unsupported scalar diffusion value source".into()),
                         }
@@ -354,7 +377,7 @@ impl DiffusionInputs {
 
             let mut packed_offset: usize = 0;
             for (row, lane) in step.lanes.iter().enumerate() {
-                let req = requests[lane.slot].unwrap();
+                let (req, image_slot) = lookup(lane.slot).unwrap();
                 let res = catalog
                     .resolution(lane.resolution_index)
                     .ok_or("diffusion lane references unknown resolution")?;
@@ -480,8 +503,7 @@ impl DiffusionInputs {
                                         .into(),
                                 );
                             }
-                            let has_image_slot =
-                                image_slots.get(lane.slot).copied().flatten().is_some();
+                            let has_image_slot = image_slot.is_some();
                             for &idx in indices {
                                 if idx < -1 {
                                     return Err(
@@ -511,19 +533,7 @@ impl DiffusionInputs {
                         packed_offset += graph.tokens;
                     }
                     ValueSource::ImageFeatureSlot => {
-                        let resolved = match image_slots.get(lane.slot).copied().flatten() {
-                            Some(s) => {
-                                if self.feature_slots == 0 || s >= self.feature_slots {
-                                    return Err(
-                                        "diffusion image feature slot exceeds prepared arena"
-                                            .into(),
-                                    );
-                                }
-                                s as i64
-                            }
-                            None => -1,
-                        };
-                        values.push(resolved);
+                        values.push(Self::resolve_image_slot(self.feature_slots, image_slot)?);
                     }
                     ValueSource::LiveStateRows => {
                         let base = lane.state_row;
@@ -629,21 +639,47 @@ fn write_integers(
     offset: usize,
     values: &[i64],
 ) -> Result<()> {
-    for value in values {
-        let adjusted = value
-            .checked_add(input.binding.value_offset)
-            .ok_or("diffusion input value overflow")?;
-        if input.dtype == Dtype::Int32 && i32::try_from(adjusted).is_err() {
-            return Err("diffusion input value exceeds int32".into());
-        }
+    if offset
+        .checked_add(values.len())
+        .is_none_or(|end| end > input.elements)
+    {
+        return Err("packed diffusion values exceed prepared input storage".into());
     }
-    write_raw(
-        staging,
-        input,
-        offset,
-        values.len(),
-        values.iter().map(|v| v + input.binding.value_offset),
-    )
+    let byte_offset = offset
+        .checked_mul(input.dtype.size())
+        .ok_or("packed diffusion byte offset overflow")?;
+    let value_offset = input.binding.value_offset;
+    match input.dtype {
+        Dtype::Int64 => {
+            for &value in values {
+                if value.checked_add(value_offset).is_none() {
+                    return Err("diffusion input value overflow".into());
+                }
+            }
+            staging.i64(
+                &input.binding.buffer,
+                byte_offset,
+                values.iter().map(|&v| v + value_offset),
+            );
+        }
+        Dtype::Int32 => {
+            for &value in values {
+                let adjusted = value
+                    .checked_add(value_offset)
+                    .ok_or("diffusion input value overflow")?;
+                if i32::try_from(adjusted).is_err() {
+                    return Err("diffusion input value exceeds int32".into());
+                }
+            }
+            staging.i32(
+                &input.binding.buffer,
+                byte_offset,
+                values.iter().map(|&v| (v + value_offset) as i32),
+            );
+        }
+        _ => return Err("integer diffusion source requires an integer buffer".into()),
+    }
+    Ok(())
 }
 
 fn write_raw(
@@ -688,11 +724,12 @@ pub struct DiffusionRequest {
     pub core_parameters: CoreParameters,
 }
 
-/// Decoded `uint8[H, W, 3]` RGB image bytes produced by a `DiffusionDecode` graph.
+/// Decoded `uint8[H, W, C]` (`C = 3` RGB8 or `C = 4` RGBA8) image bytes produced by a `DiffusionDecode` graph.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
+    pub channels: u8,
     pub bytes: Vec<u8>,
 }
 
@@ -771,6 +808,7 @@ impl IncomingDiffusion {
 pub(super) struct ActiveDiffusion {
     pub(super) handle: RequestHandle,
     pub(super) incoming: IncomingDiffusion,
+    pub(super) image_slot: Option<usize>,
     pub(super) next_image: usize,
     pub(super) prepared_image: Option<ProcessedImages>,
 }
@@ -1011,10 +1049,12 @@ pub(super) fn admit_one_diffusion(
         match scheduler.admit_diffusion(spec) {
             Ok(handle) => {
                 let slot = handle.slot as usize;
+                let image_slot = scheduler.diffusion_image_slot(handle)?;
                 debug_assert!(active[slot].is_none());
                 active[slot] = Some(ActiveDiffusion {
                     handle,
                     incoming: item,
+                    image_slot,
                     next_image: 0,
                     prepared_image: None,
                 });
@@ -1075,7 +1115,12 @@ pub(super) fn apply_diffusion_completion(
             continue;
         }
         match event.kind {
-            GraphKind::Vision | GraphKind::DiffusionEncode => {}
+            GraphKind::Vision => {}
+            GraphKind::DiffusionEncode => {
+                if let Some(entry) = active[slot].as_mut() {
+                    entry.image_slot = None;
+                }
+            }
             GraphKind::DiffusionDenoise => {
                 if let Some(entry) = active[slot].as_ref()
                     && !entry.incoming.is_cancelled()
@@ -1100,9 +1145,10 @@ pub(super) fn apply_diffusion_completion(
                     .output_buffer(res_idx)
                     .ok_or("completed diffusion lane lacks a bound output buffer")?
                     .to_owned();
+                let expected_channels = expected_res.channels as usize;
                 let expected_bytes = (expected_res.width as usize)
                     .checked_mul(expected_res.height as usize)
-                    .and_then(|px| px.checked_mul(3))
+                    .and_then(|px| px.checked_mul(expected_channels))
                     .ok_or("diffusion output image byte length overflow")?;
                 let readback = completion
                     .outputs
@@ -1121,7 +1167,7 @@ pub(super) fn apply_diffusion_completion(
                     1,
                     expected_res.height as usize,
                     expected_res.width as usize,
-                    3,
+                    expected_channels,
                 ];
                 if readback.dtype != Dtype::Uint8
                     || readback.shape != expected_shape
@@ -1140,6 +1186,7 @@ pub(super) fn apply_diffusion_completion(
                     entry.incoming.emit(DiffusionEvent::Completed(DecodedImage {
                         width: expected_res.width,
                         height: expected_res.height,
+                        channels: expected_res.channels,
                         bytes: readback.bytes,
                     }));
                     metrics.completed.fetch_add(1, Ordering::Relaxed);
@@ -1171,6 +1218,95 @@ pub(super) fn fail_diffusion_queues(
             metrics.failed.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn submit_diffusion_plan<F>(
+    scheduler: &mut RequestScheduler,
+    plan: &crate::scheduler::DiffusionPlan,
+    fence: Fence,
+    config: &ModelConfig,
+    catalog: &DiffusionCatalog,
+    active: &mut [Option<ActiveDiffusion>],
+    preparing_image: &mut Option<RequestHandle>,
+    vision_inputs: Option<&mut crate::model::Inputs>,
+    diffusion_inputs: &mut DiffusionInputs,
+    metrics: &super::metrics::Metrics,
+    submit_step: F,
+) -> Result<()>
+where
+    F: FnOnce(usize, &[Upload<'_>], bool, bool) -> Result<Option<Fence>>,
+{
+    if plan.step.kind == GraphKind::Vision {
+        let slot = plan.step.lanes[0].slot;
+        let handle = plan.step.lanes[0].handle;
+        let token_capacity = catalog
+            .vision_entry(plan.step.graph_index)
+            .ok_or("diffusion vision plan references an unknown vision graph")?
+            .token_capacity;
+        let active_diff = active
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .filter(|active| active.handle == handle)
+            .ok_or("missing active diffusion vision request")?;
+        let image_slot = active_diff
+            .image_slot
+            .ok_or("diffusion vision request lacks an image feature slot")?;
+        let image_index = active_diff.next_image;
+        let destination_feature_offset = active_diff
+            .incoming
+            .request
+            .vision_images
+            .get(image_index)
+            .ok_or("missing diffusion vision image")?
+            .feature_range
+            .start;
+        let prepared = active_diff
+            .prepared_image
+            .as_ref()
+            .ok_or("missing prepared diffusion vision inputs")?;
+        let vision_inputs = vision_inputs.ok_or("diffusion vision packer is not initialized")?;
+        vision_inputs.pack_vision_step(
+            token_capacity,
+            config,
+            handle,
+            image_slot,
+            prepared,
+            0,
+            destination_feature_offset,
+        )?;
+        scheduler.commit_diffusion(plan, fence)?;
+        active_diff.prepared_image = None;
+        active_diff.next_image += 1;
+        *preparing_image = None;
+        scheduler.diffusion_conditioned_inputs_ready(handle, false)?;
+        let uploads = vision_inputs.uploads();
+        let submitted = submit_step(
+            plan.step.graph_index,
+            &uploads,
+            plan.step.requires_empty_queue,
+            plan.step.blocks_following,
+        )?;
+        if submitted != Some(fence) {
+            return Err("executor refused a reserved diffusion vision submission".into());
+        }
+        metrics.launched(plan.step.kind);
+        return Ok(());
+    }
+    diffusion_inputs.pack_active(&plan.step, active, catalog)?;
+    scheduler.commit_diffusion(plan, fence)?;
+    let uploads = diffusion_inputs.uploads();
+    let submitted = submit_step(
+        plan.step.graph_index,
+        &uploads,
+        plan.step.requires_empty_queue,
+        plan.step.blocks_following,
+    )?;
+    if submitted != Some(fence) {
+        return Err("executor refused a reserved diffusion submission".into());
+    }
+    metrics.launched(plan.step.kind);
+    Ok(())
 }
 
 /// Graph execution surface used by the diffusion worker thread.
@@ -1244,6 +1380,7 @@ struct DiffusionWorker {
     receiver: mpsc::Receiver<Vec<IncomingDiffusion>>,
     stop: Arc<AtomicBool>,
     metrics: Arc<super::metrics::Metrics>,
+    catalog: DiffusionCatalog,
     waiting: VecDeque<IncomingDiffusion>,
     active: Vec<Option<ActiveDiffusion>>,
     image_preparation: Option<super::runtime::ImagePreparation>,
@@ -1261,9 +1398,9 @@ impl DiffusionWorker {
         stop: Arc<AtomicBool>,
         metrics: Arc<super::metrics::Metrics>,
     ) -> Self {
-        let slots = scheduler.catalog().state_rows;
-        let image_preparation = scheduler
-            .catalog()
+        let catalog = scheduler.catalog().clone();
+        let slots = catalog.state_rows;
+        let image_preparation = catalog
             .supports_vision
             .then(|| super::runtime::ImagePreparation::new(None));
         let mut active = Vec::with_capacity(slots);
@@ -1276,6 +1413,7 @@ impl DiffusionWorker {
             receiver,
             stop,
             metrics,
+            catalog,
             waiting: VecDeque::new(),
             active,
             image_preparation,
@@ -1475,101 +1613,21 @@ impl DiffusionWorker {
                 break;
             }
             let fence = executor.next_fence()?;
-            if plan.step.kind == GraphKind::Vision {
-                let slot = plan.step.lanes[0].slot;
-                let handle = plan.step.lanes[0].handle;
-                let image_slot = self
-                    .scheduler
-                    .diffusion_image_slot(handle)?
-                    .ok_or("diffusion vision request lacks an image feature slot")?;
-                let token_capacity = self
-                    .scheduler
-                    .catalog()
-                    .vision_entry(plan.step.graph_index)
-                    .ok_or("diffusion vision plan references an unknown vision graph")?
-                    .token_capacity;
-                let active_diff = self
-                    .active
-                    .get_mut(slot)
-                    .and_then(Option::as_mut)
-                    .filter(|active| active.handle == handle)
-                    .ok_or("missing active diffusion vision request")?;
-                let image_index = active_diff.next_image;
-                let destination_feature_offset = active_diff
-                    .incoming
-                    .request
-                    .vision_images
-                    .get(image_index)
-                    .ok_or("missing diffusion vision image")?
-                    .feature_range
-                    .start;
-                let prepared = active_diff
-                    .prepared_image
-                    .as_ref()
-                    .ok_or("missing prepared diffusion vision inputs")?;
-                let vision_inputs = self
-                    .vision_inputs
-                    .as_mut()
-                    .ok_or("diffusion vision packer is not initialized")?;
-                vision_inputs.pack_vision_step(
-                    token_capacity,
-                    &self.config,
-                    handle,
-                    image_slot,
-                    prepared,
-                    0,
-                    destination_feature_offset,
-                )?;
-                self.scheduler.commit(&plan, fence, now_ns)?;
-                active_diff.prepared_image = None;
-                active_diff.next_image += 1;
-                self.preparing_image = None;
-                self.scheduler
-                    .diffusion_conditioned_inputs_ready(handle, false)?;
-                let uploads = vision_inputs.uploads();
-                let submitted = executor.submit_step(
-                    plan.step.graph_index,
-                    &uploads,
-                    plan.step.requires_empty_queue,
-                    plan.step.blocks_following,
-                )?;
-                if submitted != Some(fence) {
-                    return Err("executor refused a reserved diffusion vision submission".into());
-                }
-                self.metrics.launched(plan.step.kind);
-                submitted_any = true;
-                continue;
-            }
-            let mut request_refs: Vec<Option<&DiffusionRequest>> =
-                Vec::with_capacity(self.active.len());
-            let mut image_slots: Vec<Option<usize>> = Vec::with_capacity(self.active.len());
-            for slot in &self.active {
-                if let Some(active) = slot.as_ref() {
-                    request_refs.push(Some(&active.incoming.request));
-                    image_slots.push(self.scheduler.diffusion_image_slot(active.handle)?);
-                } else {
-                    request_refs.push(None);
-                    image_slots.push(None);
-                }
-            }
-            self.inputs.pack(
-                &plan.step,
-                &request_refs,
-                &image_slots,
-                self.scheduler.catalog(),
+            submit_diffusion_plan(
+                self.scheduler.as_request_scheduler_mut(),
+                &plan,
+                fence,
+                &self.config,
+                &self.catalog,
+                &mut self.active,
+                &mut self.preparing_image,
+                self.vision_inputs.as_mut(),
+                &mut self.inputs,
+                &self.metrics,
+                |graph, uploads, requires_empty_queue, blocks_following| {
+                    executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+                },
             )?;
-            self.scheduler.commit(&plan, fence, now_ns)?;
-            let uploads = self.inputs.uploads();
-            let submitted = executor.submit_step(
-                plan.step.graph_index,
-                &uploads,
-                plan.step.requires_empty_queue,
-                plan.step.blocks_following,
-            )?;
-            if submitted != Some(fence) {
-                return Err("executor refused a reserved diffusion submission".into());
-            }
-            self.metrics.launched(plan.step.kind);
             submitted_any = true;
         }
         Ok(submitted_any)
@@ -1940,7 +1998,10 @@ impl DiffusionRuntime {
     }
 
     pub fn healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire)
+        if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        super::runtime::check_async_transfers_health(&self.metrics).is_ok()
     }
 
     pub(super) fn metrics(&self) -> &super::metrics::Metrics {
@@ -3818,6 +3879,106 @@ pub(crate) mod tests {
                 1
             );
         }
+
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn diffusion_runtime_decodes_rgba8_output_kind_and_rejects_non_image_outputs() {
+        let (mut manifest, mut config) = test_diffusion_manifest_and_config(Vec::new());
+        // Switch the 16x16 decode output buffer from RGB8 to RGBA8 ([1, 16, 16, 4]).
+        let rgba_buf = manifest
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "rgb_16x16")
+            .unwrap();
+        rgba_buf.address = 0x9000_0000;
+        rgba_buf.shape = vec![1, 16, 16, 4];
+        rgba_buf.strides = vec![16 * 16 * 4, 16 * 4, 4, 1];
+        rgba_buf.nbytes = 16 * 16 * 4;
+        let decode_16 = config
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == "decode_16x16")
+            .unwrap();
+        decode_16.outputs[0].kind = OutputKind::ImageRgbaU8;
+
+        let catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();
+        assert_eq!(catalog.resolutions[0].channels, 4);
+        assert_eq!(catalog.resolutions[1].channels, 3);
+
+        // Non-image output kind on a DiffusionDecode graph must be rejected by DiffusionCatalog.
+        let mut bad_config = config.clone();
+        bad_config
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == "decode_16x16")
+            .unwrap()
+            .outputs[0]
+            .kind = OutputKind::VideoRgbU8;
+        assert!(DiffusionCatalog::from_contract(&manifest, &bad_config.contract).is_err());
+
+        let expected_rgba = |w: u32, h: u32, seed: u64| -> Vec<u8> {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            let bias = (seed & 0xff) as u8;
+            for y in 0..h {
+                for x in 0..w {
+                    out.push(((x * 11) as u8).wrapping_add(bias));
+                    out.push(((y * 13) as u8).wrapping_add(bias));
+                    out.push((((x + y) * 7) as u8).wrapping_add(bias));
+                    out.push(if (x + y) % 3 == 0 { 0 } else if (x + y) % 3 == 1 { 128 } else { 255 });
+                }
+            }
+            out
+        };
+
+        let exec_manifest = manifest.clone();
+        let runtime = DiffusionRuntime::start_with_executor(
+            &manifest,
+            config,
+            8,
+            32,
+            DiffusionPolicyConfig::default(),
+            move || {
+                Ok(MockDiffusionExecutor::new(
+                    exec_manifest,
+                    Arc::new(expected_rgba),
+                ))
+            },
+        )
+        .unwrap();
+
+        let mut gens = runtime
+            .generate(vec![DiffusionRequest {
+                prompt_tokens: vec![1, 2, 3],
+                prompt_positions: Vec::new(),
+                vision_token_indices: Vec::new(),
+                vision_images: Vec::new(),
+                resolution_index: 0,
+                total_steps: 2,
+                seed: 19,
+                core_parameters: BTreeMap::new(),
+            }])
+            .unwrap();
+
+        let mut completed = None;
+        while let Some(ev) = gens[0].events.recv().await {
+            match ev {
+                DiffusionEvent::Completed(img) => {
+                    completed = Some(img);
+                    break;
+                }
+                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::Error(err) => panic!("unexpected RGBA8 diffusion error: {err}"),
+            }
+        }
+        let img = completed.expect("expected RGBA8 decoded image");
+        assert_eq!((img.width, img.height, img.channels), (16, 16, 4));
+        assert_eq!(img.bytes, expected_rgba(16, 16, 19));
 
         let shutdown = runtime.close();
         assert!(shutdown.drained);

@@ -455,35 +455,26 @@ impl Bootstrap {
             ("scheduler_terminal_age_price", &mut scheduling_policy.terminal_age_price),
         ] {
             if let Some(value) = object.get(name) {
-                if model.contract.is_diffusion_only() {
-                    return Err(
-                        format!("server configuration {name} is not supported for diffusion models")
-                            .into(),
-                    );
-                }
+                reject_for_diffusion(model.contract.is_diffusion_only(), name)?;
                 *coefficient = value.as_f64()
                     .filter(|value| value.is_finite() && *value >= 0.0)
                     .ok_or_else(|| format!("{name} must be finite and nonnegative"))?;
             }
         }
         if let Some(value) = object.get("scheduler_checkpoint_extra_work_fraction") {
-            if model.contract.is_diffusion_only() {
-                return Err(
-                    "server configuration scheduler_checkpoint_extra_work_fraction is not supported for diffusion models"
-                        .into(),
-                );
-            }
+            reject_for_diffusion(
+                model.contract.is_diffusion_only(),
+                "scheduler_checkpoint_extra_work_fraction",
+            )?;
             scheduling_policy.checkpoint_extra_work_fraction = value.as_f64()
                 .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
                 .ok_or("scheduler_checkpoint_extra_work_fraction must be finite and between zero and one")?;
         }
         if let Some(value) = object.get("mtp_adaptive_verification_alpha") {
-            if model.contract.is_diffusion_only() {
-                return Err(
-                    "server configuration mtp_adaptive_verification_alpha is not supported for diffusion models"
-                        .into(),
-                );
-            }
+            reject_for_diffusion(
+                model.contract.is_diffusion_only(),
+                "mtp_adaptive_verification_alpha",
+            )?;
             scheduling_policy.adaptive_verification_alpha = value.as_f64()
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .ok_or("adaptive verification alpha must be finite and greater than zero")?;
@@ -556,6 +547,15 @@ impl Bootstrap {
     }
 }
 
+fn reject_for_diffusion(is_diffusion_only: bool, name: &str) -> Result<()> {
+    if is_diffusion_only {
+        return Err(
+            format!("server configuration {name} is not supported for diffusion models").into(),
+        );
+    }
+    Ok(())
+}
+
 impl ServerConfig {
     pub(super) fn validate_thinking_budget(
         &self,
@@ -563,12 +563,7 @@ impl ServerConfig {
         model: &ModelConfig,
     ) -> Result<()> {
         if self.thinking_token_budget.is_some() {
-            if model.contract.is_diffusion_only() {
-                return Err(
-                    "server configuration thinking_token_budget is not supported for diffusion models"
-                        .into(),
-                );
-            }
+            reject_for_diffusion(model.contract.is_diffusion_only(), "thinking_token_budget")?;
             let unsupported = "server configuration thinking_token_budget is not supported by this model's reasoning format";
             let messages = [serde_json::json!({"role":"user", "content":""})];
             let options = serde_json::Map::new();

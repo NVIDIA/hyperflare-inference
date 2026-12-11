@@ -164,7 +164,10 @@ impl Default for ServerConfig {
 }
 #[derive(Clone)]
 pub(crate) enum ServingRuntime {
-    Text(Arc<ModelRuntime>),
+    Text {
+        model: Arc<ModelRuntime>,
+        grammar: Arc<crate::grammar::GrammarCompiler>,
+    },
     Diffusion(Arc<DiffusionRuntime>),
 }
 
@@ -172,42 +175,42 @@ impl ServingRuntime {
     #[cfg(test)]
     pub(crate) fn as_text(&self) -> Option<&Arc<ModelRuntime>> {
         match self {
-            Self::Text(model) => Some(model),
+            Self::Text { model, .. } => Some(model),
             Self::Diffusion(_) => None,
         }
     }
 
     fn config(&self) -> &ModelConfig {
         match self {
-            Self::Text(model) => model.config(),
+            Self::Text { model, .. } => model.config(),
             Self::Diffusion(diffusion) => diffusion.config(),
         }
     }
 
     fn healthy(&self) -> bool {
         match self {
-            Self::Text(model) => model.healthy(),
+            Self::Text { model, .. } => model.healthy(),
             Self::Diffusion(diffusion) => diffusion.healthy(),
         }
     }
 
     fn metrics(&self) -> &metrics::Metrics {
         match self {
-            Self::Text(model) => model.metrics(),
+            Self::Text { model, .. } => model.metrics(),
             Self::Diffusion(diffusion) => diffusion.metrics(),
         }
     }
 
     fn metrics_handle(&self) -> Arc<metrics::Metrics> {
         match self {
-            Self::Text(model) => model.metrics_handle(),
+            Self::Text { model, .. } => model.metrics_handle(),
             Self::Diffusion(diffusion) => diffusion.metrics_handle(),
         }
     }
 
     fn persistent_worker_snapshot(&self) -> Option<PersistentWorkerSnapshot> {
         match self {
-            Self::Text(model) => model.persistent_worker_snapshot(),
+            Self::Text { model, .. } => model.persistent_worker_snapshot(),
             Self::Diffusion(diffusion) => diffusion.persistent_worker_snapshot(),
         }
     }
@@ -218,69 +221,69 @@ impl ServingRuntime {
         channels: Vec<Arc<crate::async_transfer::AsyncTransferRuntime>>,
     ) {
         match self {
-            Self::Text(model) => model.attach_async_transfers(channels),
+            Self::Text { model, .. } => model.attach_async_transfers(channels),
             Self::Diffusion(diffusion) => diffusion.attach_async_transfers(channels),
         }
     }
 
     fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
         match self {
-            Self::Text(model) => model.input_store(),
+            Self::Text { model, .. } => model.input_store(),
             Self::Diffusion(_) => None,
         }
     }
 
     fn diffusion_catalog(&self) -> Option<&crate::scheduler::DiffusionCatalog> {
         match self {
-            Self::Text(model) => model.diffusion_catalog(),
+            Self::Text { model, .. } => model.diffusion_catalog(),
             Self::Diffusion(diffusion) => Some(diffusion.catalog()),
         }
     }
 
     fn request_stop(&self) {
         match self {
-            Self::Text(model) => model.request_stop(),
+            Self::Text { model, .. } => model.request_stop(),
             Self::Diffusion(diffusion) => diffusion.request_stop(),
         }
     }
 
     fn wait(&self, timeout: Duration) -> bool {
         match self {
-            Self::Text(model) => model.wait(timeout),
+            Self::Text { model, .. } => model.wait(timeout),
             Self::Diffusion(diffusion) => diffusion.wait(timeout),
         }
     }
 
     fn close(&self) -> Shutdown {
         match self {
-            Self::Text(model) => model.close(),
+            Self::Text { model, .. } => model.close(),
             Self::Diffusion(diffusion) => diffusion.close(),
         }
     }
 
     fn attach_sleep_controller(&self, controller: Arc<dyn SleepController>) {
-        if let Self::Text(model) = self {
+        if let Self::Text { model, .. } = self {
             model.attach_sleep_controller(controller);
         }
     }
 
     fn sleep_status(&self) -> SleepStatus {
         match self {
-            Self::Text(model) => model.sleep_status(),
+            Self::Text { model, .. } => model.sleep_status(),
             Self::Diffusion(_) => SleepStatus::default(),
         }
     }
 
     fn sleep_or_transitioning(&self) -> bool {
         match self {
-            Self::Text(model) => model.sleep_or_transitioning(),
+            Self::Text { model, .. } => model.sleep_or_transitioning(),
             Self::Diffusion(_) => false,
         }
     }
 
     fn validate_sleep(&self, level: SleepLevel) -> Result<()> {
         match self {
-            Self::Text(model) => model.validate_sleep(level),
+            Self::Text { model, .. } => model.validate_sleep(level),
             Self::Diffusion(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "VMM GPU sleep is not configured for this runtime",
@@ -290,7 +293,7 @@ impl ServingRuntime {
 
     fn sleep(&self, level: SleepLevel, timeout: Duration) -> Result<SleepReport> {
         match self {
-            Self::Text(model) => model.sleep(level, timeout),
+            Self::Text { model, .. } => model.sleep(level, timeout),
             Self::Diffusion(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "VMM GPU sleep is not configured for this runtime",
@@ -300,7 +303,7 @@ impl ServingRuntime {
 
     fn wake_up(&self) -> Result<WakeReport> {
         match self {
-            Self::Text(model) => model.wake_up(),
+            Self::Text { model, .. } => model.wake_up(),
             Self::Diffusion(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "VMM GPU sleep is not configured for this runtime",
@@ -310,8 +313,11 @@ impl ServingRuntime {
 
     fn reset_cache(&self) -> Result<CacheResetReport> {
         match self {
-            Self::Text(model) => model.reset_cache(),
-            Self::Diffusion(_) => Ok(CacheResetReport::default()),
+            Self::Text { model, .. } => model.reset_cache(),
+            Self::Diffusion(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "prefix cache reset is not supported for diffusion-only runtimes",
+            )),
         }
     }
 }
@@ -325,7 +331,6 @@ struct HttpState {
     capabilities: Arc<crate::model::CoreCapabilities>,
     frontend: Arc<Frontend>,
     images: Option<Arc<ImageProcessor>>,
-    grammar: Option<Arc<crate::grammar::GrammarCompiler>>,
     frontend_slots: Arc<Semaphore>,
     ingress_slots: Arc<Semaphore>,
     max_body_bytes: usize,
@@ -364,9 +369,9 @@ impl HttpState {
                 "text generation is not supported by this model core",
             ));
         }
-        match (&self.runtime, &self.grammar) {
-            (ServingRuntime::Text(model), Some(grammar)) => Ok((model, grammar)),
-            _ => Err(Error::admission(
+        match &self.runtime {
+            ServingRuntime::Text { model, grammar } => Ok((model, grammar)),
+            ServingRuntime::Diffusion(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "text generation is not supported by this model core",
             )),
@@ -382,8 +387,8 @@ impl HttpState {
         }
         match &self.runtime {
             ServingRuntime::Diffusion(_) => Ok(()),
-            ServingRuntime::Text(model) if model.supports_diffusion() => Ok(()),
-            ServingRuntime::Text(_) => Err(Error::admission(
+            ServingRuntime::Text { model, .. } if model.supports_diffusion() => Ok(()),
+            ServingRuntime::Text { .. } => Err(Error::admission(
                 AdmissionError::Feature,
                 "image generation is not supported by this model core",
             )),
@@ -413,7 +418,7 @@ impl HttpState {
         self.supports_diffusion()?;
         match &self.runtime {
             ServingRuntime::Diffusion(diffusion) => diffusion.generate(requests),
-            ServingRuntime::Text(model) => model.generate_diffusion(requests),
+            ServingRuntime::Text { model, .. } => model.generate_diffusion(requests),
         }
     }
 
@@ -528,18 +533,6 @@ impl Server {
             &manifest,
         )?);
         config.validate_thinking_budget(&frontend, &model)?;
-        let grammar = if diffusion_only {
-            None
-        } else {
-            let delimiters =
-                crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
-            Some(Arc::new(crate::grammar::GrammarCompiler::new(
-                frontend.tokenizer(),
-                model.contract.vocabulary,
-                &model.eos_token_ids,
-                &delimiters,
-            )?))
-        };
         let ingress_capacity = config
             .queue_capacity
             .checked_add(model.limits.max_active)
@@ -563,7 +556,15 @@ impl Server {
                 )?
             }))
         } else {
-            ServingRuntime::Text(Arc::new(unsafe {
+            let delimiters =
+                crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
+            let grammar = Arc::new(crate::grammar::GrammarCompiler::new(
+                frontend.tokenizer(),
+                model.contract.vocabulary,
+                &model.eos_token_ids,
+                &delimiters,
+            )?);
+            let runtime = Arc::new(unsafe {
                 ModelRuntime::start_retaining_drain(
                     manifest,
                     model,
@@ -575,7 +576,11 @@ impl Server {
                     config.diffusion_scheduling_policy,
                     config.log_to_stderr,
                 )?
-            }))
+            });
+            ServingRuntime::Text {
+                model: runtime,
+                grammar,
+            }
         };
         let (shutdown_watch_tx, _) = watch::channel(false);
         let state = Arc::new(HttpState {
@@ -585,7 +590,6 @@ impl Server {
             capabilities,
             frontend,
             images: images.map(Arc::new),
-            grammar,
             frontend_slots: Arc::new(Semaphore::new(config.frontend_workers)),
             ingress_slots: Arc::new(Semaphore::new(ingress_capacity)),
             max_body_bytes: config.max_body_bytes,

@@ -129,11 +129,13 @@ impl DiffusionGraphEntry {
     }
 }
 
-/// Output image geometry and latent patch-token count derived from a `DiffusionDecode` port.
+/// Output image geometry, channel count (`3` for RGB8, `4` for RGBA8), and latent patch-token
+/// count derived from a `DiffusionDecode` port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffusionResolution {
     pub width: u32,
     pub height: u32,
+    pub channels: u8,
     pub patch_tokens: u64,
 }
 
@@ -200,9 +202,20 @@ impl DiffusionCatalog {
                 )
                 .into());
             }
+            let channels = match variant.kind {
+                crate::model::contract::OutputKind::ImageRgbU8 => 3u8,
+                crate::model::contract::OutputKind::ImageRgbaU8 => 4u8,
+                other => {
+                    return Err(format!(
+                        "diffusion catalog image output requires IMAGE_RGB_U8 or IMAGE_RGBA_U8, got {other:?}"
+                    )
+                    .into());
+                }
+            };
             resolutions.push(DiffusionResolution {
                 width: variant.width,
                 height: variant.height,
+                channels,
                 patch_tokens: variant.patch_tokens,
             });
             output_buffers.push(variant.buffer.clone());

@@ -45,6 +45,34 @@ use crate::{
 };
 
 const DEFAULT_JPEG_COMPRESSION: u8 = 85;
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+const UNSUPPORTED_STANDARD_IMAGE_FIELDS: [&str; 6] = [
+    "quality",
+    "style",
+    "background",
+    "moderation",
+    "partial_images",
+    "input_fidelity",
+];
+
+const RESERVED_IMAGE_REQUEST_FIELDS: [&str; 15] = [
+    "model",
+    "prompt",
+    "size",
+    "n",
+    "response_format",
+    "output_format",
+    "output_compression",
+    "stream",
+    "negative_prompt",
+    "seed",
+    "num_inference_steps",
+    "core_parameters",
+    "image",
+    "images",
+    "mask",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OutputFormat {
@@ -215,10 +243,10 @@ fn parse_optional_f32(object: &Map<String, Value>, field: &str) -> Result<Option
         ));
     };
     let narrowed = number as f32;
-    if !narrowed.is_finite() {
+    if !narrowed.is_finite() || (number != 0.0 && narrowed == 0.0) {
         return Err(Error::admission(
             AdmissionError::Invalid,
-            format!("{field} must be a finite number"),
+            format!("{field} is outside the finite FP32 range"),
         ));
     }
     Ok(Some(narrowed))
@@ -246,17 +274,31 @@ fn resolve_diffusion_core_parameters(
                 )
             })?;
             let narrowed = number as f32;
-            if !narrowed.is_finite() {
+            if !narrowed.is_finite() || (number != 0.0 && narrowed == 0.0) {
                 return Err(Error::admission(
                     AdmissionError::Invalid,
-                    format!("core_parameters.{key} must be a finite number"),
+                    format!("core_parameters.{key} is outside the finite FP32 range"),
                 ));
             }
             requested.insert(key.clone(), narrowed);
         }
     }
 
-    for field in ["guidance_scale", "true_cfg_scale"] {
+    let mut alias_candidates: Vec<&str> = Vec::with_capacity(contract.core_parameters.len() + 2);
+    for decl in &contract.core_parameters {
+        if !RESERVED_IMAGE_REQUEST_FIELDS.contains(&decl.name.as_str())
+            && !UNSUPPORTED_STANDARD_IMAGE_FIELDS.contains(&decl.name.as_str())
+        {
+            alias_candidates.push(decl.name.as_str());
+        }
+    }
+    for well_known in ["guidance_scale", "true_cfg_scale"] {
+        if !alias_candidates.contains(&well_known) {
+            alias_candidates.push(well_known);
+        }
+    }
+
+    for field in alias_candidates {
         if let Some(top_value) = parse_optional_f32(object, field)? {
             if contract.core_parameter(field).is_none() {
                 return Err(Error::admission(
@@ -310,6 +352,18 @@ fn decode_request(
             "request body must be a JSON object",
         )
     })?;
+
+    for field in UNSUPPORTED_STANDARD_IMAGE_FIELDS {
+        if let Some(value) = object.get(field)
+            && !value.is_null()
+            && value != &Value::Bool(false)
+        {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                format!("{field} is not supported"),
+            ));
+        }
+    }
 
     if let Some(model) = object.get("model")
         && !model.is_null()
@@ -502,17 +556,26 @@ fn decode_request(
     })
 }
 
-/// Encodes packed `uint8[H, W, 3]` RGB bytes into PNG, JPEG, or lossless WebP bytes.
+/// Encodes packed `uint8[H, W, C]` (`C = 3` RGB8 or `C = 4` RGBA8) bytes into PNG, JPEG, or
+/// lossless WebP bytes. JPEG drops the alpha channel (`RGBX`) because JPEG has no alpha channel.
 pub(crate) fn encode_image_bytes(
     width: u32,
     height: u32,
+    channels: u8,
     bytes: &[u8],
     format: OutputFormat,
     compression: u8,
 ) -> Result<Vec<u8>> {
+    if channels != 3 && channels != 4 {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "unsupported diffusion image output channel count",
+        ));
+    }
+    let ch = channels as usize;
     let expected = (width as usize)
         .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(3))
+        .and_then(|px| px.checked_mul(ch))
         .filter(|&n| n > 0)
         .ok_or_else(|| {
             Error::execution(
@@ -532,7 +595,11 @@ pub(crate) fn encode_image_bytes(
             let mut out = Vec::new();
             {
                 let mut encoder = png::Encoder::new(&mut out, width, height);
-                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_color(if channels == 4 {
+                    png::ColorType::Rgba
+                } else {
+                    png::ColorType::Rgb
+                });
                 encoder.set_depth(png::BitDepth::Eight);
                 let mut writer = encoder.write_header().map_err(|e| {
                     Error::execution(
@@ -564,7 +631,7 @@ pub(crate) fn encode_image_bytes(
                         format!("JPEG encoder quality configuration failed: {e}"),
                     )
                 })?;
-            let pitch = (width as usize).checked_mul(3).ok_or_else(|| {
+            let pitch = (width as usize).checked_mul(ch).ok_or_else(|| {
                 Error::execution(ExecutionError::Completion, "JPEG pitch overflow")
             })?;
             let tj_image = turbojpeg::Image {
@@ -572,7 +639,11 @@ pub(crate) fn encode_image_bytes(
                 width: width as usize,
                 pitch,
                 height: height as usize,
-                format: turbojpeg::PixelFormat::RGB,
+                format: if channels == 4 {
+                    turbojpeg::PixelFormat::RGBX
+                } else {
+                    turbojpeg::PixelFormat::RGB
+                },
             };
             compressor.compress_to_vec(tj_image).map_err(|e| {
                 Error::execution(
@@ -584,7 +655,16 @@ pub(crate) fn encode_image_bytes(
         OutputFormat::Webp => {
             let mut out = Vec::new();
             image_webp::WebPEncoder::new(&mut out)
-                .encode(bytes, width, height, image_webp::ColorType::Rgb8)
+                .encode(
+                    bytes,
+                    width,
+                    height,
+                    if channels == 4 {
+                        image_webp::ColorType::Rgba8
+                    } else {
+                        image_webp::ColorType::Rgb8
+                    },
+                )
                 .map_err(|e| {
                     Error::execution(
                         ExecutionError::Completion,
@@ -601,8 +681,51 @@ fn encode_image_b64(
     format: OutputFormat,
     compression: u8,
 ) -> Result<String> {
-    let bytes = encode_image_bytes(image.width, image.height, &image.bytes, format, compression)?;
+    let bytes = encode_image_bytes(
+        image.width,
+        image.height,
+        image.channels,
+        &image.bytes,
+        format,
+        compression,
+    )?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+async fn read_request_body(
+    body: axum::body::Body,
+    limit: usize,
+) -> std::result::Result<axum::body::Bytes, (StatusCode, String)> {
+    match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(err)) => {
+            let mut too_large = err.to_string().contains("length limit exceeded");
+            let mut source = std::error::Error::source(&err);
+            while !too_large
+                && let Some(cause) = source
+            {
+                if cause.to_string().contains("length limit exceeded") {
+                    too_large = true;
+                }
+                source = cause.source();
+            }
+            if too_large {
+                Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds limit".into(),
+                ))
+            } else {
+                Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("failed to read request body: {err}"),
+                ))
+            }
+        }
+        Err(_) => Err((
+            StatusCode::REQUEST_TIMEOUT,
+            "request body read timed out".into(),
+        )),
+    }
 }
 
 fn with_request_id(mut response: Response, id: &str) -> Response {
@@ -626,6 +749,8 @@ pub(super) async fn generate(
     Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
+    state.runtime.metrics().http_requests[super::metrics::Metrics::HTTP_REQUEST_IMAGES_GENERATIONS]
+        .fetch_add(1, Ordering::Relaxed);
     let id = format!(
         "img-{:016x}-{}",
         state.run,
@@ -641,17 +766,10 @@ pub(super) async fn generate(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let bytes = match axum::body::to_bytes(request.into_body(), state.max_body_bytes).await {
+    let bytes = match read_request_body(request.into_body(), state.max_body_bytes).await {
         Ok(bytes) => bytes,
-        Err(_) => {
-            return with_request_id(
-                http::error(
-                    Protocol::Chat,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body exceeds limit",
-                ),
-                &id,
-            );
+        Err((status, message)) => {
+            return with_request_id(http::error(Protocol::Chat, status, message), &id);
         }
     };
     let body = match http::decode_body(&bytes, &encoding, state.max_body_bytes) {
@@ -741,6 +859,18 @@ pub(super) async fn generate(
             Error::admission(
                 AdmissionError::Invalid,
                 "prompt token exceeds model input vocabulary",
+            ),
+        );
+    }
+    let rejected_tokens = &state.runtime.config().contract.frontend.rejected_tokens;
+    if prompt_tokens.iter().any(|t| rejected_tokens.contains(t)) {
+        return rejection(
+            &state,
+            &id,
+            "prepare",
+            Error::admission(
+                AdmissionError::Invalid,
+                "prompt contains an input token outside the prepared frontend contract",
             ),
         );
     }
@@ -1007,6 +1137,7 @@ async fn parse_multipart_edit_payload(
     parts: axum::http::request::Parts,
     bytes: axum::body::Bytes,
     max_encoded_bytes: usize,
+    contract: &PreparedContract,
 ) -> Result<(Value, Vec<RawImagePayload>)> {
     let request = Request::from_parts(parts, axum::body::Body::from(bytes));
     let mut multipart = Multipart::from_request(request, &()).await.map_err(|error| {
@@ -1124,7 +1255,41 @@ async fn parse_multipart_edit_payload(
                     fields.insert("stream".into(), Value::Bool(flag));
                 }
             }
-            "guidance_scale" | "true_cfg_scale" => {
+            "core_parameters" => {
+                let text = field.text().await.map_err(|error| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!("invalid UTF-8 in field 'core_parameters': {error}"),
+                    )
+                })?;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let parsed: Value = serde_json::from_str(trimmed).map_err(|_| {
+                        Error::admission(
+                            AdmissionError::Invalid,
+                            "core_parameters must be a JSON object",
+                        )
+                    })?;
+                    fields.insert("core_parameters".into(), parsed);
+                }
+            }
+            other if UNSUPPORTED_STANDARD_IMAGE_FIELDS.contains(&other) => {
+                let text = field.text().await.map_err(|error| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!("invalid UTF-8 in field '{name}': {error}"),
+                    )
+                })?;
+                if !text.trim().is_empty() {
+                    return Err(Error::admission(
+                        AdmissionError::Feature,
+                        format!("{name} is not supported"),
+                    ));
+                }
+            }
+            other if matches!(other, "guidance_scale" | "true_cfg_scale")
+                || contract.core_parameter(other).is_some() =>
+            {
                 let text = field.text().await.map_err(|error| {
                     Error::admission(
                         AdmissionError::Invalid,
@@ -1146,24 +1311,6 @@ async fn parse_multipart_edit_payload(
                     fields.insert(name, Value::Number(parsed));
                 }
             }
-            "core_parameters" => {
-                let text = field.text().await.map_err(|error| {
-                    Error::admission(
-                        AdmissionError::Invalid,
-                        format!("invalid UTF-8 in field 'core_parameters': {error}"),
-                    )
-                })?;
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    let parsed: Value = serde_json::from_str(trimmed).map_err(|_| {
-                        Error::admission(
-                            AdmissionError::Invalid,
-                            "core_parameters must be a JSON object",
-                        )
-                    })?;
-                    fields.insert("core_parameters".into(), parsed);
-                }
-            }
             _ => {}
         }
     }
@@ -1176,38 +1323,69 @@ async fn parse_multipart_edit_payload(
     Ok((Value::Object(fields), payloads))
 }
 
+fn scaled_preserving_aspect(width: usize, height: usize, scale: f64) -> (usize, usize) {
+    let min_side = width.min(height).max(1) as f64;
+    let clamped_scale = scale.clamp(1.0 / min_side, 1.0);
+    let mut cw = ((width as f64) * clamped_scale).floor().max(1.0) as usize;
+    let mut ch = ((height as f64) * clamped_scale).floor().max(1.0) as usize;
+    cw = cw.min(width);
+    ch = ch.min(height);
+    // Keep integer rounding within the frontend's 200:1 aspect-ratio limit so bisection
+    // never trips an aspect-ratio rejection on valid extreme-aspect images.
+    if cw > ch.saturating_mul(200) {
+        cw = ch.saturating_mul(200).min(width);
+    } else if ch > cw.saturating_mul(200) {
+        ch = cw.saturating_mul(200).min(height);
+    }
+    (cw, ch)
+}
+
 fn fit_single_image_patches(
     processor: &ImageProcessor,
     width: usize,
     height: usize,
     max_patch_cap: usize,
 ) -> Result<(usize, usize)> {
+    if width == 0 || height == 0 {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            "input image dimensions must be positive",
+        ));
+    }
+    if width.max(height) as f64 / width.min(height) as f64 > 200.0 {
+        return processor
+            .geometry(width, height)
+            .map(|_| (width, height))
+            .map_err(|error| error.admission_context(AdmissionError::Image));
+    }
     if let Ok(geom) = processor.geometry(width, height)
         && geom.patches <= max_patch_cap
     {
         return Ok((width, height));
     }
-    let scale_dims = |s: f64| -> (usize, usize) {
-        let w = ((width as f64) * s).floor().max(1.0) as usize;
-        let h = ((height as f64) * s).floor().max(1.0) as usize;
-        (w.min(width), h.min(height))
-    };
+    let min_scale = 1.0 / (width.min(height) as f64);
     let mut best: Option<(usize, usize)> = None;
-    let (min_w, min_h) = scale_dims(0.0);
-    if let Ok(geom) = processor.geometry(min_w, min_h)
-        && geom.patches <= max_patch_cap
-    {
-        best = Some((min_w, min_h));
-    }
-    let mut lo = 0.0f64;
-    let mut hi = 1.0f64;
-    for _ in 0..28 {
-        let mid = 0.5 * (lo + hi);
-        let (cw, ch) = scale_dims(mid);
+    let mut record_if_fits = |cw: usize, ch: usize| -> bool {
         if let Ok(geom) = processor.geometry(cw, ch)
             && geom.patches <= max_patch_cap
         {
-            best = Some((cw, ch));
+            if best.is_none_or(|(bw, bh)| {
+                (cw as u128) * (ch as u128) > (bw as u128) * (bh as u128)
+            }) {
+                best = Some((cw, ch));
+            }
+            return true;
+        }
+        false
+    };
+    let (min_w, min_h) = scaled_preserving_aspect(width, height, min_scale);
+    record_if_fits(min_w, min_h);
+    let mut lo = min_scale;
+    let mut hi = 1.0f64;
+    for _ in 0..32 {
+        let mid = 0.5 * (lo + hi);
+        let (cw, ch) = scaled_preserving_aspect(width, height, mid);
+        if record_if_fits(cw, ch) {
             lo = mid;
         } else {
             hi = mid;
@@ -1261,24 +1439,25 @@ fn fit_images_to_diffusion_budget(
     let final_dims = if total_tokens(&target_dims).is_some_and(|t| t <= available_image_tokens) {
         target_dims
     } else {
+        let min_scale = target_dims
+            .iter()
+            .map(|&(w, h)| 1.0 / (w.min(h).max(1) as f64))
+            .fold(0.0f64, f64::max)
+            .min(1.0);
         let scale_all = |s: f64| -> Vec<(usize, usize)> {
             target_dims
                 .iter()
-                .map(|&(w, h)| {
-                    let cw = ((w as f64) * s).floor().max(1.0) as usize;
-                    let ch = ((h as f64) * s).floor().max(1.0) as usize;
-                    (cw.min(w), ch.min(h))
-                })
+                .map(|&(w, h)| scaled_preserving_aspect(w, h, s))
                 .collect()
         };
         let mut best: Option<Vec<(usize, usize)>> = None;
-        let min_dims = scale_all(0.0);
+        let min_dims = scale_all(min_scale);
         if total_tokens(&min_dims).is_some_and(|t| t <= available_image_tokens) {
             best = Some(min_dims);
         }
-        let mut lo = 0.0f64;
+        let mut lo = min_scale;
         let mut hi = 1.0f64;
-        for _ in 0..28 {
+        for _ in 0..32 {
             let mid = 0.5 * (lo + hi);
             let cand = scale_all(mid);
             if total_tokens(&cand).is_some_and(|t| t <= available_image_tokens) {
@@ -1352,6 +1531,8 @@ pub(super) async fn edit(
     Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
+    state.runtime.metrics().http_requests[super::metrics::Metrics::HTTP_REQUEST_IMAGES_EDITS]
+        .fetch_add(1, Ordering::Relaxed);
     let id = format!(
         "img-{:016x}-{}",
         state.run,
@@ -1391,21 +1572,15 @@ pub(super) async fn edit(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let bytes = match axum::body::to_bytes(body, state.max_body_bytes).await {
+    let bytes = match read_request_body(body, state.max_body_bytes).await {
         Ok(bytes) => bytes,
-        Err(_) => {
-            return with_request_id(
-                http::error(
-                    Protocol::Chat,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body exceeds limit",
-                ),
-                &id,
-            );
+        Err((status, message)) => {
+            return with_request_id(http::error(Protocol::Chat, status, message), &id);
         }
     };
 
     let max_encoded_bytes = processor.max_encoded_bytes();
+    let contract = &state.runtime.config().contract;
     let (body_value, raw_images) = if is_multipart {
         if !matches!(encoding.as_str(), "" | "identity") {
             return with_request_id(
@@ -1417,7 +1592,7 @@ pub(super) async fn edit(
                 &id,
             );
         }
-        match parse_multipart_edit_payload(parts, bytes, max_encoded_bytes).await {
+        match parse_multipart_edit_payload(parts, bytes, max_encoded_bytes, contract).await {
             Ok(parsed) => parsed,
             Err(failure) => return rejection(&state, &id, "decode", failure),
         }
@@ -1764,10 +1939,21 @@ async fn json_response(
         }
     }
 
-    let data: Vec<Value> = encoded
-        .into_iter()
-        .map(|b64| json!({ "b64_json": b64.unwrap_or_default() }))
-        .collect();
+    let mut data = Vec::with_capacity(encoded.len());
+    for item in encoded {
+        let Some(b64) = item else {
+            return rejection(
+                state,
+                &id,
+                "encode",
+                Error::execution(
+                    ExecutionError::Worker,
+                    "diffusion image completed without encoded payload",
+                ),
+            );
+        };
+        data.push(json!({ "b64_json": b64 }));
+    }
     let body = json!({
         "created": unix_timestamp_secs(),
         "data": data,
@@ -2061,7 +2247,6 @@ mod tests {
             capabilities,
             frontend,
             images: None,
-            grammar: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
             max_body_bytes: 1024 * 1024,
@@ -3136,6 +3321,7 @@ mod tests {
         diff_slots: Vec<Option<(u64, u64)>>,
         recorded: Arc<Mutex<Vec<OmniRecordedStep>>>,
         rgb_generator: Arc<dyn Fn(u32, u32, u64) -> Vec<u8> + Send + Sync>,
+        hold_gates: std::collections::HashMap<GraphKind, Arc<std::sync::atomic::AtomicBool>>,
     }
 
     impl MockOmniExecutor {
@@ -3153,6 +3339,7 @@ mod tests {
                 diff_slots: vec![None; cap],
                 recorded,
                 rgb_generator,
+                hold_gates: std::collections::HashMap::new(),
             }
         }
     }
@@ -3512,6 +3699,16 @@ mod tests {
         }
 
         fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+            if let Some((_, graph_index, _, _, _, _)) = self.in_flight.front() {
+                let kind = self.manifest.graphs[*graph_index].kind;
+                if self
+                    .hold_gates
+                    .get(&kind)
+                    .is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return Ok(None);
+                }
+            }
             let Some((fence, graph_index, records, outputs, dur_ns, _)) =
                 self.in_flight.pop_front()
             else {
@@ -3742,11 +3939,13 @@ mod tests {
         let state = Arc::new(HttpState {
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
-            runtime: ServingRuntime::Text(runtime.clone()),
+            runtime: ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar,
+            },
             capabilities,
             frontend,
             images: None,
-            grammar: Some(grammar),
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
             max_body_bytes: 1024 * 1024,
@@ -4269,11 +4468,13 @@ mod tests {
         let state = Arc::new(HttpState {
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
-            runtime: ServingRuntime::Text(runtime.clone()),
+            runtime: ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar,
+            },
             capabilities,
             frontend,
             images: Some(image_processor),
-            grammar: Some(grammar),
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
             max_body_bytes: 1024 * 1024,
@@ -4376,7 +4577,8 @@ mod tests {
         );
 
         // 2. Run a VLM chat request (with PNG image) and a CFG diffusion request concurrently.
-        let png_input = encode_image_bytes(32, 32, &pattern_rgb(32, 32, 5), OutputFormat::Png, 90)
+        let png_input =
+            encode_image_bytes(32, 32, 3, &pattern_rgb(32, 32, 5), OutputFormat::Png, 90)
             .unwrap();
         let data_url = format!(
             "data:image/png;base64,{}",
@@ -4941,11 +5143,13 @@ mod tests {
         let state = Arc::new(HttpState {
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
-            runtime: ServingRuntime::Text(runtime.clone()),
+            runtime: ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar,
+            },
             capabilities,
             frontend,
             images: Some(image_processor),
-            grammar: Some(grammar),
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
             max_body_bytes: 4 * 1024 * 1024,
@@ -4988,7 +5192,7 @@ mod tests {
 
         // 2. Mask rejection in both multipart/form-data and application/json.
         let small_png =
-            encode_image_bytes(64, 32, &pattern_rgb(64, 32, 3), OutputFormat::Png, 90).unwrap();
+            encode_image_bytes(64, 32, 3, &pattern_rgb(64, 32, 3), OutputFormat::Png, 90).unwrap();
         let small_b64 = base64::engine::general_purpose::STANDARD.encode(&small_png);
         let (mask_mp_status, _, mask_mp_bytes) = send_multipart(
             addr,
@@ -5140,7 +5344,7 @@ mod tests {
         // preserving aspect ratio (snapping to 32x16) and completes cleanly.
         recorded.lock().unwrap().clear();
         let big_png =
-            encode_image_bytes(512, 256, &pattern_rgb(512, 256, 9), OutputFormat::Png, 90)
+            encode_image_bytes(512, 256, 3, &pattern_rgb(512, 256, 9), OutputFormat::Png, 90)
                 .unwrap();
         let big_b64 = base64::engine::general_purpose::STANDARD.encode(&big_png);
         let (big_status, _, big_bytes) = send_json(
@@ -5375,7 +5579,6 @@ mod tests {
             capabilities,
             frontend,
             images: Some(image_processor),
-            grammar: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
             max_body_bytes: 4 * 1024 * 1024,
@@ -5431,7 +5634,7 @@ mod tests {
 
         // 2. Multipart POST /v1/images/edits snaps 64x32 -> 32x16 and runs Vision -> Encode -> Denoise -> Decode.
         let landscape_png =
-            encode_image_bytes(64, 32, &pattern_rgb(64, 32, 3), OutputFormat::Png, 90).unwrap();
+            encode_image_bytes(64, 32, 3, &pattern_rgb(64, 32, 3), OutputFormat::Png, 90).unwrap();
         let landscape_b64 = base64::engine::general_purpose::STANDARD.encode(&landscape_png);
         recorded.lock().unwrap().clear();
         let (mp_status, _, mp_bytes) = send_multipart(
@@ -5599,6 +5802,782 @@ mod tests {
                 .collect();
             assert!(vis_idx.iter().all(|&v| v == -1));
         }
+
+        // 6. Multipart edit rejects unsupported OpenAI fields and /metrics counts images_edits.
+        let (unsup_status, _, unsup_bytes) = send_multipart(
+            addr,
+            "/v1/images/edits",
+            "bound-diff-only-unsup",
+            &[
+                ("image", Some(("in.png", "image/png")), &landscape_png),
+                ("prompt", None, b"watercolor"),
+                ("quality", None, b"high"),
+            ],
+        )
+        .await;
+        assert_eq!(unsup_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&unsup_bytes).unwrap()["error"]["code"],
+            "unsupported_feature"
+        );
+        let (metrics_status, _, metrics_bytes) = send_json(addr, "GET", "/metrics", None).await;
+        assert_eq!(metrics_status, StatusCode::OK);
+        let metrics_text = String::from_utf8(metrics_bytes).unwrap();
+        assert!(
+            metrics_text.contains("flare_http_requests_total{api=\"images_edits\"} ")
+                && !metrics_text.contains("flare_http_requests_total{api=\"images_edits\"} 0\n"),
+            "images_edits counter must be non-zero:\n{metrics_text}"
+        );
+
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    fn pattern_rgba(w: u32, h: u32, seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        let bias = (seed & 0xff) as u8;
+        for y in 0..h {
+            for x in 0..w {
+                out.push(((x * 13) as u8).wrapping_add(bias));
+                out.push(((y * 17) as u8).wrapping_add(bias.wrapping_mul(3)));
+                out.push((((x ^ y) * 7) as u8).wrapping_add(bias.wrapping_mul(5)));
+                out.push(match (x + y) % 3 {
+                    0 => 0,
+                    1 => 128,
+                    _ => 255,
+                });
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn rgba8_round_trips_png_webp_and_jpeg_over_http() {
+        let (mut manifest, mut config) = test_diffusion_manifest_and_config(Vec::new());
+        let rgba_buf = manifest
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "rgb_16x16")
+            .unwrap();
+        rgba_buf.address = 0x9000_0000;
+        rgba_buf.shape = vec![1, 16, 16, 4];
+        rgba_buf.strides = vec![16 * 16 * 4, 16 * 4, 4, 1];
+        rgba_buf.nbytes = 16 * 16 * 4;
+        config
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == "decode_16x16")
+            .unwrap()
+            .outputs[0]
+            .kind = crate::model::contract::OutputKind::ImageRgbaU8;
+
+        let exec_manifest = manifest.clone();
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                64,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    Ok(MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(pattern_rgba),
+                    ))
+                },
+            )
+            .unwrap(),
+        );
+        let frontend = Arc::new(raw_text_frontend());
+        let response_model = runtime.config().model_id.clone();
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(Semaphore::new(2)),
+            ingress_slots: Arc::new(Semaphore::new(8)),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: crate::server::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: std::time::Instant::now(),
+            generated: Default::default(),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            shutdown_tx: watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        });
+        let app = router(state, &[], 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let expected = pattern_rgba(16, 16, 42);
+
+        // PNG preserves RGBA8 alpha channel losslessly.
+        let (status, _, bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "alpha",
+                "size": "16x16",
+                "output_format": "png",
+                "seed": 42,
+                "num_inference_steps": 2
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let raw_png = base64::engine::general_purpose::STANDARD
+            .decode(body["data"][0]["b64_json"].as_str().unwrap())
+            .unwrap();
+        let mut reader = png::Decoder::new(Cursor::new(raw_png)).read_info().unwrap();
+        let mut decoded_png = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut decoded_png).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!(&decoded_png[..info.buffer_size()], expected.as_slice());
+
+        // WebP preserves RGBA8 alpha channel losslessly.
+        let (status, _, bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "alpha",
+                "size": "16x16",
+                "output_format": "webp",
+                "seed": 42,
+                "num_inference_steps": 2
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let raw_webp = base64::engine::general_purpose::STANDARD
+            .decode(body["data"][0]["b64_json"].as_str().unwrap())
+            .unwrap();
+        let mut decoder = image_webp::WebPDecoder::new(Cursor::new(raw_webp)).unwrap();
+        assert!(decoder.has_alpha());
+        let mut decoded_webp = vec![0u8; decoder.output_buffer_size().unwrap()];
+        decoder.read_image(&mut decoded_webp).unwrap();
+        assert_eq!(decoded_webp, expected);
+
+        // JPEG drops alpha via RGBX and encodes valid RGB output.
+        let (status, _, bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "alpha",
+                "size": "16x16",
+                "output_format": "jpeg",
+                "output_compression": 95,
+                "seed": 42,
+                "num_inference_steps": 2
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let raw_jpg = base64::engine::general_purpose::STANDARD
+            .decode(body["data"][0]["b64_json"].as_str().unwrap())
+            .unwrap();
+        let mut decompressor = turbojpeg::Decompressor::new().unwrap();
+        let header = decompressor.read_header(&raw_jpg).unwrap();
+        assert_eq!((header.width, header.height), (16, 16));
+        let mut decoded_jpg = turbojpeg::Image {
+            pixels: vec![0u8; header.width * header.height * 3],
+            width: header.width,
+            pitch: header.width * 3,
+            height: header.height,
+            format: turbojpeg::PixelFormat::RGB,
+        };
+        decompressor
+            .decompress(&raw_jpg, decoded_jpg.as_deref_mut())
+            .unwrap();
+        let expected_rgb: Vec<u8> = expected
+            .chunks_exact(4)
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect();
+        let max_diff = decoded_jpg
+            .pixels
+            .iter()
+            .zip(&expected_rgb)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap();
+        assert!(max_diff < 25, "RGBA->JPEG RGB error {max_diff} too large");
+
+        serving.abort();
+        runtime.close();
+    }
+
+    #[tokio::test]
+    async fn images_api_rejects_unsupported_fields_accepts_custom_core_params_records_metrics_and_rejects_pure_diffusion_cache_reset()
+    {
+        let params = vec![CoreParameter {
+            name: "cfg_scale".into(),
+            default_value: 3.5,
+            range: Some(CoreParameterRange {
+                min: 0.0,
+                max: 20.0,
+            }),
+        }];
+        let (manifest, mut config) = test_diffusion_manifest_and_config(params);
+        // Reject character '!' (token id 33 in raw_text_frontend) via FrontendContract::rejected_tokens.
+        config.contract.frontend.rejected_tokens = vec![b'!' as u32];
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_exec = recorded.clone();
+        let exec_manifest = manifest.clone();
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                64,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec =
+                        MockDiffusionExecutor::new(exec_manifest, Arc::new(pattern_rgb));
+                    exec.recorded = recorded_exec;
+                    Ok(exec)
+                },
+            )
+            .unwrap(),
+        );
+        let frontend = Arc::new(raw_text_frontend());
+        let response_model = runtime.config().model_id.clone();
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(Semaphore::new(2)),
+            ingress_slots: Arc::new(Semaphore::new(8)),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: crate::server::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: std::time::Instant::now(),
+            generated: Default::default(),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            shutdown_tx: watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        });
+        let app = router(state, &[], 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. All unsupported standard OpenAI Images fields must fail closed with unsupported_feature.
+        for (field, val) in [
+            ("quality", json!("high")),
+            ("style", json!("vivid")),
+            ("background", json!("transparent")),
+            ("moderation", json!("low")),
+            ("partial_images", json!(2)),
+            ("input_fidelity", json!("high")),
+        ] {
+            let mut body = json!({ "prompt": "cat" });
+            body[field] = val;
+            let (status, _, bytes) = send_json(addr, "POST", "/v1/images/generations", Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "field={field}");
+            let err: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err["error"]["code"], "unsupported_feature", "field={field}");
+        }
+
+        // 2. Subnormal FP32 underflow (nonzero f64 narrowing to 0.0f32) must be rejected.
+        let (status, _, bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({ "prompt": "cat", "cfg_scale": 1e-50 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err["error"]["code"], "invalid_request");
+
+        // 3. FrontendContract::rejected_tokens must reject prompts containing banned token '!'.
+        let (status, _, bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({ "prompt": "hello!" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("outside the prepared frontend contract"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Custom declared core_parameter (`cfg_scale`) accepted as a top-level field.
+        let (status, _, bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "cat",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "cfg_scale": 7.25
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+        {
+            let steps = recorded.lock().unwrap();
+            let denoise = steps
+                .iter()
+                .find(|s| s.kind == GraphKind::DiffusionDenoise)
+                .expect("expected DiffusionDenoise");
+            assert_eq!(
+                f32::from_le_bytes(denoise.uploads["cfg_scale"][0..4].try_into().unwrap()),
+                7.25
+            );
+        }
+
+        // 5. Pure-diffusion POST /v1/cache/reset and POST /v1/sleep fail closed with 400.
+        let (reset_status, _, reset_bytes) =
+            send_json(addr, "POST", "/v1/cache/reset", None).await;
+        assert_eq!(reset_status, StatusCode::BAD_REQUEST);
+        let reset_err: Value = serde_json::from_slice(&reset_bytes).unwrap();
+        assert!(
+            reset_err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("prefix cache reset is not supported"),
+            "unexpected cache reset error: {reset_err}"
+        );
+        let (sleep_status, _, sleep_bytes) =
+            send_json(addr, "POST", "/v1/sleep", Some(json!({ "level": 1 }))).await;
+        assert_eq!(sleep_status, StatusCode::BAD_REQUEST);
+        let sleep_err: Value = serde_json::from_slice(&sleep_bytes).unwrap();
+        assert!(
+            sleep_err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("VMM GPU sleep is not configured"),
+            "unexpected sleep error: {sleep_err}"
+        );
+
+        // 6. Prometheus /metrics reports images_generations requests and diffusion_* graph launches.
+        let (metrics_status, _, metrics_bytes) = send_json(addr, "GET", "/metrics", None).await;
+        assert_eq!(metrics_status, StatusCode::OK);
+        let metrics_text = String::from_utf8(metrics_bytes).unwrap();
+        assert!(
+            metrics_text.contains("flare_http_requests_total{api=\"images_generations\"} "),
+            "missing images_generations counter:\n{metrics_text}"
+        );
+        assert!(
+            !metrics_text.contains("flare_http_requests_total{api=\"images_generations\"} 0\n"),
+            "images_generations counter must be non-zero:\n{metrics_text}"
+        );
+        for kind in ["diffusion_encode", "diffusion_denoise", "diffusion_decode"] {
+            assert!(
+                metrics_text.contains(&format!("flare_graph_launches_total{{kind=\"{kind}\"}} ")),
+                "missing launch counter for {kind}:\n{metrics_text}"
+            );
+            assert!(
+                !metrics_text.contains(&format!("flare_graph_launches_total{{kind=\"{kind}\"}} 0\n")),
+                "launch counter for {kind} must be non-zero:\n{metrics_text}"
+            );
+        }
+
+        serving.abort();
+        runtime.close();
+    }
+
+    #[test]
+    fn extreme_aspect_ratio_image_downscales_within_200_limit() {
+        use crate::frontend::images::{
+            ImageLimits, ImageProcessor, ImageSettings, QwenImageSettings,
+        };
+        let vision = crate::model::VisionCapabilities {
+            feature_slots: 1,
+            features_per_request: 16,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![64],
+        };
+        let processor = ImageProcessor::load(
+            ImageSettings::Qwen(QwenImageSettings {
+                min_pixels: 1024,
+                max_pixels: 16_777_216,
+                position_side: 48,
+                image_token_id: 200,
+                video_token_id: 201,
+            }),
+            ImageLimits::for_vision(&vision, 1024).unwrap(),
+        )
+        .unwrap();
+
+        // 1990x10 has exact aspect ratio 199:1 (<= 200:1) and exceeds the 64-patch budget.
+        let (fw, fh) = fit_single_image_patches(&processor, 1990, 10, 64)
+            .expect("199:1 image must downscale cleanly without hitting false >200 aspect rejection");
+        let geom = processor.geometry(fw, fh).unwrap();
+        assert!(geom.patches <= 64);
+        assert!(fw.max(fh) <= fw.min(fh) * 200);
+
+        // 2010x10 exceeds the 200:1 aspect ratio limit and must still be rejected.
+        assert!(fit_single_image_patches(&processor, 2010, 10, 64).is_err());
+    }
+
+    #[test]
+    fn omni_startup_fails_closed_on_unsupported_diffusion_binding_before_readiness() {
+        use crate::model::contract::{InputIndexing, ValueBinding, ValueSource};
+        use crate::scheduler::PolicyConfig;
+        use crate::server::ModelRuntime;
+
+        let (mut manifest, mut config) = omni_manifest_and_config(2);
+        let encode_graph = config
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind == crate::model::contract::GraphOperation::DiffusionEncode)
+            .unwrap();
+        let buf_name = "unsupported_image_tensor".to_owned();
+        let nbytes = 3 * 16 * 16 * 4;
+        let host_offset = manifest.input_frame_bytes;
+        manifest.input_frame_bytes += nbytes;
+        manifest.buffers.push(crate::execution::BufferDescriptor {
+            name: buf_name.clone(),
+            address: 0x9000_0000,
+            nbytes,
+            dtype: crate::execution::Dtype::Float32,
+            shape: vec![1, 3, 16, 16],
+            strides: vec![3 * 16 * 16, 16 * 16, 16, 1],
+        });
+        manifest
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind == GraphKind::DiffusionEncode)
+            .unwrap()
+            .input_bindings
+            .push(crate::execution::InputBinding {
+                buffer_name: buf_name.clone(),
+                host_offset,
+                nbytes,
+            });
+        encode_graph.inputs.push(ValueBinding {
+            buffer: buf_name,
+            source: ValueSource::ImageTensor,
+            indexing: InputIndexing::SubmissionRow,
+            value_offset: 0,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+
+        let frontend = Arc::new(omni_jinja_frontend());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let result = ModelRuntime::start_with_executor(
+            manifest,
+            config,
+            8,
+            32,
+            frontend,
+            PolicyConfig::default(),
+            DiffusionPolicyConfig::default(),
+            move |exec_manifest| {
+                Ok(MockOmniExecutor::new(
+                    exec_manifest,
+                    recorded,
+                    Arc::new(pattern_rgb),
+                ))
+            },
+        );
+        let err = match result {
+            Ok(_) => panic!("omni startup must fail closed before readiness on ValueSource::ImageTensor"),
+            Err(err) => err,
+        };
+        assert!(err.drained);
+        assert!(
+            err.message.to_string().contains("ImageTensor"),
+            "unexpected startup error: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn omni_sleep_drains_concurrent_text_and_diffusion_then_resumes_after_wake() {
+        use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+        use crate::scheduler::PolicyConfig;
+        use crate::server::ModelRuntime;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MockOmniSleep {
+            status: Mutex<SleepStatus>,
+        }
+        impl SleepController for MockOmniSleep {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                let mut status = self.status.lock().unwrap();
+                status.is_sleeping = true;
+                status.level = Some(level.as_u8());
+                status.reclaimed_bytes = 1 << 30;
+                status.kept_mapped_bytes = 1 << 20;
+                status.host_backup_bytes = 1 << 30;
+                Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: status.reclaimed_bytes,
+                    kept_mapped_bytes: status.kept_mapped_bytes,
+                    host_backup_bytes: status.host_backup_bytes,
+                })
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                let mut status = self.status.lock().unwrap();
+                *status = SleepStatus::default();
+                Ok(WakeOutcome {
+                    restored_bytes: 1 << 30,
+                })
+            }
+            fn status(&self) -> SleepStatus {
+                *self.status.lock().unwrap()
+            }
+        }
+
+        let (manifest, config) = omni_manifest_and_config(2);
+        let frontend = Arc::new(omni_jinja_frontend());
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap(),
+        );
+        let grammar = Arc::new(
+            crate::grammar::GrammarCompiler::new(
+                frontend.tokenizer(),
+                config.contract.vocabulary,
+                &config.eos_token_ids,
+                &[],
+            )
+            .unwrap(),
+        );
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_exec = recorded.clone();
+        let denoise_gate = Arc::new(AtomicBool::new(false));
+        let denoise_gate_exec = denoise_gate.clone();
+
+        let runtime = Arc::new(
+            ModelRuntime::start_with_executor(
+                manifest,
+                config,
+                16,
+                64,
+                frontend.clone(),
+                PolicyConfig::default(),
+                DiffusionPolicyConfig::default(),
+                move |exec_manifest| {
+                    let mut exec = MockOmniExecutor::new(
+                        exec_manifest,
+                        recorded_exec,
+                        Arc::new(pattern_rgb),
+                    );
+                    exec.hold_gates
+                        .insert(GraphKind::DiffusionDenoise, denoise_gate_exec);
+                    Ok(exec)
+                },
+            )
+            .unwrap(),
+        );
+        runtime.attach_sleep_controller(Arc::new(MockOmniSleep {
+            status: Mutex::new(SleepStatus::default()),
+        }));
+
+        let response_model = runtime.config().model_id.clone();
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar,
+            },
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(Semaphore::new(2)),
+            ingress_slots: Arc::new(Semaphore::new(8)),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: crate::server::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: std::time::Instant::now(),
+            generated: Default::default(),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            shutdown_tx: watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        });
+        let app = router(state, &[], 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Launch concurrent text chat + diffusion image generation while DiffusionDenoise is held.
+        let chat_task = tokio::spawn(send_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(json!({
+                "model": "omni-test-core",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 3,
+                "stream": false
+            })),
+        ));
+        let img_task = tokio::spawn(send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "model": "omni-test-core",
+                "prompt": "sun",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "seed": 31
+            })),
+        ));
+
+        // Wait until DiffusionDenoise is actually in flight so sleep must drain active diffusion work.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.kind == GraphKind::DiffusionDenoise)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for DiffusionDenoise before sleep"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // Initiate sleep concurrently, then release the denoise gate so both requests drain cleanly.
+        let sleep_task = tokio::spawn(send_json(
+            addr,
+            "POST",
+            "/v1/sleep",
+            Some(json!({ "level": 1 })),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        denoise_gate.store(true, Ordering::Release);
+
+        let (chat_res, img_res, sleep_res) = tokio::join!(chat_task, img_task, sleep_task);
+        let (chat_status, _, chat_bytes) = chat_res.unwrap();
+        assert_eq!(chat_status, StatusCode::OK, "{}", String::from_utf8_lossy(&chat_bytes));
+        let (img_status, _, img_bytes) = img_res.unwrap();
+        assert_eq!(img_status, StatusCode::OK, "{}", String::from_utf8_lossy(&img_bytes));
+        let (sleep_status, _, sleep_bytes) = sleep_res.unwrap();
+        assert_eq!(sleep_status, StatusCode::OK, "{}", String::from_utf8_lossy(&sleep_bytes));
+        assert!(runtime.sleep_status().is_sleeping);
+
+        // While sleeping, both chat and image generation must be rejected.
+        let (chat_sleep_status, _, _) = send_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(json!({
+                "model": "omni-test-core",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 2
+            })),
+        )
+        .await;
+        assert_eq!(chat_sleep_status, StatusCode::SERVICE_UNAVAILABLE);
+        let (img_sleep_status, _, _) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({ "prompt": "sun", "size": "16x16" })),
+        )
+        .await;
+        assert_eq!(img_sleep_status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Wake up and verify both chat and image generation work again.
+        let (wake_status, _, wake_bytes) = send_json(addr, "POST", "/v1/wake_up", None).await;
+        assert_eq!(wake_status, StatusCode::OK, "{}", String::from_utf8_lossy(&wake_bytes));
+        assert!(!runtime.sleep_status().is_sleeping);
+
+        let (chat_after_status, _, chat_after_bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(json!({
+                "model": "omni-test-core",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 3,
+                "stream": false
+            })),
+        )
+        .await;
+        assert_eq!(
+            chat_after_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&chat_after_bytes)
+        );
+        let (img_after_status, _, img_after_bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "model": "omni-test-core",
+                "prompt": "moon",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "seed": 32
+            })),
+        )
+        .await;
+        assert_eq!(
+            img_after_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&img_after_bytes)
+        );
 
         serving.abort();
         let shutdown = runtime.close();
