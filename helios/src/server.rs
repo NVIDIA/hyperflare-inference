@@ -41,8 +41,9 @@ pub use diffusion_runtime::{
 pub use metrics::Snapshot;
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
 pub use crate::execution::{
-    CacheResetReport, PersistentWorkerSnapshot, SleepController, SleepLevel, SleepOutcome,
-    SleepStatus, WakeOutcome, WorkerState,
+    CacheResetReport, DEFAULT_PROGRESSIVE_CHUNK_BYTES, PersistentWorkerSnapshot,
+    ProgressivePromotionStatus, PromotionStepOutcome, SleepController, SleepLevel, SleepOutcome,
+    SleepStatus, WakeMode, WakeOutcome, WorkerState,
 };
 
 /// Read-only JSON payload served by `GET /v1/worker`.
@@ -274,6 +275,13 @@ impl ServingRuntime {
         }
     }
 
+    fn progressive_promotion_status(&self) -> Option<ProgressivePromotionStatus> {
+        match self {
+            Self::Text { model, .. } => model.progressive_promotion_status(),
+            Self::Diffusion(_) => None,
+        }
+    }
+
     fn sleep_or_transitioning(&self) -> bool {
         match self {
             Self::Text { model, .. } => model.sleep_or_transitioning(),
@@ -281,9 +289,13 @@ impl ServingRuntime {
         }
     }
 
-    fn validate_sleep(&self, level: SleepLevel) -> Result<()> {
+    fn validate_sleep(
+        &self,
+        level: SleepLevel,
+        host_vmm_chunk_bytes: Option<usize>,
+    ) -> Result<()> {
         match self {
-            Self::Text { model, .. } => model.validate_sleep(level),
+            Self::Text { model, .. } => model.validate_sleep_with_backing(level, host_vmm_chunk_bytes),
             Self::Diffusion(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "VMM GPU sleep is not configured for this runtime",
@@ -291,9 +303,14 @@ impl ServingRuntime {
         }
     }
 
-    fn sleep(&self, level: SleepLevel, timeout: Duration) -> Result<SleepReport> {
+    fn sleep(
+        &self,
+        level: SleepLevel,
+        timeout: Duration,
+        host_vmm_chunk_bytes: Option<usize>,
+    ) -> Result<SleepReport> {
         match self {
-            Self::Text { model, .. } => model.sleep(level, timeout),
+            Self::Text { model, .. } => model.sleep_with_backing(level, timeout, host_vmm_chunk_bytes),
             Self::Diffusion(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "VMM GPU sleep is not configured for this runtime",
@@ -301,9 +318,9 @@ impl ServingRuntime {
         }
     }
 
-    fn wake_up(&self) -> Result<WakeReport> {
+    fn wake_up(&self, mode: WakeMode) -> Result<WakeReport> {
         match self {
-            Self::Text { model, .. } => model.wake_up(),
+            Self::Text { model, .. } => model.wake_up_with_mode(mode),
             Self::Diffusion(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "VMM GPU sleep is not configured for this runtime",
@@ -952,14 +969,32 @@ const MAX_SLEEP_TIMEOUT_SECS: u64 = 3600;
 struct SleepRequestBody {
     level: Option<u8>,
     timeout_seconds: Option<u64>,
+    backing: Option<String>,
+    chunk_bytes: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParsedSleepParams {
+    level: SleepLevel,
+    timeout: Duration,
+    host_vmm_chunk_bytes: Option<usize>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct WakeRequestBody {
+    mode: Option<String>,
+    upgrade_chunk_bytes: Option<usize>,
 }
 
 fn parse_sleep_params(
     query: Option<&str>,
     body: &[u8],
-) -> std::result::Result<(SleepLevel, Duration), String> {
+) -> std::result::Result<ParsedSleepParams, String> {
     let mut query_level: Option<u8> = None;
     let mut query_timeout: Option<u64> = None;
+    let mut query_backing: Option<String> = None;
+    let mut query_chunk_bytes: Option<usize> = None;
     if let Some(query) = query {
         for pair in query.split('&').filter(|s| !s.is_empty()) {
             let (key, val) = pair
@@ -977,6 +1012,15 @@ fn parse_sleep_params(
                         .parse::<u64>()
                         .map_err(|_| format!("invalid timeout_seconds {val:?}"))?;
                     query_timeout = Some(parsed);
+                }
+                "backing" => {
+                    query_backing = Some(val.to_owned());
+                }
+                "chunk_bytes" => {
+                    let parsed = val
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid chunk_bytes {val:?}"))?;
+                    query_chunk_bytes = Some(parsed);
                 }
                 other => return Err(format!("unknown query parameter {other:?}")),
             }
@@ -1001,6 +1045,20 @@ fn parse_sleep_params(
             "conflicting timeout_seconds between query ({q}) and body ({b})"
         ));
     }
+    if let (Some(q), Some(b)) = (query_backing.as_deref(), body_req.backing.as_deref())
+        && q != b
+    {
+        return Err(format!(
+            "conflicting backing between query ({q:?}) and body ({b:?})"
+        ));
+    }
+    if let (Some(q), Some(b)) = (query_chunk_bytes, body_req.chunk_bytes)
+        && q != b
+    {
+        return Err(format!(
+            "conflicting chunk_bytes between query ({q}) and body ({b})"
+        ));
+    }
     let raw_level = query_level.or(body_req.level).unwrap_or(1);
     let level = SleepLevel::from_u8(raw_level).map_err(|e| e.to_string())?;
     let timeout_secs = query_timeout
@@ -1011,7 +1069,109 @@ fn parse_sleep_params(
             "timeout_seconds must be between 1 and {MAX_SLEEP_TIMEOUT_SECS}"
         ));
     }
-    Ok((level, Duration::from_secs(timeout_secs)))
+    let backing = query_backing
+        .as_deref()
+        .or(body_req.backing.as_deref())
+        .unwrap_or("host_ram");
+    let raw_chunk_bytes = query_chunk_bytes.or(body_req.chunk_bytes);
+    let host_vmm_chunk_bytes = match backing {
+        "host_ram" => {
+            if raw_chunk_bytes.is_some() {
+                return Err("chunk_bytes is only valid when backing=host_vmm".to_owned());
+            }
+            None
+        }
+        "host_vmm" => {
+            let chunk_bytes = raw_chunk_bytes.unwrap_or(DEFAULT_PROGRESSIVE_CHUNK_BYTES);
+            crate::execution::validate_host_vmm_sleep_request(level, chunk_bytes)
+                .map_err(|err| err.to_string())?;
+            Some(chunk_bytes)
+        }
+        other => {
+            return Err(format!(
+                "invalid sleep backing {other:?}; expected \"host_ram\" or \"host_vmm\""
+            ));
+        }
+    };
+    Ok(ParsedSleepParams {
+        level,
+        timeout: Duration::from_secs(timeout_secs),
+        host_vmm_chunk_bytes,
+    })
+}
+
+fn parse_wake_params(
+    query: Option<&str>,
+    body: &[u8],
+) -> std::result::Result<WakeMode, String> {
+    let mut query_mode: Option<String> = None;
+    let mut query_upgrade_chunk_bytes: Option<usize> = None;
+    if let Some(query) = query {
+        for pair in query.split('&').filter(|s| !s.is_empty()) {
+            let (key, val) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("malformed query parameter {pair:?}"))?;
+            match key {
+                "mode" => {
+                    query_mode = Some(val.to_owned());
+                }
+                "upgrade_chunk_bytes" => {
+                    let parsed = val
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid upgrade_chunk_bytes {val:?}"))?;
+                    query_upgrade_chunk_bytes = Some(parsed);
+                }
+                other => return Err(format!("unknown query parameter {other:?}")),
+            }
+        }
+    }
+    let body_req: WakeRequestBody = if body.iter().all(u8::is_ascii_whitespace) {
+        WakeRequestBody::default()
+    } else {
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))?
+    };
+    if let (Some(q), Some(b)) = (query_mode.as_deref(), body_req.mode.as_deref())
+        && q != b
+    {
+        return Err(format!(
+            "conflicting wake mode between query ({q:?}) and body ({b:?})"
+        ));
+    }
+    if let (Some(q), Some(b)) = (query_upgrade_chunk_bytes, body_req.upgrade_chunk_bytes)
+        && q != b
+    {
+        return Err(format!(
+            "conflicting upgrade_chunk_bytes between query ({q}) and body ({b})"
+        ));
+    }
+    let mode = query_mode
+        .as_deref()
+        .or(body_req.mode.as_deref())
+        .unwrap_or("blocking");
+    let raw_upgrade_chunk_bytes = query_upgrade_chunk_bytes.or(body_req.upgrade_chunk_bytes);
+    match mode {
+        "blocking" => {
+            if raw_upgrade_chunk_bytes.is_some() {
+                return Err("upgrade_chunk_bytes is only valid when mode=progressive".to_owned());
+            }
+            Ok(WakeMode::Blocking)
+        }
+        "progressive" => {
+            let upgrade_chunk_bytes =
+                raw_upgrade_chunk_bytes.unwrap_or(DEFAULT_PROGRESSIVE_CHUNK_BYTES);
+            crate::execution::validate_progressive_chunk_bytes(
+                "upgrade_chunk_bytes",
+                upgrade_chunk_bytes,
+            )
+            .map_err(|err| err.to_string())?;
+            Ok(WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes,
+            })
+        }
+        other => Err(format!(
+            "invalid wake mode {other:?}; expected \"blocking\" or \"progressive\""
+        )),
+    }
 }
 
 /// Poll whether paused HTTP ingress has drained:
@@ -1062,7 +1222,19 @@ async fn sleep_status_handler(State(state): State<Arc<HttpState>>) -> Response {
             "prepared model runtime is unavailable",
         );
     }
-    Json(state.runtime.sleep_status()).into_response()
+    let sleep = state.runtime.sleep_status();
+    if let Some(progressive) = state.runtime.progressive_promotion_status() {
+        return Json(json!({
+            "is_sleeping": sleep.is_sleeping,
+            "level": sleep.level,
+            "reclaimed_bytes": sleep.reclaimed_bytes,
+            "kept_mapped_bytes": sleep.kept_mapped_bytes,
+            "host_backup_bytes": sleep.host_backup_bytes,
+            "progressive": progressive,
+        }))
+        .into_response();
+    }
+    Json(sleep).into_response()
 }
 
 async fn sleep_handler(
@@ -1070,13 +1242,27 @@ async fn sleep_handler(
     uri: Uri,
     body: axum::body::Bytes,
 ) -> Response {
-    let (level, timeout) = match parse_sleep_params(uri.query(), &body) {
+    let params = match parse_sleep_params(uri.query(), &body) {
         Ok(parsed) => parsed,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
     let _admin = state.admin_lock.lock().await;
-    if let Err(err) = state.runtime.validate_sleep(level) {
-        return error(status(&err), err);
+    let validate_runtime = state.runtime.clone();
+    let validate_level = params.level;
+    let validate_chunk_bytes = params.host_vmm_chunk_bytes;
+    match tokio::task::spawn_blocking(move || {
+        validate_runtime.validate_sleep(validate_level, validate_chunk_bytes)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return error(status(&err), err),
+        Err(join_err) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("sleep validation task failed: {join_err}"),
+            );
+        }
     }
     let started = Instant::now();
     let already_sleeping = state.runtime.sleep_status().is_sleeping;
@@ -1087,16 +1273,22 @@ async fn sleep_handler(
             state.sleep_paused_admission.store(true, Ordering::Release);
         }
     }
-    if !already_sleeping && !wait_for_ingress_drain(&state, timeout).await {
+    if !already_sleeping && !wait_for_ingress_drain(&state, params.timeout).await {
         restore_sleep_paused_admission(&state);
         return error(
             StatusCode::CONFLICT,
             "timed out waiting for active requests to finish before sleep",
         );
     }
-    let remaining = timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(1));
+    let remaining = params
+        .timeout
+        .saturating_sub(started.elapsed())
+        .max(Duration::from_secs(1));
     let runtime = state.runtime.clone();
-    let result = tokio::task::spawn_blocking(move || runtime.sleep(level, remaining)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        runtime.sleep(params.level, remaining, params.host_vmm_chunk_bytes)
+    })
+    .await;
     match result {
         Ok(Ok(report)) => Json(json!({
             "is_sleeping": true,
@@ -1124,15 +1316,13 @@ async fn sleep_handler(
 
 async fn wake_up_handler(
     State(state): State<Arc<HttpState>>,
+    uri: Uri,
     body: axum::body::Bytes,
 ) -> Response {
-    if !body.iter().all(u8::is_ascii_whitespace) {
-        let parsed: std::result::Result<serde_json::Map<String, Value>, _> =
-            serde_json::from_slice(&body);
-        if let Err(err) = parsed {
-            return error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}"));
-        }
-    }
+    let mode = match parse_wake_params(uri.query(), &body) {
+        Ok(mode) => mode,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
     let _admin = state.admin_lock.lock().await;
     if !state.runtime.healthy() {
         return error(
@@ -1142,17 +1332,20 @@ async fn wake_up_handler(
     }
     let started = Instant::now();
     let runtime = state.runtime.clone();
-    let result = tokio::task::spawn_blocking(move || runtime.wake_up()).await;
+    let result = tokio::task::spawn_blocking(move || runtime.wake_up(mode)).await;
     match result {
         Ok(Ok(report)) => {
             restore_sleep_paused_admission(&state);
-            Json(json!({
+            let mut payload = json!({
                 "is_sleeping": false,
                 "level": Value::Null,
                 "restored_bytes": report.restored_bytes,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
-            }))
-            .into_response()
+            });
+            if let Some(progressive) = report.progressive {
+                payload["progressive"] = json!(progressive);
+            }
+            Json(payload).into_response()
         }
         Ok(Err(err)) => error(status(&err), err),
         Err(_) => error(
@@ -1681,12 +1874,101 @@ mod observation_tests {
             .unwrap_err();
         assert!(err.contains("conflicting timeout_seconds"), "{err}");
 
-        let (level, timeout) = parse_sleep_params(
+        let parsed = parse_sleep_params(
             Some("level=2&timeout_seconds=45"),
             br#"{"level":2,"timeout_seconds":45}"#,
         )
         .unwrap();
-        assert_eq!(level, SleepLevel::Level2);
-        assert_eq!(timeout, Duration::from_secs(45));
+        assert_eq!(parsed.level, SleepLevel::Level2);
+        assert_eq!(parsed.timeout, Duration::from_secs(45));
+        assert_eq!(parsed.host_vmm_chunk_bytes, None);
+    }
+
+    #[test]
+    fn parse_sleep_params_validates_host_vmm_backing_and_chunk_bytes() {
+        let parsed = parse_sleep_params(Some("backing=host_vmm"), b"").unwrap();
+        assert_eq!(parsed.level, SleepLevel::Level1);
+        assert_eq!(parsed.host_vmm_chunk_bytes, Some(DEFAULT_PROGRESSIVE_CHUNK_BYTES));
+
+        let parsed = parse_sleep_params(
+            None,
+            br#"{"level":1,"backing":"host_vmm","chunk_bytes":33554432}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.host_vmm_chunk_bytes, Some(33_554_432));
+
+        let err = parse_sleep_params(Some("backing=host_vmm&level=2"), b"").unwrap_err();
+        assert!(err.contains("only supported for level 1"), "{err}");
+
+        let err = parse_sleep_params(Some("chunk_bytes=16777216"), b"").unwrap_err();
+        assert!(err.contains("only valid when backing=host_vmm"), "{err}");
+
+        let err = parse_sleep_params(Some("backing=host_vmm&chunk_bytes=0"), b"").unwrap_err();
+        assert!(err.contains("between 1 and isize::MAX"), "{err}");
+
+        let huge = format!("backing=host_vmm&chunk_bytes={}", usize::MAX);
+        let err = parse_sleep_params(Some(&huge), b"").unwrap_err();
+        assert!(err.contains("between 1 and isize::MAX"), "{err}");
+
+        let err = parse_sleep_params(Some("backing=host_ram"), br#"{"backing":"host_vmm"}"#)
+            .unwrap_err();
+        assert!(err.contains("conflicting backing"), "{err}");
+
+        let err = parse_sleep_params(
+            Some("backing=host_vmm&chunk_bytes=2097152"),
+            br#"{"chunk_bytes":4194304}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("conflicting chunk_bytes"), "{err}");
+
+        let err = parse_sleep_params(Some("backing=disk"), b"").unwrap_err();
+        assert!(err.contains("invalid sleep backing"), "{err}");
+    }
+
+    #[test]
+    fn parse_wake_params_validates_mode_and_upgrade_chunk_bytes() {
+        assert_eq!(parse_wake_params(None, b"").unwrap(), WakeMode::Blocking);
+        assert_eq!(parse_wake_params(None, b"{}").unwrap(), WakeMode::Blocking);
+        assert_eq!(
+            parse_wake_params(Some("mode=progressive"), b"").unwrap(),
+            WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+            }
+        );
+        assert_eq!(
+            parse_wake_params(
+                None,
+                br#"{"mode":"progressive","upgrade_chunk_bytes":4194304}"#
+            )
+            .unwrap(),
+            WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes: 4_194_304,
+            }
+        );
+
+        let err = parse_wake_params(Some("upgrade_chunk_bytes=4194304"), b"").unwrap_err();
+        assert!(err.contains("only valid when mode=progressive"), "{err}");
+
+        let err = parse_wake_params(Some("mode=progressive&upgrade_chunk_bytes=0"), b"")
+            .unwrap_err();
+        assert!(err.contains("between 1 and isize::MAX"), "{err}");
+
+        let huge = format!("mode=progressive&upgrade_chunk_bytes={}", usize::MAX);
+        let err = parse_wake_params(Some(&huge), b"").unwrap_err();
+        assert!(err.contains("between 1 and isize::MAX"), "{err}");
+
+        let err = parse_wake_params(Some("mode=blocking"), br#"{"mode":"progressive"}"#)
+            .unwrap_err();
+        assert!(err.contains("conflicting wake mode"), "{err}");
+
+        let err = parse_wake_params(
+            Some("mode=progressive&upgrade_chunk_bytes=2097152"),
+            br#"{"upgrade_chunk_bytes":4194304}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("conflicting upgrade_chunk_bytes"), "{err}");
+
+        let err = parse_wake_params(None, br#"{"unknown":true}"#).unwrap_err();
+        assert!(err.contains("invalid JSON body"), "{err}");
     }
 }

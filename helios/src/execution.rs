@@ -22,7 +22,10 @@ pub mod roce_proxy;
 pub mod roce_fabric;
 mod sleep;
 pub use sleep::{
-    CacheResetReport, SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome,
+    CacheResetReport, DEFAULT_IDLE_PROMOTION_BUDGET_BYTES, DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+    ProgressivePromotionStatus, PromotionStepOutcome, SleepController, SleepLevel, SleepOutcome,
+    SleepStatus, WakeMode, WakeOutcome, validate_host_vmm_sleep_request,
+    validate_progressive_chunk_bytes,
 };
 mod threaded;
 mod watchdog;

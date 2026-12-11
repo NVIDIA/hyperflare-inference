@@ -956,6 +956,27 @@ pub struct SleepReport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WakeReport {
     pub restored_bytes: u64,
+    pub progressive: Option<crate::execution::ProgressivePromotionStatus>,
+}
+
+/// Initial retry delay after a transient VRAM OOM during idle progressive chunk promotion.
+const PROGRESSIVE_PROMOTION_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+/// Maximum capped exponential backoff between consecutive VRAM OOM promotion attempts.
+const PROGRESSIVE_PROMOTION_MAX_RETRY_BACKOFF: std::time::Duration =
+    std::time::Duration::from_secs(16);
+/// Consecutive no-progress VRAM OOM failure count at which background promotion halts.
+const PROGRESSIVE_PROMOTION_MAX_OOM_FAILURES: u32 = 6;
+
+fn progressive_promotion_oom_backoff(consecutive_failures: u32) -> Option<std::time::Duration> {
+    if consecutive_failures == 0 || consecutive_failures >= PROGRESSIVE_PROMOTION_MAX_OOM_FAILURES {
+        return None;
+    }
+    let shift = (consecutive_failures - 1).min(16);
+    let secs = PROGRESSIVE_PROMOTION_RETRY_BACKOFF
+        .as_secs()
+        .saturating_mul(1u64 << shift)
+        .min(PROGRESSIVE_PROMOTION_MAX_RETRY_BACKOFF.as_secs());
+    Some(std::time::Duration::from_secs(secs))
 }
 
 enum AdminCommand {
@@ -963,9 +984,13 @@ enum AdminCommand {
     Sleep {
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
+        host_vmm_chunk_bytes: Option<usize>,
         reply: mpsc::SyncSender<Result<SleepReport>>,
     },
-    Wake(mpsc::SyncSender<Result<WakeReport>>),
+    Wake {
+        mode: crate::execution::WakeMode,
+        reply: mpsc::SyncSender<Result<WakeReport>>,
+    },
 }
 
 enum WorkerMessage {
@@ -1151,7 +1176,11 @@ pub struct ModelRuntime {
     input_store: Option<flare_selene::input::InputStore>,
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
     sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
+    progressive_state: Arc<Mutex<crate::execution::ProgressivePromotionStatus>>,
     sleep_transitioning: Arc<AtomicBool>,
+    /// Odd while the worker holds a progressive-promotion channel-pause fence; incremented on
+    /// both entry and exit so `healthy()` detects any overlapping transition race-free.
+    promotion_epoch: Arc<AtomicU64>,
 }
 
 /// Collect unique local Engram metric stores across rank 0 and in-process peer ranks.
@@ -1265,6 +1294,25 @@ impl Drop for SleepTransitionGuard<'_> {
     fn drop(&mut self) {
         if let Some(flag) = self.0 {
             flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+struct PromotionEpochGuard<'a>(Option<&'a AtomicU64>);
+
+impl<'a> PromotionEpochGuard<'a> {
+    fn new(epoch: Option<&'a AtomicU64>) -> Self {
+        if let Some(epoch) = epoch {
+            epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        Self(epoch)
+    }
+}
+
+impl Drop for PromotionEpochGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(epoch) = self.0 {
+            epoch.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
@@ -1484,13 +1532,19 @@ impl ModelRuntime {
         let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
             Arc::new(Mutex::new(None));
         let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+        let progressive_state = Arc::new(Mutex::new(
+            crate::execution::ProgressivePromotionStatus::default(),
+        ));
         let sleep_transitioning = Arc::new(AtomicBool::new(false));
+        let promotion_epoch = Arc::new(AtomicU64::new(0));
         let worker_stop = stop.clone();
         let worker_health = healthy.clone();
         let worker_config = config.clone();
         let worker_sleep_controller = sleep_controller.clone();
         let worker_sleep_state = sleep_state.clone();
+        let worker_progressive_state = progressive_state.clone();
         let worker_sleep_transitioning = sleep_transitioning.clone();
+        let worker_promotion_epoch = promotion_epoch.clone();
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_finished = finished.clone();
         let mut metrics = super::metrics::Metrics::new(
@@ -1661,6 +1715,8 @@ impl ModelRuntime {
                 worker.attach_store(store);
                 worker.attach_health(&worker_health);
                 worker.attach_sleep_transitioning(&worker_sleep_transitioning);
+                worker.attach_promotion_epoch(&worker_promotion_epoch);
+                worker.attach_progressive_state(worker_progressive_state);
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
                 }
@@ -1732,7 +1788,9 @@ impl ModelRuntime {
                 metrics,
                 sleep_controller,
                 sleep_state,
+                progressive_state,
                 sleep_transitioning,
+                promotion_epoch,
             }),
             result => {
                 let shutdown = thread.join().unwrap_or_else(|_| Shutdown {
@@ -1839,10 +1897,18 @@ impl ModelRuntime {
         if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
             return false;
         }
-        if self.sleep_or_transitioning() {
+        let epoch_before = self.promotion_epoch.load(Ordering::Acquire);
+        if (epoch_before & 1) == 1 || self.sleep_or_transitioning() {
             return check_async_transfers_fatal_only(&self.metrics).is_ok();
         }
-        check_async_transfers_health(&self.metrics).is_ok()
+        if check_async_transfers_health(&self.metrics).is_ok() {
+            return true;
+        }
+        let epoch_after = self.promotion_epoch.load(Ordering::Acquire);
+        if epoch_before != epoch_after || self.sleep_or_transitioning() {
+            return check_async_transfers_fatal_only(&self.metrics).is_ok();
+        }
+        false
     }
     pub(super) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
@@ -1879,13 +1945,35 @@ impl ModelRuntime {
     pub fn sleep_status(&self) -> crate::execution::SleepStatus {
         *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner())
     }
+    /// Active or halted (with remaining Host-VMM chunks) progressive promotion status sampled
+    /// without blocking the worker.
+    pub fn progressive_promotion_status(
+        &self,
+    ) -> Option<crate::execution::ProgressivePromotionStatus> {
+        let status = *self
+            .progressive_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (status.active || status.host_chunks > 0).then_some(status)
+    }
     /// Pre-validate sleep feasibility before pausing HTTP admission.
     pub fn validate_sleep(&self, level: crate::execution::SleepLevel) -> Result<()> {
+        self.validate_sleep_with_backing(level, None)
+    }
+    /// Pre-validate sleep feasibility with optional Host-VMM chunked level-1 backing.
+    pub fn validate_sleep_with_backing(
+        &self,
+        level: crate::execution::SleepLevel,
+        host_vmm_chunk_bytes: Option<usize>,
+    ) -> Result<()> {
         if !self.healthy() {
             return Err(Error::admission(
                 AdmissionError::Unavailable,
                 "prepared model runtime is unavailable",
             ));
+        }
+        if let Some(chunk_bytes) = host_vmm_chunk_bytes {
+            crate::execution::validate_host_vmm_sleep_request(level, chunk_bytes)?;
         }
         let controller = self
             .sleep_controller
@@ -1908,7 +1996,7 @@ impl ModelRuntime {
                 "server is already sleeping at level 2; wake before sleeping at level 1",
             ));
         }
-        controller.validate(level)
+        controller.validate_with_backing(level, host_vmm_chunk_bytes)
     }
     fn admin_request<T>(
         &self,
@@ -1944,15 +2032,30 @@ impl ModelRuntime {
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
     ) -> Result<SleepReport> {
+        self.sleep_with_backing(level, timeout, None)
+    }
+    /// Drain native execution and Selene transfers, evict GPU KV, and release VMM physical backing
+    /// with optional Host-VMM chunked level-1 backing.
+    pub fn sleep_with_backing(
+        &self,
+        level: crate::execution::SleepLevel,
+        timeout: std::time::Duration,
+        host_vmm_chunk_bytes: Option<usize>,
+    ) -> Result<SleepReport> {
         self.admin_request(|reply| AdminCommand::Sleep {
             level,
             timeout,
+            host_vmm_chunk_bytes,
             reply,
         })
     }
     /// Re-create VMM physical backing, restore weights and multi-VA cache aliases, and resume workers.
     pub fn wake_up(&self) -> Result<WakeReport> {
-        self.admin_request(AdminCommand::Wake)
+        self.wake_up_with_mode(crate::execution::WakeMode::Blocking)
+    }
+    /// Wake from GPU VMM sleep using an explicit [`crate::execution::WakeMode`].
+    pub fn wake_up_with_mode(&self, mode: crate::execution::WakeMode) -> Result<WakeReport> {
+        self.admin_request(|reply| AdminCommand::Wake { mode, reply })
     }
     pub fn wait(&self, timeout: std::time::Duration) -> bool {
         let finished = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -2238,8 +2341,14 @@ struct Worker<'a> {
     admin_rx: mpsc::Receiver<AdminCommand>,
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
     sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
+    sleeping_level1_host_vmm: Option<bool>,
+    progressive_state: Arc<Mutex<crate::execution::ProgressivePromotionStatus>>,
+    progressive_promotion_active: bool,
+    promotion_retry_after: Option<std::time::Instant>,
+    promotion_oom_failures: u32,
     worker_health: Option<&'a AtomicBool>,
     sleep_transitioning: Option<&'a AtomicBool>,
+    promotion_epoch: Option<&'a AtomicU64>,
     draining_for_sleep: bool,
     scheduler: RequestScheduler,
     omni: Option<OmniDiffusion>,
@@ -2324,8 +2433,16 @@ impl<'a> Worker<'a> {
             admin_rx,
             sleep_controller,
             sleep_state,
+            sleeping_level1_host_vmm: None,
+            progressive_state: Arc::new(Mutex::new(
+                crate::execution::ProgressivePromotionStatus::default(),
+            )),
+            progressive_promotion_active: false,
+            promotion_retry_after: None,
+            promotion_oom_failures: 0,
             worker_health: None,
             sleep_transitioning: None,
+            promotion_epoch: None,
             draining_for_sleep: false,
             queue_capacity,
             store: None,
@@ -2401,8 +2518,34 @@ impl<'a> Worker<'a> {
             .and_then(|level| crate::execution::SleepLevel::from_u8(level).ok())
     }
 
+    fn attach_promotion_epoch(&mut self, promotion_epoch: &'a AtomicU64) {
+        self.promotion_epoch = Some(promotion_epoch);
+    }
+
+    fn attach_progressive_state(
+        &mut self,
+        progressive_state: Arc<Mutex<crate::execution::ProgressivePromotionStatus>>,
+    ) {
+        self.progressive_state = progressive_state;
+    }
+
     fn set_sleep_status(&self, status: crate::execution::SleepStatus) {
         *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner()) = status;
+    }
+
+    fn set_progressive_status(&self, status: crate::execution::ProgressivePromotionStatus) {
+        *self
+            .progressive_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = status;
+    }
+
+    fn active_progressive_status(&self) -> Option<crate::execution::ProgressivePromotionStatus> {
+        let status = *self
+            .progressive_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (status.active || status.host_chunks > 0).then_some(status)
     }
 
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
@@ -2484,6 +2627,9 @@ impl<'a> Worker<'a> {
                     thread::yield_now();
                 } else {
                     self.scheduler.assert_idle()?;
+                    if self.maybe_step_progressive_promotion(executor)? {
+                        continue;
+                    }
                     let wait = self.idle_wait();
                     match self.receiver.recv_timeout(wait) {
                         Ok(message) => self.enqueue_message(message),
@@ -2541,9 +2687,10 @@ impl<'a> Worker<'a> {
             AdminCommand::Sleep {
                 level,
                 timeout,
+                host_vmm_chunk_bytes,
                 reply,
             } => {
-                let result = self.handle_sleep(executor, level, timeout);
+                let result = self.handle_sleep(executor, level, timeout, host_vmm_chunk_bytes);
                 let fatal = result
                     .as_ref()
                     .err()
@@ -2560,8 +2707,8 @@ impl<'a> Worker<'a> {
                     Ok(())
                 }
             }
-            AdminCommand::Wake(reply) => {
-                let result = self.handle_wake(executor);
+            AdminCommand::Wake { mode, reply } => {
+                let result = self.handle_wake(executor, mode);
                 let fatal = result
                     .as_ref()
                     .err()
@@ -2584,8 +2731,9 @@ impl<'a> Worker<'a> {
         executor: &mut E,
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
+        host_vmm_chunk_bytes: Option<usize>,
     ) -> Result<SleepReport> {
-        let result = self.handle_sleep_inner(executor, level, timeout);
+        let result = self.handle_sleep_inner(executor, level, timeout, host_vmm_chunk_bytes);
         if self.sleeping_level().is_none() {
             self.draining_for_sleep = false;
         }
@@ -2597,6 +2745,7 @@ impl<'a> Worker<'a> {
         executor: &mut E,
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
+        host_vmm_chunk_bytes: Option<usize>,
     ) -> Result<SleepReport> {
         let controller = self
             .sleep_controller
@@ -2609,6 +2758,15 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep is not configured for this runtime",
                 )
             })?;
+        if let Some(chunk_bytes) = host_vmm_chunk_bytes {
+            crate::execution::validate_host_vmm_sleep_request(level, chunk_bytes)?;
+            if executor.is_multi_host() {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "Host-VMM progressive sleep is unsupported on multi-host distributed clusters",
+                ));
+            }
+        }
         if executor.is_multi_host() && executor.manifest().async_transfers.is_some() {
             return Err(Error::admission(
                 AdmissionError::Feature,
@@ -2617,6 +2775,14 @@ impl<'a> Worker<'a> {
         }
         if let Some(current) = self.sleeping_level() {
             if current == level {
+                if level == crate::execution::SleepLevel::Level1
+                    && self.sleeping_level1_host_vmm != Some(host_vmm_chunk_bytes.is_some())
+                {
+                    return Err(Error::admission(
+                        AdmissionError::Conflict,
+                        "server is already sleeping at level 1 with a different backing; wake before changing level-1 backing",
+                    ));
+                }
                 let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
                 return Ok(SleepReport {
                     level: level.as_u8(),
@@ -2664,6 +2830,7 @@ impl<'a> Worker<'a> {
             let host_backup_bytes = local
                 .host_backup_bytes
                 .saturating_add(peer.map_or(0, |p| p.host_backup_bytes));
+            self.sleeping_level1_host_vmm = None;
             self.set_sleep_status(crate::execution::SleepStatus {
                 is_sleeping: true,
                 level: Some(level.as_u8()),
@@ -2680,7 +2847,7 @@ impl<'a> Worker<'a> {
                 evicted_pages: 0,
             });
         }
-        controller.validate(level)?;
+        controller.validate_with_backing(level, host_vmm_chunk_bytes)?;
         let started = std::time::Instant::now();
         // Drain any remaining requests or in-flight GPU frames before touching VMM mappings.
         while !self.pending.is_empty()
@@ -2799,7 +2966,10 @@ impl<'a> Worker<'a> {
         executor.synchronize_idle()?;
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.sleep_peers(level, timeout)?;
-        let local = match controller.sleep(level) {
+        let local = match match host_vmm_chunk_bytes {
+            Some(chunk_bytes) => controller.sleep_with_host_vmm(level, chunk_bytes),
+            None => controller.sleep(level),
+        } {
             Ok(local) => local,
             Err(err) => {
                 // If peers slept and rank 0 rejected with a recoverable admission/OOM rollback,
@@ -2828,6 +2998,12 @@ impl<'a> Worker<'a> {
         let host_backup_bytes = local
             .host_backup_bytes
             .saturating_add(peer.map_or(0, |p| p.host_backup_bytes));
+        self.sleeping_level1_host_vmm =
+            (level == crate::execution::SleepLevel::Level1).then_some(host_vmm_chunk_bytes.is_some());
+        self.progressive_promotion_active = false;
+        self.promotion_retry_after = None;
+        self.promotion_oom_failures = 0;
+        self.set_progressive_status(crate::execution::ProgressivePromotionStatus::default());
         self.set_sleep_status(crate::execution::SleepStatus {
             is_sleeping: true,
             level: Some(level.as_u8()),
@@ -2845,10 +3021,29 @@ impl<'a> Worker<'a> {
         })
     }
 
-    fn handle_wake<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<WakeReport> {
+    fn handle_wake<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        mode: crate::execution::WakeMode,
+    ) -> Result<WakeReport> {
+        if let crate::execution::WakeMode::ProgressiveHostVmm { upgrade_chunk_bytes } = mode {
+            crate::execution::validate_progressive_chunk_bytes(
+                "upgrade_chunk_bytes",
+                upgrade_chunk_bytes,
+            )?;
+            if executor.is_multi_host() {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "progressive Host-VMM wake is unsupported on multi-host distributed clusters",
+                ));
+            }
+        }
         let Some(current_level) = self.sleeping_level() else {
             self.draining_for_sleep = false;
-            return Ok(WakeReport { restored_bytes: 0 });
+            return Ok(WakeReport {
+                restored_bytes: 0,
+                progressive: self.active_progressive_status(),
+            });
         };
         let controller = self
             .sleep_controller
@@ -2864,7 +3059,10 @@ impl<'a> Worker<'a> {
         let wake_timeout = std::time::Duration::from_secs(600);
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.wake_peers(current_level, wake_timeout)?;
-        let local = match controller.wake() {
+        let local = match match mode {
+            crate::execution::WakeMode::Blocking => controller.wake(),
+            crate::execution::WakeMode::ProgressiveHostVmm { .. } => controller.wake_with_mode(mode),
+        } {
             Ok(local) => local,
             Err(err) => {
                 // If peers woke and rank 0 hit a recoverable CUDA OOM rollback, return peers to
@@ -2886,9 +3084,151 @@ impl<'a> Worker<'a> {
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
+        let progressive_status = controller.progressive_status();
+        self.progressive_promotion_active = progressive_status.active;
+        self.promotion_retry_after = None;
+        self.promotion_oom_failures = 0;
+        self.set_progressive_status(progressive_status);
+        self.sleeping_level1_host_vmm = None;
         self.draining_for_sleep = false;
         self.set_sleep_status(crate::execution::SleepStatus::default());
-        Ok(WakeReport { restored_bytes })
+        Ok(WakeReport {
+            restored_bytes,
+            progressive: progressive_status.active.then_some(progressive_status),
+        })
+    }
+
+    /// Promote one bounded Host-VMM chunk budget per rank at a quiesced idle-stream boundary.
+    /// Returns `Ok(true)` when the worker loop should re-check stop/admin/ingress immediately.
+    fn maybe_step_progressive_promotion<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+    ) -> Result<bool> {
+        if !self.progressive_promotion_active {
+            return Ok(false);
+        }
+        if self.stop.load(Ordering::Acquire)
+            || self.sleeping_level().is_some()
+            || self.draining_for_sleep
+            || !self.pending.is_empty()
+            || !self.parked.is_empty()
+            || self.active.iter().any(Option::is_some)
+            || self.omni.as_ref().is_some_and(|omni| {
+                !omni.waiting.is_empty() || omni.active.iter().any(Option::is_some)
+            })
+        {
+            return Ok(false);
+        }
+        if self
+            .promotion_retry_after
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return Ok(false);
+        }
+        // Preempt background promotion immediately if a new request just arrived.
+        match self.receiver.try_recv() {
+            Ok(message) => {
+                self.enqueue_message(message);
+                return Ok(true);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(false),
+        }
+        let Some(controller) = self
+            .sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            self.progressive_promotion_active = false;
+            self.promotion_retry_after = None;
+            self.promotion_oom_failures = 0;
+            self.set_progressive_status(crate::execution::ProgressivePromotionStatus::default());
+            return Ok(false);
+        };
+        let host_chunks_before = controller.progressive_status().host_chunks;
+        executor.synchronize_idle()?;
+        let _promo_transition = PromotionEpochGuard::new(self.promotion_epoch);
+        match controller.promote_budget_bytes(crate::execution::DEFAULT_IDLE_PROMOTION_BUDGET_BYTES) {
+            Ok(outcome) => {
+                let status = controller.progressive_status();
+                self.set_progressive_status(status);
+                self.progressive_promotion_active = !outcome.complete && status.active;
+                self.promotion_retry_after = None;
+                if outcome.promoted_chunks > 0 || !self.progressive_promotion_active {
+                    self.promotion_oom_failures = 0;
+                }
+                Ok(true)
+            }
+            Err(err @ Error::Admission(AdmissionError::Capacity(_))) => {
+                let _ = err;
+                let status = controller.progressive_status();
+                if !status.active {
+                    self.set_progressive_status(status);
+                    self.progressive_promotion_active = false;
+                    self.promotion_retry_after = None;
+                    self.promotion_oom_failures = 0;
+                    return Ok(false);
+                }
+                if status.host_chunks < host_chunks_before {
+                    // Partial progress committed before hitting OOM: reset consecutive counter
+                    // and retry after the base delay.
+                    self.promotion_oom_failures = 0;
+                    self.set_progressive_status(status);
+                    self.promotion_retry_after =
+                        Some(std::time::Instant::now() + PROGRESSIVE_PROMOTION_RETRY_BACKOFF);
+                    return Ok(false);
+                }
+                self.promotion_oom_failures = self.promotion_oom_failures.saturating_add(1);
+                if let Some(delay) = progressive_promotion_oom_backoff(self.promotion_oom_failures)
+                {
+                    self.set_progressive_status(status);
+                    self.promotion_retry_after = Some(std::time::Instant::now() + delay);
+                } else {
+                    // Persistent VRAM OOM exceeded bounded retries: stop background promotion
+                    // while continuing to serve safely from the remaining Host-VMM chunks.
+                    self.progressive_promotion_active = false;
+                    self.promotion_retry_after = None;
+                    let halted = crate::execution::ProgressivePromotionStatus {
+                        active: false,
+                        ..status
+                    };
+                    eprintln!(
+                        "warning: progressive Host-VMM promotion halted after {} consecutive VRAM OOM failures; {} chunks ({} bytes) remain resident in Host-VMM",
+                        self.promotion_oom_failures, halted.host_chunks, halted.host_bytes
+                    );
+                    self.set_progressive_status(halted);
+                }
+                Ok(false)
+            }
+            Err(err @ Error::Execution(_)) => {
+                self.progressive_promotion_active = false;
+                self.promotion_retry_after = None;
+                self.promotion_oom_failures = 0;
+                self.set_progressive_status(controller.progressive_status());
+                if let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                Err(err)
+            }
+            Err(_) => {
+                let halted = crate::execution::ProgressivePromotionStatus {
+                    active: false,
+                    ..controller.progressive_status()
+                };
+                if halted.host_chunks > 0 {
+                    eprintln!(
+                        "warning: progressive Host-VMM promotion halted on non-capacity error; {} chunks ({} bytes) remain resident in Host-VMM",
+                        halted.host_chunks, halted.host_bytes
+                    );
+                }
+                self.set_progressive_status(halted);
+                self.progressive_promotion_active = false;
+                self.promotion_retry_after = None;
+                self.promotion_oom_failures = 0;
+                Ok(false)
+            }
+        }
     }
 
     fn sleep_step<E: RuntimeExecutor>(
