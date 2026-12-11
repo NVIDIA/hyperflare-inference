@@ -6,7 +6,6 @@
 import ctypes as C
 from copy import copy
 import inspect
-import itertools
 import math
 import os
 import pickle
@@ -373,8 +372,6 @@ class PeerSlab(_CudaRuntimeBridge):
     ``memory_inventory`` never double-counts suballocated slices.
     """
 
-    _next_id = itertools.count(1)
-
     def __init__(
         self,
         peer_storage,
@@ -403,7 +400,7 @@ class PeerSlab(_CudaRuntimeBridge):
             )
         except (TypeError, ValueError):
             self._export_accepts_ranks = False
-        local_id = next(self._next_id)
+        local_id = int.from_bytes(os.urandom(8), "little")
 
         self.device_ptr = int(peer_storage.cudaMalloc(capacity_bytes))
         self._remote_ptrs: tuple[int, ...] = ()
@@ -494,6 +491,11 @@ class PeerSlab(_CudaRuntimeBridge):
                 peer_sync()
             elif self.storage is not None and getattr(self.storage, "cuda", None) is not None:
                 self.storage.cuda.call("cuCtxSynchronize")
+            else:
+                raise RuntimeError(
+                    "PeerSlab(zero_init=True) cannot synchronize zero-init: peer_storage lacks "
+                    "cudaDeviceSynchronize and storage.cuda is unavailable"
+                )
         elif self.storage is not None and getattr(self.storage, "cuda", None) is not None:
             self.storage.cuda.call("cuMemsetD8_v2", C.c_uint64(ptr), C.c_ubyte(0), C.c_size_t(nbytes))
             self.storage.cuda.call("cuCtxSynchronize")
@@ -632,6 +634,8 @@ class PeerSlab(_CudaRuntimeBridge):
         return remote_ptr
 
     def cudaIpcCloseMemHandle(self, pointer: int) -> None:
+        if self._closed:
+            raise RuntimeError("cannot close handle on a closed PeerSlab")
         ptr = int(pointer)
         count = self._opened_suballocs.get(ptr)
         if count is not None:
@@ -650,7 +654,7 @@ class PeerSlab(_CudaRuntimeBridge):
             return
         if any(base <= ptr < base + self.capacity_bytes for base in self._remote_ptrs):
             raise KeyError(f"pointer {ptr:#x} is not an open PeerSlab slice handle")
-        self.peer_storage.cudaIpcCloseMemHandle(ptr)
+        raise KeyError(f"pointer {ptr:#x} is not an open PeerSlab handle")
 
     def for_group(self, group):
         if group is self.group:

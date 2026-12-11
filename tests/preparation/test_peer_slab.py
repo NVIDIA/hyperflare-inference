@@ -595,3 +595,34 @@ def test_peer_slab_group_none_nonzero_rank_and_fallback_remote_refcounts(monkeyp
         for _ in range(8):
             cmp_slab.suballocate(4096)
         assert len(ps_slab_cmp.owned) == 1 and sum(ps_slab_cmp.owned.values()) == DEFAULT_PEER_SLAB_BYTES
+
+
+def test_peer_slab_closed_handle_guard_recycled_va_and_unique_slab_ids():
+    # Closed slab must refuse cudaIpcCloseMemHandle and never delegate to peer_storage (recycled VA safety).
+    ps = _fake_peer_storage(rank=0, world=1)
+    slab1 = PeerSlab(ps, capacity_bytes=512)
+    sl1 = slab1.suballocate(128)
+    handle1 = slab1.cudaIpcGetMemHandleBytes(sl1.device_ptr)
+    opened1 = slab1.cudaIpcOpenMemHandleBytes(handle1)
+    slab1.close()
+
+    # Simulate a recycled VA now owned by a newer live peer mapping on peer_storage.
+    ps._trace.close_calls.clear()
+    with pytest.raises(RuntimeError, match="closed PeerSlab"):
+        slab1.cudaIpcCloseMemHandle(opened1)
+    with pytest.raises(RuntimeError, match="closed PeerSlab"):
+        sl1.cudaIpcCloseMemHandle(opened1)
+    assert ps._trace.close_calls == []
+
+    # Open slab must also reject untracked pointers without delegating to peer_storage.
+    with PeerSlab(ps, capacity_bytes=512) as slab2:
+        with pytest.raises(KeyError, match="not an open PeerSlab handle"):
+            slab2.cudaIpcCloseMemHandle(0xDEADBEEF)
+        assert ps._trace.close_calls == []
+
+        # Random 64-bit slab IDs prevent deterministic collisions across distinct slabs.
+        with PeerSlab(ps, capacity_bytes=512) as slab3:
+            assert slab2._slab_id != slab3._slab_id
+            h2 = slab2.cudaIpcGetMemHandleBytes(slab2.suballocate(64).device_ptr)
+            with pytest.raises(ValueError, match="PeerSlab handle mismatch"):
+                slab3.cudaIpcOpenMemHandleBytes(h2)
