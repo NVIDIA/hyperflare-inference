@@ -38,6 +38,7 @@ pub fn join_peer(
     store: Option<&Shared>,
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+    hub: std::sync::Arc<super::transfer::RankHub>,
     stream: &mut RankStream,
     rank: usize,
     world: usize,
@@ -45,7 +46,7 @@ pub fn join_peer(
     Ok(flare_selene::offload::sharded::join_peer(
         store,
         rank,
-        &super::transfer::Copiers::with_gate(gpu_cubins, copy_gate),
+        &super::transfer::Copiers::with_gate_and_hub(gpu_cubins, copy_gate, hub),
         |record| Ok(rendezvous::exchange_record(stream, record, world)?),
     )?)
 }

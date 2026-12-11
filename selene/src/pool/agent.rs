@@ -25,7 +25,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use tokio_rustls::TlsConnector;
@@ -121,7 +120,7 @@ pub struct RankAgent {
     stop: Arc<AtomicBool>,
     wake: Arc<Notify>,
     status: Arc<Mutex<PoolStatus>>,
-    thread: Option<JoinHandle<Result<()>>>,
+    thread: super::DrainThread,
     registered: Vec<RegisteredRegion>,
 }
 
@@ -197,7 +196,7 @@ impl RankAgent {
             stop,
             wake,
             status,
-            thread: Some(thread),
+            thread: super::DrainThread::Running(thread),
             registered: Vec::new(),
         };
         agent.registered = match startup.wait_with_opening(super::client::STARTUP_WAIT, None) {
@@ -226,12 +225,7 @@ impl RankAgent {
     pub fn close(&mut self) -> Result<()> {
         self.stop.store(true, Ordering::SeqCst);
         self.wake.notify_one();
-        match self.thread.take() {
-            Some(thread) => thread
-                .join()
-                .map_err(|_| Error::new("the rank agent thread panicked"))?,
-            None => Ok(()),
-        }
+        self.thread.close("the rank agent thread panicked")
     }
 }
 
@@ -1737,6 +1731,11 @@ impl Agent {
     async fn drain(&mut self) -> bool {
         let started = Instant::now();
         loop {
+            // Quarantine retains the owners but empties the job tables. Empty
+            // tables after a failed wind-down do not certify a later drain.
+            if self.quarantined {
+                return false;
+            }
             self.events();
             if self.xfers.is_empty() && self.jobs.is_empty() && self.pending.is_empty() {
                 return true;
