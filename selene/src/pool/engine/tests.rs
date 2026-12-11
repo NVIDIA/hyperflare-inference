@@ -2768,7 +2768,7 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
             total_pages: 1,
             row: true,
         },
-        spans: vec![FileSpan::new(dir0.join(record::file_name(&k_put)), h0_put)],
+        spans: vec![FileSpan::new(dir0.join(record::file_name(&k_put)), h0_put.clone())],
         page_bytes: 4096,
         row_bytes: 4096,
         keys: vec![k_put],
@@ -2824,6 +2824,17 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
     assert_eq!(world_offer.units[0].stored_rank, 0);
     assert_eq!(world_offer.units[1].representation, Representation::Packet as i32);
     assert_eq!(world_offer.units[1].stored_rank, 1);
+    // row: true preserves Kind::Row payloads in canonical page-then-row order.
+    assert_eq!(world_offer.units[0].kind, Kind::Page as i32);
+    assert_eq!(world_offer.units[0].raw_xxh3, checksum(&[0x33u8; 4096]));
+    assert_eq!(world_offer.units[1].kind, Kind::Page as i32);
+    assert_eq!(world_offer.units[2].kind, Kind::Row as i32);
+    assert_eq!(world_offer.units[2].stored_rank, 0);
+    assert_eq!(world_offer.units[2].representation, Representation::Literal as i32);
+    assert_eq!(world_offer.units[2].raw_xxh3, checksum(&[0x44u8; 4096]));
+    assert_eq!(world_offer.units[3].kind, Kind::Row as i32);
+    assert_eq!(world_offer.units[3].stored_rank, 1);
+    assert_eq!(world_offer.units[3].representation, Representation::Packet as i32);
 
     let world_header = Header::new(
         &world_geo,
@@ -2942,6 +2953,94 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
     assert_eq!(decoded.packed.as_ref().unwrap().offer(), &world_offer);
     let assembled = regions.staging.bytes(0, win_len).unwrap();
     packed::verify_units(&world_offer.units, assembled).expect("assembled mixed v3+v4 window must verify");
+
+    // ---- 1b. Same mixed world, row: false — the merged offer omits every
+    // Kind::Row unit even though rank 0's raw-v3 record stores a row. ----
+    let rowless_pin = FilePin {
+        chain: HostChain {
+            records: vec![HostRecord {
+                key: k_put,
+                first_page: 0,
+                pages: 1,
+                row: true,
+            }],
+            total_pages: 1,
+            row: true,
+        },
+        spans: vec![FileSpan::new(dir0.join(record::file_name(&k_put)), h0_put.clone())],
+        page_bytes: 4096,
+        row_bytes: 4096,
+        keys: vec![k_put],
+        releases: crate::pool::Releases::default(),
+    };
+    engine.start_put(
+        now,
+        51,
+        PutRequest {
+            key: k_put,
+            parent: None,
+            ancestor_keys: Vec::new(),
+            bucket: [4; 16],
+            chain_pages: 1,
+            tail_pages: 1,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: false,
+            packed: None,
+            source: PutSource::Host(Box::new(PinPutBytes(rowless_pin))),
+        },
+    );
+    assert!(engine.take_out().is_empty());
+    let Msg::PackedQuery { query, records } = wait_msg(&mut link1) else {
+        panic!("expected PackedQuery on rank 1");
+    };
+    assert!(!records[0].row, "peer query carries the put's requested row");
+    let (is_v4, offer1) = records1
+        .packed_offer(k_put, records[0].first_page, records[0].pages, records[0].row)
+        .unwrap();
+    assert!(is_v4);
+    assert!(
+        !offer1
+            .as_ref()
+            .unwrap()
+            .units
+            .iter()
+            .any(|u| u.kind == Kind::Row as i32),
+        "peer rank strips its row units to the requested row"
+    );
+    assert!(link1.send_rank(Msg::PackedReply {
+        query,
+        ok: true,
+        error: String::new(),
+        entries: vec![(is_v4, offer1)],
+    }));
+    let mut rowless_begin = None;
+    for _ in 0..50 {
+        engine.pump(now);
+        if let Some(b) = pick!(engine.take_out(), PutBegin).into_iter().next() {
+            rowless_begin = Some(b);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let rowless_offer = rowless_begin
+        .expect("expected PutBegin for the row:false put")
+        .packed
+        .expect("merged packed offer");
+    assert_eq!(rowless_offer.first_page, 0);
+    assert_eq!(rowless_offer.units.len(), 2, "row:false offer carries pages only");
+    assert!(!rowless_offer.units.iter().any(|u| u.kind == Kind::Row as i32));
+    assert_eq!(rowless_offer.units[0].kind, Kind::Page as i32);
+    assert_eq!(rowless_offer.units[0].logical_index, 0);
+    assert_eq!(rowless_offer.units[0].stored_rank, 0);
+    assert_eq!(rowless_offer.units[0].representation, Representation::Literal as i32);
+    assert_eq!(rowless_offer.units[0].raw_xxh3, checksum(&[0x33u8; 4096]));
+    assert_eq!(rowless_offer.units[1].kind, Kind::Page as i32);
+    assert_eq!(rowless_offer.units[1].logical_index, 0);
+    assert_eq!(rowless_offer.units[1].stored_rank, 1);
+    assert_eq!(rowless_offer.units[1].representation, Representation::Packet as i32);
 
     // ---- 2. Multi-rank Host Export (all-v4 rank 0 + rank 1) ----
     let _ = engine.handle(

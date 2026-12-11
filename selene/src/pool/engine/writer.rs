@@ -486,9 +486,9 @@ impl Engine {
         let missing = gather.core.missing_rank0_indices(world, true);
         if !missing.is_empty() {
             let source = put.source.clone();
-            let pin_indices: Vec<(usize, usize)> = missing
+            let pin_indices: Vec<(usize, usize, bool)> = missing
                 .into_iter()
-                .map(|i| (i, gather.suffix_records[i].0))
+                .map(|i| (i, gather.suffix_records[i].0, gather.suffix_records[i].1.row))
                 .collect();
             gather.core.local_pending = true;
             let job = MetaJob {
@@ -497,10 +497,18 @@ impl Engine {
                 work: Box::new(move || {
                     let mut guard = source.lock().unwrap();
                     let mut offers = Vec::with_capacity(pin_indices.len());
-                    for (i, pin_idx) in pin_indices {
-                        let offer = guard
+                    for (i, pin_idx, row) in pin_indices {
+                        let mut offer = guard
                             .record_literal_offer(pin_idx)?
                             .ok_or_else(|| Error::new("rank 0 lacks a packed offer"))?;
+                        // Raw-v3 literal synthesis follows the stored record's row, but the
+                        // merge negotiates the put's requested row: strip `Kind::Row` when
+                        // the put does not carry it, as the packed-offer path above does.
+                        if !row {
+                            offer
+                                .units
+                                .retain(|u| u.kind != wire::packed_unit::Kind::Row as i32);
+                        }
                         offers.push((i, offer));
                     }
                     Ok(offers)
