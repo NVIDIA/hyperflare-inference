@@ -2810,6 +2810,20 @@ impl GrammarCompiler {
              QWEN_PARAMETER_OPEN: /<[ \\t\\r\\n]*parameter[ \\t\\r\\n]*=[ \\t\\r\\n]*/\n\
              QWEN_MARKUP: (/<[^<>]*>/ & ~(/<\\s*parameter\\s*=\\s*[^<>]*>/) & ~(/<\\/function>/) & ~(/<\\/tool_call>/) & ~(/<function=[^<>]*>/) & ~(/<tool_call>/))\n"
         ));
+        // A text lexeme cannot end in a special token, so a transition into a special-token
+        // delimiter is a rule that ends at that token.
+        let mut transition = |terminal: &str, prefix: &str, marker: &str| {
+            let Some(id) = self.token_id(marker) else {
+                return terminal.to_owned();
+            };
+            let rule = terminal.to_ascii_lowercase();
+            rules.push_str(&format!("{rule}: <[{id}]> | /{prefix}{q_pre}*/ <[{id}]>\n"));
+            rule
+        };
+        let fn_to_tc = transition("QWEN_FN_TO_TC", &q_fn_pre, "<tool_call>");
+        let fn_to_close = transition("QWEN_FN_TO_CLOSE", &q_fn_pre, "</tool_call>");
+        let tc_to_tc = transition("QWEN_TC_TO_TC", &q_tc_pre, "<tool_call>");
+        let tc_to_close = transition("QWEN_TC_TO_CLOSE", &q_tc_pre, "</tool_call>");
         let mut subgrammars = Vec::new();
         let has_structured_answer =
             self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
@@ -2997,23 +3011,27 @@ impl GrammarCompiler {
         } else {
             let tc_prose = |tc_self: &str, fn_self: &str, close_self: &str, tail: &str| {
                 format!(
-                    "ws /[^<\\s]/ {tail} | ws QWEN_NONCALL_TOOL_LT {tail} | ws QWEN_TC_TO_TC {tc_self} | ws QWEN_TC_TO_FN {fn_self} | ws QWEN_TC_TO_CLOSE {close_self}"
+                    "ws /[^<\\s]/ {tail} | ws QWEN_NONCALL_TOOL_LT {tail} | ws {tc_to_tc} {tc_self} | ws QWEN_TC_TO_FN {fn_self} | ws {tc_to_close} {close_self}"
                 )
             };
             let fn_prose = |tc_self: &str, fn_self: &str, close_self: &str, tail: &str| {
                 format!(
-                    "QWEN_MENTION_TEXT {tail} | QWEN_MENTION_HEADER QWEN_MARKUP {tail} | QWEN_MENTION_SPACE QWEN_MARKUP {tail} | QWEN_MENTION_HEADER QWEN_NONCALL_FUNCTION_LT {tail} | QWEN_MENTION_SPACE QWEN_NONCALL_FUNCTION_LT {tail} | QWEN_MENTION_HEADER QWEN_FN_TO_TC {tc_self} | QWEN_MENTION_SPACE QWEN_FN_TO_TC {tc_self} | QWEN_MENTION_HEADER QWEN_FN_TO_FN {fn_self} | QWEN_MENTION_SPACE QWEN_FN_TO_FN {fn_self} | QWEN_MENTION_HEADER QWEN_FN_TO_CLOSE {close_self} | QWEN_MENTION_SPACE QWEN_FN_TO_CLOSE {close_self} | \">\""
+                    "QWEN_MENTION_TEXT {tail} | QWEN_MENTION_HEADER QWEN_MARKUP {tail} | QWEN_MENTION_SPACE QWEN_MARKUP {tail} | QWEN_MENTION_HEADER QWEN_NONCALL_FUNCTION_LT {tail} | QWEN_MENTION_SPACE QWEN_NONCALL_FUNCTION_LT {tail} | QWEN_MENTION_HEADER {fn_to_tc} {tc_self} | QWEN_MENTION_SPACE {fn_to_tc} {tc_self} | QWEN_MENTION_HEADER QWEN_FN_TO_FN {fn_self} | QWEN_MENTION_SPACE QWEN_FN_TO_FN {fn_self} | QWEN_MENTION_HEADER {fn_to_close} {close_self} | QWEN_MENTION_SPACE {fn_to_close} {close_self} | \">\""
                 )
             };
             let close_prose = |tc_self: &str, fn_self: &str, close_self: &str, tail: &str| {
                 format!(
-                    "ws /[^<\\s]/ {tail} | ws QWEN_NONCALL_TOOL_LT {tail} | ws QWEN_TC_TO_TC {tc_self} | ws QWEN_CLOSE_TO_FN {fn_self} | ws QWEN_TC_TO_CLOSE {close_self} | /[ \\t\\r\\n]*/"
+                    "ws /[^<\\s]/ {tail} | ws QWEN_NONCALL_TOOL_LT {tail} | ws {tc_to_tc} {tc_self} | ws QWEN_CLOSE_TO_FN {fn_self} | ws {tc_to_close} {close_self} | /[ \\t\\r\\n]*/"
                 )
             };
             let post_call_tail = if plan.single_call {
-                "ws /[^<\\s]/ qwen_after | ws QWEN_NONCALL_TOOL_LT qwen_after | ws QWEN_TC_TO_TC qwen_after_tc | ws QWEN_CLOSE_TO_FN qwen_after_fn | ws QWEN_TC_TO_CLOSE qwen_after_close"
+                format!(
+                    "ws /[^<\\s]/ qwen_after | ws QWEN_NONCALL_TOOL_LT qwen_after | ws {tc_to_tc} qwen_after_tc | ws QWEN_CLOSE_TO_FN qwen_after_fn | ws {tc_to_close} qwen_after_close"
+                )
             } else {
-                "ws /[^<\\s]/ qwen_body | ws QWEN_NONCALL_TOOL_LT qwen_body | ws QWEN_TC_TO_TC qwen_body_tc | ws QWEN_CLOSE_TO_FN qwen_body_fn | ws QWEN_TC_TO_CLOSE qwen_body_close"
+                format!(
+                    "ws /[^<\\s]/ qwen_body | ws QWEN_NONCALL_TOOL_LT qwen_body | ws {tc_to_tc} qwen_body_tc | ws QWEN_CLOSE_TO_FN qwen_body_fn | ws {tc_to_close} qwen_body_close"
+                )
             };
             rules.push_str(&format!(
                 "qwen_post_call: {post_call_tail}\n\
@@ -5003,6 +5021,12 @@ mod tests {
                     (format!("Checking. {call}"), true),
                     (format!("{call}\n{call}"), !single_call),
                     (format!("{call}{call}"), !single_call),
+                    (format!("{call} Done."), !require_call),
+                    (format!("{call}\n{call}\nDone."), !single_call),
+                    (
+                        format!("{call}\n{}", call.replace('\x01', "<tool_call>")),
+                        false,
+                    ),
                     (call.replace("</parameter>", ""), false),
                     (
                         call.replace('\x01', "<tool_call>")
@@ -5061,6 +5085,52 @@ mod tests {
                 qwen_special_args(&tokenizer, config, &format!("Plan.{call}")),
                 json!({"city":"Berlin"})
             );
+        }
+    }
+
+    #[test]
+    fn qwen_special_token_delimiters_keep_prose_mentions_and_inline_calls() {
+        let tokenizer = byte_tokenizer_with_special(&QWEN_SPECIAL_MARKERS);
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &[]).unwrap();
+        let schema = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false});
+        let config = qwen_special_config(&schema, 0, false);
+        let env = OutputPipeline::grammar_envelope(&config).unwrap();
+        let plan = qwen_special_plan(&schema, 0, false, true);
+        let accepts = |text: &str| qwen_special_accepts(&compiler, &env, &plan, &tokenizer, text);
+        for text in [
+            "Use \x01<3",
+            "Use \x01<foo> literally.",
+            "Use \x01<tool_<b> literally.",
+            "Use \x01<<3 in prose.",
+            "Use `\x01` to mark a call.",
+            "Close with \x02.",
+            "Avoid \x02",
+            "Use \x01\x02<b> literally.",
+            "Use \x02<b> literally.",
+            "Use <function=weather> \x02 literally.",
+        ] {
+            assert!(accepts(text), "{text:?}");
+        }
+        for inline_call in [
+            "Use `\x01<function=weather><parameter=city>NYC</parameter></function>\x02` to call.",
+            "Use \x01<\x01<function=weather><parameter=city>NYC</parameter></function>\x02",
+            "Use <function=weather>\x01<function=weather><parameter=city>NYC</parameter></function>\x02",
+            "Use <function=weather> <\x01<function=weather><parameter=city>NYC</parameter></function>\x02",
+        ] {
+            assert!(accepts(inline_call), "{inline_call:?}");
+            assert_eq!(
+                qwen_special_args(&tokenizer, config.clone(), inline_call),
+                json!({"city":"NYC"})
+            );
+        }
+        for text in [
+            "Avoid \x01",
+            "Avoid \x01   ",
+            "Avoid \x01<\x01",
+            "Avoid <function=weather><\x01",
+            "Use <function=weather> <tool_call><function=weather><parameter=city>NYC</parameter></function>\x02",
+        ] {
+            assert!(!accepts(text), "{text:?}");
         }
     }
 
