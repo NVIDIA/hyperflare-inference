@@ -30,6 +30,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 
 AR_MAGIC = b"!<arch>\n"
 MAX_CONTROL_BYTES = 1024 * 1024
@@ -198,7 +199,7 @@ def _decompress_bounded(data: bytes, *, fmt: str, source: str, limit: int = MAX_
                 if total > limit:
                     raise AptRepoError(f"{source}: decompressed size exceeds {limit} bytes")
                 chunks.append(chunk)
-    except (OSError, EOFError, lzma.LZMAError) as exc:
+    except (OSError, EOFError, lzma.LZMAError, zlib.error) as exc:
         raise AptRepoError(f"{source}: failed to decompress {fmt}: {exc}") from exc
     return b"".join(chunks)
 
@@ -377,7 +378,7 @@ def _extract_control_from_tar_stream(stream, *, mode: str, path: Path) -> bytes:
             pass
     except AptRepoError:
         raise
-    except (tarfile.TarError, OSError, EOFError, lzma.LZMAError) as exc:
+    except (tarfile.TarError, OSError, EOFError, lzma.LZMAError, zlib.error) as exc:
         raise AptRepoError(f"{path}: failed to read control archive: {exc}") from exc
 
     if control_bytes is None:
@@ -441,7 +442,7 @@ def _extract_control_from_tar(tar_bytes: bytes, *, compression: str, path: Path)
             )
     except AptRepoError:
         raise
-    except (OSError, EOFError, lzma.LZMAError) as exc:
+    except (OSError, EOFError, lzma.LZMAError, zlib.error) as exc:
         raise AptRepoError(f"{path}: failed to read control archive: {exc}") from exc
 
 
@@ -1304,10 +1305,14 @@ def _parse_release(release_text: str) -> tuple[dict[str, str], dict[str, dict[st
             if key in section_names:
                 if val:
                     raise AptRepoError(f"Release hash section {key} must not have inline value")
+                if key in checksums:
+                    raise AptRepoError(f"duplicate Release hash section: {key}")
                 current_section = key
                 checksums[key] = {}
             else:
                 current_section = None
+                if key in headers:
+                    raise AptRepoError(f"duplicate Release header: {key}")
                 headers[key] = val
     return headers, checksums
 

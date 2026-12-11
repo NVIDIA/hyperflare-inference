@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import lzma
 import os
@@ -89,6 +90,13 @@ def _make_deb(
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(archive)
     return dest
+
+
+def _corrupt_deflate(data: bytes) -> bytes:
+    """Corrupt a gzip stream's deflate body: block type 0b11 is reserved, so any
+    decompressor fails immediately while the 10-byte gzip header stays intact."""
+    assert len(data) > 40
+    return data[:10] + b"\xff\xff" + data[12:]
 
 
 def _generate_ephemeral_gpg_key(
@@ -329,6 +337,41 @@ def test_apt_repo_multi_arch_reproducible_incremental_and_conflict_guards(tmp_pa
     assert marker.read_text(encoding="utf-8") == "safe"
     with pytest.raises(apt_repo.AptRepoError, match="symlink"):
         apt_repo.build_repo([deb_amd64_v1], tmp_path / "fresh-out", existing=sym_out, unsigned=True)
+
+
+def test_corrupt_deflate_reports_control_and_index_errors(tmp_path):
+    # read_deb_control: a corrupt deflate body inside control.tar.gz must fail closed as
+    # AptRepoError (raw zlib.error previously escaped every handler).
+    control_gz = _make_tar_bytes(
+        {"./control": b"Package: a\nVersion: 1\nArchitecture: amd64\nDescription: d\n"},
+        compression=".gz",
+    )
+    corrupt_deb = tmp_path / "corrupt-gz-control.deb"
+    corrupt_deb.write_bytes(
+        b"!<arch>\n"
+        + _ar_entry("debian-binary", b"2.0\n")
+        + _ar_entry("control.tar.gz", _corrupt_deflate(control_gz))
+        + _ar_entry("data.tar.xz", _make_tar_bytes({"./a": b"1"}))
+    )
+    with pytest.raises(apt_repo.AptRepoError, match="failed to read control archive"):
+        apt_repo.read_deb_control(corrupt_deb)
+
+    # Valid gzip control archives keep parsing.
+    valid_gz_deb = _make_deb(tmp_path / "valid-gz-control.deb", control_compression=".gz")
+    assert dict(apt_repo.read_deb_control(valid_gz_deb))["Architecture"] == "amd64"
+
+    with pytest.raises(apt_repo.AptRepoError, match="Packages.gz: failed to decompress"):
+        apt_repo._decompress_bounded(_corrupt_deflate(gzip.compress(bytes(range(64)))),
+                                     fmt="gz", source="Packages.gz")
+
+
+@pytest.mark.parametrize(("text", "error"), [
+    ("Suite: noble\nSuite: noble\n", "duplicate Release header"),
+    ("SHA256:\nSHA256:\n", "duplicate Release hash section"),
+])
+def test_release_parser_rejects_duplicate_fields(text, error):
+    with pytest.raises(apt_repo.AptRepoError, match=error):
+        apt_repo._parse_release(text)
 
 
 def test_apt_repo_gpg_signing_verification_passphrase_and_tamper_rejection(tmp_path, monkeypatch):
