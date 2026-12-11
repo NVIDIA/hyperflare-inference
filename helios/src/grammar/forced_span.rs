@@ -68,6 +68,11 @@ impl SamplingInvariance {
         }
     }
 
+    /// Derives the invariance contract from live request sampling parameters.
+    pub const fn from_parameters(params: &crate::model::SamplingParameters) -> Self {
+        Self::new(params.temperature, params.top_k, params.top_p, params.min_p)
+    }
+
     /// True when all floating-point parameters are finite and in valid ranges.
     pub fn is_finite_valid(&self) -> bool {
         self.temperature.is_finite()
@@ -78,9 +83,11 @@ impl SamplingInvariance {
             && self.min_p >= 0.0
     }
 
-    /// True when decoding selects the exact argmax token.
+    /// True when decoding selects the exact argmax token (`temperature == 0.0` or Helios
+    /// positive-temperature greedy mode `top_k == 1` with `min_p <= 1.0`, where ties share
+    /// identical probability mass and survive `top_p > 0` and `min_p <= 1.0` symmetrically).
     pub fn is_greedy(&self) -> bool {
-        self.is_finite_valid() && self.temperature == 0.0
+        self.is_finite_valid() && (self.temperature == 0.0 || (self.top_k == 1 && self.min_p <= 1.0))
     }
 
     /// True when sampling draws from the full softmax without top-k, top-p, or min-p truncation.
@@ -798,6 +805,13 @@ mod tests {
         assert!(greedy.is_exact_for_position(false));
         assert!(greedy.is_exact_for_position(true));
         assert!(greedy.allows_unmasked_bonus_token());
+
+        let top_k_one = SamplingInvariance::new(1.0, 1, 0.95, 0.0);
+        assert!(top_k_one.is_greedy());
+        assert!(!top_k_one.is_untruncated_softmax());
+        assert!(top_k_one.is_exact_for_position(false));
+        assert!(top_k_one.is_exact_for_position(true));
+        assert!(top_k_one.allows_unmasked_bonus_token());
 
         let softmax = SamplingInvariance::pure_softmax(0.8);
         assert!(!softmax.is_greedy());
