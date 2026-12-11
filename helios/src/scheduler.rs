@@ -928,6 +928,11 @@ pub struct Admitted {
     /// Destination ids of the restore this admission started; `None` when the
     /// request joined a restore already in flight or needs none.
     pub ticket: Option<InboundTicket>,
+    /// Prefix key of the GPU lookup checkpoint actually retained and touched by
+    /// this admission; `None` on cold admissions, split admissions, or when the
+    /// lookup checkpoint was evicted during resource preparation.
+    #[cfg(feature = "server")]
+    pub(crate) reused_key: Option<flare_selene::PrefixKey>,
 }
 
 /// Scheduler-owned destination of one host-to-GPU restore. Its pages, snapshot,
@@ -3796,10 +3801,18 @@ impl RequestScheduler {
         let touch_lookup = inbound
             .as_ref()
             .is_none_or(|inbound| inbound.split_child.is_none());
+        #[cfg(feature = "server")]
+        let mut reused_key = None;
         if touch_lookup
             && let Some(id) = lookup.checkpoint
             && self.cache.checkpoint(id).is_ok()
         {
+            #[cfg(feature = "server")]
+            {
+                reused_key = (lookup.consumed_tokens != 0)
+                    .then(|| history.key_at(lookup.consumed_tokens))
+                    .flatten();
+            }
             if fresh_admission {
                 self.cache.touch_hit(id, demand_epoch)?;
             } else {
@@ -3971,7 +3984,12 @@ impl RequestScheduler {
         if prefix.is_some() || inbound.is_some() {
             self.bump_prefix_topology();
         }
-        Ok(Admitted { handle, ticket })
+        Ok(Admitted {
+            handle,
+            ticket,
+            #[cfg(feature = "server")]
+            reused_key,
+        })
     }
 
     /// Completes the restore for `key`.
@@ -4144,6 +4162,38 @@ impl RequestScheduler {
     #[cfg(feature = "server")]
     pub(crate) fn has_inbound_waiting(&self) -> bool {
         !self.tickets.is_empty()
+    }
+
+    /// Host-store reuse eligibility for the in-flight inbound restore of `key`,
+    /// inspected before `finish_inbound` removes the ticket:
+    /// returns `(has_fresh_offloadable_waiter, has_any_offloadable_waiter)` across
+    /// waiters still live according to `is_live` (excluding cancelled clients).
+    #[cfg(feature = "server")]
+    pub(crate) fn inbound_host_reuse_eligibility(
+        &self,
+        key: &PrefixKey,
+        is_live: impl Fn(RequestHandle) -> bool,
+    ) -> (bool, bool) {
+        let Some(ticket) = self.tickets.get(key) else {
+            return (false, false);
+        };
+        let mut any_offloadable = false;
+        let mut fresh_offloadable = false;
+        for &(handle, fresh) in &ticket.waiters {
+            if !is_live(handle) {
+                continue;
+            }
+            let allows_offload = self
+                .request(handle)
+                .is_ok_and(|request| request.cache_write_policy.allows_host_offload());
+            if allows_offload {
+                any_offloadable = true;
+                if fresh {
+                    fresh_offloadable = true;
+                }
+            }
+        }
+        (fresh_offloadable, any_offloadable)
     }
 
     /// GPU-ready checkpoints offered since the previous call, each once and

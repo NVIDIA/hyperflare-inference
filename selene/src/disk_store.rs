@@ -7,17 +7,16 @@
 //! Records retained as files, moved through registered host staging.
 //!
 //! [`DiskStore`] indexes the record files under one directory, accounts their
-//! bytes against a limit, and evicts under the tree policy of the index: the
-//! least recently used unpinned leaf is unlinked, and when every leaf is pinned
-//! the least recently used single-child ancestor is compacted by truncating its
-//! file at the row segment. Every byte movement goes through a [`DiskTransport`].
+//! bytes against a limit, and uses GDSF with an LRU fallback for unpriced
+//! records. Eviction unlinks unpinned leaves or truncates redundant interior
+//! rows at the row segment. Every byte movement goes through a [`DiskTransport`].
 //! [`Staged`] streams records between GPU ids and files through a registered
 //! shared slot pool, the shared transfer threads, and the disk thread, in windows of
 //! at most [`WINDOW_PAGES`] pages. Outbound and caller-buffer pipelines stage at
 //! most [`WINDOWS_IN_FLIGHT`] windows per record. Each device `fetch` holds at
 //! most [`WINDOWS_IN_FLIGHT`] active window credits and runs plans out of order:
 //! concurrent fetches reading the same record file share one open handle and
-//! attach as followers to [`WINDOW_PAGES`]-aligned windows (staging raw v1–v3
+//! attach as followers to [`WINDOW_PAGES`]-aligned windows (staging raw v1-v3
 //! records in shared slots or v4 packed records in shared `ReadPacked` buffers)
 //! while those windows remain referenced, submitting one GPU upload per follower.
 //! It also moves records between files and caller-owned host buffers retained by
@@ -27,6 +26,8 @@
 //! segment holds its [`TransportEvent::Fetched`] event until the file close
 //! settles on the disk thread so no disk read outlives the caller's index pin.
 
+#[cfg(test)]
+use crate::shared::index::Eviction;
 #[cfg(test)]
 use crate::store::TierStore;
 
@@ -58,7 +59,7 @@ use super::{
     copier::{self, Direction, PageCopier, SharedCopier},
     disk::{self, DiskThread, Operation},
     geometry::invalid,
-    index::{Eviction, Index, Match, Node},
+    index::{Index, Match, Node},
     record::{self, Header, Scanned},
     slab::{SlabPool, Slot, WINDOW_PAGES},
 };
@@ -235,9 +236,9 @@ struct Buffers {
 
 impl Buffers {
     fn slot_count(&self) -> usize {
-        self.slots
-            .as_ref()
-            .map_or(0, |(pages, row)| pages.len() + row.as_ref().map_or(0, Vec::len))
+        self.slots.as_ref().map_or(0, |(pages, row)| {
+            pages.len() + row.as_ref().map_or(0, Vec::len)
+        })
     }
 }
 
@@ -387,9 +388,10 @@ fn build_packed_write_pinned(
             "pinned packed payload spans total {actual_bytes} bytes; units expect {expected_bytes}"
         )));
     }
-    let ordered = units
-        .windows(2)
-        .all(|w| (w[0].kind, w[0].logical_index, w[0].stored_rank) <= (w[1].kind, w[1].logical_index, w[1].stored_rank));
+    let ordered = units.windows(2).all(|w| {
+        (w[0].kind, w[0].logical_index, w[0].stored_rank)
+            <= (w[1].kind, w[1].logical_index, w[1].stored_rank)
+    });
     let any_packet = units
         .iter()
         .any(|u| u.representation == Representation::Packet as i32);
@@ -2495,10 +2497,11 @@ impl DiskStore {
             None => true,
             Some(layout) => {
                 !receive_profiles.is_empty()
-                    && layout
-                        .required_profiles(record.row)
-                        .iter()
-                        .all(|p| receive_profiles.iter().any(|r| r.as_slice() == p.as_slice()))
+                    && layout.required_profiles(record.row).iter().all(|p| {
+                        receive_profiles
+                            .iter()
+                            .any(|r| r.as_slice() == p.as_slice())
+                    })
             }
         };
         let expected: Vec<_> = scanned.iter().filter(|r| can_read(r)).collect();
@@ -2553,6 +2556,15 @@ impl DiskStore {
                     failed: false,
                 },
             )?;
+            let row_bytes = if record.row {
+                record.bytes.saturating_sub(record.header.row_segment)
+            } else {
+                0
+            };
+            index.set_units(&record.header.key, record.bytes, row_bytes);
+            let row_compactable = record.header.parent.is_some()
+                && record.header.capture_role() == crate::CaptureRole::Endpoint;
+            index.set_eviction_eligibility(&record.header.key, true, row_compactable);
             used += record.bytes;
         }
         let mut by_age: Vec<&Scanned> = scanned.iter().collect();
@@ -3047,6 +3059,28 @@ impl DiskStore {
         self.index.node(key).map(|node| &node.location)
     }
 
+    fn disk_node_units(node: &Node<DiskRecord>) -> (u64, u64) {
+        let row_bytes = if node.row {
+            node.location
+                .bytes
+                .saturating_sub(node.location.header.row_segment)
+        } else {
+            0
+        };
+        (node.location.bytes, row_bytes)
+    }
+
+    pub(crate) fn sync_index_units(&mut self, key: &PrefixKey) {
+        if let Some(node) = self.index.node(key) {
+            let (evict_units, row_units) = Self::disk_node_units(node);
+            let row_compactable = node.parent.is_some()
+                && node.location.header.capture_role() == crate::CaptureRole::Endpoint;
+            self.index.refresh_node_with_units(key, evict_units, row_units);
+            self.index
+                .set_eviction_eligibility(key, true, row_compactable);
+        }
+    }
+
     /// Keys whose files were unlinked since the previous call.
     pub fn take_evicted(&mut self) -> Vec<PrefixKey> {
         std::mem::take(&mut self.evicted)
@@ -3366,6 +3400,7 @@ impl DiskStore {
                 self.reserved_records += 1;
             }
             self.reserved_bytes += bytes;
+            self.sync_index_units(&key);
         } else if let Some(old) = replacement {
             let was_ready = self.index.node(&key).unwrap().ready;
             if was_ready {
@@ -3379,6 +3414,7 @@ impl DiskStore {
                 self.reserved_records += 1;
                 self.reserved_bytes += bytes;
             }
+            self.sync_index_units(&key);
         } else {
             self.index
                 .insert(key, parent, bucket, tail_pages, row, false, location)?;
@@ -3386,6 +3422,7 @@ impl DiskStore {
                 self.reserved_records += 1;
                 self.reserved_bytes += bytes;
             }
+            self.sync_index_units(&key);
         }
         if !parked {
             self.index.pin(&key)?;
@@ -3499,6 +3536,7 @@ impl DiskStore {
                 }
             };
             self.index.set_ready(&key, ready)?;
+            self.sync_index_units(&key);
             self.index.unpin(&key)?;
             if !prior_readable {
                 self.evicted.push(key);
@@ -3513,6 +3551,7 @@ impl DiskStore {
         match result {
             Ok(bytes) => {
                 self.index.set_ready(&key, true)?;
+                self.sync_index_units(&key);
                 self.index.unpin(&key)?;
                 if bytes > 0 {
                     self.reserved_records -= 1;
@@ -3663,6 +3702,7 @@ impl DiskStore {
                 self.thinning.insert(key);
             } else if self.compact(&key).is_ok() {
                 self.index.drop_row(&key);
+                self.sync_index_units(&key);
                 self.stats.rows_thinned[1] += 1;
             }
             if self.free_retention_bytes() > headroom {
@@ -3700,9 +3740,23 @@ impl DiskStore {
             let spill = self.spill;
             let announce = self.announce.as_ref();
             let drain = self.drain_eviction.as_ref();
-            match self.index.evict(
+            let keep_ancestor = |node: &Node<DiskRecord>| {
+                drain.is_some_and(|d| {
+                    node.accessed() >= d.cutoff_accessed || d.protected.contains(&node.key)
+                }) || (spill && announce.is_some_and(|a| a.view.contains(&node.key)))
+            };
+            let Some(selection) = self.index.select_gdsf(
                 true,
                 |node| {
+                    debug_assert_eq!(
+                        (node.evict_units(), node.row_units()),
+                        Self::disk_node_units(node)
+                    );
+                    debug_assert_eq!(
+                        node.row_compactable(),
+                        node.parent.is_some()
+                            && node.location.header.capture_role() == crate::CaptureRole::Endpoint
+                    );
                     drain.is_none_or(|d| {
                         node.accessed() < d.cutoff_accessed && !d.protected.contains(&node.key)
                     }) && (node.children() == 0
@@ -3710,28 +3764,26 @@ impl DiskStore {
                             && node.location.header.capture_role()
                                 == crate::CaptureRole::Endpoint))
                 },
-                |node| {
-                    drain.is_some_and(|d| {
-                        node.accessed() >= d.cutoff_accessed || d.protected.contains(&node.key)
-                    }) || (spill && announce.is_some_and(|a| a.view.contains(&node.key)))
-                },
-            ) {
-                Some(Eviction::Leaves(nodes)) => {
-                    self.stats.dropped[3] += nodes.len() as u64;
-                    self.unlink_batch(nodes)?;
+                &keep_ancestor,
+            ) else {
+                if request_input_reclaim
+                    && let Some(budget) = &self.budget
+                {
+                    budget.request_input_reclaim(bytes);
                 }
-                Some(Eviction::Compacted(key)) => {
-                    self.stats.dropped[3] += 1;
-                    self.compact(&key)?;
-                }
-                None => {
-                    if request_input_reclaim
-                        && let Some(budget) = &self.budget
-                    {
-                        budget.request_input_reclaim(bytes);
-                    }
-                    return Ok(false);
-                }
+                return Ok(false);
+            };
+            if selection.is_compaction {
+                let key = selection.key;
+                self.compact(&key)?;
+                self.index.drop_row(&key);
+                self.sync_index_units(&key);
+                self.index.note_compaction_eviction(&selection);
+                self.stats.dropped[3] += 1;
+            } else {
+                let nodes = self.index.remove_evicted(&selection, keep_ancestor)?;
+                self.stats.dropped[3] += nodes.len() as u64;
+                self.unlink_batch(nodes)?;
             }
         }
         Ok(self.budget.is_none()
@@ -4157,6 +4209,7 @@ impl DiskStore {
         let freed = node.location.bytes.saturating_sub(length);
         node.location.bytes = length;
         let path = node.location.path.clone();
+        self.sync_index_units(key);
         self.used = self.used.saturating_sub(freed);
         self.adjust_node_bytes(ready, failed, freed, false);
         let id = self.next_job();
@@ -4227,6 +4280,7 @@ impl DiskStore {
             self.unlink_batch(removed)?;
         } else {
             self.index.drop_row(key);
+            self.sync_index_units(key);
         }
         self.sync_budget();
         Ok(())
@@ -4319,11 +4373,11 @@ impl DiskStore {
                 }
                 match &result {
                     Ok(bytes) => {
-                        for key in job.nodes.iter().rev().skip(1).rev() {
+                        for key in &job.nodes {
                             self.index.access(key);
                         }
                         if let Some(key) = job.nodes.last() {
-                            self.reused(*key);
+                            self.index.touch_ancestors(key);
                         }
                         self.stats.fetched += 1;
                         self.stats.restores_by_tier[crate::Tier::Nvme as usize] += 1;
@@ -4379,6 +4433,7 @@ impl DiskStore {
                                 {
                                     let (ready, failed) = (node.ready, node.location.failed);
                                     node.location.bytes += reclaim.bytes;
+                                    self.sync_index_units(&reclaim.key);
                                     self.adjust_node_bytes(ready, failed, reclaim.bytes, true);
                                 }
                                 self.used = self.used.saturating_add(reclaim.bytes);
@@ -4524,6 +4579,10 @@ fn observe_inbound_rate(
 
 impl HostStore for DiskStore {
     fn reused(&mut self, key: PrefixKey) {
+        self.index.record_reuse(&key);
+    }
+
+    fn touched(&mut self, key: PrefixKey) {
         self.index.touch(&key);
     }
 
@@ -4594,10 +4653,12 @@ impl HostStore for DiskStore {
             .filter(|(_, segment)| segment.pages > 0 || segment.row)
             .map(|(&key, _)| key)
             .collect();
-        let rode_preexisting = self
-            .inbound
-            .values()
-            .any(|active| active.read_nodes.iter().any(|node| read_nodes.contains(node)));
+        let rode_preexisting = self.inbound.values().any(|active| {
+            active
+                .read_nodes
+                .iter()
+                .any(|node| read_nodes.contains(node))
+        });
         let id = self.next_job();
         let started = Instant::now();
         if let Err(error) = self.transport.fetch(id, plan, &ticket) {
@@ -11126,5 +11187,124 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disk_gdsf_capacity_eviction_protects_expensive_reused_record_from_cheap_scan() {
+        let geometry = geometry();
+        let directory = directory();
+        let mut h_exp = PrefixHistory::new(IDENTITY);
+        h_exp
+            .append(
+                &(0..256u32).map(|x| x.wrapping_add(101)).collect::<Vec<_>>(),
+                &[],
+            )
+            .unwrap();
+        let mut h_cheap = PrefixHistory::new(IDENTITY);
+        h_cheap
+            .append(
+                &(0..256u32).map(|x| x.wrapping_add(202)).collect::<Vec<_>>(),
+                &[],
+            )
+            .unwrap();
+        let mut h_in = PrefixHistory::new(IDENTITY);
+        h_in.append(
+            &(0..256u32).map(|x| x.wrapping_add(303)).collect::<Vec<_>>(),
+            &[],
+        )
+        .unwrap();
+
+        let rec_exp = endpoint_header(&geometry, &h_exp, 256, None);
+        let rec_cheap = endpoint_header(&geometry, &h_cheap, 256, None);
+        // rec_exp is older (mtime 10s ago), rec_cheap is newer (mtime 1s ago).
+        let records = vec![
+            scanned(&directory, rec_exp.clone(), 10, true),
+            scanned(&directory, rec_cheap.clone(), 1, true),
+        ];
+        let total: u64 = records.iter().map(|r| r.bytes).sum();
+        let (mut store, _log) = store_with(records, total);
+
+        store
+            .index_mut()
+            .set_prefill_saved_ns(&rec_exp.key, 500_000_000);
+        store
+            .index_mut()
+            .set_prefill_saved_ns(&rec_cheap.key, 10_000_000);
+        // Demonstrate reuse on rec_exp via HostStore::reused.
+        store.reused(rec_exp.key);
+
+        // Reserving a new 4-page record exceeds budget `total` and triggers Index::select_gdsf.
+        let key_in = h_in.key_at(256).unwrap();
+        let res = store
+            .reserve_capture(
+                key_in,
+                None,
+                h_in.bucket_at(256).unwrap(),
+                4,
+                true,
+                true,
+                crate::CaptureRole::Endpoint,
+            )
+            .unwrap();
+        assert!(res.is_some());
+        assert!(
+            store.index().contains(&rec_exp.key),
+            "expensive reused disk record must survive"
+        );
+        assert!(
+            !store.index().contains(&rec_cheap.key),
+            "newer cheap disk record must be evicted"
+        );
+        assert!(store.index().inflation_l() > 0);
+        assert!(store.index().gdsf_decisions() >= 1);
+    }
+
+    #[test]
+    fn disk_gdsf_completion_touch_does_not_award_reuse_multiplier() {
+        let Some(directory) = test_directory("disk", "gdsf-touch-no-reuse") else {
+            return;
+        };
+        let geometry = geometry();
+        let h_hot = history(256);
+        let mut h_scan = PrefixHistory::new(IDENTITY);
+        h_scan
+            .append(&(0..256u32).map(|x| x.wrapping_add(401)).collect::<Vec<_>>(), &[])
+            .unwrap();
+        let mut h_in = PrefixHistory::new(IDENTITY);
+        h_in.append(&(0..256u32).map(|x| x.wrapping_add(502)).collect::<Vec<_>>(), &[])
+            .unwrap();
+        let rec_hot = endpoint_header(&geometry, &h_hot, 256, None);
+        let rec_scan = endpoint_header(&geometry, &h_scan, 256, None);
+        let records = vec![
+            scanned(&directory, rec_hot.clone(), 10, true),
+            scanned(&directory, rec_scan.clone(), 1, true),
+        ];
+        let total: u64 = records.iter().map(|r| r.bytes).sum();
+        let (mut store, _log) = store_with(records, total);
+
+        store.index_mut().set_prefill_saved_ns(&rec_hot.key, 100_000_000);
+        store.index_mut().set_prefill_saved_ns(&rec_scan.key, 150_000_000);
+        store.reused(rec_hot.key);
+        store.touched(rec_scan.key);
+        assert!(store.index()[&rec_hot.key].reused());
+        assert!(!store.index()[&rec_scan.key].reused());
+
+        let key_in = h_in.key_at(256).unwrap();
+        let res = store
+            .reserve_capture(
+                key_in,
+                None,
+                h_in.bucket_at(256).unwrap(),
+                4,
+                true,
+                true,
+                crate::CaptureRole::Endpoint,
+            )
+            .unwrap();
+        assert!(res.is_some());
+        assert!(store.index().contains(&rec_hot.key));
+        assert!(!store.index().contains(&rec_scan.key));
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
     }
 }

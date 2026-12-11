@@ -6876,18 +6876,36 @@ impl<'a> Worker<'a> {
                 StoreEvent::Fetched { key, result } => {
                     self.row_restore_latency.finish(&key, result.is_ok());
                     let split_fetch = self.scheduler.is_split_inbound(&key);
-                    requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
-                    if let Ok(bytes) = result
-                        && let Some(id) = self.scheduler.cache().ready_by_prefix(&key)
-                        && (!split_fetch
-                            || self
-                                .scheduler
-                                .cache()
-                                .checkpoint(id)
-                                .is_ok_and(|cp| cp.tail_pages().is_empty()))
-                    {
-                        self.scheduler
-                            .mark_checkpoint_host_resident(id, Some(estimate_restore_ns(bytes)));
+                    let (has_fresh_reuse_waiter, has_offloadable_waiter) =
+                        self.scheduler.inbound_host_reuse_eligibility(&key, |handle| {
+                            self.active
+                                .get(handle.slot as usize)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|active| {
+                                    active.request == handle
+                                        && !active.incoming.cancelled.load(Ordering::Acquire)
+                                })
+                        });
+                    let fetch_requeued = self.scheduler.finish_inbound(key, result.is_ok())?;
+                    let settled_for_waiters = fetch_requeued.is_empty();
+                    requeued.extend(fetch_requeued);
+                    if let Ok(bytes) = result {
+                        if has_fresh_reuse_waiter && settled_for_waiters {
+                            store.reused(key);
+                        } else if has_offloadable_waiter {
+                            store.touched(key);
+                        }
+                        if let Some(id) = self.scheduler.cache().ready_by_prefix(&key)
+                            && (!split_fetch
+                                || self
+                                    .scheduler
+                                    .cache()
+                                    .checkpoint(id)
+                                    .is_ok_and(|cp| cp.tail_pages().is_empty()))
+                        {
+                            self.scheduler
+                                .mark_checkpoint_host_resident(id, Some(estimate_restore_ns(bytes)));
+                        }
                     }
                     // A ticket without waiters can become an evictable checkpoint without
                     // changing free counts. Its completion must still wake admissions.
@@ -6938,7 +6956,7 @@ impl<'a> Worker<'a> {
             store.evictions_lost();
         }
         for key in self.scheduler.take_reused() {
-            store.reused(key);
+            store.touched(key);
         }
         if released || fetched {
             for incoming in self
@@ -7908,22 +7926,20 @@ fn admit_with_host_store(
             cache_salt,
         )?,
     };
-    let reused = (plan.resident_tokens() != 0)
-        .then(|| plan.history().key_at(plan.resident_tokens()))
-        .flatten();
+    let mut reused = None;
+    let fresh_admission = accounting.is_none();
+    let allows_host_offload = spec.cache_write_policy.allows_host_offload();
     let result = (|| {
         use crate::offload::LookupOutcome;
         if plan.resident_tokens() == plan.history().token_count() {
-            return Ok(HostAdmission::Admitted(
-                scheduler.admit_planned_with_checkpoint_accounting(
-                    spec,
-                    plan,
-                    None,
-                    accounting.clone(),
-                )?
-                .handle,
+            let admitted = scheduler.admit_planned_with_checkpoint_accounting(
+                spec,
+                plan,
                 None,
-            ));
+                accounting.clone(),
+            )?;
+            reused = admitted.reused_key;
+            return Ok(HostAdmission::Admitted(admitted.handle, None));
         }
         let conditioned_inputs = conditioned_inputs_from_images(conditioned_images);
         let mut outcome = LookupOutcome::NoMatch;
@@ -8007,17 +8023,17 @@ fn admit_with_host_store(
         };
         let Some((hit, split_child, source, transfer_seconds, prefill_saved_seconds)) = selected
         else {
-            let handle = scheduler.admit_planned_with_checkpoint_accounting(
+            let admitted = scheduler.admit_planned_with_checkpoint_accounting(
                 spec,
                 plan,
                 None,
                 accounting.clone(),
-            )?
-            .handle;
+            )?;
+            reused = admitted.reused_key;
             // Lookups and cost histograms count once per admitted request, not per waiting probe.
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
-            return Ok(HostAdmission::Admitted(handle, Some(outcome)));
+            return Ok(HostAdmission::Admitted(admitted.handle, Some(outcome)));
         };
         if !scheduler.has_inbound_ticket(&hit.key) && !store.can_fetch(&hit) {
             if store.inbound_in_flight() > 0
@@ -8026,17 +8042,17 @@ fn admit_with_host_store(
                 return Ok(HostAdmission::DeferredStoreInbound);
             }
             restore_wait.retry_at = None;
-            let handle = scheduler.admit_planned_with_checkpoint_accounting(
+            let admitted = scheduler.admit_planned_with_checkpoint_accounting(
                 spec,
                 plan,
                 None,
                 accounting.clone(),
-            )?
-            .handle;
+            )?;
+            reused = admitted.reused_key;
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
             return Ok(HostAdmission::Admitted(
-                handle,
+                admitted.handle,
                 Some(LookupOutcome::EnqueueRejected),
             ));
         }
@@ -8062,17 +8078,22 @@ fn admit_with_host_store(
                     return Err(Error::Admission(AdmissionError::Capacity(failure)));
                 }
                 restore_wait.retry_at = None;
-                let handle = admit_with_checkpoint_accounting(
-                    scheduler,
-                    spec,
+                let fallback_plan = scheduler.plan_admission_with_core_parameters_and_salt(
+                    &spec,
                     core_parameters,
                     cache_salt,
+                )?;
+                let admitted = scheduler.admit_planned_with_checkpoint_accounting(
+                    spec,
+                    fallback_plan,
+                    None,
                     accounting.clone(),
                 )?;
+                reused = admitted.reused_key;
                 record_cost_samples(&cost_samples);
                 scheduler.record_host_lookup();
                 return Ok(HostAdmission::Admitted(
-                    handle,
+                    admitted.handle,
                     Some(LookupOutcome::CapacityRejected),
                 ));
             }
@@ -8081,6 +8102,7 @@ fn admit_with_host_store(
         record_cost_samples(&cost_samples);
         scheduler.record_host_lookup();
         let Some(ticket) = admitted.ticket else {
+            reused = admitted.reused_key;
             return Ok(HostAdmission::Admitted(
                 admitted.handle,
                 Some(LookupOutcome::Admitted),
@@ -8099,22 +8121,38 @@ fn admit_with_host_store(
             // No event follows a rejected fetch; this request is the ticket's only
             // waiter, so retire it and admit the request again without the store.
             scheduler.finish_inbound(key, false)?;
-            return admit_with_checkpoint_accounting(
-                scheduler,
-                spec,
+            let fallback_plan = scheduler.plan_admission_with_core_parameters_and_salt(
+                &spec,
                 core_parameters,
                 cache_salt,
+            )?;
+            let admitted = scheduler.admit_planned_with_checkpoint_accounting(
+                spec,
+                fallback_plan,
+                None,
                 Some(admitted_accounting),
-            )
-            .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
+            )?;
+            reused = admitted.reused_key;
+            return Ok(HostAdmission::Admitted(
+                admitted.handle,
+                Some(LookupOutcome::EnqueueRejected),
+            ));
         }
+        reused = admitted.reused_key;
         Ok(HostAdmission::Admitted(
             admitted.handle,
             Some(LookupOutcome::Admitted),
         ))
     })();
-    if matches!(result, Ok(HostAdmission::Admitted(..))) && let Some(key) = reused {
-        store.reused(key);
+    if matches!(result, Ok(HostAdmission::Admitted(..)))
+        && allows_host_offload
+        && let Some(key) = reused
+    {
+        if fresh_admission {
+            store.reused(key);
+        } else {
+            store.touched(key);
+        }
     }
     result
 }
