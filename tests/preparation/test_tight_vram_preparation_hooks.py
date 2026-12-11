@@ -237,6 +237,8 @@ def test_declaration_pool_explicit_flush_and_retire():
     ex: dict = {}
     with pytest.raises(TypeError, match="strings"):
         examples.set_declaration_pool(ex, _FakePool(0), exclude_prefixes=(123,))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="bare string"):
+        examples.set_declaration_pool(ex, _FakePool(0), exclude_prefixes="keep.")
 
     p0 = _FakePool(0)
     p1 = _FakePool(1)
@@ -341,6 +343,39 @@ def test_declaration_pool_rebind_clear_unpooled_realloc_and_error_recovery():
     assert examples._POOL_STATE not in ex2
 
 
+def test_scratch_pool_reentrant_with_declaration_tensor(monkeypatch):
+    entries = 0
+    exits = 0
+
+    @contextmanager
+    def _tracking_use_mem_pool(pool, *, device=None):
+        nonlocal entries, exits
+        entries += 1
+        try:
+            yield
+        finally:
+            exits += 1
+
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", _tracking_use_mem_pool)
+    pool = object.__new__(core_storage.ScratchPool)
+    pool.storage = SimpleNamespace(device=torch.device("cpu"))
+    pool.pool = object()
+    pool.pool_id = (1, 9)
+    pool.unbacked = []
+    pool.scope = None
+    pool._depth = 0
+
+    ex: dict = {}
+    examples.set_declaration_pool(ex, pool)
+    with pool:
+        assert entries == 1 and exits == 0
+        t = examples.declaration_tensor(ex, "nested.buf", (8,), torch.float32, "cpu")
+        assert t.shape == (8,)
+        assert entries == 1 and exits == 0
+    assert entries == 1 and exits == 1
+    assert pool.scope is None and pool._depth == 0
+
+
 def test_worker_device_bytes_override_and_tuning_growth_bytes_override(monkeypatch):
     with pytest.raises(ValueError):
         with compile_pool.worker_device_bytes_override(0):
@@ -356,14 +391,16 @@ def test_worker_device_bytes_override_and_tuning_growth_bytes_override(monkeypat
     # None overrides are no-ops.
     with compile_pool.worker_device_bytes_override(None):
         assert compile_pool._default_discrete_worker_device_bytes() == compile_pool._DISCRETE_WORKER_DEVICE_BYTES
-    with host_memory.tuning_growth_bytes_override(None):
-        assert host_memory._default_tuning_growth_bytes() == host_memory._TUNING_GROWTH_BYTES
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: SimpleNamespace(is_integrated=False))
     monkeypatch.setattr(host_memory, "device_memory_info", lambda dev: (1200 << 20, 96 << 30))
     monkeypatch.setattr(compile_pool, "device_memory_info", lambda dev: (1200 << 20, 96 << 30))
     monkeypatch.setattr(host_memory, "available_bytes", lambda: 128 << 30)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    with host_memory.tuning_growth_bytes_override(None):
+        _, noop_race = host_memory.tuning_limits("cuda:0", 4, headroom_bytes=512 << 20)
+        assert noop_race == 1
 
     # Default _TUNING_GROWTH_BYTES (1 GiB) with 512 MiB headroom exceeds 1200 MiB free -> race floor 1.
     _, default_race = host_memory.tuning_limits("cuda:0", 4, headroom_bytes=512 << 20)
@@ -374,7 +411,8 @@ def test_worker_device_bytes_override_and_tuning_growth_bytes_override(monkeypat
         workers, race = host_memory.tuning_limits("cuda:0", 4, headroom_bytes=512 << 20)
         assert workers >= 1 and race == (560 << 20) // 4
         assert host_memory.candidate_scratch_limit("cuda:0", headroom_bytes=512 << 20) == (560 << 20)
-    assert host_memory._default_tuning_growth_bytes() == host_memory._TUNING_GROWTH_BYTES
+    _, restored_race = host_memory.tuning_limits("cuda:0", 4, headroom_bytes=512 << 20)
+    assert restored_race == 1
 
     # Small-SoC integrated GPU preserves explicit override > 128 MiB without silently clamping.
     _, growth_small_default, _ = host_memory._integrated_tuning_budget(8 << 30)
@@ -474,6 +512,10 @@ def test_session_auxiliary_streams_and_multi_stream_seeding(monkeypatch):
         session.add_auxiliary_streams(_SyncOnlyEvent())
     with pytest.raises(TypeError, match="CUDA stream"):
         session.add_auxiliary_streams(_BoolStreamHandle())
+    with pytest.raises(ValueError, match="positive CUDA stream handle"):
+        session.add_auxiliary_streams(_FakeStream(0))
+    with pytest.raises(ValueError, match="positive CUDA stream handle"):
+        session.add_auxiliary_streams(_FakeStream(-7))
 
     session.add_auxiliary_streams((s1, s2, s1, None))
     assert capture._explicit_side_stream_handles(session) == (101, 202, 303)

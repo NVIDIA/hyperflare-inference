@@ -23,6 +23,11 @@ class _DeclarationPoolState:
     retired_pools: list[Any] = field(default_factory=list)
 
 
+def _record_retired_pool(state: _DeclarationPoolState, pool) -> None:
+    if pool is not None and pool not in state.retired_pools:
+        state.retired_pools.append(pool)
+
+
 def set_declaration_pool(
     examples,
     pool,
@@ -42,18 +47,19 @@ def set_declaration_pool(
     prior = examples.get(_POOL_STATE)
     if pool is None:
         if isinstance(prior, _DeclarationPoolState):
-            if prior.pool is not None and prior.pool not in prior.retired_pools:
-                prior.retired_pools.append(prior.pool)
+            _record_retired_pool(prior, prior.pool)
             prior.pool = None
             if not prior.retired_pools and not prior.pool_keys:
                 examples.pop(_POOL_STATE, None)
         return
+    if isinstance(exclude_prefixes, (str, bytes)):
+        raise TypeError("exclude_prefixes must be an iterable of strings, not a bare string")
     prefixes = tuple(exclude_prefixes)
     if any(not isinstance(prefix, str) for prefix in prefixes):
         raise TypeError("exclude_prefixes entries must be strings")
     if isinstance(prior, _DeclarationPoolState):
-        if prior.pool is not None and prior.pool is not pool and prior.pool not in prior.retired_pools:
-            prior.retired_pools.append(prior.pool)
+        if prior.pool is not pool:
+            _record_retired_pool(prior, prior.pool)
         prior.pool = pool
         prior.exclude_prefixes = prefixes
         return
@@ -97,8 +103,8 @@ def flush_declaration_pool(
             old_pool.release_backing()
         if retire and hasattr(old_pool, "retire"):
             old_pool.retire(discard_unbacked=True)
-        elif old_pool not in state.retired_pools:
-            state.retired_pools.append(old_pool)
+        else:
+            _record_retired_pool(state, old_pool)
     if next_pool is None:
         if state.retired_pools:
             state.pool = None

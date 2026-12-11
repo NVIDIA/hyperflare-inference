@@ -250,18 +250,20 @@ a distinct core-backed preparation pool registered with `CoreStorage`.
 
 For tight-VRAM exports where resident weights approach GPU capacity:
 - `Recipe.host_offload_bytes(world_size)` subtracts per-rank weights parked in
-  device-visible host memory from `Recipe.base_weights_bytes()`.
+  device-visible host memory from `Recipe.base_weights_bytes()` (clamped at `0`).
 - `ScratchPool.retire(discard_unbacked=True)` runs GC, frees all-inactive
   unbacked segments at zero VRAM cost via `empty_cache()`, and only remaps
   remaining live segments; calling `ScratchPool.retire()` without
   `discard_unbacked=True` raises `RuntimeError` while backing is released (and
   both paths re-raise any sticky `storage.error`). `ScratchPool.materialize()`
-  reconciles against segments still owned by the pool before remapping and
-  synchronizes after async zeroing.
+  reconciles against segments still owned by the pool before remapping, forwards
+  `gpudirect`, and synchronizes after async zeroing.
 - `set_declaration_pool(examples, pool, exclude_prefixes=())`,
   `flush_declaration_pool(examples, next_pool=..., retire=...)`, and
   `retire_declaration_pools(examples)` route declaration tensors into
-  explicitly flushed and retired `ScratchPool` instances at phase boundaries.
+  explicitly flushed and retired `ScratchPool` instances at phase boundaries
+  (passing `pool=None` unbinds future allocations while retaining prior pools
+  for `retire_declaration_pools()`).
 - `worker_device_bytes_override(nbytes)` and `tuning_growth_bytes_override(nbytes)`
   scope tighter per-worker and tuning-growth estimates without changing defaults.
 - `RecordedPreparationSession.add_auxiliary_streams(streams)` registers extra

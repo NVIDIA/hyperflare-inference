@@ -822,18 +822,35 @@ class ScratchPool:
         self.pool = torch.cuda.MemPool(storage._allocator.allocator())
         self.pool_id = self.pool.id
         self.unbacked = []
+        self.scope = None
+        self._depth = 0
 
     def __enter__(self):
         import torch
 
         if self.pool is None:
             raise RuntimeError("scratch allocations are closed")
-        self.scope = torch.cuda.use_mem_pool(self.pool, device=self.storage.device)
-        self.scope.__enter__()
+        depth = getattr(self, "_depth", 0)
+        if depth > 0:
+            self._depth = depth + 1
+            return self
+        scope = torch.cuda.use_mem_pool(self.pool, device=self.storage.device)
+        scope.__enter__()
+        self.scope = scope
+        self._depth = 1
         return self
 
     def __exit__(self, *exc):
-        self.scope.__exit__(*exc)
+        depth = getattr(self, "_depth", 0)
+        if depth > 1:
+            self._depth = depth - 1
+            return False
+        self._depth = 0
+        scope = self.scope
+        self.scope = None
+        if scope is not None:
+            return scope.__exit__(*exc)
+        return False
 
     def retire(self, *, discard_unbacked=False):
         """Close allocations and return cached segments after all allocation contexts have exited.

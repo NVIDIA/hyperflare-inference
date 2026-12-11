@@ -36,11 +36,6 @@ _SMALL_INTEGRATED_WORKER_BYTES = 1 << 30
 COMPILED_FORWARD_BYTES = 80 << 20
 
 
-def _default_tuning_growth_bytes() -> int:
-    override = _TUNING_GROWTH_BYTES_OVERRIDE.get()
-    return _TUNING_GROWTH_BYTES if override is None else override
-
-
 @contextmanager
 def tuning_growth_bytes_override(nbytes: int | None):
     """Temporarily scope the default tuning-growth reservation for a preparation block."""
