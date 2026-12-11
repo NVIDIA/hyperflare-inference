@@ -162,7 +162,7 @@ pub fn render(plan: &MemoryPlan, default_free: bool) -> String {
         if rank.prefix_cache_device_bytes != 0 {
             row(
                 &mut out,
-                "host prefix cache transfer streams and intake",
+                "host prefix cache device overhead (streams, intake, GPU codec)",
                 bytes(rank.prefix_cache_device_bytes),
             );
         }
