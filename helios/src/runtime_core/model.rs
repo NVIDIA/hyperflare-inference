@@ -707,6 +707,9 @@ impl NativeModel {
         let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
         let phase = progress.phase("Prepare kernels", Some(kernels + modules));
         let gpu_codec_cubins = self.gpu_codec_cubins.clone();
+        let recorded_stack_limit = cores
+            .first()
+            .and_then(|core| super::stack_limit::recorded_stack_limit(&core.context.limits));
         self.parallel(cores, files, |rank, core, path| unsafe {
             let codec_cubin = gpu_codec_cubins.get(rank.rank).map(|c| c.as_slice());
             rank.prepare_kernels_with_codec(
@@ -719,41 +722,15 @@ impl NativeModel {
                 free_before_upload,
             )
         })?;
-        let applied_stack_limits: Vec<_> = self
-            .ranks
-            .iter()
-            .filter_map(|rank| rank.applied_stack_limit.as_ref())
-            .collect();
-        if !applied_stack_limits.is_empty() {
-            let target = applied_stack_limits
+        let summary = super::stack_limit::format_kernel_stack_summary(
+            kernels,
+            cores.len(),
+            recorded_stack_limit,
+            self.ranks
                 .iter()
-                .map(|s| s.target)
-                .max()
-                .unwrap_or(0);
-            let largest = applied_stack_limits
-                .iter()
-                .map(|s| s.max_verified)
-                .max()
-                .unwrap_or(0);
-            let recorded = applied_stack_limits
-                .iter()
-                .map(|s| s.recorded)
-                .max()
-                .unwrap_or(0);
-            if applied_stack_limits.len() == cores.len() {
-                phase.finish(format!(
-                    "{kernels} kernels · stack {target} B (max {largest} B, recorded {recorded} B)"
-                ));
-            } else {
-                phase.finish(format!(
-                    "{kernels} kernels · stack {target} B ({}/{} ranks, max {largest} B, recorded {recorded} B)",
-                    applied_stack_limits.len(),
-                    cores.len(),
-                ));
-            }
-        } else {
-            phase.finish(format!("{kernels} kernels"));
-        }
+                .map(|rank| (rank.applied_stack_limit.as_ref(), &rank.kernel_stack)),
+        );
+        phase.finish(summary);
         let loaded_before: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
         let nodes = cores
             .iter()
