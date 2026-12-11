@@ -800,7 +800,6 @@ impl RequestScheduler {
             free_snapshots: BTreeSet::new(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: Vec::new(),
-            reclaimed_snapshot_pages: Vec::new(),
             page_holds_row_bytes: Vec::new(),
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(cache_memory::ProjectionScratch::default()),

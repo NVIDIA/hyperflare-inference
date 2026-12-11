@@ -1733,3 +1733,94 @@ fn threaded_coordinator_propagates_cleared_pages_across_all_ranks() {
     }
     assert!(coord.close().drained);
 }
+
+#[test]
+fn zero_local_and_peer_caches_validates_enqueues_and_syncs_all_peers() {
+    let mut peer1_cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
+    peer1_cache.page_capacity = 8;
+    let mut peer2_cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
+    peer2_cache.page_capacity = 8;
+    let mut empty_planes_cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
+    empty_planes_cache.page_capacity = 8;
+    empty_planes_cache.planes.clear();
+
+    let peers = [
+        (&peer1_cache, 1usize),
+        (&empty_planes_cache, 2usize),
+        (&peer2_cache, 3usize),
+    ];
+
+    // Out-of-bounds page on any peer fails before local or peer enqueue runs.
+    let mut touched = false;
+    let err = super::zero_local_and_peer_caches(
+        &mut touched,
+        &[8],
+        &peers,
+        |touched, _| {
+            *touched = true;
+            Ok(())
+        },
+        |touched, _, _, _| {
+            *touched = true;
+            Ok(())
+        },
+        |touched| {
+            *touched = true;
+            Ok(())
+        },
+        |touched, _, _| {
+            *touched = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("exceeds cache page capacity"), "{err}");
+    assert!(!touched, "bounds validation must precede local and peer zeroing");
+
+    // Valid pages enqueue local + all peers first, then synchronize local + every non-empty peer.
+    let mut state: (Vec<String>, Vec<(usize, Vec<(u64, u64)>)>) = (Vec::new(), Vec::new());
+    super::zero_local_and_peer_caches(
+        &mut state,
+        &[5, 4, 5, 1],
+        &peers,
+        |(events, _), pages| {
+            events.push(format!("enqueue_local:{pages:?}"));
+            Ok(())
+        },
+        |(events, peer_runs_seen), _cache, peer_id, runs| {
+            events.push(format!("enqueue_peer:{peer_id}"));
+            peer_runs_seen.push((*peer_id, runs.to_vec()));
+            Ok(())
+        },
+        |(events, _)| {
+            events.push("sync_local".into());
+            Ok(())
+        },
+        |(events, _), _cache, peer_id| {
+            events.push(format!("sync_peer:{peer_id}"));
+            Ok(())
+        },
+    )
+    .unwrap();
+    let (events, peer_runs_seen) = state;
+    assert_eq!(
+        peer_runs_seen,
+        vec![
+            (1, vec![(1, 1), (4, 2)]),
+            (2, vec![(1, 1), (4, 2)]),
+            (3, vec![(1, 1), (4, 2)]),
+        ]
+    );
+    assert_eq!(
+        events,
+        vec![
+            "enqueue_local:[5, 4, 5, 1]",
+            "enqueue_peer:1",
+            "enqueue_peer:2",
+            "enqueue_peer:3",
+            "sync_local",
+            "sync_peer:1",
+            "sync_peer:3",
+        ]
+    );
+}

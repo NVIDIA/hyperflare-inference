@@ -860,3 +860,693 @@ mod synthetic_cuda_fault_tests {
         }
     }
 }
+
+mod two_gpu_kv_zeroing_cuda_tests {
+    use super::*;
+    use crate::{
+        Error, ExecutionError,
+        cache::PageId,
+        execution::{
+            COMPLETION_METADATA_FIELDS, GraphExecutor, GraphKind, TensorParallelExecutor, Upload,
+            parallel::serve_rank,
+        },
+        runtime_core::driver::{CopyEndpoint, CopyParams, Driver, Handle},
+    };
+    use std::ptr::null_mut;
+
+    const VECTOR_RECORD_FIELDS: usize = COMPLETION_METADATA_FIELDS + 16;
+    const KV_PAGES: usize = 8;
+    const PAGE_BYTES: usize = 4096;
+    const PLANE_BYTES: usize = KV_PAGES * PAGE_BYTES;
+    const PLANE_K_NAN: u8 = 0x7F;
+    const PLANE_V_NAN: u8 = 0xFF;
+
+    fn encoded_completion_template() -> Vec<u8> {
+        let mut words = vec![0i64; 4 * VECTOR_RECORD_FIELDS];
+        for lane in 0..4 {
+            let base = lane * VECTOR_RECORD_FIELDS;
+            words[base] = 1; // generation
+            words[base + 1] = 1; // submission_sequence (overwritten live by graph)
+            words[base + 2] = 4; // consumed_tokens
+            words[base + 3] = 1; // generated_tokens
+            words[base + 4] = 42; // token_id
+            words[base + 5] = 1; // status: active
+            words[base + 6] = 0; // error_code
+            words[base + 7] = 0; // reserved
+            words[base + 8] = 1; // emitted_count
+            words[base + 15] = 1; // verification_width
+            words[base + 16] = 42;
+            for idx in 17..VECTOR_RECORD_FIELDS {
+                words[base + idx] = -1;
+            }
+        }
+        words.into_iter().flat_map(i64::to_le_bytes).collect()
+    }
+
+    fn tokens_payload(vals: [i64; 4]) -> Vec<u8> {
+        vals.into_iter().flat_map(i64::to_le_bytes).collect()
+    }
+
+    struct SyntheticKvRank {
+        driver: Driver,
+        context: Handle,
+        allocations: Vec<u64>,
+        templates: Vec<Handle>,
+        executables: Vec<Handle>,
+        plane_k: u64,
+        plane_v: u64,
+        captured_k: u64,
+        captured_v: u64,
+        manifest: ExecutionManifest,
+    }
+
+    impl SyntheticKvRank {
+        fn new(ordinal: i32) -> Self {
+            let driver = Driver::load().expect("CUDA driver must load");
+            let mut device = 0;
+            let mut context = null_mut();
+            let mut allocations = Vec::new();
+            let mut templates = Vec::new();
+            let mut executables = Vec::new();
+
+            let slot_bytes = 4 * VECTOR_RECORD_FIELDS * 8;
+            let records_bytes = 2 * slot_bytes;
+
+            let alloc = |driver: &Driver, allocations: &mut Vec<u64>, bytes: usize| -> u64 {
+                let mut ptr = 0u64;
+                unsafe {
+                    driver
+                        .check("cuMemAlloc_v2", (driver.allocate)(&mut ptr, bytes))
+                        .unwrap();
+                }
+                allocations.push(ptr);
+                ptr
+            };
+
+            unsafe {
+                driver.check("cuInit", (driver.init)(0)).unwrap();
+                driver
+                    .check("cuDeviceGet", (driver.device)(&mut device, ordinal))
+                    .unwrap();
+                driver
+                    .check(
+                        "cuCtxCreate_v2",
+                        (driver.context_create)(&mut context, 0, device),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuCtxSetCurrent", (driver.context_set)(context))
+                    .unwrap();
+            }
+
+            let frame_index = alloc(&driver, &mut allocations, 4);
+            let submission_sequence = alloc(&driver, &mut allocations, 8);
+            let completion_records = alloc(&driver, &mut allocations, records_bytes);
+            let tokens = alloc(&driver, &mut allocations, 32);
+            let device_sink = alloc(&driver, &mut allocations, 32);
+            let normal_template = alloc(&driver, &mut allocations, slot_bytes);
+            let state_rows = alloc(&driver, &mut allocations, 4096);
+            let plane_k = alloc(&driver, &mut allocations, PLANE_BYTES);
+            let plane_v = alloc(&driver, &mut allocations, PLANE_BYTES);
+            let captured_k = alloc(&driver, &mut allocations, PLANE_BYTES);
+            let captured_v = alloc(&driver, &mut allocations, PLANE_BYTES);
+
+            let template_bytes = encoded_completion_template();
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyHtoD_v2",
+                        (driver.upload)(
+                            normal_template,
+                            template_bytes.as_ptr().cast(),
+                            template_bytes.len(),
+                        ),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuMemsetD8_v2", (driver.zero)(device_sink, 0, 32))
+                    .unwrap();
+                driver
+                    .check("cuMemsetD8_v2", (driver.zero)(state_rows, 0, 4096))
+                    .unwrap();
+            }
+
+            // Capture a CUDA graph that writes valid completion records AND copies both KV cache
+            // planes into `captured_{k,v}` during `cuGraphLaunch`, proving that in-stream
+            // `cuMemsetD8Async` clearing happens strictly before the graph reads KV pages.
+            let mut graph = null_mut();
+            let mut exec_decode = null_mut();
+            unsafe {
+                driver
+                    .check("cuGraphCreate", (driver.graph_create)(&mut graph, 0))
+                    .unwrap();
+                let add_copy = |src: u64, dst: u64, width: usize, dep: Option<Handle>| -> Handle {
+                    let endpoint = |addr| CopyEndpoint {
+                        memory_type: 2,
+                        device: addr,
+                        pitch: width,
+                        height: 1,
+                        ..CopyEndpoint::default()
+                    };
+                    let params = CopyParams {
+                        source: endpoint(src),
+                        destination: endpoint(dst),
+                        width,
+                        height: 1,
+                        depth: 1,
+                    };
+                    let mut node = null_mut();
+                    let deps = dep.as_ref().map_or(std::ptr::null(), |d| d as *const _);
+                    let dep_count = usize::from(dep.is_some());
+                    driver
+                        .check(
+                            "cuGraphAddMemcpyNode",
+                            (driver.graph_copy)(
+                                &mut node, graph, deps, dep_count, &params, context,
+                            ),
+                        )
+                        .unwrap();
+                    node
+                };
+                let slot0 = add_copy(normal_template, completion_records, slot_bytes, None);
+                let slot1 = add_copy(
+                    normal_template,
+                    completion_records + slot_bytes as u64,
+                    slot_bytes,
+                    None,
+                );
+                for lane in 0..4 {
+                    let seq_offset = (lane * VECTOR_RECORD_FIELDS + 1) * 8;
+                    add_copy(
+                        submission_sequence,
+                        completion_records + seq_offset as u64,
+                        8,
+                        Some(slot0),
+                    );
+                    add_copy(
+                        submission_sequence,
+                        completion_records + (slot_bytes + seq_offset) as u64,
+                        8,
+                        Some(slot1),
+                    );
+                }
+                add_copy(tokens, device_sink, 32, None);
+                add_copy(plane_k, captured_k, PLANE_BYTES, None);
+                add_copy(plane_v, captured_v, PLANE_BYTES, None);
+                driver
+                    .check(
+                        "cuGraphInstantiateWithFlags",
+                        (driver.graph_instantiate)(&mut exec_decode, graph, 0),
+                    )
+                    .unwrap();
+            }
+            templates.push(graph);
+            executables.push(exec_decode);
+
+            let mut manifest = super::super::super::tests::manifest();
+            let expected_buffers = [
+                ("frame_index", 4, frame_index),
+                ("submission_sequence", 8, submission_sequence),
+                ("completion_records", records_bytes, completion_records),
+                ("tokens", 32, tokens),
+            ];
+            assert_eq!(manifest.buffers.len(), expected_buffers.len());
+            for (buf, (name, nbytes, address)) in manifest.buffers.iter_mut().zip(expected_buffers)
+            {
+                assert_eq!((buf.name.as_str(), buf.nbytes), (name, nbytes));
+                buf.address = address as usize;
+            }
+            manifest.context = context as usize;
+            manifest.device = device;
+            manifest.graphs[0].kind = GraphKind::Decode;
+            manifest.graphs[0].handle = exec_decode as usize;
+            manifest.cache = Some(flare_selene::CacheGeometry {
+                page_tokens: 64,
+                page_capacity: KV_PAGES as u64,
+                row_capacity: 4,
+                row: flare_selene::Plane {
+                    name: "state_rows".into(),
+                    address: state_rows,
+                    unit_bytes: 1024,
+                },
+                planes: vec![
+                    flare_selene::Plane {
+                        name: "kv_k".into(),
+                        address: plane_k,
+                        unit_bytes: PAGE_BYTES as u64,
+                    },
+                    flare_selene::Plane {
+                        name: "kv_v".into(),
+                        address: plane_v,
+                        unit_bytes: PAGE_BYTES as u64,
+                    },
+                ],
+                snapshot_pages: Vec::new(),
+                codec_fields: Vec::new(),
+                placement: Default::default(),
+            });
+            manifest.validate().expect("synthetic KV manifest must validate");
+
+            Self {
+                driver,
+                context,
+                allocations,
+                templates,
+                executables,
+                plane_k,
+                plane_v,
+                captured_k,
+                captured_v,
+                manifest,
+            }
+        }
+
+        fn bind_context(&self) {
+            unsafe {
+                self.driver
+                    .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))
+                    .unwrap();
+            }
+        }
+
+        fn seed_nan_planes(&self) {
+            unsafe {
+                self.driver
+                    .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))
+                    .unwrap();
+                self.driver
+                    .check(
+                        "cuMemsetD8_v2",
+                        (self.driver.zero)(self.plane_k, PLANE_K_NAN, PLANE_BYTES),
+                    )
+                    .unwrap();
+                self.driver
+                    .check(
+                        "cuMemsetD8_v2",
+                        (self.driver.zero)(self.plane_v, PLANE_V_NAN, PLANE_BYTES),
+                    )
+                    .unwrap();
+                self.driver
+                    .check(
+                        "cuMemsetD8_v2",
+                        (self.driver.zero)(self.captured_k, 0xAA, PLANE_BYTES),
+                    )
+                    .unwrap();
+                self.driver
+                    .check(
+                        "cuMemsetD8_v2",
+                        (self.driver.zero)(self.captured_v, 0xBB, PLANE_BYTES),
+                    )
+                    .unwrap();
+                self.driver
+                    .check("cuCtxSynchronize", (self.driver.context_sync)())
+                    .unwrap();
+            }
+        }
+
+        fn download_pair(&self, ptr_k: u64, ptr_v: u64) -> (Vec<u8>, Vec<u8>) {
+            let mut k = vec![0u8; PLANE_BYTES];
+            let mut v = vec![0u8; PLANE_BYTES];
+            unsafe {
+                self.driver
+                    .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))
+                    .unwrap();
+                self.driver
+                    .check(
+                        "cuMemcpyDtoH_v2",
+                        (self.driver.download)(k.as_mut_ptr().cast(), ptr_k, PLANE_BYTES),
+                    )
+                    .unwrap();
+                self.driver
+                    .check(
+                        "cuMemcpyDtoH_v2",
+                        (self.driver.download)(v.as_mut_ptr().cast(), ptr_v, PLANE_BYTES),
+                    )
+                    .unwrap();
+            }
+            (k, v)
+        }
+
+        fn read_planes(&self) -> (Vec<u8>, Vec<u8>) {
+            self.download_pair(self.plane_k, self.plane_v)
+        }
+
+        fn read_captured(&self) -> (Vec<u8>, Vec<u8>) {
+            self.download_pair(self.captured_k, self.captured_v)
+        }
+
+        fn release_after_sync(&mut self) {
+            if self.context.is_null() {
+                return;
+            }
+            let context = std::mem::replace(&mut self.context, null_mut());
+            unsafe {
+                self.driver
+                    .check("cuCtxSetCurrent", (self.driver.context_set)(context))
+                    .expect("cuCtxSetCurrent failed during teardown");
+                self.driver
+                    .check("cuCtxSynchronize", (self.driver.context_sync)())
+                    .expect("cuCtxSynchronize failed during teardown");
+                for exec in self.executables.drain(..).rev() {
+                    self.driver
+                        .check("cuGraphExecDestroy", (self.driver.executable_destroy)(exec))
+                        .unwrap();
+                }
+                for graph in self.templates.drain(..).rev() {
+                    self.driver
+                        .check("cuGraphDestroy", (self.driver.graph_destroy)(graph))
+                        .unwrap();
+                }
+                for ptr in self.allocations.drain(..).rev() {
+                    self.driver
+                        .check("cuMemFree_v2", (self.driver.free)(ptr))
+                        .unwrap();
+                }
+                self.driver
+                    .check("cuCtxDestroy_v2", (self.driver.context_destroy)(context))
+                    .unwrap();
+            }
+        }
+    }
+
+    impl Drop for SyntheticKvRank {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                self.release_after_sync();
+            }
+        }
+    }
+
+    fn assert_plane_bytes(label: &str, k: &[u8], v: &[u8], zero_pages: &[usize]) {
+        for page in 0..KV_PAGES {
+            let range = page * PAGE_BYTES..(page + 1) * PAGE_BYTES;
+            if zero_pages.contains(&page) {
+                assert!(
+                    k[range.clone()].iter().all(|&b| b == 0x00),
+                    "{label}: plane kv_k page {page} must be 0x00"
+                );
+                assert!(
+                    v[range].iter().all(|&b| b == 0x00),
+                    "{label}: plane kv_v page {page} must be 0x00"
+                );
+            } else {
+                assert!(
+                    k[range.clone()].iter().all(|&b| b == PLANE_K_NAN),
+                    "{label}: untouched plane kv_k page {page} must retain 0x7F"
+                );
+                assert!(
+                    v[range].iter().all(|&b| b == PLANE_V_NAN),
+                    "{label}: untouched plane kv_v page {page} must retain 0xFF"
+                );
+            }
+        }
+    }
+
+    fn poll_local(executor: &mut GraphExecutor) -> FrameCompletion {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "timed out waiting for Local GPU completion");
+            if let Some(done) = executor.poll().unwrap() {
+                return done;
+            }
+            thread::yield_now();
+        }
+    }
+
+    fn poll_threaded(executor: &mut ThreadedExecutor) -> FrameCompletion {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "timed out waiting for Threaded GPU completion");
+            if let Some(done) = executor.poll().unwrap() {
+                return done;
+            }
+            thread::yield_now();
+        }
+    }
+
+    fn poll_parallel(executor: &mut TensorParallelExecutor) -> FrameCompletion {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "timed out waiting for Parallel GPU completion");
+            if let Some(done) = executor.poll().unwrap() {
+                return done;
+            }
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires 2 CUDA devices"]
+    fn two_gpu_local_threaded_and_parallel_zero_reclaimed_kv_pages_across_all_planes() {
+        let driver = Driver::load().expect("CUDA driver must load");
+        let uuids = driver
+            .visible_device_uuids()
+            .expect("CUDA device enumeration must succeed");
+        assert!(
+            uuids.len() >= 2,
+            "expected at least 2 visible CUDA devices, found {}",
+            uuids.len()
+        );
+        println!("LAYER4_2GPU visible_devices={} uuids={:?}", uuids.len(), uuids);
+
+        let payload = tokens_payload([10, 20, 30, 40]);
+        let uploads = [Upload {
+            buffer: "tokens",
+            offset: 0,
+            bytes: &payload,
+        }];
+
+        // =====================================================================
+        // Phase A: Local GraphExecutor on GPU 0 (in-stream cleared_pages +
+        // dedicated zero stream zero_kv_pages + live CUDA poison latching)
+        // =====================================================================
+        {
+            let rank0 = SyntheticKvRank::new(0);
+            rank0.seed_nan_planes();
+            let mut local = unsafe { GraphExecutor::new(rank0.manifest.clone()).unwrap() };
+
+            // 1. In-stream cleared_pages on resources.model before cuGraphLaunch.
+            let cleared = [PageId(5), PageId(3), PageId(2)];
+            let f1 = local
+                .submit_step(0, &uploads, &cleared, false, false)
+                .unwrap()
+                .unwrap();
+            let c1 = poll_local(&mut local);
+            assert_eq!(c1.fence, f1);
+            assert!(c1.timing.gpu_ns[0].is_some());
+            println!("LAYER4_LOCAL_CLEARED_PAGES fence={} gpu_ns={:?}", f1.0, c1.timing.gpu_ns[0]);
+
+            let (cap_k, cap_v) = rank0.read_captured();
+            assert_plane_bytes("local graph-captured", &cap_k, &cap_v, &[2, 3, 5]);
+            let (live_k, live_v) = rank0.read_planes();
+            assert_plane_bytes("local live-after-submit", &live_k, &live_v, &[2, 3, 5]);
+
+            // 2. Out-of-band zero_kv_pages on resources.zero concurrent with an in-flight frame.
+            rank0.seed_nan_planes();
+            rank0.bind_context();
+            let f2 = local
+                .submit_step(0, &uploads, &[PageId(6)], false, false)
+                .unwrap()
+                .unwrap();
+            let t0 = Instant::now();
+            local.zero_kv_pages(&[4, 1, 0]).unwrap();
+            let zero_us = t0.elapsed().as_micros();
+            println!("LAYER4_LOCAL_ZERO_KV_PAGES elapsed_us={zero_us}");
+            let c2 = poll_local(&mut local);
+            assert_eq!(c2.fence, f2);
+            let (live_k, live_v) = rank0.read_planes();
+            assert_plane_bytes("local after-zero_kv_pages+inflight", &live_k, &live_v, &[0, 1, 4, 6]);
+
+            rank0.bind_context();
+            local.synchronize_idle().unwrap();
+            let shutdown = local.close();
+            assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+
+            // 3. Live GPU poisoning test: overflow address in plane fails zero_kv_pages and latches poison.
+            let mut bad_manifest = rank0.manifest.clone();
+            bad_manifest.cache.as_mut().unwrap().planes[0].address = u64::MAX - 16;
+            rank0.bind_context();
+            let mut poison_exec = unsafe { GraphExecutor::new(bad_manifest).unwrap() };
+            let err1 = poison_exec.zero_kv_pages(&[1]).unwrap_err();
+            assert!(err1.to_string().contains("overflow"), "{err1}");
+            let err2 = poison_exec.zero_kv_pages(&[0]).unwrap_err();
+            assert!(
+                matches!(err2, Error::Execution(ExecutionError::Poisoned(_))),
+                "expected Poisoned after zero_kv_pages failure, got {err2:?}"
+            );
+            let bad_shutdown = poison_exec.close();
+            assert!(bad_shutdown.drained, "{bad_shutdown:?}");
+        }
+
+        // =====================================================================
+        // Phase B: ThreadedCoordinator across GPU 0 & GPU 1 (real peer_zeros
+        // CUDA streams via Stream::with_context + 2-deep pipelined cleared_pages)
+        // =====================================================================
+        {
+            let rank0 = SyntheticKvRank::new(0);
+            let rank1 = SyntheticKvRank::new(1);
+            rank0.seed_nan_planes();
+            rank1.seed_nan_planes();
+            rank0.bind_context();
+            let mut threaded = unsafe {
+                ThreadedExecutor::new(rank0.manifest.clone(), vec![rank1.manifest.clone()]).unwrap()
+            };
+
+            // 1. Two-deep pipelined submit_step with cleared_pages across both GPUs.
+            let f1 = threaded
+                .submit_step(0, &uploads, &[PageId(5), PageId(3), PageId(2)], false, false)
+                .unwrap()
+                .unwrap();
+            let f2 = threaded
+                .submit_step(0, &uploads, &[PageId(7)], false, false)
+                .unwrap()
+                .unwrap();
+            let c1 = poll_threaded(&mut threaded);
+            let c2 = poll_threaded(&mut threaded);
+            assert_eq!((c1.fence, c2.fence), (f1, f2));
+            assert!(c1.timing.gpu_ns[..2].iter().all(Option::is_some));
+            assert!(c2.timing.gpu_ns[..2].iter().all(Option::is_some));
+            println!(
+                "LAYER4_THREADED_CLEARED_PAGES f1_gpu_ns={:?} f2_gpu_ns={:?}",
+                &c1.timing.gpu_ns[..2],
+                &c2.timing.gpu_ns[..2]
+            );
+            for (rank_idx, rank) in [&rank0, &rank1].into_iter().enumerate() {
+                let (cap_k, cap_v) = rank.read_captured();
+                assert_plane_bytes(
+                    &format!("threaded rank {rank_idx} graph-captured"),
+                    &cap_k,
+                    &cap_v,
+                    &[2, 3, 5, 7],
+                );
+                let (live_k, live_v) = rank.read_planes();
+                assert_plane_bytes(
+                    &format!("threaded rank {rank_idx} live"),
+                    &live_k,
+                    &live_v,
+                    &[2, 3, 5, 7],
+                );
+            }
+
+            // 2. Out-of-band zero_kv_pages via rank 0 resources.zero + rank 1 peer_zeros stream
+            // while a frame clearing page 6 is in flight on both GPUs.
+            rank0.seed_nan_planes();
+            rank1.seed_nan_planes();
+            rank0.bind_context();
+            let f3 = threaded
+                .submit_step(0, &uploads, &[PageId(6)], false, false)
+                .unwrap()
+                .unwrap();
+            let t0 = Instant::now();
+            threaded.zero_kv_pages(&[4, 1, 0]).unwrap();
+            let zero_us = t0.elapsed().as_micros();
+            println!("LAYER4_THREADED_ZERO_KV_PAGES elapsed_us={zero_us}");
+            let c3 = poll_threaded(&mut threaded);
+            assert_eq!(c3.fence, f3);
+            for (rank_idx, rank) in [&rank0, &rank1].into_iter().enumerate() {
+                let (live_k, live_v) = rank.read_planes();
+                assert_plane_bytes(
+                    &format!("threaded rank {rank_idx} after-zero_kv_pages+inflight"),
+                    &live_k,
+                    &live_v,
+                    &[0, 1, 4, 6],
+                );
+            }
+
+            rank0.bind_context();
+            threaded.synchronize_idle().unwrap();
+            let shutdown = threaded.close();
+            assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+        }
+
+        // =====================================================================
+        // Phase C: ParallelCoordinator (TensorParallelExecutor + serve_rank)
+        // across GPU 0 & GPU 1 over real wire v11 sockets (PREPARE cleared_pages
+        // + ZERO_KV_PAGES / ZEROED_KV_PAGES interleaved with in-flight frame)
+        // =====================================================================
+        {
+            let rank0 = SyntheticKvRank::new(0);
+            let rank1 = SyntheticKvRank::new(1);
+            rank0.seed_nan_planes();
+            rank1.seed_nan_planes();
+            let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+            let peer_manifest = rank1.manifest.clone();
+            let peer_thread =
+                thread::spawn(move || unsafe { serve_rank(peer_manifest, peer_stream, 1, 2) });
+
+            rank0.bind_context();
+            let mut parallel = unsafe {
+                TensorParallelExecutor::new(rank0.manifest.clone(), vec![root_stream]).unwrap()
+            };
+
+            // 1. Wire v11 PREPARE cleared_pages across rank 0 (GPU 0) and rank 1 (GPU 1).
+            let f1 = parallel
+                .submit(0, &uploads, &[PageId(5), PageId(3), PageId(2)], false)
+                .unwrap()
+                .unwrap();
+            let c1 = poll_parallel(&mut parallel);
+            assert_eq!(c1.fence, f1);
+            assert!(c1.timing.gpu_ns[..2].iter().all(Option::is_some));
+            println!(
+                "LAYER4_PARALLEL_V11_CLEARED_PAGES fence={} gpu_ns={:?}",
+                f1.0,
+                &c1.timing.gpu_ns[..2]
+            );
+            for (rank_idx, rank) in [&rank0, &rank1].into_iter().enumerate() {
+                let (cap_k, cap_v) = rank.read_captured();
+                assert_plane_bytes(
+                    &format!("parallel rank {rank_idx} graph-captured"),
+                    &cap_k,
+                    &cap_v,
+                    &[2, 3, 5],
+                );
+                let (live_k, live_v) = rank.read_planes();
+                assert_plane_bytes(
+                    &format!("parallel rank {rank_idx} live"),
+                    &live_k,
+                    &live_v,
+                    &[2, 3, 5],
+                );
+            }
+
+            // 2. Wire v11 ZERO_KV_PAGES / ZEROED_KV_PAGES interleaved with an in-flight frame.
+            rank0.seed_nan_planes();
+            rank1.seed_nan_planes();
+            rank0.bind_context();
+            let f2 = parallel
+                .submit(0, &uploads, &[PageId(6)], false)
+                .unwrap()
+                .unwrap();
+            let t0 = Instant::now();
+            parallel.zero_kv_pages(&[4, 1, 0]).unwrap();
+            let zero_us = t0.elapsed().as_micros();
+            println!("LAYER4_PARALLEL_V11_ZERO_KV_PAGES elapsed_us={zero_us}");
+            let c2 = poll_parallel(&mut parallel);
+            assert_eq!(c2.fence, f2);
+            assert!(c2.timing.gpu_ns[..2].iter().all(Option::is_some));
+            for (rank_idx, rank) in [&rank0, &rank1].into_iter().enumerate() {
+                let (live_k, live_v) = rank.read_planes();
+                assert_plane_bytes(
+                    &format!("parallel rank {rank_idx} after-zero_kv_pages+inflight"),
+                    &live_k,
+                    &live_v,
+                    &[0, 1, 4, 6],
+                );
+            }
+
+            rank0.bind_context();
+            parallel.synchronize_idle().unwrap();
+            let root_shutdown = parallel.close();
+            let peer_shutdown = peer_thread.join().unwrap();
+            assert!(
+                root_shutdown.drained && root_shutdown.error.is_none(),
+                "root parallel shutdown failed: {root_shutdown:?}"
+            );
+            assert!(
+                peer_shutdown.drained && peer_shutdown.error.is_none(),
+                "peer parallel shutdown failed: {peer_shutdown:?}"
+            );
+            println!("LAYER4_2GPU_ALL_EXECUTORS_PASSED 0_CUDA_ERRORS");
+        }
+    }
+}

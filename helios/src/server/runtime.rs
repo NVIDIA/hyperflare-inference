@@ -1025,9 +1025,7 @@ pub(crate) trait RuntimeExecutor: 'static {
     ) -> Result<()> {
         Ok(())
     }
-    fn zero_kv_pages(&mut self, _pages: &[u32]) -> Result<()> {
-        Ok(())
-    }
+    fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()>;
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
     }

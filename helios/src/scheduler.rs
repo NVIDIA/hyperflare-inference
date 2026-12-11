@@ -828,7 +828,6 @@ pub struct RequestScheduler {
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
-    reclaimed_snapshot_pages: Vec<u32>,
     /// Released alias pages whose bytes hold snapshot rows, not KV planes, until zeroed.
     page_holds_row_bytes: Vec<bool>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
@@ -937,7 +936,6 @@ impl RequestScheduler {
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
-            reclaimed_snapshot_pages: Vec::new(),
             page_holds_row_bytes: vec![false; limits.pages as usize],
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(
@@ -3684,12 +3682,6 @@ impl RequestScheduler {
                 }
             }
         }
-        if !cleared_pages.is_empty() && !self.reclaimed_snapshot_pages.is_empty() {
-            let mut cleared_ids: Vec<u32> = cleared_pages.iter().map(|page| page.0).collect();
-            cleared_ids.sort_unstable();
-            self.reclaimed_snapshot_pages
-                .retain(|page| cleared_ids.binary_search(page).is_err());
-        }
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
         self.costs.record_attempt(key);
@@ -4623,6 +4615,9 @@ mod vision_window_tests;
 
 #[cfg(test)]
 mod kv_migration_lifecycle_tests;
+
+#[cfg(test)]
+mod reclaimed_zeroing_lifecycle_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 

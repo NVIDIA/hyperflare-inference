@@ -556,7 +556,7 @@ impl TensorParallelExecutor {
         self.0.migrate_kv_pages(pairs)
     }
 
-    #[cfg(feature = "server")]
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
         self.0.zero_kv_pages(pages)
     }
@@ -684,9 +684,13 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         let _wd_guard =
             WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
         let result = (|| -> Result<()> {
-            if let Some(cache) = self.local.manifest().cache.as_ref() {
-                let _ = super::transport::coalesce_page_runs(pages, cache.page_capacity)?;
-            }
+            let cache = self.local.manifest().cache.as_ref().ok_or_else(|| {
+                Error::execution(
+                    crate::ExecutionError::Manifest,
+                    "KV page zeroing requires cache geometry",
+                )
+            })?;
+            let _ = super::transport::coalesce_page_runs(pages, cache.page_capacity)?;
             let payload = wire::encode_page_ids(pages)?;
             for peer in &mut self.peers {
                 peer.channel.nonblocking(false)?;

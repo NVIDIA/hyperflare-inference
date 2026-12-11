@@ -2516,6 +2516,47 @@ fn peer_wake_partial_oom_rolls_back_woken_peers_and_poisons_on_failed_resleep() 
 
 #[test]
 fn zero_kv_pages_validates_bounds_before_broadcast_and_drains_stray_reply_on_local_error() {
+    // Case 0: missing cache geometry rejects non-empty zero_kv_pages with Manifest before broadcast.
+    {
+        let mut manifest_no_cache = pipelined_manifest();
+        manifest_no_cache.cache = None;
+        manifest_no_cache.validate().unwrap();
+        let local_ctrl = MockControl::new();
+        let peer_ctrl = MockControl::new();
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        let pm = manifest_no_cache.clone();
+        let pc = peer_ctrl.clone();
+        let peer_thread = thread::spawn(move || {
+            serve_rank_with(
+                peer_stream,
+                1,
+                2,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(pm, pc),
+            )
+        });
+        let lc = local_ctrl.clone();
+        let mut coord = ParallelCoordinator::new_with(
+            manifest_no_cache,
+            vec![root_stream],
+            move |m| Ok(MockEngine::new(m, lc)),
+        )
+        .unwrap();
+
+        let err = coord
+            .zero_kv_pages(&[0])
+            .expect_err("zero_kv_pages must reject missing cache geometry before broadcast");
+        assert!(
+            matches!(err, Error::Execution(crate::ExecutionError::Manifest(_))),
+            "expected Manifest error when cache is None, got {err:?}"
+        );
+        assert_eq!(peer_ctrl.state.lock().unwrap().zero_kv_pages_calls, 0);
+        let shutdown = coord.close();
+        assert!(!shutdown.drained && shutdown.error.is_some());
+        let peer_shutdown = peer_thread.join().unwrap();
+        assert!(!peer_shutdown.drained);
+    }
+
     let mut manifest = pipelined_manifest();
     let mut cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
     cache.page_capacity = 8;

@@ -1248,7 +1248,7 @@ impl ThreadedExecutor {
     ) -> Result<()> {
         self.0.migrate_kv_pages(pairs)
     }
-    #[cfg(feature = "server")]
+    #[cfg(any(feature = "server", test))]
     #[inline]
     pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
         self.0.zero_kv_pages(pages)
@@ -1646,8 +1646,35 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     }
 }
 
+#[cfg(any(feature = "server", test))]
+fn zero_local_and_peer_caches<L, P>(
+    local: &mut L,
+    pages: &[u32],
+    peers: &[(&flare_selene::CacheGeometry, P)],
+    mut enqueue_local: impl FnMut(&mut L, &[u32]) -> Result<()>,
+    mut enqueue_peer: impl FnMut(&mut L, &flare_selene::CacheGeometry, &P, &[(u64, u64)]) -> Result<()>,
+    mut sync_local: impl FnMut(&mut L) -> Result<()>,
+    mut sync_peer: impl FnMut(&mut L, &flare_selene::CacheGeometry, &P) -> Result<()>,
+) -> Result<()> {
+    let peer_runs = peers
+        .iter()
+        .map(|(cache, _)| super::transport::coalesce_page_runs(pages, cache.page_capacity))
+        .collect::<Result<Vec<_>>>()?;
+    enqueue_local(local, pages)?;
+    for ((cache, peer), runs) in peers.iter().zip(&peer_runs) {
+        enqueue_peer(local, cache, peer, runs)?;
+    }
+    sync_local(local)?;
+    for (cache, peer) in peers {
+        if !cache.planes.is_empty() {
+            sync_peer(local, cache, peer)?;
+        }
+    }
+    Ok(())
+}
+
 impl ThreadedCoordinator<GraphExecutor> {
-    #[cfg(feature = "server")]
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
         if pages.is_empty() {
             return Ok(());
@@ -1659,26 +1686,22 @@ impl ThreadedCoordinator<GraphExecutor> {
             return Err(invalid("rank executor is closed"));
         }
         let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
-        let result = (|| -> Result<()> {
-            let peer_runs = self
-                .peer_zeros
-                .iter()
-                .map(|(cache, _)| super::transport::coalesce_page_runs(pages, cache.page_capacity))
-                .collect::<Result<Vec<_>>>()?;
-            let local_enqueued = self.local.enqueue_zero_kv_pages(pages)?;
-            for ((cache, stream), runs) in self.peer_zeros.iter().zip(&peer_runs) {
-                super::transport::enqueue_zero_cache_pages(cache, stream, runs)?;
-            }
-            if local_enqueued {
-                self.local.sync_zero_kv_pages()?;
-            }
-            for (cache, stream) in &self.peer_zeros {
-                if !cache.planes.is_empty() {
-                    stream.with_context(|| stream.synchronize())?;
-                }
-            }
-            Ok(())
-        })();
+        let peers: Vec<_> = self
+            .peer_zeros
+            .iter()
+            .map(|(cache, stream)| (cache, stream))
+            .collect();
+        let result = zero_local_and_peer_caches(
+            &mut self.local,
+            pages,
+            &peers,
+            |local, pages| local.enqueue_zero_kv_pages(pages),
+            |_local, cache, stream, runs| {
+                super::transport::enqueue_zero_cache_pages(cache, stream, runs)
+            },
+            |local| local.sync_zero_kv_pages(),
+            |_local, _cache, stream| stream.with_context(|| stream.synchronize()),
+        );
         match result {
             Ok(()) => {
                 self.watchdog_state.record_progress();

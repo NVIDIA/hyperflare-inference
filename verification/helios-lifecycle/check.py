@@ -20,7 +20,7 @@ RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model
 DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
 CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
-          ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
+          ("RankProtocol", RANK_TEST, "RANK_EDGE ", 18),
           ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 23),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
            "OFFLOAD_EDGE ", 16),
@@ -38,6 +38,8 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "COPY_ENGINE_GATE_EDGE ", 14),
           ("KvMigration", "scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model",
            "KV_MIGRATION_EDGE ", 10),
+          ("ReclaimedPageZeroing", "scheduler::reclaimed_zeroing_lifecycle_tests::reclaimed_page_zeroing_matches_model",
+           "RECLAIMED_ZEROING_EDGE ", 10),
           ("DiffusionLifecycle",
            "scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model",
            "DIFFUSION_LIFECYCLE_EDGE ", 37)]
@@ -499,6 +501,28 @@ def main():
                  "    /\\ graph \\in {2, 4} => barrier = 1",
                  "    /\\ graph = 2 => barrier = 1",
                  "FeedbackIsExclusive"),
+                ("RankProtocol",
+                 "FinishZero(before, after) ==\n"
+                 "    /\\ before.zeroPhase = 1\n"
+                 "    /\\ ~before.drained\n"
+                 "    /\\ before.zeroPending = {}\n"
+                 "    /\\ after = [before EXCEPT !.zeroPhase = 0]",
+                 "FinishZero(before, after) ==\n"
+                 "    /\\ before.zeroPhase = 1\n"
+                 "    /\\ ~before.drained\n"
+                 "    /\\ after = [before EXCEPT !.zeroPhase = 0]",
+                 "ZeroIdleHasNoPending"),
+                ("RankProtocol",
+                 "FinishPoisonedDrain(before, after) ==\n"
+                 "    /\\ before.zeroPhase = 2\n"
+                 "    /\\ ~before.drained\n"
+                 "    /\\ before.zeroPending = {}\n"
+                 "    /\\ after = [before EXCEPT !.drained = TRUE]",
+                 "FinishPoisonedDrain(before, after) ==\n"
+                 "    /\\ before.zeroPhase = 2\n"
+                 "    /\\ ~before.drained\n"
+                 "    /\\ after = [before EXCEPT !.drained = TRUE]",
+                 "PoisonedDrainConsumesStrayZero"),
                 ("RankDispatch", "!.failed = TRUE]", "!.failed = TRUE, !.released = TRUE]",
                  "FailureRetainsOwnership"),
                 ("DiffusionLifecycle",
@@ -671,6 +695,53 @@ def main():
                  "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
                  "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
                  "MigrationHoldsPinAndTier"),
+                ("ReclaimedPageZeroing",
+                 "           !.dirtyMask = Mask(Bits(before.dirtyMask) \\ {p}),\n"
+                 "           !.reqPage = p,",
+                 "           !.dirtyMask = before.dirtyMask,\n"
+                 "           !.reqPage = p,",
+                 "NoUnzeroedActiveUse"),
+                ("ReclaimedPageZeroing",
+                 "StartFetchClean(before, after) ==\n"
+                 "    /\\ before.restorePage \\in Pages\n"
+                 "    /\\ before.restoreFetching = 0\n"
+                 "    /\\ before.restorePage \\notin Bits(before.dirtyMask)",
+                 "StartFetchClean(before, after) ==\n"
+                 "    /\\ before.restorePage \\in Pages\n"
+                 "    /\\ before.restoreFetching = 0",
+                 "NoUnzeroedActiveUse"),
+                ("ReclaimedPageZeroing",
+                 "CommitDemote(before, after) ==\n"
+                 "    /\\ before.migDir = 1\n"
+                 "    /\\ before.migDst \\in HostPages\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.cpPage = before.migDst,\n"
+                 "           !.freeMask = Mask(Bits(before.freeMask) \\cup {before.cpPage}),\n"
+                 "           !.dirtyMask = Mask(Bits(before.dirtyMask) \\ {before.migDst}),",
+                 "CommitDemote(before, after) ==\n"
+                 "    /\\ before.migDir = 1\n"
+                 "    /\\ before.migDst \\in HostPages\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.cpPage = before.migDst,\n"
+                 "           !.freeMask = Mask(Bits(before.freeMask) \\cup {before.cpPage}),\n"
+                 "           !.dirtyMask = before.dirtyMask,",
+                 "NoUnzeroedActiveUse"),
+                ("ReclaimedPageZeroing",
+                 "CommitPromote(before, after) ==\n"
+                 "    /\\ before.migDir = 2\n"
+                 "    /\\ before.migDst \\in DevicePages\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.cpPage = before.migDst,\n"
+                 "           !.freeMask = Mask(Bits(before.freeMask) \\cup {before.cpPage}),\n"
+                 "           !.dirtyMask = Mask(Bits(before.dirtyMask) \\ {before.migDst}),",
+                 "CommitPromote(before, after) ==\n"
+                 "    /\\ before.migDir = 2\n"
+                 "    /\\ before.migDst \\in DevicePages\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.cpPage = before.migDst,\n"
+                 "           !.freeMask = Mask(Bits(before.freeMask) \\cup {before.cpPage}),\n"
+                 "           !.dirtyMask = before.dirtyMask,",
+                 "NoUnzeroedActiveUse"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -1454,16 +1525,54 @@ def main():
                 ],
             )
             check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/transport.rs",
+                "execution::transport::confidence_tests::validate_cleared_pages_rejects_missing_cache_and_out_of_range_pages",
+                [
+                    ("validate_cleared_pages accepts missing cache or page >= capacity",
+                     "    if pages.iter().any(|page| u64::from(page.0) >= capacity) {\n"
+                     "        return Err(Error::execution(",
+                     "    if false {\n"
+                     "        return Err(Error::execution(",
+                     "called `Result::unwrap_err()` on an `Ok` value"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/threaded.rs",
+                "execution::threaded::coordinator_tests::zero_local_and_peer_caches_validates_enqueues_and_syncs_all_peers",
+                [
+                    ("ThreadedCoordinator peer_zeros enqueue skipped",
+                     "    for ((cache, peer), runs) in peers.iter().zip(&peer_runs) {\n"
+                     "        enqueue_peer(local, cache, peer, runs)?;\n"
+                     "    }",
+                     "    let _ = &peer_runs;",
+                     "assertion `left == right` failed"),
+                    ("ThreadedCoordinator peer_zeros sync skipped",
+                     "    for (cache, peer) in peers {\n"
+                     "        if !cache.planes.is_empty() {\n"
+                     "            sync_peer(local, cache, peer)?;\n"
+                     "        }\n"
+                     "    }",
+                     "    let _ = peers;",
+                     "assertion `left == right` failed"),
+                ],
+            )
+            check_mutations(
                 cargo,
                 ROOT / "helios/src/execution/parallel.rs",
                 "execution::parallel::socket_tests::zero_kv_pages_validates_bounds_before_broadcast_and_drains_stray_reply_on_local_error",
                 [
-                    ("ParallelCoordinator::zero_kv_pages skips pre-broadcast bounds check",
-                     "            if let Some(cache) = self.local.manifest().cache.as_ref() {\n"
-                     "                let _ = super::transport::coalesce_page_runs(pages, cache.page_capacity)?;\n"
-                     "            }",
+                    ("ParallelCoordinator::zero_kv_pages skips pre-broadcast cache and bounds check",
+                     "            let cache = self.local.manifest().cache.as_ref().ok_or_else(|| {\n"
+                     "                Error::execution(\n"
+                     "                    crate::ExecutionError::Manifest,\n"
+                     "                    \"KV page zeroing requires cache geometry\",\n"
+                     "                )\n"
+                     "            })?;\n"
+                     "            let _ = super::transport::coalesce_page_runs(pages, cache.page_capacity)?;",
                      "            let _ = self.local.manifest().cache.as_ref();",
-                     "zero_kv_pages must reject out-of-bounds page before broadcast"),
+                     "zero_kv_pages must reject missing cache geometry before broadcast"),
                     ("drain_peers_on_close fails on stray ZEROED_KV_PAGES reply",
                      "                Ok((ZEROED_KV_PAGES, bytes)) if bytes.is_empty() => {\n"
                      "                    if let Some(watchdog) = watchdog {\n"
@@ -1473,6 +1582,23 @@ def main():
                      "                }",
                      "                Ok((ZEROED_KV_PAGES, _)) if false => continue,",
                      "expected rank message 7, received 25"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::peer_loop_enforces_roce_pause_reset_state_machine",
+                [
+                    ("serve_rank_loop accepts ZERO_KV_PAGES while roce_paused",
+                     "                ZERO_KV_PAGES => {\n"
+                     "                    if roce_paused {\n"
+                     "                        return Err(invalid(\"rank KV zeroing arrived while RoCE collectives are paused\"));\n"
+                     "                    }",
+                     "                ZERO_KV_PAGES => {\n"
+                     "                    if false {\n"
+                     "                        return Err(invalid(\"rank KV zeroing arrived while RoCE collectives are paused\"));\n"
+                     "                    }",
+                     "called `Result::unwrap_err()` on an `Ok` value: []"),
                 ],
             )
             check_mutations(

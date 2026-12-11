@@ -1895,9 +1895,17 @@ impl GraphExecutor {
         Ok(())
     }
 
-    pub(super) fn enqueue_zero_kv_pages(&mut self, pages: &[u32]) -> Result<bool> {
+    fn record_zero_result(poison: &mut Option<Error>, result: Result<()>) -> Result<()> {
+        if let Err(error) = result {
+            poison.get_or_insert_with(|| error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn enqueue_zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
         if pages.is_empty() {
-            return Ok(false);
+            return Ok(());
         }
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
@@ -1906,29 +1914,54 @@ impl GraphExecutor {
             ))
             .into());
         }
-        let Some(cache) = self.manifest.cache.as_ref() else {
-            return Ok(false);
-        };
-        let Some(resources) = self.resources.as_ref() else {
-            return Err(Error::execution(ExecutionError::State, "executor is closed"));
-        };
+        let cache = self.manifest.cache.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Manifest,
+                "KV page zeroing requires cache geometry",
+            )
+        })?;
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         let runs = coalesce_page_runs(pages, cache.page_capacity)?;
-        enqueue_zero_cache_pages(cache, &resources.zero, &runs)?;
-        Ok(!cache.planes.is_empty())
+        let res = enqueue_zero_cache_pages(cache, &resources.zero, &runs);
+        if res.is_err() {
+            let _ = resources.zero.with_context(|| resources.zero.synchronize());
+        }
+        Self::record_zero_result(&mut self.poison, res)
     }
 
-    pub(super) fn sync_zero_kv_pages(&self) -> Result<()> {
-        let Some(resources) = self.resources.as_ref() else {
-            return Err(Error::execution(ExecutionError::State, "executor is closed"));
-        };
-        resources.zero.with_context(|| resources.zero.synchronize())
+    pub(super) fn sync_zero_kv_pages(&mut self) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        if self
+            .manifest
+            .cache
+            .as_ref()
+            .is_none_or(|cache| cache.planes.is_empty())
+        {
+            return Ok(());
+        }
+        let res = resources.zero.with_context(|| resources.zero.synchronize());
+        Self::record_zero_result(&mut self.poison, res)
     }
 
     pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
-        if self.enqueue_zero_kv_pages(pages)? {
-            self.sync_zero_kv_pages()?;
+        if pages.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        self.enqueue_zero_kv_pages(pages)?;
+        self.sync_zero_kv_pages()
     }
 
     pub fn close(&mut self) -> Shutdown {
@@ -2951,6 +2984,105 @@ mod confidence_tests {
             coalesce_page_runs(&[10, 3, 4, 3, 9], 16).unwrap(),
             vec![(3, 2), (9, 2)]
         );
+    }
+
+    #[test]
+    fn validate_cleared_pages_rejects_missing_cache_and_out_of_range_pages() {
+        let mut manifest = super::super::tests::manifest();
+        manifest.cache = None;
+        validate_cleared_pages(&manifest, &[]).unwrap();
+        let err = validate_cleared_pages(&manifest, &[PageId(0)]).unwrap_err();
+        assert!(
+            matches!(err, Error::Execution(ExecutionError::Upload(_))),
+            "expected Upload error without cache geometry, got {err:?}"
+        );
+
+        let mut cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
+        cache.page_capacity = 8;
+        manifest.cache = Some(cache);
+        validate_cleared_pages(&manifest, &[PageId(0), PageId(7)]).unwrap();
+        let err = validate_cleared_pages(&manifest, &[PageId(0), PageId(8)]).unwrap_err();
+        assert!(
+            matches!(err, Error::Execution(ExecutionError::Upload(_))),
+            "expected Upload error for page >= capacity, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn zero_kv_pages_rejects_missing_cache_closed_executor_and_latches_poison() {
+        let make_closed_executor = |cache: Option<flare_selene::CacheGeometry>| {
+            let mut manifest = super::super::tests::manifest();
+            manifest.cache = cache;
+            GraphExecutor {
+                manifest,
+                output_readbacks: Vec::new(),
+                copy_logprobs: false,
+                resources: None,
+                resolved_uploads: Vec::new(),
+                startup_next: 0,
+                startup_ready: true,
+                next_sequence: 1,
+                completed: Fence(0),
+                graph_duration_ns: Vec::new(),
+                last_completion_at: None,
+                poison: None,
+                shutdown: Some(Shutdown {
+                    drained: true,
+                    error: None,
+                }),
+                _thread_bound: PhantomData,
+            }
+        };
+
+        // 1. Missing cache geometry rejects non-empty pages with ExecutionError::Manifest.
+        let mut no_cache = make_closed_executor(None);
+        no_cache.zero_kv_pages(&[]).unwrap();
+        let err = no_cache.zero_kv_pages(&[0]).unwrap_err();
+        assert!(
+            matches!(err, Error::Execution(ExecutionError::Manifest(_))),
+            "expected Manifest error when cache is None, got {err:?}"
+        );
+        assert!(no_cache.poison.is_none());
+
+        // 2. Closed executor (resources == None) returns ExecutionError::Closed, not State.
+        let mut cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
+        cache.page_capacity = 8;
+        let mut closed = make_closed_executor(Some(cache));
+        for err in [
+            closed.enqueue_zero_kv_pages(&[0]).unwrap_err(),
+            closed.sync_zero_kv_pages().unwrap_err(),
+            closed.zero_kv_pages(&[0]).unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, Error::Execution(ExecutionError::Closed(_))),
+                "expected Closed error when resources is None, got {err:?}"
+            );
+        }
+
+        // 3. CUDA memset/sync error latches first poison and blocks subsequent zeroing calls.
+        let first = Error::execution(ExecutionError::State, "simulated cuMemsetD8Async failure");
+        let second = Error::execution(ExecutionError::State, "secondary sync failure");
+        let recorded = GraphExecutor::record_zero_result(&mut closed.poison, Err(first)).unwrap_err();
+        assert!(recorded.to_string().contains("simulated cuMemsetD8Async failure"));
+        let _ = GraphExecutor::record_zero_result(&mut closed.poison, Err(second));
+        assert!(
+            closed
+                .poison
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("simulated cuMemsetD8Async failure")
+        );
+        for err in [
+            closed.enqueue_zero_kv_pages(&[0]).unwrap_err(),
+            closed.sync_zero_kv_pages().unwrap_err(),
+            closed.zero_kv_pages(&[0]).unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, Error::Execution(ExecutionError::Poisoned(_))),
+                "expected Poisoned error after latched zeroing fault, got {err:?}"
+            );
+        }
     }
 
     #[test]

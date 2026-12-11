@@ -1245,9 +1245,7 @@ impl RequestScheduler {
                 if *count == 0 {
                     self.stats.snapshot_backing_pages -= 1;
                     assert!(self.insert_free_page(PageId(page)));
-                    if !std::mem::replace(&mut self.page_holds_row_bytes[page as usize], true) {
-                        self.reclaimed_snapshot_pages.push(page);
-                    }
+                    self.page_holds_row_bytes[page as usize] = true;
                 }
             }
         }
@@ -1260,9 +1258,11 @@ impl RequestScheduler {
     /// + `clear_dirty_reclaimed_pages` around host-store restores.
     #[cfg(test)]
     fn take_reclaimed_snapshot_pages(&mut self) -> Vec<u32> {
-        let mut pages = std::mem::take(&mut self.reclaimed_snapshot_pages);
-        pages.retain(|&page| std::mem::take(&mut self.page_holds_row_bytes[page as usize]));
-        pages
+        self.page_holds_row_bytes
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(page, dirty)| std::mem::take(dirty).then_some(page as u32))
+            .collect()
     }
 
     /// Return the deduplicated subset of `pages` currently holding unzeroed aliased-snapshot
@@ -1287,22 +1287,13 @@ impl RequestScheduler {
         dirty
     }
 
-    /// Clear dirty bits for `pages` after GPU zeroing succeeds, removing them from
-    /// `reclaimed_snapshot_pages` while leaving unrelated reclaimed pages dirty for zero-sync
-    /// in-stream `cleared_pages` zeroing on `commit()`.
+    /// Clear dirty bits for `pages` after GPU zeroing succeeds, leaving unrelated reclaimed pages
+    /// dirty for zero-sync in-stream `cleared_pages` zeroing on `commit()`.
     pub fn clear_dirty_reclaimed_pages(&mut self, pages: &[u32]) {
-        let mut cleared_any = false;
         for &page in pages {
-            if let Some(flag) = self.page_holds_row_bytes.get_mut(page as usize)
-                && std::mem::take(flag)
-            {
-                cleared_any = true;
+            if let Some(flag) = self.page_holds_row_bytes.get_mut(page as usize) {
+                *flag = false;
             }
-        }
-        if cleared_any && !self.reclaimed_snapshot_pages.is_empty() {
-            let dirty_flags = &self.page_holds_row_bytes;
-            self.reclaimed_snapshot_pages
-                .retain(|&page| dirty_flags[page as usize]);
         }
     }
 }
@@ -1371,15 +1362,19 @@ mod tests {
         let mut s = super::super::tests::scheduler(1, 4, 2);
         s.share_snapshot_pages(&[0..2, 2..4]).unwrap();
 
-        // Releasing snapshot 0 twice across reserve/release cycles without draining must not
-        // duplicate pages in `reclaimed_snapshot_pages`.
+        // Releasing snapshot 0 twice across reserve/release cycles without draining keeps
+        // dirty-page tracking idempotent and deduplicated.
         s.reserve_snapshot_id(SnapshotId(0));
         s.release_snapshot(SnapshotId(0));
         s.reserve_snapshot_id(SnapshotId(0));
         s.release_snapshot(SnapshotId(0));
         s.reserve_snapshot_id(SnapshotId(1));
         s.release_snapshot(SnapshotId(1));
-        assert_eq!(s.reclaimed_snapshot_pages.len(), 4);
+        assert_eq!(s.page_holds_row_bytes.iter().filter(|&&dirty| dirty).count(), 4);
+        assert_eq!(
+            s.dirty_reclaimed_pages(&[PageId(0), PageId(1), PageId(2), PageId(3)]),
+            vec![0, 1, 2, 3]
+        );
 
         // Peeking dirty pages (including duplicate IDs) does not mutate dirty state so a failed
         // GPU zeroing call preserves clean rollback semantics.

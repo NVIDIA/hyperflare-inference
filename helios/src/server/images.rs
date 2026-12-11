@@ -3749,6 +3749,10 @@ mod tests {
 
         fn set_offload_background_urgent(&self, _urgent: bool) {}
 
+        fn zero_kv_pages(&mut self, _pages: &[u32]) -> Result<()> {
+            Ok(())
+        }
+
         fn close(&mut self) -> crate::Shutdown {
             self.in_flight.clear();
             crate::Shutdown {
