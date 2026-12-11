@@ -12,7 +12,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread::JoinHandle,
     time::Duration,
 };
 
@@ -84,7 +83,7 @@ pub struct PoolClient {
     shared: Arc<Shared>,
     announce: Announcer,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<()>>>,
+    thread: super::DrainThread,
     next_fetch: u64,
     next_put: u64,
     registered: Vec<RegisteredRegion>,
@@ -207,7 +206,7 @@ impl PoolClient {
             shared,
             announce,
             stop,
-            thread: Some(thread),
+            thread: super::DrainThread::Running(thread),
             next_fetch: 0,
             next_put: 0,
             registered: Vec::new(),
@@ -346,12 +345,7 @@ impl PoolClient {
     pub fn close(&mut self) -> Result<()> {
         self.stop.store(true, Ordering::SeqCst);
         self.shared.wake.notify_one();
-        match self.thread.take() {
-            Some(thread) => thread
-                .join()
-                .unwrap_or_else(|_| Err(Error::new("the pool thread panicked"))),
-            None => Ok(()),
-        }
+        self.thread.close("the pool thread panicked")
     }
 }
 
