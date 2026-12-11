@@ -29,8 +29,8 @@ def _venv_python() -> Path:
     return ROOT / ".venv" / "bin" / "python"
 
 
-def _cmd_sync(*, qualification: bool = False) -> None:
-    _run(["uv", "sync", "--extra", "prepare", "--extra", "test"])
+def _sync(*, extra_args: tuple[str, ...] = (), qualification: bool = False) -> None:
+    _run(["uv", "sync", "--extra", "prepare", "--extra", "test", *extra_args])
     if qualification:
         _run(
             [
@@ -46,6 +46,10 @@ def _cmd_sync(*, qualification: bool = False) -> None:
                 "./heliopause",
             ]
         )
+
+
+def _cmd_sync(*, qualification: bool = False) -> None:
+    _sync(qualification=qualification)
 
 
 def _cmd_link(*, flashinfer: Path | None, qualification: bool, skip_sync: bool) -> None:
@@ -70,35 +74,10 @@ def _cmd_link(*, flashinfer: Path | None, qualification: bool, skip_sync: bool) 
 
 
 def _cmd_upgrade(*, qualification: bool = False) -> None:
-    _run(
-        [
-            "uv",
-            "sync",
-            "--extra",
-            "prepare",
-            "--extra",
-            "test",
-            "--upgrade-package",
-            "flashinfer-python",
-            "--reinstall-package",
-            "flare-heliopause",
-        ]
-    )
-    if qualification:
-        _run(
-            [
-                "uv",
-                "pip",
-                "install",
-                "--python",
-                str(_venv_python()),
-                "--no-deps",
-                "--reinstall",
-                "--config-settings",
-                "build-args=--features=qualification",
-                "./heliopause",
-            ]
-        )
+    extra_args = ["--upgrade-package", "flashinfer-python"]
+    if not qualification:
+        extra_args.extend(["--reinstall-package", "flare-heliopause"])
+    _sync(extra_args=tuple(extra_args), qualification=qualification)
 
 
 def _cmd_status() -> None:
@@ -147,7 +126,10 @@ def main(argv: list[str] | None = None) -> int:
     p_link.add_argument("--qualification", action="store_true")
     p_link.add_argument("--no-sync", action="store_true")
 
-    p_up = sub.add_parser("upgrade", help="Upgrade flashinfer-python to latest main and rebuild heliopause")
+    p_up = sub.add_parser(
+        "upgrade",
+        help="Upgrade flashinfer-python to upstream main head and rebuild heliopause",
+    )
     p_up.add_argument("--qualification", action="store_true")
 
     sub.add_parser("status", help="Show installed package origins")

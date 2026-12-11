@@ -20,6 +20,7 @@ import urllib.request
 ALLOWED_REPOS = {
     "local-inference-lab/flashinfer": {
         "git_url": "https://github.com/local-inference-lab/flashinfer.git",
+        "branch": "main",
         "primary_pkg": "flashinfer-python",
         "install_kind": "flashinfer",
     },
@@ -91,8 +92,10 @@ def resolve_dependencies(
     token: str | None = None,
     require_trusted: bool = True,
     allow_label_present: bool = False,
-    api_get=_gh_api_json,
+    api_get=None,
 ) -> list[ResolvedDependency]:
+    if api_get is None:
+        api_get = _gh_api_json
     refs = parse_depends_on(body)
     seen_repos: set[str] = set()
     resolved: list[ResolvedDependency] = []
@@ -130,27 +133,69 @@ def resolve_dependencies(
             )
             continue
         seen_repos.add(canonical)
+        target_branch = ALLOWED_REPOS[canonical]["branch"]
         pr = api_get(f"repos/{canonical}/pulls/{ref.number}", token)
-        state = str(pr.get("state", ""))
+        state = str(pr.get("state") or "")
         merged = bool(pr.get("merged", False))
-        assoc = str(pr.get("author_association", ""))
-        head_sha = str(pr.get("head", {}).get("sha", ""))
+        assoc = str(pr.get("author_association") or "")
+        head_sha = str((pr.get("head") or {}).get("sha") or "")
         merge_sha = str(pr.get("merge_commit_sha") or "")
+        base_ref = str((pr.get("base") or {}).get("ref") or "")
 
         if merged:
-            resolved.append(
-                ResolvedDependency(
-                    repo=canonical,
-                    number=ref.number,
-                    state=state,
-                    merged=True,
-                    status="satisfied",
-                    reason=f"merged ({merge_sha[:10] or head_sha[:10]}); CI resolves upstream main directly",
-                    fetch_ref="",
-                    expected_sha=merge_sha or head_sha,
-                    author_association=assoc,
+            if not merge_sha:
+                resolved.append(
+                    ResolvedDependency(
+                        repo=canonical,
+                        number=ref.number,
+                        state=state,
+                        merged=True,
+                        status="blocked",
+                        reason=f"{canonical}#{ref.number} is merged without a merge_commit_sha",
+                        fetch_ref="",
+                        expected_sha="",
+                        author_association=assoc,
+                    )
                 )
-            )
+                continue
+            cmp = api_get(f"repos/{canonical}/compare/{merge_sha}...{target_branch}", token)
+            cmp_status = str(cmp.get("status") or "")
+            if cmp_status in ("identical", "ahead"):
+                resolved.append(
+                    ResolvedDependency(
+                        repo=canonical,
+                        number=ref.number,
+                        state=state,
+                        merged=True,
+                        status="satisfied",
+                        reason=(
+                            f"merged ({merge_sha[:10]}) and reachable from upstream "
+                            f"{target_branch} (compare={cmp_status})"
+                        ),
+                        fetch_ref="",
+                        expected_sha=merge_sha,
+                        author_association=assoc,
+                    )
+                )
+            else:
+                base_detail = f" into {base_ref!r}" if base_ref else ""
+                resolved.append(
+                    ResolvedDependency(
+                        repo=canonical,
+                        number=ref.number,
+                        state=state,
+                        merged=True,
+                        status="blocked",
+                        reason=(
+                            f"{canonical}#{ref.number} was merged{base_detail} ({merge_sha[:10]}), "
+                            f"which is not reachable from upstream {target_branch} "
+                            f"(compare={cmp_status or 'unknown'})"
+                        ),
+                        fetch_ref="",
+                        expected_sha=merge_sha,
+                        author_association=assoc,
+                    )
+                )
         elif state == "open":
             if require_trusted and not allow_label_present and assoc not in TRUSTED_ASSOCIATIONS:
                 resolved.append(
@@ -169,6 +214,20 @@ def resolve_dependencies(
                         author_association=assoc,
                     )
                 )
+            elif not head_sha:
+                resolved.append(
+                    ResolvedDependency(
+                        repo=canonical,
+                        number=ref.number,
+                        state=state,
+                        merged=False,
+                        status="blocked",
+                        reason=f"{canonical}#{ref.number} is open without a head commit SHA",
+                        fetch_ref="",
+                        expected_sha="",
+                        author_association=assoc,
+                    )
+                )
             else:
                 resolved.append(
                     ResolvedDependency(
@@ -179,7 +238,7 @@ def resolve_dependencies(
                         status="needs_override",
                         reason=(
                             f"still open (head {head_sha[:10]}); tests run against PR head, "
-                            "merge blocked until merged into upstream main"
+                            f"merge blocked until merged into upstream {target_branch}"
                         ),
                         fetch_ref=f"refs/pull/{ref.number}/head",
                         expected_sha=head_sha,
@@ -293,7 +352,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "resolve":
         body = ""
         allow_label = False
-        if args.body_file is not None and args.body_file.is_file():
+        if args.body_file is not None:
+            if not args.body_file.is_file():
+                print(
+                    f"ERROR: --body-file does not exist or is not a file: {args.body_file}",
+                    file=sys.stderr,
+                )
+                return 2
             body = args.body_file.read_text(encoding="utf-8")
         elif args.repo and args.pr_number > 0:
             pr = _gh_api_json(f"repos/{args.repo}/pulls/{args.pr_number}", token)

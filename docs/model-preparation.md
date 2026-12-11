@@ -18,7 +18,7 @@ Python. See [core format](core-format-design.md),
 
 ## Environment setup
 
-`pyproject.toml` exact-pins (`==`) all main PyPI and CUDA preparation
+`pyproject.toml` exact-pins (`==`) the listed PyPI and CUDA preparation
 dependencies (`torch`, `torchvision`, `transformers`, `nvidia-cutlass-dsl`,
 `cuda-python`, `cuda-tile`, `safetensors`, `tokenizers`, `huggingface-hub`,
 `accelerate`, `Pillow`, and the Linux `nvidia-cublas` override), tracks
@@ -27,7 +27,8 @@ and provides the recipe-free `ignition-core` CLI. Official model recipes and
 the `ignition` CLI live in
 [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes).
 `uv.lock` is gitignored rather than committed; CI resolves FlashInfer `main`
-directly while PyPI/CUDA main dependencies stay exact-pinned in `pyproject.toml`.
+directly while the listed PyPI and CUDA dependencies stay exact-pinned in
+`pyproject.toml`.
 
 Build the native CLI and synchronize the preparation environment from the
 repository root (re-run after Rust changes in `heliopause/` or Helios code it
@@ -41,12 +42,14 @@ python3 scripts/setup_preparation.py
 `scripts/setup_preparation.py` defaults to `sync`
 (`uv sync --extra prepare --extra test`). Available subcommands:
 
-- `sync [--qualification]`: synchronize `.venv` from `pyproject.toml` (add
-  `--qualification` to rebuild `flare-heliopause` with `--features=qualification`).
+- `sync [--qualification]`: synchronize `.venv` from `pyproject.toml`, reusing
+  any untracked local `uv.lock` for the resolved FlashInfer commit until
+  `upgrade` is run (add `--qualification` to rebuild `flare-heliopause` with
+  `--features=qualification`).
 - `link --flashinfer ../flashinfer [--qualification] [--no-sync]`: overlay a
   sibling FlashInfer checkout in editable mode without editing `pyproject.toml`.
-- `upgrade [--qualification]`: advance `flashinfer-python` to latest `main` and
-  rebuild `flare-heliopause`.
+- `upgrade [--qualification]`: advance `flashinfer-python` to upstream `main`
+  head and rebuild `flare-heliopause`.
 - `status`: inspect installed `ignition`, `flare-heliopause`, and
   `flashinfer-python` origins.
 
