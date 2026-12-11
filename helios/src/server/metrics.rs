@@ -104,6 +104,12 @@ pub struct Snapshot {
     pub reused_tokens: u64,
     /// KV pages owned by immutable checkpoints.
     pub cached_pages: u64,
+    /// KV pages owned by immutable checkpoints with at least one active pin.
+    pub cached_pages_pinned: u64,
+    /// KV pages owned by unpinned immutable checkpoints (descendants, unready fences, or pending GPU reads can still delay reclamation).
+    pub cached_pages_idle: u64,
+    /// Distinct KV pages referenced by active requests (private, reserved, and deduplicated shared prefix pages).
+    pub request_kv_pages: u64,
     /// KV pages reusable after completed GPU fences.
     pub free_pages: u64,
     /// Pages in the per-rank KV pool.
@@ -269,7 +275,10 @@ pub(super) struct Metrics {
     snapshot_capacity: AtomicU64,
     snapshot_backing_pages: AtomicU64,
     cached_checkpoints: AtomicU64,
-    cached_pages: AtomicU64,
+    /// Packed `(cached_pages << 32) | cached_pages_pinned` so `cached`, `pinned`,
+    /// and derived `idle = cached - pinned` are always read consistently in one load.
+    cached_pages_packed: AtomicU64,
+    request_kv_pages: AtomicU64,
     pub pending: AtomicU64,
     host_lookups: AtomicU64,
     host_hits: AtomicU64,
@@ -373,7 +382,15 @@ impl Metrics {
             .map(crate::execution::PersistentWorkerReader::snapshot)
     }
 
+    fn load_cached_pages(&self) -> (u64, u64, u64) {
+        let packed = self.cached_pages_packed.load(Ordering::Relaxed);
+        let cached = packed >> 32;
+        let pinned = (packed & 0xffff_ffff).min(cached);
+        (cached, pinned, cached - pinned)
+    }
+
     pub fn snapshot(&self, learned_drafter: bool) -> Snapshot {
+        let (cached_pages, cached_pages_pinned, cached_pages_idle) = self.load_cached_pages();
         let mut snapshot = Snapshot {
             draft_steps: if learned_drafter { self.learned_draft_steps.load(Ordering::Relaxed) } else { 0 },
             prefill_tokens: self.prefill_tokens.load(Ordering::Relaxed),
@@ -391,7 +408,10 @@ impl Metrics {
             replay_readiness_wait_ns: self.replay_readiness_wait_ns.load(Ordering::Relaxed),
             replay_readiness_samples: self.replay_readiness_samples.load(Ordering::Relaxed),
             reused_tokens: self.reused_tokens.load(Ordering::Relaxed),
-            cached_pages: self.cached_pages.load(Ordering::Relaxed),
+            cached_pages,
+            cached_pages_pinned,
+            cached_pages_idle,
+            request_kv_pages: self.request_kv_pages.load(Ordering::Relaxed),
             free_pages: self.free_pages.load(Ordering::Relaxed),
             total_pages: self.total_pages,
             page_tokens: self.page_tokens,
@@ -548,7 +568,19 @@ impl Metrics {
                 stats.snapshot_backing_pages as u64,
             ),
             (&self.cached_checkpoints, stats.cached_checkpoints as u64),
-            (&self.cached_pages, stats.cached_pages as u64),
+            (
+                &self.cached_pages_packed,
+                {
+                    debug_assert!(
+                        stats.cached_pages <= u32::MAX as usize
+                            && stats.cached_pages_pinned <= stats.cached_pages
+                    );
+                    let cached = (stats.cached_pages as u64).min(u32::MAX as u64);
+                    let pinned = (stats.cached_pages_pinned as u64).min(cached);
+                    (cached << 32) | pinned
+                },
+            ),
+            (&self.request_kv_pages, stats.request_kv_pages as u64),
         ] {
             target.store(value, Ordering::Relaxed);
         }
@@ -1415,11 +1447,6 @@ impl Metrics {
                 &self.cached_checkpoints,
             ),
             (
-                "cached_kv_pages",
-                "Pages owned by immutable checkpoints.",
-                &self.cached_pages,
-            ),
-            (
                 "pending_requests",
                 "Requests waiting inside the model scheduler, excluding its ingress channel.",
                 &self.pending,
@@ -1528,6 +1555,7 @@ impl Metrics {
                 );
             }
         }
+        let (cached_pages, cached_pages_pinned, cached_pages_idle) = self.load_cached_pages();
         for (name, help, value) in [
             (
                 "total_kv_pages",
@@ -1567,20 +1595,60 @@ impl Metrics {
                     .saturating_mul(self.page_tokens),
             ),
             (
+                "cached_kv_pages",
+                "Pages owned by immutable checkpoints.",
+                cached_pages,
+            ),
+            (
+                "cached_kv_pages_pinned",
+                "Pages owned by immutable checkpoints with at least one pin.",
+                cached_pages_pinned,
+            ),
+            (
+                "cached_kv_pages_idle",
+                "Pages owned by immutable checkpoints with zero pins.",
+                cached_pages_idle,
+            ),
+            (
                 "cached_kv_tokens",
                 "Logical token capacity of pages owned by immutable checkpoints.",
-                self.cached_pages
-                    .load(Ordering::Relaxed)
-                    .saturating_mul(self.page_tokens),
+                cached_pages.saturating_mul(self.page_tokens),
             ),
         ] {
             metric(&mut text, name, "gauge", help, value);
         }
+        // Load once so flare_request_kv_pages and flare_kv_cache_usage_ratio agree within one scrape.
+        let request_kv_pages = self.request_kv_pages.load(Ordering::Relaxed);
+        metric(
+            &mut text,
+            "request_kv_pages",
+            "gauge",
+            "Distinct KV pages currently referenced by active requests (private, reserved, and deduplicated shared prefix pages).",
+            request_kv_pages,
+        );
+        let kv_usage_ratio = if self.total_pages == 0 {
+            0.0
+        } else {
+            (request_kv_pages as f64 / self.total_pages as f64).clamp(0.0, 1.0)
+        };
+        metric(
+            &mut text,
+            "kv_cache_usage_ratio",
+            "gauge",
+            "Fraction of total KV pool pages currently referenced by active requests (flare_request_kv_pages / flare_total_kv_pages).",
+            kv_usage_ratio,
+        );
         text
     }
 }
 
-pub(super) fn metric(text: &mut String, name: &str, kind: &str, help: &str, value: u64) {
+pub(super) fn metric(
+    text: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    value: impl std::fmt::Display,
+) {
     let _ = writeln!(
         text,
         "# HELP flare_{name} {help}\n# TYPE flare_{name} {kind}\nflare_{name} {value}"
@@ -2348,4 +2416,69 @@ fn copy_gate_metrics_render_live_stats_when_attached() {
         .expect("missing wait metric");
     let wait_ns: u64 = wait_line.split_whitespace().nth(1).unwrap().parse().unwrap();
     assert!(wait_ns > 0);
+}
+
+#[cfg(test)]
+#[test]
+fn kv_cache_usage_ratio_and_pinned_idle_gauges_handle_zero_and_active_load() {
+    let metrics = Metrics::new(100, 128, 0, 16);
+    metrics.scheduler(SchedulerStats {
+        active_requests: 2,
+        free_pages: 70,
+        cached_pages: 25,
+        cached_pages_pinned: 6,
+        cached_pages_idle: 19,
+        request_kv_pages: 9,
+        ..SchedulerStats::default()
+    });
+    let snap = metrics.snapshot(false);
+    assert_eq!(snap.cached_pages, 25);
+    assert_eq!(snap.cached_pages_pinned, 6);
+    assert_eq!(snap.cached_pages_idle, 19);
+    assert_eq!(snap.request_kv_pages, 9);
+    let json = snap.json(false);
+    assert_eq!(json["cached_pages_pinned"], 6);
+    assert_eq!(json["cached_pages_idle"], 19);
+    assert_eq!(json["request_kv_pages"], 9);
+
+    let text = metrics.render();
+    for line in [
+        "flare_cached_kv_pages 25",
+        "flare_cached_kv_pages_pinned 6",
+        "flare_cached_kv_pages_idle 19",
+        "flare_request_kv_pages 9",
+        "flare_kv_cache_usage_ratio 0.09",
+    ] {
+        assert!(text.lines().any(|value| value == line), "missing {line}");
+    }
+
+    // Idle with cached prefix pages reports 0 usage ratio (vLLM semantics).
+    metrics.scheduler(SchedulerStats {
+        active_requests: 0,
+        free_pages: 75,
+        cached_pages: 25,
+        cached_pages_pinned: 0,
+        cached_pages_idle: 25,
+        request_kv_pages: 0,
+        ..SchedulerStats::default()
+    });
+    assert!(
+        metrics
+            .render()
+            .lines()
+            .any(|line| line == "flare_kv_cache_usage_ratio 0")
+    );
+
+    // Zero total_pages never produces NaN or Inf.
+    let zero_metrics = Metrics::new(0, 128, 0, 16);
+    zero_metrics.scheduler(SchedulerStats {
+        request_kv_pages: 4,
+        ..SchedulerStats::default()
+    });
+    assert!(
+        zero_metrics
+            .render()
+            .lines()
+            .any(|line| line == "flare_kv_cache_usage_ratio 0")
+    );
 }
