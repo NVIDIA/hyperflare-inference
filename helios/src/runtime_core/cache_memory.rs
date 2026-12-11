@@ -2895,7 +2895,13 @@ mod tests {
 
             let empty = HashSet::new();
             let vmm = Arc::new(Mutex::new(RankVmmState::from_rank(
-                &owner, &empty, &empty, &empty, None,
+                &owner,
+                false,
+                &empty,
+                &empty,
+                &empty,
+                Vec::new(),
+                None,
             )));
             let controller = ModelSleepController::new(vec![Arc::downgrade(&vmm)]);
 
