@@ -464,6 +464,19 @@ Harnesses live behind `#[cfg(kani)]` beside the production code they prove (enum
 
 Automatic safety, overflow, and unwinding checks remain enabled. Vector geometries above 16 (except the 65-token mask harness), cursor lags above `u32::MAX`, manifest lookup, allocation failures, resource destruction, concurrency, and GPU state are outside these proofs.
 
+## Two-tier KV page migration
+
+`KvMigration.tla` checks bounded two-tier KV checkpoint page migration across five physical pages (device VRAM `{0, 1}` and host VMM `{2, 3, 4}`, with page `4` snapshot-aliased) and one published checkpoint under concurrent reader pinning, GPU last-use fencing, completion advancement, demotion/promotion commit (`remap_tail_pages`), drained abort (`abort_kv_migration(..., true)`), and unconfirmed-drain abort (`abort_kv_migration(..., false)`).
+
+| Model operation | Rust implementation |
+|---|---|
+| `BeginDemote`, `CommitDemote` | `RequestScheduler::begin_device_demotion`, `commit_device_demotion`, `PrefixCheckpointCache::remap_tail_pages` |
+| `BeginPromote`, `CommitPromote` | `RequestScheduler::begin_device_promotion`, `commit_device_promotion`, `PrefixCheckpointCache::remap_tail_pages` |
+| `AbortDrained`, `AbortUnconfirmed` | `RequestScheduler::abort_kv_migration(plan, true/false)` |
+| `PinReader`, `UseReader`, `UnpinReader`, `Complete` | `PrefixCheckpointCache::pin`, `mark_used`, `unpin`, `advance_completed` |
+
+The invariants require exact physical page conservation and disjointness across checkpoint ownership, `free_pages`, reserved migration destinations, and unconfirmed-abort quarantined pages (`PagePartition`), checkpoint pin retention and tier direction during migration (`MigrationHoldsPinAndTier`), GPU quiescence before migration (`MigrationRequiresQuiescence`), and exclusion of snapshot-aliased pages (`AliasedPageNeverMigrated`). `scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model` explores reachable scheduler transitions, asserts transactional rejection of pinned/non-quiescent `remap_tail_pages` and snapshot-aliased destinations, and emits 10-integer observed edges checked against `KvMigration.tla`.
+
 ## Mutation coverage with cargo-mutants
 
 Install `cargo-mutants` `27.1.0`. Run from the repository root with `TMPDIR="$PWD"` so the copied crate sits beside `eos/`, `selene/`, and `selene-manager/` (preserving relative dev/target dependency paths that `cargo-mutants` does not rewrite):

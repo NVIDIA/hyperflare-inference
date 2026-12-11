@@ -159,10 +159,18 @@ fn roce_spec(
     if !(2..=16).contains(&spec.world) || spec.rank >= spec.world {
         return Err(invalid("RoCE transport geometry is inconsistent"));
     }
+    let Some(seq_abi) = crate::execution::roce_proxy::RoceSeqAbi::from_core_abi(spec.proxy_abi)
+    else {
+        return Err(invalid(format!(
+            "unsupported RoCE proxy ABI {}",
+            spec.proxy_abi
+        )));
+    };
+    let ctrl_bytes = seq_abi.ctrl_bytes();
     if spec.region_bytes == 0
         || spec
             .ctrl_offset
-            .checked_add(4096)
+            .checked_add(ctrl_bytes)
             .is_none_or(|end| end > spec.region_bytes)
         || !within(
             spec.region_address,
@@ -385,6 +393,16 @@ pub trait CacheAgreement {
     /// the minimum across all local ranks.
     fn device_pools(&mut self, local: &[u64]) -> Result<Vec<u64>> {
         Ok(local.to_vec())
+    }
+
+    /// Agree across cluster ranks on the device-VRAM KV page boundary (`0..device_pages` in
+    /// device memory), taking the cluster minimum so rank zero's scheduler migrates only into
+    /// pages backed by device memory on every rank.
+    ///
+    /// Single-host callers inherit this default because `allocate_caches` has already computed
+    /// the minimum across all local ranks.
+    fn device_pages(&mut self, local_device: u64) -> Result<u64> {
+        Ok(local_device)
     }
 
     fn pool(
@@ -1230,6 +1248,9 @@ impl NativeModel {
                     .collect::<Result<Vec<_>>>()?,
             };
             model.check_memory_limit(cores, options, &initial, embedding_host_bytes)?;
+            model.parallel(cores, files, |rank, core, path| {
+                rank.preflight_green_partition(path, core, reserve_codec_partition)
+            })?;
             let (
                 mut gpu_bytes,
                 mut host_bytes,
@@ -2395,40 +2416,27 @@ impl NativeModel {
                 .and_then(Option::as_ref)
                 .map(|spec| (spec.counters_address, spec.counters_bytes));
             let mut pinned = HashSet::new();
-            let mut payload_backed = HashSet::new();
             let mut zero_on_level2 = HashSet::new();
             let mut relocations = Vec::new();
-            let mut tuning_output_spans = Vec::new();
-
-            if let Some(exec) = rank.execution.as_ref() {
-                let tuning_output_names: HashSet<&str> = exec
-                    .tuning_graphs
-                    .iter()
-                    .flat_map(|g| g.outputs.iter().map(String::as_str))
-                    .collect();
-                for buffer in &exec.buffers {
-                    let Some(reference) = buffer.reference.as_ref() else {
-                        continue;
-                    };
-                    let Some(storage) = rank.allocations.get(&reference.allocation) else {
-                        continue;
-                    };
-                    if !matches!(storage.memory, Memory::Device) {
-                        continue;
-                    }
-                    if buffer.name == "memory_capacity" {
-                        payload_backed.insert(reference.allocation.clone());
-                    }
-                    if tuning_output_names.contains(buffer.name.as_str()) {
-                        payload_backed.insert(reference.allocation.clone());
-                        let nbytes = super::protobuf::size(buffer.nbytes)?;
-                        let offset = super::protobuf::size(reference.offset)?;
-                        if nbytes > 0 && offset.saturating_add(nbytes) <= storage.nbytes {
-                            tuning_output_spans.push((storage.address + offset as u64, nbytes));
-                        }
-                    }
-                }
-            }
+            let device_pool_allocations =
+                collect_device_pool_allocations(core, rank.execution.as_ref());
+            let (mut payload_backed, tuning_output_spans, wake_tuning_graphs) =
+                if let Some(exec) = rank.execution.as_ref() {
+                    let (payload_backed, tuning_output_spans) = collect_sleep_buffer_metadata(
+                        exec,
+                        &rank.allocations,
+                        &device_pool_allocations,
+                    )?;
+                    let wake_tuning_graphs = resolve_wake_tuning_graphs(
+                        exec,
+                        &rank.names,
+                        &rank.executables,
+                        &rank.allocations,
+                    );
+                    (payload_backed, tuning_output_spans, wake_tuning_graphs)
+                } else {
+                    (HashSet::new(), Vec::new(), Vec::new())
+                };
 
             let capacity_target = capacity_publication
                 .targets
@@ -2455,6 +2463,13 @@ impl NativeModel {
                     )
                 {
                     pinned.insert(allocation.name.clone());
+                }
+                if device_pool_allocations.contains(&allocation.name) {
+                    // Reloadable DEVICE_POOL slabs are rebuilt from scratch by tuning_graphs on
+                    // wake; never back them up to host RAM on level-1 sleep and always zero fresh
+                    // backing on wake.
+                    zero_on_level2.insert(allocation.name.clone());
+                    continue;
                 }
                 let stored = allocation
                     .stored_bytes()
@@ -2484,9 +2499,11 @@ impl NativeModel {
             };
             let vmm = super::sleep::RankVmmState::from_rank(
                 rank,
+                self.cluster.is_some(),
                 &pinned,
                 &payload_backed,
                 &zero_on_level2,
+                wake_tuning_graphs,
                 Some(reload_plan),
             );
             rank.vmm_sleep = Some(std::sync::Arc::new(std::sync::Mutex::new(vmm)));
@@ -2508,6 +2525,143 @@ impl NativeModel {
     pub fn roce(&self, rank: usize) -> Option<&RoceSpec> {
         self.roce.get(rank).and_then(Option::as_ref)
     }
+}
+
+/// Collect all reloadable `DEVICE_POOL` allocation names declared either by
+/// `Execution.async_transfers[*].device_pool` or by `Capacity::DevicePool` runtime sizing.
+fn collect_device_pool_allocations(
+    core: &Core,
+    execution: Option<&super::protobuf::wire::Execution>,
+) -> HashSet<String> {
+    let mut pools: HashSet<String> = execution
+        .map(|exec| {
+            exec.async_transfers
+                .iter()
+                .map(|ch| ch.device_pool.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    for allocation in &core.allocations {
+        if matches!(allocation.memory, Memory::Device)
+            && allocation.sizing.as_ref().is_some_and(|s| {
+                s.capacity == super::protobuf::wire::Capacity::DevicePool as i32
+            })
+        {
+            pools.insert(allocation.name.clone());
+        }
+    }
+    pools
+}
+
+/// Collect device allocations backed by `memory_capacity` or startup tuning outputs, together
+/// with tuning output byte spans, excluding reloadable `DEVICE_POOL` slabs from both sets so
+/// neither level-1 nor level-2 sleep copies pool bytes into host backups or restores stale bytes
+/// over zeroed pools on wake.
+fn collect_sleep_buffer_metadata(
+    exec: &super::protobuf::wire::Execution,
+    allocations: &std::collections::HashMap<String, super::Storage>,
+    device_pool_allocations: &HashSet<String>,
+) -> Result<(HashSet<String>, Vec<(u64, usize)>)> {
+    let mut payload_backed = HashSet::new();
+    let mut tuning_output_spans = Vec::new();
+    let tuning_output_names: HashSet<&str> = exec
+        .tuning_graphs
+        .iter()
+        .flat_map(|g| g.outputs.iter().map(String::as_str))
+        .collect();
+    for buffer in &exec.buffers {
+        let Some(reference) = buffer.reference.as_ref() else {
+            continue;
+        };
+        if device_pool_allocations.contains(&reference.allocation) {
+            continue;
+        }
+        let Some(storage) = allocations.get(&reference.allocation) else {
+            continue;
+        };
+        if !matches!(storage.memory, Memory::Device) {
+            continue;
+        }
+        if buffer.name == "memory_capacity" {
+            payload_backed.insert(reference.allocation.clone());
+        }
+        if tuning_output_names.contains(buffer.name.as_str()) {
+            payload_backed.insert(reference.allocation.clone());
+            let nbytes = super::protobuf::size(buffer.nbytes)?;
+            let offset = super::protobuf::size(reference.offset)?;
+            if nbytes > 0 && offset.saturating_add(nbytes) <= storage.nbytes {
+                tuning_output_spans.push((storage.address + offset as u64, nbytes));
+            }
+        }
+    }
+    Ok((payload_backed, tuning_output_spans))
+}
+
+/// Resolve referenced startup tuning graphs for post-wake replay when a core declares
+/// `Execution.async_transfers`. Non-async cores return empty immediately, and any unresolvable
+/// referenced tuning graph returns empty all-or-nothing without failing model load so serving
+/// stays unaffected and only `POST /v1/sleep` rejects with `AdmissionError::Feature`.
+fn resolve_wake_tuning_graphs(
+    exec: &super::protobuf::wire::Execution,
+    names: &[String],
+    executables: &[super::driver::Handle],
+    allocations: &std::collections::HashMap<String, super::Storage>,
+) -> Vec<super::sleep::WakeTuningGraph> {
+    if exec.async_transfers.is_empty() {
+        return Vec::new();
+    }
+    let referenced_tuners: HashSet<&str> = exec
+        .graphs
+        .iter()
+        .flat_map(|g| g.tuned_bindings.iter().map(|b| b.tuning_graph.as_str()))
+        .collect();
+    let mut wake_tuning_graphs = Vec::new();
+    for graph in &exec.tuning_graphs {
+        if !referenced_tuners.contains(graph.name.as_str()) {
+            continue;
+        }
+        let Some(executable) = names
+            .iter()
+            .position(|n| n == &graph.name)
+            .and_then(|idx| executables.get(idx).copied())
+        else {
+            return Vec::new();
+        };
+        let Some(status_buf) = exec.buffers.iter().find(|b| b.name == graph.status_buffer) else {
+            return Vec::new();
+        };
+        let Some(reference) = status_buf.reference.as_ref() else {
+            return Vec::new();
+        };
+        let Some(storage) = allocations.get(&reference.allocation) else {
+            return Vec::new();
+        };
+        if !matches!(storage.memory, Memory::Device | Memory::MappedHost) {
+            return Vec::new();
+        }
+        let Some(nbytes) = usize::try_from(status_buf.nbytes).ok() else {
+            return Vec::new();
+        };
+        let Some(offset) = usize::try_from(reference.offset).ok() else {
+            return Vec::new();
+        };
+        if nbytes != 4
+            || offset
+                .checked_add(nbytes)
+                .is_none_or(|end| end > storage.nbytes)
+        {
+            return Vec::new();
+        }
+        let Some(status_address) = storage.address.checked_add(offset as u64) else {
+            return Vec::new();
+        };
+        wake_tuning_graphs.push(super::sleep::WakeTuningGraph {
+            name: graph.name.clone(),
+            executable,
+            status_address,
+        });
+    }
+    wake_tuning_graphs
 }
 
 /// Three-phase cross-rank teardown barrier:
@@ -3485,6 +3639,20 @@ mod identity_tests {
             &[0],
         );
         assert!(!roce_spec(wire(), &unreferenced_core).unwrap().requires_closed_ring_proxy);
+
+        // ABI 15 requires an 8 KiB control page at ctrl_offset, while ABI 14 accepts 4 KiB.
+        let mut wire14_edge = wire();
+        wire14_edge.ctrl_offset = wire14_edge.region_bytes - 4096;
+        assert!(roce_spec(wire14_edge.clone(), &mesh_core).is_ok());
+
+        let mut wire15_too_small = wire14_edge;
+        wire15_too_small.proxy_abi = 15;
+        assert!(roce_spec(wire15_too_small, &mesh_core).is_err());
+
+        let mut wire15_edge = wire();
+        wire15_edge.proxy_abi = 15;
+        wire15_edge.ctrl_offset = wire15_edge.region_bytes - 8192;
+        assert_eq!(roce_spec(wire15_edge, &mesh_core).unwrap().proxy_abi, 15);
     }
 
     #[cfg(feature = "server")]
@@ -3878,5 +4046,352 @@ mod identity_tests {
                 StartupStage::PlanCache,
             ]
         );
+    }
+
+    #[test]
+    fn device_pool_tuning_outputs_are_excluded_from_payload_backed_and_tuning_spans() {
+        use super::super::format::Allocation;
+        use super::super::protobuf::wire;
+
+        let mut core = Core {
+            resources: std::collections::HashMap::new(),
+            architecture: [12, 0],
+            allocations: vec![
+                Allocation {
+                    name: "weights".into(),
+                    memory: Memory::Device,
+                    nbytes: 4096,
+                    alignment: 256,
+                    file: None,
+                    data_spans: Vec::new(),
+                    sources: Vec::new(),
+                    relocations: Vec::new(),
+                    address: None,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "pool_by_capacity".into(),
+                    memory: Memory::Device,
+                    nbytes: 16 << 20,
+                    alignment: 256,
+                    file: None,
+                    data_spans: Vec::new(),
+                    sources: Vec::new(),
+                    relocations: Vec::new(),
+                    address: None,
+                    sizing: Some(wire::Sizing {
+                        capacity: wire::Capacity::DevicePool as i32,
+                        ..Default::default()
+                    }),
+                },
+                Allocation {
+                    name: "pool_by_channel".into(),
+                    memory: Memory::Device,
+                    nbytes: 8 << 20,
+                    alignment: 256,
+                    file: None,
+                    data_spans: Vec::new(),
+                    sources: Vec::new(),
+                    relocations: Vec::new(),
+                    address: None,
+                    sizing: None,
+                },
+            ],
+            modules: Vec::new(),
+            functions: Vec::new(),
+            graphs: Vec::new(),
+            reservations: Vec::new(),
+            context: Default::default(),
+            execution: None,
+            events: Vec::new(),
+            external_extents: Vec::new(),
+            strided_initializers: Vec::new(),
+        };
+        let exec = wire::Execution {
+            async_transfers: vec![wire::AsyncTransfer {
+                name: "moe_pool".into(),
+                device_pool: "pool_by_channel".into(),
+                ..Default::default()
+            }],
+            tuning_graphs: vec![wire::TuningGraph {
+                name: "tiered_moe_init".into(),
+                outputs: vec![
+                    "pool_dir".into(),
+                    "pool_dir_zero".into(),
+                    "pool_dir_oob".into(),
+                    "pool_cap_out".into(),
+                    "pool_chan_out".into(),
+                ],
+                status_buffer: "tune_status".into(),
+            }],
+            buffers: vec![
+                wire::Buffer {
+                    name: "memory_capacity".into(),
+                    nbytes: 16,
+                    reference: Some(wire::Reference {
+                        allocation: "capacity_alloc".into(),
+                        offset: 0,
+                    }),
+                    ..Default::default()
+                },
+                wire::Buffer {
+                    name: "scratch_buf".into(),
+                    nbytes: 64,
+                    reference: Some(wire::Reference {
+                        allocation: "scratch_alloc".into(),
+                        offset: 0,
+                    }),
+                    ..Default::default()
+                },
+                wire::Buffer {
+                    name: "pool_dir".into(),
+                    nbytes: 256,
+                    reference: Some(wire::Reference {
+                        allocation: "weights".into(),
+                        offset: 64,
+                    }),
+                    ..Default::default()
+                },
+                wire::Buffer {
+                    name: "pool_dir_zero".into(),
+                    nbytes: 0,
+                    reference: Some(wire::Reference {
+                        allocation: "weights".into(),
+                        offset: 320,
+                    }),
+                    ..Default::default()
+                },
+                wire::Buffer {
+                    name: "pool_dir_oob".into(),
+                    nbytes: 256,
+                    reference: Some(wire::Reference {
+                        allocation: "weights".into(),
+                        offset: 4000,
+                    }),
+                    ..Default::default()
+                },
+                wire::Buffer {
+                    name: "pool_cap_out".into(),
+                    nbytes: 1024,
+                    reference: Some(wire::Reference {
+                        allocation: "pool_by_capacity".into(),
+                        offset: 0,
+                    }),
+                    ..Default::default()
+                },
+                wire::Buffer {
+                    name: "pool_chan_out".into(),
+                    nbytes: 2048,
+                    reference: Some(wire::Reference {
+                        allocation: "pool_by_channel".into(),
+                        offset: 512,
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        core.execution = Some(exec.clone());
+
+        let pools = collect_device_pool_allocations(&core, Some(&exec));
+        assert!(pools.contains("pool_by_capacity"));
+        assert!(pools.contains("pool_by_channel"));
+        assert!(!pools.contains("weights"));
+
+        let mut allocations = std::collections::HashMap::new();
+        allocations.insert(
+            "capacity_alloc".into(),
+            super::super::Storage {
+                base: 0x08_0000,
+                address: 0x08_0000,
+                nbytes: 64,
+                memory: Memory::Device,
+                fixed: true,
+                mappings: Vec::new(),
+            },
+        );
+        allocations.insert(
+            "scratch_alloc".into(),
+            super::super::Storage {
+                base: 0x0c_0000,
+                address: 0x0c_0000,
+                nbytes: 256,
+                memory: Memory::Device,
+                fixed: true,
+                mappings: Vec::new(),
+            },
+        );
+        allocations.insert(
+            "weights".into(),
+            super::super::Storage {
+                base: 0x10_0000,
+                address: 0x10_0000,
+                nbytes: 4096,
+                memory: Memory::Device,
+                fixed: true,
+                mappings: Vec::new(),
+            },
+        );
+        allocations.insert(
+            "pool_by_capacity".into(),
+            super::super::Storage {
+                base: 0x20_0000,
+                address: 0x20_0000,
+                nbytes: 16 << 20,
+                memory: Memory::Device,
+                fixed: true,
+                mappings: Vec::new(),
+            },
+        );
+        allocations.insert(
+            "pool_by_channel".into(),
+            super::super::Storage {
+                base: 0x30_0000,
+                address: 0x30_0000,
+                nbytes: 8 << 20,
+                memory: Memory::Device,
+                fixed: true,
+                mappings: Vec::new(),
+            },
+        );
+
+        let (payload_backed, tuning_spans) =
+            collect_sleep_buffer_metadata(&exec, &allocations, &pools).unwrap();
+        assert!(payload_backed.contains("capacity_alloc"));
+        assert!(payload_backed.contains("weights"));
+        assert!(!payload_backed.contains("scratch_alloc"));
+        assert!(!payload_backed.contains("pool_by_capacity"));
+        assert!(!payload_backed.contains("pool_by_channel"));
+        assert_eq!(tuning_spans, vec![(0x10_0040, 256)]);
+    }
+
+    #[test]
+    fn resolve_wake_tuning_graphs_gates_on_async_transfers_and_never_hard_fails_load() {
+        use super::super::protobuf::wire;
+
+        let mut allocations = std::collections::HashMap::new();
+        allocations.insert(
+            "dev_status".into(),
+            super::super::Storage {
+                base: 0x10_0000,
+                address: 0x10_0000,
+                nbytes: 64,
+                memory: Memory::Device,
+                fixed: true,
+                mappings: Vec::new(),
+            },
+        );
+        allocations.insert(
+            "host_status".into(),
+            super::super::Storage {
+                base: 0x20_0000,
+                address: 0x20_0000,
+                nbytes: 64,
+                memory: Memory::MappedHost,
+                fixed: false,
+                mappings: Vec::new(),
+            },
+        );
+        allocations.insert(
+            "peer_status".into(),
+            super::super::Storage {
+                base: 0x30_0000,
+                address: 0x30_0000,
+                nbytes: 64,
+                memory: Memory::Peer,
+                fixed: false,
+                mappings: Vec::new(),
+            },
+        );
+
+        let names = vec!["init_dev".into(), "init_host".into()];
+        let executables = vec![0x1001 as super::super::driver::Handle, 0x1002 as super::super::driver::Handle];
+
+        let mut exec = wire::Execution {
+            graphs: vec![wire::ExecutionGraph {
+                name: "decode_b1".into(),
+                tuned_bindings: vec![
+                    wire::TunedBinding {
+                        buffer: "dir0".into(),
+                        tuning_graph: "init_dev".into(),
+                    },
+                    wire::TunedBinding {
+                        buffer: "dir1".into(),
+                        tuning_graph: "init_host".into(),
+                    },
+                ],
+                ..Default::default()
+            }],
+            tuning_graphs: vec![
+                wire::TuningGraph {
+                    name: "init_dev".into(),
+                    outputs: vec!["dir0".into()],
+                    status_buffer: "st_dev".into(),
+                },
+                wire::TuningGraph {
+                    name: "init_host".into(),
+                    outputs: vec!["dir1".into()],
+                    status_buffer: "st_host".into(),
+                },
+            ],
+            buffers: vec![
+                wire::Buffer {
+                    name: "st_dev".into(),
+                    nbytes: 4,
+                    reference: Some(wire::Reference {
+                        allocation: "dev_status".into(),
+                        offset: 8,
+                    }),
+                    ..Default::default()
+                },
+                wire::Buffer {
+                    name: "st_host".into(),
+                    nbytes: 4,
+                    reference: Some(wire::Reference {
+                        allocation: "host_status".into(),
+                        offset: 2,
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Non-async cores return empty without inspecting tuning status buffers.
+        assert!(resolve_wake_tuning_graphs(&exec, &names, &executables, &allocations).is_empty());
+
+        // Async-transfer cores resolve both Device and unaligned MappedHost 4-byte status buffers
+        // (including an exact-end boundary offset where offset + 4 == storage.nbytes).
+        exec.async_transfers.push(wire::AsyncTransfer {
+            name: "moe_pool".into(),
+            device_pool: "pool".into(),
+            ..Default::default()
+        });
+        exec.buffers[0].reference.as_mut().unwrap().offset = 60;
+        let resolved = resolve_wake_tuning_graphs(&exec, &names, &executables, &allocations);
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].name, "init_dev");
+        assert_eq!(resolved[0].executable, executables[0]);
+        assert_eq!(resolved[0].status_address, 0x10_003c);
+        assert_eq!(resolved[1].name, "init_host");
+        assert_eq!(resolved[1].executable, executables[1]);
+        assert_eq!(resolved[1].status_address, 0x20_0002);
+
+        // Any single unresolvable referenced tuner (wrong size, Peer memory, OOB offset, or
+        // missing executable) returns empty all-or-nothing rather than partially replaying or
+        // failing model load.
+        let mut bad_size = exec.clone();
+        bad_size.buffers[1].nbytes = 8;
+        assert!(resolve_wake_tuning_graphs(&bad_size, &names, &executables, &allocations).is_empty());
+
+        let mut peer_mem = exec.clone();
+        peer_mem.buffers[1].reference.as_mut().unwrap().allocation = "peer_status".into();
+        assert!(resolve_wake_tuning_graphs(&peer_mem, &names, &executables, &allocations).is_empty());
+
+        let mut oob = exec.clone();
+        oob.buffers[0].reference.as_mut().unwrap().offset = 62;
+        assert!(resolve_wake_tuning_graphs(&oob, &names, &executables, &allocations).is_empty());
+
+        assert!(resolve_wake_tuning_graphs(&exec, &names, &executables[..1], &allocations).is_empty());
     }
 }

@@ -475,6 +475,42 @@ pool end at that length. Image and conditioned requests retain reconstructible
 sources and re-plan image work from the restored endpoint
 ([multimodal identity](gpu-prefix-cache.md#multimodal-identity)).
 
+### Online KV tiering at admission
+
+When host-backed CUDA VMM extends the KV pool beyond device VRAM
+(`device_pages < pages`, configured via `RequestScheduler::set_device_pages`),
+physical `PageId` slots `[0, device_pages)` reside in device VRAM on every rank
+and `[device_pages, pages)` reside in host-backed CUDA VMM on at least one rank.
+Active requests allocate lowest page IDs first (`BTreeSet::pop_first`), filling
+device VRAM before overflowing into host VMM.
+
+Inter-tier migration runs only on an idle scheduler (`active_request_count() == 0`,
+no pending submissions, `executor.outstanding() == 0`) inside planned admission
+after `can_admit_planned` succeeds, so synchronous plane copies never stall
+concurrent decoders or mutate VRAM for rejected requests:
+
+- **Subtree-aware coalesced demotion:** `begin_device_demotion_batch_excluding`
+  ranks all idle, unpinned, GPU-quiescent checkpoints holding device pages in a
+  single bottom-up pass that propagates descendant reuse protection and access
+  recency upward (within each protection tier, access recency precedes
+  `child_count > 0` and `RetentionRole`, so every child demotes before its own
+  ancestor while hot session leaves are not demoted ahead of dead sessions'
+  interior checkpoints) while excluding the incoming prefix hit's ancestor chain.
+  The full admission demotion demand coalesces across cold checkpoints into one
+  synchronized plane-copy batch (chunked internally by
+  `GraphExecutor::migrate_kv_pages`) targeting unaliased host VMM pages.
+- **Selective promotion on hit:** decode-bound prefix hits
+  (`!spec.prompt_logprobs` and `spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS`,
+  where `MIN_PROMOTE_DECODE_TOKENS = 8`) promote unpinned host VMM prefix pages
+  back into device VRAM while reserving VRAM for the request's private tail
+  pages, then refresh `AdmissionPlan` in place before commit. Short replies
+  (`max_new_tokens < 8`) and `prompt_logprobs` requests attend directly to host
+  VMM pages without bulk promotion.
+- **Formal lifecycle verification:** `verification/helios-lifecycle/KvMigration.tla`
+  and `helios/src/scheduler/kv_migration_lifecycle_tests.rs` check page
+  ownership, pin/quiescence gating, snapshot-alias disjointness, and rollback
+  conservation across demotion, promotion, and abort paths.
+
 ## Policy preferences
 
 `PolicyConfig` (`helios/src/scheduler/policy.rs`), set before admission via

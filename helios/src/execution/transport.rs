@@ -12,7 +12,10 @@ use crate::{
     cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
 };
 
-use super::{ExecutionManifest, GraphKind, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQUEST_LANES, COMPLETION_METADATA_FIELDS, ReadinessIntervals};
+use super::{
+    COMPLETION_METADATA_FIELDS, CollectiveHandle, DEFAULT_COMPLETION_TOKEN_CAPACITY,
+    ExecutionManifest, GraphKind, REQUEST_LANES, ReadinessIntervals,
+};
 
 /// Frame-completion wake for integrated GPUs whose CPU and GPU share a SoC power budget.
 /// Discrete GPUs keep the lowest-latency spin-yield loop without parking. On Linux integrated
@@ -869,13 +872,20 @@ impl GraphExecutor {
             resources.model.record(&completed)?;
             while !completed.completed()? {
                 if started.elapsed() > std::time::Duration::from_secs(120) {
+                    if let Some(collectives) = &self.manifest.collectives {
+                        collectives.health()?;
+                    }
                     return Err("startup tuning graph completion deadline expired".into());
                 }
-                if let Some(health) = &self.manifest.collectives { (health.0)()?; }
+                if let Some(collectives) = &self.manifest.collectives {
+                    collectives.check_running()?;
+                }
                 self.manifest.check_async_transfers()?;
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
-            if let Some(health) = &self.manifest.collectives { (health.0)()?; }
+            if let Some(collectives) = &self.manifest.collectives {
+                collectives.health()?;
+            }
             self.manifest.check_async_transfers()?;
             Ok(())
         })();
@@ -924,6 +934,103 @@ impl GraphExecutor {
 
     pub fn manifest(&self) -> &ExecutionManifest {
         &self.manifest
+    }
+
+    /// Copies KV page contents for `(source, destination)` page-ID pairs across every declared
+    /// `KV_PAGES` plane on this rank's copy stream and waits for stream completion.
+    ///
+    /// Callers must ensure no graph submission is in flight (`outstanding() == 0`) and that
+    /// source and destination pages are disjoint and unreferenced while the copy runs.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot migrate KV pages while graph execution is in flight",
+            ));
+        }
+        let cache = self.manifest.cache.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Manifest,
+                "KV page migration requires cache geometry",
+            )
+        })?;
+        for &(src, dst) in pairs {
+            if u64::from(src.0) >= cache.page_capacity || u64::from(dst.0) >= cache.page_capacity {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "KV page migration index out of range",
+                ));
+            }
+        }
+        let resources = self.resources.as_ref().ok_or_else(|| {
+            Error::execution(ExecutionError::Closed, "executor is closed")
+        })?;
+        let mut dsts = Vec::with_capacity(crate::cuda::BATCH_ENTRIES.min(pairs.len() * cache.planes.len()));
+        let mut srcs = Vec::with_capacity(dsts.capacity());
+        let mut sizes = Vec::with_capacity(dsts.capacity());
+        let mut batch_bytes = 0usize;
+        let flush = |dsts: &mut Vec<u64>,
+                     srcs: &mut Vec<u64>,
+                     sizes: &mut Vec<usize>,
+                     batch_bytes: &mut usize|
+         -> Result<()> {
+            if sizes.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: Source and destination addresses stay within validated VMM KV_PAGES
+            // extents, no graph is in flight, and we synchronize before returning.
+            let res = unsafe { resources.copy.copy_batch(dsts, srcs, sizes) };
+            dsts.clear();
+            srcs.clear();
+            sizes.clear();
+            *batch_bytes = 0;
+            res
+        };
+        let copy_result = (|| -> Result<()> {
+            for plane in &cache.planes {
+                let unit = usize::try_from(plane.unit_bytes).map_err(|_| {
+                    Error::execution(ExecutionError::Manifest, "KV plane unit size exceeds usize")
+                })?;
+                if unit == 0 {
+                    continue;
+                }
+                for &(src, dst) in pairs {
+                    let mut offset = 0usize;
+                    while offset < unit {
+                        let len = (unit - offset).min(crate::cuda::BATCH_BYTES);
+                        if !sizes.is_empty()
+                            && (sizes.len() >= crate::cuda::BATCH_ENTRIES
+                                || batch_bytes + len > crate::cuda::BATCH_BYTES)
+                        {
+                            flush(&mut dsts, &mut srcs, &mut sizes, &mut batch_bytes)?;
+                        }
+                        dsts.push(plane.address + u64::from(dst.0) * plane.unit_bytes + offset as u64);
+                        srcs.push(plane.address + u64::from(src.0) * plane.unit_bytes + offset as u64);
+                        sizes.push(len);
+                        batch_bytes += len;
+                        offset += len;
+                    }
+                }
+            }
+            flush(&mut dsts, &mut srcs, &mut sizes, &mut batch_bytes)?;
+            resources.copy.synchronize()
+        })();
+        if let Err(error) = copy_result {
+            let _ = resources.copy.synchronize();
+            self.poison.get_or_insert_with(|| error.clone());
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Lock-free telemetry snapshot from the manifest's persistent worker, when present.
@@ -1423,19 +1530,25 @@ impl GraphExecutor {
             return Ok(None);
         };
         match frame.transferred.completed() {
-            Ok(false) => return Ok(None),
+            Ok(false) => {
+                check_collectives_for_poll(
+                    self.manifest.collectives.as_ref(),
+                    &mut self.poison,
+                    false,
+                )?;
+                return Ok(None);
+            }
             Err(error) => {
                 self.poison = Some(error.clone());
                 return Err(error);
             }
             Ok(true) => {}
         }
-        if let Some(health) = &self.manifest.collectives {
-            if let Err(error) = (health.0)() {
-                self.poison = Some(error.clone());
-                return Err(error);
-            }
-        }
+        check_collectives_for_poll(
+            self.manifest.collectives.as_ref(),
+            &mut self.poison,
+            true,
+        )?;
         if let Err(error) = self.manifest.check_async_transfers() {
             self.poison = Some(error.clone());
             return Err(error);
@@ -1621,6 +1734,100 @@ impl GraphExecutor {
         Ok(())
     }
 
+    /// True when the rank's collective transport requests a between-frame sequence rollover.
+    pub(crate) fn needs_collective_rollover(&self) -> bool {
+        self.manifest
+            .collectives
+            .as_ref()
+            .is_some_and(|collectives| collectives.needs_rollover())
+    }
+
+    /// Synchronize the local model stream while idle and stop/drain the collective proxy before
+    /// any rank zeroes control or counter memory during sequence rollover.
+    pub(crate) fn pause_collectives(&mut self) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot pause collectives while execution frames are outstanding",
+            ));
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        if let Err(error) = resources.model.synchronize() {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        if let Some(collectives) = &self.manifest.collectives {
+            if collectives.counters_region().is_none() {
+                let error = Error::execution(
+                    ExecutionError::State,
+                    "RoCE collective rollover requires a nonzero device counters region",
+                );
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+            if let Err(error) = collectives.pause_and_drain() {
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero device counters, synchronize the model stream, zero host control/flag memory, and
+    /// restart the collective proxy worker after every rank has paused for sequence rollover.
+    pub(crate) fn reset_collectives(&mut self) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot reset collectives while execution frames are outstanding",
+            ));
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        if let Some(collectives) = &self.manifest.collectives {
+            let Some((addr, nbytes)) = collectives.counters_region() else {
+                let error = Error::execution(
+                    ExecutionError::State,
+                    "RoCE collective rollover requires a nonzero device counters region",
+                );
+                self.poison = Some(error.clone());
+                return Err(error);
+            };
+            // SAFETY: Every rank is globally paused with zero kernels and zero RDMA WRs in flight,
+            // and `counters_region()` names the core's live device counters allocation.
+            let memset_res = unsafe { resources.model.memset_d8_async(addr, 0, nbytes) }
+                .and_then(|()| resources.model.synchronize());
+            if let Err(error) = memset_res {
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+            if let Err(error) = collectives.reset_and_resume() {
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub fn close(&mut self) -> Shutdown {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();
@@ -1659,6 +1866,26 @@ impl GraphExecutor {
         self.shutdown = Some(shutdown.clone());
         shutdown
     }
+}
+
+fn check_collectives_for_poll(
+    collectives: Option<&CollectiveHandle>,
+    poison: &mut Option<Error>,
+    transferred: bool,
+) -> Result<()> {
+    let Some(collectives) = collectives else {
+        return Ok(());
+    };
+    let result = if transferred {
+        collectives.health()
+    } else {
+        collectives.check_running()
+    };
+    if let Err(error) = result {
+        *poison = Some(error.clone());
+        return Err(error);
+    }
+    Ok(())
 }
 
 impl Drop for GraphExecutor {
@@ -2411,5 +2638,78 @@ mod confidence_tests {
             decide_park(121_001, 120_000),
             ParkAction::Sleep(std::time::Duration::from_micros(PARK_FALLBACK_SLEEP_US))
         );
+    }
+
+    #[test]
+    fn poll_collective_health_fails_fast_while_running_without_reading_post_frame_health() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        struct FakeCollectives {
+            running_fail: AtomicBool,
+            health_fail: AtomicBool,
+            running_calls: AtomicUsize,
+            health_calls: AtomicUsize,
+        }
+
+        impl super::super::CollectiveTransport for FakeCollectives {
+            fn check_running(&self) -> Result<()> {
+                self.running_calls.fetch_add(1, Ordering::Relaxed);
+                if self.running_fail.load(Ordering::Acquire) {
+                    return Err(ExecutionError::Poisoned(Failure::new("proxy thread died")).into());
+                }
+                Ok(())
+            }
+
+            fn health(&self) -> Result<()> {
+                self.health_calls.fetch_add(1, Ordering::Relaxed);
+                if self.health_fail.load(Ordering::Acquire) {
+                    return Err(
+                        ExecutionError::Poisoned(Failure::new("gpu control timeout")).into(),
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        let fake = Arc::new(FakeCollectives {
+            running_fail: AtomicBool::new(false),
+            health_fail: AtomicBool::new(true),
+            running_calls: AtomicUsize::new(0),
+            health_calls: AtomicUsize::new(0),
+        });
+        let handle = CollectiveHandle::new(fake.clone());
+        let mut poison = None;
+
+        // While the frame is still running (`transferred == false`), only `check_running()` runs,
+        // avoiding racy reads of GPU-written control words.
+        check_collectives_for_poll(Some(&handle), &mut poison, false).unwrap();
+        assert_eq!(fake.running_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.health_calls.load(Ordering::Relaxed), 0);
+        assert!(poison.is_none());
+
+        // If the CPU proxy dies mid-frame, `check_running()` fails fast and poisons the executor
+        // before the GPU event ever completes.
+        fake.running_fail.store(true, Ordering::Release);
+        let err = check_collectives_for_poll(Some(&handle), &mut poison, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("proxy thread died"), "{err}");
+        assert_eq!(fake.running_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(fake.health_calls.load(Ordering::Relaxed), 0);
+        assert!(poison.is_some());
+
+        // After the transfer event completes (`transferred == true`), full `health()` runs and
+        // latches GPU control-page errors onto `poison`.
+        fake.running_fail.store(false, Ordering::Release);
+        let mut poison = None;
+        let err = check_collectives_for_poll(Some(&handle), &mut poison, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("gpu control timeout"), "{err}");
+        assert_eq!(fake.health_calls.load(Ordering::Relaxed), 1);
+        assert!(poison.is_some());
     }
 }

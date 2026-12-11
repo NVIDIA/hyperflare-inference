@@ -15,7 +15,7 @@ import flare_heliopause
 from ._routes import neighbor_ranks as _neighbor_ranks
 
 BLOB_STRUCT_ERR = "roce proxy blob size mismatch"
-ABI_VERSION = 14
+ABI_VERSION = 15
 MAX_LANES = 4
 
 

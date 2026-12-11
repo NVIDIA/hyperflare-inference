@@ -2,7 +2,7 @@
 use flare_helios::{
     execution::roce_fabric,
     offload::{KvCompression, parse_drain_on_shutdown, parse_max_age, parse_size},
-    runtime_core::PoolMemoryLimit,
+    runtime_core::{KvCacheExtend, PoolMemoryLimit},
 };
 use serde::Deserialize;
 use std::{
@@ -51,6 +51,7 @@ pub struct Memory {
     pub reserve: Option<String>,
     pub pool_vram: Option<String>,
     pub pool_ram: Option<String>,
+    pub kv_cache_extend: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -112,6 +113,11 @@ impl Configuration {
             value
                 .parse::<PoolMemoryLimit>()
                 .map_err(|error| format!("memory.pool_ram: {error}"))?;
+        }
+        if let Some(value) = nonempty(configuration.memory.kv_cache_extend.as_deref()) {
+            value
+                .parse::<KvCacheExtend>()
+                .map_err(|error| format!("memory.kv_cache_extend: {error}"))?;
         }
         size(
             nonempty(configuration.prefix_cache.memory.as_deref()),

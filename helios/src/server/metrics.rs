@@ -213,6 +213,7 @@ pub(super) struct Metrics {
     pub scheduler_trace: scheduler::SchedulerMetrics,
     pub prefill_plot: std::sync::OnceLock<Box<super::dashboard::PrefillPlot>>,
     total_pages: u64,
+    device_pages: u64,
     page_tokens: u64,
     decode_weight_bytes: u64,
     pub engram: Vec<std::sync::Arc<crate::engram::Stats>>,
@@ -260,6 +261,10 @@ pub(super) struct Metrics {
     free_slots: AtomicU64,
     retiring_slots: AtomicU64,
     free_pages: AtomicU64,
+    free_device_pages: AtomicU64,
+    free_host_pages: AtomicU64,
+    device_pages_demoted: AtomicU64,
+    device_pages_promoted: AtomicU64,
     free_snapshots: AtomicU64,
     snapshot_capacity: AtomicU64,
     snapshot_backing_pages: AtomicU64,
@@ -329,6 +334,7 @@ impl Metrics {
     pub fn new(total_pages: u32, page_tokens: usize, decode_weight_bytes: u64, token_capacity: usize) -> Self {
         Self {
             total_pages: total_pages as u64,
+            device_pages: total_pages as u64,
             page_tokens: page_tokens as u64,
             decode_weight_bytes,
             speculative: (0..=crate::execution::REQUEST_LANES)
@@ -337,6 +343,11 @@ impl Metrics {
             draft_sources: (0..token_capacity.saturating_sub(1)).map(|_| Default::default()).collect(),
             ..Self::default()
         }
+    }
+
+    pub fn with_device_pages(mut self, device_pages: u32) -> Self {
+        self.device_pages = (device_pages as u64).min(self.total_pages);
+        self
     }
 
     pub fn progress(&self, prefill: u64, generated: usize, accepted: u64, rounds: u64,
@@ -513,6 +524,10 @@ impl Metrics {
             (&self.free_slots, stats.free_slots as u64),
             (&self.retiring_slots, stats.retiring_slots as u64),
             (&self.free_pages, stats.free_pages as u64),
+            (&self.free_device_pages, stats.free_device_pages as u64),
+            (&self.free_host_pages, stats.free_host_pages as u64),
+            (&self.device_pages_demoted, stats.device_pages_demoted),
+            (&self.device_pages_promoted, stats.device_pages_promoted),
             (&self.free_snapshots, stats.free_snapshots as u64),
             (&self.snapshot_capacity, stats.snapshot_capacity as u64),
             (
@@ -1197,6 +1212,16 @@ impl Metrics {
                 &self.preemptions,
             ),
             (
+                "device_kv_pages_demoted_total",
+                "Idle checkpoint KV pages migrated from device memory (VRAM) to host-backed CUDA VMM.",
+                &self.device_pages_demoted,
+            ),
+            (
+                "device_kv_pages_promoted_total",
+                "Prefix-hit checkpoint KV pages promoted from host-backed CUDA VMM back into device memory (VRAM).",
+                &self.device_pages_promoted,
+            ),
+            (
                 "host_cache_lookups_total",
                 "Host prefix store lookups above the GPU checkpoint during admission.",
                 &self.host_lookups,
@@ -1328,6 +1353,16 @@ impl Metrics {
                 "free_kv_pages",
                 "KV pages reusable after completed GPU fences.",
                 &self.free_pages,
+            ),
+            (
+                "free_device_kv_pages",
+                "Free KV pages backed by device memory (VRAM) reusable after completed GPU fences.",
+                &self.free_device_pages,
+            ),
+            (
+                "free_host_kv_pages",
+                "Free KV pages backed by host-backed CUDA VMM reusable after completed GPU fences.",
+                &self.free_host_pages,
             ),
             (
                 "snapshot_capacity",
@@ -1468,6 +1503,16 @@ impl Metrics {
                 "total_kv_pages",
                 "Total pages in the per-rank KV pool before checkpoint retention.",
                 self.total_pages,
+            ),
+            (
+                "device_kv_pages",
+                "Cluster-wide minimum device-VRAM KV page boundary in the per-rank KV pool (pages backed by VRAM on every rank).",
+                self.device_pages,
+            ),
+            (
+                "host_kv_pages",
+                "KV pages above the cluster-wide device-VRAM boundary (backed by host VMM on at least one rank).",
+                self.total_pages.saturating_sub(self.device_pages),
             ),
             (
                 "kv_page_tokens",
@@ -1844,6 +1889,10 @@ mod tests {
         metrics.scheduler(SchedulerStats {
             active_requests: 2,
             free_pages: 10,
+            free_device_pages: 4,
+            free_host_pages: 6,
+            device_pages_demoted: 12,
+            device_pages_promoted: 8,
             cached_pages: 3,
             ..SchedulerStats::default()
         });
@@ -1923,12 +1972,16 @@ mod tests {
 
     #[test]
     fn counters_expose_fixed_names_without_request_payloads() {
-        let metrics = Metrics::new(100, 128, 0, 16);
+        let metrics = Metrics::new(100, 128, 0, 16).with_device_pages(40);
         metrics.scheduler(SchedulerStats {
             cache_lookups: 5,
             cache_hits: 2,
             reused_tokens: 192,
             free_pages: 10,
+            free_device_pages: 4,
+            free_host_pages: 6,
+            device_pages_demoted: 12,
+            device_pages_promoted: 8,
             cached_pages: 3,
             host_lookups: 4,
             host_hits: 1,
@@ -1971,9 +2024,13 @@ mod tests {
         let text = metrics.render();
         for (name, value) in [
             ("total_kv_pages", 100),
+            ("device_kv_pages", 40),
+            ("host_kv_pages", 60),
             ("kv_page_tokens", 128),
             ("total_kv_tokens", 12800),
             ("free_kv_pages", 10),
+            ("free_device_kv_pages", 4),
+            ("free_host_kv_pages", 6),
             ("free_kv_tokens", 1280),
             ("cached_kv_pages", 3),
             ("cached_kv_tokens", 384),
@@ -1993,6 +2050,8 @@ mod tests {
             "non-pooled store must omit pool inbound rate gauges"
         );
         assert!(text.contains("flare_host_cache_lookups_total 4\n"));
+        assert!(text.contains("flare_device_kv_pages_demoted_total 12\n"));
+        assert!(text.contains("flare_device_kv_pages_promoted_total 8\n"));
         assert!(text.contains("flare_host_cache_hits_total 1\n"));
         assert!(text.contains("flare_host_cache_reused_tokens_total 640\n"));
         assert!(text.contains("flare_host_cache_inbound_waiting 1\n"));

@@ -127,7 +127,9 @@ class CoreStorage:
         self.granularity = layout["granularity"]
         gpudirect = C.c_int()
         self.cuda.call("cuDeviceGetAttribute", C.byref(gpudirect), C.c_int(116), C.c_int(device))
-        self.gpudirect = bool(gpudirect.value) and not self.integrated
+        # Windows (WDDM) reports GPU_DIRECT_RDMA_SUPPORTED on discrete GPUs, but cannot map
+        # virtual-memory allocations created with the RDMA-capable flag.
+        self.gpudirect = bool(gpudirect.value) and not self.integrated and os.name != "nt"
         self._host_vmm = bool(layout["host_vmm"])
         self._host_reserved = bool(layout["host_reserved"])
         self._host_error = layout["host_error"]

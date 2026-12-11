@@ -131,6 +131,7 @@ fn readiness_with(pairs: &[[u64; 2]]) -> ReadinessIntervals {
 
 struct EngineTrace {
     submitted: Mutex<Vec<Fence>>,
+    migrated: Mutex<Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>>,
     poll_completions_sent: AtomicUsize,
     closed: AtomicBool,
     abandoned: Mutex<Option<String>>,
@@ -140,6 +141,7 @@ impl EngineTrace {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             submitted: Mutex::new(Vec::new()),
+            migrated: Mutex::new(Vec::new()),
             poll_completions_sent: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             abandoned: Mutex::new(None),
@@ -151,6 +153,7 @@ type ValidateHook = Box<dyn FnMut(usize, usize, Fence, bool) -> Result<Option<Fe
 type SubmitHook = Box<dyn FnMut(usize, Fence, usize, bool) -> Result<Option<Fence>> + Send>;
 type CompletionHook = Box<dyn FnMut(Fence, usize) -> Result<FrameCompletion> + Send>;
 type CloseHook = Box<dyn FnMut() -> Shutdown + Send>;
+type MigrateHook = Box<dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + Send>;
 
 struct FakeRankEngine {
     manifest: ExecutionManifest,
@@ -163,6 +166,7 @@ struct FakeRankEngine {
     on_submit: Option<SubmitHook>,
     on_complete: Option<CompletionHook>,
     on_close: Option<CloseHook>,
+    on_migrate: Option<MigrateHook>,
     extra_poll_results: VecDeque<Result<FrameCompletion>>,
     trace: Arc<EngineTrace>,
 }
@@ -181,6 +185,7 @@ impl FakeRankEngine {
             on_submit: None,
             on_complete: None,
             on_close: None,
+            on_migrate: None,
             extra_poll_results: VecDeque::new(),
             trace: Arc::clone(&trace),
         };
@@ -345,6 +350,17 @@ impl ThreadedRankEngine for FakeRankEngine {
     }
 
     fn finish_startup(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        if let Some(hook) = self.on_migrate.as_mut() {
+            hook(pairs)?;
+        }
+        self.trace.migrated.lock().unwrap().push(pairs.to_vec());
         Ok(())
     }
 
@@ -1583,4 +1599,70 @@ fn undrained_coordinator_close_poisons_copy_engine_gate_instead_of_clearing() {
         "unexpected offload error: {err}"
     );
     assert!(gate.is_poisoned());
+}
+
+#[test]
+fn threaded_coordinator_migrate_kv_pages_runs_across_all_ranks_and_propagates_errors() {
+    use crate::cache::PageId;
+
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let (local, local_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let (peer1, peer1_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let (peer2, peer2_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+
+    let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+    let batch1 = vec![(PageId(0), PageId(16)), (PageId(1), PageId(17))];
+    let batch2 = vec![(PageId(16), PageId(2))];
+    coord.migrate_kv_pages(&batch1).unwrap();
+    coord.migrate_kv_pages(&batch2).unwrap();
+    for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+        assert_eq!(*trace.migrated.lock().unwrap(), vec![batch1.clone(), batch2.clone()]);
+    }
+
+    // Cannot migrate while a frame is in flight, without poisoning the coordinator.
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_err_contains(coord.migrate_kv_pages(&batch1), "frames are outstanding");
+    release.store(1, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+    assert!(coord.close().drained);
+
+    // Peer migration failure poisons coordinator and surfaces the peer error cleanly.
+    let (local_err, _) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let (mut failing_peer, _) = FakeRankEngine::new(manifest, Arc::clone(&release));
+    failing_peer.on_migrate = Some(Box::new(|_| Err(invalid("peer rank 1 VMM copy failed"))));
+    let mut err_coord = spawn_coordinator(local_err, vec![failing_peer], TEST_TIMEOUT);
+    let err_coord_res = err_coord.migrate_kv_pages(&batch1);
+    assert_err_contains(err_coord_res, "peer rank 1 VMM copy failed");
+    assert!(!err_coord.close().drained);
+}
+
+#[test]
+fn threaded_coordinator_migrate_kv_pages_dispatches_peers_before_local_copy() {
+    use crate::cache::PageId;
+
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let migration_barrier = Arc::new(TimedBarrier::new(3));
+    let make_engine = || {
+        let (mut engine, trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let barrier = Arc::clone(&migration_barrier);
+        engine.on_migrate = Some(Box::new(move |_| {
+            barrier.wait(TEST_TIMEOUT);
+            Ok(())
+        }));
+        (engine, trace)
+    };
+    let (local, local_trace) = make_engine();
+    let (peer1, peer1_trace) = make_engine();
+    let (peer2, peer2_trace) = make_engine();
+
+    let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+    let batch = vec![(PageId(0), PageId(16)), (PageId(1), PageId(17))];
+    // Passes only if publish_migration dispatches both peers before rank 0 runs local.migrate_kv_pages.
+    coord.migrate_kv_pages(&batch).unwrap();
+    for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+        assert_eq!(*trace.migrated.lock().unwrap(), vec![batch.clone()]);
+    }
+    assert!(coord.close().drained);
 }

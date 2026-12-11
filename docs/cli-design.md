@@ -200,10 +200,21 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   combined round fall back to width-one; at least one combined round must
   remain). Execution ABI labels do not gate loading, and `COPY_DRAFT` graphs
   are ignored.
-- **Dynamic pools.** `--pool-vram` caps `Capacity::DEVICE_POOL` per GPU;
-  `--pool-ram` caps pinned `Execution.async_transfers` per host (split evenly
-  across local discrete ranks). Both accept `0`, size (`12G`), reserve (`-8G`),
-  or fraction (`0.25`) and are ignored when undeclared.
+- **Dynamic pools & online KV extension.** `--pool-vram` caps
+  `Capacity::DEVICE_POOL` per GPU; `--pool-ram` caps pinned
+  `Execution.async_transfers` per host (split evenly across local discrete
+  ranks). Both accept `0`, size (`12G`), reserve (`-8G`), or fraction (`0.25`)
+  and are ignored when undeclared. `--kv-cache-extend off|auto|ram|<TOKENS>`
+  (for example `512k`, `2M`; default `off`, or `[memory] kv_cache_extend`)
+  extends online `KV_PAGES` beyond device VRAM via host-backed CUDA VMM (`[0,
+  device_pages)` in device VRAM and `[device_pages, total_pages)` in host RAM,
+  with parked continuation snapshots aliasing the host tail). On cores with
+  `Capacity::DEVICE_POOL`, non-`off` modes reserve a device VRAM L0 floor
+  (clamped to half the surplus above `DEVICE_POOL`'s minimum when host VMM and
+  free host RAM are available); `auto` uses up to half of remaining free host
+  RAM on discrete GPUs supporting host VMM, coordinates with unpinned
+  `AsyncTransfer` host pools, respects `--kv-cache-limit` ceilings, and is a
+  no-op on integrated or unsupported devices.
 - **Auxiliary embedding tables (PLE / Engram).** `--embedding-table-storage
   disk|ram` defaults to `disk`. `--embedding-table-workers 1|2|4|8` (disk-only;
   default `4` Windows, `1` elsewhere) shares 128 I/O slots and 8 MiB staging
@@ -404,7 +415,7 @@ below; additional optional keys are accepted when added manually:
 | `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_checkpoint_extra_work_fraction` |
 | `[defaults]` | `model`, `max_concurrency` | — |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file` |
-| `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`) |
+| `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `disk_limit`, `drain_on_shutdown`, `max_age`, `compression` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency` |
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache` (and alias `package_cache` only when `core_cache` is absent) |

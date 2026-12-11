@@ -21,7 +21,7 @@ DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_ed
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
 CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
-          ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 18),
+          ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 23),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
            "OFFLOAD_EDGE ", 16),
           ("CacheOwnership", "cache::lifecycle_tests::bounded_cache_ownership_matches_tla",
@@ -35,7 +35,9 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
            "ASYNC_TRANSFER_EDGE ", 23),
           ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
-           "COPY_ENGINE_GATE_EDGE ", 14)]
+           "COPY_ENGINE_GATE_EDGE ", 14),
+          ("KvMigration", "scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model",
+           "KV_MIGRATION_EDGE ", 10)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
@@ -431,6 +433,17 @@ def main():
                  "        !.decisionCommit = before.decisionCommit,\n"
                  "        !.coordPhase = \"LaunchingLocal\",",
                  "CommitBeforeLocalLaunch"),
+                ("DispatchRing",
+                 "CoordPublishMigration(before, after) ==\n"
+                 "    /\\ before.coordPhase = \"Idle\"\n"
+                 "    /\\ ~before.drain\n"
+                 "    /\\ ~before.peerExited\n"
+                 "    /\\ before.pending = {}",
+                 "CoordPublishMigration(before, after) ==\n"
+                 "    /\\ before.coordPhase = \"Idle\"\n"
+                 "    /\\ ~before.drain\n"
+                 "    /\\ ~before.peerExited",
+                 "MigrationRequiresIdle"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
                 ("Speculation", "Advance(st, ceiling) == Min(ceiling, Geometry(st)[7])",
@@ -531,6 +544,14 @@ def main():
                  "                !.hwSignaledFaultedD2h = @ + hwSignaled,\n"
                  "                !.inD2h = 0])",
                  "FaultedDmaRetainsOwnership"),
+                ("KvMigration",
+                 "    /\\ before.lastUse <= before.done\n    /\\ before.cpPage \\in DevicePages",
+                 "    /\\ TRUE\n    /\\ before.cpPage \\in DevicePages",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
+                 "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
+                 "MigrationHoldsPinAndTier"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -783,6 +804,22 @@ def main():
                 ("lost inherited fence", "child.last_use = child.last_use.max(node.last_use).max(node.ready_after);",
                  "child.last_use = child.last_use;", "compaction lost inherited last-use fence"),
             ])
+            check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[10][1], [
+                ("remap_tail_pages ignores last_use quiescence",
+                 "        if !node.ready || node.pins != 0 || node.last_use > self.completed {",
+                 "        if !node.ready || node.pins != 0 {",
+                 "remap_tail_pages accepted pinned or non-quiescent checkpoint"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[10][1], [
+                ("unconfirmed abort returns destination page",
+                 "        if drained {\n            self.release_unaliased_destinations(&plan.pairs);",
+                 "        if true {\n            self.release_unaliased_destinations(&plan.pairs);",
+                 "unconfirmed-drain abort must not return destination page to free_pages"),
+                ("demotion leaves destination in free_pages",
+                 "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            self.remove_free_page(dst);\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
+                 "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            let _ = dst;\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
+                 "reserved destination still in free_pages"),
+            ])
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[7][1], [
                 ("unbounded endpoint leaf eviction",
                  """                        let tokens = if role_preserving
@@ -913,12 +950,12 @@ def main():
             # Confirm Observed.tla + AllowedEdge reject a DispatchRing edge that trips a sticky safety flag.
             bad_edge = (
                 "DISPATCH_RING_EDGE "
-                "[[2, 1, 1, 0, 0, 0, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 0], "
+                "[[2, 1, 1, 0, 0, 0, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 0, 0, 1, 0, 1, 0], "
                 "[1, 3, 0], "
-                "[3, 1, 1, 0, 0, 1, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 1]]\n"
+                "[3, 1, 1, 0, 0, 1, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 1, 0, 1, 0, 1, 0]]\n"
             )
             try:
-                check_observations(bad_edge, directory, args.java, jar, "DispatchRing", "DISPATCH_RING_EDGE ", 18)
+                check_observations(bad_edge, directory, args.java, jar, "DispatchRing", "DISPATCH_RING_EDGE ", 23)
             except subprocess.CalledProcessError as failure:
                 if "Invariant SlotReuseSafe is violated" not in failure.output and "Invariant Corresponds is violated" not in failure.output:
                     raise RuntimeError("observed-edge safety check failed for an unexpected reason") from failure

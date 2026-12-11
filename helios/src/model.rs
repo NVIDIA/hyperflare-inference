@@ -111,6 +111,10 @@ pub struct ModelConfig {
     /// Bytes of weights one decode step reads for one request, as the core declares; zero
     /// when it declares none.
     pub decode_weight_bytes: u64,
+    /// Device-VRAM page count when online KV cache extends into host-backed CUDA VMM
+    /// (`0..device_pages` in device memory, `device_pages..limits.pages` in host RAM).
+    /// `None` means all pages reside in device memory.
+    pub device_pages: Option<u32>,
 }
 
 #[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
