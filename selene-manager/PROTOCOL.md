@@ -61,6 +61,8 @@ client                                         manager
 ```
 
 - `STALE_MANAGER`: manager restarted between `Hello` and `OpenSession`; redo `Hello`.
+- `SHUTTING_DOWN`: returned while the manager is draining/shutting down or when fail-closed
+  shared-memory holder registration cannot persist (clients retry).
 - **Supersession.** A second `Session` for an active `instance_id` supersedes the older
   incarnation (`SessionClosing{CLOSING_SUPERSEDED}`), drops old hints immediately (`STALE_SOURCE`),
   and treats the old stream as lost (Section 8.5). Same `process_nonce` is a reconnect (old fence
@@ -370,18 +372,36 @@ interrupted `fallocate`) fail startup without deleting anything. Unfinished `gen
 only when generation, paths, and sizes match; otherwise they disable the pool until restarted.
 
 **Safety proof.** To prevent old accesses from aliasing new allocations across restarts, the
-manager persists visible-pid `(pid, start_time)` and pid-zero `process_nonce` entries for
-shared-memory sessions and ranks in `holders` (kept across crashes and across clean stops for any
-process with pending or quarantined shared windows, including unfenced requesters). On reuse, the
-manager holds both regions out of service (answering claims `REGIONS_HELD`; requesters retry
-after 250 ms) until every recorded holder clears: visible-pid holders release on pidfd exit or
-reconnect (no time limit if unwatchable); pid-zero holders (separate PID namespace, whose pidfd
-does not survive restart) release on `process_nonce` reconnect or 60 s after manager startup
-(`PID_ZERO_HOLD`), logging released nonce prefixes on expiry. Reconnecting clients have finished
-step 3 of Section 8.1, `manager_incarnation` rejects stale submissions, and live clients drain on
-session loss even without reconnecting; `PID_ZERO_HOLD` bounds dead-client lockup assuming drain
-finishes within 60 s (it is not exit proof). Unrecorded processes and recreated files need no
-hold; once cleared, allocators start fresh.
+manager persists visible-pid `(pid, start_time, pidns=<dev>:<ino>, nonce=<32-hex>)` and pid-zero
+`process_nonce` entries for shared-memory sessions and rank agents in `holders` (kept across
+crashes and across clean stops for any process with pending or quarantined shared windows,
+including unfenced requesters; any malformed row in `holders` fails startup closed before
+overwriting the file or exposing reused regions). On reuse, the manager holds both regions out of
+service (answering claims `REGIONS_HELD`; requesters retry after 250 ms) until every recorded
+holder clears: same-namespace visible-pid holders release on `pidfd` exit, verified PID
+replacement, or reconnect from that same PID (no time limit if unwatchable; a different PID
+presenting the same nonce cannot clear a same-namespace visible holder); cross-namespace
+visible-pid rows hold up to 60 s (`PID_ZERO_HOLD`) unless settled earlier by nonce reconnect;
+legacy 2-field rows without a PID namespace tag hold for at least 60 s plus an unbounded local
+watch whenever local identity is not disproved at startup (without re-tagging to the current PID
+namespace on rewrite); pid-zero holders (separate PID namespace, whose pidfd does not survive
+restart) release on `process_nonce` reconnect or 60 s after manager startup (`PID_ZERO_HOLD`),
+logging released nonce prefixes on expiry. Same-namespace visible-PID settlement on reconnect
+applies to shared-memory opens and `shm_capable` rank attachments. Each shared-memory exit watch
+is bound to the verified OS process (visible peers by `SO_PEERPIDFD` when available, otherwise by
+PID and start time; PID-zero peers by `pidfs` `(st_dev, st_ino)` on Linux 6.9+). Every
+reattachment to a live watched process key requires proof of the same OS process, including
+channel-only session opens and rank attachments. Confirmed mismatches fail terminally with
+`INVALID_SCOPE` / `RANK_BAD_RANK`; on Linux 6.5-6.8 without `pidfs`, an unprovable PID-zero
+reattachment also fails terminally rather than sharing fence authority. Retained channel-only
+store links upgrade in place only for the same namespace when attaching in shared-memory mode;
+namespace mismatches fail terminally, and manager restores verify the expected scope namespace
+before reusing any retained link. Reconnecting clients have finished step 3 of Section 8.1,
+`manager_incarnation`
+rejects stale submissions, and live clients drain on session loss even without reconnecting;
+`PID_ZERO_HOLD` bounds dead-client lockup assuming drain finishes within 60 s (it is not exit
+proof). Unrecorded processes and recreated files need no hold; once cleared, allocators start
+fresh.
 
 ## 9. Single-source restores
 

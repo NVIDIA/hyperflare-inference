@@ -179,12 +179,6 @@
     `selene/src/pool/records.rs` v4 headers, directories, and packed slicing
     (currently rejected at startup in `selene/src/offload.rs`).
 
-[ ] Decide whether durable Selene manager records are isolated by pool name. A
-    manager started with a different --name on the same --root recovers the
-    records under its own name (selene-manager/src/disk.rs). Close when the
-    name is bound into the stored scope with a recovery test, or the behavior
-    is specified as intended.
-
 [ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 (CPU proxy) and
     Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on four DGX Sparks:
     other recipes, TP2 and TP3, and --roce-chain on hosts cabled as a chain.
