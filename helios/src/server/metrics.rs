@@ -494,6 +494,12 @@ impl Metrics {
         }
     }
 
+    pub fn diffusion_scheduler(&self, active: usize, free: usize, retiring: usize) {
+        self.active_requests.store(active as u64, Ordering::Relaxed);
+        self.free_slots.store(free as u64, Ordering::Relaxed);
+        self.retiring_slots.store(retiring as u64, Ordering::Relaxed);
+    }
+
     pub fn scheduler(&self, stats: SchedulerStats) {
         if stats.host_lookups != 0 || stats.host_hits != 0 {
             for (target, value) in [

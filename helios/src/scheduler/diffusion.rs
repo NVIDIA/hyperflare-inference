@@ -1042,7 +1042,7 @@ impl RequestScheduler {
             .is_some_and(Submission::is_diffusion)
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn diffusion_awaits_vision(&self, handle: RequestHandle) -> bool {
         self.live_diffusion_request(handle).is_ok_and(|req| {
             req.phase == DiffusionPhase::Vision
@@ -2745,7 +2745,7 @@ impl DiffusionScheduler {
         Ok(Self(RequestScheduler::new_diffusion(catalog, policy)?))
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn as_request_scheduler_mut(&mut self) -> &mut RequestScheduler {
         &mut self.0
     }
@@ -2774,7 +2774,7 @@ impl DiffusionScheduler {
         self.0.diffusion_image_slot(handle)
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn diffusion_awaits_vision(&self, handle: RequestHandle) -> bool {
         self.0.diffusion_awaits_vision(handle)
     }
