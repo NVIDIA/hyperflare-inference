@@ -229,16 +229,14 @@ impl PrefixCacheOffload {
         } else {
             (pinned + intake).div_ceil(ranks.max(1) as u64)
         };
-        // Pool copy streams and events are fixed headroom. Hello's shared regions or
-        // remote data staging are budgeted separately before sizing GPU caches.
-        let margin = self.store_device_margin_bytes();
-        let tiers = if capture.is_some() || memory != 0 || disk {
-            mapped.div_ceil(512) + margin
+        // All tiers share the rank worker and its codec workspace. Pool regions
+        // and remote data staging are budgeted separately at startup.
+        let device = if capture.is_some() || memory != 0 || disk || self.pool.is_some() {
+            mapped.div_ceil(512) + self.store_device_margin_bytes()
         } else {
             0
         };
-        let pool = if self.pool.is_some() { margin } else { 0 };
-        Ok((tiers + pool, host, compact))
+        Ok((device, host, compact))
     }
 
     fn compact_disk_intake(&self, layout: &Layout, inputs: PrepareInputs) -> Option<usize> {
@@ -281,17 +279,10 @@ pub fn capture_headroom_slots(layout: &Layout, retention_slots: usize) -> usize 
     crate::store::headroom(retention_slots as u64, layout.row_slots().max(1) as u64) as usize
 }
 
-/// Per-owner headroom for transfer streams, events, and their driver allocations on each GPU
-/// for uncompressed or CPU-compressed offload (`RankWorker::open` creates one stream and one
-/// event per rank per copier: 1 per GPU for a single local store or pool, 2 per GPU for a local
-/// `CompositeStore`). `headroom_inner()` / `headroom_with_inputs()` charge this margin once for
-/// local tiers and once for the remote pool when both are enabled (`2 owners × 6 MiB = 12 MiB`
-/// total per GPU, vs `2 × 16 MiB = 32 MiB` for GPU-compressed offload).
+/// Per-device headroom for the shared rank worker's stream, event, and driver allocations.
 const STORE_DEVICE_MARGIN_BYTES: u64 = 6 << 20;
 
-/// GPU-codec offload retains a wider per-owner GPU margin for codec scratch, streams, and
-/// driver allocations (`16 MiB` per owner; `2 × 16 MiB = 32 MiB` total per GPU when both local
-/// tiers and a remote pool are enabled in `headroom_inner()` / `headroom_with_inputs()`).
+/// Per-device headroom when the shared worker also owns GPU codec scratch.
 const GPU_CODEC_STORE_DEVICE_MARGIN_BYTES: u64 = 16 << 20;
 
 /// Parse an integer byte count with an optional `B` or a binary size in `K`, `M`, `G`, or `T`.

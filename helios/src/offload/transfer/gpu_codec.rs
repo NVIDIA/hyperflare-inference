@@ -920,7 +920,7 @@ mod imp {
         where
             F: FnOnce(PackedUnit, &[u8]) -> R,
         {
-            self.encode_from_device_with_release(plan, unit, profile, spans, stream, event, || {}, f)
+            self.encode_from_device_with_release(plan, unit, profile, spans, stream, event, |_| {}, f)
         }
 
         /// Encode one unit directly from GPU cache plane spans, invoke `on_d2h_complete` once
@@ -939,7 +939,7 @@ mod imp {
             f: F,
         ) -> Result<R>
         where
-            G: FnOnce(),
+            G: FnOnce(usize),
             F: FnOnce(PackedUnit, &[u8]) -> R,
         {
             let n = plan.original_bytes();
@@ -1164,7 +1164,7 @@ mod imp {
                     self.fence_d2h(stream, self.h_pinned.address(), n)?;
                 }
                 sync_stream(stream, event)?;
-                on_d2h_complete();
+                on_d2h_complete(n);
                 unit.representation = Representation::Literal as i32;
                 unit.profile.clear();
                 unit.stored_length = n as u64;
@@ -1181,7 +1181,7 @@ mod imp {
                     self.fence_d2h(stream, self.h_pinned.address(), total_pkt)?;
                 }
                 sync_stream(stream, event)?;
-                on_d2h_complete();
+                on_d2h_complete(total_pkt);
                 unit.representation = Representation::Packet as i32;
                 unit.profile = profile.to_vec();
                 unit.stored_length = total_pkt as u64;
@@ -1963,11 +1963,11 @@ mod imp {
             mut f: F,
         ) -> Result<u64>
         where
-            G: FnOnce(),
+            G: FnOnce(usize),
             F: FnMut(PackedUnit, &[u8]),
         {
             if units.is_empty() {
-                on_d2h_complete();
+                on_d2h_complete(0);
                 return Ok(0);
             }
             if units.len() != spans_per_page.len() {
@@ -2002,7 +2002,7 @@ mod imp {
                 stream.record(&self.d2h_event).map_err(io_err)?;
                 self.d2h_event.synchronize().map_err(io_err)?;
             }
-            on_d2h_complete();
+            on_d2h_complete(total_batch_bytes);
             let pinned = &self.h_pinned.bytes()[..total_batch_bytes];
             Ok(Self::emit_encoded_batch(
                 &saved_meta,
@@ -3374,7 +3374,7 @@ mod imp {
             _: F,
         ) -> Result<R>
         where
-            G: FnOnce(),
+            G: FnOnce(usize),
             F: FnOnce(PackedUnit, &[u8]) -> R,
         {
             Err(Error::new(
@@ -3459,7 +3459,7 @@ mod imp {
             _: F,
         ) -> Result<u64>
         where
-            G: FnOnce(),
+            G: FnOnce(usize),
             F: FnMut(PackedUnit, &[u8]),
         {
             Err(Error::new(
