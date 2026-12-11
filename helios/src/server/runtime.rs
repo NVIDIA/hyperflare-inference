@@ -1024,6 +1024,9 @@ pub(crate) trait RuntimeExecutor: 'static {
     ) -> Result<()> {
         Ok(())
     }
+    fn zero_kv_pages(&mut self, _pages: &mut [u32]) -> Result<()> {
+        Ok(())
+    }
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
     }
@@ -1103,6 +1106,9 @@ impl RuntimeExecutor for RankExecutor {
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
     ) -> Result<()> {
         RankExecutor::migrate_kv_pages(self, pairs)
+    }
+    fn zero_kv_pages(&mut self, pages: &mut [u32]) -> Result<()> {
+        RankExecutor::zero_kv_pages(self, pages)
     }
     fn synchronize_idle(&self) -> Result<()> {
         RankExecutor::synchronize_idle(self)
@@ -2431,7 +2437,7 @@ impl<'a> Worker<'a> {
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
-            progress |= self.admit_waiting(Some(executor))?;
+            progress |= self.admit_waiting_with_executor(executor, true)?;
             let (step, planned) = self.plan_unified()?;
             progress |= planned;
             if progress {
@@ -2720,8 +2726,9 @@ impl<'a> Worker<'a> {
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
-            // Skip tier migration while draining requests right before unmapping the KV cache.
-            progress |= self.admit_waiting::<E>(None)?;
+            // Skip tier migration while draining requests right before unmapping the KV cache,
+            // while still zeroing any reclaimed snapshot pages before host-store fetches.
+            progress |= self.admit_waiting_with_executor(executor, false)?;
             let (step, planned) = self.plan_unified()?;
             progress |= planned;
             if let Some(step) = step {
@@ -2884,6 +2891,8 @@ impl<'a> Worker<'a> {
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
+        // VMM wake remapped and zeroed every KV/state physical chunk via `SharedCachePlan::zero_ranges`.
+        let _ = self.scheduler.take_reclaimed_snapshot_pages();
         self.draining_for_sleep = false;
         self.set_sleep_status(crate::execution::SleepStatus::default());
         Ok(WakeReport { restored_bytes })
@@ -3182,12 +3191,42 @@ impl<'a> Worker<'a> {
         Ok(std::ops::ControlFlow::Continue(progress))
     }
 
-    fn admit_waiting<E: RuntimeExecutor>(&mut self, mut executor: Option<&mut E>) -> Result<bool> {
+    fn admit_waiting_with_executor<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        allow_migration: bool,
+    ) -> Result<bool> {
+        struct ExecutorKvOps<'a, E> {
+            executor: &'a mut E,
+            allow_migration: bool,
+        }
+        impl<E: RuntimeExecutor> AdmissionKvOps for ExecutorKvOps<'_, E> {
+            fn can_migrate(&self) -> bool {
+                self.allow_migration
+                    && self.executor.outstanding() == 0
+                    && self.executor.supports_kv_page_migration()
+            }
+            fn migrate_kv_pages(
+                &mut self,
+                pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+            ) -> Result<()> {
+                self.executor.migrate_kv_pages(pairs)
+            }
+            fn zero_kv_pages(&mut self, pages: &mut [u32]) -> Result<()> {
+                self.executor.zero_kv_pages(pages)
+            }
+        }
+        self.admit_waiting_with_ops(&mut ExecutorKvOps {
+            executor,
+            allow_migration,
+        })
+    }
+
+    fn admit_waiting_with_ops(&mut self, kv_ops: &mut impl AdmissionKvOps) -> Result<bool> {
         let mut progress = false;
         if self.omni.is_none() {
             loop {
-                let (admitted, step_progress) =
-                    self.try_admit_one_text(executor.as_deref_mut())?;
+                let (admitted, step_progress) = self.try_admit_one_text(kv_ops)?;
                 progress |= step_progress;
                 if !admitted {
                     break;
@@ -3200,7 +3239,7 @@ impl<'a> Worker<'a> {
                     let ok = self.try_admit_one_diffusion()?;
                     (ok, ok)
                 } else {
-                    self.try_admit_one_text(executor.as_deref_mut())?
+                    self.try_admit_one_text(kv_ops)?
                 };
                 progress |= first_progress;
                 if first_admitted {
@@ -3208,7 +3247,7 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 let (second_admitted, second_progress) = if prefer_diffusion {
-                    self.try_admit_one_text(executor.as_deref_mut())?
+                    self.try_admit_one_text(kv_ops)?
                 } else {
                     let ok = self.try_admit_one_diffusion()?;
                     (ok, ok)
@@ -3241,16 +3280,30 @@ impl<'a> Worker<'a> {
 
     #[cfg(test)]
     fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
+        struct NoopKvOps;
+        impl AdmissionKvOps for NoopKvOps {
+            fn zero_kv_pages(&mut self, _pages: &mut [u32]) -> Result<()> {
+                Ok(())
+            }
+        }
+        self.admit_with_ops(&mut NoopKvOps)
+    }
+
+    #[cfg(test)]
+    fn admit_with_ops(
+        &mut self,
+        kv_ops: &mut impl AdmissionKvOps,
+    ) -> Result<std::ops::ControlFlow<(), bool>> {
         let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
             return Ok(std::ops::ControlFlow::Break(()));
         };
-        progress |= self.admit_waiting::<RankExecutor>(None)?;
+        progress |= self.admit_waiting_with_ops(kv_ops)?;
         Ok(std::ops::ControlFlow::Continue(progress))
     }
 
-    fn try_admit_one_text<E: RuntimeExecutor>(
+    fn try_admit_one_text(
         &mut self,
-        mut executor: Option<&mut E>,
+        kv_ops: &mut impl AdmissionKvOps,
     ) -> Result<(bool, bool)> {
         let mut progress = false;
         while self.scheduler.has_available_slot() {
@@ -3335,32 +3388,47 @@ impl<'a> Worker<'a> {
                 incoming.prompt.grammar.is_some() && (!unmasked_reasoning || !speculative);
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
-            let mut moved_any = false;
-            let mut migration_error: Option<Error> = None;
-            let moved_ref = &mut moved_any;
-            let err_ref = &mut migration_error;
-            let mut migrate_cb = executor
-                .as_deref_mut()
-                .filter(|e| e.outstanding() == 0 && e.supports_kv_page_migration())
-                .map(|exec| {
-                    move |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| -> Result<()> {
-                        match exec.migrate_kv_pages(pairs) {
-                            Ok(()) => {
-                                *moved_ref = true;
-                                Ok(())
-                            }
-                            Err(error) => {
-                                *err_ref = Some(error.clone());
-                                Err(error)
-                            }
+            struct TrackedKvOps<'a, O> {
+                inner: &'a mut O,
+                moved_any: bool,
+                migration_error: Option<Error>,
+                zero_error: Option<Error>,
+            }
+            impl<O: AdmissionKvOps> AdmissionKvOps for TrackedKvOps<'_, O> {
+                fn can_migrate(&self) -> bool {
+                    self.inner.can_migrate()
+                }
+                fn migrate_kv_pages(
+                    &mut self,
+                    pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+                ) -> Result<()> {
+                    match self.inner.migrate_kv_pages(pairs) {
+                        Ok(()) => {
+                            self.moved_any = true;
+                            Ok(())
+                        }
+                        Err(error) => {
+                            self.migration_error = Some(error.clone());
+                            Err(error)
                         }
                     }
-                });
-            let migrate: Option<
-                &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>,
-            > = migrate_cb.as_mut().map(|cb| {
-                cb as &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>
-            });
+                }
+                fn zero_kv_pages(&mut self, pages: &mut [u32]) -> Result<()> {
+                    match self.inner.zero_kv_pages(pages) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            self.zero_error = Some(error.clone());
+                            Err(error)
+                        }
+                    }
+                }
+            }
+            let mut tracked = TrackedKvOps {
+                inner: kv_ops,
+                moved_any: false,
+                migration_error: None,
+                zero_error: None,
+            };
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
@@ -3381,7 +3449,7 @@ impl<'a> Worker<'a> {
                     &mut self.row_restore_latency,
                     self.metrics,
                     &mut incoming.restore_wait,
-                    migrate,
+                    &mut tracked,
                 )
             } else {
                 admit_with_checkpoint_accounting(
@@ -3389,12 +3457,13 @@ impl<'a> Worker<'a> {
                     spec,
                     &incoming.prompt.core_parameters,
                     checkpoint_accounting,
-                    migrate,
+                    &mut tracked,
                 )
                 .map(|handle| HostAdmission::Admitted(handle, None))
             };
-            progress |= moved_any;
-            if let Some(error) = migration_error {
+            progress |= tracked.moved_any;
+            if let Some(error) = tracked.zero_error.or(tracked.migration_error) {
+                incoming.fail(error.clone());
                 return Err(error);
             }
             let handle = match admission {
@@ -5094,6 +5163,7 @@ impl<'a> Worker<'a> {
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
         self.reserve_and_pack(step, fence)?;
+        zero_reclaimed_snapshot_pages(&mut self.scheduler, |pages| executor.zero_kv_pages(pages))?;
         debug_assert_eq!(
             self.scheduler
                 .submitted_step(fence)
@@ -5936,19 +6006,49 @@ fn begin_pool_lookup(
     true
 }
 
-type KvMigrateFn<'a, 'm> =
-    &'a mut (dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + 'm);
+trait AdmissionKvOps {
+    fn can_migrate(&self) -> bool {
+        false
+    }
+    fn migrate_kv_pages(
+        &mut self,
+        _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn zero_kv_pages(&mut self, pages: &mut [u32]) -> Result<()>;
+}
+
+fn zero_reclaimed_snapshot_pages(
+    scheduler: &mut RequestScheduler,
+    zero_kv_pages: impl FnOnce(&mut [u32]) -> Result<()>,
+) -> Result<()> {
+    let mut reclaimed = scheduler.take_reclaimed_snapshot_pages();
+    if !reclaimed.is_empty() {
+        zero_kv_pages(&mut reclaimed)?;
+    }
+    Ok(())
+}
+
+fn zero_then_migrate(
+    scheduler: &mut RequestScheduler,
+    kv_ops: &mut impl AdmissionKvOps,
+    pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+) -> Result<()> {
+    zero_reclaimed_snapshot_pages(scheduler, |pages| kv_ops.zero_kv_pages(pages))?;
+    kv_ops.migrate_kv_pages(pairs)
+}
 
 /// Prepares device VRAM for a validated, feasible admission plan on an idle two-tier KV pool:
 /// demotes cold unrelated idle checkpoints to host VMM as needed, promotes prefix-hit host pages
 /// back into device VRAM for decode-bound requests (while reserving VRAM for `demand.tail_pages`),
 /// and refreshes `plan` in place if any prefix pages were remapped.
-fn prepare_device_kv_for_planned_admission<'m>(
+fn prepare_device_kv_for_planned_admission(
     scheduler: &mut RequestScheduler,
     spec: &RequestSpec,
     plan: &mut crate::scheduler::AdmissionPlan,
     inbound: Option<&crate::scheduler::InboundRequest>,
-    migrate: KvMigrateFn<'_, 'm>,
+    kv_ops: &mut impl AdmissionKvOps,
 ) -> Result<()> {
     const BATCH_PAGES: usize = 256;
     let Some(demand) = scheduler.device_admission_demand_for_plan(spec, plan, inbound) else {
@@ -5963,7 +6063,7 @@ fn prepare_device_kv_for_planned_admission<'m>(
         && let Some(batch) =
             scheduler.begin_device_demotion_batch_excluding(demote_need, demand.hit_checkpoint)?
     {
-        match migrate(&batch.pairs) {
+        match zero_then_migrate(scheduler, kv_ops, &batch.pairs) {
             Ok(()) => {
                 scheduler.commit_device_demotion_batch(batch)?;
             }
@@ -5986,7 +6086,7 @@ fn prepare_device_kv_for_planned_admission<'m>(
             let Some(migration) = scheduler.begin_device_promotion(hit_leaf, batch)? else {
                 break;
             };
-            match migrate(&migration.pairs) {
+            match zero_then_migrate(scheduler, kv_ops, &migration.pairs) {
                 Ok(()) => {
                     let moved = scheduler.commit_device_promotion(migration)?;
                     promote_budget = promote_budget.saturating_sub(moved);
@@ -6005,35 +6105,35 @@ fn prepare_device_kv_for_planned_admission<'m>(
     Ok(())
 }
 
-fn admit_planned_with_device_tiering<'m>(
+fn admit_planned_with_device_tiering(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
     mut plan: crate::scheduler::AdmissionPlan,
     inbound: Option<crate::scheduler::InboundRequest>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
-    migrate: Option<KvMigrateFn<'_, 'm>>,
+    kv_ops: &mut impl AdmissionKvOps,
 ) -> Result<crate::scheduler::Admitted> {
-    if let Some(migrate) = migrate {
+    if kv_ops.can_migrate() {
         prepare_device_kv_for_planned_admission(
             scheduler,
             &spec,
             &mut plan,
             inbound.as_ref(),
-            migrate,
+            kv_ops,
         )?;
     }
     scheduler.admit_planned_with_checkpoint_accounting(spec, plan, inbound, accounting)
 }
 
-fn admit_with_checkpoint_accounting<'m>(
+fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
     core_parameters: &crate::model::CoreParameters,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
-    migrate: Option<KvMigrateFn<'_, 'm>>,
+    kv_ops: &mut impl AdmissionKvOps,
 ) -> Result<RequestHandle> {
     let plan = scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?;
-    Ok(admit_planned_with_device_tiering(scheduler, spec, plan, None, accounting, migrate)?.handle)
+    Ok(admit_planned_with_device_tiering(scheduler, spec, plan, None, accounting, kv_ops)?.handle)
 }
 
 /// Estimated GPU prefill nanoseconds saved by starting at `candidate_tokens` instead of
@@ -6112,7 +6212,7 @@ struct HostAdmissionProbe<'a> {
 /// Plan the admission, look the history up in the host store above the GPU
 /// checkpoint, and start a restore when the transfer beats recomputation.
 #[allow(clippy::too_many_arguments)]
-fn admit_with_host_store<'m>(
+fn admit_with_host_store(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
     probe: HostAdmissionProbe<'_>,
@@ -6120,7 +6220,7 @@ fn admit_with_host_store<'m>(
     row_restore_latency: &mut RowRestoreLatency,
     metrics: &super::metrics::Metrics,
     restore_wait: &mut RestoreWait,
-    mut migrate: Option<KvMigrateFn<'_, 'm>>,
+    kv_ops: &mut impl AdmissionKvOps,
 ) -> Result<HostAdmission> {
     let HostAdmissionProbe {
         spec,
@@ -6154,7 +6254,7 @@ fn admit_with_host_store<'m>(
                     plan,
                     None,
                     accounting.clone(),
-                    migrate.as_deref_mut(),
+                    kv_ops,
                 )?
                 .handle,
                 None,
@@ -6237,7 +6337,7 @@ fn admit_with_host_store<'m>(
                 plan,
                 None,
                 accounting.clone(),
-                migrate.as_deref_mut(),
+                kv_ops,
             )?
             .handle;
             // Lookups and cost histograms count once per admitted request, not per waiting probe.
@@ -6258,7 +6358,7 @@ fn admit_with_host_store<'m>(
                 plan,
                 None,
                 accounting.clone(),
-                migrate.as_deref_mut(),
+                kv_ops,
             )?
             .handle;
             record_cost_samples(&cost_samples);
@@ -6279,7 +6379,7 @@ fn admit_with_host_store<'m>(
             plan,
             Some(inbound),
             accounting.clone(),
-            migrate.as_deref_mut(),
+            kv_ops,
         ) {
             Ok(admitted) => admitted,
             Err(Error::Admission(AdmissionError::Capacity(failure))) => {
@@ -6296,7 +6396,7 @@ fn admit_with_host_store<'m>(
                     spec,
                     core_parameters,
                     accounting.clone(),
-                    migrate.as_deref_mut(),
+                    kv_ops,
                 )?;
                 record_cost_samples(&cost_samples);
                 scheduler.record_host_lookup();
@@ -6318,6 +6418,7 @@ fn admit_with_host_store<'m>(
         let key = ticket.key;
         let row_only = hit.pages == 0;
         let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
+        zero_reclaimed_snapshot_pages(scheduler, |pages| kv_ops.zero_kv_pages(pages))?;
         if row_only {
             row_restore_latency.start(key, source);
         }
@@ -6333,7 +6434,7 @@ fn admit_with_host_store<'m>(
                 spec,
                 core_parameters,
                 Some(admitted_accounting),
-                migrate,
+                kv_ops,
             )
             .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
         }
