@@ -2850,11 +2850,37 @@ fn authenticate_warm_primary(
                     "cached primary signed envelope differs from the grant".into(),
                 ));
             }
-            if let Err(error) = flare_helios::core::protection::envelope(&metadata.envelope) {
-                return Err(WarmAuthFailure::StaleOrCorrupt(error.to_string()));
-            }
-            flare_helios::core::protection::verify(
+            let envelope = flare_helios::core::protection::envelope(&metadata.envelope)
+                .map_err(|error| WarmAuthFailure::StaleOrCorrupt(error.to_string()))?;
+            let verify_bodies: Option<
+                std::sync::Arc<dyn flare_helios::core::protection::BodyStore>,
+            > = if let Some(ext) = envelope.external_core_body.as_ref() {
+                let digest: [u8; 32] = ext.sha256.as_slice().try_into().map_err(|_| {
+                    WarmAuthFailure::StaleOrCorrupt(
+                        "external core body sha256 is malformed".into(),
+                    )
+                })?;
+                let raw = metadata
+                    .body_store()
+                    .read_body(&digest, ext.stored_nbytes)
+                    .map_err(|error| WarmAuthFailure::StaleOrCorrupt(error.to_string()))?;
+                let mem = flare_helios::core::protection::MemoryBodyStore::from_entries([(
+                    digest, raw,
+                )]);
+                // Validate compressed SHA-256, bounded zstd decompression, and protobuf decode
+                // before publisher authentication so corrupt external bodies classify as
+                // `StaleOrCorrupt` without reading disk twice.
+                flare_helios::core::protection::decode_core_body(&envelope, Some(&mem))
+                    .map_err(|error| WarmAuthFailure::StaleOrCorrupt(error.to_string()))?;
+                Some(std::sync::Arc::new(mem))
+            } else {
+                flare_helios::core::protection::decode_core_body(&envelope, None)
+                    .map_err(|error| WarmAuthFailure::StaleOrCorrupt(error.to_string()))?;
+                None
+            };
+            flare_helios::core::protection::verify_with_bodies(
                 &metadata.envelope,
+                verify_bodies,
                 std::slice::from_ref(publisher),
                 flare_helios::core::protection::Selection::Catalog,
             )
@@ -10348,5 +10374,146 @@ exit 0
         } else {
             fs::set_permissions(&marker_path, fs::Permissions::from_mode(0o444)).unwrap();
         }
+    }
+
+    #[test]
+    fn authenticate_warm_primary_handles_spilled_core_body_valid_mismatch_and_corrupt() {
+        use flare_helios::core::{
+            container::{self, Source, Writer},
+            protection::{self, EnvelopeBuilder},
+            reader, schema,
+            schema::wire,
+        };
+        use prost::Message;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (base_dir, publisher, _, _) =
+            build_signed_payload_core(temp.path(), "base-core", &[1], 0x42, 0x77, None);
+        let key = Ed25519KeyPair::from_seed_unchecked(&[29u8; 32]).unwrap();
+        let wrong_key = Ed25519KeyPair::from_seed_unchecked(&[30u8; 32]).unwrap();
+        let wrong_pub: [u8; 32] = wrong_key.public_key().as_ref().try_into().unwrap();
+        let wrong_publisher = Publisher {
+            name: "Other".into(),
+            namespace: "local-development".into(),
+            public_key: wrong_pub,
+            development: true,
+        };
+
+        let base_meta = reader::Metadata::open(&base_dir).unwrap();
+        let base_env = protection::envelope(&base_meta.envelope).unwrap();
+        let core_id: [u8; 32] = base_env.core_id.as_slice().try_into().unwrap();
+        let mut builder = EnvelopeBuilder::new(
+            base_env.core_body.clone(),
+            publisher.public_key,
+            core_id,
+        )
+        .unwrap()
+        .with_inline_limit(1);
+        for dep in &base_env.deployments {
+            builder.deployment(dep.index, dep.body.clone()).unwrap();
+        }
+        for rank in &base_env.ranks {
+            builder
+                .rank(rank.deployment, rank.rank, rank.body.clone())
+                .unwrap();
+        }
+        let signed = builder.sign_envelope(&key).unwrap();
+        let spilled_env = protection::envelope(&signed.manifest).unwrap();
+        assert!(spilled_env.core_body.is_empty());
+        assert!(spilled_env.external_core_body.is_some());
+        let expected_env = protection::sha256(&signed.manifest);
+
+        let locations = wire::LocationSet {
+            version: schema::FORMAT_VERSION,
+            locations: vec![],
+            available_deployments: vec![],
+            external_repositories: vec![],
+        }
+        .encode_to_vec();
+
+        let write_core = |path: &Path, bodies: &[([u8; 32], Vec<u8>)]| {
+            let mut out = fs::File::create(path).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    reader::MANIFEST,
+                    signed.manifest.len() as u64,
+                    Source::Bytes(signed.manifest.clone()),
+                )
+                .unwrap();
+            writer
+                .add(
+                    reader::LOCATIONS,
+                    locations.len() as u64,
+                    Source::Bytes(locations.clone()),
+                )
+                .unwrap();
+            for (digest, stored) in bodies {
+                let name = reader::external_body_tensor(digest);
+                writer
+                    .add(&name, stored.len() as u64, Source::Bytes(stored.clone()))
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        };
+
+        // 1. Valid spilled CoreBody authenticates cleanly and does not trigger PublisherMismatch.
+        let valid_path = temp.path().join("valid.safetensors");
+        let valid_bodies: Vec<_> = signed
+            .external_bodies
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        write_core(&valid_path, &valid_bodies);
+        assert!(
+            authenticate_warm_primary(&valid_path, Some(expected_env), &publisher).is_ok(),
+            "valid spilled CoreBody must pass warm authentication"
+        );
+
+        // 2. Wrong publisher classifies strictly as PublisherMismatch.
+        assert!(matches!(
+            authenticate_warm_primary(&valid_path, Some(expected_env), &wrong_publisher),
+            Err(WarmAuthFailure::PublisherMismatch(_))
+        ));
+        assert!(failure_is_publisher_mismatch(
+            &valid_path,
+            Some(expected_env),
+            &wrong_publisher
+        ));
+
+        // 3. Tampered external body tensor classifies strictly as StaleOrCorrupt (NOT PublisherMismatch).
+        let tampered_path = temp.path().join("tampered.safetensors");
+        let tampered_bodies: Vec<_> = valid_bodies
+            .iter()
+            .map(|(k, v)| {
+                let mut bad = v.clone();
+                bad[0] ^= 0xFF;
+                (*k, bad)
+            })
+            .collect();
+        write_core(&tampered_path, &tampered_bodies);
+        assert!(matches!(
+            authenticate_warm_primary(&tampered_path, Some(expected_env), &publisher),
+            Err(WarmAuthFailure::StaleOrCorrupt(_))
+        ));
+        assert!(!failure_is_publisher_mismatch(
+            &tampered_path,
+            Some(expected_env),
+            &publisher
+        ));
+
+        // 4. Missing external body tensor classifies strictly as StaleOrCorrupt (NOT PublisherMismatch).
+        let missing_path = temp.path().join("missing.safetensors");
+        write_core(&missing_path, &[]);
+        assert!(matches!(
+            authenticate_warm_primary(&missing_path, Some(expected_env), &publisher),
+            Err(WarmAuthFailure::StaleOrCorrupt(_))
+        ));
+        assert!(!failure_is_publisher_mismatch(
+            &missing_path,
+            Some(expected_env),
+            &publisher
+        ));
     }
 }

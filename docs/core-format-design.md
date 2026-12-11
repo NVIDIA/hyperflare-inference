@@ -145,8 +145,8 @@ every payload tensor begins on a 4,096-byte data offset; gaps use reserved
 
 | File | Tensor | Contents |
 |---|---|---|
-| `model.safetensors` | `flare.manifest` | U8 `ProtectedCore` envelope, signed shared body, and inline or external deployment/rank body references |
-| `model.safetensors` | `flare.body.<sha256>` | Optional single-frame zstd-compressed `DeploymentBody` or `RankBody` spilled from `flare.manifest`, keyed by lowercase hex SHA-256 of the compressed frame |
+| `model.safetensors` | `flare.manifest` | U8 `ProtectedCore` envelope and inline or external shared, deployment, and rank body references |
+| `model.safetensors` | `flare.body.<sha256>` | Optional single-frame zstd-compressed `CoreBody`, `DeploymentBody`, or `RankBody` spilled from `flare.manifest`, keyed by lowercase hex SHA-256 of the compressed frame |
 | `model.safetensors` | `flare.locations` | U8 unsigned `LocationSet` mapping payload IDs to file/tensor locations, optional `ExternalRepositoryHint` cross-commit/cross-repo references, and availability hints |
 | `model.safetensors` | `flare.derivations` | Optional U8 `DerivationSet` of bounded byte-copy/fill recipes for signed targets |
 | `model.safetensors` | `frontend.tokenizer`, `frontend.chat-template` | Referenced frontend assets |
@@ -207,9 +207,10 @@ Metadata size bounds are checked in strict order before decompression:
    capped at 128 MiB.
 2. Aggregate reconstructed metadata across all selected ranks is capped at
    1 GiB; verification enforces this aggregate bound before decompressing any
-   external body or compressed weight catalog.
-3. Spilled bodies (`SignedDeployment.external_body` / `SignedRank.external_body`,
-   mutually exclusive with inline `body`) and `compressed_prepared_weights`
+   external rank body or compressed weight catalog.
+3. Spilled bodies (`ProtectedCore.external_core_body` /
+   `SignedDeployment.external_body` / `SignedRank.external_body`, mutually
+   exclusive with inline `core_body` / `body`) and `compressed_prepared_weights`
    (mutually exclusive with inline `prepared_weights`) are single zstd level-3
    frames with an 8 MiB decoder window, exact decoded-length match, and no
    trailing bytes. Verification checks each external body's compressed SHA-256

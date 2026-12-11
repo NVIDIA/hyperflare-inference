@@ -346,14 +346,6 @@ fn download_for_model_at(
             .is_some()
         {
             let metadata = flare_helios::core::reader::Metadata::open(&primary)?;
-            let claim = payload_core_claim(&metadata.envelope)?;
-            let resolved = crate::trust::resolve_identity_for_claim(
-                claim,
-                publisher_keys,
-                supplied_profiles,
-                options,
-                trust_store,
-            )?;
             let actual = *flare_helios::core::PayloadId::of(&metadata.envelope).as_bytes();
             if actual != expected_envelope {
                 return Err(format!(
@@ -361,6 +353,14 @@ fn download_for_model_at(
                 )
                 .into());
             }
+            let claim = payload_core_claim(&metadata)?;
+            let resolved = crate::trust::resolve_identity_for_claim(
+                claim,
+                publisher_keys,
+                supplied_profiles,
+                options,
+                trust_store,
+            )?;
             let sizes =
                 crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
                     .map_err(|error| error.to_string())?;
@@ -2519,9 +2519,13 @@ fn source_envelope_and_sizes(
 }
 
 fn payload_core_claim(
-    envelope: &[u8],
+    metadata: &flare_helios::core::reader::Metadata,
 ) -> Result<flare_helios::runtime_core::CoreClaim> {
-    let claim = flare_helios::core::protection::Claim::read(envelope)?;
+    let bodies = metadata.body_store();
+    let claim = flare_helios::core::protection::Claim::read_with_bodies(
+        &metadata.envelope,
+        Some(bodies.as_ref()),
+    )?;
     Ok(flare_helios::runtime_core::CoreClaim {
         signer: claim.signer,
         namespace: claim.namespace,
@@ -3093,7 +3097,7 @@ fn warm_entry_for_commit(
             {
                 continue;
             }
-            let Ok(claim) = payload_core_claim(&metadata.envelope) else {
+            let Ok(claim) = payload_core_claim(&metadata) else {
                 continue;
             };
             let Ok(resolved) = crate::trust::resolve_identity_for_claim(
@@ -17574,6 +17578,94 @@ pub(crate) mod tests {
         assert_eq!(resolved_sizes, vec![2]);
         let candidate = acquisition_candidate(platform.as_deref(), &sizes, Some(1)).unwrap();
         assert!(candidate.starts_with("gb202-tp2-rank1-"), "{candidate}");
+    }
+
+    #[test]
+    fn payload_core_claim_resolves_external_core_body() {
+        use flare_helios::core::{
+            container::{self, Source, Writer},
+            protection::{self, EnvelopeBuilder},
+            reader, schema,
+            schema::wire,
+        };
+        use prost::Message;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let temp = tempfile::tempdir().unwrap();
+        let key = Ed25519KeyPair::from_seed_unchecked(&[0x53; 32]).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let expected_signer = flare_helios::runtime_core::Publisher {
+            name: "Local".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        }
+        .fingerprint();
+        let core = wire::CoreBody {
+            format_version: schema::FORMAT_VERSION,
+            core_id: vec![0x88; 32],
+            model_identity: "owner/external-core-body-hub".into(),
+            hardware_identity: "sm120".into(),
+            frontend: Some(Default::default()),
+            sampling_defaults: Some(Default::default()),
+            publisher: Some(wire::PublisherMetadata {
+                namespace: "local-development".into(),
+                official_source: "local-development".into(),
+                development: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let signed = EnvelopeBuilder::new(core, public_key, [0x88; 32])
+            .unwrap()
+            .with_inline_limit(1)
+            .sign_envelope(&key)
+            .unwrap();
+        let envelope = protection::envelope(&signed.manifest).unwrap();
+        assert!(envelope.core_body.is_empty());
+        assert!(envelope.external_core_body.is_some());
+
+        let locations = wire::LocationSet {
+            version: schema::FORMAT_VERSION,
+            locations: vec![],
+            available_deployments: vec![],
+            external_repositories: vec![],
+        }
+        .encode_to_vec();
+        let primary = temp.path().join("model.safetensors");
+        {
+            let mut out = std::fs::File::create(&primary).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    reader::MANIFEST,
+                    signed.manifest.len() as u64,
+                    Source::Bytes(signed.manifest),
+                )
+                .unwrap();
+            writer
+                .add(
+                    reader::LOCATIONS,
+                    locations.len() as u64,
+                    Source::Bytes(locations),
+                )
+                .unwrap();
+            for (digest, stored) in signed.external_bodies {
+                let name = reader::external_body_tensor(&digest);
+                writer
+                    .add(&name, stored.len() as u64, Source::Bytes(stored))
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let metadata = reader::Metadata::open(&primary).unwrap();
+        assert!(protection::Claim::read(&metadata.envelope).is_err());
+        let claim = payload_core_claim(&metadata).unwrap();
+        assert_eq!(claim.signer, expected_signer);
+        assert_eq!(claim.namespace, "local-development");
+        assert_eq!(claim.official_source, "local-development");
+        assert!(claim.development);
     }
 }
 

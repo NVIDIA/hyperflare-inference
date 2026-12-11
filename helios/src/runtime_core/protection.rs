@@ -129,7 +129,11 @@ impl CoreClaim {
             .is_some_and(|format| format == crate::core::container::PAYLOAD_FORMAT)
         {
             let metadata = payload_reader::Metadata::open(path)?;
-            let claim = payload_auth::Claim::read(&metadata.envelope)?;
+            let bodies = metadata.body_store();
+            let claim = payload_auth::Claim::read_with_bodies(
+                &metadata.envelope,
+                Some(bodies.as_ref()),
+            )?;
             return Ok(Self {
                 signer: claim.signer,
                 namespace: claim.namespace,
@@ -5896,6 +5900,7 @@ mod payload_core_tests {
                 signature: vec![],
             }],
             ranks,
+            external_core_body: None,
         }
         .encode_to_vec();
         let primary = root.join("model.safetensors");

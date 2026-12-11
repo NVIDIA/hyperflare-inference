@@ -3291,11 +3291,8 @@ impl Root {
         metadata: &crate::core::reader::Metadata,
     ) -> Result<EntrySummary> {
         let envelope = crate::core::protection::envelope(&metadata.envelope)?;
-        let core =
-            crate::core::schema::wire::CoreBody::decode(envelope.core_body.as_slice())
-                .map_err(|error| {
-                    crate::error::Error::from(format!("invalid core body: {error}"))
-                })?;
+        let body_store = metadata.body_store();
+        let core = crate::core::protection::decode_core_body(&envelope, Some(body_store.as_ref()))?;
         // Only payloads this entry actually locates count toward its logical bytes. Cataloged
         // descriptors without a location belong to other closures.
         let located: BTreeSet<&[u8]> = metadata
@@ -3328,7 +3325,6 @@ impl Root {
             .map(String::as_str)
             .collect();
         let mut deployments = Vec::new();
-        let body_store = metadata.body_store();
         for signed in &envelope.deployments {
             let raw = protection::read_deployment_body(signed, Some(body_store.as_ref()))?;
             let body = crate::core::schema::wire::DeploymentBody::decode(raw.as_ref())

@@ -40,8 +40,8 @@ pub fn edit(request: &EditRequest<'_>) -> Result<()> {
     let verified = Verified::open(request.source, None)?;
     let metadata = &verified.metadata;
     let envelope = protection::envelope(&metadata.envelope)?;
-    let mut core = wire::CoreBody::decode(envelope.core_body.as_slice())
-        .map_err(|e| invalid(format!("invalid core body: {e}")))?;
+    let body_store = metadata.body_store();
+    let mut core = protection::decode_core_body(&envelope, Some(body_store.as_ref()))?;
     let mut deployments = Vec::new();
     for signed in &envelope.deployments {
         let authenticated = protection::verify_metadata(
@@ -180,7 +180,6 @@ pub fn edit(request: &EditRequest<'_>) -> Result<()> {
         .iter()
         .map(|(index, body)| (*index, body.encode_to_vec()))
         .collect();
-    let body_store = metadata.body_store();
     let signed = protection::sign_rewritten_envelope(
         &mut core,
         bodies,
