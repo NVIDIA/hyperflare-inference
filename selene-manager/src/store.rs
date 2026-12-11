@@ -22,7 +22,7 @@ use flare_selene::{
     },
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -71,6 +71,38 @@ pub const EMBEDDED_STAGING: usize = 16 * 1024 * 1024;
 
 pub use crate::config::Config;
 
+/// Fixed-point shift for GDSF priority densities (`u128` ceiling division so
+/// any positive miss-cost / reclaim density is strictly positive).
+const GDSF_FIXED_SHIFT: u32 = 48;
+/// Reuse priority multiplier for records with demonstrated `Get` restore hits
+/// (`f = 4`, matching GPU VRAM and local node offload GDSF tiers).
+const GDSF_REUSE_MULTIPLIER: u128 = 4;
+
+#[inline]
+fn gdsf_density(cost: u64, reclaimed: u64, reused: bool) -> u128 {
+    if cost == 0 || reclaimed == 0 {
+        return 0;
+    }
+    let mult = if reused { GDSF_REUSE_MULTIPLIER } else { 1 };
+    let num = (u128::from(cost) * mult) << GDSF_FIXED_SHIFT;
+    num.div_ceil(u128::from(reclaimed))
+}
+
+#[derive(Clone, Copy)]
+enum EvictTier {
+    RootlessArena,
+    Disk,
+}
+
+#[derive(Clone, Copy)]
+struct EvictionPlan {
+    lost_tokens: u64,
+    reclaimed_bytes: u64,
+    /// True when the leaf itself has `!row` (no restorable endpoint); evicted at
+    /// priority 0 before any usable endpoint and without advancing inflation clocks.
+    page_only_leaf: bool,
+}
+
 #[derive(Clone)]
 pub struct Location {
     pub header: Header,
@@ -87,6 +119,74 @@ pub struct Location {
     pub retry: Instant,
     pub admitted: Instant,
     pub bytes: u64,
+    /// Whether this record has served a demonstrated `Get` restore hit as the
+    /// restored endpoint tip (governs L2 disk reuse).
+    pub reused: bool,
+    /// Whether this record's RAM extent has served a completed `Get` restore hit
+    /// (as either the tip or a RAM-served shared ancestor; governs L1 arena reuse
+    /// in both rooted and rootless stores).
+    pub arena_reused: bool,
+    /// Shared RAM arena GDSF clock stamped on RAM admission or restore hit.
+    pub arena_clock_base_l: u128,
+    /// Shared NVMe disk GDSF clock stamped on durable admission or restore hit.
+    pub disk_clock_base_l: u128,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LeafOrder {
+    priority: u128,
+    accessed: u64,
+    consumed_tokens: u64,
+    namespace: NamespaceId,
+    digest: [u8; 16],
+}
+
+impl LeafOrder {
+    fn key(self) -> Key {
+        Key {
+            consumed_tokens: self.consumed_tokens,
+            digest: self.digest,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CompactionOrder {
+    accessed: u64,
+    consumed_tokens: u64,
+    namespace: NamespaceId,
+    digest: [u8; 16],
+}
+
+impl CompactionOrder {
+    fn key(self) -> Key {
+        Key {
+            consumed_tokens: self.consumed_tokens,
+            digest: self.digest,
+        }
+    }
+}
+
+/// Incremental priority-ordered indices for O(log N) disk compaction, disk leaf
+/// eviction, and rootless arena eviction. Membership omits transient
+/// `pinned`/`disk_busy`/`reading` flags, which are checked lazily at selection
+/// time so asynchronous `Arc<Extent>` drops on reader threads never desynchronize
+/// the index. Leaf priorities are exact uncapped lower bounds (`priority_actual >=
+/// priority_uncapped`), enabling exact branch-and-bound early exit.
+#[derive(Default)]
+struct EvictionIndex {
+    dirty: bool,
+    node_count: usize,
+    durable_row_children: HashMap<(NamespaceId, Key), u32>,
+    counted_durable_row: HashMap<(NamespaceId, Key), Key>,
+    disk_compactions: BTreeSet<CompactionOrder>,
+    disk_compaction_entries: HashMap<(NamespaceId, Key), CompactionOrder>,
+    // Orphans precede usable leaves. Within each class, shed unpromoted
+    // records first. Attachment is checked at selection time, not publication.
+    disk_leaves: BTreeSet<(bool, bool, LeafOrder)>,
+    disk_leaf_entries: HashMap<(NamespaceId, Key), (bool, bool, LeafOrder)>,
+    rootless_leaves: BTreeSet<LeafOrder>,
+    rootless_leaf_entries: HashMap<(NamespaceId, Key), LeafOrder>,
 }
 
 /// What a finished Put should do to the tree entry for its key.
@@ -140,10 +240,6 @@ pub struct Namespace {
     /// Records currently holding shared arena extents (`location.memory.is_some()`), so
     /// arena eviction planning never scans disk-only NVMe entries.
     resident: HashSet<Key>,
-    /// Records with `location.promoted == false`, ordered by `(accessed, Key)`
-    /// (matching `Tree::ordered()`) so `oldest_for_eviction` exits immediately at
-    /// the oldest eligible unpromoted record without scanning the full set.
-    unpromoted: std::collections::BTreeSet<(u64, Key)>,
 }
 
 impl Namespace {
@@ -571,6 +667,7 @@ struct ArenaVictim {
     namespace: NamespaceId,
     key: Key,
     ephemeral: bool,
+    priority: u128,
 }
 
 struct ArenaVictims {
@@ -579,7 +676,6 @@ struct ArenaVictims {
     /// `&ranges[spans[i].0 .. spans[i].0 + spans[i].1]`.
     ranges: Vec<(usize, usize)>,
     spans: Vec<(usize, usize)>,
-    ephemeral_children: HashMap<(NamespaceId, Key), Vec<Key>>,
 }
 
 struct WritebackWaiter {
@@ -646,6 +742,11 @@ pub struct Store {
     /// The last time any disk job finished, or the last tick with none outstanding.
     disk_progress: Instant,
     clock: u64,
+    /// Monotonic GDSF inflation clock for shared RAM arena pressure (L1).
+    arena_inflation_l: u128,
+    /// Monotonic GDSF inflation clock for shared NVMe disk pressure (L2).
+    disk_inflation_l: u128,
+    eviction: EvictionIndex,
     metrics: Metrics,
     charged: u64,
     /// The highest `charge_total` seen at an admission or a tick.
@@ -815,6 +916,9 @@ impl Store {
             job_counter: 0,
             disk_progress: Instant::now(),
             clock: 0,
+            arena_inflation_l: 0,
+            disk_inflation_l: 0,
+            eviction: EvictionIndex::default(),
             metrics: Metrics {
                 shutdown_unflushed,
                 ..Metrics::default()
@@ -871,6 +975,10 @@ impl Store {
                             retry: Instant::now(),
                             admitted: Instant::now(),
                             bytes,
+                            reused: false,
+                            arena_reused: false,
+                            arena_clock_base_l: 0,
+                            disk_clock_base_l: 0,
                         },
                     )
                     .map_err(|e| invalid(e.to_string()))?;
@@ -897,6 +1005,7 @@ impl Store {
             disk::verify_pinned_root(root, pinned)
                 .map_err(|error| step_error("verify root", root, error))?;
         }
+        store.eviction.dirty = true;
         Ok(store)
     }
 
@@ -1007,7 +1116,6 @@ impl Store {
             inflight: HashSet::new(),
             undurable: HashSet::new(),
             resident: HashSet::new(),
-            unpromoted: std::collections::BTreeSet::new(),
         })
     }
 
@@ -1224,10 +1332,17 @@ impl Store {
 
     /// Remove leaves through the shared tree, accounting bytes and files.
     fn evict_accounted(&mut self, id: NamespaceId, key: Key) -> u64 {
-        self.evict_accounted_keeping(id, key, &[])
+        self.evict_accounted_keeping(id, key, None, &[])
     }
 
-    fn evict_accounted_keeping(&mut self, id: NamespaceId, key: Key, keep_keys: &[Key]) -> u64 {
+    fn evict_accounted_keeping(
+        &mut self,
+        id: NamespaceId,
+        key: Key,
+        excluded_ns: Option<NamespaceId>,
+        excluded: &[Key],
+    ) -> u64 {
+        let ns_excluded = |k: &Key| excluded_ns == Some(id) && excluded.contains(k);
         let eligible = self
             .namespaces
             .get(&id)
@@ -1238,6 +1353,7 @@ impl Store {
                     && !node.pinned()
                     && !node.location.disk_busy()
                     && !node.location.reading()
+                    && !ns_excluded(&node.key)
             });
         if !eligible {
             return 0;
@@ -1248,7 +1364,7 @@ impl Store {
                 .remove(&key, |node| {
                     node.location.disk_busy()
                         || node.location.reading()
-                        || keep_keys.contains(&node.key)
+                        || ns_excluded(&node.key)
                 })
                 .ok()
         });
@@ -1256,11 +1372,11 @@ impl Store {
             return 0;
         };
         let count = nodes.len() as u64;
+        let surviving_parent = nodes.last().and_then(|node| node.parent);
         for node in nodes {
             let namespace = self.namespaces.get_mut(&id).unwrap();
             namespace.undurable.remove(&node.key);
             namespace.resident.remove(&node.key);
-            namespace.unpromoted.remove(&(node.accessed(), node.key));
             self.writeback.remove(&(id, node.key));
             if node.location.memory.is_some() || node.location.disk.is_some() {
                 self.charged = self.charged.saturating_sub(node.location.bytes);
@@ -1283,62 +1399,100 @@ impl Store {
             }
             self.delta(id, CatalogKind::Removed, node.key);
             self.wake_inflight_waiters(id, node.key);
+            self.sync_eviction_node(id, node.key);
+        }
+        if !self.eviction.dirty {
+            if let Some(parent) = surviving_parent {
+                self.sync_eviction_node(id, parent);
+                let cascade_candidate = self
+                    .namespaces
+                    .get(&id)
+                    .and_then(|ns| ns.tree.node(&parent))
+                    .is_some_and(|node| !node.row && node.children() == 1);
+                if cascade_candidate {
+                    self.sync_single_child_descendant_leaf(id, parent);
+                }
+            }
+            self.eviction.node_count = self.total_tree_nodes();
         }
         count
     }
 
-    fn touch_ancestors(&mut self, id: NamespaceId, key: Key) {
+    /// Duplicate puts refresh the whole chain without granting promotion or reuse credit.
+    fn touch_recency(&mut self, id: NamespaceId, key: Key) {
         self.clock += 1;
-        let clock = self.clock;
         let namespace = self.namespaces.get_mut(&id).unwrap();
-        if !namespace.unpromoted.is_empty() {
-            let mut cursor = Some(key);
-            while let Some(k) = cursor {
-                let Some(node) = namespace.tree.node(&k) else {
-                    break;
-                };
-                if !node.location.promoted {
-                    namespace.unpromoted.remove(&(node.accessed(), k));
-                    namespace.unpromoted.insert((clock, k));
-                }
-                cursor = node.parent;
-            }
-        }
-        namespace.tree.access_ancestors_at(&key, clock);
+        namespace.tree.access_ancestors_at(&key, self.clock);
+        self.sync_chain_recency(id, key);
     }
 
+    /// Child extensions promote their ancestors. Accepted Gets also promote the tip
+    /// for writeback, but only a completed restore earns GDSF reuse credit.
     fn promote_ancestors(&mut self, id: NamespaceId, key: Key, include_self: bool) {
         self.clock += 1;
-        let clock = self.clock;
         let namespace = self.namespaces.get_mut(&id).unwrap();
-        if !namespace.unpromoted.is_empty() {
-            let mut cursor = Some(key);
-            let mut is_self = true;
-            while let Some(k) = cursor {
-                let Some(node) = namespace.tree.node(&k) else {
-                    break;
-                };
-                if !node.location.promoted {
-                    namespace.unpromoted.remove(&(node.accessed(), k));
-                    if !include_self && is_self {
-                        namespace.unpromoted.insert((clock, k));
-                    }
-                }
-                cursor = node.parent;
-                is_self = false;
-            }
-        }
-        let mut is_self = true;
-        namespace.tree.visit_ancestors_at(&key, clock, |loc| {
-            if include_self || !is_self {
-                loc.promoted = true;
-            }
-            is_self = false;
+        let mut promote = include_self;
+        namespace.tree.visit_ancestors_at(&key, self.clock, |loc| {
+            loc.promoted |= promote;
+            promote = true;
         });
+        self.sync_chain_recency(id, key);
     }
 
-    fn reused(&mut self, id: NamespaceId, key: Key) {
-        self.promote_ancestors(id, key, true);
+    fn sync_chain_recency(&mut self, id: NamespaceId, key: Key) {
+        self.sync_eviction_node(id, key);
+        // Ancestors cannot be leaves. Only indexed compactions need a new timestamp.
+        if self.eviction.dirty || self.eviction.disk_compactions.is_empty() {
+            return;
+        }
+        let mut cursor = key;
+        while let Some(parent) = self.namespaces[&id].tree.node(&cursor).and_then(|n| n.parent) {
+            if self.eviction.disk_compaction_entries.contains_key(&(id, parent)) {
+                self.sync_eviction_compaction_entry(id, parent);
+            }
+            cursor = parent;
+        }
+    }
+
+    /// Record a demonstrated `Get` restore hit on the restored endpoint tip,
+    /// marking `reused = true` (and `arena_reused = true` if RAM-resident) and
+    /// refreshing resident tier GDSF clock bases.
+    fn record_restore_hit(&mut self, id: NamespaceId, key: Key) {
+        let arena_l = self.arena_inflation_l;
+        let disk_l = self.disk_inflation_l;
+        if let Some(node) = self
+            .namespaces
+            .get_mut(&id)
+            .and_then(|ns| ns.tree.node_mut(&key))
+        {
+            node.location.reused = true;
+            if node.location.memory.is_some() {
+                node.location.arena_reused = true;
+                node.location.arena_clock_base_l = node.location.arena_clock_base_l.max(arena_l);
+            }
+            if node.location.durable {
+                node.location.disk_clock_base_l = node.location.disk_clock_base_l.max(disk_l);
+            }
+        }
+        self.touch_recency(id, key);
+    }
+
+    /// Refresh L1 RAM GDSF priority for a shared ancestor whose pages were served
+    /// from L1 RAM during a completed `Get`, keeping L2 disk `reused` and
+    /// `disk_clock_base_l` strictly tip-only.
+    fn record_arena_ancestor_hit(&mut self, id: NamespaceId, key: Key) {
+        let arena_l = self.arena_inflation_l;
+        if let Some(node) = self
+            .namespaces
+            .get_mut(&id)
+            .and_then(|ns| ns.tree.node_mut(&key))
+            && !node.location.is_dead()
+            && node.location.memory.is_some()
+        {
+            node.location.arena_reused = true;
+            node.location.arena_clock_base_l = node.location.arena_clock_base_l.max(arena_l);
+            self.sync_eviction_node(id, key);
+        }
     }
 
     pub fn snapshot(&self, id: NamespaceId) -> Option<Vec<EntryData>> {
@@ -1457,7 +1611,11 @@ impl Store {
                 .is_none_or(|parent| namespace.tree[&parent].location.durable);
             let durable = node.location.disk.is_some() && parent_ok;
             if node.location.durable != durable {
-                namespace.tree[&key].location.durable = durable;
+                let loc = &mut namespace.tree[&key].location;
+                loc.durable = durable;
+                if durable {
+                    loc.disk_clock_base_l = self.disk_inflation_l;
+                }
                 flipped.push(key);
             }
             if durable {
@@ -1466,7 +1624,13 @@ impl Store {
                 namespace.undurable.insert(key);
             }
         }
+        if touched.is_none() {
+            self.eviction.dirty = true;
+        }
         for key in flipped {
+            if !self.eviction.dirty {
+                self.sync_eviction_node(id, key);
+            }
             self.delta(id, CatalogKind::Changed, key);
         }
     }
@@ -1807,7 +1971,7 @@ impl Store {
         if let Some(start) = pending.inflight_since.take() {
             pending.longest_inflight_wait = pending.longest_inflight_wait.max(start.elapsed());
         }
-        self.touch_ancestors(id, pending.request.key);
+        self.touch_recency(id, pending.request.key);
         self.metrics.put_coalesced += 1;
         self.put_present(pending);
         true
@@ -1846,19 +2010,39 @@ impl Store {
         self.charged.saturating_mul(5) >= self.config.nvme.saturating_mul(4)
     }
 
-    fn collect_arena_victims(&self, require_durable: bool, excluded: &[Key]) -> ArenaVictims {
-        let shed_unpromoted = !require_durable || self.nvme_under_pressure();
-        let mut entries: Vec<((u8, u64, std::cmp::Reverse<u64>), ArenaVictim, &RecordMemory)> =
-            Vec::new();
-        let mut ephemeral_children: HashMap<(NamespaceId, Key), Vec<Key>> = HashMap::new();
+    /// Reload cost per byte of distinct buddy extents, independent of disk inflation.
+    #[inline]
+    fn clean_arena_priority(
+        node: &flare_selene::shared::index::Node<Location>,
+        capacity: usize,
+    ) -> u128 {
+        if !node.row && node.children() == 0 {
+            0
+        } else {
+            let reload_bytes = node.location.header.length(node.row).max(1);
+            node.location.arena_clock_base_l.saturating_add(gdsf_density(
+                reload_bytes,
+                capacity as u64,
+                node.location.arena_reused || node.location.reused,
+            ))
+        }
+    }
+
+    fn collect_arena_victims(
+        &self,
+        require_durable: bool,
+        excluded_ns: Option<NamespaceId>,
+        excluded: &[Key],
+    ) -> ArenaVictims {
+        let shed_unpromoted = self.nvme_under_pressure();
+        let mut entries = Vec::new();
         for (&id, namespace) in &self.namespaces {
+            let keep = if excluded_ns == Some(id) { excluded } else { &[] };
             if namespace.resident.is_empty() {
                 continue;
             }
             if require_durable {
-                // In rooted mode every parent with children is already promoted, so
-                // ephemeral shedding can only ever target unpromoted leaves — avoid the
-                // deepest-first sort and subtree maps completely.
+                // A durable copy can lose its arena chunks even when the key is protected.
                 for key in &namespace.resident {
                     let Some(node) = namespace.tree.node(key) else {
                         continue;
@@ -1869,33 +2053,30 @@ impl Store {
                     if node.pinned() || node.location.disk_busy() || node.location.reading() {
                         continue;
                     }
-                    let durable_clean = node.location.durable;
-                    let ephemeral_leaf = !durable_clean
-                        && shed_unpromoted
-                        && !node.location.promoted
-                        && node.children() == 0
-                        && !excluded.contains(&node.key);
-                    if durable_clean || ephemeral_leaf {
-                        let priority_tier = if durable_clean { 0u8 } else { 1u8 };
-                        entries.push((
-                            (
-                                priority_tier,
-                                node.accessed(),
-                                std::cmp::Reverse(node.key.consumed_tokens),
-                            ),
-                            ArenaVictim {
-                                namespace: id,
-                                key: node.key,
-                                ephemeral: !durable_clean,
-                            },
-                            memory,
-                        ));
+                    let ephemeral = !node.location.durable;
+                    if ephemeral
+                        && (!shed_unpromoted
+                            || node.location.promoted
+                            || node.children() != 0
+                            || keep.contains(key))
+                    {
+                        continue;
                     }
+                    let priority = if ephemeral {
+                        0
+                    } else {
+                        Self::clean_arena_priority(node, memory.capacity())
+                    };
+                    entries.push((
+                        ArenaVictim { namespace: id, key: *key, ephemeral, priority },
+                        node.accessed(),
+                        memory,
+                    ));
                 }
                 continue;
             }
-            // Rootless mode: visit resident records deepest-first so an ancestor whose
-            // entire subtree is resident and evictable is eligible as a subtree unit.
+            // Rootless feasibility includes a parent only if every child can be
+            // removed first. The live leaf index determines the actual removal order.
             let mut nodes: Vec<_> = namespace
                 .resident
                 .iter()
@@ -1917,46 +2098,34 @@ impl Store {
                 let busy = node.pinned() || node.location.disk_busy() || node.location.reading();
                 let all_children_resident =
                     resident_children.get(&node.key).copied().unwrap_or(0) == node.children();
-                let subtree_evictable = !busy
-                    && !excluded.contains(&node.key)
+                let subtree_evictable = node.ready
+                    && !busy
+                    && !keep.contains(&node.key)
                     && all_children_resident
                     && !blocked_parent.contains(&node.key);
                 if !subtree_evictable
                     && let Some(parent) = node.parent
                 {
                     blocked_parent.insert(parent);
-                } else if subtree_evictable
-                    && let Some(parent) = node.parent
-                {
-                    ephemeral_children
-                        .entry((id, parent))
-                        .or_default()
-                        .push(node.key);
                 }
-                if subtree_evictable
-                    && let Some(memory) = node.location.memory.as_deref()
-                {
+                if subtree_evictable && let Some(memory) = node.location.memory.as_deref() {
                     entries.push((
-                        (
-                            1u8,
-                            node.accessed(),
-                            std::cmp::Reverse(node.key.consumed_tokens),
-                        ),
-                        ArenaVictim {
-                            namespace: id,
-                            key: node.key,
-                            ephemeral: true,
-                        },
+                        ArenaVictim { namespace: id, key: node.key, ephemeral: true, priority: 0 },
+                        node.accessed(),
                         memory,
                     ));
                 }
             }
         }
-        entries.sort_unstable_by_key(|(rank, _, _)| *rank);
+        if require_durable {
+            entries.sort_unstable_by_key(|(v, accessed, _)| {
+                (v.ephemeral, v.priority, *accessed, v.key.consumed_tokens, v.namespace, v.key.digest)
+            });
+        }
         let mut victims = Vec::with_capacity(entries.len());
         let mut ranges = Vec::with_capacity(entries.len());
         let mut spans = Vec::with_capacity(entries.len());
-        for (_, victim, memory) in entries {
+        for (victim, _, memory) in entries {
             let start = ranges.len();
             ranges.extend(memory.extent_ranges());
             let count = ranges.len() - start;
@@ -1967,51 +2136,65 @@ impl Store {
             victims,
             ranges,
             spans,
-            ephemeral_children,
         }
     }
 
     #[cfg(test)]
-    fn evictable_arena_bytes(&self, excluded: &[Key]) -> usize {
-        self.collect_arena_victims(true, excluded)
+    fn evictable_arena_bytes(&self) -> usize {
+        self.collect_arena_victims(true, None, &[])
             .ranges
             .iter()
             .map(|&(_, cap)| cap)
             .sum()
     }
 
-    fn evict_planned_victims(&mut self, plan: &ArenaVictims, chosen: &[usize], excluded: &[Key]) {
-        let mut durable_drops = Vec::new();
-        let mut ephem_seen: HashSet<(NamespaceId, Key)> = HashSet::new();
-        let mut ephem_drops: Vec<(u64, NamespaceId, Key)> = Vec::new();
-        for &idx in chosen {
+    /// Prove all chunks fit before releasing any record. For a rootless store,
+    /// removing a leaf can expose a cheaper parent or cascade through page-only
+    /// ancestors, so price each victim against the remaining live tree.
+    fn make_arena_room(
+        &mut self,
+        lengths: &[usize],
+        require_durable: bool,
+        excluded_ns: Option<NamespaceId>,
+        excluded: &[Key],
+    ) -> Option<()> {
+        if self.memory.can_allocate_all(lengths) {
+            return Some(());
+        }
+        if !require_durable {
+            let mut preflight = true;
+            loop {
+                let (id, key, priority) = self.select_rootless_arena_victim(excluded_ns, excluded)?;
+                if preflight {
+                    // A single sufficiently large extent proves feasibility without a scan.
+                    let memory = self.namespaces[&id].tree[&key].location.memory.as_ref()?;
+                    if lengths.len() != 1 || !memory.extent_ranges().any(|(_, cap)| cap >= lengths[0]) {
+                        let plan = self.collect_arena_victims(false, excluded_ns, excluded);
+                        self.memory.plan_evictions(lengths, &plan.ranges, &plan.spans)?;
+                    }
+                    preflight = false;
+                }
+                if !self.evict_memory_excluding(id, key, excluded_ns, excluded) {
+                    return None;
+                }
+                self.arena_inflation_l = self.arena_inflation_l.max(priority);
+                if self.memory.can_allocate_all(lengths) {
+                    return Some(());
+                }
+            }
+        }
+        let plan = self.collect_arena_victims(true, excluded_ns, excluded);
+        let Some(chosen) = self.memory.plan_evictions(lengths, &plan.ranges, &plan.spans) else {
+            self.start_dirty_writebacks_excluding(excluded_ns, excluded);
+            return None;
+        };
+        for idx in chosen {
             let v = &plan.victims[idx];
-            if !v.ephemeral {
-                durable_drops.push((v.namespace, v.key));
-                continue;
-            }
-            // Any selected unpromoted/rootless ancestor requires evicting its
-            // unpromoted resident descendants first so `Tree::remove` sees `children == 0`.
-            let mut stack = vec![v.key];
-            while let Some(key) = stack.pop() {
-                if !ephem_seen.insert((v.namespace, key)) {
-                    continue;
-                }
-                let consumed = key.consumed_tokens;
-                ephem_drops.push((consumed, v.namespace, key));
-                if let Some(children) = plan.ephemeral_children.get(&(v.namespace, key)) {
-                    stack.extend(children.iter().copied());
-                }
+            if self.evict_memory_excluding(v.namespace, v.key, excluded_ns, excluded) {
+                self.arena_inflation_l = self.arena_inflation_l.max(v.priority);
             }
         }
-        for (id, key) in durable_drops {
-            let _ = self.evict_memory_keeping(id, key, excluded);
-        }
-        // Evict deepest descendants before their parents.
-        ephem_drops.sort_unstable_by_key(|(toks, _, _)| std::cmp::Reverse(*toks));
-        for (_, id, key) in ephem_drops {
-            let _ = self.evict_memory_keeping(id, key, excluded);
-        }
+        Some(())
     }
 
     fn can_satisfy_writeback_waiter(
@@ -2025,14 +2208,14 @@ impl Store {
         if self.memory.can_allocate_all(chunks) {
             return true;
         }
-        let plan = victims.get_or_insert_with(|| self.collect_arena_victims(true, &[]));
+        let plan = victims.get_or_insert_with(|| self.collect_arena_victims(true, None, &[]));
         self.memory
             .plan_evictions(chunks, &plan.ranges, &plan.spans)
             .is_some()
     }
 
     fn start_dirty_writebacks(&mut self) {
-        self.start_dirty_writebacks_excluding(&[]);
+        self.start_dirty_writebacks_excluding(None, &[]);
     }
 
     /// Start writebacks for oldest dirty records by scanning only `namespace.undurable`:
@@ -2042,7 +2225,11 @@ impl Store {
     /// 3. When NVMe is not under capacity/bandwidth pressure (`!nvme_under_pressure()`),
     ///    oldest dirty unpromoted records so first-turn sessions survive short DRAM
     ///    turnover on idle NVMe.
-    fn start_dirty_writebacks_excluding(&mut self, blocked_parents: &[Key]) {
+    fn start_dirty_writebacks_excluding(
+        &mut self,
+        blocked_ns: Option<NamespaceId>,
+        blocked_parents: &[Key],
+    ) {
         let idle = self.writers.iter().filter(|w| w.is_idle()).count();
         let mut started = 0;
         for _ in 0..idle {
@@ -2062,6 +2249,7 @@ impl Store {
             let Some((id, key)) = self.oldest_undurable(|id, node| {
                 node.location.memory.is_some()
                     && !node.location.durable
+                    && blocked_ns == Some(id)
                     && blocked_parents.contains(&node.key)
                     && !self.writeback.contains(&(id, node.key))
                     && self.writable_ancestor(id, node.key, false).is_some()
@@ -2337,7 +2525,7 @@ impl Store {
             pending.longest_inflight_wait = pending.longest_inflight_wait.max(start.elapsed());
         }
         if present {
-            self.touch_ancestors(id, request.key);
+            self.touch_recency(id, request.key);
             self.put_present(&pending);
             return;
         }
@@ -2381,7 +2569,7 @@ impl Store {
         if initial_tail == 0 && !row {
             // No pages and no resume row: the held parent already covers it.
             if let Some(parent) = initial_parent {
-                self.touch_ancestors(id, parent);
+                self.touch_recency(id, parent);
             }
             self.metrics.put_shapes_empty += 1;
             if request.row {
@@ -2501,6 +2689,7 @@ impl Store {
                 initial_first as u32,
                 &child_grants,
                 !rootless,
+                Some(id),
                 &selected_pins,
             ) {
                 Some(record_mem) => {
@@ -2535,6 +2724,7 @@ impl Store {
                         0,
                     );
                     match self.rootless_fallback(
+                        id,
                         &root_header,
                         &root_grants,
                         root_pins,
@@ -2759,59 +2949,7 @@ impl Store {
         self.sessions.values().map(|s| s.namespace).collect()
     }
 
-    fn oldest_for_eviction(
-        &self,
-        attached: &HashSet<NamespaceId>,
-        eligible: impl Fn(NamespaceId, &flare_selene::shared::index::Node<Location>) -> bool,
-    ) -> Option<(NamespaceId, Key)> {
-        self.namespaces
-            .iter()
-            .filter_map(|(id, namespace)| {
-                let is_attached = attached.contains(id);
-                // Prefer detached namespaces first, then oldest eligible unpromoted
-                // 0-hit record (early-exit via ordered `BTreeSet<(u64, Key)>`), then
-                // oldest eligible promoted record (`ordered().find(...)`).
-                let unpromoted_best = namespace.unpromoted.iter().find_map(|&(accessed, key)| {
-                    let node = namespace.tree.node(&key)?;
-                    if !node.location.promoted
-                        && !node.pinned()
-                        && !node.location.disk_busy()
-                        && !node.location.reading()
-                        && eligible(*id, node)
-                    {
-                        Some((is_attached, false, accessed, node.key, *id))
-                    } else {
-                        None
-                    }
-                });
-                if unpromoted_best.is_some() {
-                    return unpromoted_best;
-                }
-                namespace
-                    .tree
-                    .ordered()
-                    .find(|node| {
-                        !node.pinned()
-                            && !node.location.disk_busy()
-                            && !node.location.reading()
-                            && eligible(*id, node)
-                    })
-                    .map(|node| {
-                        (
-                            is_attached,
-                            node.location.promoted,
-                            node.accessed(),
-                            node.key,
-                            *id,
-                        )
-                    })
-            })
-            .min_by_key(|(is_attached, promoted, accessed, key, _)| {
-                (*is_attached, *promoted, *accessed, key.consumed_tokens)
-            })
-            .map(|(_, _, _, key, id)| (id, key))
-    }
-
+    #[cfg(test)]
     fn oldest(
         &self,
         eligible: impl Fn(NamespaceId, &flare_selene::shared::index::Node<Location>) -> bool,
@@ -2834,6 +2972,632 @@ impl Store {
             .map(|(_, key, id)| (id, key))
     }
 
+    /// Exact cascade reclamation and fallback-endpoint planner matching
+    /// `evict_accounted_keeping` (`Tree::remove`).
+    fn eviction_plan(
+        namespace: &Namespace,
+        leaf_key: Key,
+        excluded: &[Key],
+        tier: EvictTier,
+    ) -> Option<EvictionPlan> {
+        let leaf = namespace.tree.node(&leaf_key)?;
+        if !leaf.ready
+            || leaf.children() != 0
+            || leaf.pinned()
+            || leaf.location.disk_busy()
+            || leaf.location.reading()
+            || excluded.contains(&leaf.key)
+        {
+            return None;
+        }
+        let node_reclaim = |node: &flare_selene::shared::index::Node<Location>| -> u64 {
+            match tier {
+                EvictTier::RootlessArena => node
+                    .location
+                    .memory
+                    .as_ref()
+                    .map_or(0, |extent| extent.capacity() as u64),
+                EvictTier::Disk => {
+                    if node.location.memory.is_some() || node.location.disk.is_some() {
+                        node.location.bytes
+                    } else {
+                        0
+                    }
+                }
+            }
+        };
+        let mut reclaimed_bytes = node_reclaim(leaf);
+        let mut parent = leaf.parent;
+        while let Some(parent_key) = parent {
+            let pnode = namespace.tree.node(&parent_key)?;
+            // `Tree::remove` cascades up through an ancestor iff removing this child
+            // leaves `children() == 0`, `!row`, `!pinned()`, and `!keep(parent)`.
+            if pnode.children() == 1
+                && !pnode.row
+                && !pnode.pinned()
+                && !pnode.location.disk_busy()
+                && !pnode.location.reading()
+                && !excluded.contains(&pnode.key)
+            {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(node_reclaim(pnode));
+                parent = pnode.parent;
+            } else {
+                break;
+            }
+        }
+        if reclaimed_bytes == 0 {
+            return None;
+        }
+        // Orphaned page-only leaves (`!leaf.row`) cannot serve any restore; evict at
+        // zero cost before any usable endpoint and without advancing inflation clocks.
+        if !leaf.row {
+            return Some(EvictionPlan {
+                lost_tokens: 0,
+                reclaimed_bytes,
+                page_only_leaf: true,
+            });
+        }
+        // Deepest surviving usable restore endpoint above the cascade boundary.
+        let mut fallback_tokens = 0u64;
+        let mut cur = parent;
+        while let Some(anc_key) = cur {
+            let Some(anc) = namespace.tree.node(&anc_key) else {
+                break;
+            };
+            if anc.ready && anc.row && !anc.location.is_dead() {
+                fallback_tokens = anc.key.consumed_tokens;
+                break;
+            }
+            cur = anc.parent;
+        }
+        let lost_tokens = leaf.key.consumed_tokens.saturating_sub(fallback_tokens);
+        Some(EvictionPlan {
+            lost_tokens,
+            reclaimed_bytes,
+            page_only_leaf: false,
+        })
+    }
+
+    /// Uncapped cascade plan ignoring transient `pinned`/`disk_busy`/`reading`/`excluded`
+    /// gates on `!row` ancestors. Because transient gates can only stop a cascade earlier
+    /// (`reclaimed_bytes_actual <= reclaimed_bytes_uncapped`) without changing
+    /// `fallback_tokens`, the resulting GDSF priority is an exact mathematical lower bound
+    /// on the actual eviction priority.
+    fn eviction_plan_uncapped(
+        namespace: &Namespace,
+        leaf_key: Key,
+        tier: EvictTier,
+    ) -> Option<EvictionPlan> {
+        let leaf = namespace.tree.node(&leaf_key)?;
+        if !leaf.ready || leaf.children() != 0 {
+            return None;
+        }
+        let node_reclaim = |node: &flare_selene::shared::index::Node<Location>| -> u64 {
+            match tier {
+                EvictTier::RootlessArena => node
+                    .location
+                    .memory
+                    .as_ref()
+                    .map_or(0, |extent| extent.capacity() as u64),
+                EvictTier::Disk => {
+                    if node.location.memory.is_some() || node.location.disk.is_some() {
+                        node.location.bytes
+                    } else {
+                        0
+                    }
+                }
+            }
+        };
+        let mut reclaimed_bytes = node_reclaim(leaf);
+        let mut parent = leaf.parent;
+        while let Some(parent_key) = parent {
+            let pnode = namespace.tree.node(&parent_key)?;
+            if pnode.children() == 1 && !pnode.row {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(node_reclaim(pnode));
+                parent = pnode.parent;
+            } else {
+                break;
+            }
+        }
+        if reclaimed_bytes == 0 {
+            return None;
+        }
+        if !leaf.row {
+            return Some(EvictionPlan {
+                lost_tokens: 0,
+                reclaimed_bytes,
+                page_only_leaf: true,
+            });
+        }
+        let mut fallback_tokens = 0u64;
+        let mut cur = parent;
+        while let Some(anc_key) = cur {
+            let Some(anc) = namespace.tree.node(&anc_key) else {
+                break;
+            };
+            if anc.ready && anc.row && !anc.location.is_dead() {
+                fallback_tokens = anc.key.consumed_tokens;
+                break;
+            }
+            cur = anc.parent;
+        }
+        let lost_tokens = leaf.key.consumed_tokens.saturating_sub(fallback_tokens);
+        Some(EvictionPlan {
+            lost_tokens,
+            reclaimed_bytes,
+            page_only_leaf: false,
+        })
+    }
+
+    fn total_tree_nodes(&self) -> usize {
+        self.namespaces.values().map(|ns| ns.tree.len()).sum()
+    }
+
+    fn disk_compactable_structural(node: &flare_selene::shared::index::Node<Location>) -> bool {
+        node.location.durable
+            && node.row
+            && node.parent.is_some()
+            && node.location.header.capture_role() == CaptureRole::Endpoint
+            && node.location.header.length(true) > node.location.header.row_segment
+    }
+
+    fn disk_compactable_base(node: &flare_selene::shared::index::Node<Location>) -> bool {
+        !node.pinned()
+            && !node.location.disk_busy()
+            && !node.location.reading()
+            && Self::disk_compactable_structural(node)
+    }
+
+    fn rebuild_eviction_index(&mut self) {
+        self.eviction.durable_row_children.clear();
+        self.eviction.counted_durable_row.clear();
+        self.eviction.disk_compactions.clear();
+        self.eviction.disk_compaction_entries.clear();
+        self.eviction.disk_leaves.clear();
+        self.eviction.disk_leaf_entries.clear();
+        self.eviction.rootless_leaves.clear();
+        self.eviction.rootless_leaf_entries.clear();
+
+        let rooted = self.config.root.is_some();
+        let mut total_nodes = 0usize;
+        if rooted {
+            for (&id, namespace) in &self.namespaces {
+                total_nodes += namespace.tree.len();
+                for node in namespace.tree.nodes() {
+                    if node.row
+                        && node.location.durable
+                        && let Some(parent) = node.parent
+                    {
+                        *self
+                            .eviction
+                            .durable_row_children
+                            .entry((id, parent))
+                            .or_default() += 1;
+                        self.eviction
+                            .counted_durable_row
+                            .insert((id, node.key), parent);
+                    }
+                }
+            }
+            for (&id, namespace) in &self.namespaces {
+                for node in namespace.tree.nodes() {
+                    if Self::disk_compactable_structural(node)
+                        && node.children() == 1
+                        && self
+                            .eviction
+                            .durable_row_children
+                            .get(&(id, node.key))
+                            .copied()
+                            .unwrap_or(0)
+                            > 0
+                    {
+                        let order = CompactionOrder {
+                            accessed: node.accessed(),
+                            consumed_tokens: node.key.consumed_tokens,
+                            namespace: id,
+                            digest: node.key.digest,
+                        };
+                        self.eviction.disk_compactions.insert(order);
+                        self.eviction
+                            .disk_compaction_entries
+                            .insert((id, node.key), order);
+                    }
+                    if let Some(order) = Self::disk_leaf_order(id, namespace, node) {
+                        self.eviction.disk_leaves.insert(order);
+                        self.eviction.disk_leaf_entries.insert((id, node.key), order);
+                    }
+                }
+            }
+        } else {
+            for (&id, namespace) in &self.namespaces {
+                total_nodes += namespace.tree.len();
+                for node in namespace.tree.nodes() {
+                    if node.ready
+                        && node.location.memory.is_some()
+                        && node.children() == 0
+                        && let Some(plan) = Self::eviction_plan_uncapped(
+                            namespace,
+                            node.key,
+                            EvictTier::RootlessArena,
+                        )
+                    {
+                        let priority = if plan.page_only_leaf {
+                            0
+                        } else {
+                            node.location
+                                .arena_clock_base_l
+                                .saturating_add(gdsf_density(
+                                    plan.lost_tokens,
+                                    plan.reclaimed_bytes,
+                                    node.location.arena_reused || node.location.reused,
+                                ))
+                        };
+                        let order = LeafOrder {
+                            priority,
+                            accessed: node.accessed(),
+                            consumed_tokens: node.key.consumed_tokens,
+                            namespace: id,
+                            digest: node.key.digest,
+                        };
+                        self.eviction.rootless_leaves.insert(order);
+                        self.eviction
+                            .rootless_leaf_entries
+                            .insert((id, node.key), order);
+                    }
+                }
+            }
+        }
+        self.eviction.node_count = total_nodes;
+        self.eviction.dirty = false;
+    }
+
+    fn ensure_eviction_index(&mut self) {
+        if self.eviction.dirty || self.eviction.node_count != self.total_tree_nodes() {
+            self.rebuild_eviction_index();
+        }
+    }
+
+    fn sync_eviction_compaction_entry(&mut self, id: NamespaceId, key: Key) {
+        if let Some(prev) = self.eviction.disk_compaction_entries.remove(&(id, key)) {
+            self.eviction.disk_compactions.remove(&prev);
+        }
+        if self.config.root.is_none() {
+            return;
+        }
+        if let Some(node) = self
+            .namespaces
+            .get(&id)
+            .and_then(|ns| ns.tree.node(&key))
+            && Self::disk_compactable_structural(node)
+            && node.children() == 1
+            && self
+                .eviction
+                .durable_row_children
+                .get(&(id, key))
+                .copied()
+                .unwrap_or(0)
+                > 0
+        {
+            let order = CompactionOrder {
+                accessed: node.accessed(),
+                consumed_tokens: node.key.consumed_tokens,
+                namespace: id,
+                digest: node.key.digest,
+            };
+            self.eviction.disk_compactions.insert(order);
+            self.eviction.disk_compaction_entries.insert((id, key), order);
+        }
+    }
+
+    fn sync_eviction_node(&mut self, id: NamespaceId, key: Key) {
+        if self.eviction.dirty {
+            return;
+        }
+        let rooted = self.config.root.is_some();
+        if rooted {
+            let new_counted_parent = self
+                .namespaces
+                .get(&id)
+                .and_then(|ns| ns.tree.node(&key))
+                .filter(|node| node.row && node.location.durable)
+                .and_then(|node| node.parent);
+            let old_counted_parent = self.eviction.counted_durable_row.get(&(id, key)).copied();
+            if old_counted_parent != new_counted_parent {
+                if let Some(old_p) = old_counted_parent {
+                    if let Some(cnt) = self.eviction.durable_row_children.get_mut(&(id, old_p)) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            self.eviction.durable_row_children.remove(&(id, old_p));
+                        }
+                    }
+                    self.eviction.counted_durable_row.remove(&(id, key));
+                    self.sync_eviction_compaction_entry(id, old_p);
+                }
+                if let Some(new_p) = new_counted_parent {
+                    *self
+                        .eviction
+                        .durable_row_children
+                        .entry((id, new_p))
+                        .or_default() += 1;
+                    self.eviction.counted_durable_row.insert((id, key), new_p);
+                    self.sync_eviction_compaction_entry(id, new_p);
+                }
+            }
+            self.sync_eviction_compaction_entry(id, key);
+
+            if let Some(prev) = self.eviction.disk_leaf_entries.remove(&(id, key)) {
+                self.eviction.disk_leaves.remove(&prev);
+            }
+            if let Some(namespace) = self.namespaces.get(&id)
+                && let Some(node) = namespace.tree.node(&key)
+                && let Some(order) = Self::disk_leaf_order(id, namespace, node)
+            {
+                self.eviction.disk_leaves.insert(order);
+                self.eviction.disk_leaf_entries.insert((id, key), order);
+            }
+        } else {
+            if let Some(prev) = self.eviction.rootless_leaf_entries.remove(&(id, key)) {
+                self.eviction.rootless_leaves.remove(&prev);
+            }
+            if let Some(namespace) = self.namespaces.get(&id)
+                && let Some(node) = namespace.tree.node(&key)
+                && node.ready
+                && node.location.memory.is_some()
+                && node.children() == 0
+                && let Some(plan) = Self::eviction_plan_uncapped(
+                    namespace,
+                    key,
+                    EvictTier::RootlessArena,
+                )
+            {
+                let priority = if plan.page_only_leaf {
+                    0
+                } else {
+                    node.location
+                        .arena_clock_base_l
+                        .saturating_add(gdsf_density(
+                            plan.lost_tokens,
+                            plan.reclaimed_bytes,
+                            node.location.arena_reused || node.location.reused,
+                        ))
+                };
+                let order = LeafOrder {
+                    priority,
+                    accessed: node.accessed(),
+                    consumed_tokens: key.consumed_tokens,
+                    namespace: id,
+                    digest: key.digest,
+                };
+                self.eviction.rootless_leaves.insert(order);
+                self.eviction.rootless_leaf_entries.insert((id, key), order);
+            }
+        }
+    }
+
+    /// Walks down an unbranched `!row` chain starting from `start` to refresh the
+    /// at-most-one descendant leaf whose cascade plan can reach `start`.
+    fn sync_single_child_descendant_leaf(&mut self, id: NamespaceId, start: Key) {
+        if self.eviction.dirty {
+            return;
+        }
+        let target_leaf = {
+            let Some(namespace) = self.namespaces.get(&id) else {
+                return;
+            };
+            let mut cur = start;
+            let mut found = None;
+            while let Some(node) = namespace.tree.node(&cur) {
+                if node.children() == 0 {
+                    found = Some(cur);
+                    break;
+                }
+                if node.children() != 1 || (cur != start && node.row) {
+                    break;
+                }
+                cur = node.child_keys()[0];
+            }
+            found
+        };
+        if let Some(leaf) = target_leaf {
+            self.sync_eviction_node(id, leaf);
+        }
+    }
+
+    fn select_rootless_arena_victim(
+        &mut self,
+        excluded_ns: Option<NamespaceId>,
+        excluded: &[Key],
+    ) -> Option<(NamespaceId, Key, u128)> {
+        self.ensure_eviction_index();
+        let mut best: Option<(LeafOrder, NamespaceId, Key, u128)> = None;
+        for &entry in &self.eviction.rootless_leaves {
+            if best.as_ref().is_some_and(|&(best_order, ..)| best_order <= entry) {
+                break;
+            }
+            let id = entry.namespace;
+            let key = entry.key();
+            let Some(namespace) = self.namespaces.get(&id) else {
+                continue;
+            };
+            let Some(node) = namespace.tree.node(&key) else {
+                continue;
+            };
+            if !Self::memory_evictable(node, false) {
+                continue;
+            }
+            let ns_excl: &[Key] = if excluded_ns == Some(id) { excluded } else { &[] };
+            let Some(plan) =
+                Self::eviction_plan(namespace, key, ns_excl, EvictTier::RootlessArena)
+            else {
+                continue;
+            };
+            let priority = if plan.page_only_leaf {
+                0
+            } else {
+                node.location.arena_clock_base_l.saturating_add(gdsf_density(
+                    plan.lost_tokens,
+                    plan.reclaimed_bytes,
+                    node.location.arena_reused || node.location.reused,
+                ))
+            };
+            let order = LeafOrder {
+                priority,
+                accessed: node.accessed(),
+                consumed_tokens: key.consumed_tokens,
+                namespace: id,
+                digest: key.digest,
+            };
+            if best.as_ref().is_none_or(|&(best_order, ..)| order < best_order) {
+                best = Some((order, id, key, priority));
+            }
+        }
+        best.map(|(_, id, key, priority)| (id, key, priority))
+    }
+
+    fn select_disk_compaction(&mut self) -> Option<(NamespaceId, Key)> {
+        self.ensure_eviction_index();
+        for &entry in &self.eviction.disk_compactions {
+            let id = entry.namespace;
+            let key = entry.key();
+            let Some(namespace) = self.namespaces.get(&id) else {
+                continue;
+            };
+            let Some(node) = namespace.tree.node(&key) else {
+                continue;
+            };
+            if Self::disk_compactable_base(node)
+                && node.children() == 1
+                && self
+                    .eviction
+                    .durable_row_children
+                    .get(&(id, key))
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+            {
+                return Some((id, key));
+            }
+        }
+        None
+    }
+
+    fn disk_leaf_order(
+        id: NamespaceId,
+        namespace: &Namespace,
+        node: &flare_selene::shared::index::Node<Location>,
+    ) -> Option<(bool, bool, LeafOrder)> {
+        if !node.location.durable && (node.location.promoted || node.location.memory.is_none()) {
+            return None;
+        }
+        let plan = Self::eviction_plan_uncapped(namespace, node.key, EvictTier::Disk)?;
+        let order = LeafOrder {
+            priority: Self::disk_priority(&node.location, plan),
+            accessed: node.accessed(),
+            consumed_tokens: node.key.consumed_tokens,
+            namespace: id,
+            digest: node.key.digest,
+        };
+        Some((node.row, node.location.promoted, order))
+    }
+
+    fn disk_priority(location: &Location, plan: EvictionPlan) -> u128 {
+        // Shedding a dirty one-shot admission frees its reservation, not a disk record.
+        if plan.page_only_leaf || !location.durable {
+            return 0;
+        }
+        location.disk_clock_base_l.saturating_add(gdsf_density(
+            plan.lost_tokens,
+            plan.reclaimed_bytes,
+            location.reused,
+        ))
+    }
+
+    fn select_disk_leaf_victim(&mut self) -> Option<(NamespaceId, Key, u128)> {
+        self.select_budget_leaf(&self.attached_namespaces(), false)
+    }
+
+    /// A budget shortage can shed unpromoted RAM leaves. An actual ENOSPC
+    /// requires a durable victim. In either case prefer detached namespaces
+    /// and then unpromoted records within each usability class.
+    fn select_budget_leaf(
+        &mut self,
+        attached: &HashSet<NamespaceId>,
+        allow_dirty: bool,
+    ) -> Option<(NamespaceId, Key, u128)> {
+        self.ensure_eviction_index();
+        let all_attached = self.namespaces.keys().all(|id| attached.contains(id));
+        let mut best: Option<(bool, bool, bool, LeafOrder)> = None;
+        for &(row, promoted, entry) in &self.eviction.disk_leaves {
+            // The lowest possible attachment rank keeps the bound valid even
+            // when sessions have detached since the leaf was indexed.
+            if best.is_some_and(|b| b <= (row, all_attached, promoted, entry)) {
+                break;
+            }
+            let id = entry.namespace;
+            let key = entry.key();
+            let namespace = &self.namespaces[&id];
+            let Some(node) = namespace.tree.node(&key) else {
+                continue;
+            };
+            if !node.location.durable && (!allow_dirty || node.location.promoted) {
+                continue;
+            }
+            let Some(plan) = Self::eviction_plan(namespace, key, &[], EvictTier::Disk) else {
+                continue;
+            };
+            let order = LeafOrder {
+                priority: Self::disk_priority(&node.location, plan),
+                ..entry
+            };
+            let rank = (row, attached.contains(&id), promoted, order);
+            if best.is_none_or(|b| rank < b) {
+                best = Some(rank);
+            }
+        }
+        best.map(|(_, _, _, order)| (order.namespace, order.key(), order.priority))
+    }
+
+    fn clean_arena_slack_victims(&self) -> Vec<(NamespaceId, Key, u128, u64)> {
+        let mut victims = Vec::new();
+        for (&id, namespace) in &self.namespaces {
+            for node in namespace.resident.iter().filter_map(|key| namespace.tree.node(key)) {
+                if !node.pinned()
+                    && !node.location.disk_busy()
+                    && !node.location.reading()
+                    && node.location.durable
+                    && node.location.bytes > node.location.header.length(node.row)
+                    && let Some(extent) = &node.location.memory
+                {
+                    let capacity = extent.capacity();
+                    if capacity == 0 {
+                        continue;
+                    }
+                    let priority = Self::clean_arena_priority(node, capacity);
+                    victims.push((id, node.key, priority, node.accessed()));
+                }
+            }
+        }
+        victims.sort_by_key(|&(id, key, priority, accessed)| {
+            (priority, accessed, key.consumed_tokens, id, key.digest)
+        });
+        victims
+    }
+
+    /// Shared eligibility for reclaiming an arena extent. A rooted manager may
+    /// only drop records that have a disk copy; a rootless one may drop true
+    /// leaves outright.
+    fn memory_evictable(
+        node: &flare_selene::shared::index::Node<Location>,
+        require_durable: bool,
+    ) -> bool {
+        node.location.memory.is_some()
+            && if require_durable {
+                node.location.durable
+            } else {
+                node.children() == 0
+            }
+    }
+
     /// Allocate payload chunks for `grants` in the arena using class-aware
     /// buddy-coalescing feasibility planning so fragmented requests never wipe
     /// clean arena copies before failing. When all grants fit inside one shared
@@ -2845,6 +3609,7 @@ impl Store {
         first_page: u32,
         grants: &[PlannedGrant],
         require_durable: bool,
+        excluded_ns: Option<NamespaceId>,
         excluded: &[Key],
     ) -> Option<RecordMemory> {
         let lengths = arena_chunk_lengths(grants)?;
@@ -2856,22 +3621,10 @@ impl Store {
         if needed > self.memory.capacity() {
             return None;
         }
-        if !self.memory.can_allocate_all(&lengths) {
-            let plan = self.collect_arena_victims(require_durable, excluded);
-            let Some(chosen) = self
-                .memory
-                .plan_evictions(&lengths, &plan.ranges, &plan.spans)
-            else {
-                if require_durable {
-                    self.start_dirty_writebacks_excluding(excluded);
-                }
-                return None;
-            };
-            self.evict_planned_victims(&plan, &chosen, excluded);
-        }
+        self.make_arena_room(&lengths, require_durable, excluded_ns, excluded)?;
         let Some(allocated) = self.memory.allocate_all(&lengths) else {
             if require_durable {
-                self.start_dirty_writebacks_excluding(excluded);
+                self.start_dirty_writebacks_excluding(excluded_ns, excluded);
             }
             return None;
         };
@@ -2925,6 +3678,7 @@ impl Store {
     /// Try the whole chain when the arena cannot hold the child beside its parent.
     fn rootless_fallback(
         &mut self,
+        id: NamespaceId,
         root: &Header,
         root_grants: &[PlannedGrant],
         root_pins: Vec<Key>,
@@ -2935,20 +3689,20 @@ impl Store {
         if requirement.streaming {
             return RootChoice::Wait;
         }
-        match self.memory_room_chunks(root, 0, root_grants, false, &root_pins) {
+        match self.memory_room_chunks(root, 0, root_grants, false, Some(id), &root_pins) {
             Some(memory) => RootChoice::Store(memory),
             None => RootChoice::Wait,
         }
     }
 
-    /// Returns whether the candidate was actually evicted. A node already cascade-removed
-    /// by an earlier descendant eviction or rejected by `Tree::remove` is left untouched.
-    #[cfg(test)]
-    fn evict_memory(&mut self, id: NamespaceId, key: Key) -> bool {
-        self.evict_memory_keeping(id, key, &[])
-    }
-
-    fn evict_memory_keeping(&mut self, id: NamespaceId, key: Key, keep_keys: &[Key]) -> bool {
+    /// A previous cascade may already have removed the candidate.
+    fn evict_memory_excluding(
+        &mut self,
+        id: NamespaceId,
+        key: Key,
+        excluded_ns: Option<NamespaceId>,
+        excluded: &[Key],
+    ) -> bool {
         let Some(node) = self.namespaces.get(&id).and_then(|ns| ns.tree.node(&key)) else {
             return false;
         };
@@ -2959,19 +3713,27 @@ impl Store {
             self.release_arena(id, key);
             return true;
         }
-        let removed = self.evict_accounted_keeping(id, key, keep_keys);
+        let removed = self.evict_accounted_keeping(id, key, excluded_ns, excluded);
         self.metrics.evictions += removed;
         removed != 0
     }
 
     fn release_arena(&mut self, id: NamespaceId, key: Key) {
-        let namespace = self.namespaces.get_mut(&id).unwrap();
-        namespace.resident.remove(&key);
-        let node = &mut namespace.tree[&key];
-        let bytes = node.location.header.length(node.row);
-        node.location.memory = None;
-        self.charged = self.charged - node.location.bytes + bytes;
-        node.location.bytes = bytes;
+        let sync_descendant = {
+            let namespace = self.namespaces.get_mut(&id).unwrap();
+            namespace.resident.remove(&key);
+            let node = &mut namespace.tree[&key];
+            let bytes = node.location.header.length(node.row);
+            node.location.memory = None;
+            node.location.arena_reused = false;
+            self.charged = self.charged - node.location.bytes + bytes;
+            node.location.bytes = bytes;
+            !node.row && node.children() == 1
+        };
+        self.sync_eviction_node(id, key);
+        if sync_descendant {
+            self.sync_single_child_descendant_leaf(id, key);
+        }
         self.delta(id, CatalogKind::Changed, key);
     }
 
@@ -3058,47 +3820,48 @@ impl Store {
         if self.config.root.is_none() {
             return true;
         }
+        if self.charge_total().saturating_add(bytes) <= self.config.nvme {
+            return true;
+        }
         let mut compact = true;
-        let mut row_children: Option<HashMap<(NamespaceId, Key), u32>> = None;
         let attached = self.attached_namespaces();
         while self.charge_total().saturating_add(bytes) > self.config.nvme {
-            let counts = row_children.get_or_insert_with(|| {
-                let mut counts = HashMap::new();
-                for (&id, namespace) in &self.namespaces {
-                    for node in namespace.tree.nodes() {
-                        if node.row
-                            && node.location.durable
-                            && let Some(parent) = node.parent
-                        {
-                            *counts.entry((id, parent)).or_default() += 1;
-                        }
-                    }
-                }
-                counts
+            // Class 0: single-child durable endpoint compaction queues an async
+            // DiskJob::Truncate (charge_total drops only upon disk completion, preserving
+            // strict synchronous NVMe budget accounting) and never advances inflation clocks.
+            // Class 1: shed unpromoted reservations or evict durable leaves by disk GDSF.
+            let candidate = if compact {
+                self.select_disk_compaction()
+                    .map(|(id, key)| (id, key, None))
+            } else {
+                None
+            }
+            .or_else(|| {
+                self.select_budget_leaf(&attached, true)
+                    .map(|(id, key, priority)| (id, key, Some(priority)))
             });
-            let candidate = self.oldest_for_eviction(&attached, |id, node| {
-                (node.location.durable
-                    && (node.children() == 0
-                        || (compact
-                            && node.row
-                            && node.parent.is_some()
-                            && node.children() == 1
-                            && node.location.header.capture_role() == CaptureRole::Endpoint
-                            && counts.get(&(id, node.key)).is_some_and(|&n| n > 0))))
-                    || (!node.location.durable
-                        && !node.location.promoted
-                        && node.children() == 0)
-            });
-            let Some((id, key)) = candidate else {
+            let Some((id, key, leaf_priority)) = candidate else {
                 // Releasing clean arena buddy slack on durable interior nodes can
-                // reclaim charged budget without waiting for dirty writebacks.
-                if let Some((id, key)) = self.oldest(|_, node| {
-                    node.location.durable
-                        && node.location.memory.is_some()
-                        && node.location.bytes > node.location.header.length(node.row)
-                }) {
-                    self.release_arena(id, key);
-                    continue;
+                // reclaim charged budget without waiting for dirty writebacks; order
+                // by L1 GDSF priority so reused shared ancestors survive cold extents.
+                let slack_victims = self.clean_arena_slack_victims();
+                if !slack_victims.is_empty() {
+                    let mut max_demoted_priority: Option<u128> = None;
+                    for (id, key, priority, _) in slack_victims {
+                        if self.charge_total().saturating_add(bytes) <= self.config.nvme {
+                            break;
+                        }
+                        self.release_arena(id, key);
+                        max_demoted_priority = Some(
+                            max_demoted_priority.map_or(priority, |cur| cur.max(priority)),
+                        );
+                    }
+                    if let Some(committed) = max_demoted_priority {
+                        self.arena_inflation_l = self.arena_inflation_l.max(committed);
+                    }
+                    if self.charge_total().saturating_add(bytes) <= self.config.nvme {
+                        return true;
+                    }
                 }
                 // If NVMe budget is saturated with dirty promoted records (including dirty
                 // children anchoring durable parents), kick all idle writers so writeback
@@ -3116,16 +3879,13 @@ impl Store {
                 }
                 return false;
             };
-            let node = &self.namespaces[&id].tree[&key];
-            let row_parent = node
-                .parent
-                .filter(|_| node.row && node.location.durable);
-            if node.children() == 0 {
+            if let Some(priority) = leaf_priority {
                 // Cascading removals after this leaf contain only page-only ancestors.
                 let removed = self.evict_accounted(id, key);
                 if removed == 0 {
                     return false;
                 }
+                self.disk_inflation_l = self.disk_inflation_l.max(priority);
                 self.metrics.evictions += removed;
             } else {
                 let namespace = self.namespaces.get_mut(&id).unwrap();
@@ -3153,10 +3913,9 @@ impl Store {
                 location.writing = true;
                 location.job = Some(job);
                 self.metrics.compactions += 1;
+                self.sync_eviction_node(id, key);
+                self.sync_single_child_descendant_leaf(id, key);
                 self.delta(id, CatalogKind::Changed, key);
-            }
-            if let Some(n) = row_parent.and_then(|p| counts.get_mut(&(id, p))) {
-                *n = n.saturating_sub(1);
             }
         }
         true
@@ -4024,6 +4783,10 @@ impl Store {
             retry: Instant::now(),
             admitted: Instant::now(),
             bytes,
+            reused: false,
+            arena_reused: false,
+            arena_clock_base_l: self.arena_inflation_l,
+            disk_clock_base_l: self.disk_inflation_l,
         };
         let mut rescan = false;
         let inserted = {
@@ -4038,15 +4801,23 @@ impl Store {
                         .reparent_to_root(&key, header.tail_pages as usize);
                 }
                 let node = namespace.tree.node_mut(&key).unwrap();
-                let old_accessed = node.accessed();
-                let mut new_location = location;
-                if node.location.promoted || node.children() > 0 {
-                    new_location.promoted = true;
+                let mut location = location;
+                if !node.location.is_dead() {
+                    if node.location.reused {
+                        location.reused = true;
+                    }
+                    if node.location.arena_reused && location.memory.is_some() {
+                        location.arena_reused = true;
+                    }
                 }
-                let old = std::mem::replace(&mut node.location, new_location);
+                let had_children = node.children() > 0;
+                location.promoted |= node.location.promoted || had_children;
+                let old = std::mem::replace(&mut node.location, location);
                 rescan = old.durable;
                 node.row = row;
-                namespace.unpromoted.remove(&(old_accessed, key));
+                if needs_reparent || had_children {
+                    self.eviction.dirty = true;
+                }
                 self.pending_invalidated.remove(&(id, key));
                 self.retired_records.push((id, key, old));
                 true
@@ -4070,11 +4841,6 @@ impl Store {
                         namespace.resident.insert(key);
                     } else {
                         namespace.resident.remove(&key);
-                    }
-                    if node.location.promoted {
-                        namespace.unpromoted.remove(&(node.accessed(), key));
-                    } else {
-                        namespace.unpromoted.insert((node.accessed(), key));
                     }
                 }
             }
@@ -4113,9 +4879,26 @@ impl Store {
         if header.parent.is_some() {
             self.promote_ancestors(id, key, false);
         } else {
-            self.touch_ancestors(id, key);
+            self.touch_recency(id, key);
         }
         self.charged = self.charged.saturating_sub(reservation) + bytes;
+        if !self.eviction.dirty {
+            if !replace {
+                self.eviction.node_count += 1;
+            }
+            if let Some(parent) = header.parent {
+                self.sync_eviction_node(id, parent);
+                let forked_sibling = self
+                    .namespaces
+                    .get(&id)
+                    .and_then(|ns| ns.tree.node(&parent))
+                    .filter(|pnode| !pnode.row && pnode.children() == 2)
+                    .and_then(|pnode| pnode.child_keys().iter().copied().find(|&c| c != key));
+                if let Some(sibling) = forked_sibling {
+                    self.sync_single_child_descendant_leaf(id, sibling);
+                }
+            }
+        }
         self.refresh_durability(id, (!rescan).then_some(key));
         let mut ancestor = header.parent;
         while let Some(key) = ancestor {
@@ -4203,6 +4986,8 @@ impl Store {
         action.0 += 1;
         action.1 += node.location.header.row_record_bytes();
         self.metrics.compactions += 1;
+        self.sync_eviction_node(id, parent);
+        self.sync_single_child_descendant_leaf(id, parent);
         self.delta(id, CatalogKind::Changed, parent);
         if freed_arena {
             self.wake_writeback_waiters(false);
@@ -4268,7 +5053,7 @@ impl Store {
             }
         }
         if let Some(key) = pages.last() {
-            self.reused(id, *key);
+            self.promote_ancestors(id, *key, true);
         }
         let get = Get {
             namespace: id,
@@ -4635,16 +5420,47 @@ impl Store {
                 && get.next_meta >= get.records.len()
         };
         if done {
-            let (namespace, pins) = {
+            let (namespace, pins, tip, ram_ancestors) = {
                 let Some((get, _)) = get_mut(&mut self.sessions, connection, transfer) else {
                     return;
                 };
                 get.terminal = true;
                 get.finished = true;
                 get.outbox.push_back(Ok(GetAnswer::Done));
-                (get.namespace, std::mem::take(&mut get.pins))
+                let tip = get.pins.back().copied();
+                let ancestor_count = get.pins.len().saturating_sub(1);
+                let ram_ancestors: Vec<Key> = get
+                    .pins
+                    .iter()
+                    .take(ancestor_count)
+                    .zip(get.records.iter().take(ancestor_count))
+                    .enumerate()
+                    .filter_map(|(idx, (&key, record))| {
+                        let served_pages = get.grants.iter().any(|g| g.record == idx as u32);
+                        (record.memory.is_some() && served_pages).then_some(key)
+                    })
+                    .collect();
+                (
+                    get.namespace,
+                    std::mem::take(&mut get.pins),
+                    tip,
+                    ram_ancestors,
+                )
             };
             self.metrics.gets_ok += 1;
+            for anc_key in ram_ancestors {
+                self.record_arena_ancestor_hit(namespace, anc_key);
+            }
+            if let Some(tip) = tip {
+                let valid_tip = self
+                    .namespaces
+                    .get(&namespace)
+                    .and_then(|ns| ns.tree.node(&tip))
+                    .is_some_and(|node| !node.location.is_dead());
+                if valid_tip {
+                    self.record_restore_hit(namespace, tip);
+                }
+            }
             self.release_pins(namespace, pins);
         }
     }
@@ -4943,16 +5759,13 @@ impl Store {
                 .as_ref()
                 .is_err_and(|error| error.no_space())
                 && !matches!(job, Job::GetRead { .. })
+                && let Some((id, key, priority)) = self.select_disk_leaf_victim()
             {
-                let attached = self.attached_namespaces();
-                if let Some((id, key)) = self.oldest_for_eviction(&attached, |_, node| {
-                    node.location.durable && node.children() == 0
-                }) {
-                    let removed = self.evict_accounted(id, key);
-                    self.metrics.evictions += removed;
-                    if removed > 0 {
-                        write_or_compact_done = true;
-                    }
+                let removed = self.evict_accounted(id, key);
+                self.metrics.evictions += removed;
+                if removed > 0 {
+                    self.disk_inflation_l = self.disk_inflation_l.max(priority);
+                    write_or_compact_done = true;
                 }
             }
             self.metrics.nvme_seconds += completion.elapsed.as_secs_f64();
@@ -5091,6 +5904,9 @@ impl Store {
                         self.release_arena(namespace, key);
                     } else {
                         node.row = true;
+                        // A second child may have published while truncate was in flight,
+                        // changing fallback_tokens for multiple descendant leaves.
+                        self.eviction.dirty = true;
                         self.delta(namespace, CatalogKind::Changed, key);
                     }
                     let _ = self
@@ -7151,15 +7967,15 @@ mod tests {
         let path = records.join(record::file_name(&key));
         let bytes = fs::read(&path).unwrap();
         let last_used = store.namespaces[&id].tree[&key].last_used;
-        store.reused(id, key);
+        store.touch_recency(id, key);
         assert!(store.jobs.is_empty());
         assert!(!store.namespaces[&id].tree[&key].pinned());
         assert_eq!(store.namespaces[&id].tree[&key].last_used, last_used);
         store.config.max_age = Duration::from_secs(7200);
         store.namespaces.get_mut(&id).unwrap().tree.max_age = store.config.max_age;
-        store.reused(id, key);
+        store.touch_recency(id, key);
         assert!(store.namespaces[&id].tree[&key].last_used > last_used);
-        store.reused(id, key);
+        store.touch_recency(id, key);
         assert!(store.jobs.is_empty());
         assert!(!store.namespaces[&id].tree[&key].pinned());
         assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -7279,6 +8095,10 @@ mod tests {
                 retry: now,
                 admitted: now,
                 bytes: 0,
+                reused: false,
+                arena_reused: false,
+                arena_clock_base_l: 0,
+                disk_clock_base_l: 0,
             },
         ));
 
@@ -7410,6 +8230,18 @@ mod tests {
         extent: Extent,
     ) {
         let header = crate::record::new_header(value, key, parent, [0; 16], tail).unwrap();
+        insert_memory_node_with_header(store, id, header, key, parent, tail, extent);
+    }
+
+    fn insert_memory_node_with_header(
+        store: &mut Store,
+        id: NamespaceId,
+        header: Header,
+        key: Key,
+        parent: Option<Key>,
+        tail: u32,
+        extent: Extent,
+    ) {
         let bytes = record_charge(&header, true);
         store.charged += bytes;
         store
@@ -7438,6 +8270,10 @@ mod tests {
                     retry: Instant::now(),
                     admitted: Instant::now(),
                     bytes,
+                    reused: false,
+                    arena_reused: false,
+                    arena_clock_base_l: 0,
+                    disk_clock_base_l: 0,
                 },
             )
             .unwrap();
@@ -8304,6 +9140,10 @@ mod tests {
                     retry: Instant::now(),
                     admitted: Instant::now(),
                     bytes: 0,
+                    reused: false,
+                    arena_reused: false,
+                    arena_clock_base_l: 0,
+                    disk_clock_base_l: 0,
                 },
             )
             .unwrap();
@@ -8333,6 +9173,10 @@ mod tests {
                 retry: Instant::now(),
                 admitted: Instant::now(),
                 bytes: 0,
+                reused: false,
+                arena_reused: false,
+                arena_clock_base_l: 0,
+                disk_clock_base_l: 0,
             };
             let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
             tree.insert(key, parent, [0; 16], 1, true, true, location)
@@ -9116,6 +9960,10 @@ mod tests {
                     retry: Instant::now(),
                     admitted: Instant::now(),
                     bytes,
+                    reused: false,
+                    arena_reused: false,
+                    arena_clock_base_l: 0,
+                    disk_clock_base_l: 0,
                 },
             )
             .unwrap();
@@ -9166,6 +10014,10 @@ mod tests {
                 retry: Instant::now(),
                 admitted: Instant::now(),
                 bytes,
+                reused: false,
+                arena_reused: false,
+                arena_clock_base_l: 0,
+                disk_clock_base_l: 0,
             };
             let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
             tree.insert(key, above, [0; 16], tail as usize, true, true, location)
@@ -9416,6 +10268,10 @@ mod tests {
                     retry: Instant::now(),
                     admitted: Instant::now(),
                     bytes,
+                    reused: false,
+                    arena_reused: false,
+                    arena_clock_base_l: 0,
+                    disk_clock_base_l: 0,
                 },
             )
             .unwrap();
@@ -9643,17 +10499,21 @@ mod tests {
                         retry: Instant::now(),
                         admitted: Instant::now(),
                         bytes,
+                        reused: false,
+                        arena_reused: false,
+                        arena_clock_base_l: 0,
+                        disk_clock_base_l: 0,
                     },
                 )
                 .unwrap();
         }
         let charged = store.charged;
-        assert!(!store.evict_memory(id, root_key));
+        assert!(!store.evict_memory_excluding(id, root_key, None, &[]));
         assert_eq!(store.charged, charged);
         assert!(store.namespaces[&id].tree.node(&root_key).is_some());
-        assert!(store.evict_memory(id, child_key));
+        assert!(store.evict_memory_excluding(id, child_key, None, &[]));
         assert!(store.namespaces[&id].tree.node(&child_key).is_none());
-        assert!(store.evict_memory(id, root_key));
+        assert!(store.evict_memory_excluding(id, root_key, None, &[]));
         assert_eq!(store.charged, 0);
         assert!(store.namespaces[&id].tree.node(&root_key).is_none());
         drop(store);
@@ -10301,7 +11161,7 @@ mod tests {
         node.location.durable = true;
         let used = store.memory.used();
 
-        assert!(store.memory_room_excluding(80 * 1024, true, &[]).is_none());
+        assert!(store.memory_room_excluding_in_namespace(80 * 1024, true, None, &[]).is_none());
         assert_eq!(store.memory.used(), used);
         assert!(store.namespaces[&id].tree[&key].location.memory.is_some());
 
@@ -10353,6 +11213,7 @@ mod tests {
         store.namespaces.get_mut(&id).unwrap().tree[&tip]
             .location
             .durable = true;
+        store.sync_eviction_node(id, tip);
         assert!(!store.make_room_evict(1));
         assert_eq!(store.metrics.compactions, 1);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -10453,6 +11314,7 @@ mod tests {
             location.disk = Some(Arc::new(DiskExtent::new(path)));
             location.durable = true;
         }
+        store.eviction.dirty = true;
     }
 
     #[test]
@@ -10478,9 +11340,23 @@ mod tests {
             digest: [digest; 16],
         };
         let charge = store.namespaces[&id].tree[&key(fork)].location.bytes;
-        // Room is made by evicting the two leaves, oldest first. Once the leaf with the
-        // row is gone, the fork's only remaining child has no row, so it keeps its row.
+        // Pin `page_only` so `with_row` is evicted first; once `with_row` is gone,
+        // `fork`'s durable row-child count drops from 1 to 0, so `fork` must NOT be
+        // compacted while `page_only` is its sole remaining child.
+        store.namespaces.get_mut(&id).unwrap().tree.pin(&key(page_only)).unwrap();
         store.config.nvme = 2 * charge;
+        assert!(!store.make_room_evict(0));
+        {
+            let tree = &store.namespaces[&id].tree;
+            assert!(tree.node(&key(with_row)).is_none());
+            assert!(tree.node(&key(page_only)).is_some());
+            assert!(
+                tree[&key(fork)].row,
+                "the parent of a page-only child lost its row"
+            );
+            assert_eq!(store.metrics.compactions, 0);
+        }
+        store.namespaces.get_mut(&id).unwrap().tree.unpin(&key(page_only)).unwrap();
         assert!(store.make_room_evict(0));
         let tree = &store.namespaces[&id].tree;
         assert!(tree.node(&key(with_row)).is_none() && tree.node(&key(page_only)).is_none());
@@ -10813,7 +11689,7 @@ mod tests {
                     .allocate(record_charge(&header, true) as usize)
                     .unwrap();
                 insert_memory_node(&mut store, id, &value, key, None, pages as u32, extent);
-                store.reused(id, key);
+                store.touch_recency(id, key);
                 entries.push((id, key));
             }
         }
@@ -10831,7 +11707,7 @@ mod tests {
             .writing = true;
         assert_eq!(store.oldest(|_, _| true), Some(entries[2]));
         let (id, key) = entries[2];
-        store.reused(id, key);
+        store.touch_recency(id, key);
         assert_eq!(store.oldest(|_, _| true), Some(entries[3]));
         assert_eq!(
             store.oldest(|_, node| node.key.consumed_tokens == 128),
@@ -10850,6 +11726,7 @@ mod tests {
         insert_chain(&mut store, id, &value, &[1, 2]);
         let namespace = store.namespaces.get_mut(&id).unwrap();
         namespace.tree.drop_row(&page_key(1));
+        store.eviction.dirty = true;
         store.refresh_durability(id, Some(page_key(1)));
         store.request_writeback(id, page_key(1));
         assert!(
@@ -11302,7 +12179,7 @@ mod tests {
             insert_memory_node(&mut store, id, &value, key, None, 1, extent);
         }
         store.refresh_durability(id, None);
-        assert!(store.memory_room_excluding(16 << 10, true, &[]).is_none());
+        assert!(store.memory_room_excluding_in_namespace(16 << 10, true, None, &[]).is_none());
         assert_eq!(
             store
                 .jobs
@@ -11318,10 +12195,10 @@ mod tests {
             store.namespaces.get_mut(&id).unwrap().tree.pin(&key).unwrap();
         }
         finish_jobs(&mut store);
-        assert!(store.memory_room_excluding(16 << 10, true, &[]).is_none());
+        assert!(store.memory_room_excluding_in_namespace(16 << 10, true, None, &[]).is_none());
         assert_eq!(store.jobs.len(), 4);
         finish_jobs(&mut store);
-        assert!(store.memory_room_excluding(16 << 10, true, &[]).is_some());
+        assert!(store.memory_room_excluding_in_namespace(16 << 10, true, None, &[]).is_some());
         drop(store);
         fs::remove_dir_all(base).unwrap();
         fs::remove_dir_all(shm).unwrap();
@@ -11378,6 +12255,7 @@ mod tests {
         insert_chain(&mut store, id, &value, &[1, 2]);
         let parent = page_key(1);
         store.namespaces.get_mut(&id).unwrap().tree.drop_row(&parent);
+        store.eviction.dirty = true;
         assert!(matches!(
             first_put_answer(&mut store, id, parent, None, Vec::new(), true),
             PutAnswer::Accept(_)
@@ -11584,32 +12462,20 @@ mod tests {
 
     impl Store {
         /// Test helper for single-extent allocation with buddy-coalescing eviction.
-        fn memory_room_excluding(
+        fn memory_room_excluding_in_namespace(
             &mut self,
             bytes: usize,
             require_durable: bool,
+            excluded_ns: Option<NamespaceId>,
             excluded: &[Key],
         ) -> Option<Extent> {
-            let needed = bytes.max(4096).checked_next_power_of_two()?;
-            if needed > self.memory.capacity() {
+            if bytes.max(4096).checked_next_power_of_two()? > self.memory.capacity() {
                 return None;
             }
-            if !self.memory.can_allocate(bytes) {
-                let plan = self.collect_arena_victims(require_durable, excluded);
-                let Some(chosen) = self
-                    .memory
-                    .plan_evictions(&[bytes], &plan.ranges, &plan.spans)
-                else {
-                    if require_durable {
-                        self.start_dirty_writebacks_excluding(excluded);
-                    }
-                    return None;
-                };
-                self.evict_planned_victims(&plan, &chosen, excluded);
-            }
+            self.make_arena_room(&[bytes], require_durable, excluded_ns, excluded)?;
             let extent = self.memory.allocate(bytes);
             if extent.is_none() && require_durable {
-                self.start_dirty_writebacks_excluding(excluded);
+                self.start_dirty_writebacks_excluding(excluded_ns, excluded);
             }
             extent
         }
@@ -11628,6 +12494,10 @@ mod tests {
             retry: Instant::now(),
             admitted: Instant::now(),
             bytes,
+            reused: false,
+            arena_reused: false,
+            arena_clock_base_l: 0,
+            disk_clock_base_l: 0,
         }
     }
 
@@ -11935,7 +12805,7 @@ mod tests {
             digest: [3; 16],
             ..page_key(1)
         };
-        let e3 = store.memory_room_excluding(extent, true, &[]).unwrap();
+        let e3 = store.memory_room_excluding_in_namespace(extent, true, None, &[]).unwrap();
         insert_memory_node(&mut store, id, &value, k3, None, 1, e3);
         store.refresh_durability(id, Some(k3));
         gate.arm();
@@ -12038,7 +12908,7 @@ mod tests {
 
         // Requesting a 2*extent buddy block while k1's buddy is still dirty cannot coalesce;
         // k1's clean copy must NOT be evicted in vain, while dirty writebacks are started.
-        assert!(store.memory_room_excluding(2 * extent, true, &[]).is_none());
+        assert!(store.memory_room_excluding_in_namespace(2 * extent, true, None, &[]).is_none());
         assert!(
             store.namespaces[&id].tree[&k1].location.memory.is_some(),
             "uncoalescable clean victim should remain warm in RAM"
@@ -12048,7 +12918,7 @@ mod tests {
         // Once buddies are durable and clean, the 2*extent allocation evicts only the coalescing
         // buddy pair and retains clean records outside that block.
         let big = store
-            .memory_room_excluding(2 * extent, true, &[])
+            .memory_room_excluding_in_namespace(2 * extent, true, None, &[])
             .expect("clean buddy pair should coalesce into 2*extent block");
         assert_eq!(big.capacity(), 2 * extent);
         let retained_clean = keys
@@ -12879,7 +13749,7 @@ mod tests {
             .tree
             .unpin(&k1)
             .unwrap();
-        assert_eq!(store.evictable_arena_bytes(&[]), 0);
+        assert_eq!(store.evictable_arena_bytes(), 0);
         assert_eq!(store.charge_total(), store.config.nvme);
 
         store
@@ -13932,8 +14802,7 @@ mod tests {
         assert!(!store.namespaces[&id].tree[&m].row, "M should be former-tip pruned");
 
         // Allocate a fresh 32 KiB root (7 pages + 1 row) that must evict the entire chain
-        // R -> M -> C. Evicting C cascades into page-only M (and R); evict_planned_victims
-        // must skip already-cascade-removed entries without panicking.
+        // R -> M -> C. Evicting C cascades into page-only M. Select R from the surviving tree.
         let fresh = Key {
             consumed_tokens: 448,
             digest: [0xEE; 16],
@@ -14012,7 +14881,7 @@ mod tests {
         commit_endpoint_put(&mut store, id, 1, k1, None, 1, 1);
         commit_endpoint_put(&mut store, id, 2, k2, None, 1, 1);
         assert!(!store.nvme_under_pressure());
-        assert!(store.collect_arena_victims(true, &[]).victims.is_empty());
+        assert!(store.collect_arena_victims(true, None, &[]).victims.is_empty());
         store.start_dirty_writebacks();
         finish_jobs(&mut store);
         assert!(store.namespaces[&id].tree[&k1].location.durable);
@@ -14028,32 +14897,16 @@ mod tests {
         commit_endpoint_put(&mut store, id, 3, k3, None, 1, 1);
         store.config.nvme = store.charge_total();
         assert!(store.nvme_under_pressure());
-        let plan = store.collect_arena_victims(true, &[]);
+        let plan = store.collect_arena_victims(true, None, &[]);
         assert_eq!(plan.victims.len(), 1);
         assert_eq!(plan.victims[0].key, k3);
         assert!(plan.victims[0].ephemeral);
 
         // 3. On NVMe eviction, unpromoted NVMe records evict ahead of promoted NVMe records.
-        let k1_accessed = store.namespaces[&id].tree[&k1].accessed();
-        store
-            .namespaces
-            .get_mut(&id)
-            .unwrap()
-            .tree
-            .node_mut(&k1)
-            .unwrap()
-            .location
-            .promoted = true;
-        store
-            .namespaces
-            .get_mut(&id)
-            .unwrap()
-            .unpromoted
-            .remove(&(k1_accessed, k1));
-        let attached = store.attached_namespaces();
-        let victim = store.oldest_for_eviction(&attached, |_, n| {
-            n.location.durable && n.children() == 0
-        });
+        // Keep k1 older than k2 so recency alone cannot satisfy this assertion.
+        store.namespaces.get_mut(&id).unwrap().tree[&k1].location.promoted = true;
+        store.sync_eviction_node(id, k1);
+        let victim = store.select_disk_leaf_victim().map(|(ns, key, _)| (ns, key));
         assert_eq!(victim, Some((id, k2)));
     }
 
@@ -14096,9 +14949,7 @@ mod tests {
         assert!(store.namespaces[&id].tree[&u].row);
 
         // Force make_room_evict to evict U first (unpromoted), then D (durable) under P.
-        // Without filtering row_parent on node.location.durable, evicting U decrements
-        // counts[(id, P)] from 1 to 0, and evicting D panics with u32 underflow (or wraps
-        // to u32::MAX in release).
+        // Only D contributes to P's durable row count. Removing U must leave it unchanged.
         let p_bytes = store.namespaces[&id].tree[&p].location.bytes;
         store.config.nvme = p_bytes;
         assert!(store.make_room_evict(0));
@@ -14147,6 +14998,2291 @@ mod tests {
         store.handle(StoreCommand::UnwatchCatalog { namespace: ns_id });
         assert!(!store.namespaces.contains_key(&ns_id));
         assert!(!ns_dir.exists());
+
+        drop(store);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&shm_dir);
+        let _ = fs::remove_file(&shm_lock);
+    }
+
+    fn insert_gdsf_memory_node(
+        store: &mut Store,
+        id: NamespaceId,
+        value: &Descriptor,
+        key: Key,
+        parent: Option<Key>,
+        tail: u32,
+        extent: Extent,
+    ) {
+        insert_memory_node(store, id, value, key, parent, tail, extent);
+        let arena_l = store.arena_inflation_l;
+        let disk_l = store.disk_inflation_l;
+        if let Some(node) = store.namespaces.get_mut(&id).and_then(|ns| ns.tree.node_mut(&key)) {
+            node.location.arena_clock_base_l = arena_l;
+            node.location.disk_clock_base_l = disk_l;
+        }
+        store.touch_recency(id, key);
+        if !store.eviction.dirty {
+            store.sync_eviction_node(id, key);
+            if let Some(p) = parent {
+                store.sync_eviction_node(id, p);
+            }
+            store.eviction.node_count = store.total_tree_nodes();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_gdsf_disk_only_node(
+        store: &mut Store,
+        id: NamespaceId,
+        value: &Descriptor,
+        key: Key,
+        parent: Option<Key>,
+        tail: u32,
+        base: &Path,
+        tag: &str,
+    ) {
+        let header = crate::record::new_header(value, key, parent, [0; 16], tail).unwrap().with_capture_role(CaptureRole::Endpoint);
+        let bytes = header.length(true);
+        let path = base.join(format!("gdsf-{tag}.ckpt"));
+        fs::create_dir_all(base).unwrap();
+        fs::write(&path, vec![0u8; bytes as usize]).unwrap();
+        let disk_l = store.disk_inflation_l;
+        store.charged += bytes;
+        store
+            .namespaces
+            .get_mut(&id)
+            .unwrap()
+            .tree
+            .insert(
+                key,
+                parent,
+                [0; 16],
+                tail as usize,
+                true,
+                true,
+                Location {
+                    header,
+                    memory: None,
+                    disk: Some(Arc::new(DiskExtent::new(path))),
+                    durable: false,
+                    promoted: true,
+                    invalidated: false,
+                    writing: false,
+                    job: None,
+                    retry: Instant::now(),
+                    admitted: Instant::now(),
+                    bytes,
+                    reused: false,
+                    arena_reused: false,
+                    arena_clock_base_l: store.arena_inflation_l,
+                    disk_clock_base_l: disk_l,
+                },
+            )
+            .unwrap();
+        if !store.eviction.dirty {
+            store.sync_eviction_node(id, key);
+            if let Some(p) = parent {
+                store.sync_eviction_node(id, p);
+            }
+            store.eviction.node_count = store.total_tree_nodes();
+        }
+        store.refresh_durability(id, Some(key));
+        store.touch_recency(id, key);
+    }
+
+    #[test]
+    fn gdsf_reuse_authenticity_duplicate_put_vs_genuine_get_and_ancestor_isolation() {
+        let (mut store, base, shm) = store_with_root("gdsf-reuse-auth", 256 << 10);
+        let value = descriptor();
+        let id = store.register_namespace(value.clone()).unwrap();
+        let parent_key = page_key(1);
+        let child_key = page_key(2);
+        let e1 = store.memory.allocate(16 << 10).unwrap();
+        let e2 = store.memory.allocate(16 << 10).unwrap();
+        insert_gdsf_memory_node(&mut store, id, &value, parent_key, None, 1, e1);
+        insert_gdsf_memory_node(&mut store, id, &value, child_key, Some(parent_key), 1, e2);
+
+        // Simulate clock advance before duplicate Put vs genuine Get.
+        store.arena_inflation_l = 500;
+        store.touch_recency(id, child_key);
+        let child = &store.namespaces[&id].tree[&child_key];
+        assert!(!child.location.reused, "duplicate/initial Put must not set reused");
+        assert_eq!(child.location.arena_clock_base_l, 0, "touch_recency must not refresh GDSF base");
+
+        // Genuine Get restore marks tip `reused` and `arena_reused` on the tip, while
+        // `record_arena_ancestor_hit` refreshes L1 RAM `arena_reused` and
+        // `arena_clock_base_l` on RAM-served ancestors WITHOUT leaking L2 disk `reused`
+        // or `disk_clock_base_l`.
+        store.disk_inflation_l = 700;
+        store.record_arena_ancestor_hit(id, parent_key);
+        store.record_restore_hit(id, child_key);
+        assert!(store.namespaces[&id].tree[&child_key].location.reused);
+        assert!(store.namespaces[&id].tree[&child_key].location.arena_reused);
+        assert_eq!(store.namespaces[&id].tree[&child_key].location.arena_clock_base_l, 500);
+        assert!(
+            !store.namespaces[&id].tree[&parent_key].location.reused,
+            "ancestors must not inherit L2 disk tip reuse"
+        );
+        assert!(
+            store.namespaces[&id].tree[&parent_key].location.arena_reused,
+            "RAM-served shared ancestor must gain L1 arena reuse protection"
+        );
+        assert_eq!(
+            store.namespaces[&id].tree[&parent_key].location.arena_clock_base_l,
+            500,
+            "RAM-served shared ancestor must refresh arena_clock_base_l"
+        );
+        assert_eq!(
+            store.namespaces[&id].tree[&parent_key].location.disk_clock_base_l,
+            0,
+            "RAM-served ancestor must not mutate disk_clock_base_l"
+        );
+
+        // Clean RAM demotion (`release_arena`) must preserve `reused` for durable disk retention.
+        let path = base.join("keep-reused.ckpt");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(&path, vec![0u8; 4096]).unwrap();
+        {
+            let node = store.namespaces.get_mut(&id).unwrap().tree.node_mut(&child_key).unwrap();
+            node.location.disk = Some(Arc::new(DiskExtent::new(path)));
+            node.location.durable = true;
+        }
+        store.release_arena(id, child_key);
+        assert!(store.namespaces[&id].tree[&child_key].location.memory.is_none());
+        assert!(store.namespaces[&id].tree[&child_key].location.reused);
+
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn gdsf_clock_isolation_and_compaction_first_clock_neutrality() {
+        let (mut store, base, shm) = store_with_root("gdsf-clock-iso", 128 << 10);
+        let value = descriptor();
+        let id = store.register_namespace(value.clone()).unwrap();
+
+        // Build a 3-node durable chain: k1 (root) -> k2 (Endpoint, row) -> k3 (leaf, row).
+        // Under NVMe pressure, Class 0 compaction of k2 must run BEFORE destructive eviction of k3
+        // and must leave BOTH arena_inflation_l and disk_inflation_l at 0.
+        let k1 = page_key(1);
+        let k2 = page_key(2);
+        let k3 = page_key(3);
+        insert_gdsf_disk_only_node(&mut store, id, &value, k1, None, 1, &base, "k1");
+        insert_gdsf_disk_only_node(&mut store, id, &value, k2, Some(k1), 1, &base, "k2");
+        insert_gdsf_disk_only_node(&mut store, id, &value, k3, Some(k2), 1, &base, "k3");
+
+        // Also add a separate durable leaf k_cold in another namespace with lower age than k2.
+        let mut v2 = descriptor();
+        v2.identity = [99; 32];
+        let id2 = store.register_namespace(v2.clone()).unwrap();
+        let k_cold = Key { consumed_tokens: 64, digest: [99; 16] };
+        insert_gdsf_disk_only_node(&mut store, id2, &v2, k_cold, None, 1, &base, "cold");
+        // Make k_cold older than k2 so pure LRU would have evicted k_cold instead of compacting k2.
+        store.namespaces.get_mut(&id2).unwrap().tree.access_at(&k_cold, 0);
+        store.eviction.dirty = true;
+
+        // Phase 1a (clock neutrality of compaction alone):
+        store.namespaces.get_mut(&id2).unwrap().tree.pin(&k_cold).unwrap();
+        store.namespaces.get_mut(&id).unwrap().tree.pin(&k3).unwrap();
+        store.config.nvme = store.charge_total();
+        let _ = store.make_room_evict(1);
+        assert!(!store.namespaces[&id].tree[&k2].row, "Class 0 compaction must compact k2");
+        assert_eq!(store.metrics.compactions, 1);
+        assert_eq!(store.disk_inflation_l, 0, "compaction must not advance disk_inflation_l");
+        assert_eq!(store.arena_inflation_l, 0, "compaction must not advance arena_inflation_l");
+
+        // Phase 1b (compaction precedence with older unpinned competing leaf k_cold):
+        // k_cold is strictly older (accessed=0), unpinned, and durable. Pure LRU would
+        // evict k_cold first; Class 0 compaction MUST select k4 first before evicting k_cold!
+        store.namespaces.get_mut(&id2).unwrap().tree.unpin(&k_cold).unwrap();
+        store.namespaces.get_mut(&id).unwrap().tree.unpin(&k3).unwrap();
+        finish_jobs(&mut store);
+        let k4 = page_key(4);
+        let k5 = page_key(5);
+        insert_gdsf_disk_only_node(&mut store, id, &value, k4, Some(k3), 1, &base, "k4");
+        insert_gdsf_disk_only_node(&mut store, id, &value, k5, Some(k4), 1, &base, "k5");
+        store.namespaces.get_mut(&id2).unwrap().tree.access_at(&k_cold, 0);
+        store.eviction.dirty = true;
+        store.record_restore_hit(id, k5);
+        store.config.nvme = store.charge_total();
+        assert!(store.make_room_evict(1));
+        assert!(
+            !store.namespaces[&id].tree[&k4].row,
+            "Class 0 compaction of k4 must run even with older unpinned k_cold eligible"
+        );
+        assert!(!store.namespaces[&id].tree[&k3].row, "Class 0 compaction of k3 must also run before leaf eviction");
+        assert_eq!(store.metrics.compactions, 3);
+        finish_jobs(&mut store);
+        assert!(!store.namespaces[&id2].tree.contains(&k_cold), "cold leaf evicted before hot reused k5");
+        assert!(store.namespaces[&id].tree.contains(&k5), "hot reused k5 preserved");
+        assert!(store.disk_inflation_l > 0, "committed disk leaf eviction must advance disk_inflation_l");
+        assert_eq!(store.arena_inflation_l, 0, "disk leaf eviction must never advance arena_inflation_l");
+
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn gdsf_cascade_reclaim_and_deepest_usable_fallback_pricing() {
+        let (mut store, shm) = store("gdsf-cascade");
+        let value = descriptor();
+        let id = store.register_namespace(value.clone()).unwrap();
+        let k1 = page_key(1);
+        let k2 = page_key(2);
+        let k3 = page_key(3);
+        let e1 = store.memory.allocate(16 << 10).unwrap();
+        let e2 = store.memory.allocate(16 << 10).unwrap();
+        let e3 = store.memory.allocate(16 << 10).unwrap();
+        let cap1 = e1.capacity() as u64;
+        let cap2 = e2.capacity() as u64;
+        let cap3 = e3.capacity() as u64;
+        insert_gdsf_memory_node(&mut store, id, &value, k1, None, 1, e1);
+        insert_gdsf_memory_node(&mut store, id, &value, k2, Some(k1), 1, e2);
+        insert_gdsf_memory_node(&mut store, id, &value, k3, Some(k2), 1, e3);
+
+        // Drop row on k2 so removing k3 cascades through k2 and stops at usable endpoint k1.
+        store.namespaces.get_mut(&id).unwrap().tree.drop_row(&k2);
+        store.eviction.dirty = true;
+        let plan = Store::eviction_plan(&store.namespaces[&id], k3, &[], EvictTier::RootlessArena)
+            .expect("leaf plan must exist");
+        assert_eq!(plan.reclaimed_bytes, cap2 + cap3, "cascade must sum physical buddy capacities of k3 + !row k2");
+        assert_eq!(plan.lost_tokens, k3.consumed_tokens - k1.consumed_tokens, "fallback must be deepest surviving usable endpoint k1");
+
+        // Excluding k2 stops the cascade at k2 and still uses k1 as deepest usable fallback!
+        let plan_excl =
+            Store::eviction_plan(&store.namespaces[&id], k3, &[k2], EvictTier::RootlessArena)
+                .expect("leaf plan with excluded !row parent must exist");
+        assert_eq!(plan_excl.reclaimed_bytes, cap3);
+        assert_eq!(plan_excl.lost_tokens, k3.consumed_tokens - k1.consumed_tokens);
+
+        // Dropping row on k1 too causes cascade all the way to root (fallback = 0 tokens).
+        store.namespaces.get_mut(&id).unwrap().tree.drop_row(&k1);
+        store.eviction.dirty = true;
+        let plan_full =
+            Store::eviction_plan(&store.namespaces[&id], k3, &[], EvictTier::RootlessArena)
+                .expect("full cascade plan must exist");
+        assert_eq!(plan_full.reclaimed_bytes, cap1 + cap2 + cap3);
+        assert_eq!(plan_full.lost_tokens, k3.consumed_tokens);
+
+        drop(store);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn gdsf_clean_arena_buddy_coalescing_preserves_hot_block_and_isolates_disk_clock() {
+        // 64 KiB arena -> four 16 KiB buddy blocks: [0..16K], [16K..32K], [32K..48K], [48K..64K].
+        let (mut store, base, shm) = store_with_root("gdsf-buddy", 64 << 10);
+        let value = descriptor();
+        let id = store.register_namespace(value.clone()).unwrap();
+        let mut keys = Vec::new();
+        for i in 1u8..=4 {
+            let k = Key { consumed_tokens: 64, digest: [i; 16] };
+            let ext = store.memory.allocate(16 << 10).unwrap();
+            let off = ext.offset();
+            insert_gdsf_memory_node(&mut store, id, &value, k, None, 1, ext);
+            let path = base.join(format!("buddy-{i}.ckpt"));
+            fs::create_dir_all(&base).unwrap();
+            fs::write(&path, vec![0u8; 8192]).unwrap();
+            let node = store.namespaces.get_mut(&id).unwrap().tree.node_mut(&k).unwrap();
+            node.location.disk = Some(Arc::new(DiskExtent::new(path)));
+            store.refresh_durability(id, Some(k));
+            keys.push((k, off));
+        }
+        // Group into buddy pair A ([0..32K]) and buddy pair B ([32K..64K]).
+        // Make pair A older (lower LRU accessed) BUT hot reused via Get; keep pair B one-shot cold.
+        let mut pair_a = Vec::new();
+        let mut pair_b = Vec::new();
+        for &(k, off) in &keys {
+            if off < (32 << 10) {
+                pair_a.push(k);
+            } else {
+                pair_b.push(k);
+            }
+        }
+        for &k in &pair_a {
+            store.record_restore_hit(id, k);
+            store.namespaces.get_mut(&id).unwrap().tree.access_at(&k, 1);
+        }
+        for &k in &pair_b {
+            store.namespaces.get_mut(&id).unwrap().tree.access_at(&k, 100);
+        }
+
+        // Request a 32 KiB buddy block: pure LRU would evict older pair A; GDSF MUST evict cold pair B!
+        let big = store
+            .memory_room_excluding_in_namespace(32 << 10, true, None, &[])
+            .expect("cold buddy pair B should coalesce into 32 KiB block");
+        assert_eq!(big.capacity(), 32 << 10);
+        for &k in &pair_a {
+            assert!(
+                store.namespaces[&id].tree[&k].location.memory.is_some(),
+                "hot reused buddy pair A must stay resident in L1 RAM"
+            );
+        }
+        for &k in &pair_b {
+            assert!(
+                store.namespaces[&id].tree[&k].location.memory.is_none(),
+                "cold one-shot buddy pair B must be demoted to disk"
+            );
+        }
+        assert!(store.arena_inflation_l > 0, "committed buddy demotion must advance arena_inflation_l");
+        assert_eq!(store.disk_inflation_l, 0, "L1 buddy demotion must NEVER advance disk_inflation_l");
+
+        drop(big);
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn gdsf_cross_namespace_tie_breaking_is_order_independent() {
+        let run = |reverse: bool| -> (NamespaceId, Key) {
+            let (mut store, shm) = store("gdsf-det");
+            let mut d1 = descriptor();
+            d1.identity = [1; 32];
+            let mut d2 = descriptor();
+            d2.identity = [2; 32];
+            let (id1, id2) = if reverse {
+                let b = store.register_namespace(d2.clone()).unwrap();
+                let a = store.register_namespace(d1.clone()).unwrap();
+                (a, b)
+            } else {
+                let a = store.register_namespace(d1.clone()).unwrap();
+                let b = store.register_namespace(d2.clone()).unwrap();
+                (a, b)
+            };
+            let k1 = Key { consumed_tokens: 64, digest: [10; 16] };
+            let k2 = Key { consumed_tokens: 64, digest: [10; 16] };
+            let e1 = store.memory.allocate(16 << 10).unwrap();
+            let e2 = store.memory.allocate(16 << 10).unwrap();
+            insert_gdsf_memory_node(&mut store, id1, &d1, k1, None, 1, e1);
+            insert_gdsf_memory_node(&mut store, id2, &d2, k2, None, 1, e2);
+            // Force identical accessed timestamps so tie-break must use deterministic NamespaceId.
+            store.namespaces.get_mut(&id1).unwrap().tree.access_at(&k1, 5);
+            store.namespaces.get_mut(&id2).unwrap().tree.access_at(&k2, 5);
+            store.eviction.dirty = true;
+            let (vid, vkey, _) = store.select_rootless_arena_victim(None, &[]).unwrap();
+            drop(store);
+            let _ = fs::remove_dir_all(shm);
+            (vid, vkey)
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn gdsf_multi_namespace_noisy_neighbor_and_rotating_working_set() {
+        // 256 KiB rootless RAM arena -> 16 slots of 16 KiB each.
+        let name = format!(
+            "selene-unit-{}-gdsf-noisy-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut cfg = Config::dram_only(std::env::temp_dir().join(format!("{name}.sock")), 256 << 10);
+        cfg.name = name;
+        cfg.staging = 8 << 20;
+        let mut store = Store::open(cfg).unwrap();
+        let shm = store.shm_directory();
+        let mut da = descriptor();
+        da.identity = [0xA; 32];
+        let mut db = descriptor();
+        db.identity = [0xB; 32];
+        let mut dc = descriptor();
+        dc.identity = [0xC; 32];
+        let id_a = store.register_namespace(da.clone()).unwrap();
+        let id_b = store.register_namespace(db.clone()).unwrap();
+        let id_c = store.register_namespace(dc.clone()).unwrap();
+
+        // Fill 8/16 slots (50%) with hot reused prefixes in Namespaces A and B.
+        let mut hot = Vec::new();
+        for i in 0u8..4 {
+            let ka = Key { consumed_tokens: 128, digest: [0xA0 + i; 16] };
+            let ea = store.memory_room_excluding_in_namespace(16 << 10, false, None, &[]).unwrap();
+            insert_gdsf_memory_node(&mut store, id_a, &da, ka, None, 2, ea);
+            store.record_restore_hit(id_a, ka);
+            hot.push((id_a, ka));
+
+            let kb = Key { consumed_tokens: 128, digest: [0xB0 + i; 16] };
+            let eb = store.memory_room_excluding_in_namespace(16 << 10, false, None, &[]).unwrap();
+            insert_gdsf_memory_node(&mut store, id_b, &db, kb, None, 2, eb);
+            store.record_restore_hit(id_b, kb);
+            hot.push((id_b, kb));
+        }
+
+        // Stream 24 one-shot scan entries (1.5x arena capacity!) from noisy-neighbor Namespace C.
+        // Under LRU, all 8 older hot entries would be 100% wiped out. Under GDSF, all 8 survive!
+        for i in 0u8..24 {
+            let kc = Key { consumed_tokens: 128, digest: [0xC0u8.wrapping_add(i); 16] };
+            let ec = store.memory_room_excluding_in_namespace(16 << 10, false, None, &[]).unwrap();
+            insert_gdsf_memory_node(&mut store, id_c, &dc, kc, None, 2, ec);
+        }
+        let survived = hot
+            .iter()
+            .filter(|&&(id, k)| store.namespaces[&id].tree.contains(&k))
+            .count();
+        assert_eq!(survived, 8, "all 8 hot reused prefixes must survive 1.5x one-shot scan");
+
+        // Phase change: rotating working set in Namespace B becomes the new hot set while old A goes cold.
+        // Monotonic arena_inflation_l aging must allow new hot entries to displace stale ones (no hoarding).
+        let mut phase2_hot = Vec::new();
+        for round in 0u8..6 {
+            for j in 0u8..8 {
+                let k_new = Key {
+                    consumed_tokens: 128,
+                    digest: [0xD0u8.wrapping_add(round * 8 + j); 16],
+                };
+                let ext = store.memory_room_excluding_in_namespace(16 << 10, false, None, &[]).unwrap();
+                insert_gdsf_memory_node(&mut store, id_b, &db, k_new, None, 2, ext);
+                store.record_restore_hit(id_b, k_new);
+                if round == 5 {
+                    phase2_hot.push((id_b, k_new));
+                }
+            }
+        }
+        let phase2_survived = phase2_hot
+            .iter()
+            .filter(|&&(id, k)| store.namespaces[&id].tree.contains(&k))
+            .count();
+        assert_eq!(phase2_survived, 8, "new rotating hot working set must achieve 100% retention");
+        let stale_a_survived = hot
+            .iter()
+            .filter(|&&(id, k)| id == id_a && store.namespaces[&id].tree.contains(&k))
+            .count();
+        assert!(
+            stale_a_survived < 4,
+            "monotonic aging must displace stale formerly-hot entries (still had {stale_a_survived}/4)"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    #[ignore = "CPU release workload benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_manager_gdsf_vs_lru_noisy_neighbor() {
+        use std::time::Instant;
+
+        // 3 namespaces sharing a 1 MiB L1 arena (32 buddy slots of 32 KiB each):
+        //   NS A: 8 interactive multi-turn coding prefixes (256 tok, reused)
+        //   NS B: 8 shared system-prompt prefixes (256 tok, reused)
+        //   NS C: one-shot batch scanner sweeping 0.5x, 1x, 2x, 4x arena capacity (128 tok each)
+        let slots = 32usize;
+        let extent_bytes = 32usize << 10;
+        let arena_bytes = slots * extent_bytes;
+
+        for &scan_mult_x2 in &[1usize, 2, 4, 8] {
+            let scan_count = (slots * scan_mult_x2) / 2;
+            let run_policy = |use_gdsf: bool| -> (usize, usize, f64) {
+                let name = format!(
+                    "selene-bench-{}-{}-{}-{}",
+                    if use_gdsf { "gdsf" } else { "lru" },
+                    scan_mult_x2,
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                );
+                let mut config = Config::dram_only(
+                    std::env::temp_dir().join(format!("{name}.sock")),
+                    arena_bytes,
+                );
+                config.name = name;
+                config.staging = 8 << 20;
+                let mut s = Store::open(config).unwrap();
+                let shm = s.shm_directory();
+
+                let mut da = descriptor();
+                da.identity = [0x11; 32];
+                let mut db = descriptor();
+                db.identity = [0x22; 32];
+                let mut dc = descriptor();
+                dc.identity = [0x33; 32];
+                let id_a = s.register_namespace(da.clone()).unwrap();
+                let id_b = s.register_namespace(db.clone()).unwrap();
+                let id_c = s.register_namespace(dc.clone()).unwrap();
+
+                let mut hot = Vec::new();
+                for i in 0u8..8 {
+                    let ka = Key { consumed_tokens: 256, digest: [0x10 + i; 16] };
+                    let ea = s.memory.allocate(extent_bytes).unwrap();
+                    insert_gdsf_memory_node(&mut s, id_a, &da, ka, None, 4, ea);
+                    if use_gdsf { s.record_restore_hit(id_a, ka); } else { s.touch_recency(id_a, ka); }
+                    hot.push((id_a, ka));
+
+                    let kb = Key { consumed_tokens: 256, digest: [0x20 + i; 16] };
+                    let eb = s.memory.allocate(extent_bytes).unwrap();
+                    insert_gdsf_memory_node(&mut s, id_b, &db, kb, None, 4, eb);
+                    if use_gdsf { s.record_restore_hit(id_b, kb); } else { s.touch_recency(id_b, kb); }
+                    hot.push((id_b, kb));
+                }
+
+                let t0 = Instant::now();
+                let mut evicts = 0usize;
+                for i in 0..scan_count {
+                    let mut digest = [0u8; 16];
+                    digest[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    digest[8] = 0xCC;
+                    let kc = Key { consumed_tokens: 128, digest };
+                    let ext = if use_gdsf {
+                        let before = s.metrics.evictions;
+                        let e = s.memory_room_excluding_in_namespace(extent_bytes, false, None, &[]).unwrap();
+                        evicts += (s.metrics.evictions - before) as usize;
+                        e
+                    } else {
+                        loop {
+                            if let Some(e) = s.memory.allocate(extent_bytes) {
+                                break e;
+                            }
+                            let (vid, vkey) = s
+                                .oldest(|_, node| Store::memory_evictable(node, false))
+                                .unwrap();
+                            assert!(s.evict_memory_excluding(vid, vkey, None, &[]));
+                            evicts += 1;
+                        }
+                    };
+                    insert_gdsf_memory_node(&mut s, id_c, &dc, kc, None, 2, ext);
+                    // Interleave 1 hot probe every 8 scan writes.
+                    if i % 8 == 7 {
+                        let (hid, hk) = hot[(i / 8) % hot.len()];
+                        if s.namespaces[&hid].tree.contains(&hk) {
+                            if use_gdsf {
+                                s.record_restore_hit(hid, hk);
+                            } else {
+                                s.touch_recency(hid, hk);
+                            }
+                        }
+                    }
+                }
+                let us_per_evict = if evicts > 0 {
+                    t0.elapsed().as_nanos() as f64 / (evicts as f64 * 1000.0)
+                } else {
+                    0.0
+                };
+                let survived = hot
+                    .iter()
+                    .filter(|&&(id, k)| s.namespaces[&id].tree.contains(&k))
+                    .count();
+                let avoided_tokens = survived * 256;
+                drop(s);
+                let _ = fs::remove_dir_all(shm);
+                (survived, avoided_tokens, us_per_evict)
+            };
+
+            let (lru_surv, lru_tok, lru_us) = run_policy(false);
+            let (gdsf_surv, gdsf_tok, gdsf_us) = run_policy(true);
+            println!(
+                "NOISY_NEIGHBOR_SCAN={:.1}x: LRU hot={lru_surv:2}/16 ({lru_tok:4} tok, {lru_us:.2} us/ev) | GDSF hot={gdsf_surv:2}/16 ({gdsf_tok:4} tok, {gdsf_us:.2} us/ev)",
+                scan_mult_x2 as f64 / 2.0
+            );
+        }
+    }
+
+    #[test]
+    fn gdsf_cross_namespace_exclusion_scopes_cascade_to_target_namespace() {
+        let (mut store, shm) = store("gdsf-ns-excl");
+        let mut da = descriptor();
+        da.identity = [0xAA; 32];
+        let mut db = descriptor();
+        db.identity = [0xBB; 32];
+        let id_a = store.register_namespace(da.clone()).unwrap();
+        let id_b = store.register_namespace(db.clone()).unwrap();
+
+        // Identical keys P -> Q in both Namespace A and Namespace B.
+        let kp = page_key(1);
+        let kq = page_key(2);
+        for (id, d) in [(id_a, &da), (id_b, &db)] {
+            let ep = store.memory.allocate(16 << 10).unwrap();
+            let eq = store.memory.allocate(16 << 10).unwrap();
+            insert_gdsf_memory_node(&mut store, id, d, kp, None, 1, ep);
+            insert_gdsf_memory_node(&mut store, id, d, kq, Some(kp), 1, eq);
+            store.namespaces.get_mut(&id).unwrap().tree.drop_row(&kp);
+            store.eviction.dirty = true;
+        }
+        // Protect P ONLY in Namespace A: Namespace B page-only P MUST still cascade with Q!
+        let (vid, vkey, _) = store.select_rootless_arena_victim(Some(id_a), &[kp, kq]).unwrap();
+        assert_eq!((vid, vkey), (id_b, kq));
+        let plan_b = Store::eviction_plan(&store.namespaces[&id_b], kq, &[], EvictTier::RootlessArena).unwrap();
+        assert_eq!(plan_b.reclaimed_bytes, 32 << 10, "Namespace B must cascade both Q and page-only P");
+        assert!(store.evict_memory_excluding(id_b, kq, Some(id_a), &[kp, kq]));
+        assert!(!store.namespaces[&id_b].tree.contains(&kq));
+        assert!(!store.namespaces[&id_b].tree.contains(&kp), "Namespace B page-only P must cascade even when A excludes P");
+        assert!(store.namespaces[&id_a].tree.contains(&kp), "Namespace A excluded P must remain intact");
+        assert!(store.namespaces[&id_a].tree.contains(&kq), "Namespace A excluded Q must remain intact");
+
+        drop(store);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn gdsf_page_only_orphan_leaf_is_priced_zero_and_evicted_before_usable_endpoint() {
+        let (mut store, shm) = store("gdsf-orphan-leaf");
+        let value = descriptor();
+        let id = store.register_namespace(value.clone()).unwrap();
+        let k_orphan = Key { consumed_tokens: 64, digest: [1; 16] };
+        let k_usable = Key { consumed_tokens: 64, digest: [2; 16] };
+        let e1 = store.memory.allocate(16 << 10).unwrap();
+        let e2 = store.memory.allocate(16 << 10).unwrap();
+        insert_gdsf_memory_node(&mut store, id, &value, k_orphan, None, 1, e1);
+        insert_gdsf_memory_node(&mut store, id, &value, k_usable, None, 1, e2);
+
+        // Even if k_orphan was newer and previously reused, once it loses its row (`!row`),
+        // it cannot serve any restore and MUST be priced 0 and evicted before k_usable
+        // without advancing `arena_inflation_l`.
+        store.arena_inflation_l = 123;
+        store.namespaces.get_mut(&id).unwrap().tree.node_mut(&k_orphan).unwrap().location.reused = true;
+        store.namespaces.get_mut(&id).unwrap().tree.node_mut(&k_orphan).unwrap().location.arena_clock_base_l = 999;
+        store.namespaces.get_mut(&id).unwrap().tree.drop_row(&k_orphan);
+        store.namespaces.get_mut(&id).unwrap().tree.access_at(&k_usable, 1);
+        store.namespaces.get_mut(&id).unwrap().tree.access_at(&k_orphan, 100);
+        store.eviction.dirty = true;
+
+        let (vid, vkey, prio) = store.select_rootless_arena_victim(None, &[]).unwrap();
+        assert_eq!((vid, vkey, prio), (id, k_orphan, 0));
+        assert!(store.evict_memory_excluding(vid, vkey, None, &[]));
+        store.arena_inflation_l = store.arena_inflation_l.max(prio);
+        assert_eq!(store.arena_inflation_l, 123, "evicting a page-only orphan leaf must not advance arena_inflation_l");
+        assert!(store.namespaces[&id].tree.contains(&k_usable));
+
+        // Clean durable page-only orphan leaf in RAM must also get priority 0 (clock-neutral).
+        let k_clean_orphan = Key { consumed_tokens: 64, digest: [3; 16] };
+        let e_clean = store.memory.allocate(16 << 10).unwrap();
+        insert_gdsf_memory_node(&mut store, id, &value, k_clean_orphan, None, 1, e_clean);
+        {
+            let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
+            tree.drop_row(&k_clean_orphan);
+            tree[&k_clean_orphan].location.durable = true;
+            tree[&k_clean_orphan].location.arena_clock_base_l = 999;
+        }
+        let clean = store.collect_arena_victims(true, None, &[]);
+        let orphan_entry = clean.victims
+            .iter()
+            .find(|v| v.namespace == id && v.key == k_clean_orphan)
+            .expect("clean page-only orphan must be eligible for arena demotion");
+        assert_eq!(orphan_entry.priority, 0, "clean page-only orphan leaf must have priority 0");
+
+        drop(store);
+        let _ = fs::remove_dir_all(shm);
+
+        // Disk page-only orphan leaf under a multi-child ROOT (which cannot compact)
+        // must also get priority 0 and never advance disk_inflation_l.
+        let (mut dstore, base, dir) = store_with_root("gdsf-disk-root-orphan", 128 * 1024);
+        let did = dstore.register_namespace(value.clone()).unwrap();
+        let (droot, drow, dorphan) = ((1, 1), (2, 2), (2, 3));
+        durable_records(
+            &mut dstore,
+            did,
+            &value,
+            &[(droot, None), (drow, Some(droot)), (dorphan, Some(droot))],
+            Some(dorphan),
+        );
+        let dkey = |(pages, digest): (u64, u8)| Key {
+            consumed_tokens: pages * 64,
+            digest: [digest; 16],
+        };
+        dstore.disk_inflation_l = 456;
+        dstore.namespaces.get_mut(&did).unwrap().tree[&dkey(dorphan)]
+            .location
+            .disk_clock_base_l = 456;
+        let (vid, vkey, vprio) = dstore.select_disk_leaf_victim().unwrap();
+        assert_eq!((vid, vkey, vprio), (did, dkey(dorphan), 0));
+        assert!(dstore.evict_accounted(vid, vkey) > 0);
+        dstore.disk_inflation_l = dstore.disk_inflation_l.max(vprio);
+        assert_eq!(
+            dstore.disk_inflation_l, 456,
+            "evicting a page-only orphan leaf under a root must not advance disk_inflation_l"
+        );
+        assert!(dstore.namespaces[&did].tree.contains(&dkey(drow)));
+
+        // Non-root durable Endpoint fork with TWO page-only leaf children (zero durable
+        // row-bearing children): removing either leaf cannot enable compaction, so both
+        // must get priority 0 and never advance disk_inflation_l.
+        let (f_ep, f_p1, f_p2) = ((3, 4), (4, 5), (4, 6));
+        durable_records(
+            &mut dstore,
+            did,
+            &value,
+            &[(f_ep, Some(drow)), (f_p1, Some(f_ep)), (f_p2, Some(f_ep))],
+            None,
+        );
+        {
+            let tree = &mut dstore.namespaces.get_mut(&did).unwrap().tree;
+            tree.drop_row(&dkey(f_p1));
+            tree.drop_row(&dkey(f_p2));
+            tree[&dkey(f_p1)].location.disk_clock_base_l = 456;
+            tree[&dkey(f_p2)].location.disk_clock_base_l = 456;
+        }
+        dstore.eviction.dirty = true;
+        let (v1_id, v1_key, v1_prio) = dstore.select_disk_leaf_victim().unwrap();
+        assert_eq!(v1_id, did);
+        assert!(v1_key == dkey(f_p1) || v1_key == dkey(f_p2));
+        assert_eq!(v1_prio, 0, "page-only leaf under non-compactable fork must have priority 0");
+        assert!(dstore.evict_accounted(v1_id, v1_key) > 0);
+        let (v2_id, v2_key, v2_prio) = dstore.select_disk_leaf_victim().unwrap();
+        assert_eq!(v2_id, did);
+        assert!(v2_key == dkey(f_p1) || v2_key == dkey(f_p2));
+        assert_ne!(v2_key, v1_key);
+        assert_eq!(v2_prio, 0, "second page-only leaf under non-compactable fork must have priority 0");
+        assert!(dstore.evict_accounted(v2_id, v2_key) > 0);
+        dstore.disk_inflation_l = dstore.disk_inflation_l.max(v1_prio).max(v2_prio);
+        assert_eq!(dstore.disk_inflation_l, 456);
+
+        drop(dstore);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gdsf_get_restore_credit_commits_only_on_completion_not_cancellation() {
+        let (mut store, shm) = store("gdsf-get-commit");
+        let value = descriptor();
+        store
+            .hello(1, std::process::id(), None, value.clone())
+            .unwrap();
+        let id = store.sessions[&1].namespace;
+        let k1 = page_key(1);
+        let k2 = page_key(2);
+        let h1 = crate::record::new_header(&value, k1, None, [0; 16], 1).unwrap();
+        let h2 = crate::record::new_header(&value, k2, Some(k1), [0; 16], 1).unwrap();
+        let mut e1 = store
+            .memory
+            .allocate(h1.length_with_row() as usize)
+            .unwrap();
+        let mut e2 = store
+            .memory
+            .allocate(h2.length_with_row() as usize)
+            .unwrap();
+        e1.bytes_mut()[..4096].copy_from_slice(&h1.encode().unwrap());
+        e2.bytes_mut()[..4096].copy_from_slice(&h2.encode().unwrap());
+        insert_gdsf_memory_node(&mut store, id, &value, k1, None, 1, e1);
+        insert_gdsf_memory_node(&mut store, id, &value, k2, Some(k1), 1, e2);
+
+        // 1. Start a Get on [k1, k2] and cancel it BEFORE completion -> reused MUST stay false!
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(32);
+        store.submit_get(
+            1,
+            1,
+            GetRequest {
+                namespace: id,
+                keys: vec![k1, k2],
+                skip_pages: 0,
+                expected_pages: 2,
+                row: true,
+            },
+            tx1,
+        );
+        store.dispatch();
+        store.pump();
+        while let Ok(ev) = rx1.try_recv() {
+            if let Ok(GetAnswer::Refused(refused)) = ev {
+                panic!("Get transfer 1 refused unexpectedly: {}", refused.detail);
+            }
+        }
+        assert!(
+            get_ref(&store.sessions, 1, 1).is_some(),
+            "Get transfer 1 must be active in-flight before cancellation"
+        );
+        assert!(
+            !store.namespaces[&id].tree[&k2].location.reused,
+            "in-flight Get must not prematurely grant reuse credit before completion"
+        );
+        store.cancel(1, 1);
+        store.pump();
+        assert!(
+            !store.namespaces[&id].tree[&k2].location.reused,
+            "cancelled Get must not grant reuse credit"
+        );
+        assert!(
+            !store.namespaces[&id].tree[&k1].location.arena_reused,
+            "cancelled Get must not grant L1 arena reuse to ancestor k1"
+        );
+        assert_eq!(store.metrics.gets_ok, 0);
+
+        // Advance arena clock so we also verify completed Get refreshes k1's arena_clock_base_l.
+        store.arena_inflation_l = 999;
+
+        // 2. Start a second Get on [k1, k2] and drive it to GetAnswer::Done -> tip k2 becomes
+        // reused (both L1+L2), while RAM-served ancestor k1 refreshes L1 arena_reused +
+        // arena_clock_base_l ONLY and keeps L2 tip reused = false!
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(32);
+        store.submit_get(
+            1,
+            2,
+            GetRequest {
+                namespace: id,
+                keys: vec![k1, k2],
+                skip_pages: 0,
+                expected_pages: 2,
+                row: true,
+            },
+            tx2,
+        );
+        store.dispatch();
+        let mut held_windows = Vec::new();
+        let mut saw_done = false;
+        for _ in 0..16 {
+            store.pump();
+            while let Ok(ev) = rx2.try_recv() {
+                match ev {
+                    Ok(GetAnswer::Ready(grant)) => held_windows.push(grant.hold),
+                    Ok(GetAnswer::Done) => saw_done = true,
+                    Ok(GetAnswer::Refused(refused)) => {
+                        panic!("Get transfer 2 refused unexpectedly: {}", refused.detail)
+                    }
+                    _ => {}
+                }
+            }
+            if saw_done {
+                break;
+            }
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            store.handle(StoreCommand::RequestWindow {
+                connection: 1,
+                transfer: 2,
+                reply,
+            });
+            let _ = answer.blocking_recv();
+        }
+        assert!(saw_done, "Get must reach GetAnswer::Done");
+        assert!(!held_windows.is_empty(), "expected granted RAM windows");
+        assert_eq!(store.metrics.gets_ok, 1);
+        assert!(
+            store.namespaces[&id].tree[&k2].location.reused,
+            "completed Get must commit demonstrated reuse on restored tip k2"
+        );
+        assert!(
+            store.namespaces[&id].tree[&k2].location.arena_reused,
+            "completed Get must mark RAM-served tip k2 arena_reused"
+        );
+        assert!(
+            !store.namespaces[&id].tree[&k1].location.reused,
+            "completed Get must not leak L2 tip reuse credit onto ancestor k1"
+        );
+        assert!(
+            store.namespaces[&id].tree[&k1].location.arena_reused,
+            "completed Get must refresh L1 arena_reused on RAM-served ancestor k1"
+        );
+        assert_eq!(
+            store.namespaces[&id].tree[&k1].location.arena_clock_base_l,
+            999,
+            "completed Get must refresh arena_clock_base_l on RAM-served ancestor k1"
+        );
+
+        drop(held_windows);
+        drop(store);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn gdsf_rooted_shared_l1_ancestor_survives_cold_oneshot_admissions_after_clock_advance() {
+        let (mut store, base, shm) = store_with_root("gdsf-l1-anc-survive", 512 << 10);
+        let value = descriptor();
+        let id = store.register_namespace(value.clone()).unwrap();
+        let k1 = page_key(1);
+        let k2 = page_key(2);
+        let h1 = crate::record::new_header(&value, k1, None, [0; 16], 1).unwrap();
+        let h2 = crate::record::new_header(&value, k2, Some(k1), [0; 16], 1).unwrap();
+        let mut e1 = store
+            .memory
+            .allocate(h1.length_with_row() as usize)
+            .unwrap();
+        let mut e2 = store
+            .memory
+            .allocate(h2.length_with_row() as usize)
+            .unwrap();
+        e1.bytes_mut()[..4096].copy_from_slice(&h1.encode().unwrap());
+        e2.bytes_mut()[..4096].copy_from_slice(&h2.encode().unwrap());
+        insert_gdsf_memory_node(&mut store, id, &value, k1, None, 1, e1);
+        insert_gdsf_memory_node(&mut store, id, &value, k2, Some(k1), 1, e2);
+
+        fs::create_dir_all(&base).unwrap();
+        for (k, tag) in [(k1, "k1"), (k2, "k2")] {
+            let p = base.join(format!("{tag}.ckpt"));
+            fs::write(&p, vec![0u8; 8192]).unwrap();
+            let node = store.namespaces.get_mut(&id).unwrap().tree.node_mut(&k).unwrap();
+            node.location.disk = Some(Arc::new(DiskExtent::new(p)));
+            node.location.durable = true;
+        }
+        store.eviction.dirty = true;
+
+        store.arena_inflation_l = 1u128 << GDSF_FIXED_SHIFT;
+        store.hello(1, std::process::id(), None, value.clone()).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        store.submit_get(
+            1,
+            1,
+            GetRequest {
+                namespace: id,
+                keys: vec![k1, k2],
+                skip_pages: 0,
+                expected_pages: 2,
+                row: true,
+            },
+            tx,
+        );
+        store.dispatch();
+        let mut held = Vec::new();
+        let mut done = false;
+        for _ in 0..16 {
+            store.pump();
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    Ok(GetAnswer::Ready(g)) => held.push(g.hold),
+                    Ok(GetAnswer::Done) => done = true,
+                    Ok(GetAnswer::Refused(r)) => panic!("refused: {}", r.detail),
+                    _ => {}
+                }
+            }
+            if done {
+                break;
+            }
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            store.handle(StoreCommand::RequestWindow {
+                connection: 1,
+                transfer: 1,
+                reply,
+            });
+            let _ = answer.blocking_recv();
+        }
+        assert!(done);
+        drop(held);
+
+        let k_cold = Key {
+            consumed_tokens: 64,
+            digest: [0xCC; 16],
+        };
+        let hc = crate::record::new_header(&value, k_cold, None, [0; 16], 1).unwrap();
+        let ec = store
+            .memory
+            .allocate(hc.length_with_row() as usize)
+            .unwrap();
+        insert_gdsf_memory_node(&mut store, id, &value, k_cold, None, 1, ec);
+        {
+            let p = base.join("cold.ckpt");
+            fs::write(&p, vec![0u8; 8192]).unwrap();
+            let node = store
+                .namespaces
+                .get_mut(&id)
+                .unwrap()
+                .tree
+                .node_mut(&k_cold)
+                .unwrap();
+            node.location.disk = Some(Arc::new(DiskExtent::new(p)));
+            node.location.durable = true;
+        }
+        store.eviction.dirty = true;
+
+        let victims = store.collect_arena_victims(true, None, &[]).victims;
+        let pos_cold = victims
+            .iter()
+            .position(|v| v.key == k_cold)
+            .expect("cold record must be eligible for clean demotion");
+        let pos_k1 = victims
+            .iter()
+            .position(|v| v.key == k1)
+            .expect("shared ancestor k1 must be eligible for clean demotion");
+        assert!(
+            pos_cold < pos_k1,
+            "cold one-shot (prio={}) must be demoted BEFORE hot shared L1 ancestor k1 (prio={})",
+            victims[pos_cold].priority,
+            victims[pos_k1].priority
+        );
+        assert!(
+            !store.namespaces[&id].tree[&k1].location.reused,
+            "L2 disk tip reuse must remain false on ancestor k1"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn gdsf_disk_orphan_leaf_under_compactable_fork_evicts_before_usable_sibling() {
+        let (mut store, base, dir) = store_with_root("gdsf-fork-orphan", 128 * 1024);
+        let value = descriptor();
+        let id = store.register_namespace(value.clone()).unwrap();
+        let (root, fork, usable, orphan) = ((1, 1), (2, 2), (3, 3), (3, 4));
+        durable_records(
+            &mut store,
+            id,
+            &value,
+            &[
+                (root, None),
+                (fork, Some(root)),
+                (usable, Some(fork)),
+                (orphan, Some(fork)),
+            ],
+            Some(orphan),
+        );
+        let key = |(pages, digest): (u64, u8)| Key {
+            consumed_tokens: pages * 64,
+            digest: [digest; 16],
+        };
+        store.disk_inflation_l = 777;
+        {
+            let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
+            tree.access_at(&key(usable), 1);
+            tree.access_at(&key(orphan), 999);
+            tree[&key(usable)].location.disk_clock_base_l = 0;
+            tree[&key(orphan)].location.disk_clock_base_l = 777;
+        }
+        store.eviction.dirty = true;
+
+        let (vid, vkey, prio) = store.select_disk_leaf_victim().unwrap();
+        assert_eq!(
+            (vid, vkey, prio),
+            (id, key(orphan), 0),
+            "!row orphan under compactable 2-child Endpoint fork must have priority 0 and evict before usable sibling"
+        );
+
+        let total = store.charge_total();
+        let orphan_bytes = store.namespaces[&id].tree[&key(orphan)].location.bytes;
+        store.config.nvme = total - orphan_bytes;
+        assert!(store.make_room_evict(0));
+        let tree = &store.namespaces[&id].tree;
+        assert!(tree.node(&key(orphan)).is_none(), "orphan must be evicted");
+        assert!(tree.node(&key(usable)).is_some(), "usable row sibling must survive");
+        assert_eq!(
+            store.disk_inflation_l, 777,
+            "evicting priority-0 !row orphan must not advance disk_inflation_l"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gdsf_make_room_evict_slack_fallback_prefers_cold_over_reused_interior() {
+        let (mut store, base, dir) = store_with_root("gdsf-slack-fallback", 256 * 1024);
+        let value = descriptor();
+        let id = store.register_namespace(value.clone()).unwrap();
+        let (hot_root, hot_leaf, cold_root, cold_leaf) = ((1, 1), (2, 2), (1, 3), (2, 4));
+        durable_records(
+            &mut store,
+            id,
+            &value,
+            &[
+                (hot_root, None),
+                (hot_leaf, Some(hot_root)),
+                (cold_root, None),
+                (cold_leaf, Some(cold_root)),
+            ],
+            None,
+        );
+        let key = |(pages, digest): (u64, u8)| Key {
+            consumed_tokens: pages * 64,
+            digest: [digest; 16],
+        };
+        for rkey in [key(hot_root), key(cold_root)] {
+            let big = store.memory.allocate(32 << 10).unwrap();
+            let big_cap = big.capacity() as u64;
+            let loc = &mut store.namespaces.get_mut(&id).unwrap().tree[&rkey].location;
+            store.charged = store.charged - loc.bytes + big_cap;
+            loc.memory = Some(Arc::new(RecordMemory::from_payload_extent(&loc.header, big, true)));
+            loc.bytes = big_cap;
+        }
+        {
+            let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
+            tree.pin(&key(hot_leaf)).unwrap();
+            tree.pin(&key(cold_leaf)).unwrap();
+            tree.access_at(&key(hot_root), 1);
+            tree.access_at(&key(cold_root), 100);
+            tree[&key(hot_root)].location.arena_reused = true;
+            let min_len = tree[&key(hot_root)].location.header.length(true);
+            assert!(tree[&key(hot_root)].location.bytes > min_len);
+            assert!(tree[&key(cold_root)].location.bytes > min_len);
+        }
+        store.eviction.dirty = true;
+
+        let slack = store.namespaces[&id].tree[&key(cold_root)].location.bytes
+            - store.namespaces[&id].tree[&key(cold_root)]
+                .location
+                .header
+                .length(true);
+        store.config.nvme = store.charge_total() - slack;
+        assert!(store.make_room_evict(0));
+        let tree = &store.namespaces[&id].tree;
+        assert!(
+            tree[&key(cold_root)].location.memory.is_none(),
+            "cold interior root must release its clean arena slack first"
+        );
+        assert!(
+            tree[&key(hot_root)].location.memory.is_some(),
+            "reused interior root must keep its L1 RAM copy despite being older in LRU"
+        );
+        assert!(
+            store.arena_inflation_l > 0,
+            "releasing clean arena slack must advance arena_inflation_l"
+        );
+        assert_eq!(
+            store.disk_inflation_l, 0,
+            "releasing clean arena slack must not contaminate disk_inflation_l"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gdsf_replace_dead_record_does_not_carry_reuse() {
+        // Exercises the real `submit_put` -> `publish_put` (`PublishTarget::Replace`) path
+        // for both (1) a live page-only reused record (must carry reuse) and (2) a dead
+        // invalidated record (must NOT carry `reused` or `arena_reused`).
+        let (mut store, shm) = store("gdsf-replace-dead");
+        let value = descriptor();
+        store
+            .hello(1, std::process::id(), None, value.clone())
+            .unwrap();
+        let id = store.sessions[&1].namespace;
+        let k_live = page_key(1);
+        let k_dead = Key {
+            consumed_tokens: 64,
+            digest: [0xDD; 16],
+        };
+        let e_live = store.memory.allocate(16 << 10).unwrap();
+        let e_dead = store.memory.allocate(16 << 10).unwrap();
+        insert_gdsf_memory_node(&mut store, id, &value, k_live, None, 1, e_live);
+        insert_gdsf_memory_node(&mut store, id, &value, k_dead, None, 1, e_dead);
+        {
+            let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
+            tree.drop_row(&k_live);
+            tree[&k_live].location.reused = true;
+            tree[&k_live].location.arena_reused = true;
+
+            tree.drop_row(&k_dead);
+            tree[&k_dead].location.reused = true;
+            tree[&k_dead].location.arena_reused = true;
+            tree[&k_dead].location.invalidated = true;
+        }
+        store.eviction.dirty = true;
+
+        // 1. Replace live page-only record -> carries both `reused` and `arena_reused`.
+        let (tx1, _rx1) = tokio::sync::mpsc::channel(8);
+        store.submit_put(
+            1,
+            1,
+            PutRequest {
+                ancestor_keys: Vec::new(),
+                namespace: id,
+                key: k_live,
+                published_parent: None,
+                bucket: [0; 16],
+                chain_pages: 1,
+                published_tail_pages: 1,
+                capture_role: CaptureRole::Legacy,
+                child_paths: 0,
+                descendant_row: false,
+                next_child: None,
+                row: true,
+                packed: None,
+            },
+            tx1,
+        );
+        store.dispatch();
+        assert!(put_of(&mut store).memory.is_some());
+        store.publish_put(1, 1, None);
+        assert!(
+            store.namespaces[&id].tree[&k_live].location.reused,
+            "live Replace must carry L2 tip reused"
+        );
+        assert!(
+            store.namespaces[&id].tree[&k_live].location.arena_reused,
+            "live Replace into RAM must carry L1 arena_reused"
+        );
+
+        // 2. Replace dead invalidated record -> MUST NOT carry `reused` or `arena_reused`.
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(8);
+        store.submit_put(
+            1,
+            2,
+            PutRequest {
+                ancestor_keys: Vec::new(),
+                namespace: id,
+                key: k_dead,
+                published_parent: None,
+                bucket: [0; 16],
+                chain_pages: 1,
+                published_tail_pages: 1,
+                capture_role: CaptureRole::Legacy,
+                child_paths: 0,
+                descendant_row: false,
+                next_child: None,
+                row: true,
+                packed: None,
+            },
+            tx2,
+        );
+        store.dispatch();
+        assert!(put_ref(&store.sessions, 1, 2).unwrap().memory.is_some());
+        store.publish_put(1, 2, None);
+        let replaced = &store.namespaces[&id].tree[&k_dead];
+        assert!(replaced.row, "replaced dead record must now carry a live row");
+        assert!(
+            !replaced.location.is_dead(),
+            "replaced dead record must no longer be dead"
+        );
+        assert!(
+            replaced.location.memory.is_some(),
+            "replaced dead record must be RAM-backed"
+        );
+        assert!(
+            !replaced.location.reused,
+            "dead invalidated record must not carry reused across Replace"
+        );
+        assert!(
+            !replaced.location.arena_reused,
+            "dead invalidated record must not carry arena_reused across Replace"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn gdsf_compaction_rollback_after_fork_preserves_exact_eviction_winner() {
+        // Drives a REAL failed `DiskJob::Truncate` completion through `store.disk_events()`
+        // after a second child forks under `k_mid` while the truncate is in flight.
+        // Without `self.eviction.dirty = true` in `disk_events`'s rollback branch,
+        // `k_leaf_b` retains its stale higher pre-rollback priority (`128 / bytes_1`) above
+        // `k_other` (`128 / bytes_2`), causing early exit to pick `k_other` instead of
+        // `k_leaf_b` (`64 / bytes_1`).
+        let (mut store, base, shm) = store_with_root("gdsf-compact-rollback", 2 << 20);
+        let value = descriptor();
+        let id = store.register_namespace(value.clone()).unwrap();
+
+        let k_root = Key { consumed_tokens: 64, digest: [1; 16] };
+        let k_mid = Key { consumed_tokens: 128, digest: [2; 16] };
+        let k_leaf_a = Key { consumed_tokens: 192, digest: [3; 16] };
+        let k_leaf_b = Key { consumed_tokens: 192, digest: [4; 16] };
+        let k_other = Key { consumed_tokens: 128, digest: [5; 16] };
+
+        insert_gdsf_disk_only_node(&mut store, id, &value, k_root, None, 1, &base, "r");
+        insert_gdsf_disk_only_node(&mut store, id, &value, k_mid, Some(k_root), 1, &base, "m");
+        insert_gdsf_disk_only_node(&mut store, id, &value, k_leaf_a, Some(k_mid), 1, &base, "la");
+        insert_gdsf_disk_only_node(&mut store, id, &value, k_other, None, 2, &base, "o");
+        store.ensure_eviction_index();
+
+        // Remove `k_mid`'s backing file so the real `DiskJob::Truncate` submitted by
+        // `make_room_evict` fails with ENOENT and triggers the production rollback handler.
+        let mid_path = store.namespaces[&id].tree[&k_mid]
+            .location
+            .disk
+            .as_ref()
+            .unwrap()
+            .path
+            .clone();
+        fs::remove_file(&mid_path).unwrap();
+
+        // Pin leaves so `make_room_evict` submits Class 0 compaction on `k_mid` and stops.
+        store.namespaces.get_mut(&id).unwrap().tree.pin(&k_leaf_a).unwrap();
+        store.namespaces.get_mut(&id).unwrap().tree.pin(&k_other).unwrap();
+        store.config.nvme = store.charge_total() - 1;
+        let _ = store.make_room_evict(0);
+        assert_eq!(store.metrics.compactions, 1);
+        assert!(!store.namespaces[&id].tree[&k_mid].row);
+        assert_eq!(store.jobs.len(), 1);
+
+        // While truncate is in flight, fork a second durable child `k_leaf_b` under `k_mid`.
+        // Because `k_mid` currently has `!row`, `k_leaf_b` is indexed at `lost_tokens = 128`.
+        insert_gdsf_disk_only_node(&mut store, id, &value, k_leaf_b, Some(k_mid), 1, &base, "lb");
+        assert!(!store.eviction.dirty);
+
+        // Drain the real failed truncate completion through `store.disk_events()`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !store.jobs.is_empty() {
+            assert!(Instant::now() < deadline);
+            store.disk_events();
+            std::thread::yield_now();
+        }
+        assert!(
+            store.namespaces[&id].tree[&k_mid].row,
+            "failed truncate must roll back k_mid.row = true"
+        );
+        // Keep `k_leaf_a` pinned and unpin `k_other` so the race is strictly between
+        // `k_leaf_b` (true post-rollback winner: 64 / bytes_1) and `k_other` (128 / bytes_2).
+        store.namespaces.get_mut(&id).unwrap().tree.unpin(&k_other).unwrap();
+
+        let indexed = store.select_disk_leaf_victim();
+        let mut ref_best: Option<(LeafOrder, NamespaceId, Key, u128)> = None;
+        for node in store.namespaces[&id].tree.nodes() {
+            if !node.location.durable || node.children() != 0 {
+                continue;
+            }
+            if let Some(plan) =
+                Store::eviction_plan(&store.namespaces[&id], node.key, &[], EvictTier::Disk)
+            {
+                let prio = if plan.page_only_leaf {
+                    0
+                } else {
+                    node.location.disk_clock_base_l.saturating_add(gdsf_density(
+                        plan.lost_tokens,
+                        plan.reclaimed_bytes,
+                        node.location.reused,
+                    ))
+                };
+                let order = LeafOrder {
+                    priority: prio,
+                    accessed: node.accessed(),
+                    consumed_tokens: node.key.consumed_tokens,
+                    namespace: id,
+                    digest: node.key.digest,
+                };
+                if ref_best.as_ref().is_none_or(|&(b, ..)| order < b) {
+                    ref_best = Some((order, id, node.key, prio));
+                }
+            }
+        }
+        let expected = ref_best.map(|(_, ns, k, p)| (ns, k, p));
+        assert_eq!(
+            indexed, expected,
+            "indexed victim must match full scan after real disk_events compaction rollback"
+        );
+        assert_eq!(
+            indexed.map(|(_, k, _)| k),
+            Some(k_leaf_b),
+            "post-rollback k_leaf_b (64 / bytes_1) must strictly beat k_other (128 / bytes_2)"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn gdsf_eviction_index_matches_full_scan_across_mutations() {
+        let ref_disk_compaction = |s: &Store| -> Option<(NamespaceId, Key)> {
+            let mut counts: HashMap<(NamespaceId, Key), u32> = HashMap::new();
+            for (&id, ns) in &s.namespaces {
+                for node in ns.tree.nodes() {
+                    if node.row
+                        && node.location.durable
+                        && let Some(p) = node.parent
+                    {
+                        *counts.entry((id, p)).or_default() += 1;
+                    }
+                }
+            }
+            let mut best: Option<(CompactionOrder, NamespaceId, Key)> = None;
+            for (&id, ns) in &s.namespaces {
+                for node in ns.tree.nodes() {
+                    if !Store::disk_compactable_base(node)
+                        || node.children() != 1
+                        || counts.get(&(id, node.key)).copied().unwrap_or(0) == 0
+                    {
+                        continue;
+                    }
+                    let order = CompactionOrder {
+                        accessed: node.accessed(),
+                        consumed_tokens: node.key.consumed_tokens,
+                        namespace: id,
+                        digest: node.key.digest,
+                    };
+                    if best.as_ref().is_none_or(|&(b, ..)| order < b) {
+                        best = Some((order, id, node.key));
+                    }
+                }
+            }
+            best.map(|(_, id, k)| (id, k))
+        };
+
+        let ref_disk_leaf = |s: &Store| -> Option<(NamespaceId, Key, u128)> {
+            let mut best: Option<(LeafOrder, NamespaceId, Key, u128)> = None;
+            for (&id, ns) in &s.namespaces {
+                for node in ns.tree.nodes() {
+                    if !node.location.durable || node.children() != 0 {
+                        continue;
+                    }
+                    let Some(plan) = Store::eviction_plan(ns, node.key, &[], EvictTier::Disk) else {
+                        continue;
+                    };
+                    let prio = if plan.page_only_leaf {
+                        0
+                    } else {
+                        node.location.disk_clock_base_l.saturating_add(gdsf_density(
+                            plan.lost_tokens,
+                            plan.reclaimed_bytes,
+                            node.location.reused,
+                        ))
+                    };
+                    let order = LeafOrder {
+                        priority: prio,
+                        accessed: node.accessed(),
+                        consumed_tokens: node.key.consumed_tokens,
+                        namespace: id,
+                        digest: node.key.digest,
+                    };
+                    if best.as_ref().is_none_or(|&(b, ..)| order < b) {
+                        best = Some((order, id, node.key, prio));
+                    }
+                }
+            }
+            best.map(|(_, id, k, p)| (id, k, p))
+        };
+
+        let (mut store, base, shm) = store_with_root("gdsf-idx-equiv", 4 << 20);
+        let mut da = descriptor();
+        da.identity = [0xA1; 32];
+        let mut db = descriptor();
+        db.identity = [0xB2; 32];
+        let id_a = store.register_namespace(da.clone()).unwrap();
+        let id_b = store.register_namespace(db.clone()).unwrap();
+        store.ensure_eviction_index();
+
+        for chain in 0u8..8 {
+            let (id, desc) = if chain % 2 == 0 { (id_a, &da) } else { (id_b, &db) };
+            let k1 = Key { consumed_tokens: 64, digest: [chain, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+            let k2 = Key { consumed_tokens: 128, digest: [chain, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+            let k3 = Key { consumed_tokens: 192, digest: [chain, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+            insert_gdsf_disk_only_node(&mut store, id, desc, k1, None, 1, &base, &format!("c{chain}-1"));
+            insert_gdsf_disk_only_node(&mut store, id, desc, k2, Some(k1), 1, &base, &format!("c{chain}-2"));
+            insert_gdsf_disk_only_node(&mut store, id, desc, k3, Some(k2), 1, &base, &format!("c{chain}-3"));
+            if chain % 3 == 0 {
+                store.record_restore_hit(id, k3);
+            }
+            assert!(!store.eviction.dirty);
+            assert_eq!(store.select_disk_compaction(), ref_disk_compaction(&store));
+            assert_eq!(store.select_disk_leaf_victim(), ref_disk_leaf(&store));
+        }
+
+        let p_mid = Key { consumed_tokens: 128, digest: [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+        let p_leaf = Key { consumed_tokens: 192, digest: [0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+        store.namespaces.get_mut(&id_a).unwrap().tree.pin(&p_leaf).unwrap();
+        store.namespaces.get_mut(&id_b).unwrap().tree.drop_row(&p_mid);
+        store.sync_eviction_node(id_b, p_mid);
+        store.sync_single_child_descendant_leaf(id_b, p_mid);
+        store.namespaces.get_mut(&id_b).unwrap().tree.pin(&p_mid).unwrap();
+        assert_eq!(store.select_disk_compaction(), ref_disk_compaction(&store));
+        assert_eq!(store.select_disk_leaf_victim(), ref_disk_leaf(&store));
+
+        store.namespaces.get_mut(&id_a).unwrap().tree.unpin(&p_leaf).unwrap();
+        store.namespaces.get_mut(&id_b).unwrap().tree.unpin(&p_mid).unwrap();
+        while let Some((vid, vkey, prio)) = store.select_disk_leaf_victim() {
+            assert_eq!(Some((vid, vkey, prio)), ref_disk_leaf(&store));
+            assert_eq!(store.select_disk_compaction(), ref_disk_compaction(&store));
+            let removed = store.evict_accounted(vid, vkey);
+            assert!(removed >= 1);
+            store.disk_inflation_l = store.disk_inflation_l.max(prio);
+            assert!(!store.eviction.dirty);
+            assert_eq!(store.select_disk_compaction(), ref_disk_compaction(&store));
+            assert_eq!(store.select_disk_leaf_victim(), ref_disk_leaf(&store));
+        }
+
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn gdsf_rootless_former_shared_ancestor_retains_arena_reused_multiplier() {
+        // SF1 regression: in a rootless manager (--root unset), a RAM-served shared
+        // ancestor whose child later evicts must retain its 4x `arena_reused` priority
+        // multiplier and survive cold one-shot admissions.
+        let (mut store, shm) = store("gdsf-rootless-anc-reuse");
+        let value = descriptor();
+        store
+            .hello(1, std::process::id(), None, value.clone())
+            .unwrap();
+        let id = store.sessions[&1].namespace;
+        let k1 = page_key(1);
+        let k2 = page_key(2);
+        let h1 = crate::record::new_header(&value, k1, None, [0; 16], 1).unwrap();
+        let h2 = crate::record::new_header(&value, k2, Some(k1), [0; 16], 1).unwrap();
+        let mut e1 = store
+            .memory
+            .allocate(h1.length_with_row() as usize)
+            .unwrap();
+        let mut e2 = store
+            .memory
+            .allocate(h2.length_with_row() as usize)
+            .unwrap();
+        e1.bytes_mut()[..4096].copy_from_slice(&h1.encode().unwrap());
+        e2.bytes_mut()[..4096].copy_from_slice(&h2.encode().unwrap());
+        insert_gdsf_memory_node(&mut store, id, &value, k1, None, 1, e1);
+        insert_gdsf_memory_node(&mut store, id, &value, k2, Some(k1), 1, e2);
+
+        // Complete a Get on `[k1, k2]` so k1 gains `arena_reused = true` (while `reused` stays false).
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        store.submit_get(
+            1,
+            1,
+            GetRequest {
+                namespace: id,
+                keys: vec![k1, k2],
+                skip_pages: 0,
+                expected_pages: 2,
+                row: true,
+            },
+            tx,
+        );
+        store.dispatch();
+        let mut held = Vec::new();
+        let mut done = false;
+        for _ in 0..16 {
+            store.pump();
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    Ok(GetAnswer::Ready(g)) => held.push(g.hold),
+                    Ok(GetAnswer::Done) => done = true,
+                    Ok(GetAnswer::Refused(r)) => panic!("refused: {}", r.detail),
+                    _ => {}
+                }
+            }
+            if done {
+                break;
+            }
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            store.handle(StoreCommand::RequestWindow {
+                connection: 1,
+                transfer: 1,
+                reply,
+            });
+            let _ = answer.blocking_recv();
+        }
+        assert!(done);
+        drop(held);
+        assert!(store.namespaces[&id].tree[&k1].location.arena_reused);
+        assert!(!store.namespaces[&id].tree[&k1].location.reused);
+
+        // Evict child k2 so k1 becomes a rootless leaf, then admit a brand-new cold leaf
+        // of identical size and tokens at the same arena clock.
+        assert_eq!(store.evict_accounted(id, k2), 1);
+        let k_cold = Key {
+            consumed_tokens: 64,
+            digest: [0xCC; 16],
+        };
+        let hc = crate::record::new_header(&value, k_cold, None, [0; 16], 1).unwrap();
+        let ec = store
+            .memory
+            .allocate(hc.length_with_row() as usize)
+            .unwrap();
+        insert_gdsf_memory_node(&mut store, id, &value, k_cold, None, 1, ec);
+
+        // Rootless victim selection MUST evict cold one-shot `k_cold` BEFORE `k1`
+        // (honoring k1's 4x `arena_reused` credit)!
+        let (vid, vkey, prio_cold) = store.select_rootless_arena_victim(None, &[]).unwrap();
+        assert_eq!(
+            (vid, vkey),
+            (id, k_cold),
+            "rootless L1 eviction must honor arena_reused on former shared ancestor k1"
+        );
+        assert!(store.evict_memory_excluding(vid, vkey, None, &[]));
+        let (_, vkey_next, prio_k1) = store.select_rootless_arena_victim(None, &[]).unwrap();
+        assert_eq!(vkey_next, k1);
+        assert!(
+            prio_k1 > prio_cold * 3,
+            "k1 must retain 4x arena_reused density ({prio_k1} vs cold {prio_cold})"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn gdsf_rootless_publish_put_maintains_eviction_node_count_without_rebuild() {
+        // B1 regression: in a rootless store (--root unset), `refresh_durability`
+        // returns early, so `publish_put` must increment `eviction.node_count` on
+        // `!replace` inserts itself to avoid triggering an O(N log N) rebuild on
+        // every rootless admission, while keeping `replace` updates exact.
+        let (mut store, shm) = store("gdsf-rootless-publish-node-count");
+        let value = descriptor();
+        store
+            .hello(1, std::process::id(), None, value.clone())
+            .unwrap();
+        let id = store.sessions[&1].namespace;
+        assert!(store.namespaces[&id].disk.is_none());
+
+        // Start from a clean, synchronized eviction index.
+        store.ensure_eviction_index();
+        assert!(!store.eviction.dirty);
+        assert_eq!(store.eviction.node_count, 0);
+
+        let submit_and_publish = |store: &mut Store,
+                                  transfer: u64,
+                                  key: Key,
+                                  parent: Option<Key>,
+                                  chain_pages: u32,
+                                  row: bool| {
+            let (events, mut answers) = tokio::sync::mpsc::channel(8);
+            store.submit_put(
+                1,
+                transfer,
+                PutRequest {
+                    ancestor_keys: parent.into_iter().collect(),
+                    namespace: id,
+                    key,
+                    published_parent: parent,
+                    bucket: [0; 16],
+                    chain_pages,
+                    published_tail_pages: 1,
+                    capture_role: CaptureRole::Legacy,
+                    child_paths: 0,
+                    descendant_row: false,
+                    next_child: None,
+                    row,
+                    packed: None,
+                },
+                events,
+            );
+            store.dispatch();
+            let (put, _) = put_mut(&mut store.sessions, 1, transfer).unwrap();
+            assert!(put.memory.is_some());
+            put.committed = true;
+            store.publish_put(1, transfer, None);
+            store.pump();
+            let mut stored = false;
+            while let Ok(ev) = answers.try_recv() {
+                if matches!(ev, Ok(PutAnswer::Stored { .. })) {
+                    stored = true;
+                }
+            }
+            assert!(stored, "expected PutAnswer::Stored after publish_put + pump");
+        };
+
+        // 1. Insert root k1 (`!replace`) in rootless mode.
+        let k1 = page_key(1);
+        submit_and_publish(&mut store, 1, k1, None, 1, true);
+        assert!(!store.eviction.dirty);
+        assert_eq!(
+            store.eviction.node_count, 1,
+            "rootless publish_put (!replace) must increment eviction.node_count"
+        );
+        assert_eq!(store.eviction.node_count, store.total_tree_nodes());
+        assert_eq!(
+            store.select_rootless_arena_victim(None, &[]).map(|(ns, k, _)| (ns, k)),
+            Some((id, k1))
+        );
+
+        // 2. Insert child k2 (`!replace`, page-only) under k1.
+        let k2 = page_key(2);
+        submit_and_publish(&mut store, 2, k2, Some(k1), 2, false);
+        assert!(!store.eviction.dirty);
+        assert_eq!(
+            store.eviction.node_count, 2,
+            "rootless child publish_put (!replace) must increment eviction.node_count"
+        );
+        assert_eq!(store.eviction.node_count, store.total_tree_nodes());
+        assert_eq!(
+            store.select_rootless_arena_victim(None, &[]).map(|(ns, k, _)| (ns, k)),
+            Some((id, k2)),
+            "leaf k2 must be selected without rebuilding the eviction index"
+        );
+
+        // 3. Upgrade k2 in place (`replace = true`, adding row) without double-counting.
+        submit_and_publish(&mut store, 3, k2, Some(k1), 2, true);
+        assert!(!store.eviction.dirty);
+        assert_eq!(
+            store.eviction.node_count, 2,
+            "rootless publish_put (replace) must not double-increment eviction.node_count"
+        );
+        assert_eq!(store.eviction.node_count, store.total_tree_nodes());
+
+        drop(store);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn gdsf_tla_invariant_scenario() {
+        // In-process Rust invariant scenario test exercising real `Store` transitions
+        // (`AdmitRam`, `DuplicatePut`, `CompleteWriteback`, `DemoteCleanBuddy` via
+        // `memory_room_excluding_in_namespace`, `RestoreHit` via `submit_get` -> `Done`,
+        // `CompactEndpoint` + `EvictDiskLeaf` + `EvictDiskCascade` via `make_room_evict`)
+        // and checking the Rust counterparts of `SeleneManagerGdsf.tla`'s safety invariants.
+        let extent_bytes = 32usize << 10;
+        let (mut store, base, shm) = store_with_root("gdsf-tla-conf", 4 * extent_bytes);
+        let mut da = descriptor();
+        da.identity = [0x11; 32];
+        let mut db = descriptor();
+        db.identity = [0x22; 32];
+        store.hello(1, std::process::id(), None, da.clone()).unwrap();
+        let id1 = store.sessions[&1].namespace;
+        let id2 = store.register_namespace(db.clone()).unwrap();
+
+        let mut restored_tip: HashSet<(NamespaceId, Key)> = HashSet::new();
+        let mut ram_served: HashSet<(NamespaceId, Key)> = HashSet::new();
+        let mut prev_arena_l = store.arena_inflation_l;
+        let mut prev_disk_l = store.disk_inflation_l;
+
+        let check_invariants = |s: &Store,
+                                action: &str,
+                                prev_a: u128,
+                                prev_d: u128,
+                                tip_hist: &HashSet<(NamespaceId, Key)>,
+                                ram_hist: &HashSet<(NamespaceId, Key)>| {
+            assert!(s.arena_inflation_l >= prev_a, "{action}: arena clock regressed");
+            assert!(s.disk_inflation_l >= prev_d, "{action}: disk clock regressed");
+            match action {
+                "DemoteCleanBuddy" => {
+                    assert_eq!(s.disk_inflation_l, prev_d, "{action}: disk clock contaminated");
+                }
+                "EvictDiskLeaf" | "EvictDiskCascade" => {
+                    assert_eq!(s.arena_inflation_l, prev_a, "{action}: arena clock contaminated");
+                }
+                _ => {
+                    assert_eq!(s.arena_inflation_l, prev_a, "{action}: arena clock moved");
+                    assert_eq!(s.disk_inflation_l, prev_d, "{action}: disk clock moved");
+                }
+            }
+            for (&ns_id, ns) in &s.namespaces {
+                for node in ns.tree.nodes() {
+                    if let Some(p) = node.parent {
+                        let pnode = ns.tree.node(&p).expect("PrefixClosure violated");
+                        if node.location.durable {
+                            assert!(pnode.location.durable, "{action}: DurabilityClosure violated");
+                        }
+                    }
+                    if node.location.reused {
+                        assert!(
+                            tip_hist.contains(&(ns_id, node.key)),
+                            "{action}: ReuseAuthenticity (tip) violated for {:?}",
+                            node.key
+                        );
+                    }
+                    if node.location.arena_reused {
+                        assert!(
+                            ram_hist.contains(&(ns_id, node.key))
+                                || tip_hist.contains(&(ns_id, node.key)),
+                            "{action}: ReuseAuthenticity (arena) violated for {:?}",
+                            node.key
+                        );
+                    }
+                }
+            }
+        };
+
+        // Edge 1: AdmitRam (fill all 4 buddy slots: ns1 k1 -> k2 -> k3, plus ns2 kc)
+        let k1 = page_key(1);
+        let k2 = page_key(2);
+        let k3 = page_key(3);
+        let kc = Key { consumed_tokens: 64, digest: [0x99; 16] };
+        for (id, desc, k, parent) in [
+            (id1, &da, k1, None),
+            (id1, &da, k2, Some(k1)),
+            (id1, &da, k3, Some(k2)),
+            (id2, &db, kc, None),
+        ] {
+            let h = crate::record::new_header(desc, k, parent, [0; 16], 1)
+                .unwrap()
+                .with_capture_role(CaptureRole::Endpoint);
+            let ext = store.memory.allocate(extent_bytes).unwrap();
+            let arena_l = store.arena_inflation_l;
+            let disk_l = store.disk_inflation_l;
+            insert_memory_node_with_header(&mut store, id, h, k, parent, 1, ext);
+            if let Some(node) = store.namespaces.get_mut(&id).and_then(|ns| ns.tree.node_mut(&k)) {
+                node.location.arena_clock_base_l = arena_l;
+                node.location.disk_clock_base_l = disk_l;
+            }
+            assert_eq!(store.namespaces[&id].tree[&k].location.arena_clock_base_l, prev_arena_l);
+            assert_eq!(store.namespaces[&id].tree[&k].location.disk_clock_base_l, prev_disk_l);
+            check_invariants(&store, "AdmitRam", prev_arena_l, prev_disk_l, &restored_tip, &ram_served);
+        }
+
+        // Edge 2: DuplicatePut (touch_recency) -> no reuse credit, no clock movement
+        store.touch_recency(id1, k3);
+        check_invariants(&store, "DuplicatePut", prev_arena_l, prev_disk_l, &restored_tip, &ram_served);
+
+        // Edge 3: CompleteWriteback (parents-first on real disk files)
+        fs::create_dir_all(&base).unwrap();
+        for (id, k, tag) in [(id1, k1, "t1"), (id1, k2, "t2"), (id1, k3, "t3"), (id2, kc, "tc")] {
+            let p = base.join(format!("conf-{tag}.ckpt"));
+            let len = store.namespaces[&id].tree[&k].location.header.length(true);
+            fs::write(&p, vec![0u8; len as usize]).unwrap();
+            let node = store.namespaces.get_mut(&id).unwrap().tree.node_mut(&k).unwrap();
+            node.location.disk = Some(Arc::new(DiskExtent::new(p)));
+            store.refresh_durability(id, Some(k));
+            assert_eq!(store.namespaces[&id].tree[&k].location.disk_clock_base_l, prev_disk_l);
+            check_invariants(&store, "CompleteWriteback", prev_arena_l, prev_disk_l, &restored_tip, &ram_served);
+        }
+
+        // Edge 4: Real DemoteCleanBuddy via `memory_room_excluding_in_namespace(true)`
+        // Pin k1/k2/k3 so buddy demotion releases kc and advances `arena_inflation_l` itself!
+        for k in [k1, k2, k3] {
+            store.namespaces.get_mut(&id1).unwrap().tree.pin(&k).unwrap();
+        }
+        let demoted_ext = store
+            .memory_room_excluding_in_namespace(extent_bytes, true, None, &[])
+            .expect("clean buddy demotion must reclaim kc");
+        drop(demoted_ext);
+        for k in [k1, k2, k3] {
+            store.namespaces.get_mut(&id1).unwrap().tree.unpin(&k).unwrap();
+        }
+        assert!(store.namespaces[&id2].tree[&kc].location.memory.is_none());
+        assert!(store.arena_inflation_l > prev_arena_l, "production buddy demotion must advance arena_inflation_l");
+        check_invariants(&store, "DemoteCleanBuddy", prev_arena_l, prev_disk_l, &restored_tip, &ram_served);
+        prev_arena_l = store.arena_inflation_l;
+
+        // Edge 5: Real RestoreHit via `submit_get` -> `GetAnswer::Done` on `[k1, k2, k3]`
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        store.submit_get(
+            1,
+            1,
+            GetRequest {
+                namespace: id1,
+                keys: vec![k1, k2, k3],
+                skip_pages: 0,
+                expected_pages: 3,
+                row: true,
+            },
+            tx,
+        );
+        store.dispatch();
+        let mut held = Vec::new();
+        let mut done = false;
+        for _ in 0..32 {
+            store.pump();
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    Ok(GetAnswer::Ready(g)) => held.push(g.hold),
+                    Ok(GetAnswer::Done) => done = true,
+                    Ok(GetAnswer::Refused(r)) => panic!("conformance Get refused: {}", r.detail),
+                    _ => {}
+                }
+            }
+            if done {
+                break;
+            }
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            store.handle(StoreCommand::RequestWindow {
+                connection: 1,
+                transfer: 1,
+                reply,
+            });
+            let _ = answer.blocking_recv();
+        }
+        assert!(done, "conformance Get must reach Done");
+        drop(held);
+        restored_tip.insert((id1, k3));
+        ram_served.insert((id1, k1));
+        ram_served.insert((id1, k2));
+        ram_served.insert((id1, k3));
+        assert!(store.namespaces[&id1].tree[&k3].location.reused);
+        assert!(store.namespaces[&id1].tree[&k3].location.arena_reused);
+        assert!(!store.namespaces[&id1].tree[&k1].location.reused);
+        assert!(!store.namespaces[&id1].tree[&k2].location.reused);
+        assert!(store.namespaces[&id1].tree[&k1].location.arena_reused);
+        assert!(store.namespaces[&id1].tree[&k2].location.arena_reused);
+        assert_eq!(store.namespaces[&id1].tree[&k1].location.arena_clock_base_l, prev_arena_l);
+        assert_eq!(store.namespaces[&id1].tree[&k2].location.arena_clock_base_l, prev_arena_l);
+        assert_eq!(store.namespaces[&id1].tree[&k3].location.arena_clock_base_l, prev_arena_l);
+        check_invariants(&store, "RestoreHit", prev_arena_l, prev_disk_l, &restored_tip, &ram_served);
+
+        // Edge 6: Real CompactEndpoint via `make_room_evict` -> queues Truncate on k2, clock-neutral!
+        store.namespaces.get_mut(&id2).unwrap().tree.pin(&kc).unwrap();
+        store.namespaces.get_mut(&id1).unwrap().tree.pin(&k3).unwrap();
+        let cap_before = store.charge_total();
+        store.config.nvme = cap_before - 1;
+        let _ = store.make_room_evict(0);
+        assert_eq!(store.metrics.compactions, 1, "production make_room_evict must trigger Class 0 compaction on k2");
+        assert!(!store.namespaces[&id1].tree[&k2].row);
+        check_invariants(&store, "CompactEndpoint", prev_arena_l, prev_disk_l, &restored_tip, &ram_served);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !store.jobs.is_empty() {
+            assert!(Instant::now() < deadline);
+            store.disk_events();
+            std::thread::yield_now();
+        }
+        store.namespaces.get_mut(&id2).unwrap().tree.unpin(&kc).unwrap();
+        store.namespaces.get_mut(&id1).unwrap().tree.unpin(&k3).unwrap();
+
+        // Edge 7: Real EvictDiskLeaf (kc) via `make_room_evict` -> advances disk_inflation_l ONLY
+        let kc_bytes = store.namespaces[&id2].tree[&kc].location.bytes;
+        store.config.nvme = store.charge_total() - kc_bytes;
+        assert!(store.make_room_evict(0));
+        assert!(store.namespaces[&id2].tree.node(&kc).is_none(), "cold kc must evict first");
+        assert!(store.disk_inflation_l > prev_disk_l, "production disk leaf eviction must advance disk_inflation_l");
+        check_invariants(&store, "EvictDiskLeaf", prev_arena_l, prev_disk_l, &restored_tip, &ram_served);
+        prev_disk_l = store.disk_inflation_l;
+
+        // Edge 8: Real EvictDiskCascade (k3 + compacted !row k2) via `make_room_evict`
+        let k1_bytes = store.namespaces[&id1].tree[&k1].location.bytes;
+        store.config.nvme = k1_bytes;
+        let ev_before = store.metrics.evictions;
+        assert!(store.make_room_evict(0));
+        assert_eq!(
+            store.metrics.evictions - ev_before,
+            2,
+            "production EvictDiskCascade must remove k3 and compacted !row k2 together"
+        );
+        assert!(store.namespaces[&id1].tree.node(&k3).is_none());
+        assert!(store.namespaces[&id1].tree.node(&k2).is_none());
+        assert!(store.namespaces[&id1].tree.node(&k1).is_some());
+        check_invariants(&store, "EvictDiskCascade", prev_arena_l, prev_disk_l, &restored_tip, &ram_served);
+
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    #[ignore = "CPU release workload benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_manager_gdsf_vs_lru_rooted_l1_shared_prefix() {
+        let extent_bytes = 32usize << 10;
+        let slots = 32usize;
+        let arena_bytes = slots * extent_bytes;
+
+        for &scan_mult_x2 in &[2usize, 4, 8] {
+            let scan_count = (slots * scan_mult_x2) / 2;
+            let run = |use_gdsf: bool| -> (usize, usize, u64) {
+                let name = format!(
+                    "selene-l1-root-{}-{}-{}",
+                    if use_gdsf { "gdsf" } else { "lru" },
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                );
+                let root_dir = std::env::temp_dir().join(&name);
+                fs::create_dir_all(&root_dir).unwrap();
+                let mut config = Config::new(
+                    root_dir.join("m.sock"),
+                    root_dir.clone(),
+                    arena_bytes,
+                    64 << 20,
+                );
+                config.name = name;
+                config.staging = 8 << 20;
+                let mut s = Store::open_with_direct_probe(config, |_, _| Ok(())).unwrap();
+                let shm = s.shm_directory();
+
+                let mut da = descriptor();
+                da.identity = [0x11; 32];
+                let mut dc = descriptor();
+                dc.identity = [0x33; 32];
+                let id_a = s.register_namespace(da.clone()).unwrap();
+                let id_c = s.register_namespace(dc.clone()).unwrap();
+
+                let mut chains = Vec::new();
+                for c in 0u8..4 {
+                    let k1 = Key { consumed_tokens: 128, digest: [c, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+                    let k2 = Key { consumed_tokens: 256, digest: [c, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+                    let k3 = Key { consumed_tokens: 384, digest: [c, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+                    for (k, p, tag) in [(k1, None, "1"), (k2, Some(k1), "2"), (k3, Some(k2), "3")] {
+                        let e = s.memory.allocate(extent_bytes).unwrap();
+                        insert_gdsf_memory_node(&mut s, id_a, &da, k, p, 2, e);
+                        let path = root_dir.join(format!("hot-{c}-{tag}.ckpt"));
+                        fs::write(&path, vec![0u8; 4096]).unwrap();
+                        let n = s.namespaces.get_mut(&id_a).unwrap().tree.node_mut(&k).unwrap();
+                        n.location.disk = Some(Arc::new(DiskExtent::new(path)));
+                        s.refresh_durability(id_a, Some(k));
+                    }
+                    if use_gdsf {
+                        s.record_arena_ancestor_hit(id_a, k1);
+                        s.record_arena_ancestor_hit(id_a, k2);
+                        s.record_restore_hit(id_a, k3);
+                    } else {
+                        s.touch_recency(id_a, k1);
+                        s.touch_recency(id_a, k2);
+                        s.touch_recency(id_a, k3);
+                    }
+                    chains.push((k1, k2, k3));
+                }
+
+                let mut l1_hits = 0usize;
+                let mut total_probes = 0usize;
+                for i in 0..scan_count {
+                    let mut digest = [0u8; 16];
+                    digest[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    digest[8] = 0xCC;
+                    let kc = Key { consumed_tokens: 128, digest };
+                    let ext = if use_gdsf {
+                        s.memory_room_excluding_in_namespace(extent_bytes, true, None, &[])
+                            .unwrap()
+                    } else {
+                        loop {
+                            if let Some(e) = s.memory.allocate(extent_bytes) {
+                                break e;
+                            }
+                            let (vid, vkey) = s
+                                .oldest(|_, n| Store::memory_evictable(n, true))
+                                .unwrap();
+                            s.release_arena(vid, vkey);
+                        }
+                    };
+                    insert_gdsf_memory_node(&mut s, id_c, &dc, kc, None, 2, ext);
+                    let path = root_dir.join(format!("cold-{i}.ckpt"));
+                    fs::write(&path, vec![0u8; 4096]).unwrap();
+                    let n = s.namespaces.get_mut(&id_c).unwrap().tree.node_mut(&kc).unwrap();
+                    n.location.disk = Some(Arc::new(DiskExtent::new(path)));
+                    s.refresh_durability(id_c, Some(kc));
+
+                    if i % 12 == 11 {
+                        let (k1, k2, k3) = chains[(i / 12) % chains.len()];
+                        total_probes += 3;
+                        for k in [k1, k2, k3] {
+                            if s.namespaces[&id_a].tree[&k].location.memory.is_some() {
+                                l1_hits += 1;
+                            }
+                        }
+                        if use_gdsf {
+                            if s.namespaces[&id_a].tree[&k1].location.memory.is_some() {
+                                s.record_arena_ancestor_hit(id_a, k1);
+                            }
+                            if s.namespaces[&id_a].tree[&k2].location.memory.is_some() {
+                                s.record_arena_ancestor_hit(id_a, k2);
+                            }
+                            s.record_restore_hit(id_a, k3);
+                        } else {
+                            s.touch_recency(id_a, k1);
+                            s.touch_recency(id_a, k2);
+                            s.touch_recency(id_a, k3);
+                        }
+                    }
+                }
+
+                let ancestors_ram = chains
+                    .iter()
+                    .flat_map(|&(k1, k2, _)| [k1, k2])
+                    .filter(|k| s.namespaces[&id_a].tree[k].location.memory.is_some())
+                    .count();
+                let avoided_reload_bytes = (l1_hits as u64) * (extent_bytes as u64);
+                drop(s);
+                let _ = fs::remove_dir_all(&root_dir);
+                let _ = fs::remove_dir_all(&shm);
+                (ancestors_ram, l1_hits * 100 / total_probes.max(1), avoided_reload_bytes)
+            };
+
+            let (lru_anc, lru_pct, lru_bytes) = run(false);
+            let (gdsf_anc, gdsf_pct, gdsf_bytes) = run(true);
+            println!(
+                "ROOTED_L1_SHARED_PREFIX_SCAN={:.1}x: LRU anc={lru_anc}/8 ram_hit={lru_pct:3}% avoided={}KiB | GDSF anc={gdsf_anc}/8 ram_hit={gdsf_pct:3}% avoided={}KiB",
+                scan_mult_x2 as f64 / 2.0,
+                lru_bytes >> 10,
+                gdsf_bytes >> 10,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release workload benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_manager_gdsf_vs_lru_l2_nvme_compaction_and_eviction() {
+        let run = |use_gdsf: bool, scan_count: usize| -> (usize, usize, u64) {
+            let (mut s, base, shm) = store_with_root("bench-l2-nvme", 64 << 20);
+            let mut da = descriptor();
+            da.identity = [0x11; 32];
+            let mut dc = descriptor();
+            dc.identity = [0x33; 32];
+            let id_a = s.register_namespace(da.clone()).unwrap();
+            let id_c = s.register_namespace(dc.clone()).unwrap();
+
+            let mut hot = Vec::new();
+            for i in 0u8..16 {
+                let k = Key { consumed_tokens: 256, digest: [0x10 + i; 16] };
+                insert_gdsf_disk_only_node(&mut s, id_a, &da, k, None, 4, &base, &format!("h{i}"));
+                if use_gdsf {
+                    s.record_restore_hit(id_a, k);
+                } else {
+                    s.touch_recency(id_a, k);
+                }
+                hot.push(k);
+            }
+            let one_rec = s.namespaces[&id_a].tree[&hot[0]].location.bytes;
+            s.config.nvme = one_rec * 32;
+
+            let mut evicts = 0u64;
+            for i in 0..scan_count {
+                let mut digest = [0u8; 16];
+                digest[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+                digest[8] = 0xCC;
+                let kc = Key { consumed_tokens: 128, digest };
+                let h = crate::record::new_header(&dc, kc, None, [0; 16], 2)
+                    .unwrap()
+                    .with_capture_role(CaptureRole::Endpoint);
+                let rec_bytes = h.length(true);
+                if use_gdsf {
+                    let before = s.metrics.evictions;
+                    assert!(s.make_room_evict(rec_bytes));
+                    evicts += s.metrics.evictions - before;
+                } else {
+                    while s.charge_total().saturating_add(rec_bytes) > s.config.nvme {
+                        let (vid, vkey) = s
+                            .oldest(|_, n| n.location.durable && n.children() == 0)
+                            .unwrap();
+                        evicts += s.evict_accounted(vid, vkey);
+                    }
+                }
+                insert_gdsf_disk_only_node(&mut s, id_c, &dc, kc, None, 2, &base, &format!("c{i}"));
+                if i % 8 == 7 {
+                    let hk = hot[(i / 8) % hot.len()];
+                    if s.namespaces[&id_a].tree.contains(&hk) {
+                        if use_gdsf {
+                            s.record_restore_hit(id_a, hk);
+                        } else {
+                            s.touch_recency(id_a, hk);
+                        }
+                    }
+                }
+            }
+
+            let survived = hot
+                .iter()
+                .filter(|k| s.namespaces[&id_a].tree.contains(k))
+                .count();
+            let avoided_tokens = survived * 256;
+            drop(s);
+            let _ = fs::remove_dir_all(&base);
+            let _ = fs::remove_dir_all(&shm);
+            (survived, avoided_tokens, evicts)
+        };
+
+        for &scan_count in &[32usize, 64, 128] {
+            let (lru_surv, lru_tok, lru_ev) = run(false, scan_count);
+            let (gdsf_surv, gdsf_tok, gdsf_ev) = run(true, scan_count);
+            println!(
+                "L2_NVME_SCAN={scan_count:3}: LRU hot={lru_surv:2}/16 ({lru_tok:4} tok, ev={lru_ev}) | GDSF hot={gdsf_surv:2}/16 ({gdsf_tok:4} tok, ev={gdsf_ev})"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release workload benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_manager_gdsf_large_pool_eviction_latency() {
+        use std::time::Instant;
+
+        let n_records = 50_000usize;
+        let (mut s, base, shm) = store_with_root("bench-50k", 256 << 10);
+        s.config.nvme = u64::MAX / 2;
+        let mut descs = Vec::new();
+        let mut ids = Vec::new();
+        for ns_idx in 0u8..3 {
+            let mut d = descriptor();
+            d.identity = [0x40 + ns_idx; 32];
+            let id = s.register_namespace(d.clone()).unwrap();
+            descs.push(d);
+            ids.push(id);
+        }
+        fs::create_dir_all(&base).unwrap();
+        let shared_path = base.join("dummy.ckpt");
+        fs::write(&shared_path, vec![0u8; 4096]).unwrap();
+        let sample_h = crate::record::new_header(
+            &descs[0],
+            Key { consumed_tokens: 128, digest: [1; 16] },
+            None,
+            [0; 16],
+            2,
+        )
+        .unwrap()
+        .with_capture_role(CaptureRole::Endpoint);
+        let rec_bytes = sample_h.length(true);
+
+        let make_node = |store: &mut Store, idx: usize| {
+            let ns_i = idx % 3;
+            let id = ids[ns_i];
+            let mut digest = [0u8; 16];
+            digest[0..8].copy_from_slice(&(idx as u64).to_le_bytes());
+            let k = Key { consumed_tokens: 128, digest };
+            let mut h = sample_h.clone();
+            h.key = k;
+            store.charged += rec_bytes;
+            store.clock += 1;
+            let clk = store.clock;
+            let disk_l = store.disk_inflation_l;
+            let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
+            tree.insert(
+                k,
+                None,
+                [0; 16],
+                2,
+                true,
+                true,
+                Location {
+                    header: h,
+                    memory: None,
+                    disk: Some(Arc::new(DiskExtent::new(shared_path.clone()))),
+                    durable: true,
+                    promoted: true,
+                    invalidated: false,
+                    writing: false,
+                    job: None,
+                    retry: Instant::now(),
+                    admitted: Instant::now(),
+                    bytes: rec_bytes,
+                    reused: idx.is_multiple_of(10),
+                    arena_reused: false,
+                    arena_clock_base_l: 0,
+                    disk_clock_base_l: disk_l,
+                },
+            )
+            .unwrap();
+            tree.access_at(&k, clk);
+            if !store.eviction.dirty {
+                store.sync_eviction_node(id, k);
+                store.eviction.node_count = store.total_tree_nodes();
+            }
+        };
+
+        for idx in 0..n_records {
+            make_node(&mut s, idx);
+        }
+        s.ensure_eviction_index();
+        s.config.nvme = s.charge_total();
+
+        let t_steady = Instant::now();
+        let steady_k = 2_000usize;
+        for step in 0..steady_k {
+            assert!(s.make_room_evict(rec_bytes));
+            make_node(&mut s, n_records + step);
+        }
+        let steady_us_per_ev = t_steady.elapsed().as_nanos() as f64 / (steady_k as f64 * 1000.0);
+
+        let burst_k = 1_000usize;
+        s.config.nvme = s.charge_total() - (burst_k as u64) * rec_bytes;
+        let t_burst = Instant::now();
+        assert!(s.make_room_evict(0));
+        let burst_elapsed = t_burst.elapsed();
+        let burst_us_per_ev = burst_elapsed.as_nanos() as f64 / (burst_k as f64 * 1000.0);
+
+        println!(
+            "LARGE_POOL_N={n_records}: steady_K1({steady_k} ops)={steady_us_per_ev:.2} us/ev | burst_K1000={:.2} ms total ({burst_us_per_ev:.2} us/ev)",
+            burst_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        drop(s);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&shm);
+    }
+
+    #[test]
+    fn gdsf_select_budget_leaf_evicts_detached_namespace_when_cleaned_session_remains_attached() {
+        let (mut store, base, shm_dir) = store_with_root("gdsf-detached-cleaned-session", 256 << 10);
+        let shm_lock = Path::new(crate::local::SHM_ROOT)
+            .join(format!("{}.lock", store.config().name));
+
+        // Session 1 attaches namespace A, then UnwatchCatalog removes empty namespace A
+        // while keeping the idle session recorded in `sessions` (upstream #1328 behavior).
+        let mut desc_a = descriptor();
+        desc_a.identity = [0xa1; 32];
+        let id_a = desc_a.namespace_id();
+        store.hello(1, 0, None, desc_a.clone()).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(store.catalog(desc_a, tx).unwrap().is_empty());
+        store.handle(StoreCommand::UnwatchCatalog { namespace: id_a });
+        assert!(!store.namespaces.contains_key(&id_a));
+
+        // Namespace B is attached (session 2) with a cold, lower-priority leaf.
+        let mut desc_b = descriptor();
+        desc_b.identity = [0xb2; 32];
+        let id_b = desc_b.namespace_id();
+        store.hello(2, 0, None, desc_b.clone()).unwrap();
+        let key_b = page_key(2);
+        insert_gdsf_disk_only_node(&mut store, id_b, &desc_b, key_b, None, 2, &base, "attached-b");
+
+        // Namespace C is detached (no session) with a reused, higher-priority leaf.
+        let mut desc_c = descriptor();
+        desc_c.identity = [0xc3; 32];
+        let id_c = store.register_namespace(desc_c.clone()).unwrap();
+        let key_c = page_key(1);
+        insert_gdsf_disk_only_node(&mut store, id_c, &desc_c, key_c, None, 1, &base, "detached-c");
+        store.record_restore_hit(id_c, key_c);
+
+        let attached = store.attached_namespaces();
+        assert_eq!(attached.len(), 2);
+        assert_eq!(store.namespaces.len(), 2);
+        assert!(attached.contains(&id_a));
+        assert!(attached.contains(&id_b));
+        assert!(!attached.contains(&id_c));
+
+        // Even though `attached.len() == store.namespaces.len()`, namespace C is detached
+        // and must be selected ahead of attached namespace B.
+        let victim = store.select_disk_leaf_victim().expect("detached leaf victim");
+        assert_eq!((victim.0, victim.1), (id_c, key_c));
 
         drop(store);
         let _ = fs::remove_dir_all(&base);
