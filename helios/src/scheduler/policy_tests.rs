@@ -13343,3 +13343,32 @@ fn unmeasured_prefill_graphs_do_not_penalize_measured_first_launches() {
     );
     assert!((c128.rate.score - expected_rate.score).abs() < 1e-12);
 }
+
+#[test]
+fn bulk_slot_cover_reuses_shared_tail_dp_across_candidate_capacities() {
+    let mut s = cold_engine(1, false);
+    s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+    for (cap, ns) in [(64, 120 * MS), (128, 200 * MS), (256, 360 * MS), (512, 680 * MS)] {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, ns);
+    }
+    let catalog = super::policy::PrefillCoverCatalog::build(&s, false).unwrap();
+    // Exercise both a long segment well above 3 * max_capacity (512 * 3 = 1536) and a boundary
+    // segment just above 3 * max_capacity where `start + work` lands inside `tail_dp`.
+    for segment in [1536 + 64, 4096 + 161] {
+        let exact_dp = catalog.solve_dp(0, segment, 0.0);
+        let mut cache = super::policy::PrefillCoverCache::default();
+        for work in [64, 128, 256, 512] {
+            let (best_ns, rest_ns, has_terminal) = cache
+                .cover_pair(&s, 0, false, 0, segment, false, work, false, 0.0)
+                .expect("bulk cover should resolve");
+            assert!(!has_terminal);
+            assert_eq!(best_ns, exact_dp[0][0], "best_ns mismatch for segment={segment}");
+            assert_eq!(
+                rest_ns,
+                exact_dp[work / super::policy::PREFILL_COVER_UNIT][0],
+                "rest_ns mismatch for segment={segment}, work={work}"
+            );
+        }
+        assert!(matches!(cache.slots[0], Some(super::policy::SlotCover::Bulk { .. })));
+    }
+}

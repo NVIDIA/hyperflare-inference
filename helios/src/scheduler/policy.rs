@@ -150,7 +150,7 @@ struct PrefillSlotPlan {
     fit: Option<Option<PrefillDiscoveryFit>>,
 }
 
-const PREFILL_COVER_UNIT: usize = 64;
+pub(super) const PREFILL_COVER_UNIT: usize = 64;
 
 #[derive(Clone, Copy)]
 struct PrefillCoverShape {
@@ -161,7 +161,7 @@ struct PrefillCoverShape {
     terminal: Option<cost::PrefillPredictor>,
 }
 
-struct PrefillCoverCatalog {
+pub(super) struct PrefillCoverCatalog {
     shapes: Vec<PrefillCoverShape>,
     has_terminal_catalog: bool,
     terminal_window: usize,
@@ -172,7 +172,7 @@ struct PrefillCoverCatalog {
 }
 
 impl PrefillCoverCatalog {
-    fn build(scheduler: &RequestScheduler, prompt_logprobs: bool) -> Option<Self> {
+    pub(super) fn build(scheduler: &RequestScheduler, prompt_logprobs: bool) -> Option<Self> {
         let (catalog, kind, has_terminal_catalog) = if prompt_logprobs {
             (&scheduler.scored_prefill_catalog, GraphKind::ScoredPrefill, false)
         } else {
@@ -249,7 +249,7 @@ impl PrefillCoverCatalog {
         })
     }
 
-    fn solve_dp(&self, start: usize, end: usize, age_price: f64) -> Vec<[u64; 2]> {
+    pub(super) fn solve_dp(&self, start: usize, end: usize, age_price: f64) -> Vec<[u64; 2]> {
         let rem = end.saturating_sub(start);
         let units = rem.div_ceil(PREFILL_COVER_UNIT);
         let mut dp = vec![[u64::MAX; 2]; units + 1];
@@ -320,17 +320,16 @@ impl PrefillCoverCatalog {
         dp
     }
 
-    fn bulk_cover_ns(
+    fn bulk_cover_with_tail_ns(
         &self,
         mut pos: usize,
-        end: usize,
+        tail_start: usize,
+        tail_dp: &[[u64; 2]],
         mut cur_deferred: bool,
-        age_price: f64,
     ) -> Option<u64> {
         let mut total = 0u64;
-        let tail_limit = 2 * self.largest_units;
         let mut steps = 0usize;
-        while end.saturating_sub(pos).div_ceil(PREFILL_COVER_UNIT) > tail_limit {
+        while pos < tail_start {
             let mut best: Option<(usize, usize, u64, bool)> = None;
             for shape in &self.shapes {
                 if self.has_terminal_catalog && cur_deferred && !shape.in_terminal {
@@ -355,8 +354,8 @@ impl PrefillCoverCatalog {
             }
             let (best_cap, best_units, best_ns, best_next_deferred) = best?;
             if self.all_constant && best_next_deferred == cur_deferred {
-                let rem_units = (end - pos).div_ceil(PREFILL_COVER_UNIT);
-                let repeats = (rem_units - tail_limit).div_ceil(best_units);
+                let rem_units = (tail_start - pos) / PREFILL_COVER_UNIT;
+                let repeats = rem_units.div_ceil(best_units);
                 total = total.saturating_add(best_ns.saturating_mul(repeats as u64));
                 pos += repeats * best_cap;
                 break;
@@ -369,22 +368,29 @@ impl PrefillCoverCatalog {
                 return None;
             }
         }
-        let dp = self.solve_dp(pos, end, age_price);
-        let tail = dp[0][usize::from(self.has_terminal_catalog && cur_deferred)];
+        let tail_idx = (pos - tail_start) / PREFILL_COVER_UNIT;
+        let tail = tail_dp.get(tail_idx).copied().unwrap_or([0, 0])
+            [usize::from(self.has_terminal_catalog && cur_deferred)];
         (tail != u64::MAX).then_some(total.saturating_add(tail))
     }
 }
 
-enum SlotCover {
+pub(super) enum SlotCover {
     Unavailable,
-    Exact { dp: Vec<[u64; 2]> },
-    Bulk { best_total: u64 },
+    Exact {
+        dp: Vec<[u64; 2]>,
+    },
+    Bulk {
+        best_total: u64,
+        tail_start: usize,
+        tail_dp: Vec<[u64; 2]>,
+    },
 }
 
-struct PrefillCoverCache {
+pub(super) struct PrefillCoverCache {
     ordinary: Option<Option<PrefillCoverCatalog>>,
     scored: Option<Option<PrefillCoverCatalog>>,
-    slots: [Option<SlotCover>; REQUEST_LANES],
+    pub(super) slots: [Option<SlotCover>; REQUEST_LANES],
 }
 
 impl Default for PrefillCoverCache {
@@ -399,7 +405,7 @@ impl Default for PrefillCoverCache {
 
 impl PrefillCoverCache {
     #[allow(clippy::too_many_arguments)]
-    fn cover_pair(
+    pub(super) fn cover_pair(
         &mut self,
         scheduler: &RequestScheduler,
         slot: usize,
@@ -433,8 +439,16 @@ impl PrefillCoverCache {
                     SlotCover::Exact { dp }
                 }
             } else {
-                match slot_entry.bulk_cover_ns(start, end, start_deferred, age_price) {
-                    Some(best_total) => SlotCover::Bulk { best_total },
+                let tail_start =
+                    start + (units - 3 * slot_entry.largest_units) * PREFILL_COVER_UNIT;
+                let tail_dp = slot_entry.solve_dp(tail_start, end, age_price);
+                match slot_entry.bulk_cover_with_tail_ns(start, tail_start, &tail_dp, start_deferred)
+                {
+                    Some(best_total) => SlotCover::Bulk {
+                        best_total,
+                        tail_start,
+                        tail_dp,
+                    },
                     None => SlotCover::Unavailable,
                 }
             };
@@ -447,9 +461,17 @@ impl PrefillCoverCache {
                 let rest_ns = dp[work / PREFILL_COVER_UNIT][next_def_idx];
                 (rest_ns != u64::MAX).then_some((best_ns, rest_ns, has_terminal_catalog))
             }
-            SlotCover::Bulk { best_total } => {
-                let rest_ns =
-                    slot_entry.bulk_cover_ns(start + work, end, next_deferred, age_price)?;
+            SlotCover::Bulk {
+                best_total,
+                tail_start,
+                tail_dp,
+            } => {
+                let rest_ns = slot_entry.bulk_cover_with_tail_ns(
+                    start + work,
+                    *tail_start,
+                    tail_dp,
+                    next_deferred,
+                )?;
                 Some((*best_total, rest_ns, has_terminal_catalog))
             }
         }
@@ -569,19 +591,7 @@ impl RequestScheduler {
             {
                 let long = long();
                 let needed = long.iter().sum::<usize>().min(larger.packed_token_capacity);
-                if smaller.packed_token_capacity >= needed {
-                    return true;
-                }
-                if left.iter().zip(right).any(|(a, b)| *a > b) {
-                    return false;
-                }
-                let short = short();
-                if smaller.packed_token_capacity != larger.packed_token_capacity
-                    && short.iter().sum::<usize>() > smaller.packed_token_capacity
-                {
-                    return false;
-                }
-                return short == long;
+                return smaller.packed_token_capacity >= needed;
             }
             if left.iter().zip(right).any(|(a, b)| *a > b) {
                 return false;
@@ -620,9 +630,10 @@ impl RequestScheduler {
     }
 
     pub(super) fn prune_padding(&self, candidates: &mut [Candidate]) -> usize {
-        // Only candidates with the same kind, cohort, and prefill row can dominate one
-        // another. Domination does not depend on candidate order, and each candidate's
-        // round lengths are estimated at most once.
+        // In the general pass, only candidates with the same kind, cohort, and prefill row can
+        // dominate one another; the second pass adds an explicit cross-cohort exception for
+        // GPU-allocated ragged speculative shapes. Domination does not depend on candidate order,
+        // and each candidate's round lengths are estimated at most once.
         let dominated = {
             let candidates = &*candidates;
             let group = |index: &usize| {

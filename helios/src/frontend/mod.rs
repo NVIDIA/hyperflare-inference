@@ -1095,6 +1095,9 @@ pub struct Frontend {
     prompt_encoder: PromptEncoder,
     image_placeholder_token_id: Option<u32>,
     tokenizer: Tokenizer,
+    /// Half-width in bytes of the longest added-vocabulary token, used to size split-boundary
+    /// verification windows without rescanning the added vocabulary on each request.
+    straddle_half: usize,
     /// The tokenizer without its added vocabulary, for text that must not spell controls.
     ordinary_tokenizer: Tokenizer,
     /// The added tokens that request text may not spell: the special tokens, the ones the chat
@@ -1456,6 +1459,7 @@ impl Frontend {
             .map(|(&id, _)| id)
             .chain(image_placeholder_token_id)
             .collect();
+        let straddle_half = tokenizer_straddle_half(&tokenizer);
         let frontend = Self {
             prompt_encoder,
             image_placeholder_token_id,
@@ -1464,6 +1468,7 @@ impl Frontend {
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
             tokenizer,
+            straddle_half,
             ordinary_tokenizer,
             controls,
             spelled_image_placeholder: None,
@@ -1971,13 +1976,12 @@ impl Frontend {
             if !prefix::ordinary_prefix_matches(ordinary, prev_ordinary, cut.byte_end) {
                 continue;
             }
-            let straddle_half = tokenizer_straddle_half(&self.tokenizer);
             let Some((last_id, last_span)) = verify_split_boundary_detail(
                 &self.tokenizer,
                 text,
                 cut.byte_end,
                 0,
-                straddle_half,
+                self.straddle_half,
             ) else {
                 continue;
             };
@@ -2773,6 +2777,7 @@ mod tests {
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
             tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+            straddle_half: 0,
             template,
             template_source: source,
             bos_token_id: None,
@@ -2876,6 +2881,7 @@ mod tests {
                 spelled_image_placeholder: None,
                 template_encoding: TemplateEncoding::Text,
                 tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+                straddle_half: 0,
                 template,
                 template_source: source,
                 bos_token_id: None,
@@ -2941,6 +2947,7 @@ mod tests {
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
             tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+            straddle_half: 0,
             template,
             template_source: source.to_owned(),
             defaults: Map::new(),

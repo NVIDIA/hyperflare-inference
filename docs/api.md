@@ -125,7 +125,9 @@ body-read timeout (`helios/src/server/http.rs`). OpenAI/Responses errors use
 `{"error": {"type", "message", "param": null, "code"}}`; Messages uses
 `{"type": "error", "error": {"type", "message"}}`. Submitted requests return
 `x-request-id`. Status codes: `400` `invalid_request_error` (typed
-`error.code`: `context_length_exceeded`, `unsupported_feature`,
+`error.code`: `context_length_exceeded`—including when `max_tokens` or
+`max_completion_tokens` is omitted or `null` and zero context remains, while
+explicit `max_tokens: 0` keeps the output-limit range error—`unsupported_feature`,
 `invalid_grammar`, `invalid_image`), `401` `authentication_error`, `408`
 `REQUEST_TIMEOUT` (60 s body-read timeout), `413` `request_too_large`, `415`
 unsupported `Content-Encoding` (or compressed System One multipart), `429`
