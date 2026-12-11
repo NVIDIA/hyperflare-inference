@@ -546,7 +546,24 @@ pub struct AcquisitionPlan<'a> {
     retained_available: BTreeSet<PayloadId>,
     progress: Option<progress::AcquisitionProgress>,
     pins: Option<PlanPins>,
-    adopt_companions: bool,
+    adopt_companions: CompanionAdoption,
+}
+
+enum CompanionAdoption {
+    Copy,
+    All,
+    OwnedFiles(HashSet<(u64, u64)>),
+}
+
+impl CompanionAdoption {
+    fn allows(&self, slice: &Slice) -> bool {
+        match self {
+            Self::Copy => false,
+            Self::All => true,
+            Self::OwnedFiles(files) => super::container::file_identity(slice.file())
+                .is_some_and(|identity| files.contains(&identity)),
+        }
+    }
 }
 
 impl AcquisitionPlan<'_> {
@@ -558,7 +575,24 @@ impl AcquisitionPlan<'_> {
     /// objects. Non-canonical wrappers and cross-filesystem sources fall back
     /// to copying automatically.
     pub fn adopt_companions(mut self) -> Self {
-        self.adopt_companions = true;
+        self.adopt_companions = CompanionAdoption::All;
+        self
+    }
+
+    /// Adopt only companions backed by these completed, synced files. The caller
+    /// owns the files and keeps them immutable for the lifetime of the plan.
+    pub fn adopt_companions_from(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.adopt_companions = CompanionAdoption::OwnedFiles(
+            files
+                .into_iter()
+                .filter_map(|path| {
+                    if !fs::symlink_metadata(&path).ok()?.is_file() {
+                        return None;
+                    }
+                    super::container::file_identity(&File::open(path).ok()?)
+                })
+                .collect(),
+        );
         self
     }
 
@@ -1197,7 +1231,7 @@ impl Root {
             retained_available,
             progress,
             pins,
-            adopt_companions: false,
+            adopt_companions: CompanionAdoption::Copy,
         })
     }
 
@@ -1409,11 +1443,12 @@ impl Root {
                         .payloads(&catalog, group.iter().map(|entry| entry.id.as_slice()))?;
                     for entry in group {
                         let slice = payloads.get(&entry.id)?.clone();
+                        let adopt = !entry.embedded && adopt_companions.allows(&slice);
                         let object = self.install_remote_slice(
                             entry.identity,
                             slice,
                             &entry.file,
-                            adopt_companions && !entry.embedded,
+                            adopt,
                             progress.as_ref(),
                         )?;
                         if let Some(companion) = &entry.companion {
@@ -1431,6 +1466,7 @@ impl Root {
                 let catalog_ref = &catalog;
                 let groups_ref = &groups;
                 let progress_ref = &progress;
+                let adoption = &adopt_companions;
                 std::thread::scope(|scope| {
                     for _ in 0..worker_count {
                         let next = &next;
@@ -1470,11 +1506,12 @@ impl Root {
                                         return Ok(());
                                     }
                                     let slice = payloads.get(&entry.id)?.clone();
+                                    let adopt = !entry.embedded && adoption.allows(&slice);
                                     let object = self.install_remote_slice(
                                         entry.identity,
                                         slice,
                                         &entry.file,
-                                        adopt_companions && !entry.embedded,
+                                        adopt,
                                         progress_ref.as_ref(),
                                     )?;
                                     if let Some(companion) = &entry.companion {
@@ -2237,8 +2274,14 @@ impl Root {
         }
         let cached = self.cached_slice(declared, slice.len());
         if !matches!(cached, Ok(None)) {
-            let _ = fs::remove_file(&staged);
+            remove_file(&staged).map_err(failure)?;
             return cached;
+        }
+        // A shared download directory can permit hardlinks while denying
+        // permission to seal the source file.
+        if make_immutable(&staged).is_err() {
+            remove_file(&staged).map_err(failure)?;
+            return Ok(None);
         }
         self.publish_payload(&transaction, &staged, declared, slice.len()).map(Some)
     }
@@ -3635,7 +3678,7 @@ impl Root {
             })
         })();
         if result.is_err() {
-            let _ = fs::remove_file(staged);
+            let _ = remove_file(staged);
         }
         result
     }
@@ -4842,17 +4885,7 @@ fn inode(path: &Path) -> Option<(u64, u64)> {
 /// treating published objects as unreachable. Untested on Windows in this build.
 #[cfg(windows)]
 fn inode(path: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let file = File::open(path).ok()?;
-    let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut information) } == 0 {
-        return None;
-    }
-    let index = u64::from(information.nFileIndexHigh) << 32 | u64::from(information.nFileIndexLow);
-    Some((u64::from(information.dwVolumeSerialNumber), index))
+    super::container::file_identity(&File::open(path).ok()?)
 }
 
 /// Publication parent: an empty parent means the current directory.
@@ -4900,7 +4933,7 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Remove one link to a file that may already be sealed read-only.
 #[cfg(not(windows))]
-fn remove_file(path: &Path) -> io::Result<()> {
+pub fn remove_file(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
@@ -4911,7 +4944,7 @@ fn remove_file(path: &Path) -> io::Result<()> {
 /// to the same object. A POSIX-semantics disposition that ignores the attribute
 /// removes only this link.
 #[cfg(windows)]
-fn remove_file(path: &Path) -> io::Result<()> {
+pub fn remove_file(path: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -4920,6 +4953,9 @@ fn remove_file(path: &Path) -> io::Result<()> {
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         FileDispositionInfoEx, SetFileInformationByHandle,
     };
+    if !fs::symlink_metadata(path)?.permissions().readonly() {
+        return fs::remove_file(path);
+    }
     let file = OpenOptions::new()
         .access_mode(DELETE)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -6131,9 +6167,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn adopt_companion_links_canonical_wrappers_and_declines_others() {
-        use std::os::unix::fs::MetadataExt;
         let temporary = Temporary::new();
         let root = temporary.root();
         let bytes: Vec<u8> = (0..2 * 1024 * 1024 + 77).map(|i| (i % 241) as u8).collect();
@@ -6181,11 +6216,8 @@ mod tests {
         let object = adopt(id, &received).unwrap().unwrap();
         assert_eq!(object.id(), id);
         assert_eq!(object.length(), bytes.len() as u64);
-        assert_eq!(
-            fs::metadata(object.path()).unwrap().ino(),
-            fs::metadata(&received).unwrap().ino()
-        );
-        fs::remove_file(&received).unwrap();
+        assert_eq!(inode(object.path()).unwrap(), inode(&received).unwrap());
+        remove_file(&received).unwrap();
         let mut copy = vec![0; bytes.len()];
         object.slice().read_at(0, &mut copy).unwrap();
         assert_eq!(copy, bytes);
@@ -6196,6 +6228,14 @@ mod tests {
         let again = adopt(id, &again_path).unwrap().unwrap();
         assert_eq!(again.path(), object.path());
         assert!(staging_is_empty());
+
+        let other_cache = Temporary::new();
+        let framed_slice = Container::open(&framed).unwrap().tensor(COMPANION_TENSOR).unwrap();
+        let copied = other_cache
+            .root()
+            .install_remote_slice(id, framed_slice, "test", true, None)
+            .unwrap();
+        assert_ne!(inode(copied.path()).unwrap(), inode(&framed).unwrap());
     }
 
     #[test]

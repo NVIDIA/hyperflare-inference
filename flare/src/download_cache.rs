@@ -26,7 +26,7 @@ use std::{
 
 use serde::Serialize;
 
-use flare_helios::core::cache::is_legacy_hub_transport;
+use flare_helios::core::cache::{is_legacy_hub_transport, remove_file};
 
 const VERSION: &[u8] = b"flare-hub-transport 1\n";
 const LEGACY_PREFIX: &str = ".flare-hub-staging-";
@@ -213,6 +213,7 @@ pub struct Consumed {
     pub deferred: bool,
     pub snapshot_files: usize,
     pub complete_files: usize,
+    /// Apparent size of blobs whose last link was removed.
     pub complete_bytes: u64,
 }
 
@@ -272,6 +273,25 @@ fn valid_scope(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Complete blobs eligible for adoption while the transport lease is held.
+pub(crate) fn complete_blobs(root: &Path, scope: &str) -> io::Result<Vec<PathBuf>> {
+    let directory = root.join("blobs").join(scope);
+    let entries = match fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => fs::read_dir(directory)?,
+        Ok(_) => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(valid_key) && entry.file_type()?.is_file() {
+            files.push(entry.path());
+        }
+    }
+    Ok(files)
 }
 
 fn scopes(root: &Path) -> Result<Vec<(String, PathBuf)>, Failure> {
@@ -511,9 +531,8 @@ pub fn reclaim(parent: &Path, model_root: &Path) -> Result<Reclaimed, Failure> {
 /// the exclusive lease so it cannot race an active acquisition. When another
 /// acquisition holds the lease, the commit is recorded as installed and the
 /// next successful cleanup processes it together with its own commit. Only
-/// recorded commits' snapshot entries and complete blobs whose last hardlink
-/// they held are removed, so failed partials, other commits, quarantined bytes,
-/// unknown files, and lock inodes remain.
+/// recorded commits' snapshot entries and their complete blobs with no
+/// remaining snapshot reference are removed. Installed links stay valid.
 pub fn reclaim_installed(
     root: &Path,
     scope: &str,
@@ -607,56 +626,59 @@ fn reclaim_installed_commit(
         .join(folder)
         .join("snapshots")
         .join(commit);
-    if !snapshots.is_dir() {
-        return Ok(());
+    match fs::symlink_metadata(&snapshots) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
     }
     let mut installed = HashSet::new();
     snapshot_inodes(&snapshots, &mut installed)?;
     consumed.snapshot_files += count_files(&snapshots)?;
-    match fs::remove_dir_all(&snapshots) {
+    match remove_snapshot_tree(&snapshots) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let blobs = root.join("blobs").join(scope);
-    if !blobs.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(&blobs)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let Some(metadata) = entry_metadata(&entry)? else {
-            continue;
-        };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+    // A core snapshot can refer to a blob fetched from another repository.
+    let complete = scopes(root)?
+        .into_iter()
+        .map(|(scope, _)| complete_blobs(root, &scope))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut remaining = None;
+    for path in complete.into_iter().flatten() {
+        let metadata = fs::symlink_metadata(&path)?;
+        let Some(id) = stable_identity(&metadata, &path) else {
             continue;
         };
-        if name.ends_with(".lock")
-            || name.ends_with(".part")
-            || quarantine_key(name).is_some()
-            || !valid_key(name)
-        {
+        if !installed.contains(&id) {
             continue;
         }
-        if !installed.contains(&identity(&metadata, &entry.path()))
-            || links(&metadata, &entry.path()) > 1
-        {
-            continue;
+        let shared = links(&metadata, &path) > 1;
+        if shared {
+            if remaining.is_none() {
+                remaining = Some(remaining_snapshot_inodes(root)?);
+            }
+            if remaining
+                .as_ref()
+                .is_some_and(|inodes| inodes.contains(&id))
+            {
+                continue;
+            }
         }
-        let lock = blobs.join(format!("{name}.lock"));
+        let lock = path.with_extension("lock");
         let LockState::Free(_holding) = lock_free(&lock, true)? else {
             continue;
         };
-        match fs::remove_file(entry.path()) {
+        match remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         }
         consumed.complete_files += 1;
-        consumed.complete_bytes += metadata.len();
+        if !shared {
+            consumed.complete_bytes += metadata.len();
+        }
     }
     Ok(())
 }
@@ -676,10 +698,48 @@ fn snapshot_inodes(path: &Path, identities: &mut HashSet<(u64, u64)>) -> Result<
             snapshot_inodes(&entry.path(), identities)?;
         } else if file_type.is_file() {
             let metadata = entry.metadata()?;
-            identities.insert(identity(&metadata, &entry.path()));
+            let id = stable_identity(&metadata, &entry.path())
+                .ok_or_else(|| io::Error::other("cannot identify transport snapshot file"))?;
+            identities.insert(id);
         }
     }
     Ok(())
+}
+
+fn remaining_snapshot_inodes(root: &Path) -> Result<HashSet<(u64, u64)>, Failure> {
+    let mut remaining = HashSet::new();
+    for scope in fs::read_dir(root.join("repos"))? {
+        let scope = scope?;
+        if !scope.file_name().to_str().is_some_and(valid_scope) || !scope.file_type()?.is_dir() {
+            continue;
+        }
+        for folder in fs::read_dir(scope.path())? {
+            let folder = folder?;
+            if !folder.file_type()?.is_dir() {
+                continue;
+            }
+            let snapshots = folder.path().join("snapshots");
+            match fs::symlink_metadata(&snapshots) {
+                Ok(metadata) if metadata.is_dir() => snapshot_inodes(&snapshots, &mut remaining)?,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(remaining)
+}
+
+fn remove_snapshot_tree(path: &Path) -> io::Result<()> {
+    // A hardlink shares the read-only attribute on Windows. Unlink these
+    // files individually before removing the directories.
+    #[cfg(windows)]
+    if fs::symlink_metadata(path)?.is_dir() {
+        for (_, file) in files_with_prefix(path)?.0 {
+            remove_file(&file)?;
+        }
+    }
+    fs::remove_dir_all(path)
 }
 
 #[cfg(unix)]
@@ -720,7 +780,7 @@ fn reclaim_repositories(root: &Path, reclaimed: &mut Reclaimed) -> Result<(), Fa
             reclaimed.repository_refs += count_files(&path.join("refs"))?;
             reclaimed.snapshot_files += count_files(&path.join("snapshots"))?;
             for name in ["refs", "snapshots", "installed"] {
-                match fs::remove_dir_all(path.join(name)) {
+                match remove_snapshot_tree(&path.join(name)) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
@@ -767,7 +827,7 @@ fn reclaim_blobs(root: &Path, reclaimed: &mut Reclaimed) -> Result<(), Failure> 
                 reclaimed.active_bytes += metadata.len();
                 continue;
             };
-            match fs::remove_file(entry.path()) {
+            match remove_file(&entry.path()) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
@@ -1182,7 +1242,7 @@ fn legacy_usage(tree: &Path) -> Result<TreeUsage, Failure> {
     Ok(usage)
 }
 
-fn files_with_prefix(directory: &Path) -> Result<(Vec<(String, PathBuf)>, usize), Failure> {
+fn files_with_prefix(directory: &Path) -> io::Result<(Vec<(String, PathBuf)>, usize)> {
     let mut found = Vec::new();
     let mut count = 0;
     if !directory.is_dir() {
@@ -1193,7 +1253,7 @@ fn files_with_prefix(directory: &Path) -> Result<(Vec<(String, PathBuf)>, usize)
         let entries = match fs::read_dir(&current) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         };
         for entry in entries {
             let entry = entry?;
@@ -1284,9 +1344,19 @@ fn identity(metadata: &fs::Metadata, _path: &Path) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
+#[cfg(unix)]
+fn stable_identity(metadata: &fs::Metadata, path: &Path) -> Option<(u64, u64)> {
+    Some(identity(metadata, path))
+}
+
 #[cfg(windows)]
-fn identity(_metadata: &fs::Metadata, path: &Path) -> (u64, u64) {
-    if let Some((identity, _)) = windows_file_identity(path) {
+fn stable_identity(_metadata: &fs::Metadata, path: &Path) -> Option<(u64, u64)> {
+    windows_file_identity(path).map(|(identity, _)| identity)
+}
+
+#[cfg(windows)]
+fn identity(metadata: &fs::Metadata, path: &Path) -> (u64, u64) {
+    if let Some(identity) = stable_identity(metadata, path) {
         return identity;
     }
     // An unreadable identity cannot establish that two paths share an object.
@@ -1921,6 +1991,55 @@ mod tests {
         });
         assert_eq!(removed, 1);
         assert!(!tree.exists());
+    }
+}
+
+#[cfg(test)]
+mod adoption_tests {
+    use super::*;
+
+    #[test]
+    fn installed_cleanup_preserves_other_snapshots_and_unlinks_sealed_blobs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root(temp.path());
+        let scope = "a".repeat(64);
+        let other_scope = "b".repeat(64);
+        let folder = "models--owner--model";
+        let blobs = root.join("blobs").join(&scope);
+        let blob = blobs.join("etag");
+        let snapshot = |scope: &str| {
+            root.join("repos")
+                .join(scope)
+                .join(folder)
+                .join("snapshots/commit/payload")
+        };
+        let initial = snapshot(&scope);
+        let other = snapshot(&other_scope);
+        let installed = temp.path().join("installed");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::write(root.join("version"), VERSION).unwrap();
+        fs::write(&blob, b"payload").unwrap();
+        for alias in [&initial, &other, &installed] {
+            fs::create_dir_all(alias.parent().unwrap()).unwrap();
+            fs::hard_link(&blob, alias).unwrap();
+        }
+        let mut permissions = installed.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&installed, permissions).unwrap();
+
+        let consumed = reclaim_installed(&root, &scope, folder, "commit").unwrap();
+        assert_eq!(consumed.complete_files, 0);
+        assert!(!initial.exists());
+        assert!(other.is_file());
+        assert!(blob.is_file());
+
+        let consumed = reclaim_installed(&root, &other_scope, folder, "commit").unwrap();
+        assert_eq!(consumed.complete_files, 1);
+        assert_eq!(consumed.complete_bytes, 0);
+        assert!(!blob.exists());
+        assert_eq!(fs::read(&installed).unwrap(), b"payload");
+        assert!(installed.metadata().unwrap().permissions().readonly());
+        remove_file(&installed).unwrap();
     }
 }
 
