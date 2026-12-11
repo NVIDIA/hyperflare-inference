@@ -89,13 +89,25 @@ class DeviceRequestState:
 
     @classmethod
     def allocate(cls, device, *, vocab_size: int,
-                 consumed_tokens: torch.Tensor | None = None, capacity: int = 4) -> DeviceRequestState:
+                 consumed_tokens: torch.Tensor | None = None, capacity: int = 4,
+                 host_allocator=None) -> DeviceRequestState:
         """Allocate physical request slots for the supplied vocabulary.
 
         ``parameters`` columns are temperature, top-p, min-p, repetition,
         presence and frequency. Grammar words are little-bit-order int32 words:
         bit ``token % 32`` of word ``token // 32`` permits that token. Seeds and
         counters are uint64. Other field dtypes are explicit in this allocator.
+
+        When ``host_allocator`` is explicitly provided, ``histogram`` is placed
+        in zero-copy ``MappedHost`` memory as ``int32`` (lossless >32K counts,
+        reclaiming VRAM). Neutral and grammar-only decode steps skip the
+        full-vocab ``histogram`` scan in ``_scores``, while ``_complete`` still
+        performs one scalar ``MappedHost`` read-modify-write per emitted token to
+        keep ``state.histogram[slot]`` accurate. When repetition, presence, or
+        frequency penalties are active, ``_scores`` streams
+        ``rows * vocab_size * 4`` bytes from host memory over PCIe. Callers that
+        pack ``DeviceRequestState`` afterwards leave ``host_allocator=None`` so
+        no discarded host region is allocated.
         """
         if type(vocab_size) is not int or not 1 <= vocab_size <= 2**31 - 1:
             raise ValueError("vocab_size must be a positive int32 value")
@@ -108,11 +120,18 @@ class DeviceRequestState:
         _check_tensor(consumed, (capacity,), torch.int64, actual_device, "consumed_tokens", contiguous=False)
         if consumed.stride(0) <= 0:
             raise ValueError("consumed_tokens requires positive row stride")
+        if host_allocator is not None:
+            region = host_allocator("request_histogram", (capacity, vocab_size), torch.int32)
+            region.host_view.zero_()
+            histogram = region.device_view
+        else:
+            histogram = zeros((capacity, vocab_size), torch.int32)
+        _check_tensor(histogram, (capacity, vocab_size), torch.int32, actual_device, "histogram")
         return cls(zeros(capacity), consumed, zeros(capacity),
             torch.full((capacity,), -1, dtype=torch.int64, device=device),
             zeros(capacity, torch.int32), zeros(capacity, torch.int32),
             zeros(capacity, torch.uint64), zeros(capacity, torch.uint64),
-            zeros((capacity, vocab_size), torch.int32), zeros((capacity, 6), torch.float32),
+            histogram, zeros((capacity, 6), torch.float32),
             zeros(capacity, torch.int32), zeros(capacity),
             torch.full((capacity, EOS_CAPACITY), -1, dtype=torch.int64, device=device),
             zeros(capacity, torch.int32),
@@ -201,7 +220,8 @@ class AdmissionBuffers:
         def zeros(shape, dtype=torch.int32):
             return torch.zeros(shape, dtype=dtype, device=device)
         return cls(zeros(1), torch.full((capacity,), -1, dtype=torch.int32, device=device),
-            zeros(capacity, torch.int64), zeros(capacity, torch.int64), zeros((capacity, 6), torch.float32),
+            zeros(capacity, torch.int64), zeros(capacity, torch.int64),
+            zeros((capacity, 6), torch.float32),
             zeros(capacity), zeros(capacity, torch.int64),
             torch.full((capacity, 8), -1, dtype=torch.int64, device=device), zeros(capacity),
             zeros((capacity, vocab_size)),
@@ -278,19 +298,21 @@ def _scores(Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Par
         & (frequency.to(tl.int32, bitcast=True) == 0))
     enabled = tl.load(GrammarEnabled + slot, valid, other=0)
     allowed = tl.full((BLOCK,), True, tl.int1)
-    if not (neutral & (enabled == 0)):
+    if not neutral:
         counts = tl.load(Counts + slot * V + token, valid & (token < V), other=0)
         x = tl.where(counts > 0, tl.where(x > 0., x / repetition, x * repetition) - presence, x)
         x = x - frequency * counts
+    if enabled != 0:
         bits = tl.load(Grammar + slot * WORDS + token // 32, valid & (token < V), other=0).to(tl.uint32)
-        allowed = (enabled == 0) | ((bits >> (token % 32)) & 1 != 0)
+        allowed = (bits >> (token % 32)) & 1 != 0
     x = x / tl.where(valid, temperature, 1.)
     tl.store(Scores + row * V + token, tl.where(valid & allowed, x, -float("inf")), token < V)
 
 
 @triton.jit
 def _sampling_metadata(Slots, Epochs, Live, Generation, Status, Params, TopK, Seed, Counter,
-                       PackedK, PackedP, PackedMinP, PackedSeed, PackedOffset, V: tl.constexpr, SLOTS: tl.constexpr = 4):
+                       PackedK, PackedP, PackedMinP, PackedSeed, PackedOffset, V: tl.constexpr,
+                       SLOTS: tl.constexpr = 4):
     row = tl.program_id(0)
     slot = tl.load(Slots + row)
     valid = (row < tl.load(Live)) & (slot >= 0) & (slot < SLOTS)
@@ -708,7 +730,8 @@ class PreparedSampling:
 
 @triton.jit
 def _admission_validate(Count, Slots, Epochs, Params, TopK, Budget, Eos, EosCount, Histogram, GrammarEnabled,
-                        Generation, Errors, V: tl.constexpr, CAPACITY: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+                        Generation, Errors, V: tl.constexpr, CAPACITY: tl.constexpr, BLOCK: tl.constexpr,
+                        SLOTS: tl.constexpr = 4):
     row, block = tl.program_id(0), tl.program_id(1)
     count = tl.load(Count)
     if row < count:
@@ -721,7 +744,9 @@ def _admission_validate(Count, Slots, Epochs, Params, TopK, Budget, Eos, EosCoun
         params = tl.load(Params + row * 6 + pindex, pindex < 6, other=0.)
         finite = (params == params) & (tl.abs(params) != float("inf"))  # noqa: PLR0124
         scalar_valid &= tl.sum((~finite).to(tl.int32), 0) == 0
-        temperature, top_p, min_p = tl.load(Params + row * 6), tl.load(Params + row * 6 + 1), tl.load(Params + row * 6 + 2)
+        temperature = tl.load(Params + row * 6)
+        top_p = tl.load(Params + row * 6 + 1)
+        min_p = tl.load(Params + row * 6 + 2)
         repetition = tl.load(Params + row * 6 + 3)
         scalar_valid &= (temperature > 0.) & (top_p > 0.) & (top_p <= 1.) & (min_p >= 0.) & (min_p <= 1.) & (repetition > 0.)
         scalar_valid &= (temperature >= 1.1754943508222875e-38)
