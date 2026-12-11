@@ -117,6 +117,22 @@ impl OutputKind {
         matches!(self, Self::TextTokens | Self::Logprobs | Self::PromptLogprobs)
     }
 
+    /// Validate output-kind metadata invariants shared across protobuf decoding and contract validation.
+    pub const fn validate_metadata(
+        self,
+        rate_hz: u32,
+        default_variant: bool,
+    ) -> std::result::Result<(), &'static str> {
+        let timed = matches!(self, Self::VideoRgbU8 | Self::AudioPcmF32);
+        if timed != (rate_hz > 0) {
+            return Err("graph output rate_hz must be positive only for video and audio");
+        }
+        if self.uses_frame_telemetry() && default_variant {
+            return Err("frame-telemetry outputs cannot declare a default variant");
+        }
+        Ok(())
+    }
+
     /// Return `(width, height)` for `[B, H, W, C]` image buffer shapes.
     pub fn image_dimensions(self, shape: &[usize]) -> Option<(u32, u32)> {
         match self {
@@ -906,16 +922,13 @@ impl PreparedContract {
                     .output_bindings
                     .iter()
                     .any(|binding| binding.buffer_name == output.buffer);
+                output
+                    .kind
+                    .validate_metadata(output.rate_hz, output.default_variant)?;
                 if output.kind.uses_frame_telemetry() {
                     if has_readback {
                         return Err(
                             "frame-telemetry outputs must not declare graph output_bindings".into(),
-                        );
-                    }
-                    if output.rate_hz != 0 || output.default_variant {
-                        return Err(
-                            "frame-telemetry outputs must have rate_hz == 0 and default_variant == false"
-                                .into(),
                         );
                     }
                     match output.kind {

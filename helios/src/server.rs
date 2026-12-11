@@ -16,10 +16,12 @@ mod listener;
 mod latency;
 pub use latency::FirstResponseSnapshot;
 mod metrics;
+mod media;
 mod models;
 mod observation;
 mod process;
 pub(crate) mod output;
+mod outputs;
 mod logprobs;
 mod protocol;
 mod request;
@@ -436,10 +438,17 @@ impl HttpState {
     }
 
     fn supports_diffusion(&self) -> std::result::Result<(), Error> {
-        if !self.capabilities.produces(crate::model::Modality::Image) {
+        let supported = [
+            crate::model::Modality::Image,
+            crate::model::Modality::Video,
+            crate::model::Modality::Audio,
+        ]
+        .into_iter()
+        .any(|modality| self.capabilities.produces(modality));
+        if !supported {
             return Err(Error::admission(
                 AdmissionError::Feature,
-                "image generation is not supported by this model core",
+                "diffusion generation is not supported by this model core",
             ));
         }
         match &self.runtime {
@@ -447,8 +456,21 @@ impl HttpState {
             ServingRuntime::Text { model, .. } if model.supports_diffusion() => Ok(()),
             ServingRuntime::Text { .. } => Err(Error::admission(
                 AdmissionError::Feature,
-                "image generation is not supported by this model core",
+                "diffusion generation is not supported by this model core",
             )),
+        }
+    }
+
+    fn output_catalog(&self) -> std::result::Result<&Arc<outputs::OutputCatalog>, Error> {
+        self.supports_diffusion()?;
+        match &self.runtime {
+            ServingRuntime::Diffusion(diffusion) => Ok(diffusion.outputs()),
+            ServingRuntime::Text { model, .. } => model.diffusion_outputs().ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Feature,
+                    "diffusion generation is not supported by this model core",
+                )
+            }),
         }
     }
 
@@ -998,9 +1020,12 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
             &state.capabilities,
             served_names,
             state.thinking_token_budget,
+            state.output_catalog().ok().map(Arc::as_ref),
         ))
         .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/edits", post(images::edit).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/videos/generations", post(media::video).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/audio/generations", post(media::audio).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/chat/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/messages", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))

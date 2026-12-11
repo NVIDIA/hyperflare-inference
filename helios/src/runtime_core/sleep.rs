@@ -3683,6 +3683,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                     vision_images: Vec::new(),
                     resolution_index: 0,
                     total_steps: 2,
+                    partial_images: 0,
                     seed,
                     core_parameters: BTreeMap::new(),
                 }])
