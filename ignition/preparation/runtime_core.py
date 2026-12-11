@@ -281,6 +281,29 @@ def _executable_instantiation_flags(graph) -> int:
     return int(flags.value)
 
 
+def validate_instantiation_flags(flags: int) -> int:
+    """Validate CUDA graph instantiation flags permitted by Helios export."""
+    if type(flags) is not int or flags < 0 or flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS:
+        raise ValueError("graph instantiation flags may only select automatic free and node priority")
+    return flags
+
+
+def validate_retained_template(graph) -> int:
+    """Verify ``graph`` retains a live CUDA graph template suitable for custom instantiation flags."""
+    if isinstance(graph, RecordedExportGraph) or getattr(graph, "_flare_graph_metadata", None) is not None:
+        raise ValueError("graph instantiation flags require a retained CUDA graph template")
+    raw_graph = getattr(graph, "raw_cuda_graph", None)
+    if not callable(raw_graph):
+        raise ValueError("graph instantiation flags require a retained CUDA graph template")
+    try:
+        template = int(raw_graph())
+    except RuntimeError as error:
+        raise ValueError("graph instantiation flags require a retained CUDA graph template") from error
+    if not template:
+        raise ValueError("graph instantiation flags require a retained CUDA graph template")
+    return template
+
+
 def record_export_graph(
     graph,
     storage,
@@ -301,20 +324,8 @@ def record_export_graph(
     live executable or recorded metadata.
     """
     if instantiation_flags is not None:
-        if (
-            type(instantiation_flags) is not int
-            or instantiation_flags < 0
-            or instantiation_flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS
-        ):
-            raise ValueError("graph instantiation flags may only select automatic free and node priority")
-        if getattr(graph, "_flare_graph_metadata", None) is not None:
-            raise ValueError("graph instantiation flags require a retained CUDA graph template")
-        try:
-            template = int(graph.raw_cuda_graph())
-        except RuntimeError as error:
-            raise ValueError("graph instantiation flags require a retained CUDA graph template") from error
-        if not template:
-            raise ValueError("graph instantiation flags require a retained CUDA graph template")
+        validate_instantiation_flags(instantiation_flags)
+        validate_retained_template(graph)
     pools = (storage.pool, storage.graph_pool)
     for attr in ("_cublas_workspace_pool", "_retained_pool"):
         extra_pool = getattr(storage, attr, None)
@@ -404,11 +415,8 @@ def _graphs(graphs, *, recorder=None):
             continue
         flags = getattr(graph, "_flare_instantiation_flags", None)
         if flags is not None:
-            if type(flags) is not int or flags < 0 or flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS:
-                raise ValueError("graph instantiation flags may only select automatic free and node priority")
-            template = int(graph.raw_cuda_graph())
-            if not template:
-                raise ValueError("graph instantiation flags require a retained CUDA graph template")
+            validate_instantiation_flags(flags)
+            template = validate_retained_template(graph)
             result.append(dict(name=name, graph=template, instantiate_flags=flags, **extra))
             continue
         executable = int(graph.raw_cuda_graph_exec())

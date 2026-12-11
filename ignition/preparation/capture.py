@@ -230,21 +230,33 @@ def _seed_auxiliary_workspaces(session, device, *, warmup_storage, pool=None):
     """
     arena = getattr(session, "_scratch_arena", None)
     aux = getattr(arena, "_auxiliary_stream", None)
-    if aux is None:
+    extra = getattr(session, "_extra_auxiliary_streams", ()) or ()
+    streams = []
+    seen = set()
+    for candidate in (aux, *extra):
+        if candidate is None:
+            continue
+        handle = _stream_handle(candidate)
+        key = handle if handle else id(candidate)
+        if key not in seen:
+            seen.add(key)
+            streams.append(candidate)
+    if not streams:
         return
     with torch.cuda.device(device):
         index = torch.cuda.current_device()
     target_pool = getattr(warmup_storage, "graph_pool", None) if pool is None else pool
-    pool_ctx = nullcontext() if target_pool is None else torch.cuda.use_mem_pool(target_pool)
-    with torch.cuda.device(index), torch.cuda.stream(aux), pool_ctx:
-        operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
-        bias = torch.empty((512,), dtype=torch.bfloat16, device=device)
-        out = torch.empty_like(operand)
-        torch.mm(operand, operand, out=out)
-        torch.addmm(bias, operand, operand, out=out)
-        batched = operand.view(1, 512, 512)
-        torch.bmm(batched, batched, out=out.view(1, 512, 512))
-    aux.synchronize()
+    for target_stream in streams:
+        pool_ctx = nullcontext() if target_pool is None else torch.cuda.use_mem_pool(target_pool)
+        with torch.cuda.device(index), torch.cuda.stream(target_stream), pool_ctx:
+            operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
+            bias = torch.empty((512,), dtype=torch.bfloat16, device=device)
+            out = torch.empty_like(operand)
+            torch.mm(operand, operand, out=out)
+            torch.addmm(bias, operand, operand, out=out)
+            batched = operand.view(1, 512, 512)
+            torch.bmm(batched, batched, out=out.view(1, 512, 512))
+        target_stream.synchronize()
 
 
 def _cublas_workspace_sizes():
@@ -359,8 +371,15 @@ def _explicit_side_stream_handles(session, exclude_streams=()):
             excluded.add(handle)
     arena = getattr(session, "_scratch_arena", None)
     aux = getattr(arena, "_auxiliary_stream", None)
-    handle = _stream_handle(aux)
-    return (handle,) if handle and handle not in excluded else ()
+    extra = getattr(session, "_extra_auxiliary_streams", ()) or ()
+    handles = []
+    seen = set()
+    for candidate in (aux, *extra):
+        handle = _stream_handle(candidate)
+        if handle and handle not in excluded and handle not in seen:
+            seen.add(handle)
+            handles.append(handle)
+    return tuple(handles)
 
 
 def _active_cublas_workspace_streams(
