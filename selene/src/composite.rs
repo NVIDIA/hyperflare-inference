@@ -2884,6 +2884,7 @@ impl HostStore for CompositeStore {
         }
         let disk = self.disk.close();
         let memory = self.memory.close();
+        disk.and(memory)?;
         self.outbound.clear();
         self.parked.clear();
         self.clear_spill_stalls();
@@ -2896,7 +2897,7 @@ impl HostStore for CompositeStore {
         self.inbound.clear();
         self.jobs.clear();
         self.stale.clear();
-        disk.and(memory)
+        Ok(())
     }
 }
 

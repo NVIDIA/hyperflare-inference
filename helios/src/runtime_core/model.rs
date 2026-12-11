@@ -26,6 +26,7 @@ pub struct NativeModel {
     pub(super) server_config: serde_json::Value,
     engram: Vec<(std::sync::Arc<crate::engram::Shared>, usize)>,
     pub(super) offload: flare_selene::offload::Startup,
+    offload_hub: std::sync::Arc<crate::offload::transfer::RankHub>,
     copy_gate: Option<std::sync::Arc<crate::offload::CopyEngineGate>>,
     gpu_codec_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     gpu_codecs: crate::offload::GpuCodecSleepHandle,
@@ -1245,6 +1246,7 @@ impl NativeModel {
             server_config: server_config.clone(),
             engram: Vec::new(),
             offload: Default::default(),
+            offload_hub: Default::default(),
             copy_gate: None,
             gpu_codec_cubins,
             gpu_codecs: crate::offload::GpuCodecSleepHandle::default(),
@@ -3005,16 +3007,21 @@ impl NativeModel {
     }
 
     fn attach_offload(&mut self, prepared: crate::offload::Preparation) -> Result<String> {
-        let copiers = crate::offload::transfer::Copiers::with_shared_gpu_codecs(
+        let copiers = crate::offload::transfer::Copiers::with_shared_gpu_codecs_and_hub(
             self.gpu_codec_cubins.clone(),
             self.gpu_codecs.shared(),
             self.copy_gate.clone(),
+            self.offload_hub.clone(),
         );
         Ok(self.offload.attach(prepared, &copiers)?)
     }
 
     pub fn copy_gate(&self) -> Option<std::sync::Arc<crate::offload::CopyEngineGate>> {
         self.copy_gate.clone()
+    }
+
+    pub fn offload_hub(&self) -> std::sync::Arc<crate::offload::transfer::RankHub> {
+        self.offload_hub.clone()
     }
 
     fn parallel<F: super::payload::Files>(
@@ -3076,11 +3083,12 @@ impl NativeModel {
                     manifest.bind_audio_outputs(contract);
                 }
                 manifest.offload = self.offload.binding(index).map(|b| {
-                    crate::offload::Binding::new(
+                    crate::offload::Binding::with_hub(
                         b,
                         self.gpu_codec_cubins.clone(),
                         self.copy_gate.clone(),
                         self.gpu_codecs.clone(),
+                        self.offload_hub.clone(),
                     )
                 });
                 if let Some((shared, delivery_rank)) = self.engram.get(index) {
@@ -3774,6 +3782,7 @@ mod tests {
             core_envelope_digest: [0; 32],
             engram: Vec::new(),
             offload: Default::default(),
+            offload_hub: Default::default(),
             copy_gate: None,
             cluster: None,
             roce: Vec::new(),
