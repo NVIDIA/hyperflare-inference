@@ -641,9 +641,8 @@ fn reclaim_installed_commit(
         {
             continue;
         }
-        if !installed.contains(&identity(&metadata, &entry.path()))
-            || links(&metadata, &entry.path()) > 1
-        {
+        let (file_identity, links) = identity_and_links(&metadata, &entry.path());
+        if !installed.contains(&file_identity) || links > 1 {
             continue;
         }
         let lock = blobs.join(format!("{name}.lock"));
@@ -680,19 +679,6 @@ fn snapshot_inodes(path: &Path, identities: &mut HashSet<(u64, u64)>) -> Result<
         }
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn links(metadata: &fs::Metadata, _path: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    metadata.nlink()
-}
-
-#[cfg(windows)]
-fn links(_metadata: &fs::Metadata, path: &Path) -> u64 {
-    windows_file_identity(path)
-        .map(|(_, links)| links)
-        .unwrap_or(u64::MAX)
 }
 
 fn reclaim_repositories(root: &Path, reclaimed: &mut Reclaimed) -> Result<(), Failure> {
@@ -1278,23 +1264,28 @@ fn unique_bytes(path: &Path) -> Result<u64, Failure> {
     Ok(bytes)
 }
 
+fn identity(metadata: &fs::Metadata, path: &Path) -> (u64, u64) {
+    identity_and_links(metadata, path).0
+}
+
 #[cfg(unix)]
-fn identity(metadata: &fs::Metadata, _path: &Path) -> (u64, u64) {
+fn identity_and_links(metadata: &fs::Metadata, _path: &Path) -> ((u64, u64), u64) {
     use std::os::unix::fs::MetadataExt;
-    (metadata.dev(), metadata.ino())
+    ((metadata.dev(), metadata.ino()), metadata.nlink())
 }
 
 #[cfg(windows)]
-fn identity(_metadata: &fs::Metadata, path: &Path) -> (u64, u64) {
-    if let Some((identity, _)) = windows_file_identity(path) {
-        return identity;
+fn identity_and_links(_metadata: &fs::Metadata, path: &Path) -> ((u64, u64), u64) {
+    if let Some(info) = windows_file_identity(path) {
+        return info;
     }
-    // An unreadable identity cannot establish that two paths share an object.
+    // An unreadable identity cannot establish that two paths share an object,
+    // and u64::MAX links prevents reclaiming a blob whose link count is unknown.
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut hasher = DefaultHasher::new();
     path.hash(&mut hasher);
-    (u64::MAX, hasher.finish())
+    ((u64::MAX, hasher.finish()), u64::MAX)
 }
 
 #[cfg(windows)]
@@ -1937,11 +1928,12 @@ mod windows_tests {
         fs::hard_link(&source, &alias).unwrap();
         let source_metadata = fs::metadata(&source).unwrap();
         let alias_metadata = fs::metadata(&alias).unwrap();
-        assert_eq!(
-            identity(&source_metadata, &source),
-            identity(&alias_metadata, &alias)
-        );
-        assert_eq!(links(&source_metadata, &source), 2);
+        let (source_identity, source_links) = identity_and_links(&source_metadata, &source);
+        let (alias_identity, alias_links) = identity_and_links(&alias_metadata, &alias);
+        assert_eq!(source_identity, alias_identity);
+        assert_eq!(source_links, 2);
+        assert_eq!(alias_links, 2);
+        assert_eq!(identity(&source_metadata, &source), source_identity);
         assert_eq!(unique_bytes(temporary.path()).unwrap(), 7);
     }
 }

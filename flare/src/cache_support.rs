@@ -94,7 +94,9 @@ pub fn resolve_model(
 }
 
 pub fn explicit_core_path(input: &Path) -> Result<bool, Failure> {
-    Ok(input.is_absolute()
+    // A Windows path rooted on the current drive, such as `\models\a.safetensors`,
+    // has a root but is not absolute.
+    Ok(input.has_root()
         || input.starts_with(".")
         || input.starts_with("..")
         || input.try_exists()?)
@@ -571,5 +573,13 @@ mod tests {
             err.to_string().contains("rank 2 is outside tensor-parallel size 2"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn rooted_paths_are_explicit_core_paths() {
+        assert!(explicit_core_path(Path::new("/models/a.safetensors")).unwrap());
+        #[cfg(windows)]
+        assert!(explicit_core_path(Path::new(r"\models\a.safetensors")).unwrap());
+        assert!(!explicit_core_path(Path::new("publisher/model-name")).unwrap());
     }
 }
