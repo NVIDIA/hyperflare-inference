@@ -112,7 +112,8 @@ pub struct RankPlan {
     /// Memory left free below the budget: the core reserve or the memory limit's reserve, plus
     /// engine headroom.
     pub headroom_bytes: u64,
-    /// Device bytes set aside for host prefix cache transfer streams and intake.
+    /// Device bytes set aside for host prefix cache transfer streams, intake, and GPU codec
+    /// workspace.
     pub prefix_cache_device_bytes: u64,
     /// Memory available for execution rows and KV pages.
     pub cache_budget: u64,
@@ -135,7 +136,7 @@ pub struct HostPlan {
     /// Configured warm retention memory for prefix checkpoints and prepared inputs.
     pub prefix_cache_memory_bytes: u64,
     /// Host memory the prefix cache occupies in total: retention memory, intake slots, input
-    /// staging, and its index.
+    /// index, and codec scratch (excluding `input_window_bytes`).
     pub prefix_cache_host_bytes: u64,
     /// Ordinary memory for serialized prepared image inputs.
     pub input_window_bytes: u64,
@@ -174,6 +175,20 @@ pub(super) struct EmbeddingAccounting {
     pub cache_bytes: u64,
 }
 
+fn refuse_unmodelled_options(options: &LoadOptions) -> Result<()> {
+    if options.prefix_cache.pool.is_some() {
+        return Err(invalid(
+            "the memory dry run does not model a prefix cache pool; its device charges are known only at registration",
+        ));
+    }
+    if options.kv_cache_extend != KvCacheExtend::Off {
+        return Err(invalid(
+            "the memory dry run does not model --kv-cache-extend; two-tier host KV extension depends on host RAM and live VMM sizing",
+        ));
+    }
+    Ok(())
+}
+
 /// Plan `authorized` on `devices` under `options` without initializing CUDA.
 ///
 /// Every device is treated as discrete: an integrated GPU's shared-memory budget is not modeled.
@@ -189,16 +204,7 @@ pub fn plan_memory(
     if devices.is_empty() {
         return Err(invalid("the memory dry run requires at least one device"));
     }
-    if options.prefix_cache.pool.is_some() {
-        return Err(invalid(
-            "the memory dry run does not model a prefix cache pool; its device charges are known only at registration",
-        ));
-    }
-    if options.kv_cache_extend != KvCacheExtend::Off {
-        return Err(invalid(
-            "the memory dry run does not model --kv-cache-extend; two-tier host KV extension depends on host RAM and live VMM sizing",
-        ));
-    }
+    refuse_unmodelled_options(options)?;
     let options = LoadOptions {
         device_labels: Some(devices.iter().map(|device| device.label).collect()),
         ..options.clone()
@@ -275,16 +281,7 @@ pub(super) fn plan_ranks(
             "planned device count must match the core's ranks",
         ));
     }
-    if options.prefix_cache.pool.is_some() {
-        return Err(invalid(
-            "the memory dry run does not model a prefix cache pool; its device charges are known only at registration",
-        ));
-    }
-    if options.kv_cache_extend != KvCacheExtend::Off {
-        return Err(invalid(
-            "the memory dry run does not model --kv-cache-extend; two-tier host KV extension depends on host RAM and live VMM sizing",
-        ));
-    }
+    refuse_unmodelled_options(options)?;
     if cores.iter().any(|core| {
         core.allocations.iter().any(|allocation| {
             allocation
@@ -322,7 +319,7 @@ pub(super) fn plan_ranks(
         input_window,
         offload_bytes,
         offload_host,
-    } = memory::cache_sizing(cores, server_config, options, active, false)?;
+    } = memory::cache_sizing(cores, server_config, options, active)?;
     let headroom = match options.memory_limit {
         None => reserve,
         Some(MemoryLimit::Reserve(user)) => user,
@@ -918,5 +915,336 @@ mod tests {
             err.contains("async_transfers"),
             "expected async_transfers refusal, got: {err}"
         );
+    }
+
+    fn codec_core_and_config(row_bytes: u64, page_bytes: u64) -> (Core, serde_json::Value) {
+        let mut c = core(10 * GIB as usize, row_bytes, page_bytes);
+        c.execution.as_mut().unwrap().buffers.extend([
+            wire::Buffer {
+                name: "state_view".into(),
+                nbytes: row_bytes,
+                reference: Some(wire::Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                }),
+                ..Default::default()
+            },
+            wire::Buffer {
+                name: "kv_view".into(),
+                nbytes: page_bytes,
+                reference: Some(wire::Reference {
+                    allocation: "kv".into(),
+                    offset: 0,
+                }),
+                ..Default::default()
+            },
+        ]);
+        let mut contract = crate::model::testing::metadata();
+        contract.cache.codec_layout = Some(crate::model::contract::CodecLayout {
+            revision: 1,
+            gpu_module: None,
+            fields: vec![
+                crate::model::contract::CodecField {
+                    buffer: "state_view".into(),
+                    offset: 0,
+                    length: row_bytes,
+                    encoding: 0,
+                },
+                crate::model::contract::CodecField {
+                    buffer: "kv_view".into(),
+                    offset: 0,
+                    length: page_bytes,
+                    encoding: 0,
+                },
+            ],
+        });
+        let config = serde_json::json!({
+            "model_contract": serde_json::to_value(contract).unwrap(),
+            "page_tokens": 64,
+            "max_sequence_tokens": 64 * 1000,
+            "reserve_bytes": 0,
+        });
+        (c, config)
+    }
+
+    #[test]
+    fn plan_accounts_for_gpu_and_cpu_kv_compression_and_validates_codec_profile() {
+        let (c, config) = codec_core_and_config(4096, 1 << 20);
+        let cores = [c];
+        let devices = [device(0, 20 * GIB)];
+        let uncompressed_cfg = crate::offload::PrefixCacheOffload {
+            memory_bytes: Some(4 * GIB),
+            ..Default::default()
+        };
+        let uncompressed = plan_ranks(
+            &cores,
+            &config,
+            &LoadOptions {
+                prefix_cache: uncompressed_cfg.clone(),
+                ..Default::default()
+            },
+            4,
+            &devices,
+            Default::default(),
+        )
+        .unwrap();
+
+        let gpu_cfg = crate::offload::PrefixCacheOffload {
+            compression: crate::offload::KvCompression::Gpu,
+            ..uncompressed_cfg.clone()
+        };
+        let gpu = plan_ranks(
+            &cores,
+            &config,
+            &LoadOptions {
+                prefix_cache: gpu_cfg.clone(),
+                ..Default::default()
+            },
+            4,
+            &devices,
+            Default::default(),
+        )
+        .unwrap();
+
+        // Independently derive the GPU codec workspace and host restore scratch from the
+        // geometry, matching `plan_prefix_cache_overhead`.
+        let contract: crate::model::PreparedContract =
+            serde_json::from_value(config["model_contract"].clone()).unwrap();
+        let mut geom = memory::cache_geometry(
+            &cores[0],
+            contract.cache.page_tokens as u64,
+            5,
+            1,
+            contract.cache.codec_layout.as_ref(),
+        )
+        .unwrap();
+        geom.placement = crate::offload::KvCompression::Gpu;
+        let [page_plan, row_plan] = flare_selene::shared::codec_layout::plans(&geom).unwrap();
+        let page_gpu = flare_selene::shared::gpu_codec::GpuPlan::from_plan(&page_plan).unwrap();
+        let row_gpu = flare_selene::shared::gpu_codec::GpuPlan::from_plan(&row_plan).unwrap();
+        let workspace =
+            flare_selene::shared::gpu_codec::GpuPlan::workspace_bytes_estimate_pair(
+                &page_gpu, &row_gpu,
+            );
+        assert!(
+            workspace > 8 * MIB,
+            "expected GPU codec workspace beyond 8 MiB cubin headroom, got {workspace}"
+        );
+        let (gpu_base_device, _) = gpu_cfg
+            .headroom_with_inputs_for_budget(
+                1,
+                &flare_selene::Layout::new(&[geom.clone()]).unwrap(),
+                crate::offload::PrepareInputs {
+                    max_active: 4,
+                    input_staging: 0,
+                    shard: None,
+                    integrated: false,
+                    max_sequence_pages: std::num::NonZeroU64::new(1000),
+                },
+                None,
+                flare_selene::offload::host_pool_budget(4 * GIB).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(gpu.ranks[0].prefix_cache_device_bytes, gpu_base_device + workspace);
+        let device_delta =
+            gpu.ranks[0].prefix_cache_device_bytes - uncompressed.ranks[0].prefix_cache_device_bytes;
+        assert!(device_delta >= workspace);
+        assert_eq!(
+            gpu.ranks[0].cache_budget,
+            uncompressed.ranks[0].cache_budget - device_delta
+        );
+        assert!(gpu.pages < uncompressed.pages);
+        let gpu_staging = page_plan.original_bytes().max(row_plan.original_bytes()) as u64;
+        let gpu_batch =
+            flare_selene::shared::gpu_codec::GpuPlan::page_batch_cap(&page_gpu, &row_gpu);
+        let gpu_encode =
+            (page_gpu.max_packet() * gpu_batch).max(row_gpu.max_packet()) as u64 + (1 << 20);
+        assert_eq!(
+            gpu.host.prefix_cache_host_bytes,
+            uncompressed.host.prefix_cache_host_bytes + gpu_staging + gpu_encode
+        );
+
+        let cpu = plan_ranks(
+            &cores,
+            &config,
+            &LoadOptions {
+                prefix_cache: crate::offload::PrefixCacheOffload {
+                    compression: crate::offload::KvCompression::Cpu,
+                    ..uncompressed_cfg.clone()
+                },
+                ..Default::default()
+            },
+            4,
+            &devices,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            cpu.ranks[0].prefix_cache_device_bytes,
+            uncompressed.ranks[0].prefix_cache_device_bytes
+        );
+        assert_eq!(cpu.ranks[0].cache_budget, uncompressed.ranks[0].cache_budget);
+        let cpu_host_overhead =
+            cpu.host.prefix_cache_host_bytes - uncompressed.host.prefix_cache_host_bytes;
+        assert!(
+            cpu_host_overhead >= flare_selene::memory::CPU_COMPRESS_PAGE_SCRATCH_BYTES as u64,
+            "expected CPU codec host scratch >= 16 MiB, got {cpu_host_overhead}"
+        );
+
+        // Compression without any offload tier is rejected via `validate_compression`.
+        let err = plan_ranks(
+            &cores,
+            &config,
+            &LoadOptions {
+                prefix_cache: crate::offload::PrefixCacheOffload {
+                    compression: crate::offload::KvCompression::Gpu,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            4,
+            &devices,
+            Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("requires an offload tier"),
+            "unexpected error for compression without offload tier: {err}"
+        );
+
+        // Invalid codec profile (missing KV plane field) is caught by `checked_profile`.
+        let mut bad_contract = contract;
+        bad_contract
+            .cache
+            .codec_layout
+            .as_mut()
+            .unwrap()
+            .fields
+            .retain(|field| field.buffer != "kv_view");
+        let mut bad_config = config;
+        bad_config["model_contract"] = serde_json::to_value(bad_contract).unwrap();
+        let err = plan_ranks(
+            &cores,
+            &bad_config,
+            &LoadOptions {
+                prefix_cache: gpu_cfg,
+                ..Default::default()
+            },
+            4,
+            &devices,
+            Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("no field for plane"),
+            "expected checked_profile error for missing plane field, got: {err}"
+        );
+    }
+
+    #[test]
+    fn plan_does_not_double_count_vision_input_window() {
+        let mut vision_core = core(10 * GIB as usize, 4096, 1 << 20);
+        let image_bytes = 16 * MIB;
+        vision_core
+            .execution
+            .as_mut()
+            .unwrap()
+            .buffers
+            .push(wire::Buffer {
+                name: "image_patches".into(),
+                nbytes: image_bytes,
+                ..Default::default()
+            });
+        let mut contract = crate::model::testing::metadata();
+        contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 1,
+            features_per_request: 1024,
+            max_images: 8,
+            patches_per_feature: 4,
+            patch_capacities: vec![1024, 4096],
+        };
+        contract
+            .graphs
+            .iter_mut()
+            .find(|graph| graph.graph == "Decode-1-1")
+            .unwrap()
+            .inputs
+            .push(crate::model::testing::binding(
+                "image_patches",
+                crate::model::contract::ValueSource::ImageTensor,
+                crate::model::contract::InputIndexing::PackedToken,
+                0,
+                0,
+            ));
+        let config = serde_json::json!({
+            "model_contract": serde_json::to_value(&contract).unwrap(),
+            "page_tokens": 64,
+            "max_sequence_tokens": 64 * 1000,
+            "reserve_bytes": 0,
+        });
+        let cores = [vision_core];
+        let devices = [device(0, 20 * GIB)];
+        let expected_input_window = image_bytes + 4096;
+
+        let no_offload = plan_ranks(
+            &cores,
+            &config,
+            &LoadOptions::default(),
+            4,
+            &devices,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(no_offload.host.input_window_bytes, expected_input_window);
+        assert_eq!(no_offload.host.prefix_cache_host_bytes, 0);
+
+        let warm = plan_ranks(
+            &cores,
+            &config,
+            &LoadOptions {
+                prefix_cache: crate::offload::PrefixCacheOffload {
+                    memory_bytes: Some(4 * GIB),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            4,
+            &devices,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(warm.host.input_window_bytes, expected_input_window);
+        // `prefix_cache_host_bytes` accounts for retention memory + index headroom (and codec
+        // scratch when enabled) without double-counting `input_window_bytes`.
+        assert_eq!(
+            warm.host.prefix_cache_host_bytes,
+            4 * GIB + flare_selene::input::INDEX_HEADROOM_BYTES
+        );
+
+        #[cfg(feature = "images")]
+        {
+            // Verify `cache_sizing` uses `ImageLimits::for_vision` (not `ImageLimits::default()`)
+            // when `contract.vision.enabled()` is true.
+            let mut invalid_vision = contract;
+            invalid_vision.vision.patch_capacities.clear();
+            let mut bad_config = config;
+            bad_config["model_contract"] = serde_json::to_value(invalid_vision).unwrap();
+            let err = plan_ranks(
+                &cores,
+                &bad_config,
+                &LoadOptions::default(),
+                4,
+                &devices,
+                Default::default(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("captured patch capacity"),
+                "expected ImageLimits::for_vision error, got: {err}"
+            );
+        }
     }
 }

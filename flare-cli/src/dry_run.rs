@@ -225,7 +225,7 @@ pub fn render(plan: &MemoryPlan, default_free: bool) -> String {
     row(
         &mut out,
         &format!(
-            "host prefix cache ({} configured plus intake, input staging, and index)",
+            "host prefix cache ({} configured plus intake, index, and codec scratch)",
             bytes(host.prefix_cache_memory_bytes)
         ),
         bytes(host.prefix_cache_host_bytes),
@@ -307,7 +307,7 @@ mod tests {
         ));
         assert!(report.contains("KV cache limit memory · memory limit -1GiB"));
         assert!(report.contains(
-            "host prefix cache (32.00 GiB configured plus intake, input staging, and index)"
+            "host prefix cache (32.00 GiB configured plus intake, index, and codec scratch)"
         ));
         assert!(report.contains("prepared image inputs"));
         let explicit = render(&plan, false);

@@ -482,12 +482,30 @@ impl Forecasts {
 }
 
 pub(super) struct HostPrefixRanking {
-    probabilities: Vec<Vec<f64>>,
+    probabilities: [Vec<f64>; REQUEST_LANES],
     ranks_by_slot: [Vec<usize>; REQUEST_LANES],
     slots_by_rank: Vec<usize>,
 }
 
 impl HostPrefixRanking {
+    fn new() -> Self {
+        Self {
+            probabilities: std::array::from_fn(|_| Vec::new()),
+            ranks_by_slot: std::array::from_fn(|_| Vec::new()),
+            slots_by_rank: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        for lane in &mut self.probabilities {
+            lane.clear();
+        }
+        for lane in &mut self.ranks_by_slot {
+            lane.clear();
+        }
+        self.slots_by_rank.clear();
+    }
+
     pub(super) fn extend_cohort(&self, slot: usize, lengths: &mut [usize; REQUEST_LANES],
         frontier: &mut std::collections::BinaryHeap<usize>, draft_budget: usize) {
         lengths[slot] = 1;
@@ -629,32 +647,57 @@ impl RequestScheduler {
         lengths
     }
 
-    pub(super) fn host_prefix_ranking(&self, available: &[usize], batch: usize, drafts: usize, width: usize,
-        values: &[LaneValue; REQUEST_LANES], optimistic: bool) -> HostPrefixRanking {
+    fn fill_host_prefix_ranking(
+        &self,
+        out: &mut HostPrefixRanking,
+        scores: &mut Vec<(f64, usize, usize)>,
+        available: &[usize],
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        values: &[LaneValue; REQUEST_LANES],
+        optimistic: bool,
+    ) {
+        out.clear();
+        scores.clear();
         let alpha = self.policy.alpha_for_batch(batch);
-        let mut probabilities = vec![vec![0.0; self.capabilities.completion_token_capacity - 1]; REQUEST_LANES];
-        let mut scores = Vec::new();
         for &slot in available {
             let request = self.slots[slot].request.as_ref().unwrap();
             let limit = self.speculative_tokens(request, width.min(drafts + 1));
             let curve = request.acceptance.curve(request.generated_tokens, optimistic);
-            probabilities[slot] = if alpha == 1.0 {
-                curve
+            let probs = &mut out.probabilities[slot];
+            if alpha == 1.0 {
+                probs.extend_from_slice(&curve);
             } else {
-                curve.into_iter().map(|probability| probability.powf(alpha)).collect()
-            };
+                probs.extend(curve.into_iter().map(|probability| probability.powf(alpha)));
+            }
             for position in 0..limit.saturating_sub(1) {
-                scores.push((probabilities[slot][position] * values[slot].output_token, position, slot));
+                scores.push((probs[position] * values[slot].output_token, position, slot));
             }
         }
-        rank_prefixes(&mut scores);
-        let mut ranks_by_slot = std::array::from_fn(|_| Vec::new());
-        let mut slots_by_rank = Vec::with_capacity(scores.len());
+        rank_prefixes(scores);
         for (rank, &(_, _, slot)) in scores.iter().enumerate() {
-            ranks_by_slot[slot].push(rank);
-            slots_by_rank.push(slot);
+            out.ranks_by_slot[slot].push(rank);
+            out.slots_by_rank.push(slot);
         }
-        HostPrefixRanking { probabilities, ranks_by_slot, slots_by_rank }
+    }
+
+    #[cfg(test)]
+    pub(super) fn host_prefix_ranking(&self, available: &[usize], batch: usize, drafts: usize, width: usize,
+        values: &[LaneValue; REQUEST_LANES], optimistic: bool) -> HostPrefixRanking {
+        let mut ranking = HostPrefixRanking::new();
+        let mut scores = Vec::new();
+        self.fill_host_prefix_ranking(
+            &mut ranking,
+            &mut scores,
+            available,
+            batch,
+            drafts,
+            width,
+            values,
+            optimistic,
+        );
+        ranking
     }
 
     pub(super) fn speculative_information(&self, request: &LiveRequest, depth: usize) -> f64 {
@@ -1022,6 +1065,7 @@ pub(super) struct RoundsScratch {
     fixed_prefixes: Vec<((u64, usize, usize), Vec<(usize, usize, f64)>)>,
     fixed_prefixes_len: usize,
     host_rankings: Vec<((u64, usize, usize), HostPrefixRanking)>,
+    host_rankings_len: usize,
 }
 
 impl Default for RoundsScratch {
@@ -1036,7 +1080,15 @@ impl Default for RoundsScratch {
             fixed_prefixes: Vec::with_capacity(4),
             fixed_prefixes_len: 0,
             host_rankings: Vec::with_capacity(4),
+            host_rankings_len: 0,
         }
+    }
+}
+
+#[cfg(test)]
+impl RoundsScratch {
+    pub(super) fn host_rankings_allocated(&self) -> usize {
+        self.host_rankings.len()
     }
 }
 
@@ -1064,7 +1116,7 @@ impl RequestScheduler {
         }
         scratch.forecasts_len = 0;
         scratch.fixed_prefixes_len = 0;
-        scratch.host_rankings.clear();
+        scratch.host_rankings_len = 0;
         if scratch.available.is_empty() {
             return;
         }
@@ -1210,14 +1262,23 @@ impl RequestScheduler {
             };
             let host_ranking_idx = if gpu_alloc {
                 None
-            } else if let Some(pos) = scratch
-                .host_rankings
+            } else if let Some(pos) = scratch.host_rankings[..scratch.host_rankings_len]
                 .iter()
                 .position(|(k, _)| *k == cache_key)
             {
                 Some(pos)
             } else {
-                let ranking = self.host_prefix_ranking(
+                let pos = scratch.host_rankings_len;
+                if pos == scratch.host_rankings.len() {
+                    scratch
+                        .host_rankings
+                        .push((cache_key, HostPrefixRanking::new()));
+                } else {
+                    scratch.host_rankings[pos].0 = cache_key;
+                }
+                self.fill_host_prefix_ranking(
+                    &mut scratch.host_rankings[pos].1,
+                    &mut scratch.scores,
                     &scratch.available,
                     shape.batch,
                     shape.drafts,
@@ -1225,8 +1286,7 @@ impl RequestScheduler {
                     values,
                     optimistic,
                 );
-                let pos = scratch.host_rankings.len();
-                scratch.host_rankings.push((cache_key, ranking));
+                scratch.host_rankings_len += 1;
                 Some(pos)
             };
             let forecast = &scratch.forecasts[forecast_idx];
