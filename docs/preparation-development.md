@@ -80,7 +80,11 @@ live ranges. Entering `CoreStorage` binds
 `b12x._lib.device_constants.persistent_constant_allocator` (when present) to
 route immutable b12x device constants into persistent VMM storage
 (`persistent_empty`), clearing the scope before unmapping in
-`CoreStorage.close()`. Callers with asymmetric auxiliary-stream forks may pass
+`CoreStorage.close()`. Recipes that allocate many small symmetric peer-IPC
+buffers on tight-VRAM topologies may pack them into a single VMM granule via
+`PeerSlab` (`ignition/preparation/peer_storage.py`), either carving explicit
+`PeerSlabSlice` views or passing the slab directly as an `ipc=` provider, and
+wrap raw device byte buffers with `CudaByteBufferView`. Callers with asymmetric auxiliary-stream forks may pass
 a `compile_options` override (for example, `{'reorder_for_peak_memory': False}`)
 through `capture_forwards` to `ForwardCache`, merging over defaults without
 mutating them.

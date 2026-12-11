@@ -30,19 +30,28 @@ def _rank(rank, rendezvous):
             peer = storage.peer_storage
             granule = storage.granularity
 
-            # 1. Measure VMM backing & descriptor savings: 8 small buffers in one PeerSlab vs 1 VMM slab.
+            # 1. Verify single-granule VMM backing & descriptor reuse across 8 small buffers on real GPUs.
+            # Pre-seed a dirty granule and free it so zero_init=True is exercised on recycled memory.
+            pre_dirty = peer.cudaMalloc(granule)
+            peer.cudaMemset(pre_dirty, 0xA5, granule)
+            torch.cuda.synchronize()
+            peer.cudaFree(pre_dirty)
+            dist.barrier()
+
             with PeerSlab(peer, dist.group.WORLD, capacity_bytes=granule, zero_init=True) as slab:
                 assert len(peer.owned) == 1
                 assert sum(peer.owned.values()) == granule
                 assert len(peer.imported_mappings) == 1
 
-                # Verify zero_init cleared the entire slab.
+                # Verify zero_init synchronized before cross-rank handoff: remote read is immediately zero
+                # without any caller-side torch.cuda.synchronize() or dist.barrier().
                 s0 = slab.suballocate(4096)
                 s1 = slab.suballocate(4096)
                 local_t0 = s0.tensor((1024,), torch.int32)
                 remote_t0 = s0.tensor((1024,), torch.int32, rank=1 - rank)
                 assert local_t0.data_ptr() == s0.device_ptr
                 assert remote_t0.data_ptr() == s0.peers[1 - rank]
+                assert remote_t0.clone().count_nonzero().item() == 0
                 assert local_t0.count_nonzero().item() == 0
 
                 # Verify zero-copy cross-rank writes & reads (both local write -> remote read and remote write -> local read).

@@ -10,6 +10,7 @@ import itertools
 import math
 import os
 import pickle
+import struct
 
 try:
     from multiprocessing.reduction import DupFd
@@ -48,6 +49,8 @@ class _CudaRuntimeBridge:
             lib.cudaSetDevice.argtypes = [C.c_int]
             lib.cudaMemset.restype = C.c_int
             lib.cudaMemset.argtypes = [C.c_void_p, C.c_int, C.c_size_t]
+            lib.cudaDeviceSynchronize.restype = C.c_int
+            lib.cudaDeviceSynchronize.argtypes = []
             lib.cudaMemcpyAsync.restype = C.c_int
             lib.cudaMemcpyAsync.argtypes = [
                 C.c_void_p,
@@ -74,6 +77,9 @@ class _CudaRuntimeBridge:
     def cudaMemset(self, ptr, value: int, count: int) -> None:
         self._check(self.lib.cudaMemset(self._void_p(ptr), int(value), int(count)), "cudaMemset")
 
+    def cudaDeviceSynchronize(self) -> None:
+        self._check(self.lib.cudaDeviceSynchronize(), "cudaDeviceSynchronize")
+
     def cudaMemcpyAsync(self, dst: int, src: int, count: int, stream: int) -> None:
         cuda_memcpy_default = 4
         self._check(
@@ -90,7 +96,8 @@ class _CudaRuntimeBridge:
 
 DEFAULT_PEER_SLAB_BYTES = 2 << 20
 DEFAULT_PEER_SLAB_ALIGNMENT = 256
-_PEER_SLAB_HANDLE_TAG = b"flare.peer_slab.v1"
+_PEER_SLAB_HANDLE_MAGIC = b"FPSLAB1\x00"
+_PEER_SLAB_HANDLE_STRUCT = struct.Struct("<8sQQQQ")
 
 
 def _validate_alignment(alignment: int) -> int:
@@ -99,7 +106,7 @@ def _validate_alignment(alignment: int) -> int:
     return alignment
 
 
-class _CudaByteBufferView:
+class CudaByteBufferView:
     """Minimal __cuda_array_interface__ view over a raw device pointer as uint8 bytes."""
 
     def __init__(self, ptr: int, nbytes: int):
@@ -109,9 +116,6 @@ class _CudaByteBufferView:
             "data": (int(ptr), False),
             "version": 3,
         }
-
-
-CudaByteBufferView = _CudaByteBufferView
 
 
 class _Location(C.Structure):
@@ -392,6 +396,13 @@ class PeerSlab(_CudaRuntimeBridge):
         self.fallback = bool(fallback)
         self.zero_init = bool(zero_init)
         self._group_ranks: tuple[int, ...] | None = None
+        export_fn = getattr(peer_storage, "cudaIpcGetMemHandleBytes", None)
+        try:
+            self._export_accepts_ranks = bool(
+                callable(export_fn) and "ranks" in inspect.signature(export_fn).parameters
+            )
+        except (TypeError, ValueError):
+            self._export_accepts_ranks = False
         local_id = next(self._next_id)
 
         self.device_ptr = int(peer_storage.cudaMalloc(capacity_bytes))
@@ -440,7 +451,7 @@ class PeerSlab(_CudaRuntimeBridge):
                     self._remote_ptrs = tuple(remote_ptrs)
             else:
                 self._slab_id = local_id
-                self.rank = 0 if self.storage is None else getattr(self.storage, "rank", 0)
+                self.rank = 0
                 self.world_size = 1
                 self.peers = (self.device_ptr,)
         except BaseException as exc:
@@ -465,20 +476,27 @@ class PeerSlab(_CudaRuntimeBridge):
     def _export_peer_handle(self, ptr: int, *, ranks=None) -> bytes:
         export_fn = self.peer_storage.cudaIpcGetMemHandleBytes
         resolved_ranks = self._group_ranks if ranks is None else ranks
-        if resolved_ranks is not None and "ranks" in inspect.signature(export_fn).parameters:
+        if resolved_ranks is not None and self._export_accepts_ranks:
             return export_fn(ptr, ranks=resolved_ranks)
         return export_fn(ptr)
 
     def _zero_memory(self, ptr: int, nbytes: int) -> None:
         if self.lib is not None:
             self.cudaMemset(ptr, 0, nbytes)
+            self.cudaDeviceSynchronize()
         elif callable(getattr(self.peer_storage, "cudaMemset", None)) and (
             not isinstance(self.peer_storage, _CudaRuntimeBridge)
             or "cudaMemset" in getattr(self.peer_storage, "__dict__", ())
         ):
             self.peer_storage.cudaMemset(ptr, 0, nbytes)
+            peer_sync = getattr(self.peer_storage, "cudaDeviceSynchronize", None)
+            if callable(peer_sync):
+                peer_sync()
+            elif self.storage is not None and getattr(self.storage, "cuda", None) is not None:
+                self.storage.cuda.call("cuCtxSynchronize")
         elif self.storage is not None and getattr(self.storage, "cuda", None) is not None:
             self.storage.cuda.call("cuMemsetD8_v2", C.c_uint64(ptr), C.c_ubyte(0), C.c_size_t(nbytes))
+            self.storage.cuda.call("cuCtxSynchronize")
         else:
             raise RuntimeError(
                 "PeerSlab(zero_init=True) cannot zero memory: neither cudart cudaMemset "
@@ -502,14 +520,6 @@ class PeerSlab(_CudaRuntimeBridge):
         return self.peer_storage.dynamic
 
     @property
-    def byte_offset(self) -> int:
-        return 0
-
-    @property
-    def nbytes(self) -> int:
-        return self.capacity_bytes
-
-    @property
     def used_bytes(self) -> int:
         return self._cursor
 
@@ -521,14 +531,14 @@ class PeerSlab(_CudaRuntimeBridge):
     def closed(self) -> bool:
         return self._closed
 
-    def _carve(self, nbytes: int, align: int) -> PeerSlabSlice | None:
+    def _carve(self, nbytes: int, align: int) -> tuple[int, PeerSlabSlice | None]:
         offset = (self._cursor + align - 1) & ~(align - 1)
         if offset + nbytes > self.capacity_bytes:
-            return None
+            return offset, None
         self._cursor = offset + nbytes
         sl = PeerSlabSlice(self, byte_offset=offset, nbytes=nbytes)
         self._suballocs[sl.device_ptr] = sl
-        return sl
+        return offset, sl
 
     def suballocate(self, nbytes: int, alignment: int | None = None) -> PeerSlabSlice:
         """Carve an aligned slice out of this slab without creating a new VMM allocation."""
@@ -537,9 +547,8 @@ class PeerSlab(_CudaRuntimeBridge):
         if type(nbytes) is not int or nbytes <= 0:
             raise ValueError(f"nbytes must be a positive int, got {nbytes!r}")
         align = self.alignment if alignment is None else _validate_alignment(alignment)
-        sl = self._carve(nbytes, align)
+        offset, sl = self._carve(nbytes, align)
         if sl is None:
-            offset = (self._cursor + align - 1) & ~(align - 1)
             raise MemoryError(
                 f"PeerSlab exhausted: requested {nbytes} bytes at aligned offset {offset} "
                 f"exceeds capacity {self.capacity_bytes}"
@@ -551,7 +560,7 @@ class PeerSlab(_CudaRuntimeBridge):
             raise RuntimeError("cannot allocate from a closed PeerSlab")
         if type(size) is not int or size <= 0:
             raise ValueError(f"size must be a positive int, got {size!r}")
-        sl = self._carve(size, self.alignment)
+        offset, sl = self._carve(size, self.alignment)
         if sl is not None:
             return sl.device_ptr
         if self.fallback:
@@ -567,7 +576,6 @@ class PeerSlab(_CudaRuntimeBridge):
                     raise
             self._fallback_ptrs.add(ptr)
             return ptr
-        offset = (self._cursor + self.alignment - 1) & ~(self.alignment - 1)
         raise MemoryError(
             f"PeerSlab exhausted: requested {size} bytes at aligned offset {offset} "
             f"exceeds capacity {self.capacity_bytes}"
@@ -590,23 +598,29 @@ class PeerSlab(_CudaRuntimeBridge):
         ptr = int(pointer)
         sl = self._suballocs.get(ptr)
         if sl is not None:
-            return pickle.dumps((_PEER_SLAB_HANDLE_TAG, self._slab_id, self.rank, sl.byte_offset, sl.nbytes))
+            return _PEER_SLAB_HANDLE_STRUCT.pack(
+                _PEER_SLAB_HANDLE_MAGIC,
+                self._slab_id,
+                self.rank,
+                sl.byte_offset,
+                sl.nbytes,
+            )
         return self._export_peer_handle(ptr, ranks=ranks)
 
     def cudaIpcOpenMemHandleBytes(self, data: bytes) -> int:
         if self._closed:
             raise RuntimeError("cannot open handle on a closed PeerSlab")
-        try:
-            payload = pickle.loads(data)
-        except (pickle.UnpicklingError, EOFError, ValueError, TypeError):
-            payload = None
-        if isinstance(payload, tuple) and len(payload) == 5 and payload[0] == _PEER_SLAB_HANDLE_TAG:
-            _, slab_id, src_rank, byte_offset, nbytes = payload
+        if (
+            isinstance(data, (bytes, bytearray, memoryview))
+            and len(data) == _PEER_SLAB_HANDLE_STRUCT.size
+            and bytes(data[: len(_PEER_SLAB_HANDLE_MAGIC)]) == _PEER_SLAB_HANDLE_MAGIC
+        ):
+            _, slab_id, src_rank, byte_offset, nbytes = _PEER_SLAB_HANDLE_STRUCT.unpack(data)
             if slab_id != self._slab_id:
                 raise ValueError(f"PeerSlab handle mismatch: slab {slab_id} != {self._slab_id}")
             if not (0 <= src_rank < len(self.peers)):
                 raise ValueError(f"PeerSlab handle rank {src_rank} out of range for world {len(self.peers)}")
-            if byte_offset < 0 or nbytes <= 0 or byte_offset + nbytes > self.capacity_bytes:
+            if nbytes <= 0 or byte_offset + nbytes > self.capacity_bytes:
                 raise ValueError(
                     f"PeerSlab handle range [{byte_offset}, {byte_offset + nbytes}) exceeds {self.capacity_bytes}"
                 )
@@ -662,14 +676,15 @@ class PeerSlab(_CudaRuntimeBridge):
         self.peers = ()
         self._suballocs.clear()
         self._opened_suballocs.clear()
-        fallback_remote_ptrs = list(self._fallback_remote_ptrs)
+        fallback_remote_ptrs = list(self._fallback_remote_ptrs.items())
         self._fallback_remote_ptrs.clear()
-        for ptr in reversed(fallback_remote_ptrs):
-            try:
-                self.peer_storage.cudaIpcCloseMemHandle(ptr)
-            except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
+        for ptr, count in reversed(fallback_remote_ptrs):
+            for _ in range(count):
+                try:
+                    self.peer_storage.cudaIpcCloseMemHandle(ptr)
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
         fallback_ptrs = list(self._fallback_ptrs)
         self._fallback_ptrs.clear()
         for ptr in fallback_ptrs:

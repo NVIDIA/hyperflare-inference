@@ -305,38 +305,45 @@ def test_peer_slab_and_slice_are_unavailable_to_forward_pickler():
 
 
 def test_peer_slab_zero_init_uses_lib_or_peer_memset_and_raises_when_unavailable():
-    # 1. Uses peer_storage.cudaMemset when self.lib is absent.
+    # 1. Uses peer_storage.cudaMemset + cudaDeviceSynchronize when self.lib is absent.
     memset_calls = []
     ps = _fake_peer_storage(rank=0, world=1)
-    ps.cudaMemset = lambda ptr, val, count: memset_calls.append((ptr, val, count))
+    ps.cudaMemset = lambda ptr, val, count: memset_calls.append(("memset", ptr, val, count))
+    ps.cudaDeviceSynchronize = lambda: memset_calls.append(("sync",))
     with PeerSlab(ps, capacity_bytes=1024, zero_init=True) as slab:
-        assert memset_calls == [(slab.device_ptr, 0, 1024)]
+        assert memset_calls == [("memset", slab.device_ptr, 0, 1024), ("sync",)]
         assert not hasattr(slab, "funcs")
         sl = slab.suballocate(256)
         assert not hasattr(sl, "funcs")
 
-    # 2. Uses self.lib.cudaMemset via _CudaRuntimeBridge when self.lib is present.
+    # 2. Uses self.lib.cudaMemset + cudaDeviceSynchronize via _CudaRuntimeBridge when self.lib is present.
     lib_calls = []
 
     class FakeLib:
         def cudaMemset(self, ptr, val, count):
-            lib_calls.append((ptr.value, val, count))
+            lib_calls.append(("memset", ptr.value, val, count))
+            return 0
+
+        def cudaDeviceSynchronize(self):
+            lib_calls.append(("sync",))
             return 0
 
     ps_lib = _fake_peer_storage(rank=0, world=1)
     ps_lib.lib = FakeLib()
     with PeerSlab(ps_lib, capacity_bytes=512, zero_init=True) as slab:
-        assert lib_calls == [(slab.device_ptr, 0, 512)]
+        assert lib_calls == [("memset", slab.device_ptr, 0, 512), ("sync",)]
 
-    # 3. Uses storage.cuda.call("cuMemsetD8_v2", ...) fallback when lib and peer_storage.cudaMemset are absent.
+    # 3. Uses storage.cuda.call("cuMemsetD8_v2", ...) + cuCtxSynchronize when lib and peer_storage.cudaMemset are absent.
     cuda_calls = []
     ps_cuda = _fake_peer_storage(rank=0, world=1)
-    ps_cuda.storage.cuda = SimpleNamespace(call=lambda name, ptr, val, count: cuda_calls.append((name, ptr.value, val.value, count.value)))
+    ps_cuda.storage.cuda = SimpleNamespace(
+        call=lambda name, *args: cuda_calls.append((name, *(a.value for a in args)))
+    )
     with PeerSlab(ps_cuda, capacity_bytes=512, zero_init=True) as slab:
-        assert cuda_calls == [("cuMemsetD8_v2", slab.device_ptr, 0, 512)]
-        # Fallback allocations also honor zero_init=True.
+        assert cuda_calls == [("cuMemsetD8_v2", slab.device_ptr, 0, 512), ("cuCtxSynchronize",)]
+        # Fallback allocations also honor zero_init=True and synchronize before returning.
         fb_ptr = slab.cudaMalloc(1024)
-        assert cuda_calls[-1] == ("cuMemsetD8_v2", fb_ptr, 0, 1024)
+        assert cuda_calls[-2:] == [("cuMemsetD8_v2", fb_ptr, 0, 1024), ("cuCtxSynchronize",)]
 
     # 4. Raises RuntimeError and frees allocated slab when zero_init=True has no memset path.
     ps_none = _fake_peer_storage(rank=0, world=1)
@@ -535,3 +542,56 @@ def test_peer_slab_cuda_free_resets_slice_allocated_and_exit_preserves_body_exce
     with pytest.raises(RuntimeError, match="normal exit free boom"):
         with PeerSlab(ps_normal, capacity_bytes=512):
             pass
+
+
+def test_peer_slab_group_none_nonzero_rank_and_fallback_remote_refcounts(monkeypatch):
+    # group=None uses local rank 0 even when storage.rank > 0, so tensor(rank=sl.rank) and handle round-trip work.
+    ps_rank2 = _fake_peer_storage(rank=2, world=4)
+    seen_ptr = []
+    import ignition.preparation.persistent as persistent_mod
+
+    monkeypatch.setattr(
+        persistent_mod,
+        "tensor_from_pointer",
+        lambda ptr, *, shape, dtype, device, nbytes: (seen_ptr.append(ptr) or torch.empty(shape, dtype=dtype)),
+    )
+    with PeerSlab(ps_rank2, group=None, capacity_bytes=1024) as slab:
+        assert slab.rank == 0 and slab.world_size == 1 and len(slab.peers) == 1
+        sl = slab.suballocate(256)
+        sl.tensor((64,), torch.int32, rank=sl.rank)
+        assert seen_ptr == [sl.device_ptr]
+        handle = slab.cudaIpcGetMemHandleBytes(sl.device_ptr)
+        opened = slab.cudaIpcOpenMemHandleBytes(handle)
+        assert opened == sl.device_ptr
+        slab.cudaIpcCloseMemHandle(opened)
+
+    # Fallback remote pointers opened multiple times close 1:1 on explicit close and during slab.close().
+    ps_fb = _fake_peer_storage(rank=0, world=1)
+    raw_handle_a = b"cposix\nsystem\n" + b"\x00" * 50  # arbitrary bytes with pickle-like prefix must not invoke pickle
+    raw_handle_b = b"\x80\x04" + b"\x11" * 62
+    ps_fb.cudaIpcOpenMemHandleBytes = lambda data: (0xAA_0000 if data == raw_handle_a else 0xBB_0000)
+    with PeerSlab(ps_fb, capacity_bytes=512, fallback=True) as slab_fb:
+        # Matched duplicate opens/closes on handle A:
+        assert slab_fb.cudaIpcOpenMemHandleBytes(raw_handle_a) == 0xAA_0000
+        assert slab_fb.cudaIpcOpenMemHandleBytes(raw_handle_a) == 0xAA_0000
+        slab_fb.cudaIpcCloseMemHandle(0xAA_0000)
+        slab_fb.cudaIpcCloseMemHandle(0xAA_0000)
+        assert ps_fb._trace.close_calls == [0xAA_0000, 0xAA_0000]
+        # Unclosed duplicate opens on handle B must be closed count times on slab.close():
+        assert slab_fb.cudaIpcOpenMemHandleBytes(raw_handle_b) == 0xBB_0000
+        assert slab_fb.cudaIpcOpenMemHandleBytes(raw_handle_b) == 0xBB_0000
+        assert slab_fb.cudaIpcOpenMemHandleBytes(raw_handle_b) == 0xBB_0000
+    assert ps_fb._trace.close_calls == [0xAA_0000, 0xAA_0000, 0xBB_0000, 0xBB_0000, 0xBB_0000]
+
+    # Deterministic VMM granule savings: 8 small buffers in one 2 MiB PeerSlab vs 8 raw PeerStorage allocations (16 MiB).
+    ps_raw_cmp = _fake_peer_storage(rank=0, world=1)
+    raw_ptrs = [ps_raw_cmp.cudaMalloc(4096) for _ in range(8)]
+    assert len(ps_raw_cmp.owned) == 8 and sum(ps_raw_cmp.owned.values()) == 8 * DEFAULT_PEER_SLAB_BYTES
+    for p in raw_ptrs:
+        ps_raw_cmp.cudaFree(p)
+
+    ps_slab_cmp = _fake_peer_storage(rank=0, world=1)
+    with PeerSlab(ps_slab_cmp, capacity_bytes=DEFAULT_PEER_SLAB_BYTES) as cmp_slab:
+        for _ in range(8):
+            cmp_slab.suballocate(4096)
+        assert len(ps_slab_cmp.owned) == 1 and sum(ps_slab_cmp.owned.values()) == DEFAULT_PEER_SLAB_BYTES
