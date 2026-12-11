@@ -43,6 +43,9 @@ pub struct DiffusionPolicyConfig {
     pub coalescing_enabled: bool,
 }
 
+/// Keep default values in sync with `DiffusionUtilityConfig` in
+/// `scripts/scheduling_sim/diffusion.py` and the defaults table in
+/// `docs/scheduling-runtime-design.md`.
 impl Default for DiffusionPolicyConfig {
     fn default() -> Self {
         Self {
@@ -113,6 +116,7 @@ pub struct DiffusionGraphEntry {
     pub token_capacity: usize,
     pub output_width: u32,
     pub output_height: u32,
+    pub has_output_bindings: bool,
 }
 
 impl DiffusionGraphEntry {
@@ -250,6 +254,7 @@ impl DiffusionCatalog {
                         token_capacity: graph.token_capacity,
                         output_width: 0,
                         output_height: 0,
+                        has_output_bindings: !graph.output_bindings.is_empty(),
                     }
                 }
                 GraphKind::DiffusionDenoise => {
@@ -273,6 +278,7 @@ impl DiffusionCatalog {
                         token_capacity: graph.token_capacity,
                         output_width: 0,
                         output_height: 0,
+                        has_output_bindings: !graph.output_bindings.is_empty(),
                     }
                 }
                 GraphKind::DiffusionDecode => {
@@ -300,6 +306,7 @@ impl DiffusionCatalog {
                         token_capacity: graph.token_capacity,
                         output_width: variant.width,
                         output_height: variant.height,
+                        has_output_bindings: !graph.output_bindings.is_empty(),
                     }
                 }
                 _ => unreachable!(),
@@ -475,6 +482,7 @@ impl DiffusionCatalog {
             token_capacity: patch_capacity,
             output_width: 0,
             output_height: 0,
+            has_output_bindings: false,
         })
     }
 
@@ -865,21 +873,39 @@ impl RequestScheduler {
             let resolution = diff
                 .catalog
                 .resolution(spec.resolution_index)
-                .ok_or("unknown diffusion resolution index")?;
+                .ok_or_else(|| {
+                    crate::Error::admission(
+                        crate::AdmissionError::Invalid,
+                        "unknown diffusion resolution index",
+                    )
+                })?;
             if spec.total_steps == 0
                 || spec.total_steps < diff.catalog.min_steps
                 || spec.total_steps > diff.catalog.max_steps
             {
-                return Err("diffusion request step count outside contract bounds".into());
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Invalid,
+                    "diffusion request step count outside contract bounds",
+                ));
             }
             let encode_graph = diff
                 .catalog
                 .encode_graph_for_prompt(spec.prompt_tokens)
-                .ok_or("diffusion prompt length exceeds prepared encode capacity")?;
+                .ok_or_else(|| {
+                    crate::Error::admission(
+                        crate::AdmissionError::Invalid,
+                        "diffusion prompt length exceeds prepared encode capacity",
+                    )
+                })?;
             let decode_graph = diff
                 .catalog
                 .decode_graph_for_resolution(spec.resolution_index)
-                .ok_or("diffusion resolution lacks a decode graph")?;
+                .ok_or_else(|| {
+                    crate::Error::admission(
+                        crate::AdmissionError::Invalid,
+                        "diffusion resolution lacks a decode graph",
+                    )
+                })?;
             if has_vision {
                 if !diff.catalog.supports_vision || !self.capabilities.vision.enabled() {
                     return Err(crate::Error::admission(
@@ -913,7 +939,10 @@ impl RequestScheduler {
                 }
             }
             if self.active_request_count() >= self.limits.max_active {
-                return Err("diffusion scheduler active request limit reached".into());
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Capacity,
+                    "diffusion scheduler active request limit reached",
+                ));
             }
             (
                 encode_graph.graph_index,
@@ -923,9 +952,7 @@ impl RequestScheduler {
                 decode_graph.cost_key(),
             )
         };
-        let slot_index = self
-            .free_slot()
-            .map_err(|_| "no free diffusion request slot available")?;
+        let slot_index = self.free_slot()?;
         let next_generation = self.slots[slot_index]
             .generation
             .checked_add(1)
@@ -1295,7 +1322,14 @@ impl RequestScheduler {
             let profile_graphs: Vec<DiffusionGraphEntry> =
                 diff.catalog.denoise_graphs_for_profile(profile).copied().collect();
             for &entry in &profile_graphs {
-                let duration_ns = diff.costs.duration(entry.cost_key()).unwrap_or(0);
+                let cost_key = entry.cost_key();
+                let duration_ns = diff.costs.duration(cost_key).unwrap_or(0);
+                let requires_empty_queue = entry.has_output_bindings
+                    || duration_ns == 0
+                    || !diff.costs.is_fresh_at(cost_key, effective_now);
+                if requires_empty_queue && !allow_empty_queue_candidates {
+                    continue;
+                }
                 let max_b = pool.len().min(entry.batch_capacity);
                 if max_b == 0 {
                     continue;
@@ -1326,6 +1360,7 @@ impl RequestScheduler {
                         duration_ns,
                         total_age_price,
                         allow_barrier,
+                        requires_empty_queue,
                     ) {
                         candidates.push(candidate);
                     }
@@ -1339,6 +1374,7 @@ impl RequestScheduler {
                             duration_ns,
                             total_age_price,
                             allow_barrier,
+                            requires_empty_queue,
                         ) {
                             candidates.push(candidate);
                         }
@@ -1356,9 +1392,12 @@ impl RequestScheduler {
         if (queue_empty || defer_queue_check) && self.refresh.ready() {
             let best_idx = Self::best_diffusion_candidate_index(&candidates)?;
             if candidates[best_idx].duration_ns > 0 {
-                if let Some(probe_idx) =
-                    self.select_diffusion_refresh_candidate(&candidates, effective_now)
-                {
+                let ordinary_key = candidates[best_idx].entry.cost_key();
+                if let Some(probe_idx) = self.select_diffusion_refresh_candidate(
+                    &candidates,
+                    ordinary_key,
+                    effective_now,
+                ) {
                     let probe = candidates.swap_remove(probe_idx);
                     return Some(self.build_diffusion_plan(probe, log_scale, effective_now, true));
                 }
@@ -1389,7 +1428,7 @@ impl RequestScheduler {
             return Err("diffusion step requires at least one lane".into());
         }
 
-        let (entry, state_rows_per_request, rgb_busy) = {
+        let (entry, state_rows_per_request, rgb_busy, cost_fresh) = {
             let diff = self.diffusion_state()?;
             if diff.frame_owner[parity].is_some() {
                 return Err("submission frame parity is still owned".into());
@@ -1404,10 +1443,21 @@ impl RequestScheduler {
             if plan.step.lanes.len() > entry.batch_capacity {
                 return Err("diffusion plan exceeds graph batch capacity".into());
             }
+            if let refresh::PlanOrigin::RefreshStart(target) = plan.plan_origin {
+                if diff.costs.duration(target).is_none_or(|d| d == 0)
+                    || diff.costs.is_fresh_at(target, plan.selected_at_ns)
+                {
+                    return Err("refresh target must have a stale measured cost".into());
+                }
+                if target != plan.cost_key {
+                    return Err("refresh must execute its physical target".into());
+                }
+            }
             (
                 entry,
                 diff.catalog.state_rows_per_request,
                 diff.rgb_buf_owner.is_some(),
+                diff.costs.is_fresh_at(plan.cost_key, plan.selected_at_ns),
             )
         };
         self.refresh.validate(plan.plan_origin)?;
@@ -1505,7 +1555,16 @@ impl RequestScheduler {
                         reaches_final = true;
                     }
                 }
-                let expected_blocks = reaches_final || plan.plan_origin.is_probe();
+                let needs_exclusive = entry.has_output_bindings
+                    || plan.plan_origin == refresh::PlanOrigin::Discovery
+                    || plan.plan_origin.is_probe()
+                    || !cost_fresh;
+                if needs_exclusive && (!plan.step.requires_empty_queue || !queue_empty) {
+                    return Err(
+                        "exclusive diffusion_denoise step requires an empty queue".into(),
+                    );
+                }
+                let expected_blocks = reaches_final || needs_exclusive;
                 if plan.step.blocks_following != expected_blocks {
                     return Err("diffusion_denoise barrier flag does not match lane steps".into());
                 }
@@ -2499,6 +2558,7 @@ impl RequestScheduler {
         duration_ns: u64,
         total_age_price: f64,
         allow_barrier: bool,
+        requires_empty_queue: bool,
     ) -> Option<Candidate> {
         if mask == 0 {
             return None;
@@ -2535,15 +2595,16 @@ impl RequestScheduler {
             lanes.push(self.make_diffusion_lane(req, step_index));
         }
 
-        if reaches_final && !allow_barrier {
+        let blocks_following = reaches_final || requires_empty_queue;
+        if blocks_following && !allow_barrier {
             return None;
         }
 
         Some(Candidate {
             entry,
             lanes,
-            requires_empty_queue: false,
-            blocks_following: reaches_final,
+            requires_empty_queue,
+            blocks_following,
             resolution_index: if mixed_res { None } else { common_res },
             duration_ns,
             rate: ValueRate::new(duration_ns, total_value, total_age_price),
@@ -2593,10 +2654,15 @@ impl RequestScheduler {
     fn select_diffusion_refresh_candidate(
         &self,
         candidates: &[Candidate],
+        ordinary_key: DiffusionCostKey,
         now_ns: u64,
     ) -> Option<usize> {
         let diff = self.diffusion.as_ref()?;
-        let mut stale: Vec<DiffusionCostKey> = diff.costs.stale_keys_at(now_ns).collect();
+        let mut stale: Vec<DiffusionCostKey> = diff
+            .costs
+            .stale_keys_at(now_ns)
+            .filter(|&key| key != ordinary_key)
+            .collect();
         if stale.is_empty() {
             return None;
         }
@@ -2630,27 +2696,25 @@ impl RequestScheduler {
         is_refresh: bool,
     ) -> DiffusionPlan {
         let cost_key = candidate.entry.cost_key();
-        let (plan_origin, origin, requires_empty_queue, blocks_following) = if is_refresh {
+        let is_stale = self
+            .diffusion
+            .as_ref()
+            .is_some_and(|diff| !diff.costs.is_fresh_at(cost_key, now_ns));
+        let force_exclusive = is_refresh
+            || candidate.duration_ns == 0
+            || candidate.entry.has_output_bindings
+            || is_stale;
+        let requires_empty_queue = candidate.requires_empty_queue || force_exclusive;
+        let blocks_following = candidate.blocks_following || force_exclusive;
+        let (plan_origin, origin) = if is_refresh {
             (
                 refresh::PlanOrigin::RefreshStart(cost_key),
                 TimingOrigin::Refresh,
-                true,
-                true,
             )
         } else if candidate.duration_ns == 0 {
-            (
-                refresh::PlanOrigin::Discovery,
-                TimingOrigin::Discovery,
-                candidate.requires_empty_queue,
-                candidate.blocks_following,
-            )
+            (refresh::PlanOrigin::Discovery, TimingOrigin::Discovery)
         } else {
-            (
-                refresh::PlanOrigin::Ordinary,
-                TimingOrigin::Ordinary,
-                candidate.requires_empty_queue,
-                candidate.blocks_following,
-            )
+            (refresh::PlanOrigin::Ordinary, TimingOrigin::Ordinary)
         };
         DiffusionPlan {
             owner: Arc::clone(&self.plan_owner),
@@ -3760,11 +3824,14 @@ mod tests {
         };
         scheduler.admit(spec.clone(), 0).unwrap();
 
-        // First launch of each stage is Discovery (unmeasured duration == 0).
+        // First launch of each stage is Discovery (unmeasured duration == 0) and
+        // must be isolated with empty-queue and trailing barriers.
         let p_enc = scheduler.plan(0).unwrap();
         assert_eq!(p_enc.origin, TimingOrigin::Discovery);
         assert_eq!(p_enc.duration_ns, 0);
+        assert!(p_enc.step.requires_empty_queue && p_enc.step.blocks_following);
         scheduler.commit(&p_enc, Fence(1), 0).unwrap();
+        assert!(scheduler.plan(0).is_none());
         scheduler
             .complete(
                 Fence(1),
@@ -3777,7 +3844,10 @@ mod tests {
 
         let p_d0 = scheduler.plan(80 * MS).unwrap();
         assert_eq!(p_d0.origin, TimingOrigin::Discovery);
+        assert!(p_d0.step.requires_empty_queue && p_d0.step.blocks_following);
         scheduler.commit(&p_d0, Fence(2), 80 * MS).unwrap();
+        // Discovery denoise must block a second duplicate Discovery frame from pipelining.
+        assert!(scheduler.plan(80 * MS).is_none());
         scheduler
             .complete(
                 Fence(2),
@@ -3813,9 +3883,11 @@ mod tests {
             )
             .unwrap();
 
-        // Accrue refresh credit via an ordinary step and advance past TTL to trigger Refresh.
+        // Accrue refresh credit via an ordinary step and advance past TTL.
+        // A stale ordinary winner refreshes for free (Ordinary + exclusive barrier)
+        // without consuming refresh credit.
         let mut t = 280 * MS;
-        scheduler.admit(spec, t).unwrap();
+        scheduler.admit(spec.clone(), t).unwrap();
         let p = scheduler.plan(t).unwrap();
         scheduler.commit(&p, Fence(5), t).unwrap();
         t += 3_000 * MS;
@@ -3828,9 +3900,167 @@ mod tests {
             )
             .unwrap();
         assert!(!scheduler.stale_cost_keys().is_empty());
-        let p_refresh = scheduler.plan(t).unwrap();
+        let credit_before = scheduler.0.refresh.credit_ns;
+        let p_stale_ordinary = scheduler.plan(t).unwrap();
+        assert_eq!(p_stale_ordinary.origin, TimingOrigin::Ordinary);
+        assert!(
+            p_stale_ordinary.step.requires_empty_queue
+                && p_stale_ordinary.step.blocks_following
+        );
+        scheduler.commit(&p_stale_ordinary, Fence(6), t).unwrap();
+        assert!(scheduler.0.refresh.credit_ns >= credit_before);
+        t += 50 * MS;
+        scheduler
+            .complete(
+                Fence(6),
+                &ok_records(2, &p_stale_ordinary.step, Fence(6)),
+                gpu_timing(50 * MS, false),
+                t,
+            )
+            .unwrap();
+
+        // With two batch shapes &[1, 2], a stale non-winning shape triggers a funded Refresh probe.
+        let catalog2 = make_catalog(2, &[(512, 512, 1024)], &[1, 2], 1, 50);
+        let mut sched2 = DiffusionScheduler::new(catalog2, policy).unwrap();
+        seed_costs(&mut sched2, 80, &[(1, 50), (2, 60)], 100);
+        let spec3 = DiffusionRequestSpec {
+            total_steps: 3,
+            ..spec
+        };
+        sched2.admit(spec3.clone(), 0).unwrap();
+        sched2.admit(spec3, 0).unwrap();
+        // Encode both requests within TTL so both reach Denoise with fresh costs.
+        let mut fence = 1u64;
+        let mut now = 0u64;
+        for _ in 0..2 {
+            let pe = sched2.plan(now).unwrap();
+            assert_eq!(pe.step.kind, GraphKind::DiffusionEncode);
+            sched2.commit(&pe, Fence(fence), now).unwrap();
+            now += 80 * MS;
+            sched2
+                .complete(
+                    Fence(fence),
+                    &ok_records(2, &pe.step, Fence(fence)),
+                    gpu_timing(80 * MS, false),
+                    now,
+                )
+                .unwrap();
+            fence += 1;
+        }
+        // Run one ordinary b2 denoise step that keeps b2 fresh at 60 ms while aging b1 past TTL.
+        let pb2 = sched2.plan(now).unwrap();
+        assert_eq!(pb2.step.kind, GraphKind::DiffusionDenoise);
+        assert_eq!(pb2.cost_key().batch, 2);
+        sched2.commit(&pb2, Fence(fence), now).unwrap();
+        now += 250 * MS;
+        sched2
+            .complete(
+                Fence(fence),
+                &ok_records(2, &pb2.step, Fence(fence)),
+                gpu_timing(60 * MS, false),
+                now,
+            )
+            .unwrap();
+        fence += 1;
+        // Now denoise_b2 is fresh and winning (60 ms for 2 lanes), while denoise_b1 is stale;
+        // with refresh credit ready, refresh probes the non-winning stale shape (b1).
+        sched2.0.refresh.credit_ns = (5 * MS) as f64;
+        let p_refresh = sched2.plan(now).unwrap();
         assert_eq!(p_refresh.origin, TimingOrigin::Refresh);
+        assert_eq!(p_refresh.cost_key().batch, 1);
         assert!(p_refresh.step.requires_empty_queue && p_refresh.step.blocks_following);
+        sched2.commit(&p_refresh, Fence(fence), now).unwrap();
+    }
+
+    #[test]
+    fn denoise_with_output_bindings_requires_empty_queue_and_blocks_following() {
+        let mut catalog = make_catalog(2, &[(512, 512, 1024)], &[1], 1, 10);
+        catalog.denoise_graphs[0].has_output_bindings = true;
+        let mut scheduler =
+            DiffusionScheduler::new(catalog, DiffusionPolicyConfig::throughput()).unwrap();
+        seed_costs(&mut scheduler, 80, &[(1, 50)], 100);
+        let spec = DiffusionRequestSpec {
+            resolution_index: 0,
+            prompt_tokens: 16,
+            total_steps: 4,
+            vision_patches: Vec::new(),
+        };
+        scheduler.admit(spec, 0).unwrap();
+        let p_enc = scheduler.plan(0).unwrap();
+        scheduler.commit(&p_enc, Fence(1), 0).unwrap();
+        scheduler
+            .complete(
+                Fence(1),
+                &ok_records(2, &p_enc.step, Fence(1)),
+                gpu_timing(80 * MS, false),
+                80 * MS,
+            )
+            .unwrap();
+
+        let p_d0 = scheduler.plan(80 * MS).unwrap();
+        assert_eq!(p_d0.step.kind, GraphKind::DiffusionDenoise);
+        assert!(p_d0.step.requires_empty_queue && p_d0.step.blocks_following);
+        scheduler.commit(&p_d0, Fence(2), 80 * MS).unwrap();
+        // Must not pipeline a second denoise frame while output_bindings denoise is in flight.
+        assert!(scheduler.plan(80 * MS).is_none());
+    }
+
+    #[test]
+    fn admit_diffusion_returns_typed_admission_errors() {
+        let catalog = make_catalog(1, &[(512, 512, 1024)], &[1], 2, 10);
+        let mut scheduler =
+            DiffusionScheduler::new(catalog, DiffusionPolicyConfig::default()).unwrap();
+        let bad_res = scheduler.admit(
+            DiffusionRequestSpec {
+                resolution_index: 9,
+                prompt_tokens: 16,
+                total_steps: 4,
+                vision_patches: Vec::new(),
+            },
+            0,
+        );
+        assert!(matches!(
+            bad_res.unwrap_err(),
+            crate::Error::Admission(crate::AdmissionError::Invalid(_))
+        ));
+        let bad_steps = scheduler.admit(
+            DiffusionRequestSpec {
+                resolution_index: 0,
+                prompt_tokens: 16,
+                total_steps: 1,
+                vision_patches: Vec::new(),
+            },
+            0,
+        );
+        assert!(matches!(
+            bad_steps.unwrap_err(),
+            crate::Error::Admission(crate::AdmissionError::Invalid(_))
+        ));
+        let bad_prompt = scheduler.admit(
+            DiffusionRequestSpec {
+                resolution_index: 0,
+                prompt_tokens: 9999,
+                total_steps: 4,
+                vision_patches: Vec::new(),
+            },
+            0,
+        );
+        assert!(matches!(
+            bad_prompt.unwrap_err(),
+            crate::Error::Admission(crate::AdmissionError::Invalid(_))
+        ));
+        let ok_spec = DiffusionRequestSpec {
+            resolution_index: 0,
+            prompt_tokens: 16,
+            total_steps: 4,
+            vision_patches: Vec::new(),
+        };
+        scheduler.admit(ok_spec.clone(), 0).unwrap();
+        let cap_err = scheduler.admit(ok_spec, 0);
+        assert!(matches!(
+            cap_err.unwrap_err(),
+            crate::Error::Admission(crate::AdmissionError::Capacity(_))
+        ));
     }
 
     #[test]
@@ -3932,7 +4162,7 @@ mod lifecycle_tests {
     use crate::execution::{GraphDescriptor, SamplingMode};
     use std::collections::{HashSet, VecDeque};
 
-    type Projection = [u64; 40];
+    type Projection = [u64; 37];
     type Action = [u64; 3];
 
     const MAX_SUBMISSIONS: u64 = 6;
@@ -3941,10 +4171,6 @@ mod lifecycle_tests {
     const MAX_DEPTH: usize = 10;
 
     const NO_SLOT: u64 = 2;
-    const D2H_IDLE: u64 = 0;
-    const D2H_RESERVED: u64 = 1;
-    const D2H_IN_FLIGHT: u64 = 2;
-    const D2H_DONE: u64 = 3;
 
     #[derive(Clone)]
     struct HwQueueEntry {
@@ -3955,11 +4181,6 @@ mod lifecycle_tests {
     struct Fixture {
         scheduler: DiffusionScheduler,
         hw_queue: VecDeque<HwQueueEntry>,
-        d2h_state: u64,
-        d2h_fence: u64,
-        d2h_gen: u64,
-        hw_d2h_slot: u64,
-        hw_d2h_gen: u64,
         last_plan: Option<DiffusionPlan>,
         now_ns: u64,
     }
@@ -4190,11 +4411,6 @@ mod lifecycle_tests {
             Self {
                 scheduler,
                 hw_queue: VecDeque::new(),
-                d2h_state: D2H_IDLE,
-                d2h_fence: 0,
-                d2h_gen: 0,
-                hw_d2h_slot: NO_SLOT,
-                hw_d2h_gen: 0,
                 last_plan: None,
                 now_ns: 0,
             }
@@ -4217,7 +4433,7 @@ mod lifecycle_tests {
         fn projection(&self) -> Projection {
             let s = &self.scheduler.0;
             let diff = s.diffusion.as_ref().unwrap();
-            let mut v = [0u64; 40];
+            let mut v = [0u64; 37];
             v[0] = s.submitted.0;
             v[1] = s.completed.0;
             for (slot_idx, slot) in s.slots.iter().enumerate() {
@@ -4241,12 +4457,15 @@ mod lifecycle_tests {
             for parity in 0..2 {
                 v[16 + parity] = diff.frame_owner[parity].map_or(0, |f| f.0);
             }
-            v[18] = diff.rgb_buf_owner.map_or(NO_SLOT, |o| o.slot as u64);
-            v[19] = self.d2h_state;
-            v[20] = self.d2h_fence;
-            v[21] = self.d2h_gen;
-            v[22] = self.hw_d2h_slot;
-            v[23] = self.hw_d2h_gen;
+            if let Some(owner) = diff.rgb_buf_owner {
+                v[18] = owner.slot as u64;
+                v[19] = owner.fence.0;
+                v[20] = owner.generation;
+            } else {
+                v[18] = NO_SLOT;
+                v[19] = 0;
+                v[20] = 0;
+            }
 
             for (idx, ((fence, raw_sub), hw)) in
                 s.submissions.iter().zip(self.hw_queue.iter()).enumerate()
@@ -4254,7 +4473,7 @@ mod lifecycle_tests {
                 let sub = raw_sub.as_diffusion().unwrap();
                 assert!(idx < 2);
                 assert_eq!(*fence, hw.fence);
-                let base = 24 + idx * 8;
+                let base = 21 + idx * 8;
                 v[base] = fence.0;
                 v[base + 1] = kind_code(sub.step.kind);
                 let mut mask = 0u64;
@@ -4263,14 +4482,7 @@ mod lifecycle_tests {
                     v[base + 5 + lane.slot] = u64::from(lane.step_index);
                 }
                 v[base + 2] = mask;
-                // DiffusionLifecycle models KindEncode with barrier = 0 and exclusive
-                // barriers on KindDecode and final-step KindDenoise.
-                v[base + 3] = match sub.step.kind {
-                    GraphKind::DiffusionEncode => 0,
-                    GraphKind::DiffusionDecode => 1,
-                    GraphKind::DiffusionDenoise => u64::from(sub.step.blocks_following),
-                    _ => unreachable!(),
-                };
+                v[base + 3] = u64::from(sub.step.blocks_following);
                 v[base + 4] = fence.0 % 2;
                 v[base + 7] = u64::from(hw.gpu_done);
             }
@@ -4315,7 +4527,7 @@ mod lifecycle_tests {
             let s = &self.scheduler.0;
             let diff = s.diffusion.as_ref().unwrap();
             let mut actions = Vec::new();
-            actions.push([9, 0, 0]);
+            actions.push([8, 0, 0]);
 
             // Admit into the first free slot that still has generation budget.
             if let Some(slot_idx) = s.slots.iter().enumerate().find_map(|(idx, slot)| {
@@ -4359,33 +4571,26 @@ mod lifecycle_tests {
                 actions.push([5, 0, 0]);
             }
 
-            // D2hFinish: in-flight rank-0 RGB D2H transfer finishes.
-            if self.d2h_state == D2H_IN_FLIGHT {
-                actions.push([6, 0, 0]);
-            }
-
-            // Complete: oldest frame finishes once GPU compute (and D2H for Decode) is done.
-            if let Some((&fence, raw_sub)) = s.submissions.first_key_value() {
-                let sub = raw_sub.as_diffusion().unwrap();
+            // Complete: oldest frame finishes once GPU compute (and synchronous
+            // output-binding readback for Decode) is done.
+            if let Some((&fence, _)) = s.submissions.first_key_value() {
                 let head_hw = self.hw_queue.front().unwrap();
                 assert_eq!(head_hw.fence, fence);
-                let d2h_ready =
-                    sub.step.kind != GraphKind::DiffusionDecode || self.d2h_state == D2H_DONE;
-                if head_hw.gpu_done && d2h_ready {
-                    actions.push([7, 0, 0]);
+                if head_hw.gpu_done {
+                    actions.push([6, 0, 0]);
                 }
             }
 
             // Cancel any live slot.
             for (idx, slot) in s.slots.iter().enumerate() {
                 if slot.diffusion.is_some() {
-                    actions.push([8, idx as u64, 0]);
+                    actions.push([7, idx as u64, 0]);
                 }
             }
 
             // ConfirmedDrain whenever anything is active, retiring, or queued.
             if self.scheduler.has_active_or_queued() {
-                actions.push([10, 0, 0]);
+                actions.push([9, 0, 0]);
             }
 
             actions
@@ -4419,19 +4624,6 @@ mod lifecycle_tests {
                         fence,
                         gpu_done: false,
                     });
-                    if plan.step.kind == GraphKind::DiffusionDecode {
-                        let owner = self
-                            .scheduler
-                            .0
-                            .diffusion
-                            .as_ref()
-                            .unwrap()
-                            .rgb_buf_owner
-                            .unwrap();
-                        self.d2h_state = D2H_RESERVED;
-                        self.d2h_fence = fence.0;
-                        self.d2h_gen = owner.generation;
-                    }
                     self.last_plan = Some(plan);
                 }
                 5 => {
@@ -4440,38 +4632,10 @@ mod lifecycle_tests {
                         .iter()
                         .position(|hw| !hw.gpu_done)
                         .expect("gpu_produce requires an unfinished queued frame");
-                    let fence = self.hw_queue[pos].fence;
                     self.hw_queue[pos].gpu_done = true;
-                    if self.scheduler.0.submissions[&fence]
-                        .as_diffusion()
-                        .unwrap()
-                        .step
-                        .kind
-                        == GraphKind::DiffusionDecode
-                    {
-                        let owner = self
-                            .scheduler
-                            .0
-                            .diffusion
-                            .as_ref()
-                            .unwrap()
-                            .rgb_buf_owner
-                            .unwrap();
-                        self.d2h_state = D2H_IN_FLIGHT;
-                        self.hw_d2h_slot = owner.slot as u64;
-                        self.hw_d2h_gen = owner.generation;
-                    }
                 }
                 6 => {
-                    assert_eq!(self.d2h_state, D2H_IN_FLIGHT);
-                    self.d2h_state = D2H_DONE;
-                    self.hw_d2h_slot = NO_SLOT;
-                    self.hw_d2h_gen = 0;
-                }
-                7 => {
-                    let (&fence, raw_sub) = self.scheduler.0.submissions.first_key_value().unwrap();
-                    let was_decode =
-                        raw_sub.as_diffusion().unwrap().step.kind == GraphKind::DiffusionDecode;
+                    let (&fence, _) = self.scheduler.0.submissions.first_key_value().unwrap();
                     let records = self.completion_records(fence);
                     self.now_ns += 1_000_000;
                     let events = self
@@ -4490,13 +4654,8 @@ mod lifecycle_tests {
                     }
                     let popped = self.hw_queue.pop_front().unwrap();
                     assert_eq!(popped.fence, fence);
-                    if was_decode {
-                        self.d2h_state = D2H_IDLE;
-                        self.d2h_fence = 0;
-                        self.d2h_gen = 0;
-                    }
                 }
-                8 => {
+                7 => {
                     let slot = action[1] as usize;
                     let handle = self.scheduler.0.slots[slot]
                         .diffusion
@@ -4505,21 +4664,16 @@ mod lifecycle_tests {
                         .handle;
                     assert!(self.scheduler.cancel(handle));
                 }
-                9 => {
+                8 => {
                     assert!(
                         self.scheduler.release_after_shutdown(false).is_err(),
                         "unconfirmed drain accepted resource release"
                     );
                     assert_eq!(self.state_key(), before, "unconfirmed drain mutated state");
                 }
-                10 => {
+                9 => {
                     self.scheduler.release_after_shutdown(true).unwrap();
                     self.hw_queue.clear();
-                    self.d2h_state = D2H_IDLE;
-                    self.d2h_fence = 0;
-                    self.d2h_gen = 0;
-                    self.hw_d2h_slot = NO_SLOT;
-                    self.hw_d2h_gen = 0;
                 }
                 _ => unreachable!(),
             }
@@ -4537,11 +4691,9 @@ mod lifecycle_tests {
         trailing_barrier_chained: bool,
         committed_decode: bool,
         gpu_produced: bool,
-        d2h_finished: bool,
         completed: bool,
         cancelled_idle: bool,
-        cancelled_in_flight_denoise: bool,
-        cancelled_in_flight_d2h: bool,
+        cancelled_in_flight: bool,
         unconfirmed_drain: bool,
         confirmed_drain: bool,
         rejected_out_of_order: bool,
@@ -4652,22 +4804,11 @@ mod lifecycle_tests {
                     next.apply(step);
                 }
                 let was_two_pending_before = next.scheduler.0.submissions.len() == 1;
-                let was_d2h_in_flight = next.d2h_state == D2H_IN_FLIGHT;
-                let cancel_slot_waiting = action[0] == 8
+                let cancel_slot_waiting = action[0] == 7
                     && next.scheduler.0.slots[action[1] as usize]
                         .diffusion
                         .as_ref()
-                        .is_some_and(|r| {
-                            r.last_use > next.scheduler.completed_fence()
-                                || next
-                                    .scheduler
-                                    .0
-                                    .diffusion
-                                    .as_ref()
-                                    .unwrap()
-                                    .rgb_buf_owner
-                                    .is_some_and(|o| o.slot == action[1] as usize)
-                        });
+                        .is_some_and(|r| r.last_use > next.scheduler.completed_fence());
 
                 next.apply(action);
                 let after = next.projection();
@@ -4697,19 +4838,16 @@ mod lifecycle_tests {
                     }
                     4 => coverage.committed_decode = true,
                     5 => coverage.gpu_produced = true,
-                    6 => coverage.d2h_finished = true,
-                    7 => coverage.completed = true,
-                    8 => {
+                    6 => coverage.completed = true,
+                    7 => {
                         if !cancel_slot_waiting {
                             coverage.cancelled_idle = true;
-                        } else if was_d2h_in_flight {
-                            coverage.cancelled_in_flight_d2h = true;
                         } else {
-                            coverage.cancelled_in_flight_denoise = true;
+                            coverage.cancelled_in_flight = true;
                         }
                     }
-                    9 => coverage.unconfirmed_drain = true,
-                    10 => coverage.confirmed_drain = true,
+                    8 => coverage.unconfirmed_drain = true,
+                    9 => coverage.confirmed_drain = true,
                     _ => unreachable!(),
                 }
 
@@ -4756,22 +4894,14 @@ mod lifecycle_tests {
             coverage.gpu_produced,
             "missing GpuProduce coverage: {coverage:?}"
         );
-        assert!(
-            coverage.d2h_finished,
-            "missing D2hFinish coverage: {coverage:?}"
-        );
         assert!(coverage.completed, "missing Complete coverage: {coverage:?}");
         assert!(
             coverage.cancelled_idle,
             "missing idle cancel coverage: {coverage:?}"
         );
         assert!(
-            coverage.cancelled_in_flight_denoise,
+            coverage.cancelled_in_flight,
             "missing in-flight cancel coverage: {coverage:?}"
-        );
-        assert!(
-            coverage.cancelled_in_flight_d2h,
-            "missing in-flight D2H cancel coverage: {coverage:?}"
         );
         assert!(
             coverage.unconfirmed_drain,

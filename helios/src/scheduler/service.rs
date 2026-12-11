@@ -493,11 +493,14 @@ impl RequestScheduler {
     }
 
     /// Shared service-price adaptation time constant across all active slots.
-    /// Unified text-and-diffusion cores use `self.policy.adaptation_ms` so every
-    /// contender integrates GPU-time share on the same timescale; diffusion-only
-    /// cores keep the diffusion policy's adaptation constant.
+    /// Diffusion-only cores and omni cores with no active text requests use
+    /// `diff.policy.adaptation_ms` so diffusion bursts do not collapse to
+    /// round-robin under text's 100 ms timescale; when text requests are active
+    /// on an omni core, all contenders integrate GPU-time share on
+    /// `self.policy.adaptation_ms`.
     pub(super) fn service_adaptation_ms(&self) -> f64 {
-        if self.text_enabled {
+        let has_live_text = self.text_enabled && self.slots.iter().any(|slot| slot.request.is_some());
+        if has_live_text {
             self.policy.adaptation_ms
         } else {
             self.diffusion
@@ -613,19 +616,6 @@ impl RequestScheduler {
                     service
                         .deliveries
                         .get_or_insert_with(|| ServicePrice::initial(reference.served_share));
-                }
-            } else if let Some(req) = self.slots[slot]
-                .diffusion
-                .as_mut()
-                .filter(|r| r.handle == participant.handle)
-            {
-                req.service
-                    .tokens
-                    .get_or_insert_with(|| ServicePrice::initial(1.0 / count as f64));
-                if participant.delivery_rate.is_some() {
-                    req.service
-                        .deliveries
-                        .get_or_insert_with(|| ServicePrice::initial(1.0));
                 }
             }
         }

@@ -3467,6 +3467,16 @@ impl RequestScheduler {
             };
         }
 
+        let text_probe = text.origin.is_probe();
+        let diff_probe = diffusion.is_probe();
+        if text_probe != diff_probe {
+            return if text_probe {
+                UnifiedPlan::Text(text)
+            } else {
+                UnifiedPlan::Diffusion(diffusion)
+            };
+        }
+
         let diff_terminal = diffusion.step.kind == GraphKind::DiffusionDecode
             && self
                 .diffusion

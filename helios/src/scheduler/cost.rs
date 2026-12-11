@@ -660,8 +660,13 @@ impl<K: Copy + Eq + std::hash::Hash> FixedCostTable<K> {
     }
 
     pub fn is_fresh(&self, key: K) -> bool {
+        self.is_fresh_at(key, self.now_ns)
+    }
+
+    pub fn is_fresh_at(&self, key: K, now_ns: u64) -> bool {
+        let now_ns = self.now_ns.max(now_ns);
         self.entry(key)
-            .is_some_and(|estimate| estimate.fresh(self.now_ns, self.ttl_ns))
+            .is_some_and(|estimate| estimate.fresh(now_ns, self.ttl_ns))
     }
 
     pub fn stale_keys(&self) -> impl Iterator<Item = K> + '_ {

@@ -40,7 +40,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "KV_MIGRATION_EDGE ", 10),
           ("DiffusionLifecycle",
            "scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model",
-           "DIFFUSION_LIFECYCLE_EDGE ", 40)]
+           "DIFFUSION_LIFECYCLE_EDGE ", 37)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 OBSERVED_BRIDGES = {
@@ -61,8 +61,7 @@ OBSERVED_BRIDGES = {
         "                    st.scheduledSteps[0], st.scheduledSteps[1],\n"
         "                    st.totalSteps[0], st.totalSteps[1],\n"
         "                    st.frameOwner[0], st.frameOwner[1],\n"
-        "                    st.rgbBufOwner, st.d2hState, st.d2hFence, st.d2hGen,\n"
-        "                    st.hwD2hSlot, st.hwD2hGen,\n"
+        "                    st.rgbBufOwner, st.rgbBufFence, st.rgbBufGen,\n"
         "                    QField(st, 1, \"fence\"), QField(st, 1, \"kind\"), QMask(st, 1),\n"
         "                    QField(st, 1, \"barrier\"), QField(st, 1, \"frame\"),\n"
         "                    QStep(st, 1, 0), QStep(st, 1, 1), QGpuDone(st, 1),\n"
@@ -91,14 +90,11 @@ OBSERVED_BRIDGES = {
         "        totalSteps |-> [s \\in Slots |-> v[15 + s]],\n"
         "        frameOwner |-> [p \\in FrameParities |-> v[17 + p]],\n"
         "        rgbBufOwner |-> v[19],\n"
-        "        d2hState |-> v[20],\n"
-        "        d2hFence |-> v[21],\n"
-        "        d2hGen |-> v[22],\n"
-        "        hwD2hSlot |-> v[23],\n"
-        "        hwD2hGen |-> v[24],\n"
-        "        queue |-> IF v[25] = 0 THEN <<>>\n"
-        "                  ELSE IF v[33] = 0 THEN <<entry(25)>>\n"
-        "                  ELSE <<entry(25), entry(33)>>]\n"
+        "        rgbBufFence |-> v[20],\n"
+        "        rgbBufGen |-> v[21],\n"
+        "        queue |-> IF v[22] = 0 THEN <<>>\n"
+        "                  ELSE IF v[30] = 0 THEN <<entry(22)>>\n"
+        "                  ELSE <<entry(22), entry(30)>>]\n"
         "ObservedSafe(st) ==\n"
         "    /\\ WellTyped(st)\n"
         "    /\\ OrderedCompletionsAt(st)\n"
@@ -107,9 +103,8 @@ OBSERVED_BRIDGES = {
         "    /\\ FeedbackIsExclusiveAt(st)\n"
         "    /\\ FrameParityDisjointAt(st)\n"
         "    /\\ RgbBufferExclusiveAt(st)\n"
-        "    /\\ NoSlotReuseBeforeD2hAt(st)\n"
+        "    /\\ NoSlotReuseBeforeDecodeCompleteAt(st)\n"
         "    /\\ ScheduledStepConsistencyAt(st)\n"
-        "    /\\ CancelPreservesInFlightD2hAt(st)\n"
         "ObservedState(v) == Decode(v)\n"
         "AllowedEdge(edge) ==\n"
         "    LET before == Decode(edge[1])\n"
@@ -124,11 +119,10 @@ OBSERVED_BRIDGES = {
         "         [] action[1] = 3 -> CommitDenoise(before, after, action[2])\n"
         "         [] action[1] = 4 -> CommitDecode(before, after, action[2])\n"
         "         [] action[1] = 5 -> GpuProduce(before, after)\n"
-        "         [] action[1] = 6 -> D2hFinish(before, after)\n"
-        "         [] action[1] = 7 -> Complete(before, after)\n"
-        "         [] action[1] = 8 -> Cancel(before, after, action[2])\n"
-        "         [] action[1] = 9 -> UnconfirmedDrain(before, after)\n"
-        "         [] action[1] = 10 -> ConfirmedDrain(before, after)\n"
+        "         [] action[1] = 6 -> Complete(before, after)\n"
+        "         [] action[1] = 7 -> Cancel(before, after, action[2])\n"
+        "         [] action[1] = 8 -> UnconfirmedDrain(before, after)\n"
+        "         [] action[1] = 9 -> ConfirmedDrain(before, after)\n"
         "         [] OTHER -> FALSE\n"
     ),
 }
@@ -508,40 +502,25 @@ def main():
                 ("RankDispatch", "!.failed = TRUE]", "!.failed = TRUE, !.released = TRUE]",
                  "FailureRetainsOwnership"),
                 ("DiffusionLifecycle",
-                 "waiting == before.lastUse[slot] > before.completed \\/ before.rgbBufOwner = slot",
                  "waiting == before.lastUse[slot] > before.completed",
-                 "NoSlotReuseBeforeD2h"),
+                 "waiting == FALSE",
+                 "QueuedReferencesRetainOwnership"),
                 ("DiffusionLifecycle",
-                 "       IN after = [before EXCEPT !.phase[slot] = IF waiting THEN Retiring ELSE Free,\n"
-                 "                                 !.lastUse[slot] = IF waiting THEN @ ELSE 0,\n"
-                 "                                 !.stage[slot] = IF waiting THEN @ ELSE StageNone,\n"
-                 "                                 !.completedSteps[slot] = IF waiting THEN @ ELSE 0,\n"
-                 "                                 !.scheduledSteps[slot] = IF waiting THEN @ ELSE 0,\n"
-                 "                                 !.totalSteps[slot] = IF waiting THEN @ ELSE 0]",
-                 "       IN LET dropD2h == before.rgbBufOwner = slot /\\ before.d2hState = D2hInFlight /\\ before.d2hFence <= before.completed\n"
-                 "              wait == waiting /\\ ~dropD2h\n"
-                 "          IN after = [before EXCEPT !.rgbBufOwner = IF dropD2h THEN NoSlot ELSE @,\n"
-                 "                                 !.d2hState = IF dropD2h THEN D2hIdle ELSE @,\n"
-                 "                                 !.d2hFence = IF dropD2h THEN 0 ELSE @,\n"
-                 "                                 !.d2hGen = IF dropD2h THEN 0 ELSE @,\n"
-                 "                                 !.phase[slot] = IF wait THEN Retiring ELSE Free,\n"
-                 "                                 !.lastUse[slot] = IF wait THEN @ ELSE 0,\n"
-                 "                                 !.stage[slot] = IF wait THEN @ ELSE StageNone,\n"
-                 "                                 !.completedSteps[slot] = IF wait THEN @ ELSE 0,\n"
-                 "                                 !.scheduledSteps[slot] = IF wait THEN @ ELSE 0,\n"
-                 "                                 !.totalSteps[slot] = IF wait THEN @ ELSE 0]",
-                 "CancelPreservesInFlightD2h"),
-                ("DiffusionLifecycle",
-                 "       /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
-                 "          \\/ (\\A i \\in 1..Len(before.queue) :\n"
-                 "                 before.queue[i].kind = KindDenoise /\\ before.queue[i].barrier = 0)",
+                 "       /\\ \\A i \\in 1..Len(before.queue) : before.queue[i].barrier = 0",
                  "       /\\ TRUE",
                  "FeedbackIsExclusive"),
                 ("DiffusionLifecycle",
-                 "       /\\ before.rgbBufOwner = NoSlot\n"
-                 "       /\\ before.d2hState = D2hIdle",
-                 "       /\\ TRUE",
+                 "nextRgbBufOwner == IF isDecode THEN NoSlot ELSE before.rgbBufOwner",
+                 "nextRgbBufOwner == before.rgbBufOwner",
                  "RgbBufferExclusive"),
+                ("DiffusionLifecycle",
+                 "       /\\ Len(before.queue) = 0\n"
+                 "       /\\ before.frameOwner[parity] = 0\n"
+                 "       /\\ before.phase[slot] = Live",
+                 "       /\\ Len(before.queue) < 2\n"
+                 "       /\\ before.frameOwner[parity] = 0\n"
+                 "       /\\ before.phase[slot] = Live",
+                 "FeedbackIsExclusive"),
                 ("DispatchRing",
                  "    IF s.decisionEpoch >= e THEN (IF s.decisionCommit THEN \"Commit\" ELSE \"Cancel\")\n"
                  "    ELSE IF s.drain THEN \"Drain\"",
@@ -736,8 +715,8 @@ def main():
                  "        if request.phase == RequestPhase::Inbound {",
                  "finish_for_park accepted a request with pending GPU work"),
                 ("prefill tail chains behind decode",
-                 ".all(|step| step.kind == GraphKind::Prefill && !step.requires_feedback)",
-                 ".all(|step| !step.requires_feedback)",
+                 ".is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)",
+                 ".is_some_and(|_step| !sub.blocks_following)",
                  "prefill tail must require empty queue behind in-flight Decode"),
             ])
             check_mutations(cargo, ROOT / "helios/src/scheduler/policy.rs", TEST, [
@@ -1420,6 +1399,30 @@ def main():
                      "                    }",
                      "                    let _ = page;",
                      "lane 1 must see lane 0's aliased backing consumption and cp1's retained refs under growth pressure 6"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/diffusion.rs",
+                "scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model",
+                [
+                    ("diffusion out-of-order completion guard bypass",
+                     "        if self.submissions.first_key_value().map(|(next, _)| *next) != Some(fence) {\n"
+                     "            return Err(\"completion fence must match the oldest submitted step\".into());\n"
+                     "        }",
+                     "        if !self.submissions.contains_key(&fence) {\n"
+                     "            return Err(\"completion fence must match the oldest submitted step\".into());\n"
+                     "        }",
+                     "out-of-order completion accepted"),
+                    ("diffusion stale generation completion guard bypass",
+                     "                || record.generation != lane.generation as i64\n"
+                     "                || record.submission_sequence != fence.0 as i64",
+                     "                || record.submission_sequence != fence.0 as i64",
+                     "stale generation completion accepted"),
+                    ("diffusion retirement last_use fence guard bypass",
+                     "        let waiting = req.last_use > completed || rgb_owner_matches;",
+                     "        let waiting = false;",
+                     "queued lane lost slot ownership before completion"),
                 ],
             )
             restored_bin = build_test_binary(cargo)
