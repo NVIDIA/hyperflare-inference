@@ -118,7 +118,7 @@ def _populate_default_text_outputs(server, execution):
     ``GraphContract.outputs`` automatically emit typed ``TEXT_TOKENS``, ``LOGPROBS``, and
     ``PROMPT_LOGPROBS`` bindings on wire.
     """
-    from .contract import text_outputs
+    from .contract import _TEXT_FORWARD_KINDS, text_outputs
 
     if not isinstance(server, Mapping) or not isinstance(execution, Mapping):
         return server
@@ -131,7 +131,12 @@ def _populate_default_text_outputs(server, execution):
     graphs = model_contract.get("graphs")
     if not isinstance(graphs, list) or not graphs:
         return server
-    if any(isinstance(graph, Mapping) and graph.get("outputs") for graph in graphs):
+    if any(
+        isinstance(graph, Mapping)
+        and _graph_operation_kind_name(graph.get("kind")) in _TEXT_FORWARD_KINDS
+        and graph.get("outputs")
+        for graph in graphs
+    ):
         return server
     buffers = execution.get("buffers")
     if not isinstance(buffers, list):

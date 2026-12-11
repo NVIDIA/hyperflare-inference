@@ -771,3 +771,109 @@ def test_diffusion_encode_vision_bindings_protobuf_round_trip():
     assert restored_sources["vision_feature_slot"] == pb.IMAGE_FEATURE_SLOT
 
 
+def test_populate_default_text_outputs_backfills_omni_text_graphs():
+    from ignition.preparation.runtime_core import _populate_default_text_outputs
+
+    img_out = c.output_binding("rgb_landscape", pb.IMAGE_RGB_U8, default_variant=True)
+    server = {
+        "model_contract": {
+            "vocabulary": 32000,
+            "graphs": [
+                {"graph": "decode_b1", "kind": pb.DECODE, "inputs": [], "outputs": []},
+                {"graph": "diffusion_decode_b1", "kind": pb.DIFFUSION_DECODE, "inputs": [], "outputs": [img_out]},
+            ],
+        },
+    }
+    execution = {
+        "buffers": [
+            {"name": "completion_records"},
+            {"name": "completion_logprobs"},
+            {"name": "rgb_landscape"},
+        ],
+    }
+    result = _populate_default_text_outputs(server, execution)
+    by_name = {g["graph"]: g for g in result["model_contract"]["graphs"]}
+    assert [o["kind"] for o in by_name["decode_b1"]["outputs"]] == [pb.TEXT_TOKENS, pb.LOGPROBS]
+    assert by_name["diffusion_decode_b1"]["outputs"] == [img_out]
+
+
+def test_model_contract_iteration_bounds_requires_diffusion_graphs():
+    fe = c.frontend(
+        tools=None,
+        assistant_marker="<|assistant|>",
+        message_end_markers=[],
+        prefix_boundary=None,
+    )
+    bounds = c.iteration_bounds(min_steps=1, max_steps=16, default_steps=4)
+    text_decode = {
+        "graph": "decode_b1",
+        "kind": pb.DECODE,
+        "inputs": [],
+        "outputs": [],
+        "state": [],
+        "tuned_bindings": [],
+        "state_rows_per_request": 1,
+    }
+    diff_decode = {
+        "graph": "diffusion_decode_b1",
+        "kind": pb.DIFFUSION_DECODE,
+        "inputs": [],
+        "outputs": [c.output_binding("rgb", pb.IMAGE_RGB_U8, default_variant=True)],
+        "state": [],
+        "tuned_bindings": [],
+        "state_rows_per_request": 1,
+    }
+    with pytest.raises(ValueError, match="iteration_bounds is only valid on a diffusion"):
+        c.model_contract(
+            vocabulary=32000,
+            page_tokens=64,
+            graphs=[text_decode],
+            frontend=fe,
+            iteration_bounds=bounds,
+        )
+    with pytest.raises(ValueError, match="diffusion model_contract requires iteration_bounds"):
+        c.model_contract(
+            vocabulary=0,
+            input_vocabulary=32000,
+            page_tokens=0,
+            graphs=[diff_decode],
+            frontend=fe,
+            iteration_bounds=None,
+        )
+
+
+def test_zero_kv_reproduction_args_omit_prefill_chunk_and_round_trip():
+    from ignition.cli import parse_args
+    from ignition.declaration import Checkpoint, RankCosts, Recipe
+    from ignition.parameters import ParameterContext, RecipeParameters
+
+    checkpoint = Checkpoint(
+        alias="test-diff",
+        repository="org/test-diff",
+        revision="a" * 40,
+        architecture="TestDiffusion",
+        stored_bytes=1024,
+        device_bytes=1024,
+    )
+    params = RecipeParameters(tensor_parallel=1, max_concurrency=1, prefill_chunk=4096)
+    recipe = Recipe(
+        name="test_diffusion",
+        served_model_name="test-diff",
+        checkpoints=(checkpoint,),
+        context=128,
+        page_tokens=0,
+        ranks={1: RankCosts(state_row_bytes=64 << 20, page_bytes=0, graph_bytes=1 << 30)},
+        prepare=lambda *args, **kwargs: None,
+        usage=lambda *args, **kwargs: (),
+        sampling_defaults=None,
+        parameters=params,
+    )
+    ctx = ParameterContext(recipe=recipe, defaults=params)
+    repro = params.reproduction_args(ctx)
+    assert "--prefill-chunk-size" not in repro
+
+    parsed = parse_args(["export", "test-diff", *repro], recipes=(recipe,))
+    assert parsed.command == "export"
+    assert parsed.model == "test-diff"
+
+

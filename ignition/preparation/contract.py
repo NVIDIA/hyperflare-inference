@@ -130,7 +130,7 @@ def text_inputs(kind):
     return {v["buffer"]: v for v in values}
 
 
-_DIFFUSION_KINDS = ("diffusion_encode", "diffusion_denoise", "diffusion_decode")
+from .execution import _DIFFUSION_KINDS
 _TEXT_FORWARD_KINDS = frozenset({
     "prefill",
     "terminal_prefill",
@@ -398,9 +398,11 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, page_tok
                    frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None):
     resolved_input_vocabulary = vocabulary if input_vocabulary is None else input_vocabulary
     has_text = any(graph.get("kind") in _TEXT_FORWARD_GRAPH_OPS for graph in graphs)
-    has_diffusion = iteration_bounds is not None or any(
-        graph.get("kind") in _DIFFUSION_GRAPH_OPS for graph in graphs
-    )
+    has_diffusion = any(graph.get("kind") in _DIFFUSION_GRAPH_OPS for graph in graphs)
+    if (iteration_bounds is not None) != has_diffusion:
+        if has_diffusion:
+            raise ValueError("diffusion model_contract requires iteration_bounds")
+        raise ValueError("iteration_bounds is only valid on a diffusion model_contract")
     if has_text or not has_diffusion:
         if not vocabulary or not page_tokens:
             raise ValueError("text-generation model_contract requires positive vocabulary and page_tokens")

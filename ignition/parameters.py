@@ -1581,7 +1581,8 @@ class RecipeParameters(ParameterGroup):
                 args.extend(["--gpus", gpus])
 
         args.extend(["--max-concurrency", str(self.max_concurrency)])
-        args.extend(["--prefill-chunk-size", str(self.prefill_chunk)])
+        if _has_paged_prefill(self, ctx):
+            args.extend(["--prefill-chunk-size", str(self.prefill_chunk)])
 
         if self.speculation is None and ctx.defaults is not None and ctx.defaults.speculation is not None:
             args.append("--no-mtp")

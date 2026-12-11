@@ -474,7 +474,8 @@ class CoreStorage:
             ranges.extend(self._persistent_arena.unused_ranges())
         return ranges
 
-    # Keep each persistent slab below Heliopause's 64 GiB single-blob publish limit.
+    # Keep each persistent slab below Heliopause's single-blob publish limit
+    # (MAX_PUBLISHED_BLOB_BYTES = 64_000_000_000 bytes, ~59.6 GiB).
     MAX_PERSISTENT_ARENA_BYTES = 32 << 30
 
     def _persistent_empty(self, shape, stride, dtype, nbytes, alignment):
@@ -488,23 +489,23 @@ class CoreStorage:
             self._persistent_arenas = arenas
         arena = self._persistent_arena
         if arena is None or not arena.can_fit(dtype, nbytes, alignment):
-            if arena is not None:
-                used_total = sum(item.used for item in arenas)
-                if used_total + nbytes > self._persistent_total_bytes:
-                    raise MemoryError("persistent tensor storage exceeds its reserved device capacity")
-            slab_limit = min(self._persistent_total_bytes, self.MAX_PERSISTENT_ARENA_BYTES)
-            capacity = -(-slab_limit // self.granularity) * self.granularity
-            if nbytes > capacity:
+            used_total = sum(item.region.nbytes for item in arenas)
+            remaining = self._persistent_total_bytes - used_total
+            if nbytes > remaining:
                 raise MemoryError("persistent tensor storage exceeds its reserved device capacity")
+            slab_limit = min(remaining, self.MAX_PERSISTENT_ARENA_BYTES)
+            if nbytes > slab_limit:
+                raise MemoryError("persistent tensor storage exceeds its reserved device capacity")
+            reserved = -(-slab_limit // self.granularity) * self.granularity
             address = self._device_cursor
-            if address + capacity > self.DEVICE_BASE + self.RESERVATION_BYTES:
+            if address + reserved > self.DEVICE_BASE + self.RESERVATION_BYTES:
                 raise MemoryError("persistent storage address range exhausted")
             region = DeviceRegion(self.cuda, address, 0, self.device, gpudirect=self.gpudirect)
-            arena = PersistentTensorArena(region, capacity, self.granularity)
+            arena = PersistentTensorArena(region, slab_limit, self.granularity)
             arenas.append(arena)
             self._persistent_arena = arena
             self.persistent_regions.append(region)
-            self._device_cursor += capacity
+            self._device_cursor += reserved
         return arena.empty(shape, stride, dtype, nbytes, alignment)
 
     def _device_constant_allocator_cm(self):

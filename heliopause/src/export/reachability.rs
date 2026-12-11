@@ -120,6 +120,7 @@ impl Reachability {
     }
 
     pub(crate) fn execution(&mut self, execution: &wire::Execution) -> ExportResult<()> {
+        let mut buffer_names = HashSet::with_capacity(execution.buffers.len());
         for buffer in &execution.buffers {
             self.reference(
                 &buffer
@@ -128,26 +129,16 @@ impl Reachability {
                     .ok_or_else(|| invalid("execution buffer lacks allocation reference"))?
                     .allocation,
             )?;
+            buffer_names.insert(buffer.name.as_str());
         }
         for graph in &execution.graphs {
             for binding in &graph.output_bindings {
-                let buffer = execution
-                    .buffers
-                    .iter()
-                    .find(|buffer| buffer.name == binding.buffer_name)
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "graph output_binding references unregistered buffer {:?}",
-                            binding.buffer_name
-                        ))
-                    })?;
-                self.reference(
-                    &buffer
-                        .reference
-                        .as_ref()
-                        .ok_or_else(|| invalid("execution buffer lacks allocation reference"))?
-                        .allocation,
-                )?;
+                if !buffer_names.contains(binding.buffer_name.as_str()) {
+                    return Err(invalid(format!(
+                        "graph output_binding references unregistered buffer {:?}",
+                        binding.buffer_name
+                    )));
+                }
             }
         }
         for worker in &execution.persistent_workers {

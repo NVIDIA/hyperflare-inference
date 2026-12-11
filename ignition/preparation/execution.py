@@ -568,15 +568,9 @@ class PreparedExecution(PreparedGraphBundle):
         if "logprob_requested" in self.buffers:
             reserved += tuple(name for name in ("logprob_requested", "logprob_token_ids",
                                                 "logprob_token_id_counts") if name in self.buffers)
-        all_outputs = {
-            binding.buffer_name
-            for signature in self.signatures.values()
-            for binding in signature.output_bindings
-        }
         input_names = set(reserved)
         for signature in self.signatures.values():
             input_names.update(signature.inputs)
-        input_names.difference_update(all_outputs)
         for (name, tensor), (address, nbytes) in zip(self.buffers.items(), spans, strict=True):
             descriptors.append({"name": name, "address": address, "nbytes": nbytes,
                 "dtype": str(tensor.dtype).removeprefix("torch."),
