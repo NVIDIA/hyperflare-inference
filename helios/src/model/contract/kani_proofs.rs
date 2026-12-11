@@ -6,6 +6,48 @@
 use super::*;
 
 #[kani::proof]
+#[kani::unwind(8)]
+fn grammar_stay_pair_requires_unique_sources() {
+    use ValueSource::{Constant, GrammarStayActive, GrammarStayMask};
+
+    // Three inputs cover both orderings, a missing member, and a duplicate
+    // before or after a complete pair.
+    let sources = kani::any::<[u8; 3]>().map(|n| match n % 3 {
+        0 => Constant,
+        1 => GrammarStayMask,
+        _ => GrammarStayActive,
+    });
+    let graph = GraphContract {
+        graph: String::new(),
+        kind: GraphOperation::Speculative,
+        inputs: sources.map(|source| ValueBinding {
+            source,
+            buffer: String::new(),
+            indexing: InputIndexing::RequestRow,
+            value_offset: 0,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        }).into(),
+        state: Vec::new(),
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: Vec::new(),
+        pending_token: None,
+        tuned_bindings: Vec::new(),
+        outputs: Vec::new(),
+    };
+    let expected = [Constant, GrammarStayMask, GrammarStayActive]
+        .iter().all(|source| sources.contains(source));
+    let pair = graph.grammar_stay_bindings();
+    assert_eq!(pair.is_some(), expected);
+    if let Some((mask, active)) = pair {
+        assert_eq!(mask.source, GrammarStayMask);
+        assert_eq!(active.source, GrammarStayActive);
+    }
+}
+
+#[kani::proof]
 #[kani::unwind(16)]
 fn state_view_containment_matches_wide_arithmetic() {
     let same_buffer: bool = kani::any();

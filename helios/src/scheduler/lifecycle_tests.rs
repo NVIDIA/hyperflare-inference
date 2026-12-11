@@ -7,7 +7,7 @@
 use super::*;
 use std::collections::HashSet;
 
-type Projection = [u64; 18];
+type Projection = [u64; 20];
 type Action = [u64; 3];
 
 const MAX_SUBMISSIONS: u64 = 4;
@@ -228,7 +228,7 @@ impl Fixture {
 
     fn projection(&self) -> Projection {
         let s = &self.scheduler;
-        let mut result = [0; 18];
+        let mut result: Projection = [0; 20];
         result[0] = self.logical_fence(s.submitted);
         result[1] = self.logical_fence(s.completed);
         for (index, slot) in s.slots.iter().enumerate() {
@@ -259,6 +259,9 @@ impl Fixture {
                 slot.request
                     .as_ref()
                     .is_some_and(|request| request.grammar_constrained),
+            );
+            result[18 + index] = u64::from(
+                slot.request.as_ref().is_some_and(|request| request.grammar_stay_active),
             );
         }
         for (index, (fence, submission)) in s.submissions.iter().enumerate() {
@@ -473,6 +476,9 @@ impl Fixture {
                         && (!request.grammar_constrained || s.completed.0 > self.fence_origin)
                     {
                         actions.push([9, 0, 0]);
+                    }
+                    if request.phase == RequestPhase::Decode && request.pending == 0 && request.grammar_constrained {
+                        actions.push([10, index as u64, u64::from(!request.grammar_stay_active)]);
                     }
                 }
             }
@@ -695,6 +701,12 @@ impl Fixture {
                 s.set_grammar_constrained(handle, target).unwrap();
                 assert_eq!(s.request(handle).unwrap().grammar_constrained, target);
             }
+            10 => {
+                let handle = s.slots[action[1] as usize].request.as_ref().unwrap().handle;
+                let active = action[2] != 0;
+                s.set_grammar_stay_active(handle, active).unwrap();
+                assert_eq!(s.request(handle).unwrap().grammar_stay_active, active);
+            }
             _ => unreachable!(),
         }
         self.assert_ownership();
@@ -723,6 +735,10 @@ struct Coverage {
     toggled_grammar: bool,
     toggled_grammar_off: bool,
     grammar_feedback_barrier: bool,
+    stay_enabled: bool,
+    stay_disabled: bool,
+    stay_feedback_barrier: bool,
+    stay_cleared_with_grammar: bool,
     rejected_pause_idle: bool,
     rejected_toggle_pending: bool,
     rejected_finish_pending: bool,
@@ -836,6 +852,10 @@ fn check_rejections(fixture: &mut Fixture, coverage: &mut Coverage) {
                 "set_grammar_constrained accepted a request with pending GPU work"
             );
             assert!(
+                s.set_grammar_stay_active(handle, false).is_err(),
+                "set_grammar_stay_active accepted an invalid request state"
+            );
+            assert!(
                 s.finish_for_park(handle).is_err(),
                 "finish_for_park accepted a request with pending GPU work"
             );
@@ -855,6 +875,10 @@ fn check_rejections(fixture: &mut Fixture, coverage: &mut Coverage) {
                 s.set_grammar_constrained(handle, !grammar_constrained)
                     .is_err(),
                 "set_grammar_constrained accepted a finishing request"
+            );
+            assert!(
+                s.set_grammar_stay_active(handle, false).is_err(),
+                "set_grammar_stay_active accepted an invalid request state"
             );
         }
     }
@@ -948,6 +972,11 @@ fn scheduler_matches_lifecycle_model() {
             coverage.cancelled_while_paused |= action[0] == 4 && before[2 + action[1] as usize] == 3;
             coverage.toggled_grammar |= action[0] == 9 && before[14 + action[1] as usize] == 0 && after[14 + action[1] as usize] == 1;
             coverage.toggled_grammar_off |= action[0] == 9 && before[14 + action[1] as usize] == 1 && after[14 + action[1] as usize] == 0;
+            coverage.stay_enabled |= action == [10, 0, 1] && before[18] == 0 && after[18] == 1;
+            coverage.stay_disabled |= action == [10, 0, 0] && before[18] == 1 && after[18] == 0;
+            coverage.stay_feedback_barrier |= action[0] == 2 && action[1] & 1 != 0
+                && before[18] == 1 && after[12] == 1 && after[9] == 0;
+            coverage.stay_cleared_with_grammar |= action[0] == 9 && before[18] == 1 && after[18] == 0;
             coverage.grammar_feedback_barrier |= action[0] == 2
                 && (action[2] & 1) == 1
                 && ((action[1] & 1 != 0 && before[14] == 1)
@@ -988,6 +1017,10 @@ fn scheduler_matches_lifecycle_model() {
             && coverage.toggled_grammar
             && coverage.toggled_grammar_off
             && coverage.grammar_feedback_barrier
+            && coverage.stay_enabled
+            && coverage.stay_disabled
+            && coverage.stay_feedback_barrier
+            && coverage.stay_cleared_with_grammar
             && coverage.rejected_pause_idle
             && coverage.rejected_toggle_pending
             && coverage.rejected_finish_pending,

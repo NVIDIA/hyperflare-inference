@@ -19,7 +19,7 @@ TEST = "scheduler::lifecycle_tests::"
 RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model"
 DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
-CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
+CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 20),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
           ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 23),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
@@ -451,6 +451,8 @@ def main():
                  "ToggleGrammar(before, after, slot) ==\n"
                  "    /\\ before.phase[slot] = Live",
                  "GrammarRequiresFeedbackBarrier"),
+                ("Lifecycle", "    /\\ active = 0 \\/ before.grammar[slot] = 1\n",
+                 "", "StayRequiresGrammar"),
                 ("Lifecycle",
                  "       /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
                  "          \\/ (prefill = 1 /\\ \\A i \\in 1..Len(before.queue) :\n"
@@ -705,6 +707,10 @@ def main():
                  "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
                  "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
                  "set_grammar_constrained accepted a request with pending GPU work"),
+                ("grammar stay toggle invalid state",
+                 "        if !request.can_update_grammar_stay() {",
+                 "        if false {",
+                 "set_grammar_stay_active accepted an invalid request state"),
                 ("pause_for_park without pending work",
                  "        if request.pending == 0\n"
                  "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)",

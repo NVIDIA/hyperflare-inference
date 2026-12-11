@@ -21,6 +21,7 @@ Initial == [submitted |-> 0, completed |-> 0,
             generation |-> [s \in Slots |-> 1],
             lastUse |-> [s \in Slots |-> 0],
             grammar |-> [s \in Slots |-> 0],
+            stay |-> [s \in Slots |-> 0],
             queue |-> <<>>]
 Init == state = Initial
 
@@ -68,7 +69,8 @@ Cancel(before, after, slot) ==
     /\ LET waiting == before.lastUse[slot] > before.completed
        IN after = [before EXCEPT !.phase[slot] = IF waiting THEN Retiring ELSE Free,
                                 !.lastUse[slot] = IF waiting THEN @ ELSE 0,
-                                !.grammar[slot] = 0]
+                                !.grammar[slot] = 0,
+                                !.stay[slot] = 0]
 
 PauseForPark(before, after, slot) ==
     /\ before.phase[slot] = Live
@@ -83,14 +85,21 @@ FinishForPark(before, after, slot) ==
 ToggleGrammar(before, after, slot) ==
     /\ before.phase[slot] = Live
     /\ ~\E i \in 1..Len(before.queue) : slot \in before.queue[i].members
-    /\ after = [before EXCEPT !.grammar[slot] = 1 - @]
+    /\ after = [before EXCEPT !.grammar[slot] = 1 - @, !.stay[slot] = 0]
+
+SetGrammarStay(before, after, slot, active) ==
+    /\ before.phase[slot] \in {Live, Paused}
+    /\ ~\E i \in 1..Len(before.queue) : slot \in before.queue[i].members
+    /\ active = 0 \/ before.grammar[slot] = 1
+    /\ after = [before EXCEPT !.stay[slot] = active]
 
 UnconfirmedDrain(before, after) == after = before
 ConfirmedDrain(before, after) ==
     after = [before EXCEPT !.completed = before.submitted, !.queue = <<>>,
                           !.phase = [s \in Slots |-> Free],
                           !.lastUse = [s \in Slots |-> 0],
-                          !.grammar = [s \in Slots |-> 0]]
+                          !.grammar = [s \in Slots |-> 0],
+                          !.stay = [s \in Slots |-> 0]]
 
 Next == (\E s \in Slots : Admit(state, state', s))
      \/ (\E mask \in 1..3, barrier \in 0..1, prefill \in 0..1 : Commit(state, state', mask, barrier, prefill))
@@ -99,6 +108,7 @@ Next == (\E s \in Slots : Admit(state, state', s))
      \/ (\E s \in Slots : PauseForPark(state, state', s))
      \/ (\E s \in Slots : FinishForPark(state, state', s))
      \/ (\E s \in Slots : ToggleGrammar(state, state', s))
+     \/ (\E s \in Slots, active \in 0..1 : SetGrammarStay(state, state', s, active))
      \/ UnconfirmedDrain(state, state')
      \/ ConfirmedDrain(state, state')
 
@@ -109,6 +119,7 @@ WellTyped(st) ==
     /\ st.generation \in [Slots -> 1..MaxGeneration]
     /\ st.lastUse \in [Slots -> 0..st.submitted]
     /\ st.grammar \in [Slots -> {0, 1}]
+    /\ st.stay \in [Slots -> {0, 1}]
     /\ Len(st.queue) <= 2
     /\ \A i \in 1..Len(st.queue) :
         /\ st.queue[i].barrier \in {0, 1}
@@ -146,6 +157,8 @@ GrammarRequiresFeedbackBarrierAt(st) ==
             /\ st.queue[i].barrier = 1
             /\ Len(st.queue) = 1
 
+StayRequiresGrammarAt(st) == \A s \in Slots : st.stay[s] = 1 => st.grammar[s] = 1
+
 ObservedSafe(st) ==
     /\ WellTyped(st)
     /\ OrderedCompletionsAt(st)
@@ -153,6 +166,7 @@ ObservedSafe(st) ==
     /\ RetirementWaitsForCompletionAt(st)
     /\ FeedbackIsExclusiveAt(st)
     /\ GrammarRequiresFeedbackBarrierAt(st)
+    /\ StayRequiresGrammarAt(st)
 
 TypeOK == WellTyped(state)
 OrderedCompletions == OrderedCompletionsAt(state)
@@ -160,6 +174,7 @@ QueuedReferencesRetainOwnership == QueuedReferencesRetainOwnershipAt(state)
 RetirementWaitsForCompletion == RetirementWaitsForCompletionAt(state)
 FeedbackIsExclusive == FeedbackIsExclusiveAt(state)
 GrammarRequiresFeedbackBarrier == GrammarRequiresFeedbackBarrierAt(state)
+StayRequiresGrammar == StayRequiresGrammarAt(state)
 
 QueueFence(st, i) == IF i <= Len(st.queue) THEN st.queue[i].fence ELSE 0
 QueueMask(st, i) == IF i <= Len(st.queue) THEN Mask(st.queue[i].members) ELSE 0
@@ -172,7 +187,7 @@ Projection(st) == <<st.submitted, st.completed, st.phase[0], st.phase[1],
                     QueueMask(st, 1), QueueMask(st, 2),
                     QueueBarrier(st, 1), QueueBarrier(st, 2),
                     st.grammar[0], st.grammar[1],
-                    QueuePrefill(st, 1), QueuePrefill(st, 2)>>
+                    QueuePrefill(st, 1), QueuePrefill(st, 2), st.stay[0], st.stay[1]>>
 
 Decode(v) ==
     LET generation == [s \in Slots |-> v[5 + s]]
@@ -183,6 +198,7 @@ Decode(v) ==
         phase |-> [s \in Slots |-> v[3 + s]], generation |-> generation,
         lastUse |-> [s \in Slots |-> v[7 + s]],
         grammar |-> [s \in Slots |-> v[15 + s]],
+        stay |-> [s \in Slots |-> v[19 + s]],
         queue |-> IF v[9] = 0 THEN <<>>
                   ELSE IF v[10] = 0 THEN <<entry(1)>> ELSE <<entry(1), entry(2)>>]
 
@@ -205,6 +221,7 @@ AllowedEdge(edge) ==
          [] action[1] = 7 -> PauseForPark(before, after, action[2])
          [] action[1] = 8 -> FinishForPark(before, after, action[2])
          [] action[1] = 9 -> ToggleGrammar(before, after, action[2])
+         [] action[1] = 10 -> SetGrammarStay(before, after, action[2], action[3])
          [] OTHER -> FALSE
 
 Spec == Init /\ [][Next]_state

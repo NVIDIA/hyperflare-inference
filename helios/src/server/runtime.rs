@@ -2352,6 +2352,7 @@ struct Worker<'a> {
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
     can_toggle_grammar_in_place: bool,
+    grammar_stay_bindings: bool,
     store_outbound_in_flight: usize,
     offload_background_urgent: bool,
 }
@@ -2430,6 +2431,7 @@ impl<'a> Worker<'a> {
             image_preparation_cursor: 0,
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
+            grammar_stay_bindings: config.contract.grammar_stay_speculative_bindings(),
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
         }
@@ -3591,6 +3593,12 @@ impl<'a> Worker<'a> {
                     continue;
                 }
             };
+            if grammar_mask_active
+                && self.grammar_stay_bindings
+                && request_admission.grammar.has_stay()
+            {
+                self.scheduler.set_grammar_stay_active(handle, true)?;
+            }
             let parked = match parked {
                 Some(parked) => parked,
                 None => {
@@ -4011,6 +4019,7 @@ impl<'a> Worker<'a> {
         let speculative = !self.config.speculative_widths.is_empty();
         let can_toggle_in_place = self.can_toggle_grammar_in_place;
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
+        let mut grammar_exited_stay = [false; crate::execution::REQUEST_LANES];
         for token in generated {
             let slot = token.request.slot as usize;
             let position = positions[slot];
@@ -4298,6 +4307,17 @@ impl<'a> Worker<'a> {
                 if !speculative_grammar
                     && let Some(grammar) = &mut request.incoming.prompt.grammar
                 {
+                    if grammar_exited_stay[slot] {
+                        request.incoming.fail(
+                            Error::execution(
+                                ExecutionError::Completion,
+                                "speculative grammar completion continued past a non-stay token",
+                            ),
+                        );
+                        stopped.push(token.request);
+                        continue;
+                    }
+                    let stayed_in_burst = grammar.allows_stay(token.token);
                     if let Err(error) = grammar.advance(token.token) {
                         request.incoming.fail(
                             ExecutionError::Completion(Failure::caused_by(
@@ -4309,10 +4329,22 @@ impl<'a> Worker<'a> {
                         stopped.push(token.request);
                         continue;
                     }
-                    self.admissions[slot]
-                        .as_mut()
-                        .unwrap()
-                        .grammar_updated(grammar.mask());
+                    if !stayed_in_burst {
+                        grammar_exited_stay[slot] = true;
+                    }
+                    let admission = self.admissions[slot].as_mut().unwrap();
+                    if !stayed_in_burst || !admission.grammar.has_stay() {
+                        admission.grammar_updated_with_stay(grammar.mask(), grammar.stay_mask());
+                    }
+                    let stay_active = self.grammar_stay_bindings && grammar.has_stay();
+                    if self.scheduler.request(token.request).is_ok_and(|live| {
+                        live.can_update_grammar_stay()
+                            && live.grammar_constrained
+                            && live.grammar_stay_active != stay_active
+                    }) {
+                        self.scheduler
+                            .set_grammar_stay_active(token.request, stay_active)?;
+                    }
                 }
                 let before = request.incoming.publications.get();
                 let terminating_eos = !request.incoming.prompt.ignore_eos
@@ -4482,16 +4514,21 @@ impl<'a> Worker<'a> {
                                 can_toggle_in_place,
                             ) {
                                 GrammarTransitionAction::ToggleInPlace => {
-                                    let mask = request
+                                    let grammar = request
                                         .incoming
                                         .prompt
                                         .grammar
                                         .as_ref()
-                                        .unwrap()
-                                        .mask()
-                                        .to_vec();
+                                        .unwrap();
+                                    let admission_grammar =
+                                        crate::model::AdmissionGrammar::from_request_grammar(
+                                            grammar,
+                                        );
+                                    let stay_active = self.grammar_stay_bindings && grammar.has_stay();
                                     self.scheduler
                                         .set_grammar_constrained(token.request, true)?;
+                                    self.scheduler
+                                        .set_grammar_stay_active(token.request, stay_active)?;
                                     request.incoming.grammar_reasoning_mode = Some(false);
                                     if drop_reasoning {
                                         request.reasoning = None;
@@ -4499,7 +4536,7 @@ impl<'a> Worker<'a> {
                                     self.admissions[slot]
                                         .as_mut()
                                         .unwrap()
-                                        .set_grammar(crate::model::AdmissionGrammar::Masked(mask));
+                                        .set_grammar(admission_grammar);
                                 }
                                 GrammarTransitionAction::CheckpointPark { pause_for_drain } => {
                                     checkpoint_parks.push((

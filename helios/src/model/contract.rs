@@ -62,6 +62,7 @@ contract_enum!(ValueSource {
     CopyGrammarCount = 36, ImageTensor = 37, ImageFeatureSlot = 38, PromptTargetToken = 39, SpeculativePrefixLimit = 40,
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
     DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47,
+    GrammarStayMask = 48, GrammarStayActive = 49,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
@@ -721,6 +722,33 @@ pub fn validate_resolved_core_parameters(
     Ok(())
 }
 
+impl GraphContract {
+    /// Returns the paired `(GrammarStayMask, GrammarStayActive)` bindings when
+    /// this graph declares exactly one of each.
+    pub fn grammar_stay_bindings(&self) -> Option<(&ValueBinding, &ValueBinding)> {
+        let mut mask = None;
+        let mut active = None;
+        for input in &self.inputs {
+            match input.source {
+                ValueSource::GrammarStayMask => {
+                    if mask.is_some() {
+                        return None;
+                    }
+                    mask = Some(input);
+                }
+                ValueSource::GrammarStayActive => {
+                    if active.is_some() {
+                        return None;
+                    }
+                    active = Some(input);
+                }
+                _ => {}
+            }
+        }
+        mask.zip(active)
+    }
+}
+
 impl PreparedContract {
     pub fn has_text(&self) -> bool {
         self.graphs.iter().any(|graph| graph.kind.is_text_forward())
@@ -747,6 +775,28 @@ impl PreparedContract {
             .iter()
             .find(|g| g.graph == name)
             .ok_or_else(|| format!("graph {name} has no semantic contract").into())
+    }
+
+    /// True when at least one speculative graph exists and every `Speculative`
+    /// and `Mixed` graph declares the paired `GrammarStayMask` and
+    /// `GrammarStayActive` bindings, allowing multi-token speculative proposals
+    /// while a request grammar is in a verified self-loop state.
+    pub fn grammar_stay_speculative_bindings(&self) -> bool {
+        let mut saw_speculative = false;
+        for graph in &self.graphs {
+            if matches!(
+                graph.kind,
+                GraphOperation::Speculative | GraphOperation::Mixed
+            ) {
+                if graph.kind == GraphOperation::Speculative {
+                    saw_speculative = true;
+                }
+                if graph.grammar_stay_bindings().is_none() {
+                    return false;
+                }
+            }
+        }
+        saw_speculative
     }
 
     pub fn core_parameter(&self, name: &str) -> Option<&CoreParameter> {
@@ -1122,6 +1172,59 @@ impl PreparedContract {
             }
             for access in &graph.state {
                 access.view.validate(manifest)?;
+            }
+            let stay_masks: Vec<_> = graph
+                .inputs
+                .iter()
+                .filter(|b| b.source == ValueSource::GrammarStayMask)
+                .collect();
+            let stay_actives: Vec<_> = graph
+                .inputs
+                .iter()
+                .filter(|b| b.source == ValueSource::GrammarStayActive)
+                .collect();
+            if stay_masks.len() != stay_actives.len() || stay_masks.len() > 1 {
+                return Err(
+                    "grammar stay mask and grammar stay active bindings must be declared as one pair"
+                        .into(),
+                );
+            }
+            if let Some((mask_binding, active_binding)) = graph.grammar_stay_bindings() {
+                let mask_buf = manifest.buffer(&mask_binding.buffer)?;
+                let active_buf = manifest.buffer(&active_binding.buffer)?;
+                let expected_words = self.vocabulary.div_ceil(32);
+                let min_rows = manifest.request_capacity();
+                let mask_rows = mask_buf.shape.first().copied().unwrap_or(0);
+                let mask_width = mask_buf.shape.get(1).copied().unwrap_or(0);
+                let active_shape_ok = matches!(active_buf.shape.as_slice(), [r] if *r >= min_rows);
+                if mask_binding.value_offset != 0
+                    || mask_binding.padding != 0
+                    || !mask_binding.tensor.is_empty()
+                    || !matches!(
+                        mask_binding.indexing,
+                        InputIndexing::RequestRow | InputIndexing::ActiveRow
+                    )
+                    || mask_buf.dtype != crate::execution::Dtype::Int32
+                    || mask_buf.shape.len() != 2
+                    || mask_rows < min_rows
+                    || mask_width != expected_words
+                {
+                    return Err("invalid grammar stay mask graph binding".into());
+                }
+                if active_binding.value_offset != 0
+                    || active_binding.padding != 0
+                    || !active_binding.tensor.is_empty()
+                    || !matches!(
+                        active_binding.indexing,
+                        InputIndexing::SubmissionRow
+                            | InputIndexing::RequestRow
+                            | InputIndexing::ActiveRow
+                    )
+                    || active_buf.dtype != crate::execution::Dtype::Int32
+                    || !active_shape_ok
+                {
+                    return Err("invalid grammar stay active graph binding".into());
+                }
             }
             if graph.inputs.iter().any(|b| {
                 matches!(

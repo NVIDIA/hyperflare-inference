@@ -98,10 +98,14 @@ from non-speculative decode.
 
 ## Grammar barriers, open reasoning, and host stops
 
-Device-generated drafts cannot reuse a single grammar mask across conditional
-positions, so active device grammar masks restrict speculative requests to
-width one with a step-level feedback barrier until host grammar state and
-uploaded masks are ready.
+With an active device grammar mask, a speculative request uses width one unless
+the host identifies tokens that preserve both the allow mask and the grammar's
+accepting state. A core opts into this optimization by binding `GRAMMAR_STAY_MASK`
+(48) and `GRAMMAR_STAY_ACTIVE` (49) on every `SPECULATIVE` and `MIXED` graph
+([binding contract](../helios/model-contract.md)). An eligible JSON self-loop
+permits full speculative width, but the round must end at the first non-stay
+token. The step-level feedback barrier applies at either width. Cores without
+the binding set compute only the ordinary grammar mask.
 
 Inside an open reasoning region declared by the output envelope (including
 reasoning after a constrained recipient or content header), the host validates
