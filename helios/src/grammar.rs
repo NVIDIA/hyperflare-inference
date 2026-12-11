@@ -968,6 +968,15 @@ pub(crate) mod tests {
 
     /// Adds non-special tokens from 258, as checkpoints declare reasoning delimiters.
     pub(crate) fn byte_tokenizer_with(added: &[&str]) -> Tokenizer {
+        byte_tokenizer_with_added(added, false)
+    }
+
+    /// Adds special tokens from 258, as checkpoints that reserve their delimiters declare them.
+    pub(crate) fn byte_tokenizer_with_special(added: &[&str]) -> Tokenizer {
+        byte_tokenizer_with_added(added, true)
+    }
+
+    fn byte_tokenizer_with_added(added: &[&str], special: bool) -> Tokenizer {
         let mut vocab = serde_json::Map::new();
         let mut extra = 256;
         for byte in 0..=255_u32 {
@@ -984,7 +993,7 @@ pub(crate) mod tests {
             json!({"id":257,"content":"<end>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}),
         ];
         for (id, content) in (258..).zip(added) {
-            added_tokens.push(json!({"id":id,"content":content,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}));
+            added_tokens.push(json!({"id":id,"content":content,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":special}));
         }
         let tokenizer = json!({
             "version": "1.0", "truncation": null, "padding": null,

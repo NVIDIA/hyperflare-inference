@@ -2947,12 +2947,16 @@ impl GrammarCompiler {
             func_alts.push("(@qwen_other_name /[ \\t\\r\\n]*/ QWEN_PARAMETER_OPEN @qwen_free_body) | (@qwen_other_name /[ \\t\\r\\n]*/ \"</function>\")".into());
         }
 
+        // A checkpoint may reserve the call delimiters as special tokens, which text
+        // literals cannot match.
         rules.push_str(&format!(
             "qwen_fn_tail: {}\n\
              qwen_invocation: \"<function=\" qwen_fn_tail\n\
-             tool_after_open: ws qwen_invocation ws \"</tool_call>\"\n\
-             tool: \"<tool_call>\" tool_after_open | qwen_invocation\n",
-            func_alts.join(" | ")
+             tool_after_open: ws qwen_invocation ws {}\n\
+             tool: {} tool_after_open | qwen_invocation\n",
+            func_alts.join(" | "),
+            self.marker("</tool_call>"),
+            self.marker("<tool_call>"),
         ));
         let tail_tools = if plan.single_call { "" } else { " (ws tool)*" };
         rules.push_str(&format!("tools: tool{tail_tools}\n"));
@@ -2960,30 +2964,26 @@ impl GrammarCompiler {
         let tools_entry = if has_structured_answer {
             "tools".to_owned()
         } else {
-            let pre_tc = GrammarWithLexer::from_lark(
-                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n\
-                 start[suffix=\"<tool_call>\"]: PRE\n"
-                    .to_owned(),
-            );
-            let mut g_tc = pre_tc;
-            g_tc.name = Some("qwen_pre_tc".into());
-            subgrammars.push(g_tc);
-            let pre_fn = GrammarWithLexer::from_lark(
-                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n\
-                 start[suffix=\"<function=\"]: PRE\n"
-                    .to_owned(),
-            );
-            let mut g_fn = pre_fn;
-            g_fn.name = Some("qwen_pre_fn".into());
-            subgrammars.push(g_fn);
-            let pre_close = GrammarWithLexer::from_lark(
-                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n\
-                 start[suffix=\"</tool_call>\"]: PRE\n"
-                    .to_owned(),
-            );
-            let mut g_close = pre_close;
-            g_close.name = Some("qwen_pre_close".into());
-            subgrammars.push(g_close);
+            // Prose up to and including one marker. Prose cannot contain a special
+            // token, so a special-token marker follows the prose as that token.
+            for (name, marker) in [
+                ("qwen_pre_tc", "<tool_call>"),
+                ("qwen_pre_fn", "<function="),
+                ("qwen_pre_close", "</tool_call>"),
+            ] {
+                let end = match self.token_id(marker) {
+                    Some(id) => format!("start: PRE <[{id}]>\n"),
+                    None => format!(
+                        "start[suffix={}]: PRE\n",
+                        serde_json::to_string(marker).unwrap()
+                    ),
+                };
+                let mut g = GrammarWithLexer::from_lark(format!(
+                    "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n{end}"
+                ));
+                g.name = Some(name.into());
+                subgrammars.push(g);
+            }
             rules.push_str(&format!(
                 "tools_from_prose: @qwen_pre_tc tool_after_open{tail_tools} | @qwen_pre_fn qwen_fn_tail{tail_tools} | qwen_invocation{tail_tools}\n"
             ));
@@ -3329,7 +3329,7 @@ impl GrammarCompiler {
 mod tests {
     use super::*;
     use crate::{
-        grammar::tests::{byte_tokenizer, byte_tokenizer_with},
+        grammar::tests::{byte_tokenizer, byte_tokenizer_with, byte_tokenizer_with_special},
         model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind},
         output::{
             Event, Input, OutputConfig, OutputPipeline, Termination,
@@ -4855,6 +4855,108 @@ mod tests {
             );
             assert_eq!(decoded_args(out_cfg.clone(), &wire)["city"], marker);
         }
+    }
+
+    #[test]
+    fn qwen_special_token_call_delimiters_start_and_close_strict_calls() {
+        let tokenizer = byte_tokenizer_with_special(&["<tool_call>", "</tool_call>"]);
+        let open = tokenizer.token_to_id("<tool_call>").unwrap();
+        let close = tokenizer.token_to_id("</tool_call>").unwrap();
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &[]).unwrap();
+        let schema = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false});
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = None;
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let config = OutputConfig {
+            syntax,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type":"function","function":{
+                    "name":"weather","strict":true,"parameters":schema
+                }})],
+            },
+        };
+        let env = OutputPipeline::grammar_envelope(&config).unwrap();
+        // \x01 and \x02 stand for the <tool_call> and </tool_call> tokens; other bytes are text.
+        let ids = |text: &str| -> Vec<u32> {
+            text.bytes()
+                .map(|byte| match byte {
+                    1 => open,
+                    2 => close,
+                    byte => u32::from(byte),
+                })
+                .collect()
+        };
+        let call = "\x01<function=weather><parameter=city>Berlin</parameter></function>\x02";
+        for (require_call, single_call) in [(false, true), (false, false), (true, true)] {
+            let plan = ToolGrammarPlan {
+                tools: vec![StrictToolSpec {
+                    name: "weather".into(),
+                    strict_schema: Some(&schema),
+                }],
+                syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: !require_call,
+                require_call,
+                single_call,
+            };
+            let grammar = compiler
+                .compile_with_strict_tools(None, Some(&env), &plan)
+                .unwrap();
+            assert_ne!(
+                grammar.mask()[open as usize / 32] & (1 << (open % 32)),
+                0,
+                "{require_call} {single_call}"
+            );
+            for (text, accepted) in [
+                (call.to_owned(), true),
+                (format!("Checking. {call}"), true),
+                (format!("{call}\n{call}"), !single_call),
+                (call.replace("Berlin</parameter>", "Berlin"), false),
+                (
+                    call.replace('\x01', "<tool_call>")
+                        .replace('\x02', "</tool_call>"),
+                    false,
+                ),
+            ] {
+                let mut grammar = compiler
+                    .compile_with_strict_tools(None, Some(&env), &plan)
+                    .unwrap();
+                let result = ids(&text)
+                    .into_iter()
+                    .chain([256])
+                    .all(|id| grammar.advance(id).is_ok());
+                assert_eq!(result, accepted, "{text:?} {require_call} {single_call}");
+            }
+        }
+
+        let mut parser = OutputPipeline::new(config);
+        let mut events = Vec::new();
+        for id in ids(call) {
+            events.extend(parser.push(Input::Token(id)).unwrap());
+            let decoded = tokenizer.decode(&[id], false).unwrap();
+            events.extend(parser.push(Input::Text(&decoded)).unwrap());
+        }
+        events.extend(parser.finish(Termination::Eos).unwrap());
+        let arguments: String = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolArguments { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            json!({"city":"Berlin"})
+        );
     }
 
     #[test]
