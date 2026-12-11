@@ -47,16 +47,15 @@ use crate::{
 const DEFAULT_JPEG_COMPRESSION: u8 = 85;
 const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-const UNSUPPORTED_STANDARD_IMAGE_FIELDS: [&str; 6] = [
+const UNSUPPORTED_STANDARD_IMAGE_FIELDS: [&str; 5] = [
     "quality",
     "style",
     "background",
     "moderation",
-    "partial_images",
     "input_fidelity",
 ];
 
-const RESERVED_IMAGE_REQUEST_FIELDS: [&str; 15] = [
+const RESERVED_IMAGE_REQUEST_FIELDS: [&str; 16] = [
     "model",
     "prompt",
     "size",
@@ -65,6 +64,7 @@ const RESERVED_IMAGE_REQUEST_FIELDS: [&str; 15] = [
     "output_format",
     "output_compression",
     "stream",
+    "partial_images",
     "negative_prompt",
     "seed",
     "num_inference_steps",
@@ -112,6 +112,7 @@ struct DecodedImageRequest {
     output_format: OutputFormat,
     output_compression: u8,
     stream: bool,
+    partial_images: usize,
     seed: Option<u64>,
     total_steps: u32,
     core_parameters: CoreParameters,
@@ -122,14 +123,14 @@ struct RawImagePayload {
     content_type: Option<String>,
 }
 
-fn unix_timestamp_secs() -> u64 {
+pub(super) fn unix_timestamp_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
 }
 
-fn os_random_seed() -> u64 {
+pub(super) fn os_random_seed() -> u64 {
     #[cfg(target_os = "linux")]
     {
         let mut bytes = [0u8; 8];
@@ -252,7 +253,7 @@ fn parse_optional_f32(object: &Map<String, Value>, field: &str) -> Result<Option
     Ok(Some(narrowed))
 }
 
-fn resolve_diffusion_core_parameters(
+pub(super) fn resolve_diffusion_core_parameters(
     contract: &PreparedContract,
     object: &Map<String, Value>,
 ) -> Result<CoreParameters> {
@@ -484,6 +485,34 @@ fn decode_request(
         }
     };
 
+    let partial_images = match object.get("partial_images") {
+        None | Some(Value::Null) => 0usize,
+        Some(value) => value
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|&count| count <= 3)
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    "partial_images must be an integer between 0 and 3",
+                )
+            })?,
+    };
+    if partial_images > 0 {
+        if !stream {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "partial_images requires stream=true",
+            ));
+        }
+        if !capabilities.preview_images {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "partial images are not supported by this model core",
+            ));
+        }
+    }
+
     match object.get("negative_prompt") {
         None | Some(Value::Null) => {}
         Some(Value::String(text)) if text.is_empty() => {}
@@ -550,6 +579,7 @@ fn decode_request(
         output_format,
         output_compression,
         stream,
+        partial_images,
         seed,
         total_steps,
         core_parameters,
@@ -692,7 +722,7 @@ fn encode_image_b64(
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-async fn read_request_body(
+pub(super) async fn read_request_body(
     body: axum::body::Body,
     limit: usize,
 ) -> std::result::Result<axum::body::Bytes, (StatusCode, String)> {
@@ -728,14 +758,14 @@ async fn read_request_body(
     }
 }
 
-fn with_request_id(mut response: Response, id: &str) -> Response {
+pub(super) fn with_request_id(mut response: Response, id: &str) -> Response {
     if let Ok(value) = id.parse() {
         response.headers_mut().insert("x-request-id", value);
     }
     response
 }
 
-fn rejection(state: &HttpState, id: &str, stage: &str, failure: Error) -> Response {
+pub(super) fn rejection(state: &HttpState, id: &str, stage: &str, failure: Error) -> Response {
     if state.log_to_stderr {
         http::log_failure(id, stage, &failure);
     }
@@ -888,6 +918,7 @@ pub(super) async fn generate(
             vision_images: Vec::new(),
             resolution_index: decoded.resolution_index,
             total_steps: decoded.total_steps,
+            partial_images: decoded.partial_images as u8,
             seed,
             core_parameters: decoded.core_parameters.clone(),
         });
@@ -906,6 +937,7 @@ pub(super) async fn generate(
             decoded.output_format,
             decoded.output_compression,
             decoded.size_label,
+            decoded.partial_images,
             ingress,
             extra_ingress,
         )
@@ -1215,7 +1247,7 @@ async fn parse_multipart_edit_payload(
                     fields.insert(name, Value::String(text));
                 }
             }
-            "n" | "output_compression" | "seed" | "num_inference_steps" => {
+            "n" | "output_compression" | "seed" | "num_inference_steps" | "partial_images" => {
                 let text = field.text().await.map_err(|error| {
                     Error::admission(
                         AdmissionError::Invalid,
@@ -1829,6 +1861,7 @@ pub(super) async fn edit(
             vision_images: prepared.vision_images.clone(),
             resolution_index: prepared.resolution_index,
             total_steps: decoded.total_steps,
+            partial_images: decoded.partial_images as u8,
             seed,
             core_parameters: decoded.core_parameters.clone(),
         });
@@ -1847,6 +1880,7 @@ pub(super) async fn edit(
             decoded.output_format,
             decoded.output_compression,
             prepared.size_label,
+            decoded.partial_images,
             ingress,
             extra_ingress,
         )
@@ -1909,8 +1943,20 @@ async fn json_response(
             }
             Some((idx, event)) = next_optional_generation_event(&mut active), if remaining > 0 => {
                 match event {
-                    Some(DiffusionEvent::Progress { .. }) => {}
-                    Some(DiffusionEvent::Completed(image)) => {
+                Some(DiffusionEvent::Progress { .. } | DiffusionEvent::Preview(_)) => {}
+                Some(DiffusionEvent::CompletedMedia(_)) => {
+                    drop(active);
+                    return rejection(
+                        state,
+                        &id,
+                        "generation",
+                        Error::execution(
+                            ExecutionError::Completion,
+                            "image route received a non-image terminal output",
+                        ),
+                    );
+                }
+                Some(DiffusionEvent::Completed(image)) => {
                         remaining -= 1;
                         active[idx] = None;
                         encode_tasks.push(tokio::task::spawn_blocking(move || {
@@ -1971,6 +2017,7 @@ fn stream_response(
     output_format: OutputFormat,
     output_compression: u8,
     size_label: String,
+    partial_images: usize,
     ingress: Arc<OwnedSemaphorePermit>,
     extra_ingress: Option<OwnedSemaphorePermit>,
 ) -> Response {
@@ -1980,6 +2027,7 @@ fn stream_response(
         let mut active: Vec<Option<DiffusionGeneration>> =
             generations.into_iter().map(Some).collect();
         let mut remaining = active.len();
+        let mut preview_counts = vec![0usize; active.len()];
 
         while remaining > 0 {
             let Some((idx, event)) = next_optional_generation_event(&mut active).await else {
@@ -1999,6 +2047,72 @@ fn stream_response(
                             .event(event_name)
                             .data(payload.to_string()),
                     );
+                }
+                Some(DiffusionEvent::Preview(image)) => {
+                    if preview_counts[idx] < partial_images {
+                        let partial_index = preview_counts[idx];
+                        preview_counts[idx] += 1;
+                        let preview_width = image.width;
+                        let preview_height = image.height;
+                        let encoded = tokio::task::spawn_blocking(move || {
+                            encode_image_b64(&image, output_format, output_compression)
+                        })
+                        .await;
+                        match encoded {
+                            Ok(Ok(b64)) => {
+                                let event_name = format!("{event_prefix}.partial_image");
+                                let payload = json!({
+                                    "type": event_name,
+                                    "index": idx,
+                                    "partial_image_index": partial_index,
+                                    "b64_json": b64,
+                                    "created_at": unix_timestamp_secs(),
+                                    "size": format!("{preview_width}x{preview_height}"),
+                                    "output_format": output_format.as_str(),
+                                });
+                                yield Ok(
+                                    SseEvent::default()
+                                        .event(event_name)
+                                        .data(payload.to_string()),
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                let payload = Protocol::Chat.failure(&err);
+                                yield Ok(
+                                    SseEvent::default()
+                                        .event("error")
+                                        .data(payload.to_string()),
+                                );
+                                break;
+                            }
+                            Err(_) => {
+                                let err = Error::execution(
+                                    ExecutionError::Worker,
+                                    "preview image encoding worker failed",
+                                );
+                                let payload = Protocol::Chat.failure(&err);
+                                yield Ok(
+                                    SseEvent::default()
+                                        .event("error")
+                                        .data(payload.to_string()),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some(DiffusionEvent::CompletedMedia(_)) => {
+                    let err = Error::execution(
+                        ExecutionError::Completion,
+                        "image route received a non-image terminal output",
+                    );
+                    let payload = Protocol::Chat.failure(&err);
+                    yield Ok(
+                        SseEvent::default()
+                            .event("error")
+                            .data(payload.to_string()),
+                    );
+                    break;
                 }
                 Some(DiffusionEvent::Completed(image)) => {
                     active[idx] = None;
@@ -2087,7 +2201,7 @@ fn stream_response(
     )
 }
 
-async fn next_optional_generation_event(
+pub(super) async fn next_optional_generation_event(
     generations: &mut [Option<DiffusionGeneration>],
 ) -> Option<(usize, Option<DiffusionEvent>)> {
     use std::task::Poll;
@@ -2113,7 +2227,7 @@ async fn next_optional_generation_event(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         execution::GraphKind,
@@ -2125,7 +2239,8 @@ mod tests {
             diffusion_runtime::{
                 DiffusionRuntime,
                 tests::{
-                    MockDiffusionExecutor, RecordedSubmission, test_diffusion_manifest_and_config,
+                    MockDiffusionExecutor, RecordedSubmission,
+                    test_batched_preview_manifest_and_config, test_diffusion_manifest_and_config,
                     test_diffusion_vision_manifest_and_config,
                 },
             },
@@ -2138,7 +2253,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{Semaphore, watch};
 
-    fn raw_text_frontend() -> Frontend {
+    pub(crate) fn raw_text_frontend() -> Frontend {
         let dir = std::env::temp_dir().join(format!(
             "flare-diffusion-test-tok-{}",
             os_random_seed()
@@ -2218,6 +2333,18 @@ mod tests {
         Arc<Mutex<Vec<RecordedSubmission>>>,
     ) {
         let (manifest, config) = test_diffusion_manifest_and_config(core_params);
+        diffusion_http_app_for_manifest(manifest, config).await
+    }
+
+    pub(crate) async fn diffusion_http_app_for_manifest(
+        manifest: crate::execution::ExecutionManifest,
+        config: crate::model::ModelConfig,
+    ) -> (
+        SocketAddr,
+        tokio::task::JoinHandle<()>,
+        Arc<DiffusionRuntime>,
+        Arc<Mutex<Vec<RecordedSubmission>>>,
+    ) {
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let recorded_exec = recorded.clone();
         let exec_manifest = manifest.clone();
@@ -2293,7 +2420,7 @@ mod tests {
         out
     }
 
-    async fn send_json(
+    pub(crate) async fn send_json(
         addr: SocketAddr,
         method: &str,
         uri: &str,
@@ -3824,6 +3951,7 @@ mod tests {
                     vision_images: Vec::new(),
                     resolution_index: 0,
                     total_steps: 3,
+                    partial_images: 0,
                     seed: 11,
                     core_parameters: Default::default(),
                 },
@@ -3834,6 +3962,7 @@ mod tests {
                     vision_images: Vec::new(),
                     resolution_index: 0,
                     total_steps: 3,
+                    partial_images: 0,
                     seed: 22,
                     core_parameters: Default::default(),
                 },
@@ -3868,10 +3997,12 @@ mod tests {
                         assert_eq!(total_steps, 3);
                         steps.push(step);
                     }
+                    DiffusionEvent::Preview(_) => {}
                     DiffusionEvent::Completed(img) => {
                         completed_image = Some(img);
                         break;
                     }
+                    DiffusionEvent::CompletedMedia(_) => panic!("expected image output"),
                     DiffusionEvent::Error(err) => panic!("diffusion generation failed: {err}"),
                 }
             }
@@ -6030,6 +6161,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_stream_delivers_bounded_preview_frames_before_completion() {
+        let (manifest, config) = test_batched_preview_manifest_and_config();
+        let (addr, serving, runtime, _) =
+            diffusion_http_app_for_manifest(manifest, config).await;
+        let (status, headers, body) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "cat",
+                "stream": true,
+                "n": 2,
+                "partial_images": 2,
+                "num_inference_steps": 3,
+                "seed": 41,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(headers.to_ascii_lowercase().contains("content-type: text/event-stream"));
+        let text = String::from_utf8(body).unwrap();
+        assert_eq!(text.matches("event: image_generation.partial_image").count(), 4);
+        assert_eq!(text.matches("event: image_generation.completed").count(), 2);
+        assert_eq!(text.matches("event: image_generation.progress").count(), 6);
+        let mut preview_counts = [0usize; 2];
+        for chunk in text.split("event: image_generation.partial_image").skip(1) {
+            let data = chunk
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            let payload: Value = serde_json::from_str(data).unwrap();
+            let item = payload["index"].as_u64().unwrap() as usize;
+            assert_eq!(payload["partial_image_index"], preview_counts[item]);
+            preview_counts[item] += 1;
+            assert_eq!(payload["size"], "4x4");
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(payload["b64_json"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 4);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 4);
+            let decoder = png::Decoder::new(Cursor::new(png));
+            let mut reader = decoder.read_info().unwrap();
+            let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut decoded).unwrap();
+            assert_eq!(info.color_type, png::ColorType::Rgb);
+            assert_eq!(
+                &decoded[..info.buffer_size()],
+                pattern_rgb(4, 4, 41 + item as u64)
+            );
+        }
+        assert_eq!(preview_counts, [2, 2]);
+        runtime.close();
+        serving.abort();
+    }
+
+    #[tokio::test]
     async fn images_api_rejects_unsupported_fields_accepts_custom_core_params_records_metrics_and_rejects_pure_diffusion_cache_reset()
     {
         let params = vec![CoreParameter {
@@ -6104,7 +6292,6 @@ mod tests {
             ("style", json!("vivid")),
             ("background", json!("transparent")),
             ("moderation", json!("low")),
-            ("partial_images", json!(2)),
             ("input_fidelity", json!("high")),
         ] {
             let mut body = json!({ "prompt": "cat" });
@@ -6114,6 +6301,17 @@ mod tests {
             let err: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(err["error"]["code"], "unsupported_feature", "field={field}");
         }
+
+        let (status, _, bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({ "prompt": "cat", "stream": true, "partial_images": 2 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err["error"]["code"], "unsupported_feature");
 
         // 2. Subnormal FP32 underflow (nonzero f64 narrowing to 0.0f32) must be rejected.
         let (status, _, bytes) = send_json(
@@ -6583,5 +6781,266 @@ mod tests {
         let shutdown = runtime.close();
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn image_edit_stream_delivers_partial_images_over_multipart_and_json() {
+        use crate::frontend::images::{
+            ImageLimits, ImageProcessor, ImageSettings, QwenImageSettings,
+        };
+        use crate::model::contract::{OutputBinding, OutputKind};
+        use sha2::{Digest, Sha256};
+
+        let vocab: tokenizers::models::bpe::Vocab = (0u32..128)
+            .map(|b| {
+                let ch = match b {
+                    33..=126 => char::from_u32(b).unwrap(),
+                    0..=32 => char::from_u32(256 + b).unwrap(),
+                    _ => char::from_u32(256 + 33).unwrap(),
+                };
+                (ch.to_string(), b)
+            })
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        tokenizer
+            .add_special_tokens([
+                tokenizers::AddedToken::from("<|vision_start|>", true),
+                tokenizers::AddedToken::from("<|vision_end|>", true),
+                tokenizers::AddedToken::from("<|image_pad|>", true),
+                tokenizers::AddedToken::from("<|video_pad|>", true),
+            ])
+            .unwrap();
+        let image_pad_id = tokenizer.token_to_id("<|image_pad|>").unwrap();
+        let video_pad_id = tokenizer.token_to_id("<|video_pad|>").unwrap();
+        let vocab_size = tokenizer.get_vocab_size(true);
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-edit-preview-http-{}",
+            os_random_seed()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("tokenizer.json");
+        let tpl_path = dir.join("chat_template.jinja");
+        let raw_tok = tokenizer.to_string(false).unwrap().into_bytes();
+        let raw_tpl = concat!(
+            "{% for m in messages %}",
+            "{% if m.content is string %}{{ m.content }}",
+            "{% else %}{% for p in m.content %}",
+            "{% if p.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>",
+            "{% elif p.type == 'text' %}{{ p.text }}{% endif %}",
+            "{% endfor %}{% endif %}",
+            "{% endfor %}"
+        )
+        .as_bytes();
+        std::fs::write(&tok_path, &raw_tok).unwrap();
+        std::fs::write(&tpl_path, raw_tpl).unwrap();
+
+        let qwen_image_settings = QwenImageSettings {
+            min_pixels: 1024,
+            max_pixels: 16_777_216,
+            position_side: 48,
+            image_token_id: image_pad_id,
+            video_token_id: video_pad_id,
+        };
+        let settings = FrontendSettings {
+            prompt_encoder: PromptEncoder::Jinja,
+            image_placeholder_token_id: None,
+            tokenizer: TokenizerSettings::default(),
+            eos_token_ids: Vec::new(),
+            template_encoding: crate::frontend::TemplateEncoding::default(),
+            image: Some(ImageSettings::Qwen(qwen_image_settings.clone())),
+        };
+        let frontend = Frontend::load_with_settings_unmarked(
+            FrontendAssets {
+                tokenizer: crate::frontend::Asset {
+                    path: tok_path,
+                    sha256: format!("{:x}", Sha256::digest(&raw_tok)),
+                    range: None,
+                },
+                tokens: TokenizerSettings::default(),
+                chat_template: Some(crate::frontend::Asset {
+                    path: tpl_path,
+                    sha256: format!("{:x}", Sha256::digest(raw_tpl)),
+                    range: None,
+                }),
+            },
+            Map::new(),
+            &settings,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (mut manifest, mut config) =
+            test_diffusion_vision_manifest_and_config(1, vec![], image_pad_id, vocab_size);
+        let mut next_addr = 0x900_000usize;
+        for (idx, graph) in manifest.graphs.iter_mut().enumerate() {
+            if graph.kind == GraphKind::DiffusionDenoise {
+                let buf_name = format!("preview_{idx}");
+                let batch = graph.batch_capacity;
+                manifest.buffers.push(crate::execution::BufferDescriptor {
+                    name: buf_name.clone(),
+                    address: next_addr,
+                    nbytes: batch * 4 * 4 * 3,
+                    dtype: crate::execution::Dtype::Uint8,
+                    shape: vec![batch, 4, 4, 3],
+                    strides: vec![4 * 4 * 3, 4 * 3, 3, 1],
+                });
+                next_addr += 0x10_000;
+                graph.output_bindings.push(crate::execution::OutputReadback {
+                    buffer_name: buf_name.clone(),
+                    rank_zero_only: true,
+                });
+                config.contract.graphs[idx].outputs.push(OutputBinding {
+                    buffer: buf_name,
+                    kind: OutputKind::ImagePreviewRgbU8,
+                    rate_hz: 0,
+                    default_variant: false,
+                });
+            }
+        }
+        crate::model::catalog::validate(&config, &manifest).unwrap();
+
+        let declared =
+            crate::model::declared_control_tokens(&frontend, &config.contract.frontend).unwrap();
+        let frontend = Arc::new(frontend.with_controls(declared));
+        let image_processor = Arc::new(
+            ImageProcessor::load(
+                ImageSettings::Qwen(qwen_image_settings),
+                ImageLimits::for_vision(&config.contract.vision, config.limits.max_sequence_tokens)
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        let exec_manifest = manifest.clone();
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                16,
+                64,
+                DiffusionPolicyConfig::default(),
+                move || Ok(MockDiffusionExecutor::new(exec_manifest, Arc::new(pattern_rgb))),
+            )
+            .unwrap(),
+        );
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        assert!(capabilities.image_editing && capabilities.preview_images);
+        let response_model = runtime.config().model_id.clone();
+
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend,
+            images: Some(image_processor),
+            frontend_slots: Arc::new(Semaphore::new(2)),
+            ingress_slots: Arc::new(Semaphore::new(8)),
+            max_body_bytes: 4 * 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: crate::server::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: std::time::Instant::now(),
+            generated: Default::default(),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            shutdown_tx: watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        });
+        let app = router(state, &[], 4 * 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let input_png =
+            encode_image_bytes(16, 16, 3, &pattern_rgb(16, 16, 3), OutputFormat::Png, 90).unwrap();
+        let input_b64 = base64::engine::general_purpose::STANDARD.encode(&input_png);
+
+        // 1. Multipart /v1/images/edits with stream=true and partial_images=2 emits image_edit.partial_image.
+        let (mp_status, _, mp_body) = send_multipart(
+            addr,
+            "/v1/images/edits",
+            "bound-edit-partial",
+            &[
+                ("image", Some(("in.png", "image/png")), &input_png),
+                ("prompt", None, b"watercolor"),
+                ("stream", None, b"true"),
+                ("partial_images", None, b"2"),
+                ("num_inference_steps", None, b"3"),
+                ("seed", None, b"55"),
+            ],
+        )
+        .await;
+        assert_eq!(mp_status, StatusCode::OK, "{}", String::from_utf8_lossy(&mp_body));
+        let mp_text = String::from_utf8(mp_body).unwrap();
+        assert_eq!(mp_text.matches("event: image_edit.partial_image").count(), 2);
+        assert_eq!(mp_text.matches("event: image_generation.partial_image").count(), 0);
+        assert_eq!(mp_text.matches("event: image_edit.completed").count(), 1);
+
+        // 2. JSON /v1/images/edits with stream=true and partial_images=1 emits image_edit.partial_image.
+        let (json_status, _, json_body) = send_json(
+            addr,
+            "POST",
+            "/v1/images/edits",
+            Some(json!({
+                "image": format!("data:image/png;base64,{input_b64}"),
+                "prompt": "pastel",
+                "stream": true,
+                "partial_images": 1,
+                "num_inference_steps": 3,
+                "seed": 56
+            })),
+        )
+        .await;
+        assert_eq!(json_status, StatusCode::OK, "{}", String::from_utf8_lossy(&json_body));
+        let json_text = String::from_utf8(json_body).unwrap();
+        assert_eq!(json_text.matches("event: image_edit.partial_image").count(), 1);
+        assert_eq!(json_text.matches("event: image_generation.partial_image").count(), 0);
+        assert_eq!(json_text.matches("event: image_edit.completed").count(), 1);
+
+        // 3. Multipart /v1/images/edits rejects partial_images when stream=false or out of range.
+        let (bad_stream_status, _, _) = send_multipart(
+            addr,
+            "/v1/images/edits",
+            "bound-edit-bad-stream",
+            &[
+                ("image", Some(("in.png", "image/png")), &input_png),
+                ("prompt", None, b"watercolor"),
+                ("partial_images", None, b"1"),
+            ],
+        )
+        .await;
+        assert_eq!(bad_stream_status, StatusCode::BAD_REQUEST);
+
+        let (bad_range_status, _, _) = send_multipart(
+            addr,
+            "/v1/images/edits",
+            "bound-edit-bad-range",
+            &[
+                ("image", Some(("in.png", "image/png")), &input_png),
+                ("prompt", None, b"watercolor"),
+                ("stream", None, b"true"),
+                ("partial_images", None, b"4"),
+            ],
+        )
+        .await;
+        assert_eq!(bad_range_status, StatusCode::BAD_REQUEST);
+
+        serving.abort();
+        runtime.close();
     }
 }

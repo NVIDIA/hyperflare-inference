@@ -98,8 +98,10 @@ pub(super) fn serving_contract(
             if output.buffer.is_empty() {
                 return Err(invalid("graph output binding requires a nonempty buffer name"));
             }
-            crate::model::contract::OutputKind::try_from(output.kind)
+            let kind = crate::model::contract::OutputKind::try_from(output.kind)
                 .map_err(|error| invalid(error.to_string()))?;
+            kind.validate_metadata(output.rate_hz, output.default_variant)
+                .map_err(invalid)?;
         }
     }
     let mut value = serde_json::to_value(value).map_err(|e| invalid(e.to_string()))?;
@@ -1259,6 +1261,43 @@ mod tests {
             serde_json::from_value(serde_json::to_value(restored).unwrap()).unwrap();
         assert_eq!(contract.tuned_bindings[0].buffer, "winner");
         assert_eq!(contract.tuned_bindings[0].tuning_graph, "tune");
+    }
+
+    #[test]
+    fn output_rate_and_telemetry_defaults_are_validated_before_serving() {
+        use crate::model::contract::OutputKind;
+        let contract = |kind: OutputKind, rate_hz, default_variant| wire::ServingContract {
+            model_contract: Some(wire::ModelContract {
+                version: 3,
+                graphs: vec![wire::GraphContract {
+                    outputs: vec![wire::OutputBinding {
+                        buffer: "output".into(),
+                        kind: kind as i32,
+                        rate_hz,
+                        default_variant,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (kind, rate_hz) in [
+            (OutputKind::ImagePreviewRgbU8, 0),
+            (OutputKind::VideoRgbU8, 24),
+            (OutputKind::AudioPcmF32, 48000),
+        ] {
+            serving_contract(contract(kind, rate_hz, false), 4).unwrap();
+        }
+        for (kind, rate_hz) in [
+            (OutputKind::ImagePreviewRgbU8, 1),
+            (OutputKind::VideoRgbU8, 0),
+            (OutputKind::AudioPcmF32, 0),
+            (OutputKind::TextTokens, 1),
+        ] {
+            assert!(serving_contract(contract(kind, rate_hz, false), 4).is_err());
+        }
+        assert!(serving_contract(contract(OutputKind::TextTokens, 0, true), 4).is_err());
     }
 
     #[test]

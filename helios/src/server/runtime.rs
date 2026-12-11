@@ -985,6 +985,7 @@ impl WorkerMessage {
 
 struct OmniDiffusion {
     catalog: Arc<crate::scheduler::DiffusionCatalog>,
+    outputs: Arc<super::outputs::OutputCatalog>,
     inputs: super::diffusion_runtime::DiffusionInputs,
     waiting: VecDeque<super::diffusion_runtime::IncomingDiffusion>,
     active: Vec<Option<super::diffusion_runtime::ActiveDiffusion>>,
@@ -1142,6 +1143,7 @@ pub struct ModelRuntime {
     healthy: Arc<AtomicBool>,
     config: Arc<ModelConfig>,
     diffusion_catalog: Option<Arc<crate::scheduler::DiffusionCatalog>>,
+    diffusion_outputs: Option<Arc<super::outputs::OutputCatalog>>,
     event_capacity: usize,
     capacity: Arc<tokio::sync::Semaphore>,
     thread: Mutex<Option<JoinHandle<Shutdown>>>,
@@ -1459,18 +1461,19 @@ impl ModelRuntime {
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
             return Err("invalid native request/event queue capacity".into());
         }
-        let diffusion_catalog = if config.contract.is_omni() {
-            let catalog = crate::scheduler::DiffusionCatalog::from_contract(
+        let (diffusion_catalog, diffusion_outputs) = if config.contract.is_omni() {
+            let (catalog, outputs) = super::outputs::OutputCatalog::from_contract(
                 &manifest,
                 &config.contract,
-            )?
-            .with_max_active(config.limits.max_active)?;
+            )?;
+            let catalog = catalog.with_max_active(config.limits.max_active)?;
             diffusion_policy.validate()?;
-            Some(Arc::new(catalog))
+            (Some(Arc::new(catalog)), Some(Arc::new(outputs)))
         } else {
-            None
+            (None, None)
         };
         let worker_diffusion_catalog = diffusion_catalog.clone();
+        let worker_diffusion_outputs = diffusion_outputs.clone();
         let capacity = Arc::new(tokio::sync::Semaphore::new(
             queue_capacity + config.limits.max_active,
         ));
@@ -1620,6 +1623,8 @@ impl ModelRuntime {
                     return shutdown;
                 }
                 let omni_diffusion = if let Some(catalog) = worker_diffusion_catalog {
+                    let outputs = worker_diffusion_outputs
+                        .expect("omni diffusion output catalog is initialized with its scheduler");
                     let inputs = match super::diffusion_runtime::DiffusionInputs::new(
                         &worker_config,
                         executor.manifest(),
@@ -1638,6 +1643,7 @@ impl ModelRuntime {
                     active.resize_with(slots, || None);
                     Some(OmniDiffusion {
                         catalog,
+                        outputs,
                         inputs,
                         waiting: VecDeque::new(),
                         active,
@@ -1723,6 +1729,7 @@ impl ModelRuntime {
                 healthy,
                 config,
                 diffusion_catalog,
+                diffusion_outputs,
                 event_capacity,
                 input_store,
                 capacity,
@@ -1767,6 +1774,10 @@ impl ModelRuntime {
         self.diffusion_catalog.as_deref()
     }
 
+    pub(super) fn diffusion_outputs(&self) -> Option<&Arc<super::outputs::OutputCatalog>> {
+        self.diffusion_outputs.as_ref()
+    }
+
     pub fn generate_diffusion(
         &self,
         requests: Vec<super::diffusion_runtime::DiffusionRequest>,
@@ -1774,7 +1785,7 @@ impl ModelRuntime {
         let Some(catalog) = self.diffusion_catalog.as_ref() else {
             return Err(Error::admission(
                 AdmissionError::Feature,
-                "image generation is not supported by this model core",
+                "diffusion generation is not supported by this model core",
             ));
         };
         if requests.is_empty() {
@@ -2994,7 +3005,7 @@ impl<'a> Worker<'a> {
                 } else {
                     let error = Error::admission(
                         AdmissionError::Feature,
-                        "image generation is not supported by this model core",
+                        "diffusion generation is not supported by this model core",
                     );
                     for item in batch {
                         if !item.is_cancelled() {
@@ -3686,6 +3697,7 @@ impl<'a> Worker<'a> {
             &mut self.scheduler,
             &mut omni.active,
             self.metrics,
+            &omni.outputs,
             completion,
             now_ns,
         )

@@ -210,8 +210,12 @@ fn validate_diffusion_inner(
     }
 
     let capabilities = crate::model::CoreCapabilities::from_contract(&config.contract, manifest)?;
-    if capabilities.image_outputs.is_empty() {
-        return Err("prepared diffusion model declares no image output ports".into());
+    use crate::model::Modality;
+    if ![Modality::Image, Modality::Video, Modality::Audio]
+        .into_iter()
+        .any(|kind| capabilities.produces(kind))
+    {
+        return Err("prepared diffusion model declares no terminal media output".into());
     }
     Ok(())
 }

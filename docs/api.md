@@ -17,6 +17,8 @@ in subsequent turns.
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
 | `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
 | `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format; rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
+| `POST /v1/videos/generations` | JSON `prompt`, optional `size` (`WxH` or `auto`), `n`, `seed`, `num_inference_steps`, `output_format` (`avi`), and declared `core_parameters` | Raw `video/x-msvideo` (uncompressed 24-bit BGR AVI) for `n = 1` or `multipart/mixed` for `n > 1` |
+| `POST /v1/audio/generations` | JSON `prompt`, optional `size` (`auto` only), `n`, `seed`, `num_inference_steps`, `output_format` (`wav`), and declared `core_parameters` | Raw `audio/wav` (32-bit IEEE-float PCM WAV with `fact` chunk) for `n = 1` or `multipart/mixed` for `n > 1` |
 
 ## Model discovery
 
@@ -28,19 +30,22 @@ in subsequent turns.
   and `output_modalities`, `allow_logprobs` reflects prepared logprob outputs;
   slashes supported on `{model}`; unknown names return HTTP 404
   `model_not_found`). `GET /v1/model/info` (also at `/model/info`) serves
-  LiteLLM-compatible `mode` (`chat`, `image_generation`, or `video_generation`),
-  `supported_endpoints`, `supports_vision`, `max_input_tokens`, and prepared
-  image size metadata derived from `CoreCapabilities`. The `flare` sub-object
-  exposes `vocab_size`, `max_concurrency`, `core_parameters`,
-  `input_modalities`, `output_modalities`, plus text-model limits/sampling
-  fields or image `resolutions`, `default_resolution`, `image_editing`, and
-  `steps` (`helios/src/server/models.rs`). Generation requests always run on the
-  loaded model and echo its advertised `id`.
+  LiteLLM-compatible `mode` (`chat`, `image_generation`, `video_generation`, or
+  `audio_generation`), `supported_endpoints`, `supports_vision`,
+  `max_input_tokens`, and prepared image/video size metadata derived from
+  `CoreCapabilities` and `OutputCatalog`. The `flare` sub-object exposes
+  `vocab_size`, `max_concurrency`, `core_parameters`, `input_modalities`,
+  `output_modalities`, plus text-model limits/sampling fields, image
+  `resolutions`, `default_resolution`, `image_editing`, video
+  `video_resolutions`, `default_video_resolution`, and `steps`
+  (`helios/src/server/models.rs`). Generation requests always run on the loaded
+  model and echo its advertised `id`.
 - **Ollama (`GET /api/tags`, `POST /api/show`).** Authenticated with bearer key
   (auth errors use OpenAI JSON; discovery errors use `{"error": "message"}`).
   `/api/show` accepts uncompressed JSON `{"model": "NAME", "verbose": bool?}`
   (400 malformed, 404 unknown), reporting contract-derived capabilities
-  (`completion`, `vision`, `tools`, `thinking`, `image_generation`),
+  (`completion`, `vision`, `tools`, `thinking`, `image_generation`,
+  `video_generation`, `audio_generation`),
   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
   `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
   `/api/chat` and `/api/generate` are unsupported.
@@ -275,7 +280,7 @@ changes (`--no-advertise` or `[server] advertise = false` disables on
 | --- | --- |
 | `txtvers` / `path` / `tls` | `1` / `/` / `0` (plain HTTP) |
 | `auth` | `1` when API key is configured, else `0` |
-| `protocols` | Capability-derived route tokens: `chat-completions,responses,messages,completions,count-tokens` for text-output cores, `images-generations` for image-output cores, or both for multimodal output cores |
+| `protocols` | Capability-derived route tokens: `chat-completions,responses,messages,completions,count-tokens` for text-output cores, `images-generations` for image-output cores, `videos-generations` for video-output cores, and `audio-generations` for audio-output cores (comma-joined for multimodal cores) |
 | `product` / `id` | `flare` / 16 lowercase hex digits (random 64-bit server-start ID, shared with request IDs like `chatcmpl-<id>-<n>`) |
 
 Per-protocol DNS-SD subtypes (`_responses._sub._ai-gateway._tcp`) are not
@@ -565,8 +570,8 @@ without GPU submission unless prompt scoring is requested.
   `seed`, `num_inference_steps`, and core-declared `core_parameters` (plus
   top-level numeric aliases for any declared parameter name, such as
   `guidance_scale` and `true_cfg_scale`). Unsupported OpenAI Images fields
-  (`quality`, `style`, `background`, `moderation`, `partial_images`,
-  `input_fidelity`) return HTTP 400 `unsupported_feature`.
+  (`quality`, `style`, `background`, `moderation`, `input_fidelity`) return HTTP
+  400 `unsupported_feature`.
 - **`POST /v1/images/edits`.** Enabled when `flare.image_editing` is `true`
   (structural vision support paired with a `DIFFUSION_ENCODE` graph binding
   `IMAGE_FEATURE_SLOT` populated by `VISION` graphs; cores binding direct
@@ -579,9 +584,32 @@ without GPU submission unless prompt scoring is requested.
   prepared resolution nearest the first input image's dimensions. Input images
   exceeding prepared vision patch capacity or the remaining diffusion prompt
   token budget are bicubically downscaled while preserving aspect ratio.
-  Nonempty `mask` inputs and unsupported OpenAI Images fields (`quality`,
-  `style`, `background`, `moderation`, `partial_images`, `input_fidelity`)
-  return HTTP 400 `unsupported_feature`.
+  Both `/v1/images/generations` and `/v1/images/edits` (JSON and
+  `multipart/form-data`) accept `partial_images` (`0..=3`); values `1..=3`
+  require `stream: true` and a prepared `IMAGE_PREVIEW_RGB_U8` binding on
+  `DIFFUSION_DENOISE` and emit up to `min(partial_images, num_inference_steps)`
+  `image_generation.partial_image` or `image_edit.partial_image` SSE events with
+  `b64_json` preview frames before completion. Nonempty `mask` inputs and unsupported OpenAI Images fields
+  (`quality`, `style`, `background`, `moderation`, `input_fidelity`) return
+  HTTP 400 `unsupported_feature`.
+- **Video and audio generation (`POST /v1/videos/generations`, `POST /v1/audio/generations`).**
+  Enabled when `CoreCapabilities` declare `video` (`VIDEO_RGB_U8`) or `audio`
+  (`AUDIO_PCM_F32`) output. Both accept JSON requests with nonempty `prompt`,
+  optional `n`, `seed`, `num_inference_steps`, `output_format` (`"avi"` for
+  video, `"wav"` for audio), and declared `core_parameters`. Video also accepts
+  optional `size` (`WIDTHxHEIGHT` matching a prepared video resolution, or
+  `"auto"` for the default); audio rejects `size` values other than `"auto"`.
+  Unsupported options (`stream: true`, `partial_images > 0`, nonempty
+  `negative_prompt`, `response_format`, `output_compression`, `quality`,
+  `style`, `background`, `moderation`, `input_fidelity`) return HTTP 400
+  `unsupported_feature`. Single-item (`n = 1`) responses return raw binary
+  `video/x-msvideo` (uncompressed 24-bit RGB AVI at declared `rate_hz`) or
+  `audio/wav` (IEEE-float PCM WAV with `fact` chunk at declared `rate_hz`;
+  non-finite samples fail completion). Multi-item (`n > 1`) responses stream
+  length-delimited `multipart/mixed; boundary=flare-<request_id>` parts with
+  `Content-Type` and `Content-Length` headers per part. Prometheus tracks entry
+  counts under `flare_http_requests_total{api="videos_generations"}` and
+  `flare_http_requests_total{api="audio_generations"}`.
 - **Negative prompts.** User-supplied `negative_prompt` is intentionally
   unsupported on both `/v1/images/generations` and `/v1/images/edits`. Omitted,
   `null`, or empty-string (`""`) `negative_prompt` values are accepted; a
