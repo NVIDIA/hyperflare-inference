@@ -15581,6 +15581,448 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
 }
 
 #[test]
+fn speculative_grammar_stay_toggles_scheduler_width_only_when_contract_supports_stay() {
+    use crate::model::contract::{GraphOperation, InputIndexing, ValueBinding, ValueSource};
+
+    let run_case = |bind_stay: bool| -> (usize, usize, usize, bool) {
+        let mut fixture = Fixture::reasoning();
+        // Replace frontend tokenizer with full byte-level tokenizer for JSON schema execution.
+        let byte_tok = crate::grammar::tests::byte_tokenizer();
+        static STAY_TEST_SERIAL: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "flare-worker-stay-{}-{}",
+            std::process::id(),
+            STAY_TEST_SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let tok_bytes = byte_tok.to_string(false).unwrap().into_bytes();
+        let tok_path = dir.join("tokenizer.json");
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let tmpl_bytes = b"a{% mark %}assistant";
+        let tmpl_path = dir.join("chat.jinja");
+        std::fs::write(&tmpl_path, tmpl_bytes).unwrap();
+        fixture.frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: Asset {
+                    range: None,
+                    path: tok_path,
+                    sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                },
+                tokens: Default::default(),
+                chat_template: Some(Asset {
+                    range: None,
+                    path: tmpl_path,
+                    sha256: format!("{:x}", Sha256::digest(tmpl_bytes)),
+                }),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        fixture.config.contract.vocabulary = 320;
+        fixture.config.contract.input_vocabulary = 320;
+        fixture.config.eos_token_ids = vec![256, 257];
+        fixture.config.speculative_widths = vec![1, 8];
+        fixture.config.speculative_fixed_width = Some(8);
+        fixture.config.contract.frontend.reasoning = None;
+
+        if bind_stay {
+            for graph in &mut fixture.config.contract.graphs {
+                if graph.kind == GraphOperation::Speculative {
+                    graph.inputs.push(ValueBinding {
+                        buffer: "sampling_grammar_stay_mask".into(),
+                        source: ValueSource::GrammarStayMask,
+                        indexing: InputIndexing::RequestRow,
+                        value_offset: 0,
+                        padding: 0,
+                        tensor: String::new(),
+                        parameter: String::new(),
+                    });
+                    graph.inputs.push(ValueBinding {
+                        buffer: "sampling_grammar_stay_active".into(),
+                        source: ValueSource::GrammarStayActive,
+                        indexing: InputIndexing::SubmissionRow,
+                        value_offset: 0,
+                        padding: 0,
+                        tensor: String::new(),
+                        parameter: String::new(),
+                    });
+                }
+            }
+        }
+        assert_eq!(fixture.config.contract.grammar_stay_speculative_bindings(), bind_stay);
+
+        let compiler = crate::grammar::GrammarCompiler::for_contract(
+            fixture.frontend.tokenizer(),
+            &fixture.config.contract,
+            &[256, 257],
+            &[],
+        )
+        .unwrap();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "a": { "type": "string" } },
+            "required": ["a"],
+            "additionalProperties": false
+        });
+        let grammar = compiler.compile_json_schema(&schema).unwrap();
+
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, _generation) = fixture.incoming(vec![1, 2], 32);
+        incoming.prompt.grammar = Some(grammar);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let slot = handle.slot as usize;
+
+        advance(&mut worker, GraphKind::Init, 1, None);
+        // Prefill emits opening "{" (not yet inside string body).
+        advance(&mut worker, GraphKind::Prefill, 2, Some(u32::from(b'{')));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+        let mut seq = 4_u64;
+        let before_step = planned(&mut worker, GraphKind::Speculative, seq);
+        let width_before_string = before_step.lanes[0].tokens;
+        // Complete with "\"a\":\"" one byte at a time (each width 1 before entering string body).
+        let prefix = b"\"a\":\"";
+        {
+            let live = worker.scheduler.request(handle).unwrap();
+            let frame = speculative_burst_frame(
+                &worker,
+                &before_step,
+                seq,
+                slot,
+                live.consumed_tokens as i64,
+                live.generated_tokens as i64,
+                &[u32::from(prefix[0])],
+                false,
+            );
+            worker.complete(GraphKind::Speculative, frame).unwrap();
+            seq += 1;
+        }
+        for &byte in &prefix[1..] {
+            let step = planned(&mut worker, GraphKind::Speculative, seq);
+            assert_eq!(step.lanes[0].tokens, 1);
+            let live = worker.scheduler.request(handle).unwrap();
+            let frame = speculative_burst_frame(
+                &worker,
+                &step,
+                seq,
+                slot,
+                live.consumed_tokens as i64,
+                live.generated_tokens as i64,
+                &[u32::from(byte)],
+                false,
+            );
+            worker.complete(GraphKind::Speculative, frame).unwrap();
+            seq += 1;
+        }
+
+        let admission_has_stay = worker.admissions[slot].as_ref().unwrap().grammar.has_stay();
+        let inside_step = planned(&mut worker, GraphKind::Speculative, seq);
+        let width_inside_string = inside_step.lanes[0].tokens;
+        let live = worker.scheduler.request(handle).unwrap();
+        let burst: &[u32] = if bind_stay {
+            &[u32::from(b'h'), u32::from(b'i'), u32::from(b'"')]
+        } else {
+            &[u32::from(b'"')]
+        };
+        let frame = speculative_burst_frame(
+            &worker,
+            &inside_step,
+            seq,
+            slot,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            burst,
+            false,
+        );
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+        seq += 1;
+
+        // After closing quote, stay mask is cleared and speculative width returns to 1.
+        assert!(!worker.admissions[slot].as_ref().unwrap().grammar.has_stay());
+        let after_step = planned(&mut worker, GraphKind::Speculative, seq);
+        let width_after_string = after_step.lanes[0].tokens;
+
+        (
+            width_before_string,
+            width_inside_string,
+            width_after_string,
+            admission_has_stay,
+        )
+    };
+
+    // Legacy core without stay bindings stays pinned to width 1 everywhere.
+    assert_eq!(run_case(false), (1, 1, 1, false));
+    // Stay-capable core widens to full speculative width (8) inside string body and drops back to 1 on exit.
+    assert_eq!(run_case(true), (1, 8, 1, true));
+}
+
+#[test]
+fn speculative_grammar_stay_rejects_burst_continuing_past_non_stay_token() {
+    use crate::model::contract::{GraphOperation, InputIndexing, ValueBinding, ValueSource};
+
+    static BURST_REJECT_SERIAL: AtomicUsize = AtomicUsize::new(0);
+    let mut fixture = Fixture::reasoning();
+    let byte_tok = crate::grammar::tests::byte_tokenizer();
+    let dir = std::env::temp_dir().join(format!(
+        "flare-worker-stay-reject-{}-{}",
+        std::process::id(),
+        BURST_REJECT_SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let tok_bytes = byte_tok.to_string(false).unwrap().into_bytes();
+    let tok_path = dir.join("tokenizer.json");
+    std::fs::write(&tok_path, &tok_bytes).unwrap();
+    let tmpl_bytes = b"a{% mark %}assistant";
+    let tmpl_path = dir.join("chat.jinja");
+    std::fs::write(&tmpl_path, tmpl_bytes).unwrap();
+    fixture.frontend = Frontend::load(
+        FrontendAssets {
+            tokenizer: Asset {
+                range: None,
+                path: tok_path,
+                sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+            },
+            tokens: Default::default(),
+            chat_template: Some(Asset {
+                range: None,
+                path: tmpl_path,
+                sha256: format!("{:x}", Sha256::digest(tmpl_bytes)),
+            }),
+        },
+        Default::default(),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    fixture.config.contract.vocabulary = 320;
+    fixture.config.contract.input_vocabulary = 320;
+    fixture.config.eos_token_ids = vec![256, 257];
+    fixture.config.speculative_widths = vec![1, 8];
+    fixture.config.speculative_fixed_width = Some(8);
+    fixture.config.contract.frontend.reasoning = None;
+    for graph in &mut fixture.config.contract.graphs {
+        if graph.kind == GraphOperation::Speculative {
+            graph.inputs.push(ValueBinding {
+                buffer: "sampling_grammar_stay_mask".into(),
+                source: ValueSource::GrammarStayMask,
+                indexing: InputIndexing::RequestRow,
+                value_offset: 0,
+                padding: 0,
+                tensor: String::new(),
+                parameter: String::new(),
+            });
+            graph.inputs.push(ValueBinding {
+                buffer: "sampling_grammar_stay_active".into(),
+                source: ValueSource::GrammarStayActive,
+                indexing: InputIndexing::SubmissionRow,
+                value_offset: 0,
+                padding: 0,
+                tensor: String::new(),
+                parameter: String::new(),
+            });
+        }
+    }
+
+    let compiler = crate::grammar::GrammarCompiler::for_contract(
+        fixture.frontend.tokenizer(),
+        &fixture.config.contract,
+        &[256, 257],
+        &[],
+    )
+    .unwrap();
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "a": { "type": "string" } },
+        "required": ["a"],
+        "additionalProperties": false
+    });
+    let grammar = compiler.compile_json_schema(&schema).unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![1, 2], 32);
+    incoming.prompt.grammar = Some(grammar);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(u32::from(b'{')));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    let mut seq = 4_u64;
+    for &byte in b"\"a\":\"" {
+        let step = planned(&mut worker, GraphKind::Speculative, seq);
+        let live = worker.scheduler.request(handle).unwrap();
+        let frame = speculative_burst_frame(
+            &worker,
+            &step,
+            seq,
+            slot,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[u32::from(byte)],
+            false,
+        );
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+        seq += 1;
+    }
+
+    // Buggy burst emits a valid "}" AFTER non-stay closing quote """ in the same step:
+    // host MUST reject it as a protocol violation.
+    let step = planned(&mut worker, GraphKind::Speculative, seq);
+    assert_eq!(step.lanes[0].tokens, 8);
+    let live = worker.scheduler.request(handle).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        seq,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[u32::from(b'h'), u32::from(b'"'), u32::from(b'}')],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+
+    let mut saw_error = None;
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Error(err) = event {
+            saw_error = Some(err.to_string());
+        }
+    }
+    let err = saw_error.expect("burst continuing past non-stay token must fail request");
+    assert!(
+        err.contains("continued past a non-stay token"),
+        "unexpected error: {err}"
+    );
+}
+
+
+#[test]
+fn speculative_grammar_stay_terminal_snapshot_eos_does_not_crash_worker() {
+    use crate::model::contract::{GraphOperation, InputIndexing, ValueBinding, ValueSource};
+
+    static SNAP_STAY_SERIAL: AtomicUsize = AtomicUsize::new(0);
+    let mut fixture = Fixture::reasoning();
+    let byte_tok = crate::grammar::tests::byte_tokenizer();
+    let dir = std::env::temp_dir().join(format!(
+        "flare-worker-stay-term-snap-{}-{}",
+        std::process::id(),
+        SNAP_STAY_SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let tok_bytes = byte_tok.to_string(false).unwrap().into_bytes();
+    let tok_path = dir.join("tokenizer.json");
+    std::fs::write(&tok_path, &tok_bytes).unwrap();
+    let tmpl_bytes = b"a{% mark %}assistant";
+    let tmpl_path = dir.join("chat.jinja");
+    std::fs::write(&tmpl_path, tmpl_bytes).unwrap();
+    fixture.frontend = Frontend::load(
+        FrontendAssets {
+            tokenizer: Asset {
+                range: None,
+                path: tok_path,
+                sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+            },
+            tokens: Default::default(),
+            chat_template: Some(Asset {
+                range: None,
+                path: tmpl_path,
+                sha256: format!("{:x}", Sha256::digest(tmpl_bytes)),
+            }),
+        },
+        Default::default(),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    fixture.config.contract.vocabulary = 320;
+    fixture.config.contract.input_vocabulary = 320;
+    fixture.config.eos_token_ids = vec![256, 257];
+    fixture.config.speculative_widths = vec![1, 8];
+    fixture.config.speculative_fixed_width = Some(8);
+    fixture.config.contract.frontend.reasoning = None;
+    for graph in &mut fixture.config.contract.graphs {
+        if graph.kind == GraphOperation::Speculative {
+            graph.inputs.push(ValueBinding {
+                buffer: "sampling_grammar_stay_mask".into(),
+                source: ValueSource::GrammarStayMask,
+                indexing: InputIndexing::RequestRow,
+                value_offset: 0,
+                padding: 0,
+                tensor: String::new(),
+                parameter: String::new(),
+            });
+            graph.inputs.push(ValueBinding {
+                buffer: "sampling_grammar_stay_active".into(),
+                source: ValueSource::GrammarStayActive,
+                indexing: InputIndexing::SubmissionRow,
+                value_offset: 0,
+                padding: 0,
+                tensor: String::new(),
+                parameter: String::new(),
+            });
+        }
+    }
+
+    let compiler = crate::grammar::GrammarCompiler::for_contract(
+        fixture.frontend.tokenizer(),
+        &fixture.config.contract,
+        &[256, 257],
+        &[],
+    )
+    .unwrap();
+    // Top-level integer enters digit stay after '1', then finishes on EOS while transitioning to terminal Snapshot!
+    let grammar = compiler
+        .compile_json_schema(&serde_json::json!({"type": "integer"}))
+        .unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming(vec![1, 2], 16);
+    incoming.prompt.grammar = Some(grammar);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(u32::from(b'1')));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    assert!(worker.scheduler.request(handle).unwrap().grammar_stay_active);
+
+    // Emit EOS (256) directly from digit-stay -> scheduler transitions to terminal Snapshot;
+    // Worker::complete must NOT propagate an error out of set_grammar_stay_active!
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
+    assert_eq!(step.lanes[0].tokens, 8);
+    let live = worker.scheduler.request(handle).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        4,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[256],
+        true,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+}
+
+#[test]
 fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags_leaked_work() {
     struct UndrainedMock(bool);
 

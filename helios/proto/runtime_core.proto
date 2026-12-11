@@ -398,6 +398,10 @@ enum ValueSource {
   IMAGE_WIDTH = 46;
   // Target output image height in pixels.
   IMAGE_HEIGHT = 47;
+  // Per-request bitset of grammar-allowed tokens that keep the DFA state unchanged (subset of GRAMMAR_MASK).
+  GRAMMAR_STAY_MASK = 48;
+  // Per-request boolean flag indicating whether GRAMMAR_STAY_MASK is active for speculative continuation.
+  GRAMMAR_STAY_ACTIVE = 49;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;

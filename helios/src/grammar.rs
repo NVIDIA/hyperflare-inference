@@ -71,6 +71,151 @@ impl TokenizerEnv for CheckpointTokenizer {
     }
 }
 
+/// In this schema subset the only lexemes that can repeat arbitrary string
+/// bytes or digits are unconstrained values. Closed object keys are finite
+/// literals containing neither JSON escapes nor digits. No other keyword or
+/// annotation participates in this proof; validation is independent of it.
+fn has_only_simple_values(schema: &Value) -> bool {
+    let Some(fields) = schema.as_object() else {
+        return false;
+    };
+    match fields.get("type").and_then(Value::as_str) {
+        Some("string" | "number" | "integer" | "boolean" | "null") => fields.len() == 1,
+        Some("array") => {
+            fields.len() == 2 && fields.get("items").is_some_and(has_only_simple_values)
+        }
+        Some("object") => {
+            let Some(properties) = fields.get("properties").and_then(Value::as_object) else {
+                return false;
+            };
+            fields.len() == 3 + usize::from(fields.contains_key("required"))
+                && fields.get("additionalProperties") == Some(&Value::Bool(false))
+                && properties.iter().all(|(name, value)| {
+                    name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
+                        && has_only_simple_values(value)
+                })
+                && fields.get("required").is_none_or(|required| {
+                    required.as_array().is_some_and(|names| names.iter().all(|name| {
+                        name.as_str().is_some_and(|name| properties.contains_key(name))
+                    }))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Precomputed vocabulary bitmasks and single-byte witness tokens for proving
+/// exact self-loop `stay` subsets on stock `llguidance` without forking it.
+struct SelfLoopTables {
+    json_string_stay_mask: Arc<[i32]>,
+    json_digit_stay_mask: Arc<[i32]>,
+    quote_token: Option<u32>,
+    backslash_token: Option<u32>,
+    probe_a_token: Option<u32>,
+    probe_z_token: Option<u32>,
+    probe_string_gate_tokens: Vec<u32>,
+    probe_zero_token: Option<u32>,
+    probe_nine_token: Option<u32>,
+    probe_number_terminators: Vec<u32>,
+}
+
+impl SelfLoopTables {
+    fn build(
+        bytes: &[Vec<u8>],
+        model_vocab: usize,
+        eos_ids: &[u32],
+        delimiters: &[(u32, String)],
+        special_tokens: &[(u32, String)],
+    ) -> Self {
+        let words = model_vocab.div_ceil(32);
+        let mut string_mask = vec![0_i32; words];
+        let mut digit_mask = vec![0_i32; words];
+
+        let mut quote_token = None;
+        let mut backslash_token = None;
+        let mut probe_a_token = None;
+        let mut probe_z_token = None;
+        let mut probe_zero_token = None;
+        let mut probe_nine_token = None;
+        let mut gate_by_byte = [None::<u32>; 8];
+        const GATE_BYTES: [u8; 8] = [b'a', b'z', b'0', b' ', b'_', b'.', b'A', b'/'];
+        let mut term_by_byte = [None::<u32>; 5];
+        const TERM_BYTES: [u8; 5] = [b',', b'}', b']', b' ', b'\n'];
+
+        let mut reserved = vec![false; bytes.len()];
+        for &id in eos_ids {
+            if let Some(slot) = reserved.get_mut(id as usize) {
+                *slot = true;
+            }
+        }
+        for &(delim_id, _) in delimiters {
+            if let Some(slot) = reserved.get_mut(delim_id as usize) {
+                *slot = true;
+            }
+        }
+        for &(spec_id, _) in special_tokens {
+            if let Some(slot) = reserved.get_mut(spec_id as usize) {
+                *slot = true;
+            }
+        }
+        for (index, raw) in bytes.iter().enumerate() {
+            if raw.first().copied() == Some(TokTrie::SPECIAL_TOKEN_MARKER) {
+                reserved[index] = true;
+            }
+        }
+
+        for (index, raw) in bytes.iter().enumerate() {
+            let id = index as u32;
+            if reserved[index] {
+                continue;
+            }
+            if raw.len() == 1 {
+                match raw[0] {
+                    b'"' => quote_token = quote_token.or(Some(id)),
+                    b'\\' => backslash_token = backslash_token.or(Some(id)),
+                    b'a' => probe_a_token = probe_a_token.or(Some(id)),
+                    b'z' => probe_z_token = probe_z_token.or(Some(id)),
+                    b'0' => probe_zero_token = probe_zero_token.or(Some(id)),
+                    b'9' => probe_nine_token = probe_nine_token.or(Some(id)),
+                    _ => {}
+                }
+                for (slot, &byte) in GATE_BYTES.iter().enumerate() {
+                    if raw[0] == byte && gate_by_byte[slot].is_none() {
+                        gate_by_byte[slot] = Some(id);
+                    }
+                }
+                for (slot, &byte) in TERM_BYTES.iter().enumerate() {
+                    if raw[0] == byte && term_by_byte[slot].is_none() {
+                        term_by_byte[slot] = Some(id);
+                    }
+                }
+            }
+            if let Ok(text) = std::str::from_utf8(raw)
+                && !text.is_empty()
+                && text.chars().all(|c| !c.is_control() && !matches!(c, '"' | '\\'))
+            {
+                string_mask[index / 32] |= (1_u32 << (index % 32)) as i32;
+            }
+            if !raw.is_empty() && raw.iter().all(u8::is_ascii_digit) {
+                digit_mask[index / 32] |= (1_u32 << (index % 32)) as i32;
+            }
+        }
+
+        Self {
+            json_string_stay_mask: string_mask.into(),
+            json_digit_stay_mask: digit_mask.into(),
+            quote_token,
+            backslash_token,
+            probe_a_token,
+            probe_z_token,
+            probe_string_gate_tokens: gate_by_byte.into_iter().flatten().collect(),
+            probe_zero_token,
+            probe_nine_token,
+            probe_number_terminators: term_by_byte.into_iter().flatten().collect(),
+        }
+    }
+}
+
 /// Shared tokenizer and bounded grammar compiler; each request owns its parser.
 pub struct GrammarCompiler {
     factory: ParserFactory,
@@ -79,6 +224,7 @@ pub struct GrammarCompiler {
     eos_ids: Arc<[u32]>,
     delimiters: Arc<[(u32, String)]>,
     special_tokens: Vec<(u32, String)>,
+    self_loop_tables: Option<Arc<SelfLoopTables>>,
 }
 
 impl GrammarCompiler {
@@ -90,6 +236,29 @@ impl GrammarCompiler {
         model_vocab: usize,
         eos_ids: &[u32],
         delimiters: &[(u32, String)],
+    ) -> Result<Self> {
+        Self::with_stay_bindings(tokenizer, model_vocab, eos_ids, delimiters, false)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn for_contract(
+        tokenizer: &Tokenizer,
+        contract: &crate::model::PreparedContract,
+        eos_ids: &[u32],
+        delimiters: &[(u32, String)],
+    ) -> Result<Self> {
+        Self::with_stay_bindings(
+            tokenizer, contract.vocabulary, eos_ids, delimiters,
+            contract.grammar_stay_speculative_bindings(),
+        )
+    }
+
+    fn with_stay_bindings(
+        tokenizer: &Tokenizer,
+        model_vocab: usize,
+        eos_ids: &[u32],
+        delimiters: &[(u32, String)],
+        stay_bindings: bool,
     ) -> Result<Self> {
         if model_vocab == 0 || model_vocab > u32::MAX as usize {
             return Err(Error::admission(
@@ -151,10 +320,13 @@ impl GrammarCompiler {
             ));
         }
         let added = tokenizer.get_added_vocabulary();
-        let special_tokens = added.get_vocab().iter()
+        let special_tokens: Vec<(u32, String)> = added.get_vocab().iter()
             .filter(|(name, _)| added.is_special_token(name))
             .map(|(name, &id)| (id, name.clone()))
             .collect();
+        let self_loop_tables = stay_bindings.then(|| Arc::new(SelfLoopTables::build(
+            &bytes, model_vocab, eos_ids, delimiters, &special_tokens,
+        )));
         let tokenizer_vocab = bytes.len();
         let trie = TokTrie::from(&TokRxInfo::new(tokenizer_vocab as u32, eos_ids[0]), &bytes)
             .with_eos_tokens(eos_ids);
@@ -187,6 +359,7 @@ impl GrammarCompiler {
             special_tokens,
             eos_ids: eos_ids.into(),
             delimiters: delimiters.into(),
+            self_loop_tables,
         })
     }
 
@@ -213,7 +386,11 @@ impl GrammarCompiler {
             ));
         }
         validate_schema_nodes(schema, "$", 0, &mut 0)?;
-        self.compile_envelope(TopLevelGrammar::from_json_schema(schema.clone()), envelope)
+        self.compile_envelope(
+            TopLevelGrammar::from_json_schema(schema.clone()),
+            envelope,
+            self.self_loop_tables.is_some() && has_only_simple_values(schema),
+        )
     }
 
     /// Compile the llguidance Lark dialect. Embedded JSON and compiler directives
@@ -228,16 +405,21 @@ impl GrammarCompiler {
         envelope: Option<&OutputEnvelope>,
     ) -> Result<RequestGrammar> {
         validate_lark(grammar)?;
-        self.compile_envelope(TopLevelGrammar::from_lark(grammar.to_owned()), envelope)
+        self.compile_envelope(
+            TopLevelGrammar::from_lark(grammar.to_owned()),
+            envelope,
+            false,
+        )
     }
 
     fn compile_envelope(
         &self,
         mut grammar: TopLevelGrammar,
         envelope: Option<&OutputEnvelope>,
+        simple_json: bool,
     ) -> Result<RequestGrammar> {
         let Some(envelope) = envelope else {
-            return self.compile(grammar);
+            return self.compile(grammar, simple_json);
         };
         if let Some(recipient) = &envelope.recipient {
             return if recipient.syntax == crate::model::contract::ToolParserKind::TmlJson {
@@ -252,7 +434,7 @@ impl GrammarCompiler {
             && envelope.message_close.is_none()
             && !envelope.tool_body_start
         {
-            return self.compile(grammar);
+            return self.compile(grammar, simple_json);
         }
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
         if let Some((open, close)) = envelope.response {
@@ -324,7 +506,7 @@ impl GrammarCompiler {
         grammar
             .grammars
             .insert(0, GrammarWithLexer::from_lark(rules));
-        self.compile(grammar)
+        self.compile(grammar, false)
     }
 
     fn compile_recipient(&self, mut grammar: TopLevelGrammar, envelope: &RecipientEnvelope) -> Result<RequestGrammar> {
@@ -372,7 +554,7 @@ impl GrammarCompiler {
         }
         grammar.grammars[0].name = Some("answer".into());
         grammar.grammars.insert(0, GrammarWithLexer::from_lark(rules));
-        self.compile(grammar)
+        self.compile(grammar, false)
     }
 
     fn compile_content_headers(&self, mut grammar: TopLevelGrammar, envelope: &RecipientEnvelope) -> Result<RequestGrammar> {
@@ -408,7 +590,7 @@ impl GrammarCompiler {
             OutputStart::ToolBody => return Err("structured output cannot continue a TML tool body".into()),
         }
         grammar.grammars.insert(0, GrammarWithLexer::from_lark(rules));
-        self.compile(grammar)
+        self.compile(grammar, false)
     }
 
     fn marker(&self, text: &str) -> String {
@@ -581,7 +763,11 @@ impl GrammarCompiler {
         Ok(TextGrammar { matcher, description })
     }
 
-    fn compile(&self, grammar: TopLevelGrammar) -> Result<RequestGrammar> {
+    fn compile(
+        &self,
+        grammar: TopLevelGrammar,
+        simple_json: bool,
+    ) -> Result<RequestGrammar> {
         let parser = self.factory.create_parser(grammar).map_err(|error| {
             Error::Admission(AdmissionError::Grammar(Failure::boxed(
                 format!("invalid grammar: {error:#}"),
@@ -599,9 +785,14 @@ impl GrammarCompiler {
                 ),
             ));
         }
+        let words = self.model_vocab.div_ceil(32);
+        let tables = self.self_loop_tables.as_ref().filter(|_| simple_json);
         let mut request = RequestGrammar {
             matcher,
-            mask: vec![0; self.model_vocab.div_ceil(32)],
+            mask: vec![0; words],
+            stay_mask: if tables.is_some() { vec![0; words] } else { Vec::new() },
+            stay_active: false,
+            self_loop_tables: tables.cloned(),
             tokenizer_vocab: self.tokenizer_vocab,
             eos_ids: self.eos_ids.clone(),
             accepting: false,
@@ -668,6 +859,9 @@ impl TextGrammar {
 pub struct RequestGrammar {
     matcher: Matcher,
     mask: Vec<i32>,
+    stay_mask: Vec<i32>,
+    stay_active: bool,
+    self_loop_tables: Option<Arc<SelfLoopTables>>,
     tokenizer_vocab: usize,
     eos_ids: Arc<[u32]>,
     accepting: bool,
@@ -695,6 +889,35 @@ impl RequestGrammar {
         );
         (token as usize) < self.tokenizer_vocab
             && self.mask[token as usize / 32] as u32 & (1 << (token % 32)) != 0
+    }
+
+    /// Verified self-loop subset (`stay` subset of `allow`) for the current state,
+    /// when every token in `stay` is guaranteed to preserve the exact grammar state.
+    pub fn stay_mask(&self) -> Option<&[i32]> {
+        debug_assert!(
+            !self.mask_dirty,
+            "sync_mask must run before reading a deferred grammar stay mask"
+        );
+        (!self.mask_dirty && self.stay_active).then_some(self.stay_mask.as_slice())
+    }
+
+    pub fn has_stay(&self) -> bool {
+        debug_assert!(
+            !self.mask_dirty,
+            "sync_mask must run before querying deferred grammar stay state"
+        );
+        !self.mask_dirty && self.stay_active
+    }
+
+    pub fn allows_stay(&self, token: u32) -> bool {
+        debug_assert!(
+            !self.mask_dirty,
+            "sync_mask must run before querying a deferred grammar stay mask"
+        );
+        !self.mask_dirty
+            && self.stay_active
+            && (token as usize) < self.tokenizer_vocab
+            && self.stay_mask[token as usize / 32] as u32 & (1 << (token % 32)) != 0
     }
 
     pub fn is_accepting(&self) -> bool {
@@ -744,6 +967,7 @@ impl RequestGrammar {
             self.stopped = true;
             self.accepting = true;
             self.mask.fill(0);
+            self.stay_active = false;
             self.mask_dirty = false;
             return Ok(true);
         }
@@ -774,6 +998,7 @@ impl RequestGrammar {
                 ))));
             }
         };
+        self.stay_active = false;
         self.mask_dirty = true;
         Ok(true)
     }
@@ -806,14 +1031,43 @@ impl RequestGrammar {
             }
             self.stopped = true;
             self.mask.fill(0);
+            self.stay_active = false;
             self.mask_dirty = false;
             return Ok(());
         }
+        let stayed = self.allows_stay(token);
         if let Err(error) = self.matcher.consume_token(token) {
             return self.fail(Error::Admission(AdmissionError::Grammar(Failure::boxed(
                 format!("grammar advancement failed: {error:#}"),
                 error.into_boxed_dyn_error(),
             ))));
+        }
+        if stayed {
+            if !self.matcher.stop_reason().is_ok() {
+                return self.fail(Error::admission(
+                    AdmissionError::Grammar,
+                    format!("grammar stopped with {:?}", self.matcher.stop_reason()),
+                ));
+            }
+            #[cfg(debug_assertions)]
+            {
+                let mut verify = self.matcher.clone();
+                let next_accepting = verify
+                    .is_accepting()
+                    .expect("stay token acceptance verification failed");
+                debug_assert_eq!(
+                    next_accepting, self.accepting,
+                    "stay token {token} changed grammar accepting state"
+                );
+                let next_allowed = verify
+                    .compute_mask_or_eos()
+                    .expect("stay token mask verification failed");
+                debug_assert!(
+                    mask_matches_expected(&self.mask, next_allowed.as_slice(), self.tokenizer_vocab),
+                    "stay token {token} changed grammar allow mask"
+                );
+            }
+            return Ok(());
         }
         self.refresh_mask()
     }
@@ -830,6 +1084,7 @@ impl RequestGrammar {
 
     fn refresh_mask_available(&mut self) -> Result<bool> {
         self.mask.fill(0);
+        self.stay_active = false;
         self.mask_dirty = false;
         if !self.matcher.stop_reason().is_ok() {
             return self.fail(Error::admission(
@@ -862,16 +1117,145 @@ impl RequestGrammar {
         if tail != 0 {
             self.mask[self.tokenizer_vocab / 32] &= ((1_u32 << tail) - 1) as i32;
         }
-        Ok(self.mask.iter().any(|&word| word != 0))
+        let any_allowed = self.mask.iter().any(|&word| word != 0);
+        if any_allowed && self.self_loop_tables.is_some() {
+            self.refresh_stay_mask();
+        }
+        Ok(any_allowed)
+    }
+
+    /// Computes a verified self-loop `stay` subset for the current grammar state.
+    ///
+    /// Bit gates reject structural states before cloning the matcher. A stay token
+    /// reuses the mask; a non-stay token such as an escape requires a fresh allow mask.
+    fn refresh_stay_mask(&mut self) {
+        let tables = self.self_loop_tables.as_ref().unwrap();
+        if let (Some(quote), Some(backslash), Some(probe_a), Some(probe_z)) = (
+                tables.quote_token,
+                tables.backslash_token,
+                tables.probe_a_token,
+                tables.probe_z_token,
+            )
+            && self.allows(quote)
+            && self.allows(backslash)
+            && self.allows(probe_a)
+            && self.allows(probe_z)
+            && tables.probe_string_gate_tokens.iter().all(|&tok| self.allows(tok))
+            && probe_forbids_followup(&self.matcher, quote, probe_a)
+            && probe_forbids_followup(&self.matcher, backslash, probe_a)
+            && probe_preserves_state(&self.matcher, &self.mask, self.tokenizer_vocab, self.accepting, probe_a)
+            && probe_preserves_state(&self.matcher, &self.mask, self.tokenizer_vocab, self.accepting, probe_z)
+        {
+            let mut any = false;
+            for ((dst, &allow), &table) in self
+                .stay_mask
+                .iter_mut()
+                .zip(&self.mask)
+                .zip(tables.json_string_stay_mask.iter())
+            {
+                let word = allow & table;
+                *dst = word;
+                any |= word != 0;
+            }
+            self.stay_active = any;
+            return;
+        }
+
+        if let (Some(zero), Some(nine)) = (tables.probe_zero_token, tables.probe_nine_token)
+            && self.allows(zero)
+            && self.allows(nine)
+            && tables.probe_a_token.is_none_or(|a| !self.allows(a))
+            && tables.quote_token.is_none_or(|q| !self.allows(q))
+            && (self.accepting
+                || tables
+                    .probe_number_terminators
+                    .iter()
+                    .any(|&term| self.allows(term)))
+            && probe_preserves_state(&self.matcher, &self.mask, self.tokenizer_vocab, self.accepting, zero)
+            && probe_preserves_state(&self.matcher, &self.mask, self.tokenizer_vocab, self.accepting, nine)
+        {
+            let mut any = false;
+            for ((dst, &allow), &table) in self
+                .stay_mask
+                .iter_mut()
+                .zip(&self.mask)
+                .zip(tables.json_digit_stay_mask.iter())
+            {
+                let word = allow & table;
+                *dst = word;
+                any |= word != 0;
+            }
+            self.stay_active = any;
+        }
     }
 
     fn fail<T>(&mut self, error: Error) -> Result<T> {
         self.mask.fill(0);
+        self.stay_active = false;
         self.accepting = false;
         self.mask_dirty = false;
         self.error = Some(error.clone());
         Err(error)
     }
+}
+
+fn mask_matches_expected(expected: &[i32], actual: &[u32], tokenizer_vocab: usize) -> bool {
+    let valid_words = tokenizer_vocab.div_ceil(32);
+    let tail = tokenizer_vocab % 32;
+    let tail_mask = if tail == 0 {
+        u32::MAX
+    } else {
+        (1_u32 << tail) - 1
+    };
+    for (index, &exp) in expected.iter().enumerate() {
+        let mut got = actual.get(index).copied().unwrap_or(0);
+        if index + 1 == valid_words {
+            got &= tail_mask;
+        } else if index >= valid_words {
+            got = 0;
+        }
+        if exp != got as i32 {
+            return false;
+        }
+    }
+    true
+}
+
+fn probe_preserves_state(
+    matcher: &Matcher,
+    expected_mask: &[i32],
+    tokenizer_vocab: usize,
+    expected_accepting: bool,
+    token: u32,
+) -> bool {
+    let mut probe = matcher.clone();
+    let Ok(1) = probe.try_consume_tokens(&[token]) else {
+        return false;
+    };
+    if !probe.stop_reason().is_ok() {
+        return false;
+    }
+    let Ok(accepting) = probe.is_accepting() else {
+        return false;
+    };
+    if accepting != expected_accepting {
+        return false;
+    }
+    let Ok(mask) = probe.compute_mask_or_eos() else {
+        return false;
+    };
+    mask_matches_expected(expected_mask, mask.as_slice(), tokenizer_vocab)
+}
+
+fn probe_forbids_followup(matcher: &Matcher, first: u32, followup: u32) -> bool {
+    let mut probe = matcher.clone();
+    let Ok(1) = probe.try_consume_tokens(&[first]) else {
+        return false;
+    };
+    if !probe.stop_reason().is_ok() {
+        return false;
+    }
+    matches!(probe.try_consume_tokens(&[followup]), Ok(0))
 }
 
 fn validate_schema_nodes(
@@ -918,7 +1302,12 @@ fn validate_schema_nodes(
                     )
                 })?;
                 for (name, nested) in entries {
-                    validate_schema_nodes(nested, &format!("{child}/{name}"), depth + 1, nodes)?;
+                    validate_schema_nodes(
+                        nested,
+                        &format!("{child}/{name}"),
+                        depth + 1,
+                        nodes,
+                    )?;
                 }
             }
             "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
@@ -929,23 +1318,33 @@ fn validate_schema_nodes(
                     )
                 })?;
                 for (index, nested) in entries.iter().enumerate() {
-                    validate_schema_nodes(nested, &format!("{child}/{index}"), depth + 1, nodes)?;
+                    validate_schema_nodes(
+                        nested,
+                        &format!("{child}/{index}"),
+                        depth + 1,
+                        nodes,
+                    )?;
                 }
             }
             "items" if value.is_array() => {
                 for (index, nested) in value.as_array().unwrap().iter().enumerate() {
-                    validate_schema_nodes(nested, &format!("{child}/{index}"), depth + 1, nodes)?;
+                    validate_schema_nodes(
+                        nested,
+                        &format!("{child}/{index}"),
+                        depth + 1,
+                        nodes,
+                    )?;
                 }
             }
             "items" | "additionalItems" | "additionalProperties" => {
                 validate_schema_nodes(value, &child, depth + 1, nodes)?;
             }
-            "$anchor" | "$schema" | "$id" | "id" | "$comment" | "title" | "description"
-            | "default" | "readOnly" | "writeOnly" | "examples" | "contentMediaType"
-            | "contentEncoding" | "const" | "enum" | "type" | "minItems" | "maxItems"
-            | "required" | "minProperties" | "maxProperties" | "minLength" | "maxLength"
-            | "pattern" | "format" | "minimum" | "maximum" | "exclusiveMinimum"
-            | "exclusiveMaximum" | "multipleOf" => {}
+            "minLength" | "maxLength" | "pattern" | "format" | "contentMediaType"
+            | "contentEncoding" | "minimum" | "maximum" | "exclusiveMinimum"
+            | "exclusiveMaximum" | "multipleOf" | "const" | "enum" | "required"
+            | "$anchor" | "$schema" | "$id" | "id" | "$comment" | "title" | "description"
+            | "default" | "readOnly" | "writeOnly" | "examples" | "type" | "minItems"
+            | "maxItems" | "minProperties" | "maxProperties" => {}
             _ => {
                 return Err(Error::admission(
                     AdmissionError::Grammar,
@@ -1566,6 +1965,566 @@ pub(crate) mod tests {
             Some(5)
         );
         assert!(request.mask().iter().all(|&word| word == 0));
+    }
+
+    #[test]
+    fn stay_mask_proves_exact_self_loop_for_unbounded_json_string_and_exits_on_quote_and_escape() {
+        let tokenizer = byte_tokenizer();
+        let compiler = GrammarCompiler::with_stay_bindings(&tokenizer, 320, &[256, 257], &[], true).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "summary": { "type": "string" } },
+            "required": ["summary"],
+            "additionalProperties": false
+        });
+        let mut grammar = compiler.compile_json_schema(&schema).unwrap();
+        assert!(!grammar.has_stay());
+
+        // Advance through key prefix up to the opening quote of the string value.
+        for &byte in b"{\"summary\":\"" {
+            assert!(!grammar.has_stay(), "stay must stay false before string body at byte {byte}");
+            grammar.advance(u32::from(byte)).unwrap();
+        }
+        assert!(grammar.has_stay(), "unbounded JSON string body must activate stay mask");
+        let stay = grammar.stay_mask().unwrap().to_vec();
+        let allow = grammar.mask().to_vec();
+        // Verify stay is a strict subset of allow, excluding quote, backslash, control bytes, and EOS.
+        for (s, a) in stay.iter().zip(&allow) {
+            assert_eq!(s & !a, 0, "stay must be a subset of allow");
+        }
+        assert!(!grammar.allows_stay(u32::from(b'"')));
+        assert!(!grammar.allows_stay(u32::from(b'\\')));
+        assert!(!grammar.allows_stay(u32::from(b'\n')));
+        assert!(!grammar.allows_stay(256));
+        assert!(grammar.allows_stay(u32::from(b'a')));
+        assert!(grammar.allows_stay(u32::from(b' ')));
+        assert!(grammar.allows_stay(u32::from(b'<')));
+        assert!(grammar.allows_stay(u32::from(b'>')));
+
+        // Exhaustively verify EVERY token in stay preserves exact allow mask and accepting state.
+        let mut verified = 0usize;
+        for token in 0..258_u32 {
+            if grammar.allows_stay(token) {
+                let mut probe = grammar.matcher.clone();
+                assert_eq!(probe.try_consume_tokens(&[token]).unwrap(), 1);
+                assert_eq!(probe.is_accepting().unwrap(), grammar.is_accepting());
+                let next_mask = probe.compute_mask_or_eos().unwrap();
+                assert!(
+                    mask_matches_expected(&allow, next_mask.as_slice(), grammar.tokenizer_vocab),
+                    "token {token} in stay mask changed allow mask"
+                );
+                verified += 1;
+            }
+        }
+        assert!(verified >= 90, "expected >= 90 printable ASCII stay tokens, got {verified}");
+
+        // Self-loop tokens keep stay active via the fast path.
+        for &byte in b"hello world 123" {
+            assert!(grammar.allows_stay(u32::from(byte)));
+            grammar.advance(u32::from(byte)).unwrap();
+            assert!(grammar.has_stay());
+        }
+
+        // Backslash exits stay into JSON escape state; completing \n re-enters stay.
+        grammar.advance(u32::from(b'\\')).unwrap();
+        assert!(!grammar.has_stay(), "escape mode must deactivate stay");
+        grammar.advance(u32::from(b'n')).unwrap();
+        assert!(grammar.has_stay(), "leaving escape mode must re-activate stay");
+
+        // Closing quote exits stay cleanly and finishes the JSON object.
+        grammar.advance(u32::from(b'"')).unwrap();
+        assert!(!grammar.has_stay(), "closing quote must deactivate stay");
+        grammar.advance(u32::from(b'}')).unwrap();
+        assert!(!grammar.has_stay());
+        assert!(grammar.is_accepting());
+        grammar.advance(256).unwrap();
+        assert!(grammar.is_stopped());
+        assert!(!grammar.has_stay());
+    }
+
+    #[test]
+    fn stay_mask_handles_unbounded_json_numbers_and_excludes_leading_zero() {
+        let tokenizer = byte_tokenizer();
+        let compiler = GrammarCompiler::with_stay_bindings(&tokenizer, 320, &[256, 257], &[], true).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "count": { "type": "integer" },
+                "ratio": { "type": "number" }
+            },
+            "required": ["count", "ratio"],
+            "additionalProperties": false
+        });
+        let mut grammar = compiler.compile_json_schema(&schema).unwrap();
+        for &byte in b"{\"count\":" {
+            grammar.advance(u32::from(byte)).unwrap();
+        }
+        // Before the first digit, leading zero cannot repeat, so stay must be false.
+        assert!(!grammar.has_stay());
+        grammar.advance(u32::from(b'-')).unwrap();
+        assert!(!grammar.has_stay());
+        grammar.advance(u32::from(b'1')).unwrap();
+        assert!(grammar.has_stay(), "multi-digit integer body must activate digit stay");
+        for digit in b'0'..=b'9' {
+            assert!(grammar.allows_stay(u32::from(digit)));
+        }
+        assert!(!grammar.allows_stay(u32::from(b',')));
+        assert!(!grammar.allows_stay(u32::from(b'a')));
+        grammar.advance(u32::from(b'0')).unwrap();
+        grammar.advance(u32::from(b'2')).unwrap();
+        assert!(grammar.has_stay());
+
+        // Move to floating-point field: decimal point must drop stay until a fractional digit is emitted.
+        for &byte in b",\"ratio\":3" {
+            grammar.advance(u32::from(byte)).unwrap();
+        }
+        assert!(grammar.has_stay());
+        grammar.advance(u32::from(b'.')).unwrap();
+        assert!(!grammar.has_stay(), "state immediately after decimal point is non-accepting");
+        grammar.advance(u32::from(b'1')).unwrap();
+        assert!(grammar.has_stay(), "fractional digit body must re-activate digit stay");
+        grammar.advance(u32::from(b'e')).unwrap();
+        assert!(!grammar.has_stay(), "exponent marker must deactivate stay");
+        grammar.advance(u32::from(b'+' )).unwrap();
+        assert!(!grammar.has_stay());
+        grammar.advance(u32::from(b'2')).unwrap();
+        assert!(grammar.has_stay(), "exponent digit body must activate digit stay");
+        grammar.advance(u32::from(b'}')).unwrap();
+        assert!(!grammar.has_stay());
+        assert!(grammar.is_accepting());
+    }
+
+    #[test]
+    fn stay_mask_matches_full_refresh_through_closed_names_and_nested_values() {
+        let tokenizer = byte_tokenizer();
+        let compiler = GrammarCompiler::with_stay_bindings(&tokenizer, 320, &[256, 257], &[], true).unwrap();
+        let canonical = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &[]).unwrap();
+        for (name, ordinary_refresh) in [
+            ("summary", false), ("café", true), ("display\"name", true),
+            ("path\\name", true), ("line\nlabel", true), ("section\u{001f}", true),
+        ] {
+            let schema = json!({
+                "type": "object", "additionalProperties": false, "required": ["record"],
+                "properties": {"record": {
+                    "type": "object", "additionalProperties": false,
+                    "properties": {(name): {"type": "string"}}
+                }}
+            });
+            let document = json!({"record": {(name): "field\nvalue"}}).to_string();
+            let mut grammar = compiler.compile_json_schema(&schema).unwrap();
+            let mut reference = canonical.compile_json_schema(&schema).unwrap();
+            let mut reused = false;
+            for (offset, token) in document.bytes().map(u32::from).chain([256]).enumerate() {
+                assert_eq!(grammar.mask(), reference.mask(), "{name:?} at {offset}");
+                assert_eq!(grammar.is_accepting(), reference.is_accepting());
+                if ordinary_refresh {
+                    assert!(!grammar.has_stay(), "name {name:?} at {offset}");
+                }
+                reused |= grammar.allows_stay(token);
+                assert!(reference.try_advance_unmasked(token).unwrap(), "{name:?} at {offset}");
+                reference.sync_mask().unwrap();
+                grammar.advance(token).unwrap();
+            }
+            assert!(grammar.is_stopped() && reference.is_stopped());
+            assert_eq!(grammar.mask(), reference.mask());
+            assert_eq!(reused, !ordinary_refresh, "string value under {name:?}");
+        }
+    }
+
+    #[test]
+    fn stay_mask_matches_canonical_refresh_for_plain_and_annotated_strings() {
+        let tokenizer = byte_tokenizer();
+        let canonical = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &[]).unwrap();
+        let opted_in = GrammarCompiler::with_stay_bindings(&tokenizer, 320, &[256, 257], &[], true).unwrap();
+        for (schema, document, eligible) in [
+            (json!({"type":"string"}), r#""<field\n>value""#, true),
+            (json!({"type":"array", "items":{"type":"integer"}}), "[12,34]", true),
+            (json!({"anyOf":[{"type":"string"},{"type":"null"}]}), r#""label""#, false),
+            (json!({"type":"string", "examples":[{"$anchor":"caption"}]}), r#""label""#, false),
+            (json!({"type":"string", "$defs":{"caption":{"type":"string", "$anchor":"text"}}}), r#""label""#, false),
+            (json!({"$ref":"#/$defs/caption", "$defs":{"caption":{"type":"string"}}}), r#""label""#, false),
+        ] {
+            let mut reference = canonical.compile_json_schema(&schema).unwrap();
+            let mut candidate = opted_in.compile_json_schema(&schema).unwrap();
+            let mut reused = false;
+            for token in document.bytes().map(u32::from).chain([256]) {
+                assert!(!reference.has_stay());
+                assert!(eligible || !candidate.has_stay());
+                reused |= candidate.allows_stay(token);
+                reference.advance(token).unwrap();
+                candidate.advance(token).unwrap();
+                assert_eq!(candidate.mask(), reference.mask());
+                assert_eq!(candidate.is_accepting(), reference.is_accepting());
+            }
+            assert!(candidate.is_stopped() && reference.is_stopped());
+            assert_eq!(reused, eligible);
+        }
+    }
+
+    #[test]
+    fn stay_mask_refreshes_for_required_names_in_open_object_keys() {
+        let tokenizer = byte_tokenizer();
+        let compiler = GrammarCompiler::with_stay_bindings(&tokenizer, 320, &[256, 257], &[], true).unwrap();
+        let mut grammar = compiler.compile_json_schema(&json!({
+            "type": "object", "required": ["label"], "additionalProperties": {"type": "string"}
+        })).unwrap();
+        for &byte in br#"{"label":"ok","label"# {
+            grammar.advance(u32::from(byte)).unwrap();
+        }
+        assert!(!grammar.allows(u32::from(b'"')), "an open key cannot close as the same required name");
+        for &byte in br#"x":"v"}"# {
+            grammar.advance(u32::from(byte)).unwrap();
+        }
+        assert!(grammar.is_accepting());
+    }
+
+    #[test]
+    fn stay_mask_refreshes_when_a_named_alternative_allows_a_merged_value_token() {
+        let tokenizer = byte_tokenizer_with(&["\":1"]);
+        let compiler = GrammarCompiler::with_stay_bindings(&tokenizer, 320, &[256, 257], &[], true).unwrap();
+        let mut grammar = compiler.compile_json_schema(&json!({"anyOf": [
+            {"type": "object", "additionalProperties": {"type": "string"}},
+            {"type": "object", "properties": {"foo": {"type": "integer"}}, "additionalProperties": false}
+        ]})).unwrap();
+        let value = tokenizer.token_to_id("\":1").unwrap();
+        for &byte in br#"{"fo"# {
+            grammar.advance(u32::from(byte)).unwrap();
+        }
+        assert!(!grammar.allows(value));
+        grammar.advance(u32::from(b'o')).unwrap();
+        assert!(grammar.allows(value));
+        grammar.advance(value).unwrap();
+        grammar.advance(u32::from(b'}')).unwrap();
+        assert!(grammar.is_accepting());
+    }
+
+    #[test]
+    fn stay_mask_stays_inactive_for_bounded_strings_bounded_numbers_enums_lark_and_reasoning() {
+        let tokenizer = byte_tokenizer_with(&["</think>"]);
+        let compiler =
+            GrammarCompiler::with_stay_bindings(&tokenizer, 320, &[256, 257], &[(258, "</think>".into())], true)
+                .unwrap();
+
+        // Autobot Blocker #2a: bounded digit regex inside string must NEVER activate digit stay.
+        let digit_regex = json!({"type": "string", "pattern": "^[0-9]{1,4} [0-9]{4}$"});
+        let mut g_re = compiler.compile_json_schema(&digit_regex).unwrap();
+        for &byte in b"\"1234" {
+            g_re.advance(u32::from(byte)).unwrap();
+            assert!(!g_re.has_stay(), "bounded digit regex string must never activate stay");
+        }
+        assert!(g_re.advance(u32::from(b'5')).is_err());
+
+        // Autobot Blocker #2b: object with properties + non-false additionalProperties must not activate string stay.
+        let open_props = json!({
+            "type": "object",
+            "properties": { "count": { "type": "integer" } },
+            "additionalProperties": { "type": "string" }
+        });
+        let mut g_open = compiler.compile_json_schema(&open_props).unwrap();
+        for &byte in b"{\"count\":1," {
+            g_open.advance(u32::from(byte)).unwrap();
+        }
+        for &byte in b"\"count" {
+            g_open.advance(u32::from(byte)).unwrap();
+            assert!(!g_open.has_stay(), "open additionalProperties with declared properties must disable string stay");
+        }
+        assert!(
+            g_open.advance(u32::from(b'"')).is_err(),
+            "duplicate declared property key must remain forbidden"
+        );
+
+        // Bounded string schemas (maxLength, minLength, pattern, format, patternProperties).
+        for schema in [
+            json!({"type": "string", "maxLength": 10}),
+            json!({"type": "string", "minLength": 2}),
+            json!({"type": "string", "pattern": "^[a-z]+$"}),
+            json!({"type": "string", "format": "email"}),
+            json!({"type": "object", "patternProperties": {"^[a-z]+$": {"type": "string"}}}),
+        ] {
+            let mut g = compiler.compile_json_schema(&schema).unwrap();
+            let prefix = if schema["type"] == "object" {
+                b"{\"abc\":\"hello".as_slice()
+            } else if schema["format"] == "email" {
+                b"\"a@b.co".as_slice()
+            } else {
+                b"\"abc".as_slice()
+            };
+            for &byte in prefix {
+                if g.allows(u32::from(byte)) {
+                    g.advance(u32::from(byte)).unwrap();
+                    assert!(!g.has_stay(), "bounded string schema must never activate stay: {schema}");
+                }
+            }
+        }
+
+        // Bounded number schemas (minimum, maximum, multipleOf).
+        for schema in [
+            json!({"type": "integer", "minimum": 0, "maximum": 1000}),
+            json!({"type": "integer", "multipleOf": 5}),
+        ] {
+            let mut g = compiler.compile_json_schema(&schema).unwrap();
+            for &byte in b"10" {
+                g.advance(u32::from(byte)).unwrap();
+                assert!(!g.has_stay(), "bounded number schema must never activate stay: {schema}");
+            }
+        }
+
+        // Finite numeric enum 100..=199 must NEVER activate stay (counterexample where 1, 10, 19
+        // share identical one-step digit masks, yet a 4th digit is forbidden).
+        let finite_int_enum = json!({
+            "type": "integer",
+            "enum": (100..=199).collect::<Vec<i64>>()
+        });
+        let mut g_enum = compiler.compile_json_schema(&finite_int_enum).unwrap();
+        for &byte in b"100" {
+            assert!(!g_enum.has_stay(), "finite numeric enum must never activate stay");
+            g_enum.advance(u32::from(byte)).unwrap();
+        }
+        assert!(!g_enum.has_stay());
+        assert!(g_enum.is_accepting());
+        assert!(
+            g_enum.advance(u32::from(b'0')).is_err(),
+            "4th digit must remain forbidden after exhausting 100..=199 enum"
+        );
+
+        // Finite numeric object property keys "100"..="199" must NEVER activate digit stay.
+        let mut numeric_props = serde_json::Map::new();
+        for key in 100..=199 {
+            numeric_props.insert(key.to_string(), json!({"type": "integer"}));
+        }
+        let numeric_keys_schema = json!({
+            "type": "object",
+            "properties": numeric_props,
+            "additionalProperties": false
+        });
+        let mut g_num_keys = compiler.compile_json_schema(&numeric_keys_schema).unwrap();
+        for &byte in b"{\"100" {
+            assert!(!g_num_keys.has_stay(), "finite numeric property keys must never activate stay");
+            g_num_keys.advance(u32::from(byte)).unwrap();
+        }
+        assert!(!g_num_keys.has_stay());
+        assert!(
+            g_num_keys.advance(u32::from(b'0')).is_err(),
+            "4th digit in numeric property key must remain forbidden"
+        );
+
+        // TML content-headers envelope with embedded tool const subgrammars disables stay.
+        let tml_tok = byte_tokenizer_with(&[
+            "<|message_model|>",
+            "<|end_message|>",
+            "<|content_thinking|>",
+            "<|content_text|>",
+            "<|content_invoke_tool_json|>",
+        ]);
+        let tml_delims = [
+            "<|message_model|>",
+            "<|end_message|>",
+            "<|content_thinking|>",
+            "<|content_text|>",
+            "<|content_invoke_tool_json|>",
+        ]
+        .into_iter()
+        .map(|s| (tml_tok.token_to_id(s).unwrap(), s.to_owned()))
+        .collect::<Vec<_>>();
+        let tml_compiler = GrammarCompiler::with_stay_bindings(&tml_tok, 320, &[256, 257], &tml_delims, true).unwrap();
+        let tml_envelope = OutputEnvelope {
+            reasoning_end: None,
+            tool: None,
+            function: None,
+            response: None,
+            message_close: None,
+            tool_body_start: false,
+            tool_ends_reasoning: false,
+            recipient: Some(RecipientEnvelope {
+                syntax: crate::model::contract::ToolParserKind::TmlJson,
+                start: crate::output::tagged::OutputStart::Content,
+                tools: vec!["lookup".into()],
+            }),
+        };
+        let mut tml_g = tml_compiler
+            .compile_json_schema_in(&json!({"type": "string"}), Some(&tml_envelope))
+            .unwrap();
+        tml_g.advance(u32::from(b'"')).unwrap();
+        assert!(
+            !tml_g.has_stay(),
+            "TML content-headers envelope with embedded tool subgrammars must disable stay"
+        );
+
+        // Schemas containing string enum or const stay conservatively disabled across the schema.
+        let mixed = json!({
+            "type": "object",
+            "properties": {
+                "kind": { "type": "string", "enum": ["alpha", "beta"] },
+                "note": { "type": "string" }
+            },
+            "required": ["kind", "note"],
+            "additionalProperties": false
+        });
+        let mut g = compiler.compile_json_schema(&mixed).unwrap();
+        for &byte in b"{\"kind\":\"alpha\",\"note\":\"" {
+            assert!(!g.has_stay());
+            g.advance(u32::from(byte)).unwrap();
+        }
+        assert!(!g.has_stay(), "schema with enum stays conservatively disabled");
+
+        // Lark grammars stay conservative (never activate stay).
+        let mut lark = compiler.compile_lark("start: \"\\\"\" /[^\\\"]*/ \"\\\"\"").unwrap();
+        lark.advance(u32::from(b'"')).unwrap();
+        assert!(!lark.has_stay(), "Lark grammar must remain conservative");
+        lark.advance(u32::from(b'a')).unwrap();
+        assert!(!lark.has_stay());
+
+        // Reasoning envelope prose must NOT activate stay even though quotes and backslashes are allowed.
+        let envelope = OutputEnvelope {
+            reasoning_end: Some("</think>".into()),
+            tool: None,
+            function: None,
+            response: None,
+            message_close: None,
+            tool_body_start: false,
+            tool_ends_reasoning: false,
+            recipient: None,
+        };
+        let mut env_g = compiler
+            .compile_json_schema_in(&json!({"type": "string"}), Some(&envelope))
+            .unwrap();
+        for &byte in b"thinking with \"quotes\" and \\ slash" {
+            assert!(!env_g.has_stay(), "reasoning prose must not activate JSON string stay");
+            env_g.advance(u32::from(byte)).unwrap();
+        }
+        env_g.advance(258).unwrap(); // </think>
+        assert!(!env_g.has_stay());
+        env_g.advance(u32::from(b'"')).unwrap();
+        assert!(!env_g.has_stay(), "composed answer grammars require canonical refresh");
+    }
+
+    #[test]
+    fn stay_mask_supports_multibyte_bpe_tokens_and_rejects_escape_quote_tokens() {
+        let tokenizer = byte_tokenizer_with(&["hello", "world", "10", "a\"b", "c\\d", "a<b", "a>b"]);
+        let delimiters = [(u32::from(b'<'), "<".to_owned()), (u32::from(b'>'), ">".to_owned())];
+        let compiler = GrammarCompiler::with_stay_bindings(&tokenizer, 320, &[256, 257], &delimiters, true).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "msg": { "type": "string" },
+                "num": { "type": "integer" }
+            },
+            "required": ["msg", "num"],
+            "additionalProperties": false
+        });
+        let mut g = compiler.compile_json_schema(&schema).unwrap();
+        for &byte in b"{\"msg\":\"" {
+            g.advance(u32::from(byte)).unwrap();
+        }
+        assert!(g.has_stay());
+        let hello_id = tokenizer.token_to_id("hello").unwrap();
+        let world_id = tokenizer.token_to_id("world").unwrap();
+        let ten_id = tokenizer.token_to_id("10").unwrap();
+        let quote_piece = tokenizer.token_to_id("a\"b").unwrap();
+        let slash_piece = tokenizer.token_to_id("c\\d").unwrap();
+        assert!(g.allows_stay(hello_id));
+        assert!(g.allows_stay(world_id));
+        assert!(g.allows_stay(ten_id));
+        assert!(!g.allows_stay(quote_piece), "token containing quote must not be in stay");
+        assert!(!g.allows_stay(slash_piece), "token containing backslash must not be in stay");
+        assert!(!g.allows_stay(u32::from(b'<')));
+        assert!(!g.allows_stay(u32::from(b'>')));
+        let mut canonical = g.matcher.clone();
+        for piece in ["a<b", "a>b"] {
+            let token = tokenizer.token_to_id(piece).unwrap();
+            assert!(g.allows_stay(token));
+            assert_eq!(canonical.try_consume_tokens(&[token]).unwrap(), 1);
+            g.advance(token).unwrap();
+            assert_eq!(g.is_accepting(), canonical.is_accepting().unwrap());
+            assert!(mask_matches_expected(g.mask(), canonical.compute_mask_or_eos().unwrap().as_slice(), g.tokenizer_vocab));
+        }
+        g.advance(hello_id).unwrap();
+        g.advance(world_id).unwrap();
+        assert!(g.has_stay());
+
+        for &byte in b"\",\"num\":1" {
+            g.advance(u32::from(byte)).unwrap();
+        }
+        assert!(g.has_stay());
+        assert!(g.allows_stay(ten_id), "multi-digit token 10 must be in digit stay");
+        assert!(!g.allows_stay(hello_id));
+        g.advance(ten_id).unwrap();
+        assert!(g.has_stay());
+        g.advance(u32::from(b'}')).unwrap();
+        assert!(!g.has_stay());
+        assert!(g.is_accepting());
+    }
+
+    #[test]
+    fn empirical_stay_mask_coverage_on_tool_call_and_prose_json() {
+        let tokenizer = byte_tokenizer();
+        let compiler = GrammarCompiler::with_stay_bindings(&tokenizer, 320, &[256, 257], &[], true).unwrap();
+
+        let cases = [
+            (
+                "tight_tool_call",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    },
+                    "required": ["name", "query", "limit"],
+                    "additionalProperties": false
+                }),
+                r#"{"name":"search_docs","query":"speculative grammar stay mask contract","limit":25}"#,
+            ),
+            (
+                "structured_extraction_prose",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "score": { "type": "number" }
+                    },
+                    "required": ["title", "summary", "score"],
+                    "additionalProperties": false
+                }),
+                r#"{"title":"Prefix Cache Offload","summary":"Bounded wait queues avoid dropping cold disk restores while preserving fairness across concurrent requests and keeping GPU memory usage predictable.","score":98.5}"#,
+            ),
+        ];
+
+        for (label, schema, payload) in cases {
+            let mut g = compiler.compile_json_schema(&schema).unwrap();
+            let mut total = 0usize;
+            let mut in_stay = 0usize;
+            let mut runs = Vec::new();
+            let mut current_run = 0usize;
+            for &byte in payload.as_bytes() {
+                total += 1;
+                if g.allows_stay(u32::from(byte)) {
+                    in_stay += 1;
+                    current_run += 1;
+                } else if current_run > 0 {
+                    runs.push(current_run);
+                    current_run = 0;
+                }
+                g.advance(u32::from(byte)).unwrap();
+            }
+            if current_run > 0 {
+                runs.push(current_run);
+            }
+            assert!(g.is_accepting(), "{label} must reach accepting state");
+            let share = (in_stay as f64) * 100.0 / (total as f64);
+            let mean_run = if runs.is_empty() {
+                0.0
+            } else {
+                runs.iter().sum::<usize>() as f64 / runs.len() as f64
+            };
+            eprintln!(
+                "[stay-benchmark] {label}: {in_stay}/{total} tokens ({share:.1}%), runs={}, mean_run={mean_run:.1}",
+                runs.len()
+            );
+            assert!(in_stay > 0, "{label} should have self-loop stay tokens");
+
+        }
     }
 
     #[test]

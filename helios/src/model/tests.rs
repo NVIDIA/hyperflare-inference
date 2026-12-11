@@ -1636,6 +1636,11 @@ fn grammar_packing_fixture() -> (
         0,
         0,
     ));
+    // The decode and verification graphs reuse the init graph's allow-mask storage.
+    template.inputs.extend([
+        super::testing::binding("admission_grammar_mask", ValueSource::GrammarStayMask, InputIndexing::RequestRow, 0, 0),
+        super::testing::binding("stay_active", ValueSource::GrammarStayActive, InputIndexing::SubmissionRow, 0, 0),
+    ]);
     config.contract.graphs.push(template.clone());
     let mut manifest = manifest(&config);
     let descriptor = manifest
@@ -1887,6 +1892,59 @@ fn grammar_mask_cache_discards_unsubmitted_rows_after_pack_error() {
     assert_eq!(uploaded, 2 * words * 4, "the failed pack uploaded neither row");
     pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
     assert!(!inputs.uploads().iter().any(|u| u.buffer == "sampling_grammar_mask"));
+}
+
+#[test]
+fn grammar_stay_cache_restores_zero_after_other_graph_packs_allow_mask() {
+    let (config, manifest, scheduler, admissions, mut step) = grammar_packing_fixture();
+    step.lanes.truncate(1);
+    let row_bytes = config.contract.vocabulary.div_ceil(32) * 4;
+    let mut resident = vec![0xa5; row_bytes];
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let init = crate::scheduler::ScheduledStep {
+        kind: GraphKind::Init,
+        batch_capacity: 1,
+        ..step.clone()
+    };
+    for (graph, expected) in [(&step, 0), (&init, 0xff), (&step, 0)] {
+        pack_inputs(&mut inputs, &config, &scheduler, graph, &admissions).unwrap();
+        for upload in inputs.uploads().iter().filter(|u| u.buffer == "admission_grammar_mask") {
+            resident[upload.offset..upload.offset + upload.bytes.len()].copy_from_slice(upload.bytes);
+        }
+        assert!(resident.iter().all(|&byte| byte == expected), "{:?}", graph.kind);
+    }
+}
+
+#[test]
+fn grammar_stay_cache_retries_unsubmitted_zero_after_pack_error() {
+    let (config, manifest, scheduler, mut admissions, mut step) = grammar_packing_fixture();
+    step.lanes = [0, 7].map(|slot| step.lanes[slot].clone()).into();
+    let words = config.contract.vocabulary.div_ceil(32);
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    admissions[0].as_mut().unwrap().grammar = AdmissionGrammar::MaskedWithStay {
+        allow: vec![-1; words],
+        stay: vec![-1; words],
+    };
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    assert!(inputs.uploads().iter().any(|u| u.buffer == "admission_grammar_mask"
+        && u.offset == 0 && u.bytes.len() == words * 4 && u.bytes.iter().all(|&byte| byte == 0xff)));
+    admissions[0].as_mut().unwrap().grammar = AdmissionGrammar::Disabled;
+    // Row zero has been staged, but row seven's write exceeds the buffer.
+    admissions[7].as_mut().unwrap().grammar = AdmissionGrammar::MaskedWithStay {
+        allow: vec![-1; words],
+        stay: vec![1; words + 1],
+    };
+    let err = pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap_err();
+    assert!(err.to_string().contains("packed values exceed prepared input storage"));
+    admissions[7].as_mut().unwrap().grammar = AdmissionGrammar::Disabled;
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    for slot in [0, 7] {
+        assert!(inputs.uploads().iter().any(|u| u.buffer == "admission_grammar_mask"
+            && u.offset == slot * words * 4 && u.bytes.len() == words * 4
+            && u.bytes.iter().all(|&byte| byte == 0)), "missing zero upload for slot {slot}");
+    }
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    assert!(!inputs.uploads().iter().any(|u| u.buffer == "admission_grammar_mask"));
 }
 
 #[test]
@@ -3143,4 +3201,281 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
             .contains("packed prefill graph does not support image-conditioned lanes"),
         "unexpected error: {err}"
     );
+}
+
+
+#[test]
+fn grammar_stay_contract_validation_and_packing() {
+    use crate::model::contract::{GraphOperation, InputIndexing, ValueBinding, ValueSource};
+    use crate::scheduler::RequestHandle;
+
+    let mut cfg = config();
+    cfg.speculative_widths = vec![1, 4];
+    assert!(!cfg.contract.grammar_stay_speculative_bindings());
+
+
+
+    // Half-bound contract (GrammarStayMask without GrammarStayActive) must fail validation.
+    let mut bad_cfg = cfg.clone();
+    bad_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.kind == GraphOperation::Speculative)
+        .unwrap()
+        .inputs
+        .push(ValueBinding {
+            buffer: "sampling_grammar_stay_mask".into(),
+            source: ValueSource::GrammarStayMask,
+            indexing: InputIndexing::RequestRow,
+            value_offset: 0,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+    let manifest_bad = manifest(&bad_cfg);
+    assert!(
+        bad_cfg.contract.validate(&manifest_bad).is_err(),
+        "half-bound GrammarStayMask without GrammarStayActive must be rejected"
+    );
+
+    // Properly bind BOTH GrammarStayMask and GrammarStayActive on every Speculative graph.
+    for graph in &mut cfg.contract.graphs {
+        if graph.kind == GraphOperation::Speculative {
+            graph.inputs.push(ValueBinding {
+                buffer: "sampling_grammar_stay_mask".into(),
+                source: ValueSource::GrammarStayMask,
+                indexing: InputIndexing::RequestRow,
+                value_offset: 0,
+                padding: 0,
+                tensor: String::new(),
+                parameter: String::new(),
+            });
+            graph.inputs.push(ValueBinding {
+                buffer: "sampling_grammar_stay_active".into(),
+                source: ValueSource::GrammarStayActive,
+                indexing: InputIndexing::SubmissionRow,
+                value_offset: 0,
+                padding: 0,
+                tensor: String::new(),
+                parameter: String::new(),
+            });
+        }
+    }
+    assert!(cfg.contract.grammar_stay_speculative_bindings());
+
+    // A contract with a Mixed graph lacking stay bindings must NOT enable stay widening.
+    let mut mixed_cfg = cfg.clone();
+    let mut mixed_graph = mixed_cfg
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphOperation::Decode)
+        .unwrap()
+        .clone();
+    mixed_graph.graph = "Mixed-1-1".into();
+    mixed_graph.kind = GraphOperation::Mixed;
+    mixed_cfg.contract.graphs.push(mixed_graph);
+    assert!(
+        !mixed_cfg.contract.grammar_stay_speculative_bindings(),
+        "Mixed graph missing stay bindings must prevent grammar stay widening"
+    );
+
+    let manifest = manifest(&cfg);
+    cfg.contract.validate(&manifest).unwrap();
+
+    // Wrong dtype on GrammarStayMask (Int64 instead of Int32) must fail contract validation.
+    let mut wrong_dtype = manifest.clone();
+    wrong_dtype
+        .buffers
+        .iter_mut()
+        .find(|b| b.name == "sampling_grammar_stay_mask")
+        .unwrap()
+        .dtype = crate::execution::Dtype::Int64;
+    assert!(
+        cfg.contract.validate(&wrong_dtype).is_err(),
+        "GrammarStayMask with Int64 dtype must be rejected"
+    );
+
+    // Rank-2 [rows, 1] on GrammarStayActive must be rejected (rank-1 [rows] required).
+    let mut wrong_rank = manifest.clone();
+    wrong_rank
+        .buffers
+        .iter_mut()
+        .find(|b| b.name == "sampling_grammar_stay_active")
+        .unwrap()
+        .shape = vec![cfg.limits.request_capacity(), 1];
+    assert!(
+        cfg.contract.validate(&wrong_rank).is_err(),
+        "GrammarStayActive with rank-2 [rows, 1] shape must be rejected"
+    );
+
+    // Even a batch-one graph can pack a request in the highest prepared slot.
+    let mut small_graphs = cfg.clone();
+    small_graphs.contract.graphs.retain(|g| {
+        g.kind != GraphOperation::Speculative || manifest.graphs.iter().any(|d| {
+            d.name == g.graph && d.batch_capacity == 1
+        })
+    });
+    let small_manifest = super::testing::manifest(&small_graphs);
+    small_graphs.contract.validate(&small_manifest).unwrap();
+    for name in ["sampling_grammar_stay_mask", "sampling_grammar_stay_active"] {
+        let mut short = small_manifest.clone();
+        let buffer = short.buffers.iter_mut().find(|b| b.name == name).unwrap();
+        buffer.shape[0] = 1;
+        buffer.nbytes = buffer.shape.iter().product::<usize>() * 4;
+        assert!(small_graphs.contract.validate(&short).is_err(), "{name}");
+    }
+
+    // Admission validation enforces stay subset of allow.
+    let words = cfg.contract.vocabulary.div_ceil(32);
+    let mut allow = vec![0_i32; words];
+    let mut bad_stay = vec![0_i32; words];
+    allow[0] = 0b0101;
+    bad_stay[0] = 0b0010;
+    let bad_adm = Admission {
+        handle: RequestHandle { slot: 0, generation: 1 },
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 8,
+        prompt: vec![1, 2],
+        data: PromptData::default(),
+        grammar: AdmissionGrammar::MaskedWithStay {
+            allow: allow.clone(),
+            stay: bad_stay,
+        },
+        ignore_eos: false,
+        prompt_logprobs: false,
+    };
+    assert!(
+        bad_adm.validate(&cfg).is_err(),
+        "stay mask with bits outside allow mask must fail admission validation"
+    );
+
+    // Pack a Speculative step with one MaskedWithStay slot and one Masked slot.
+    let mut stay = vec![0_i32; words];
+    stay[0] = 0b0100;
+    let mut scheduler = RequestScheduler::new(
+        cfg.identity,
+        cfg.limits.clone(),
+        scheduler_capabilities(&cfg),
+    )
+    .unwrap();
+    scheduler.enable_speculation(&[1, 4]).unwrap();
+    let mut graphs = vec![];
+    for g in &manifest.graphs {
+        let mut desc = g.clone();
+        if desc.kind == GraphKind::Speculative {
+            desc.estimated_duration_ns = 1;
+        }
+        graphs.push(desc);
+    }
+    scheduler.measured_graph_durations(&graphs).unwrap();
+
+    let h0 = scheduler
+        .admit(RequestSpec {
+            message_boundaries: vec![],
+            prompt: vec![1, 2, 3, 4],
+            conditioning: vec![],
+            max_new_tokens: 8,
+            grammar_constrained: true,
+            preserve_message_anchor: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    let h1 = scheduler
+        .admit(RequestSpec {
+            message_boundaries: vec![],
+            prompt: vec![5, 6, 7, 8],
+            conditioning: vec![],
+            max_new_tokens: 8,
+            grammar_constrained: false,
+            preserve_message_anchor: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+
+    let mut fence = 1_u64;
+    while scheduler.request(h0).unwrap().phase != crate::scheduler::RequestPhase::Decode
+        || scheduler.request(h1).unwrap().phase != crate::scheduler::RequestPhase::Decode
+    {
+        let plan = scheduler.plan().unwrap();
+        let f = Fence(fence);
+        scheduler.commit(&plan, f).unwrap();
+        let mut recs = vec![CompletionRecord::default(); cfg.limits.request_capacity()];
+        for l in &plan.lanes {
+            let req = scheduler.request(l.request).unwrap();
+            let consumed = req.consumed_tokens as i64 + if plan.kind.is_prefill() { l.tokens as i64 } else { 0 };
+            let generated = req.generated_tokens as i64 + i64::from(plan.kind.is_prefill());
+            recs[l.request.slot as usize] = CompletionRecord {
+                generation: l.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: consumed,
+                generated_tokens: generated,
+                token_id: if plan.kind.is_prefill() { 10 } else { -1 },
+                status: 1,
+                ..Default::default()
+            };
+        }
+        scheduler.complete(f, &recs, Default::default()).unwrap();
+        fence += 1;
+    }
+    scheduler.set_grammar_stay_active(h0, true).unwrap();
+
+    let mut admissions: Vec<Option<Admission>> = (0..cfg.limits.max_active).map(|_| None).collect();
+    admissions[h0.slot as usize] = Some(Admission {
+        handle: h0,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 8,
+        prompt: vec![1, 2, 3, 4],
+        data: PromptData::default(),
+        grammar: AdmissionGrammar::MaskedWithStay {
+            allow: allow.clone(),
+            stay: stay.clone(),
+        },
+        ignore_eos: false,
+        prompt_logprobs: false,
+    });
+    admissions[h1.slot as usize] = Some(Admission {
+        handle: h1,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 8,
+        prompt: vec![5, 6, 7, 8],
+        data: PromptData::default(),
+        grammar: AdmissionGrammar::Masked(allow.clone()),
+        ignore_eos: false,
+        prompt_logprobs: false,
+    });
+
+    let mut inputs = Inputs::new(&cfg, &manifest).unwrap();
+    let step = scheduler.plan().unwrap();
+    assert_eq!(step.kind, GraphKind::Speculative);
+    scheduler.commit(&step, Fence(fence)).unwrap();
+    pack_inputs(&mut inputs, &cfg, &scheduler, &step, &admissions).unwrap();
+
+    let mut packed_stay = vec![0_i32; cfg.limits.request_capacity() * words];
+    let mut packed_active = vec![-1_i32; cfg.limits.request_capacity()];
+    for upload in inputs.uploads() {
+        if upload.buffer == "sampling_grammar_stay_mask" {
+            let start = upload.offset / 4;
+            for (i, chunk) in upload.bytes.chunks_exact(4).enumerate() {
+                packed_stay[start + i] = i32::from_le_bytes(chunk.try_into().unwrap());
+            }
+        } else if upload.buffer == "sampling_grammar_stay_active" {
+            let start = upload.offset / 4;
+            for (i, chunk) in upload.bytes.chunks_exact(4).enumerate() {
+                packed_active[start + i] = i32::from_le_bytes(chunk.try_into().unwrap());
+            }
+        }
+    }
+    let row0 = step.lanes.iter().position(|l| l.request == h0).unwrap();
+    let row1 = step.lanes.iter().position(|l| l.request == h1).unwrap();
+    assert_eq!(packed_active[row0], 1);
+    assert_eq!(packed_active[row1], 0);
+    assert_eq!(packed_stay[h0.slot as usize * words], 0b0100);
+    assert_eq!(packed_stay[h1.slot as usize * words], 0);
 }

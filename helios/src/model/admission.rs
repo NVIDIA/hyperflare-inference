@@ -67,6 +67,9 @@ pub enum AdmissionGrammar {
     UnmaskedEnabled,
     /// Device grammar masking is enabled (`GrammarEnabled = 1`) with an explicit mask.
     Masked(Vec<i32>),
+    /// Device grammar masking is enabled (`GrammarEnabled = 1`) with an explicit `allow`
+    /// mask and a verified self-loop `stay` subset mask (`stay` subset of `allow`).
+    MaskedWithStay { allow: Vec<i32>, stay: Vec<i32> },
 }
 
 impl AdmissionGrammar {
@@ -76,15 +79,32 @@ impl AdmissionGrammar {
 
     pub fn mask(&self) -> Option<&[i32]> {
         match self {
-            Self::Masked(mask) => Some(mask.as_slice()),
+            Self::Masked(mask) | Self::MaskedWithStay { allow: mask, .. } => {
+                Some(mask.as_slice())
+            }
             Self::Disabled | Self::UnmaskedEnabled => None,
         }
     }
 
-    pub fn mask_mut(&mut self) -> Option<&mut Vec<i32>> {
+    pub fn stay_mask(&self) -> Option<&[i32]> {
         match self {
-            Self::Masked(mask) => Some(mask),
-            Self::Disabled | Self::UnmaskedEnabled => None,
+            Self::MaskedWithStay { stay, .. } => Some(stay.as_slice()),
+            Self::Disabled | Self::UnmaskedEnabled | Self::Masked(_) => None,
+        }
+    }
+
+    pub fn has_stay(&self) -> bool {
+        matches!(self, Self::MaskedWithStay { .. })
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn from_request_grammar(grammar: &crate::grammar::RequestGrammar) -> Self {
+        match grammar.stay_mask() {
+            Some(stay) => Self::MaskedWithStay {
+                allow: grammar.mask().to_vec(),
+                stay: stay.to_vec(),
+            },
+            None => Self::Masked(grammar.mask().to_vec()),
         }
     }
 }
@@ -130,6 +150,17 @@ impl Admission {
                 .grammar
                 .mask()
                 .is_some_and(|mask| mask.len() != config.contract.vocabulary.div_ceil(32))
+            || self.grammar.stay_mask().is_some_and(|stay| {
+                let words = config.contract.vocabulary.div_ceil(32);
+                stay.len() != words
+                    || self.grammar.mask().is_none_or(|allow| {
+                        allow.len() != words
+                            || stay
+                                .iter()
+                                .zip(allow.iter())
+                                .any(|(&stay_word, &allow_word)| (stay_word & !allow_word) != 0)
+                    })
+            })
         {
             return Err(
                 "invalid prompt, sampling parameters, grammar mask, or request generation".into(),
@@ -144,11 +175,44 @@ impl Admission {
     }
 
     #[cfg(feature = "server")]
-    pub(crate) fn grammar_updated(&mut self, mask: &[i32]) {
-        self.grammar
-            .mask_mut()
-            .expect("grammar admission has a mask")
-            .copy_from_slice(mask);
+    pub(crate) fn grammar_updated_with_stay(&mut self, mask: &[i32], stay: Option<&[i32]>) {
+        if let Some(next_stay) = stay {
+            debug_assert_eq!(next_stay.len(), mask.len());
+            debug_assert!(
+                next_stay
+                    .iter()
+                    .zip(mask.iter())
+                    .all(|(&s, &a)| (s & !a) == 0),
+                "stay mask must remain a subset of allow mask"
+            );
+        }
+        match (&mut self.grammar, stay) {
+            (AdmissionGrammar::Masked(allow), None) => allow.copy_from_slice(mask),
+            (
+                AdmissionGrammar::MaskedWithStay {
+                    allow,
+                    stay: current_stay,
+                },
+                Some(next_stay),
+            ) => {
+                allow.copy_from_slice(mask);
+                current_stay.copy_from_slice(next_stay);
+            }
+            (AdmissionGrammar::Masked(allow), Some(next_stay)) => {
+                allow.copy_from_slice(mask);
+                let allow = std::mem::take(allow);
+                self.grammar = AdmissionGrammar::MaskedWithStay {
+                    allow,
+                    stay: next_stay.to_vec(),
+                };
+            }
+            (AdmissionGrammar::MaskedWithStay { allow, .. }, None) => {
+                allow.copy_from_slice(mask);
+                let allow = std::mem::take(allow);
+                self.grammar = AdmissionGrammar::Masked(allow);
+            }
+            _ => panic!("grammar admission has a mask"),
+        }
     }
 
     #[cfg(feature = "server")]
@@ -193,7 +257,7 @@ impl Admission {
         } else {
             match prompt.grammar.as_ref() {
                 Some(grammar) if grammar_mask_active => {
-                    AdmissionGrammar::Masked(grammar.mask().to_vec())
+                    AdmissionGrammar::from_request_grammar(grammar)
                 }
                 Some(_) if grammar_enabled => AdmissionGrammar::UnmaskedEnabled,
                 _ => AdmissionGrammar::Disabled,

@@ -4961,3 +4961,47 @@ fn reset_prefix_cache_reclaims_tiered_device_and_host_pages_consistently() {
     assert_eq!(s.stats().free_host_pages, 12);
     assert_eq!(s.stats().free_pages, 16);
 }
+
+#[test]
+fn grammar_stay_active_unlocks_speculative_width_and_enforces_invariants() {
+    let (mut s, h) = speculative_scheduler(4, 16);
+    s.set_grammar_constrained(h, true).unwrap();
+
+    // Without stay active, grammar-constrained speculative proposal is capped at 1 token.
+    let step_no_stay = s.plan().unwrap();
+    assert_eq!(step_no_stay.kind, GraphKind::Speculative);
+    assert_eq!(step_no_stay.lanes[0].tokens, 1);
+
+    // Enabling grammar_stay_active unlocks full speculative width (8) while preserving feedback.
+    s.set_grammar_stay_active(h, true).unwrap();
+    assert!(s.request(h).unwrap().grammar_stay_active);
+    let step_with_stay = s.plan().unwrap();
+    assert_eq!(step_with_stay.kind, GraphKind::Speculative);
+    assert_eq!(step_with_stay.lanes[0].tokens, 8);
+    assert!(
+        s.plan_requires_feedback(&step_with_stay),
+        "stay-enabled speculative steps still require host feedback on completion"
+    );
+
+    // Rejects toggling while GPU work is pending.
+    s.commit(&step_with_stay, Fence(10)).unwrap();
+    assert!(s.set_grammar_stay_active(h, false).is_err());
+    let consumed = s.request(h).unwrap().consumed_tokens as i64 + 2;
+    let generated = s.request(h).unwrap().generated_tokens as i64 + 2;
+    s.complete(
+        Fence(10),
+        &vector_records(h, 10, consumed, generated, &[10, 11], 8, 1),
+        Default::default(),
+    )
+    .unwrap();
+
+    // Disabling grammar_stay_active returns speculative proposal width to 1.
+    s.set_grammar_stay_active(h, false).unwrap();
+    assert_eq!(s.plan().unwrap().lanes[0].tokens, 1);
+
+    // Clearing grammar_constrained automatically clears grammar_stay_active and rejects active=true.
+    s.set_grammar_stay_active(h, true).unwrap();
+    s.set_grammar_constrained(h, false).unwrap();
+    assert!(!s.request(h).unwrap().grammar_stay_active);
+    assert!(s.set_grammar_stay_active(h, true).is_err());
+}

@@ -36,6 +36,14 @@ struct BoundGraph {
     prefill: usize,
 }
 
+impl BoundGraph {
+    fn preserves_mask(&self, buffer: &str, source: ValueSource) -> bool {
+        self.inputs.iter().any(|input| {
+            input.cache_mask && input.binding.source == source && input.binding.buffer == buffer
+        })
+    }
+}
+
 pub struct BoundContract {
     graphs: Vec<Option<BoundGraph>>,
 }
@@ -46,6 +54,7 @@ pub struct Inputs {
     pages: Vec<[(u64, usize); REQUEST_LANES]>,
     /// Grammar-mask byte ranges (buffer, offset, length) that already hold an unconstrained mask.
     unconstrained_masks: Vec<(String, usize, usize)>,
+    zeroed_stay_masks: Vec<(String, usize, usize)>,
     integers: Vec<i64>,
     core_parameters: Vec<f32>,
     values: Vec<i64>,
@@ -199,7 +208,7 @@ impl Inputs {
                                 width
                             },
                             ValueSource::PromptHistogram => config.contract.vocabulary,
-                            ValueSource::GrammarMask => config.contract.vocabulary.div_ceil(32),
+                            ValueSource::GrammarMask | ValueSource::GrammarStayMask => config.contract.vocabulary.div_ceil(32),
                             ValueSource::CopyTokenIds => {
                                 if width < graph.draft_tokens.max(1) {
                                     return Err("copied-token input does not cover the graph draft extent".into());
@@ -253,19 +262,23 @@ impl Inputs {
                             )
                             .into());
                         }
+                        let writes_buffer = |graph: &GraphContract| graph.state.iter().any(|state|
+                            state.view.buffer == binding.buffer && state.access != StateAccessKind::Read
+                        );
                         Ok(BoundInput {
                             binding: binding.clone(),
                             dtype: buffer.dtype,
                             width,
                             elements,
                             page_view,
-                            cache_mask: binding.source == GrammarMask
-                                && buffer.dtype == Dtype::Int32
+                            cache_mask: buffer.dtype == Dtype::Int32
                                 && binding.value_offset == 0
                                 && matches!(binding.indexing, RequestRow | ActiveRow)
-                                && !semantics.state.iter().any(|state|
-                                    state.view.buffer == binding.buffer
-                                        && state.access != StateAccessKind::Read),
+                                && match binding.source {
+                                    GrammarMask => !writes_buffer(semantics),
+                                    GrammarStayMask => !config.contract.graphs.iter().any(writes_buffer),
+                                    _ => false,
+                                },
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -306,6 +319,7 @@ impl Inputs {
             staging: UploadBatch::default(),
             pages: vec![[(0, 0); REQUEST_LANES]; config.contract.cache.page_tables.len()],
             unconstrained_masks: Vec::new(),
+            zeroed_stay_masks: Vec::new(),
             integers: Vec::with_capacity(maximum),
             core_parameters: Vec::with_capacity(core_parameter_capacity),
             values: Vec::with_capacity(maximum),
@@ -386,11 +400,9 @@ impl Inputs {
         )?;
         let tensors = tensors.uploads();
         self.staging.clear();
-        // Only retain cached bytes while this graph treats the same registered
-        // buffer as a read-only mask input. Other bindings, graph state writes,
-        // and graphs without that input may replace its contents.
-        self.unconstrained_masks.retain(|(name, _, _)|
-            graph.inputs.iter().any(|input| input.cache_mask && input.binding.buffer == *name));
+        // Vision graphs have no read-only grammar mask inputs.
+        self.unconstrained_masks.clear();
+        self.zeroed_stay_masks.clear();
         for input in &graph.inputs {
             match input.binding.source {
                 ValueSource::RequestSlot => {
@@ -434,6 +446,7 @@ impl Inputs {
         if result.is_err() {
             // A failed pack has not uploaded any of the staged mask bytes.
             self.unconstrained_masks.clear();
+            self.zeroed_stay_masks.clear();
         }
         result
     }
@@ -478,8 +491,8 @@ impl Inputs {
         // Only retain cached bytes while this graph treats the same registered
         // buffer as a read-only mask input. Other bindings, graph state writes,
         // and graphs without that input may replace its contents.
-        self.unconstrained_masks.retain(|(name, _, _)|
-            graph.inputs.iter().any(|input| input.cache_mask && input.binding.buffer == *name));
+        self.unconstrained_masks.retain(|(name, _, _)| graph.preserves_mask(name, ValueSource::GrammarMask));
+        self.zeroed_stay_masks.retain(|(name, _, _)| graph.preserves_mask(name, ValueSource::GrammarStayMask));
         let mut lookahead = [(0usize, 0usize); REQUEST_LANES];
         if let Some(la_input) = graph
             .inputs
@@ -697,6 +710,57 @@ impl Inputs {
                     }
                     continue;
                 }
+                if binding.source == ValueSource::GrammarStayMask
+                    && input.dtype == Dtype::Int32
+                    && binding.value_offset == 0
+                    && matches!(
+                        binding.indexing,
+                        InputIndexing::RequestRow | InputIndexing::ActiveRow
+                    )
+                {
+                    let count = admission
+                        .grammar
+                        .stay_mask()
+                        .map_or(input.width, <[i32]>::len);
+                    if count == 0 {
+                        continue;
+                    }
+                    if destination
+                        .checked_add(count)
+                        .is_none_or(|end| end > input.elements)
+                    {
+                        return Err("packed values exceed prepared input storage".into());
+                    }
+                    if let Some(stay) = admission.grammar.stay_mask() {
+                        self.zeroed_stay_masks
+                            .retain(|(name, _, _)| *name != binding.buffer);
+                        self.staging.i32(
+                            &binding.buffer,
+                            destination * 4,
+                            stay.iter().copied(),
+                        );
+                    } else if !input.cache_mask
+                        || !self.zeroed_stay_masks.iter().any(|(name, offset, bytes)| {
+                            *name == binding.buffer
+                                && *offset == destination * 4
+                                && *bytes == count * 4
+                        })
+                    {
+                        self.staging.put(
+                            &binding.buffer,
+                            destination * 4,
+                            std::iter::repeat_n(0x00, count * 4),
+                        );
+                        if input.cache_mask {
+                            self.zeroed_stay_masks.push((
+                                binding.buffer.clone(),
+                                destination * 4,
+                                count * 4,
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 self.values.clear();
                 let values = &mut self.values;
                 use ValueSource::*;
@@ -862,6 +926,14 @@ impl Inputs {
                         }
                     }
                     GrammarEnabled => values.push(i64::from(admission.grammar.is_enabled())),
+                    GrammarStayMask => {
+                        if let Some(stay) = admission.grammar.stay_mask() {
+                            values.extend(stay.iter().map(|v| *v as i64));
+                        } else {
+                            values.resize(input.width, 0);
+                        }
+                    }
+                    GrammarStayActive => values.push(i64::from(admission.grammar.has_stay())),
                     // Legacy copy-draft inputs in existing cores receive inactive sentinels.
                     CopyTokenIds => values.resize(input.width, -1),
                     CopyTokenCount | CopyGeneration | CopyGrammarCount => values.push(0),

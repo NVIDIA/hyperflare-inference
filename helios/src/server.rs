@@ -558,9 +558,9 @@ impl Server {
         } else {
             let delimiters =
                 crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
-            let grammar = Arc::new(crate::grammar::GrammarCompiler::new(
+            let grammar = Arc::new(crate::grammar::GrammarCompiler::for_contract(
                 frontend.tokenizer(),
-                model.contract.vocabulary,
+                &model.contract,
                 &model.eos_token_ids,
                 &delimiters,
             )?);

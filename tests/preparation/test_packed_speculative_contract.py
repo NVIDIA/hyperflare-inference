@@ -81,3 +81,41 @@ def test_rectangular_rounds_declare_actual_depth_and_cpu_lengths():
         values = c.text_inputs(graph.kind)
         assert values["query_lengths"]["source"] == p.QUERY_LENGTH
         assert "speculative_prefix_limits" not in values
+
+
+def test_grammar_stay_bindings_are_opt_in_by_graph_signature():
+    assert "sampling_grammar_stay_mask" not in c.text_inputs("speculative")
+    assert "sampling_grammar_stay_active" not in c.text_inputs("speculative")
+    assert "admission_grammar_stay_mask" not in c.text_inputs("init")
+
+    legacy = GraphSignature("speculative", 4, 4, ("query_lengths", "sampling_grammar_mask"))
+    legacy_contract, = c.graph_contracts(
+        {"spec_legacy": legacy},
+        {"speculative": c.text_inputs("speculative")},
+        continuation=c.state_view("state", 512),
+        pending=c.state_view("pending", 8),
+    )
+    legacy_sources = {v["source"] for v in legacy_contract["inputs"]}
+    assert p.GRAMMAR_STAY_MASK not in legacy_sources
+    assert p.GRAMMAR_STAY_ACTIVE not in legacy_sources
+
+    stay = GraphSignature(
+        "speculative",
+        4,
+        4,
+        (
+            "query_lengths",
+            "sampling_grammar_mask",
+            "sampling_grammar_stay_mask",
+            "sampling_grammar_stay_active",
+        ),
+    )
+    stay_contract, = c.graph_contracts(
+        {"spec_stay": stay},
+        {"speculative": c.text_inputs("speculative")},
+        continuation=c.state_view("state", 512),
+        pending=c.state_view("pending", 8),
+    )
+    stay_sources = {v["buffer"]: v["source"] for v in stay_contract["inputs"]}
+    assert stay_sources["sampling_grammar_stay_mask"] == p.GRAMMAR_STAY_MASK
+    assert stay_sources["sampling_grammar_stay_active"] == p.GRAMMAR_STAY_ACTIVE
