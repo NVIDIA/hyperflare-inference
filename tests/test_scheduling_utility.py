@@ -678,3 +678,43 @@ def test_coalescing_indivisible_tail_gets_full_surplus_while_chunks_stay_amortiz
     sched.prepare([dec, p_tail], graphs, 53.0)
     tail = sched._coalesce_token["p0"] * exp(sched.log_scale)
     assert abs(tail / base - 1349.0) < 1e-6
+
+
+def test_utility_cheapest_cover_avoids_greedy_prefill_tail_split():
+    # Classic 129-token prefill-tail counterexample: 128 + 64 takes 5.0 ms, single 256 takes 4.5 ms.
+    graphs_129 = (
+        Graph("p64", 2.0, prefill_capacity=64),
+        Graph("p128", 3.0, prefill_capacity=128),
+        Graph("p256", 4.5, prefill_capacity=256),
+    )
+    policy = UtilityScheduler(Value(1), UtilityConfig(0, 0, 100, 0.0, "service"))
+    action = policy.choose([View("p", 129, 1, ())], graphs_129, 0.0)
+    assert action.graph.name == "p256"
+    assert action.lanes[0].prefill == 129
+
+    # Fixed-cost launch curve: 161 -> 256, 411 -> 512, while 300 keeps optimal 256 + 128 split.
+    graphs_fixed = (
+        Graph("p128", 68.0, prefill_capacity=128),
+        Graph("p256", 126.0, prefill_capacity=256),
+        Graph("p512", 250.0, prefill_capacity=512),
+    )
+    policy_fixed = UtilityScheduler(Value(8), UtilityConfig(0, 0, 100, 0.0, "service"))
+    assert policy_fixed.choose([View("p", 161, 16, ())], graphs_fixed, 0.0).graph.name == "p256"
+    assert policy_fixed.choose([View("p", 411, 16, ())], graphs_fixed, 0.0).graph.name == "p512"
+    assert policy_fixed.choose([View("p", 300, 16, ())], graphs_fixed, 0.0).graph.name == "p256"
+
+
+def test_utility_cheapest_cover_preserves_smaller_chunk_under_decode_age_pressure():
+    graphs = (
+        Graph("p128", 68.0, prefill_capacity=128),
+        Graph("p256", 126.0, prefill_capacity=256),
+        Graph("d1", 20.0, decode_capacity=1),
+    )
+    policy = UtilityScheduler(
+        Value(8), UtilityConfig(0, 0, 100, 0.25, "service", coalescing_horizon_tokens=0.0)
+    )
+    views = [View("dec", 0, 128, ()), View("pre", 161, 16, ())]
+    policy.prepare(views, graphs, 0.0)
+    a128 = Action(graphs[0], (Lane("pre", 128, 0, 0.0, 1.0),))
+    a256 = Action(graphs[1], (Lane("pre", 161, 0, 1.0, 1.0),))
+    assert policy.score(a128) > policy.score(a256)

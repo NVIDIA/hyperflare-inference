@@ -246,6 +246,20 @@ the largest terminal capacity still allow non-terminal `PREFILL` chunks leaving
 more than the tail-protection window; cut budgeting uses separate non-terminal
 and terminal durations (with sibling fallback).
 
+Measured solo prefill candidates (`batch == 1`, no atomic prefill spans) that
+do not finish the current segment (up to the next checkpoint cut, conditioned
+window limit, or prompt end) are capped by `ValueRate::sequence` whenever their
+launch plus the cheapest measured cover of the remaining segment takes longer
+than the cheapest measured cover of the full segment. Sequence valuation spreads
+the whole segment's value over the sequence duration while charging decoder-age
+waiting only for the single launch duration, so padded larger graphs win when
+splitting leaves a slower tail, while launches on a cheapest cover, finishing
+launches, unmeasured or interpolated discovery candidates, packed multi-request
+prefills, mixed graphs, and active-decoder age-price knees retain their normal
+rates. The cover dynamic program respects position- and partial-fill-dependent
+`PrefillPredictor` durations as well as `TERMINAL_PREFILL` catalogs,
+`deferred_prefill`, and the tail-protection window.
+
 ## Prerequisites and completion
 
 When `Init`, `Restore`, `Vision`, or nonterminal `Snapshot` immediately enables

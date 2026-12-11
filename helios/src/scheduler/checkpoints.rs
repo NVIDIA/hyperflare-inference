@@ -4845,13 +4845,16 @@ mod tests {
     fn anchor_only_multi_chunk_prefill_preserves_split_cost_and_budget() {
         let mut scheduler = super::super::tests::scheduler(1, 128, 16);
         scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
-        for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
+        // Keep 256 + 128 (195 ns) strictly cheaper than padded 512 (200 ns) so cheapest-cover
+        // prefill genuinely splits 0..896 as 512 -> 256 -> 128 while Anchor(896) still consumes
+        // 75 of the 76 ns budget and blocks Endpoint(1024)'s 5 ns copy.
+        for (tokens, nanos) in [(128, 80), (256, 115), (512, 200)] {
             measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
         }
         measure(&mut scheduler, GraphKind::Snapshot, 1, 5);
         scheduler
             .configure_policy(PolicyConfig {
-                checkpoint_extra_work_fraction: 0.28,
+                checkpoint_extra_work_fraction: 0.19,
                 ..Default::default()
             })
             .unwrap();
@@ -4861,8 +4864,8 @@ mod tests {
         let handle = scheduler.admit(spec).unwrap();
 
         let whole_ns = 400u64;
-        let budget = allowance(whole_ns, 0.28);
-        assert_eq!(budget, 112);
+        let budget = allowance(whole_ns, 0.19);
+        assert_eq!(budget, 76);
 
         let (initial_sel, _, _) = scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
         assert_eq!(
@@ -4871,9 +4874,9 @@ mod tests {
                 .iter()
                 .map(|c| (c.endpoint, c.role, c.split_ns))
                 .collect::<Vec<_>>(),
-            vec![(896, RetentionRole::Anchor, 110)]
+            vec![(896, RetentionRole::Anchor, 75)]
         );
-        assert_eq!(initial_sel.reserved_ns, 110);
+        assert_eq!(initial_sel.reserved_ns, 75);
         assert_eq!(initial_sel.extra_spent_ns, 0);
 
         let mut fence_id = 0u64;
@@ -4894,10 +4897,10 @@ mod tests {
                         .iter()
                         .map(|c| (c.endpoint, c.role, c.split_ns))
                         .collect::<Vec<_>>(),
-                    vec![(896, RetentionRole::Anchor, 110)],
-                    "intermediate chunk 512..768 must preserve Anchor(896) split_ns=110 without admitting Endpoint(1024)"
+                    vec![(896, RetentionRole::Anchor, 75)],
+                    "intermediate chunk 512..768 must preserve Anchor(896) split_ns=75 without admitting Endpoint(1024)"
                 );
-                assert_eq!(mid_sel.reserved_ns, 110);
+                assert_eq!(mid_sel.reserved_ns, 75);
                 checked_intermediate_768 = true;
             }
             let plan = scheduler.plan().unwrap();
@@ -4906,12 +4909,12 @@ mod tests {
             }
             let dur = match (plan.kind, plan.token_capacity) {
                 (GraphKind::Prefill, 128) => {
-                    actual_prefill_ns += 100;
-                    100
+                    actual_prefill_ns += 80;
+                    80
                 }
                 (GraphKind::Prefill, 256) => {
-                    actual_prefill_ns += 110;
-                    110
+                    actual_prefill_ns += 115;
+                    115
                 }
                 (GraphKind::Prefill, 512) => {
                     actual_prefill_ns += 200;
@@ -4940,11 +4943,11 @@ mod tests {
         assert_eq!(
             snapshot_endpoints,
             vec![896],
-            "Endpoint(1024) must not be erroneously admitted when Anchor(896) already consumes 110 of 112 ns"
+            "Endpoint(1024) must not be erroneously admitted when Anchor(896) already consumes 75 of 76 ns"
         );
         let actual_extra_ns = actual_prefill_ns.saturating_sub(whole_ns) + actual_optional_copy_ns;
         let final_req = scheduler.request(handle).unwrap();
-        assert_eq!(actual_extra_ns, 110);
+        assert_eq!(actual_extra_ns, 75);
         assert_eq!(
             final_req.checkpoints.extra_spent_ns, actual_extra_ns,
             "recorded extra_spent_ns must equal actual extra GPU work"

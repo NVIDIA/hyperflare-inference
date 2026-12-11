@@ -150,6 +150,312 @@ struct PrefillSlotPlan {
     fit: Option<Option<PrefillDiscoveryFit>>,
 }
 
+const PREFILL_COVER_UNIT: usize = 64;
+
+#[derive(Clone, Copy)]
+struct PrefillCoverShape {
+    capacity: usize,
+    units: usize,
+    in_terminal: bool,
+    prefill: Option<cost::PrefillPredictor>,
+    terminal: Option<cost::PrefillPredictor>,
+}
+
+struct PrefillCoverCatalog {
+    shapes: Vec<PrefillCoverShape>,
+    has_terminal_catalog: bool,
+    terminal_window: usize,
+    max_capacity: usize,
+    max_terminal_capacity: usize,
+    largest_units: usize,
+    all_constant: bool,
+}
+
+impl PrefillCoverCatalog {
+    fn build(scheduler: &RequestScheduler, prompt_logprobs: bool) -> Option<Self> {
+        let (catalog, kind, has_terminal_catalog) = if prompt_logprobs {
+            (&scheduler.scored_prefill_catalog, GraphKind::ScoredPrefill, false)
+        } else {
+            (
+                &scheduler.prefill_catalog,
+                GraphKind::Prefill,
+                !scheduler.terminal_prefill_catalog.is_empty(),
+            )
+        };
+        if catalog.is_empty() {
+            return None;
+        }
+        let mut shapes = Vec::with_capacity(catalog.len());
+        let mut largest_units = 0usize;
+        let mut all_constant = true;
+        for &capacity in catalog {
+            if !capacity.is_multiple_of(PREFILL_COVER_UNIT) {
+                return None;
+            }
+            let units = capacity / PREFILL_COVER_UNIT;
+            let in_terminal = has_terminal_catalog
+                && scheduler.terminal_prefill_catalog.binary_search(&capacity).is_ok();
+            let prefill = scheduler
+                .costs
+                .prefill_predictor(kind, capacity)
+                .filter(|p| p.has_positive_fill());
+            let terminal = if in_terminal {
+                scheduler
+                    .costs
+                    .prefill_predictor(GraphKind::TerminalPrefill, capacity)
+                    .filter(|p| p.has_positive_fill())
+            } else {
+                None
+            };
+            if let Some(p) = prefill {
+                largest_units = largest_units.max(units);
+                if p.full_chunk_affine().exact_constant_ns.is_none() {
+                    all_constant = false;
+                }
+            }
+            if let Some(p) = terminal {
+                largest_units = largest_units.max(units);
+                if p.full_chunk_affine().exact_constant_ns.is_none() {
+                    all_constant = false;
+                }
+            }
+            shapes.push(PrefillCoverShape {
+                capacity,
+                units,
+                in_terminal,
+                prefill,
+                terminal,
+            });
+        }
+        if largest_units == 0 {
+            return None;
+        }
+        Some(Self {
+            shapes,
+            has_terminal_catalog,
+            terminal_window: if has_terminal_catalog {
+                scheduler.terminal_prefill_window()
+            } else {
+                0
+            },
+            max_capacity: *catalog.last().unwrap(),
+            max_terminal_capacity: if has_terminal_catalog {
+                *scheduler.terminal_prefill_catalog.last().unwrap()
+            } else {
+                0
+            },
+            largest_units,
+            all_constant,
+        })
+    }
+
+    fn solve_dp(&self, start: usize, end: usize, age_price: f64) -> Vec<[u64; 2]> {
+        let rem = end.saturating_sub(start);
+        let units = rem.div_ceil(PREFILL_COVER_UNIT);
+        let mut dp = vec![[u64::MAX; 2]; units + 1];
+        dp[units] = [0, 0];
+        let def_states = if self.has_terminal_catalog { 2 } else { 1 };
+        for idx in (0..units).rev() {
+            let pos = start + idx * PREFILL_COVER_UNIT;
+            let pos_rem = end - pos;
+            for def_idx in 0..def_states {
+                let cur_deferred = def_idx != 0;
+                let terminal_only = self.has_terminal_catalog
+                    && age_price == 0.0
+                    && if cur_deferred {
+                        pos_rem <= self.max_terminal_capacity
+                    } else {
+                        pos_rem <= self.max_capacity
+                            && self
+                                .shapes
+                                .iter()
+                                .find(|s| s.capacity >= pos_rem)
+                                .is_some_and(|s| s.in_terminal)
+                    };
+                let mut best = u64::MAX;
+                for shape in &self.shapes {
+                    let w = pos_rem.min(shape.capacity);
+                    let next_pos = pos + w;
+                    let next_idx = if next_pos >= end {
+                        units
+                    } else {
+                        idx + shape.units
+                    };
+                    let (pred, next_def_idx) = if !self.has_terminal_catalog {
+                        (shape.prefill, 0)
+                    } else if !shape.in_terminal {
+                        if cur_deferred || terminal_only {
+                            continue;
+                        }
+                        (shape.prefill, 0)
+                    } else {
+                        let needs_terminal = next_pos >= end
+                            || (self.terminal_window > 0
+                                && end - next_pos <= self.terminal_window);
+                        if needs_terminal {
+                            (shape.terminal, 0)
+                        } else {
+                            if terminal_only {
+                                continue;
+                            }
+                            (shape.prefill, 1)
+                        }
+                    };
+                    let Some(pred) = pred else {
+                        continue;
+                    };
+                    let tail = dp[next_idx][next_def_idx];
+                    if tail == u64::MAX {
+                        continue;
+                    }
+                    let ns = pred.predict(w, pos as u64);
+                    if ns == 0 {
+                        continue;
+                    }
+                    best = best.min(ns.saturating_add(tail));
+                }
+                dp[idx][def_idx] = best;
+            }
+        }
+        dp
+    }
+
+    fn bulk_cover_ns(
+        &self,
+        mut pos: usize,
+        end: usize,
+        mut cur_deferred: bool,
+        age_price: f64,
+    ) -> Option<u64> {
+        let mut total = 0u64;
+        let tail_limit = 2 * self.largest_units;
+        let mut steps = 0usize;
+        while end.saturating_sub(pos).div_ceil(PREFILL_COVER_UNIT) > tail_limit {
+            let mut best: Option<(usize, usize, u64, bool)> = None;
+            for shape in &self.shapes {
+                if self.has_terminal_catalog && cur_deferred && !shape.in_terminal {
+                    continue;
+                }
+                let Some(pred) = shape.prefill else {
+                    continue;
+                };
+                let ns = pred.predict(shape.capacity, pos as u64);
+                if ns == 0 {
+                    continue;
+                }
+                let next_deferred = self.has_terminal_catalog && shape.in_terminal;
+                let better = best.is_none_or(|(b_cap, _, b_ns, _)| {
+                    let lhs = u128::from(ns) * (b_cap as u128);
+                    let rhs = u128::from(b_ns) * (shape.capacity as u128);
+                    lhs < rhs || (lhs == rhs && shape.capacity < b_cap)
+                });
+                if better {
+                    best = Some((shape.capacity, shape.units, ns, next_deferred));
+                }
+            }
+            let (best_cap, best_units, best_ns, best_next_deferred) = best?;
+            if self.all_constant && best_next_deferred == cur_deferred {
+                let rem_units = (end - pos).div_ceil(PREFILL_COVER_UNIT);
+                let repeats = (rem_units - tail_limit).div_ceil(best_units);
+                total = total.saturating_add(best_ns.saturating_mul(repeats as u64));
+                pos += repeats * best_cap;
+                break;
+            }
+            total = total.saturating_add(best_ns);
+            pos += best_cap;
+            cur_deferred = best_next_deferred;
+            steps += 1;
+            if steps > 2048 {
+                return None;
+            }
+        }
+        let dp = self.solve_dp(pos, end, age_price);
+        let tail = dp[0][usize::from(self.has_terminal_catalog && cur_deferred)];
+        (tail != u64::MAX).then_some(total.saturating_add(tail))
+    }
+}
+
+enum SlotCover {
+    Unavailable,
+    Exact { dp: Vec<[u64; 2]> },
+    Bulk { best_total: u64 },
+}
+
+struct PrefillCoverCache {
+    ordinary: Option<Option<PrefillCoverCatalog>>,
+    scored: Option<Option<PrefillCoverCatalog>>,
+    slots: [Option<SlotCover>; REQUEST_LANES],
+}
+
+impl Default for PrefillCoverCache {
+    fn default() -> Self {
+        Self {
+            ordinary: None,
+            scored: None,
+            slots: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl PrefillCoverCache {
+    #[allow(clippy::too_many_arguments)]
+    fn cover_pair(
+        &mut self,
+        scheduler: &RequestScheduler,
+        slot: usize,
+        prompt_logprobs: bool,
+        start: usize,
+        end: usize,
+        start_deferred: bool,
+        work: usize,
+        next_deferred: bool,
+        age_price: f64,
+    ) -> Option<(u64, u64, bool)> {
+        let slot_entry = if prompt_logprobs {
+            self.scored
+                .get_or_insert_with(|| PrefillCoverCatalog::build(scheduler, true))
+                .as_ref()?
+        } else {
+            self.ordinary
+                .get_or_insert_with(|| PrefillCoverCatalog::build(scheduler, false))
+                .as_ref()?
+        };
+        let has_terminal_catalog = slot_entry.has_terminal_catalog;
+        let units = end.saturating_sub(start).div_ceil(PREFILL_COVER_UNIT);
+        let start_def_idx = usize::from(has_terminal_catalog && start_deferred);
+        let next_def_idx = usize::from(has_terminal_catalog && next_deferred);
+        if self.slots[slot].is_none() {
+            let computed = if units <= 3 * slot_entry.largest_units {
+                let dp = slot_entry.solve_dp(start, end, age_price);
+                if dp[0][start_def_idx] == u64::MAX {
+                    SlotCover::Unavailable
+                } else {
+                    SlotCover::Exact { dp }
+                }
+            } else {
+                match slot_entry.bulk_cover_ns(start, end, start_deferred, age_price) {
+                    Some(best_total) => SlotCover::Bulk { best_total },
+                    None => SlotCover::Unavailable,
+                }
+            };
+            self.slots[slot] = Some(computed);
+        }
+        match self.slots[slot].as_ref().unwrap() {
+            SlotCover::Unavailable => None,
+            SlotCover::Exact { dp } => {
+                let best_ns = dp[0][start_def_idx];
+                let rest_ns = dp[work / PREFILL_COVER_UNIT][next_def_idx];
+                (rest_ns != u64::MAX).then_some((best_ns, rest_ns, has_terminal_catalog))
+            }
+            SlotCover::Bulk { best_total } => {
+                let rest_ns =
+                    slot_entry.bulk_cover_ns(start + work, end, next_deferred, age_price)?;
+                Some((*best_total, rest_ns, has_terminal_catalog))
+            }
+        }
+    }
+}
+
 /// Per-slot memoization of powered speculative survival curves within one pricing pass.
 /// Each cache instance is bound to one `optimistic` mode so optimistic and ordinary curves never mix.
 pub(super) struct CurveCache {
@@ -1928,12 +2234,84 @@ impl RequestScheduler {
         }
     }
 
+    /// Rate of the cheapest sequence of measured solo prefill launches that starts with
+    /// `(kind, capacity)` and reaches the end of the request's current prefill segment.
+    /// Returns `None` when the launch finishes the segment, starts a cheapest cover, uses
+    /// atomic spans, or has no measured cover.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_sequence_rate(
+        &self,
+        cover_cache: &mut PrefillCoverCache,
+        slot: usize,
+        r: &LiveRequest,
+        kind: GraphKind,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+        duration_ns: u64,
+        value: LaneValue,
+        age_price: f64,
+    ) -> Option<ValueRate> {
+        if duration_ns == 0
+            || !r.prefill_spans.is_empty()
+            || !work.is_multiple_of(PREFILL_COVER_UNIT)
+        {
+            return None;
+        }
+        let segment = self.prefill_work_through(r, usize::MAX, cut);
+        if work >= segment {
+            return None;
+        }
+        let start = Self::prefill_cursor(r);
+        let end = start.saturating_add(segment);
+        let start_deferred = !r.prompt_logprobs
+            && !self.terminal_prefill_catalog.is_empty()
+            && r.deferred_prefill;
+        let next_deferred = if r.prompt_logprobs
+            || self.terminal_prefill_catalog.is_empty()
+            || kind == GraphKind::TerminalPrefill
+        {
+            false
+        } else if self.is_non_terminal_prefill(kind, capacity) {
+            true
+        } else {
+            r.deferred_prefill
+        };
+        let (best_ns, rest_ns, has_terminal_catalog) = cover_cache.cover_pair(
+            self,
+            slot,
+            r.prompt_logprobs,
+            start,
+            end,
+            start_deferred,
+            work,
+            next_deferred,
+            age_price,
+        )?;
+        let sequence_ns = duration_ns.saturating_add(rest_ns);
+        if sequence_ns <= best_ns {
+            return None;
+        }
+        let finishing_kind = if r.prompt_logprobs {
+            GraphKind::ScoredPrefill
+        } else if has_terminal_catalog
+            && (r.deferred_prefill || cut == Some(end) || end == r.prompt_tokens)
+        {
+            GraphKind::TerminalPrefill
+        } else {
+            GraphKind::Prefill
+        };
+        let total = self.prefill_lane_value(r, finishing_kind, segment, value);
+        Some(ValueRate::sequence(duration_ns, sequence_ns, total, age_price))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_prefill_candidate(
         &self, output: &mut Vec<Candidate>, kind: GraphKind, capacity: usize, mask: u64,
         values: &[LaneValue; REQUEST_LANES], age_price: f64,
         discovery: cost::PrefillDiscoveryAvailability,
         prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
+        cover_cache: &mut PrefillCoverCache,
     ) {
         let Some(predictor) = self.costs.prefill_entry(kind, capacity) else { return; };
         let mut winner: Option<(usize, usize, u64, ValueRate, bool)> = None;
@@ -1949,7 +2327,17 @@ impl RequestScheduler {
             ) else {
                 continue;
             };
-            let rate = ValueRate::new(slot_ns, self.prefill_lane_value(r, kind, work, values[slot]), age_price);
+            let mut rate = ValueRate::new(slot_ns, self.prefill_lane_value(r, kind, work, values[slot]), age_price);
+            // A solo prefill launch off the cheapest cover is worth no more than the sequence it
+            // starts, preventing full smaller chunks from stranding padded tails.
+            if predictor.is_some()
+                && let Some(seq_rate) = self.prefill_sequence_rate(
+                    cover_cache, slot, r, kind, capacity, work, cut, slot_ns, values[slot], age_price,
+                )
+                && seq_rate.score < rate.score
+            {
+                rate = seq_rate;
+            }
             if winner.is_none_or(|(best_slot, _, _, best_rate, _)| match rate.compare(best_rate) {
                 std::cmp::Ordering::Greater => true,
                 std::cmp::Ordering::Equal => slot < best_slot,
@@ -2519,6 +2907,7 @@ impl RequestScheduler {
                     .any(|c| self.candidate_services_age_priced_lane(c));
         }
         let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        let mut cover_cache = PrefillCoverCache::default();
         for kind in [
             GraphKind::Prefill,
             GraphKind::TerminalPrefill,
@@ -2540,7 +2929,8 @@ impl RequestScheduler {
             if kind.is_prefill() {
                 for &capacity in self.prefill_catalog(kind) {
                     self.add_prefill_candidate(
-                        output, kind, capacity, mask, values, age_price, discovery, &mut prefill_plans,
+                        output, kind, capacity, mask, values, age_price, discovery,
+                        &mut prefill_plans, &mut cover_cache,
                     );
                 }
             } else if kind == GraphKind::Vision {
@@ -2604,7 +2994,8 @@ impl RequestScheduler {
                 }
                 for &capacity in self.prefill_catalog(kind) {
                     self.add_prefill_candidate(
-                        output, kind, capacity, mask, values, age_price, discovery, &mut prefill_plans,
+                        output, kind, capacity, mask, values, age_price, discovery,
+                        &mut prefill_plans, &mut cover_cache,
                     );
                 }
             }
@@ -3141,6 +3532,7 @@ impl RequestScheduler {
         }
         let discovery = self.costs.prefill_discovery_availability();
         let mut solo = Vec::new();
+        let mut cover_cache = PrefillCoverCache::default();
         for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
             for &capacity in self.prefill_catalog(kind) {
                 self.add_prefill_candidate(
@@ -3152,6 +3544,7 @@ impl RequestScheduler {
                     age_price,
                     discovery,
                     &mut quoted_plans,
+                    &mut cover_cache,
                 );
             }
         }
@@ -3367,9 +3760,11 @@ impl RequestScheduler {
         let discovery = cost::PrefillDiscoveryAvailability::default();
         if kind.is_prefill() {
             let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+            let mut cover_cache = PrefillCoverCache::default();
             for &capacity in self.prefill_catalog(kind) {
                 self.add_prefill_candidate(
-                    &mut candidates, kind, capacity, mask, &values, age_price, discovery, &mut prefill_plans,
+                    &mut candidates, kind, capacity, mask, &values, age_price, discovery,
+                    &mut prefill_plans, &mut cover_cache,
                 );
             }
         } else {
