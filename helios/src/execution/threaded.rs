@@ -965,6 +965,7 @@ impl ThreadedExecutor {
                 return Err(invalid("rank graph I/O schemas differ"));
             }
         }
+        validate_host_embed_partitions(&manifest, &ranks)?;
         let max_uploads = manifest
             .graphs
             .iter()
@@ -1969,10 +1970,200 @@ fn rank_loop<E: ThreadedRankEngine>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsymTilingError {
+    InvalidSpan { start: usize, end: usize },
+    GapOrOverlap { cursor: usize, start: usize, end: usize },
+    IncompleteCoverage { covered: usize },
+}
+
+/// Pure, allocation-free, formatting-free validator for asymmetric half-pair shard
+/// tiling over `[0, half)`. Sorts in place via insertion sort (small `world` in
+/// production and exact bounded iterations under CBMC/Kani).
+fn validate_asym_half_tiling_core(
+    half: usize,
+    ranges: &mut [(usize, usize)],
+) -> std::result::Result<(), AsymTilingError> {
+    let n = ranges.len();
+    let mut i = 1;
+    while i < n {
+        let key = ranges[i];
+        let mut j = i;
+        while j > 0 && ranges[j - 1] > key {
+            ranges[j] = ranges[j - 1];
+            j -= 1;
+        }
+        ranges[j] = key;
+        i += 1;
+    }
+    let mut cursor = 0usize;
+    let mut idx = 0;
+    while idx < n {
+        let (start, end) = ranges[idx];
+        if end <= start || end > half {
+            return Err(AsymTilingError::InvalidSpan { start, end });
+        }
+        if start != cursor {
+            return Err(AsymTilingError::GapOrOverlap { cursor, start, end });
+        }
+        cursor = end;
+        idx += 1;
+    }
+    if cursor != half {
+        return Err(AsymTilingError::IncompleteCoverage { covered: cursor });
+    }
+    Ok(())
+}
+
+fn validate_asym_half_tiling(
+    graph_name: &str,
+    graph_idx: usize,
+    half: usize,
+    ranges: &mut [(usize, usize)],
+) -> Result<()> {
+    validate_asym_half_tiling_core(half, ranges).map_err(|err| match err {
+        AsymTilingError::InvalidSpan { start, end } => invalid(format!(
+            "graph {graph_name} (index {graph_idx}) host_embed asymmetric shard [{start}..{end}) invalid for half={half}"
+        )),
+        AsymTilingError::GapOrOverlap { cursor, start, end } => invalid(format!(
+            "graph {graph_name} (index {graph_idx}) host_embed asymmetric shard partition has gap or overlap at row {cursor} (got [{start}..{end}))"
+        )),
+        AsymTilingError::IncompleteCoverage { covered } => invalid(format!(
+            "graph {graph_name} (index {graph_idx}) host_embed asymmetric shard partition covers {covered} of {half} half-pair rows"
+        )),
+    })
+}
+
+fn validate_host_embed_partitions(
+    root: &ExecutionManifest,
+    peers: &[ExecutionManifest],
+) -> Result<()> {
+    let Some(root_he) = root.host_embed.as_ref() else {
+        if let Some((idx, _)) = peers.iter().enumerate().find(|(_, p)| p.host_embed.is_some()) {
+            return Err(invalid(format!(
+                "rank {} declares host_embed while rank 0 does not",
+                idx + 1
+            )));
+        }
+        return Ok(());
+    };
+    let world = root_he.world;
+    if world != 1 + peers.len() {
+        return Err(invalid(format!(
+            "rank 0 host_embed world ({world}) differs from local rank count ({})",
+            1 + peers.len()
+        )));
+    }
+    let mut seen_ranks = vec![false; world];
+    if root_he.rank >= world {
+        return Err(invalid(format!(
+            "rank 0 host_embed rank ({}) out of range for world {world}",
+            root_he.rank
+        )));
+    }
+    seen_ranks[root_he.rank] = true;
+    for (peer_idx, peer) in peers.iter().enumerate() {
+        let Some(he) = peer.host_embed.as_ref() else {
+            return Err(invalid(format!(
+                "peer rank {} lacks host_embed while rank 0 declares it",
+                peer_idx + 1
+            )));
+        };
+        if he.world != world
+            || he.rank >= world
+            || seen_ranks[he.rank]
+            || he.layouts.len() != root_he.layouts.len()
+        {
+            return Err(invalid(format!(
+                "peer rank {} host_embed rank/world or layout count mismatches rank 0",
+                peer_idx + 1
+            )));
+        }
+        seen_ranks[he.rank] = true;
+    }
+    for graph_idx in 0..root_he.layouts.len() {
+        let crate::host_embed::GraphLayout::AsymShardedHalfPair {
+            token_capacity, ..
+        } = root_he.layouts[graph_idx]
+        else {
+            continue;
+        };
+        let graph_name = root
+            .graphs
+            .get(graph_idx)
+            .map_or("<unknown>", |g| g.name.as_str());
+        if !token_capacity.is_multiple_of(2) || token_capacity == 0 {
+            return Err(invalid(format!(
+                "graph {graph_name} (index {graph_idx}) has invalid AsymShardedHalfPair token_capacity={token_capacity}"
+            )));
+        }
+        let half = token_capacity / 2;
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(world);
+        for he in std::iter::once(root_he)
+            .chain(peers.iter().filter_map(|p| p.host_embed.as_ref()))
+        {
+            let crate::host_embed::GraphLayout::AsymShardedHalfPair {
+                token_capacity: tc,
+                shard_rows,
+                shard_offset,
+            } = he.layouts[graph_idx]
+            else {
+                return Err(invalid(format!(
+                    "graph {graph_name} (index {graph_idx}) rank {} host_embed layout kind differs from AsymShardedHalfPair",
+                    he.rank
+                )));
+            };
+            let Some(end) = shard_offset.checked_add(shard_rows) else {
+                return Err(invalid(format!(
+                    "graph {graph_name} (index {graph_idx}) rank {} host_embed shard range overflows",
+                    he.rank
+                )));
+            };
+            if tc != token_capacity || shard_rows == 0 || end > half {
+                return Err(invalid(format!(
+                    "graph {graph_name} (index {graph_idx}) rank {} host_embed shard [{shard_offset}..{end}) invalid for half={half}",
+                    he.rank
+                )));
+            }
+            ranges.push((shard_offset, end));
+        }
+        validate_asym_half_tiling(graph_name, graph_idx, half, &mut ranges)?;
+    }
+    Ok(())
+}
+
 fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
     match (&a.engram, &b.engram) {
         // Partitioned tables have independent delivery groups, each numbered from zero.
         (Some(a), Some(b)) if Arc::ptr_eq(&a.shared, &b.shared) && a.rank == b.rank => {
+            return false;
+        }
+        (Some(_), None) | (None, Some(_)) => return false,
+        _ => {}
+    }
+    match (&a.host_embed, &b.host_embed) {
+        // Full `[0, half)` interval tiling for `AsymShardedHalfPair` is enforced by
+        // `validate_host_embed_partitions`; `same_layout` checks rank/world/variant agreement.
+        (Some(a), Some(b))
+            if a.world != b.world
+                || a.rank == b.rank
+                || a.rank >= a.world
+                || b.rank >= b.world
+                || a.layouts.len() != b.layouts.len()
+                || !a.layouts.iter().zip(&b.layouts).all(|(x, y)| match (x, y) {
+                    (
+                        crate::host_embed::GraphLayout::AsymShardedHalfPair {
+                            token_capacity: ca,
+                            ..
+                        },
+                        crate::host_embed::GraphLayout::AsymShardedHalfPair {
+                            token_capacity: cb,
+                            ..
+                        },
+                    ) => ca == cb,
+                    _ => x == y,
+                }) =>
+        {
             return false;
         }
         (Some(_), None) | (None, Some(_)) => return false,
@@ -4791,6 +4982,201 @@ mod tests {
             cv.notify_all();
         }
         let _ = peers[0].thread.take().unwrap().join();
+    }
+
+    #[test]
+    fn valid_host_embed_partitions_validates_full_asymmetric_coverage() {
+        use crate::host_embed::{Binding, GraphLayout};
+
+        let make_manifest = |rank: usize, layout: GraphLayout| {
+            let mut m = super::super::tests::manifest();
+            m.host_embed = Some(Binding {
+                rank,
+                world: 3,
+                ready_event: 1,
+                layouts: vec![layout],
+            });
+            m
+        };
+
+        // Valid 13, 12, 11 partition covering 0..36 of token_capacity=72.
+        let r0 = make_manifest(
+            0,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 0,
+                shard_rows: 13,
+            },
+        );
+        let r1 = make_manifest(
+            1,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 13,
+                shard_rows: 12,
+            },
+        );
+        let r2 = make_manifest(
+            2,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 25,
+                shard_rows: 11,
+            },
+        );
+        let graph_name = r0.graphs[0].name.clone();
+        assert!(validate_host_embed_partitions(&r0, &[r1.clone(), r2.clone()]).is_ok());
+
+        // Gap in coverage (rank 2 starts at 26 instead of 25).
+        let r2_gap = make_manifest(
+            2,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 26,
+                shard_rows: 10,
+            },
+        );
+        let err = validate_host_embed_partitions(&r0, &[r1.clone(), r2_gap])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&graph_name) && err.contains("index 0") && err.contains("gap or overlap"),
+            "{err}"
+        );
+
+        // Overlap (rank 1 starts at 12 instead of 13).
+        let r1_overlap = make_manifest(
+            1,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 12,
+                shard_rows: 13,
+            },
+        );
+        let err = validate_host_embed_partitions(&r0, &[r1_overlap, r2.clone()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&graph_name) && err.contains("index 0") && err.contains("gap or overlap"),
+            "{err}"
+        );
+
+        // Incomplete coverage (sum < half=36).
+        let r2_short = make_manifest(
+            2,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 25,
+                shard_rows: 10,
+            },
+        );
+        let err = validate_host_embed_partitions(&r0, &[r1.clone(), r2_short])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&graph_name) && err.contains("covers 35 of 36"),
+            "{err}"
+        );
+
+        // Mixed layout across ranks (rank 1 claims uniform ShardedHalfPair).
+        let r1_uniform = make_manifest(
+            1,
+            GraphLayout::ShardedHalfPair {
+                token_capacity: 72,
+                shard_rows: 12,
+            },
+        );
+        let err = validate_host_embed_partitions(&r0, &[r1_uniform, r2])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&graph_name) && err.contains("rank 1") && err.contains("layout kind"),
+            "{err}"
+        );
+
+        // Exhaustive CPU oracle check matching the Kani harness over half=1..=6, 2 ranks.
+        for half in 1..=6usize {
+            for s0 in 0..=half {
+                for e0 in 0..=half {
+                    for s1 in 0..=half {
+                        for e1 in 0..=half {
+                            let spans = [(s0, e0), (s1, e1)];
+                            let mut copy = spans;
+                            let ok = validate_asym_half_tiling_core(half, &mut copy).is_ok();
+                            let expected = e0 > s0
+                                && e1 > s1
+                                && (0..half).all(|row| {
+                                    usize::from(row >= s0 && row < e0)
+                                        + usize::from(row >= s1 && row < e1)
+                                        == 1
+                                });
+                            assert_eq!(ok, expected, "half={half} spans={spans:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::validate_asym_half_tiling_core;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn validate_asym_half_tiling_matches_exact_coverage_oracle() {
+        let half: usize = kani::any();
+        kani::assume((1..=8).contains(&half));
+        let count: usize = kani::any();
+        kani::assume((2..=3).contains(&count));
+
+        let mut spans = [(0usize, 0usize); 3];
+        let mut i = 0;
+        while i < count {
+            let start: usize = kani::any();
+            let end: usize = kani::any();
+            kani::assume(start <= 8 && end <= 8);
+            spans[i] = (start, end);
+            i += 1;
+        }
+        let mut copy = spans;
+        let ok = validate_asym_half_tiling_core(half, &mut copy[..count]).is_ok();
+
+        let mut expected = true;
+        let mut k = 0;
+        while k < count {
+            let (s, e) = spans[k];
+            if e <= s || e > half {
+                expected = false;
+            }
+            k += 1;
+        }
+        if expected {
+            let mut row = 0;
+            while row < half {
+                let mut hits = 0usize;
+                let mut j = 0;
+                while j < count {
+                    let (s, e) = spans[j];
+                    if row >= s && row < e {
+                        hits += 1;
+                    }
+                    j += 1;
+                }
+                if hits != 1 {
+                    expected = false;
+                }
+                row += 1;
+            }
+        }
+        assert_eq!(ok, expected);
+        kani::cover!(ok && count == 2 && half == 6, "2-rank exact tiling accepted");
+        kani::cover!(
+            ok && count == 3 && half == 8,
+            "3-rank asymmetric tiling accepted"
+        );
+        kani::cover!(!ok, "invalid asymmetric tiling rejected");
     }
 }
 

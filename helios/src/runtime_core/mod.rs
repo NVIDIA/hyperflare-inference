@@ -29,7 +29,9 @@ mod engram;
 #[cfg(test)]
 mod event_tests;
 mod format;
-pub use format::{CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, kernel_cluster_size_from_bytes};
+pub use format::{
+    CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, kernel_cluster_size_from_bytes, validate_copy_direction,
+};
 pub mod host;
 mod limits;
 mod metadata;
@@ -223,6 +225,7 @@ pub struct NativeResources {
     peer_refs: Option<(HashSet<String>, Vec<(u64, u64)>)>,
     /// Loaded CUDA modules whose globals reference `Memory::Peer` storage.
     peer_modules: HashSet<String>,
+    host_embed_copy_bytes: Vec<usize>,
     reservations: Vec<(u64, usize)>,
     execution: Option<protobuf::wire::Execution>,
     // An integrated GPU (GB10) registers host memory without pinning it.
@@ -919,6 +922,7 @@ impl NativeResources {
                 peer_table_allocations: HashSet::new(),
                 peer_refs: None,
                 peer_modules: HashSet::new(),
+                host_embed_copy_bytes: vec![],
                 reservations: vec![],
                 execution: core.execution.clone(),
                 integrated: integrated != 0,
@@ -1821,7 +1825,34 @@ impl NativeResources {
                 .as_ref()
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
+            let non_serving_graphs: HashSet<&str> = core
+                .execution
+                .as_ref()
+                .map(|execution| {
+                    execution
+                        .tuning_graphs
+                        .iter()
+                        .map(|g| g.name.as_str())
+                        .chain(execution.persistent_workers.iter().map(|w| w.graph.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
             let uploaded: HashSet<_> = self.names.iter().cloned().collect();
+            let host_embed_stage_span: Option<(String, usize, usize)> = core
+                .execution
+                .as_ref()
+                .and_then(|execution| {
+                    execution
+                        .buffers
+                        .iter()
+                        .find(|b| b.name == crate::host_embed::STAGE_BUFFER)
+                })
+                .and_then(|b| {
+                    let r = b.reference.as_ref()?;
+                    let offset = protobuf::size(r.offset).ok()?;
+                    let nbytes = protobuf::size(b.nbytes).ok()?;
+                    Some((r.allocation.clone(), offset, nbytes))
+                });
             for graph in &core.graphs {
                 if uploaded.contains(&graph.name) {
                     phase.advance(graph.node_count as u64 + 1);
@@ -1901,6 +1932,9 @@ impl NativeResources {
                 let mut confirmed_max_cluster = 0u32;
                 let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> =
                     HashMap::new();
+                let mut host_embed_wait_nodes: Vec<usize> = Vec::new();
+                let mut host_embed_copy_nodes: Vec<usize> = Vec::new();
+                let mut host_embed_copy_spans: Vec<(usize, usize)> = Vec::new();
                 let mut records = files.records(core, &graph.resource)?;
                 for _ in 0..graph.node_count {
                     let node = protobuf::node(records.read()?)?;
@@ -2279,6 +2313,9 @@ impl NativeResources {
                             )?;
                         }
                         Node::EventWait { event } => {
+                            if event == crate::host_embed::READY_EVENT {
+                                host_embed_wait_nodes.push(nodes.len());
+                            }
                             driver.check(
                                 "cuGraphAddEventWaitNode",
                                 (driver.graph_event_wait)(
@@ -2295,31 +2332,67 @@ impl NativeResources {
                             destination,
                             nbytes,
                         } => {
-                            let endpoint = |reference| CopyEndpoint {
-                                memory_type: 2,
-                                device: self.address(reference),
-                                pitch: *nbytes,
-                                height: 1,
-                                ..CopyEndpoint::default()
-                            };
-                            let params = CopyParams {
-                                source: endpoint(source),
-                                destination: endpoint(destination),
-                                width: *nbytes,
-                                height: 1,
-                                depth: 1,
-                            };
-                            driver.check(
-                                "cuGraphAddMemcpyNode",
-                                (driver.graph_copy)(
-                                    &mut result,
-                                    handle,
-                                    null(),
-                                    0,
-                                    &params,
-                                    graph_context,
-                                ),
+                            let src_storage = &self.allocations[&source.allocation];
+                            let dst_storage = &self.allocations[&destination.allocation];
+                            if let Some((stage_alloc, stage_offset, stage_nbytes)) =
+                                &host_embed_stage_span
+                                && &source.allocation == stage_alloc
+                            {
+                                let stage_end = stage_offset.saturating_add(*stage_nbytes);
+                                let copy_end = source
+                                    .offset
+                                    .checked_add(*nbytes)
+                                    .ok_or_else(|| invalid("graph copy source range overflow"))?;
+                                let overlaps =
+                                    source.offset < stage_end && copy_end > *stage_offset;
+                                if overlaps {
+                                    if source.offset < *stage_offset || copy_end > stage_end {
+                                        return Err(invalid(format!(
+                                            "graph {} copy partially overlaps host_embed_stage",
+                                            graph.name
+                                        )));
+                                    }
+                                    host_embed_copy_nodes.push(nodes.len());
+                                    host_embed_copy_spans
+                                        .push((source.offset - *stage_offset, *nbytes));
+                                }
+                            }
+                            let src_addr = self.address(source);
+                            let dst_addr = self.address(destination);
+                            let params = build_copy_params(
+                                src_storage.memory,
+                                src_addr,
+                                dst_storage.memory,
+                                dst_addr,
+                                *nbytes,
+                                self.host_vmm,
                             )?;
+                            let copy_status = (driver.graph_copy)(
+                                &mut result,
+                                handle,
+                                null(),
+                                0,
+                                &params,
+                                graph_context,
+                            );
+                            if copy_status != 0 {
+                                let label = format!(
+                                    "cuGraphAddMemcpyNode(graph={}, src={}+{}({:?}, {:#x}, size={}), dst={}+{}({:?}, {:#x}, size={}), nbytes={})",
+                                    graph.name,
+                                    source.allocation,
+                                    source.offset,
+                                    src_storage.memory,
+                                    src_addr,
+                                    src_storage.nbytes,
+                                    destination.allocation,
+                                    destination.offset,
+                                    dst_storage.memory,
+                                    dst_addr,
+                                    dst_storage.nbytes,
+                                    *nbytes,
+                                );
+                                driver.check(&label, copy_status)?;
+                            }
                         }
                     }
                     nodes.push(result);
@@ -2375,8 +2448,27 @@ impl NativeResources {
                     }
                     add_dependencies(&mut sources, &mut destinations, &mut data)?;
                 }
+                let host_embed_bytes = crate::host_embed::validate_graph_copy_spans(
+                    !host_embed_wait_nodes.is_empty(),
+                    &host_embed_copy_spans,
+                )?;
+                if !host_embed_copy_nodes.is_empty()
+                    && !dependencies.all_reachable_from(&host_embed_wait_nodes, &host_embed_copy_nodes)
+                {
+                    return Err(invalid(format!(
+                        "graph {} copies from host_embed_stage without depending on EventWait({})",
+                        graph.name,
+                        crate::host_embed::READY_EVENT
+                    )));
+                }
                 dependencies.finish()?;
                 records.finish()?;
+                if host_embed_bytes > 0 && non_serving_graphs.contains(graph.name.as_str()) {
+                    return Err(invalid(format!(
+                        "non-serving graph {} cannot wait on host_embed_ready or copy from host_embed_stage",
+                        graph.name
+                    )));
+                }
                 let mut executable = null_mut();
                 let instantiate_status =
                     (driver.graph_instantiate)(&mut executable, handle, graph.flags);
@@ -2391,6 +2483,7 @@ impl NativeResources {
                 self.names.push(graph.name.clone());
                 self.peer_copy_graphs.push(has_peer_copies);
                 self.peer_access_graphs.push(has_peer_access);
+                self.host_embed_copy_bytes.push(host_embed_bytes);
                 driver.check(
                     "cuGraphUpload",
                     (driver.graph_upload)(executable, upload_stream),
@@ -4145,6 +4238,619 @@ fn check_partition_cluster_status(
 
 #[cfg(test)]
 mod cluster_probe_tests;
+
+fn build_copy_params(
+    src_memory: Memory,
+    src_address: u64,
+    dst_memory: Memory,
+    dst_address: u64,
+    nbytes: usize,
+    host_vmm: bool,
+) -> Result<CopyParams> {
+    validate_copy_direction(
+        matches!(src_memory, Memory::MappedHost),
+        matches!(dst_memory, Memory::MappedHost),
+        matches!(dst_memory, Memory::Peer),
+    )
+    .map_err(invalid)?;
+    let source = match src_memory {
+        Memory::MappedHost => {
+            if host_vmm {
+                CopyEndpoint {
+                    memory_type: 4, // CU_MEMORYTYPE_UNIFIED (host-backed VMM: HOST_NUMA or HOST)
+                    device: src_address,
+                    pitch: nbytes,
+                    height: 1,
+                    ..CopyEndpoint::default()
+                }
+            } else {
+                CopyEndpoint {
+                    memory_type: 1, // CU_MEMORYTYPE_HOST
+                    host: src_address as Handle,
+                    pitch: nbytes,
+                    height: 1,
+                    ..CopyEndpoint::default()
+                }
+            }
+        }
+        Memory::Device | Memory::Peer => CopyEndpoint {
+            memory_type: 2, // CU_MEMORYTYPE_DEVICE
+            device: src_address,
+            pitch: nbytes,
+            height: 1,
+            ..CopyEndpoint::default()
+        },
+    };
+    let destination = CopyEndpoint {
+        memory_type: 2, // CU_MEMORYTYPE_DEVICE
+        device: dst_address,
+        pitch: nbytes,
+        height: 1,
+        ..CopyEndpoint::default()
+    };
+    Ok(CopyParams {
+        source,
+        destination,
+        width: nbytes,
+        height: 1,
+        depth: 1,
+    })
+}
+
+#[cfg(test)]
+mod copy_params_tests {
+    use super::{Memory, build_copy_params};
+
+    #[test]
+    fn build_copy_params_encodes_d2d_and_h2d_by_host_vmm_and_rejects_invalid_directions() {
+        let d2d =
+            build_copy_params(Memory::Device, 0x1000, Memory::Device, 0x2000, 4096, false).unwrap();
+        assert_eq!(d2d.source.memory_type, 2);
+        assert_eq!(d2d.source.device, 0x1000);
+        assert!(d2d.source.host.is_null());
+        assert_eq!(d2d.destination.memory_type, 2);
+        assert_eq!(d2d.destination.device, 0x2000);
+        assert_eq!((d2d.width, d2d.height, d2d.depth), (4096, 1, 1));
+
+        let h2d_registered = build_copy_params(
+            Memory::MappedHost,
+            0x0c00_0000_0000,
+            Memory::Device,
+            0x8000,
+            65536,
+            false,
+        )
+        .unwrap();
+        assert_eq!(h2d_registered.source.memory_type, 1);
+        assert_eq!(h2d_registered.source.host as usize as u64, 0x0c00_0000_0000);
+        assert_eq!(h2d_registered.source.device, 0);
+        assert_eq!(h2d_registered.destination.memory_type, 2);
+        assert_eq!(h2d_registered.destination.device, 0x8000);
+        assert_eq!(
+            (h2d_registered.width, h2d_registered.height, h2d_registered.depth),
+            (65536, 1, 1)
+        );
+
+        let h2d_vmm = build_copy_params(
+            Memory::MappedHost,
+            0x0c00_0000_0000,
+            Memory::Device,
+            0x8000,
+            65536,
+            true,
+        )
+        .unwrap();
+        assert_eq!(h2d_vmm.source.memory_type, 4);
+        assert_eq!(h2d_vmm.source.device, 0x0c00_0000_0000);
+        assert!(h2d_vmm.source.host.is_null());
+        assert_eq!(h2d_vmm.destination.memory_type, 2);
+        assert_eq!(h2d_vmm.destination.device, 0x8000);
+
+        assert!(
+            build_copy_params(Memory::MappedHost, 0x1000, Memory::MappedHost, 0x2000, 64, false)
+                .is_err()
+        );
+        assert!(
+            build_copy_params(Memory::Device, 0x1000, Memory::MappedHost, 0x2000, 64, true)
+                .is_err()
+        );
+        assert!(
+            build_copy_params(Memory::MappedHost, 0x1000, Memory::Peer, 0x2000, 64, true).is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn mapped_host_to_device_graph_copy_and_host_embed_transfers_round_trip_on_gpu() {
+        use super::driver::{CU_MEMHOSTREGISTER_DEVICEMAP, Driver as Loader};
+        use crate::{
+            cuda::Stream,
+            execution::{
+                ABI_VERSION, BufferDescriptor, Dtype, ExecutionManifest, GraphDescriptor,
+                GraphKind, InputBinding, SamplingMode, Upload,
+            },
+            host_embed::{
+                Binding, GraphLayout, READY_EVENT, STAGE_BUFFER, TABLE_BUFFER, Transfers,
+            },
+        };
+        use std::ptr::{null, null_mut};
+
+        let loader = Loader::load().unwrap();
+        let mut context = null_mut();
+        let mut device = 0;
+        unsafe {
+            loader.check("cuInit", (loader.init)(0)).unwrap();
+            loader
+                .check("cuDeviceGet", (loader.device)(&mut device, 0))
+                .unwrap();
+            loader
+                .check(
+                    "cuCtxCreate_v2",
+                    (loader.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+        }
+
+        const VOCAB: usize = 32;
+        const HIDDEN: usize = 64;
+        const ROW_BYTES: usize = HIDDEN * 2; // bf16
+        const STAGE_ROWS: usize = 8;
+        const TABLE_BYTES: usize = VOCAB * ROW_BYTES;
+        const STAGE_BYTES: usize = STAGE_ROWS * ROW_BYTES;
+
+        let mut table_host = null_mut();
+        let mut stage_host = null_mut();
+        let mut table_gpu = 0u64;
+        let mut stage_gpu = 0u64;
+        let mut dev_dst = 0u64;
+        let mut ready_event = null_mut();
+        let mut model_stream = null_mut();
+
+        unsafe {
+            // CU_MEMHOSTALLOC_DEVICEMAP == 0x2 (matches CU_MEMHOSTREGISTER_DEVICEMAP).
+            loader
+                .check(
+                    "cuMemHostAlloc(table)",
+                    (loader.host_allocate)(&mut table_host, TABLE_BYTES, CU_MEMHOSTREGISTER_DEVICEMAP),
+                )
+                .unwrap();
+            loader
+                .check(
+                    "cuMemHostAlloc(stage)",
+                    (loader.host_allocate)(&mut stage_host, STAGE_BYTES, CU_MEMHOSTREGISTER_DEVICEMAP),
+                )
+                .unwrap();
+            loader
+                .check(
+                    "cuMemHostGetDevicePointer(table)",
+                    (loader.host_device)(&mut table_gpu, table_host, 0),
+                )
+                .unwrap();
+            loader
+                .check(
+                    "cuMemHostGetDevicePointer(stage)",
+                    (loader.host_device)(&mut stage_gpu, stage_host, 0),
+                )
+                .unwrap();
+            loader
+                .check("cuMemAlloc_v2", (loader.allocate)(&mut dev_dst, STAGE_BYTES))
+                .unwrap();
+            loader
+                .check("cuEventCreate", (loader.event_create)(&mut ready_event, 2))
+                .unwrap();
+            loader
+                .check("cuStreamCreate", (loader.stream_create)(&mut model_stream, 1))
+                .unwrap();
+
+            // Fill table rows with distinct byte patterns.
+            let table_slice = std::slice::from_raw_parts_mut(table_host as *mut u8, TABLE_BYTES);
+            for row in 0..VOCAB {
+                for b in 0..ROW_BYTES {
+                    table_slice[row * ROW_BYTES + b] = ((row * 17 + b + 3) & 0xff) as u8;
+                }
+            }
+            std::ptr::write_bytes(stage_host as *mut u8, 0xCC, STAGE_BYTES);
+        }
+
+        // Exercise both `CU_MEMORYTYPE_HOST` (`host_vmm = false`) and `CU_MEMORYTYPE_UNIFIED`
+        // (`host_vmm = true`) captured-graph `cuGraphAddMemcpyNode` replay paths on live GPU.
+        // `host::host_vmm_properties` prefers `CU_MEM_LOCATION_TYPE_HOST_NUMA` (kind = 3) when
+        // `HOST_NUMA_VMM == 1`, falls back to `CU_MEM_LOCATION_TYPE_HOST` (kind = 2, device = 0)
+        // when supported, and falls back to `cuMemHostAlloc` devicemap pointers otherwise. When
+        // `HOST_NUMA` is selected, also exercise the generic `CU_MEM_LOCATION_TYPE_HOST` branch
+        // if supported by the driver so both host-backed VMM location kinds are verified live.
+        let cuda_lib = crate::os::cuda_library().unwrap();
+        let cu_pointer_get_attribute: unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            std::ffi::c_int,
+            u64,
+        ) -> std::ffi::c_int = unsafe { *cuda_lib.get(b"cuPointerGetAttribute\0").unwrap() };
+        let cu_graph_memcpy_node_get_params: unsafe extern "C" fn(
+            super::driver::Handle,
+            *mut super::driver::CopyParams,
+        ) -> std::ffi::c_int =
+            unsafe { *cuda_lib.get(b"cuGraphMemcpyNodeGetParams\0").unwrap() };
+
+        enum StageMode {
+            RegisteredHost,
+            Vmm(super::AllocationProperties, usize, &'static str),
+            UnifiedDevicemapFallback,
+        }
+
+        let mut cases = vec![(false, StageMode::RegisteredHost)];
+        match unsafe { super::host::host_vmm_properties(&loader, device).unwrap() } {
+            Some((properties, granularity)) => {
+                let is_host_numa = properties.location.kind == 3;
+                let label = if is_host_numa {
+                    "vmm_host_numa"
+                } else {
+                    "vmm_host"
+                };
+                cases.push((true, StageMode::Vmm(properties, granularity, label)));
+                if is_host_numa {
+                    let generic_host_props = super::AllocationProperties {
+                        kind: 1,
+                        handles: 0,
+                        location: super::Location { kind: 2, device: 0 },
+                        windows: null_mut(),
+                        flags: [0; 8],
+                    };
+                    let mut generic_gran = 0usize;
+                    if unsafe {
+                        (loader.granularity)(&mut generic_gran, &generic_host_props, 0) == 0
+                            && generic_gran.is_power_of_two()
+                    } {
+                        cases.push((
+                            true,
+                            StageMode::Vmm(generic_host_props, generic_gran, "vmm_host"),
+                        ));
+                    }
+                }
+            }
+            None => cases.push((true, StageMode::UnifiedDevicemapFallback)),
+        }
+
+        for (case_idx, (host_vmm, mode)) in cases.into_iter().enumerate() {
+            let mut graph = null_mut();
+            let mut wait_node = null_mut();
+            let mut copy_node = null_mut();
+            let mut exec = null_mut();
+            let mut vmm_stage: Option<(u64, usize)> = None;
+            let (stage_buf_addr, src_addr, mode_desc) = match mode {
+                StageMode::Vmm(properties, granularity, label) => {
+                    let vmm_bytes = STAGE_BYTES.div_ceil(granularity) * granularity;
+                    let mut vmm_va = 0u64;
+                    let mut physical = 0u64;
+                    let access = [
+                        super::driver::Access {
+                            location: super::Location {
+                                kind: properties.location.kind,
+                                device: properties.location.device,
+                            },
+                            flags: 3,
+                        },
+                        super::driver::Access {
+                            location: super::Location { kind: 1, device },
+                            flags: 3,
+                        },
+                    ];
+                    unsafe {
+                        loader
+                            .check(
+                                "cuMemAddressReserve(host)",
+                                (loader.reserve)(&mut vmm_va, vmm_bytes, granularity, 0, 0),
+                            )
+                            .unwrap();
+                        let create_status =
+                            (loader.physical_create)(&mut physical, vmm_bytes, &properties, 0);
+                        if create_status != 0 {
+                            let _ = (loader.release_address)(vmm_va, vmm_bytes);
+                            loader.check("cuMemCreate(host)", create_status).unwrap();
+                        }
+                        let map_status = (loader.map)(vmm_va, vmm_bytes, 0, physical, 0);
+                        let rel_status = (loader.physical_release)(physical);
+                        if map_status != 0 || rel_status != 0 {
+                            if map_status == 0 {
+                                let _ = (loader.unmap)(vmm_va, vmm_bytes);
+                            }
+                            let _ = (loader.release_address)(vmm_va, vmm_bytes);
+                            loader.check("cuMemMap(host)", map_status).unwrap();
+                            loader.check("cuMemRelease(host)", rel_status).unwrap();
+                        }
+                        let access_status =
+                            (loader.access)(vmm_va, vmm_bytes, access.as_ptr(), access.len());
+                        if access_status != 0 {
+                            let _ = (loader.unmap)(vmm_va, vmm_bytes);
+                            let _ = (loader.release_address)(vmm_va, vmm_bytes);
+                            loader.check("cuMemSetAccess(host)", access_status).unwrap();
+                        }
+                        std::ptr::write_bytes(vmm_va as *mut u8, 0xCC, STAGE_BYTES);
+                    }
+                    vmm_stage = Some((vmm_va, vmm_bytes));
+                    (
+                        vmm_va,
+                        vmm_va,
+                        format!(
+                            "{label}(kind={}, device={}, granularity={granularity})",
+                            properties.location.kind, properties.location.device
+                        ),
+                    )
+                }
+                StageMode::UnifiedDevicemapFallback => (
+                    stage_gpu,
+                    stage_gpu,
+                    "cuMemHostAlloc_devicemap_fallback".to_string(),
+                ),
+                StageMode::RegisteredHost => (
+                    stage_gpu,
+                    stage_host as usize as u64,
+                    "cuMemHostAlloc_devicemap".to_string(),
+                ),
+            };
+            let params = build_copy_params(
+                Memory::MappedHost,
+                src_addr,
+                Memory::Device,
+                dev_dst,
+                STAGE_BYTES,
+                host_vmm,
+            )
+            .unwrap();
+            unsafe {
+                // Verify live pointer memory type matches heliopause export (`CU_MEMORYTYPE_HOST`).
+                let mut ptr_mem_type: std::ffi::c_int = 0;
+                loader
+                    .check(
+                        "cuPointerGetAttribute(MEMORY_TYPE)",
+                        cu_pointer_get_attribute(
+                            (&mut ptr_mem_type as *mut std::ffi::c_int).cast(),
+                            2,
+                            src_addr,
+                        ),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    ptr_mem_type, 1,
+                    "expected CU_MEMORYTYPE_HOST (1) for {mode_desc}, got {ptr_mem_type}"
+                );
+                loader
+                    .check("cuMemsetD8_v2", (loader.zero)(dev_dst, 0xEE, STAGE_BYTES))
+                    .unwrap();
+                loader
+                    .check("cuGraphCreate", (loader.graph_create)(&mut graph, 0))
+                    .unwrap();
+                loader
+                    .check(
+                        "cuGraphAddEventWaitNode",
+                        (loader.graph_event_wait)(&mut wait_node, graph, null(), 0, ready_event),
+                    )
+                    .unwrap();
+                loader
+                    .check(
+                        "cuGraphAddMemcpyNode",
+                        (loader.graph_copy)(&mut copy_node, graph, &wait_node, 1, &params, context),
+                    )
+                    .unwrap();
+                // Read back the recorded memcpy node params and verify agreement with heliopause's
+                // `resolve_copy_node` contract for both `HOST` and `UNIFIED` mapped-host sources.
+                let mut recorded: super::driver::CopyParams = std::mem::zeroed();
+                loader
+                    .check(
+                        "cuGraphMemcpyNodeGetParams",
+                        cu_graph_memcpy_node_get_params(copy_node, &mut recorded),
+                    )
+                    .unwrap();
+                if host_vmm {
+                    assert_eq!(recorded.source.memory_type, 4);
+                    assert_eq!(recorded.source.device, src_addr);
+                } else {
+                    assert_eq!(recorded.source.memory_type, 1);
+                    assert_eq!(recorded.source.host as usize as u64, src_addr);
+                }
+                assert_eq!(recorded.destination.memory_type, 2);
+                assert_eq!(recorded.destination.device, dev_dst);
+                assert_eq!((recorded.width, recorded.height, recorded.depth), (STAGE_BYTES, 1, 1));
+                eprintln!(
+                    "[host_embed gpu round-trip case {case_idx}] host_vmm={host_vmm} branch={mode_desc} ptr_mem_type={ptr_mem_type} recorded_src_mem_type={} recorded_dst_mem_type={}",
+                    recorded.source.memory_type, recorded.destination.memory_type
+                );
+                loader
+                    .check(
+                        "cuGraphInstantiateWithFlags",
+                        (loader.graph_instantiate)(&mut exec, graph, 0),
+                    )
+                    .unwrap();
+            }
+
+            let graph_desc = GraphDescriptor {
+                name: format!("gpu-host-embed-{case_idx}-vmm-{host_vmm}"),
+                kind: GraphKind::Prefill,
+                sampling_mode: SamplingMode::General,
+                handle: exec as usize,
+                batch_capacity: 1,
+                token_capacity: STAGE_ROWS,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![
+                    InputBinding {
+                        buffer_name: "token_ids".into(),
+                        host_offset: 0,
+                        nbytes: STAGE_ROWS * 8,
+                    },
+                    InputBinding {
+                        buffer_name: "query_lengths".into(),
+                        host_offset: STAGE_ROWS * 8,
+                        nbytes: 4,
+                    },
+                ],
+                tuned_bindings: vec![],
+                output_bindings: vec![],
+            };
+            let manifest = ExecutionManifest {
+                abi_version: ABI_VERSION,
+                completion_token_capacity: 1,
+                context: context as usize,
+                device,
+                max_active: 1,
+                input_frame_bytes: STAGE_ROWS * 8 + 4,
+                async_transfer_channels: 0,
+                queued_upload_module: None,
+                buffers: vec![
+                    BufferDescriptor {
+                        name: TABLE_BUFFER.into(),
+                        address: table_gpu as usize,
+                        nbytes: TABLE_BYTES,
+                        dtype: Dtype::Bfloat16,
+                        shape: vec![VOCAB, HIDDEN],
+                        strides: vec![HIDDEN, 1],
+                    },
+                    BufferDescriptor {
+                        name: STAGE_BUFFER.into(),
+                        address: stage_buf_addr as usize,
+                        nbytes: STAGE_BYTES,
+                        dtype: Dtype::Bfloat16,
+                        shape: vec![STAGE_ROWS, HIDDEN],
+                        strides: vec![HIDDEN, 1],
+                    },
+                    BufferDescriptor {
+                        name: "token_ids".into(),
+                        address: 0x1000,
+                        nbytes: STAGE_ROWS * 8,
+                        dtype: Dtype::Int64,
+                        shape: vec![STAGE_ROWS],
+                        strides: vec![1],
+                    },
+                    BufferDescriptor {
+                        name: "query_lengths".into(),
+                        address: 0x2000,
+                        nbytes: 4,
+                        dtype: Dtype::Int32,
+                        shape: vec![1],
+                        strides: vec![1],
+                    },
+                ],
+                graphs: vec![graph_desc],
+                tuning_graphs: vec![],
+                persistent_workers: vec![],
+                peer_copy_graphs: vec![],
+                cache: None,
+                collectives: None,
+                engram: None,
+                host_embed: None,
+                async_transfers: None,
+                offload: None,
+            };
+            let binding = Binding {
+                rank: 0,
+                world: 1,
+                ready_event: ready_event as usize,
+                layouts: vec![GraphLayout::Full { rows: STAGE_ROWS }],
+            };
+            let mut transfers = Transfers::new(binding, &manifest).unwrap();
+            let input_stream = Stream::open(context as usize, device).unwrap();
+            let inputs_ready = input_stream.event().unwrap();
+            input_stream.record(&inputs_ready).unwrap();
+
+            // Active tokens: 5 rows (including negative clamp -> 0 and OOB clamp -> VOCAB-1);
+            // rows 5..8 inactive -> must arrive zeroed on GPU.
+            let tokens: [i64; STAGE_ROWS] = [3, -2, 999, 12, 7, 1, 2, 3];
+            let tok_bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+            let ql_bytes = 5i32.to_le_bytes();
+            let uploads = [
+                Upload {
+                    buffer: "token_ids",
+                    offset: 0,
+                    bytes: &tok_bytes,
+                },
+                Upload {
+                    buffer: "query_lengths",
+                    offset: 0,
+                    bytes: &ql_bytes,
+                },
+            ];
+            transfers.validate(1, 0).unwrap();
+            transfers.enqueue(1, 0, &uploads, &inputs_ready).unwrap();
+
+            let mut downloaded = vec![0u8; STAGE_BYTES];
+            unsafe {
+                loader
+                    .check("cuGraphLaunch", (loader.graph_launch)(exec, model_stream))
+                    .unwrap();
+                loader
+                    .check("cuStreamSynchronize", (loader.stream_sync)(model_stream))
+                    .unwrap();
+                loader
+                    .check(
+                        "cuMemcpyDtoH_v2",
+                        (loader.download)(downloaded.as_mut_ptr().cast(), dev_dst, STAGE_BYTES),
+                    )
+                    .unwrap();
+            }
+            transfers.finish(1, 0).unwrap();
+            transfers.drain().unwrap();
+            drop(transfers);
+            drop(inputs_ready);
+            drop(input_stream);
+            if let Some((vmm_va, vmm_bytes)) = vmm_stage {
+                unsafe {
+                    let _ = (loader.unmap)(vmm_va, vmm_bytes);
+                    let _ = (loader.release_address)(vmm_va, vmm_bytes);
+                }
+            }
+
+            let table_slice =
+                unsafe { std::slice::from_raw_parts(table_host as *const u8, TABLE_BYTES) };
+            let expected_rows: [Option<usize>; STAGE_ROWS] = [
+                Some(3),
+                Some(0),
+                Some(VOCAB - 1),
+                Some(12),
+                Some(7),
+                None,
+                None,
+                None,
+            ];
+            for (slot, expected_row) in expected_rows.iter().enumerate() {
+                let actual = &downloaded[slot * ROW_BYTES..(slot + 1) * ROW_BYTES];
+                match expected_row {
+                    Some(r) => {
+                        let want = &table_slice[*r * ROW_BYTES..(*r + 1) * ROW_BYTES];
+                        assert_eq!(
+                            actual, want,
+                            "GPU copy mismatch (host_vmm={host_vmm}, branch={mode_desc}, slot={slot}, row={r})"
+                        );
+                    }
+                    None => {
+                        assert!(
+                            actual.iter().all(|&b| b == 0),
+                            "inactive GPU row must be zeroed (host_vmm={host_vmm}, branch={mode_desc}, slot={slot})"
+                        );
+                    }
+                }
+            }
+
+            unsafe {
+                let _ = (loader.executable_destroy)(exec);
+                let _ = (loader.graph_destroy)(graph);
+            }
+        }
+
+        let _ = READY_EVENT;
+        unsafe {
+            let _ = (loader.stream_destroy)(model_stream);
+            let _ = (loader.event_destroy)(ready_event);
+            let _ = (loader.free)(dev_dst);
+            let _ = (loader.host_free)(stage_host);
+            let _ = (loader.host_free)(table_host);
+            loader
+                .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
+                .unwrap();
+        }
+    }
+}
 
 #[cfg(test)]
 mod peer_usage_tests {

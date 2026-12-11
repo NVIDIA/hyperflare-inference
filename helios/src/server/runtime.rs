@@ -6985,6 +6985,7 @@ mod tests {
 
         let empty_manifest = |device: i32, engram: Option<Binding>| ExecutionManifest {
             engram,
+            host_embed: None,
             collectives: None,
             async_transfers: None,
             cache: None,

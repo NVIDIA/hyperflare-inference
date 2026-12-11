@@ -13,6 +13,29 @@ use crate::{
     },
 };
 
+fn reject_non_serving_host_embed_graphs(
+    manifest: &ExecutionManifest,
+    copy_bytes_for: impl Fn(&str) -> usize,
+) -> Result<()> {
+    for tuning in &manifest.tuning_graphs {
+        if copy_bytes_for(&tuning.name) > 0 {
+            return Err(invalid(format!(
+                "tuning graph {} cannot wait on host_embed_ready or copy from host_embed_stage",
+                tuning.name
+            )));
+        }
+    }
+    for worker in &manifest.persistent_workers {
+        if copy_bytes_for(&worker.graph) > 0 {
+            return Err(invalid(format!(
+                "persistent worker graph {} cannot wait on host_embed_ready or copy from host_embed_stage",
+                worker.graph
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl NativeResources {
     pub fn execution_manifest(&self) -> Result<ExecutionManifest> {
         let execution = self
@@ -223,6 +246,7 @@ impl NativeResources {
             collectives: None,
             async_transfers,
             engram: None,
+            host_embed: None,
             cache: self.cache.clone(),
             offload: None,
             abi_version: execution.abi_version,
@@ -241,5 +265,166 @@ impl NativeResources {
         };
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    /// Resolve per-rank CPU-staged host embedding delivery when the loaded core declares
+    /// `host_embed_table` + `host_embed_stage` + `host_embed_ready`. Returns `Ok(None)` for
+    /// cores without host-embedding staging.
+    pub fn host_embed_copy_bytes_for(&self, graph_name: &str) -> Option<usize> {
+        self.names
+            .iter()
+            .position(|name| name == graph_name)
+            .and_then(|index| self.host_embed_copy_bytes.get(index).copied())
+    }
+
+    pub fn host_embed_binding(
+        &self,
+        rank: usize,
+        world: usize,
+        manifest: &ExecutionManifest,
+        peer_ranks: Option<&[Self]>,
+    ) -> Result<Option<crate::host_embed::Binding>> {
+        let has_stage = manifest
+            .buffers
+            .iter()
+            .any(|b| b.name == crate::host_embed::STAGE_BUFFER);
+        let has_table = manifest
+            .buffers
+            .iter()
+            .any(|b| b.name == crate::host_embed::TABLE_BUFFER);
+        let has_consumed = manifest
+            .buffers
+            .iter()
+            .any(|b| b.name == crate::host_embed::CONSUMED_BUFFER);
+        let has_event = self.events.contains_key(crate::host_embed::READY_EVENT);
+        let has_copies = self.host_embed_copy_bytes.iter().any(|&bytes| bytes > 0);
+        if !has_stage && !has_table && !has_consumed && !has_event && !has_copies {
+            return Ok(None);
+        }
+        reject_non_serving_host_embed_graphs(manifest, |name| {
+            self.host_embed_copy_bytes_for(name).unwrap_or(0)
+        })?;
+        if world > 1 && peer_ranks.is_none() {
+            return Err(invalid(
+                "host_embed requires all tensor-parallel ranks to be local (multi-host cluster host_embed is unsupported)",
+            ));
+        }
+        let table = manifest.buffer(crate::host_embed::TABLE_BUFFER)?;
+        let stage = manifest.buffer(crate::host_embed::STAGE_BUFFER)?;
+        let ready_event = self
+            .events
+            .get(crate::host_embed::READY_EVENT)
+            .map(|event| *event as usize)
+            .ok_or_else(|| invalid("host_embed_ready event is missing"))?;
+        if table.shape.len() != 2 || stage.shape.len() != 2 {
+            return Err(invalid(
+                "host_embed_table and host_embed_stage must be 2D contiguous tensors",
+            ));
+        }
+        let row_bytes = table.shape[1]
+            .checked_mul(table.dtype.size())
+            .ok_or_else(|| invalid("host_embed row byte width overflow"))?;
+        let max_stage_rows = stage.shape[0];
+        let mut layouts = Vec::with_capacity(manifest.graphs.len());
+        let mut peer_buf = Vec::new();
+        for graph in &manifest.graphs {
+            let copy_bytes = self
+                .host_embed_copy_bytes_for(&graph.name)
+                .ok_or_else(|| invalid("execution references an unknown graph"))?;
+            let peer_slice = peer_ranks.map(|peers| {
+                peer_buf.clear();
+                peer_buf.extend(
+                    peers
+                        .iter()
+                        .map(|p| p.host_embed_copy_bytes_for(&graph.name).unwrap_or(0)),
+                );
+                peer_buf.as_slice()
+            });
+            layouts.push(crate::host_embed::resolve_graph_layout_with_peers(
+                copy_bytes,
+                row_bytes,
+                max_stage_rows,
+                graph.packed_tokens(),
+                rank,
+                world,
+                peer_slice,
+            )?);
+        }
+        if layouts.iter().all(|layout| !layout.is_active()) {
+            return Ok(None);
+        }
+        Ok(Some(crate::host_embed::Binding {
+            rank,
+            world,
+            ready_event,
+            layouts,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::ABI_VERSION;
+
+    fn minimal_manifest() -> ExecutionManifest {
+        ExecutionManifest {
+            abi_version: ABI_VERSION,
+            completion_token_capacity: 1,
+            context: 1,
+            device: 0,
+            max_active: 1,
+            input_frame_bytes: 16,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            buffers: vec![],
+            graphs: vec![],
+            tuning_graphs: vec![TuningGraphDescriptor {
+                name: "tune_gemm".into(),
+                handle: 1,
+                outputs: vec![],
+                status_buffer: "tune_status".into(),
+            }],
+            persistent_workers: vec![PersistentWorkerDescriptor {
+                worker_sm_count: 1,
+                graph: "worker_loop".into(),
+                handle: 2,
+                stop_flag_allocation: "stop".into(),
+                stop_flag_offset: 0,
+                stop_flag_address: 0x1000,
+                metrics_allocation: None,
+                metrics_offset: 0,
+                metrics_address: 0,
+                metrics_count: 0,
+                control: None,
+            }],
+            peer_copy_graphs: vec![],
+            cache: None,
+            collectives: None,
+            engram: None,
+            host_embed: None,
+            async_transfers: None,
+            offload: None,
+        }
+    }
+
+    #[test]
+    fn non_serving_tuning_and_persistent_worker_graphs_reject_host_embed_copies() {
+        let manifest = minimal_manifest();
+        assert!(reject_non_serving_host_embed_graphs(&manifest, |_| 0).is_ok());
+
+        let err = reject_non_serving_host_embed_graphs(&manifest, |name| {
+            usize::from(name == "tune_gemm") * 64
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("tuning graph tune_gemm"), "{err}");
+
+        let err = reject_non_serving_host_embed_graphs(&manifest, |name| {
+            usize::from(name == "worker_loop") * 64
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("persistent worker graph worker_loop"), "{err}");
     }
 }

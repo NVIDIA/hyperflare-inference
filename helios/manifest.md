@@ -390,6 +390,41 @@ time). Heliopause's `ExecutionCompletion` exposes `gpu_ns`, `wall_ns`, and
 and shutdown wait for confirmed drain, retaining owners until process exit if
 drain is unconfirmed.
 
+`ExecutionManifest` also carries an optional `host_embed` runtime field. The
+buffer and event names `host_embed_table`, `host_embed_stage`,
+`host_embed_consumed`, and `host_embed_ready` are reserved runtime names:
+declaring any one in a native core triggers strict host-embedding validation
+during serving setup (`NativeResources::host_embed_binding`).
+
+- `host_embed`: present when the rank consumes CPU-staged host token embeddings
+  (`host_embed_table`, `host_embed_stage`, and the external `host_embed_ready`
+  event); requires valid rank/world geometry, a nonzero `ready_event` handle,
+  `layouts.len() == graphs.len()`, matching 2-D contiguous
+  `bfloat16`/`float16`/`float32` table and staging buffer geometry sized to
+  `GraphDescriptor::packed_tokens()`, directed graph DAG dependency ordering on
+  the native core-load path (`prepare_graphs`) so every `Node::Copy` reading
+  `host_embed_stage` is reachable from a `Node::EventWait("host_embed_ready")`
+  node (in-process Python manifests built outside core export bypass
+  `prepare_graphs`), and explicit active-token count
+  inputs on every active graph (`query_lengths` or `speculative_prefix_limits`,
+  or `live_rows` exclusively for width-1 graphs with `token_capacity == 1`,
+  `prefill_capacity == 0`, and `packed_tokens() == batch_capacity`). Non-serving
+  `tuning_graphs` and `persistent_workers` cannot wait on `host_embed_ready` or
+  copy from `host_embed_stage`. Multi-rank `host_embed` is currently supported
+  only on single-host `ThreadedExecutor` (multi-host clusters and multi-process
+  `TensorParallelExecutor` fail closed at load/coordinator init).
+- Optional `host_embed_consumed` (`int64[1]` `MappedHost`): when declared, the
+  captured graph release-writes the submission sequence after H2D staging copy
+  completion so the next pipelined CPU gather waits for `consumed >= prev_seq`
+  before reusing `host_embed_stage`; when absent, `Transfers` falls back to a
+  wrapping nonzero 32-bit `cuStreamWriteValue32_v2` release word gated on
+  `inputs_ready`.
+- `AsymShardedHalfPair`: for asymmetric TP row splits of `half = packed_tokens / 2`,
+  each rank owns `[shard_offset .. shard_offset + shard_rows)` in Half A and
+  `[half + shard_offset .. half + shard_offset + shard_rows)` in Half B; across
+  ranks `0..world-1`, shard intervals must tile `[0, half)` contiguously without
+  gaps or overlaps.
+
 ## Native runtime core
 
 Payload cores (`__metadata__.format = "flare-payload"`) and legacy
@@ -441,5 +476,10 @@ protoc --proto_path=helios/proto --python_out=ignition/preparation helios/proto/
 ```
 
 Supported CUDA graph nodes are kernels, empty nodes, memset operations, named
-external event waits, and contiguous device-to-device copies; other node types
-and device-updatable kernels reject export.
+external event waits, and contiguous 1-D copies (`height == depth == 1`,
+`y == z == lod == 0`, matching `CU_MEMORYTYPE_DEVICE` / peer device copies, and
+`MappedHost`-to-`Device` host-to-device copies encoded as `CU_MEMORYTYPE_HOST`
+or `CU_MEMORYTYPE_UNIFIED` under `host_vmm`); copies targeting `MappedHost`
+destinations, `MappedHost`-to-`Peer` copies, partial overlaps with
+`host_embed_stage`, other node types, and device-updatable kernels reject
+export and load validation.

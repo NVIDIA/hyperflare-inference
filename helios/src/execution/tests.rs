@@ -194,6 +194,7 @@ pub(super) fn manifest() -> ExecutionManifest {
     };
     ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![], persistent_workers: vec![],
         engram: None,
+        host_embed: None,
         collectives: None,
         async_transfers: None,
         cache: None,

@@ -547,6 +547,8 @@ impl PersistentWorkerDescriptor {
 #[derive(Clone, Debug)]
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
+    /// Present when this rank consumes CPU-staged host token embeddings (`host_embed_*`).
+    pub host_embed: Option<crate::host_embed::Binding>,
     /// Present when this rank's graphs launch collectives over a transport between hosts.
     pub collectives: Option<CollectiveHandle>,
     /// Present when this rank owns `AsyncTransfer` channels whose fatal faults invalidate
@@ -1061,6 +1063,9 @@ impl ExecutionManifest {
                 ExecutionError::Manifest,
                 "peer_copy_graphs length must match graphs when populated",
             ));
+        }
+        if let Some(binding) = &self.host_embed {
+            crate::host_embed::validate_manifest_binding(self, binding)?;
         }
         let mut names = HashSet::new();
         let mut host_spans = HashMap::<&str, (usize, usize)>::new();

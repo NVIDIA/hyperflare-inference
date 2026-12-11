@@ -241,7 +241,7 @@ pub(super) struct Function {
     pub attributes: Vec<[i32; 2]>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Reference {
     pub allocation: String,
     pub offset: usize,
@@ -391,6 +391,33 @@ impl Dependencies {
         self.indegree[edge.destination] += 1;
         self.successors[edge.source].push(edge.destination);
         Ok(())
+    }
+    /// Returns true iff every node in `targets` is reachable along directed dependency
+    /// edges from at least one node in `sources`.
+    pub fn all_reachable_from(&self, sources: &[usize], targets: &[usize]) -> bool {
+        if targets.is_empty() {
+            return true;
+        }
+        if sources.is_empty() {
+            return false;
+        }
+        let mut visited = vec![false; self.indegree.len()];
+        let mut stack = Vec::with_capacity(sources.len());
+        for &src in sources {
+            if src < visited.len() && !visited[src] {
+                visited[src] = true;
+                stack.push(src);
+            }
+        }
+        while let Some(node) = stack.pop() {
+            for &next in &self.successors[node] {
+                if !visited[next] {
+                    visited[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        targets.iter().all(|&dst| dst < visited.len() && visited[dst])
     }
     pub fn finish(mut self) -> Result<()> {
         let mut ready: Vec<_> = self
@@ -741,23 +768,16 @@ impl Core {
         }
         Ok(())
     }
-    pub fn validate_reference(&self, r: &Reference, size: usize) -> Result<()> {
-        if !self
-            .allocations
+    pub fn validate_reference(&self, r: &Reference, size: usize) -> Result<&Allocation> {
+        self.allocations
             .iter()
             .find(|a| a.name == r.allocation)
-            .is_some_and(|a| {
+            .filter(|a| {
                 r.offset
                     .checked_add(size)
                     .is_some_and(|end| end <= a.extent())
             })
-        {
-            return Err(invalid(format!(
-                "reference exceeds allocation {:?}",
-                r.allocation
-            )));
-        }
-        Ok(())
+            .ok_or_else(|| invalid(format!("reference exceeds allocation {:?}", r.allocation)))
     }
     pub fn validate_relocations(&self, size: usize, values: &[Relocation]) -> Result<()> {
         let mut fields: Vec<_> = values.iter().collect();
@@ -858,8 +878,14 @@ impl Core {
                 if *nbytes == 0 {
                     return Err(invalid("empty graph copy"));
                 }
-                self.validate_reference(source, *nbytes)?;
-                self.validate_reference(destination, *nbytes)?;
+                let src = self.validate_reference(source, *nbytes)?;
+                let dst = self.validate_reference(destination, *nbytes)?;
+                validate_copy_direction(
+                    matches!(src.memory, Memory::MappedHost),
+                    matches!(dst.memory, Memory::MappedHost),
+                    matches!(dst.memory, Memory::Peer),
+                )
+                .map_err(invalid)?;
             }
             Node::Empty => {}
             Node::EventWait { event } => {
@@ -870,6 +896,23 @@ impl Core {
         }
         Ok(())
     }
+}
+
+/// Single-sourced direction rule for captured CUDA graph `Node::Copy` across export,
+/// load validation, and replay: permits `Device -> Device`, `Device <-> Peer`, and
+/// `MappedHost -> Device`; rejects `MappedHost` destinations and `MappedHost -> Peer`.
+pub fn validate_copy_direction(
+    src_is_mapped_host: bool,
+    dst_is_mapped_host: bool,
+    dst_is_peer: bool,
+) -> std::result::Result<(), &'static str> {
+    if dst_is_mapped_host {
+        return Err("graph copy destination cannot be mapped host memory");
+    }
+    if src_is_mapped_host && dst_is_peer {
+        return Err("host-to-peer graph copy is unsupported");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1294,5 +1337,178 @@ mod tests {
         value.strided_initializers[0].fields[0].inner_destination_stride = 64;
         value.strided_initializers[0].fields[0].inner_count = 1;
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn copy_node_validation_allows_d2d_and_h2d_and_rejects_h2h_d2h_and_host_to_peer() {
+        let mut value = core();
+        value.allocations.push(Allocation {
+            name: "host_stage".into(),
+            nbytes: 4096,
+            alignment: 4096,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address: Some(0x0c00_0000_0000),
+            memory: Memory::MappedHost,
+            sizing: None,
+        });
+        value.allocations.push(Allocation {
+            name: "peer_buf".into(),
+            nbytes: 4096,
+            alignment: 256,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address: Some(0x0900_0000_0000),
+            memory: Memory::Peer,
+            sizing: None,
+        });
+
+        assert!(value
+            .validate_node(&Node::Copy {
+                source: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                destination: Reference {
+                    allocation: "state".into(),
+                    offset: 256,
+                },
+                nbytes: 256,
+            })
+            .is_ok());
+        assert!(value
+            .validate_node(&Node::Copy {
+                source: Reference {
+                    allocation: "host_stage".into(),
+                    offset: 0,
+                },
+                destination: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                nbytes: 1024,
+            })
+            .is_ok());
+        assert!(value
+            .validate_node(&Node::Copy {
+                source: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                destination: Reference {
+                    allocation: "peer_buf".into(),
+                    offset: 0,
+                },
+                nbytes: 256,
+            })
+            .is_ok());
+        assert!(value
+            .validate_node(&Node::Copy {
+                source: Reference {
+                    allocation: "host_stage".into(),
+                    offset: 0,
+                },
+                destination: Reference {
+                    allocation: "host_stage".into(),
+                    offset: 256,
+                },
+                nbytes: 256,
+            })
+            .is_err());
+        assert!(value
+            .validate_node(&Node::Copy {
+                source: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                destination: Reference {
+                    allocation: "host_stage".into(),
+                    offset: 0,
+                },
+                nbytes: 256,
+            })
+            .is_err());
+        assert!(value
+            .validate_node(&Node::Copy {
+                source: Reference {
+                    allocation: "host_stage".into(),
+                    offset: 0,
+                },
+                destination: Reference {
+                    allocation: "peer_buf".into(),
+                    offset: 0,
+                },
+                nbytes: 256,
+            })
+            .is_err());
+
+        // Exhaustive 9-case check over all (Memory, Memory) pairs.
+        let memories = [Memory::Device, Memory::Peer, Memory::MappedHost];
+        for src in memories {
+            for dst in memories {
+                let expected = matches!(
+                    (src, dst),
+                    (Memory::Device, Memory::Device)
+                        | (Memory::Device, Memory::Peer)
+                        | (Memory::Peer, Memory::Device)
+                        | (Memory::Peer, Memory::Peer)
+                        | (Memory::MappedHost, Memory::Device)
+                );
+                assert_eq!(
+                    validate_copy_direction(
+                        matches!(src, Memory::MappedHost),
+                        matches!(dst, Memory::MappedHost),
+                        matches!(dst, Memory::Peer),
+                    )
+                    .is_ok(),
+                    expected,
+                    "copy direction mismatch for {src:?} -> {dst:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dependencies_all_reachable_from_enforces_event_wait_before_copy() {
+        let edge = |source, destination| Edge {
+            source,
+            destination,
+            data: [0; 8],
+        };
+
+        // Direct edge Wait(0) -> Copy(1).
+        let mut deps = Dependencies::new(2);
+        deps.add(&edge(0, 1)).unwrap();
+        assert!(deps.all_reachable_from(&[0], &[1]));
+        deps.finish().unwrap();
+
+        // Transitive chain Wait(0) -> Empty(1) -> CopyA(2) & CopyB(3).
+        let mut deps = Dependencies::new(4);
+        deps.add(&edge(0, 1)).unwrap();
+        deps.add(&edge(1, 2)).unwrap();
+        deps.add(&edge(1, 3)).unwrap();
+        assert!(deps.all_reachable_from(&[0], &[2, 3]));
+        deps.finish().unwrap();
+
+        // Missing edge: Wait(0) and Copy(1) are independent -> rejected.
+        let deps = Dependencies::new(2);
+        assert!(!deps.all_reachable_from(&[0], &[1]));
+        deps.finish().unwrap();
+
+        // Reversed edge: Copy(1) -> Wait(0) -> rejected.
+        let mut deps = Dependencies::new(2);
+        deps.add(&edge(1, 0)).unwrap();
+        assert!(!deps.all_reachable_from(&[0], &[1]));
+        deps.finish().unwrap();
+
+        // Partial reachability: CopyA(1) depends on Wait(0), CopyB(2) does not -> rejected.
+        let mut deps = Dependencies::new(3);
+        deps.add(&edge(0, 1)).unwrap();
+        assert!(!deps.all_reachable_from(&[0], &[1, 2]));
+        deps.finish().unwrap();
     }
 }

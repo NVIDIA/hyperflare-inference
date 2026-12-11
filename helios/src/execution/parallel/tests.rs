@@ -742,6 +742,34 @@ fn socket_parallel_execution_rejects_peer_output_readbacks() {
 }
 
 #[test]
+fn socket_parallel_execution_rejects_host_embed() {
+    let mut manifest = crate::execution::tests::manifest();
+    manifest.host_embed = Some(crate::host_embed::Binding {
+        rank: 0,
+        world: 2,
+        ready_event: 42,
+        layouts: vec![crate::host_embed::GraphLayout::None; manifest.graphs.len()],
+    });
+    let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+    let root_err = unsafe { TensorParallelExecutor::new(manifest.clone(), vec![root_stream]) }
+        .err()
+        .expect("TensorParallelExecutor::new must reject host_embed");
+    assert!(
+        root_err.to_string().contains("host_embed"),
+        "unexpected error: {root_err}"
+    );
+    let shutdown = unsafe { serve_rank(manifest, peer_stream, 1, 2) };
+    assert!(shutdown.drained);
+    let peer_err = shutdown
+        .error
+        .expect("serve_rank must reject host_embed");
+    assert!(
+        peer_err.to_string().contains("host_embed"),
+        "unexpected error: {peer_err}"
+    );
+}
+
+#[test]
 fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
     let mut manifest = super::super::tests::with_logprobs(crate::execution::MAX_LOGPROB_TOKEN_IDS);
     let large_len = (64 << 20) + 4096;

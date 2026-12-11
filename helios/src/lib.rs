@@ -16,6 +16,7 @@ pub mod error;
 pub mod execution;
 #[cfg(feature = "grammar")]
 pub mod grammar;
+pub mod host_embed;
 pub mod model;
 pub mod nvml;
 pub mod offload;

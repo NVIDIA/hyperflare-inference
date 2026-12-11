@@ -135,6 +135,7 @@ jobs:
             execution::transport::confidence_tests::mapped_and_device_confidence_survive_repeated_graph_replay \
             runtime_core::cache_memory::tests::cuda_aliases_preserve_rows_while_unowned_pages_are_rewritten \
             runtime_core::cache_memory::tests::cuda_sentinel_row_with_exact_granule_stride_maps_without_tail \
+            runtime_core::copy_params_tests::mapped_host_to_device_graph_copy_and_host_embed_transfers_round_trip_on_gpu \
             runtime_core::memory::tests::cuda_memory_limits_account_for_context_and_allocations
       - name: Run Python 1-GPU CUDA tests
         env:

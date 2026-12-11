@@ -329,6 +329,7 @@ mod tests {
             persistent_workers: vec![],
             cache: None,
             engram: None,
+            host_embed: None,
             offload: None,
             collectives: None,
             async_transfers: None,

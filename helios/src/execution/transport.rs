@@ -598,6 +598,7 @@ struct Resources {
     frames: [Frame; 2],
     output_readback: Option<PinnedHost>,
     engram: Option<crate::engram::Transfers>,
+    host_embed: Option<crate::host_embed::Transfers>,
     input_copies: InputCopyBatches,
     queued_copy: Option<crate::queued_copy::QueuedCopy>,
     park_mode: ParkMode,
@@ -814,6 +815,11 @@ impl GraphExecutor {
             .clone()
             .map(|binding| crate::engram::Transfers::new(binding, &manifest, queued_sm_uploads))
             .transpose()?;
+        let host_embed = manifest
+            .host_embed
+            .clone()
+            .map(|binding| crate::host_embed::Transfers::new(binding, &manifest))
+            .transpose()?;
         Ok(Self {
             manifest,
             output_readbacks,
@@ -824,6 +830,7 @@ impl GraphExecutor {
                 frames,
                 output_readback,
                 engram,
+                host_embed,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 queued_copy,
                 park_mode,
@@ -1260,6 +1267,13 @@ impl GraphExecutor {
         if !self.can_submit(must_be_empty) {
             return Ok(None);
         }
+        if let Some(host_embed) = self
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.host_embed.as_ref())
+        {
+            host_embed.validate(fence.0, graph)?;
+        }
         let kind = self.manifest.graphs[graph].kind;
         if crate::engram::consumes(kind) {
             if let Some(engram) = self.resources.as_ref().and_then(|resources| resources.engram.as_ref()) {
@@ -1356,6 +1370,9 @@ impl GraphExecutor {
                 "submission sequence exhausted",
             ));
         }
+        if let Some(host_embed) = &resources.host_embed {
+            host_embed.validate(self.next_sequence, graph_index)?;
+        }
         if crate::engram::consumes(graph.kind) {
             if let Some(engram) = &resources.engram {
                 engram.validate(self.next_sequence, graph.packed_tokens(), uploads)?;
@@ -1416,6 +1433,9 @@ impl GraphExecutor {
                 })?;
             }
             resources.model.record(&frame.started)?;
+            if let Some(host_embed) = &mut resources.host_embed {
+                host_embed.enqueue(fence.0, graph_index, uploads, &frame.started)?;
+            }
             if crate::engram::consumes(graph.kind) {
                 if let Some(engram) = &resources.engram {
                     engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
@@ -1597,6 +1617,12 @@ impl GraphExecutor {
         };
         let frame = &mut resources.frames[frame_idx];
         let pending = frame.pending.take().unwrap();
+        if let Some(host_embed) = &mut resources.host_embed {
+            if let Err(error) = host_embed.finish(pending.fence.0, pending.graph_index) {
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+        }
         if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
             if let Some(engram) = &resources.engram {
                 if let Err(error) = engram.finish(pending.fence.0) {
@@ -1775,6 +1801,9 @@ impl GraphExecutor {
         if let Some(engram) = &resources.engram {
             engram.drain().map_err(Error::drain)?;
         }
+        if let Some(host_embed) = &resources.host_embed {
+            host_embed.drain().map_err(Error::drain)?;
+        }
         Ok(())
     }
 
@@ -1880,12 +1909,20 @@ impl GraphExecutor {
         if let Some(engram) = &resources.engram {
             engram.cancel();
         }
+        if let Some(host_embed) = &resources.host_embed {
+            host_embed.cancel();
+        }
         let compute = resources.model.synchronize().map_err(Error::drain);
         let copy = resources.copy.synchronize().map_err(Error::drain);
         let engram = resources
             .engram
             .as_ref()
             .map_or(Ok(()), |e| e.drain())
+            .map_err(Error::drain);
+        let host_embed = resources
+            .host_embed
+            .as_ref()
+            .map_or(Ok(()), |h| h.drain())
             .map_err(Error::drain);
         let worker = self
             .manifest
@@ -1894,11 +1931,13 @@ impl GraphExecutor {
             .and_then(|worker| worker.control.as_ref())
             .map_or(Ok(()), |control| control.stop())
             .map_err(Error::drain);
-        let drained = compute.is_ok() && copy.is_ok() && engram.is_ok() && worker.is_ok();
+        let drained =
+            compute.is_ok() && copy.is_ok() && engram.is_ok() && host_embed.is_ok() && worker.is_ok();
         let error = compute
             .err()
             .or(copy.err())
             .or(engram.err())
+            .or(host_embed.err())
             .or(worker.err())
             .or(self.poison.take());
         if drained {
@@ -2947,6 +2986,7 @@ mod confidence_tests {
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
+            host_embed: None,
             offload: None,
             collectives: None,
             async_transfers: None,

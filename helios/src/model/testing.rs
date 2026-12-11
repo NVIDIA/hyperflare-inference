@@ -440,6 +440,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         collectives: None,
         async_transfers: None,
         engram: None,
+        host_embed: None,
         offload: None,
     }
 }

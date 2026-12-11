@@ -513,3 +513,41 @@ def test_prepared_model_rejects_packed_prefill_exceeding_prefill_chunk_size():
             memory_report={},
             session=None,
         )
+
+
+def test_host_embed_is_forwarded_in_manifest_and_omitted_from_export_manifest(monkeypatch):
+    host_embed = {
+        "rank": 0,
+        "world": 1,
+        "ready_event": 0x1234,
+        "layouts": [
+            {"kind": "full", "rows": 1},
+            {"kind": "full", "rows": 16},
+        ],
+    }
+    execution = _execution(host_embed=host_embed)
+    spans = [(4096, 4), (8192, 8), (12288, 2048), (16384, 128), (20480, 1)]
+    monkeypatch.setattr(
+        execution,
+        "_validate_resources",
+        lambda *, export_graphs=False: (9, [11, 12], spans),
+    )
+
+    manifest = execution.manifest()
+    assert manifest["host_embed"] == host_embed
+    assert manifest["host_embed"] is not execution.host_embed
+
+    all_variants = execution.manifest(all_variants=True)
+    assert all_variants["host_embed"] == host_embed
+
+    exported = execution.export_manifest()
+    assert "host_embed" not in exported
+
+    plain = _execution()
+    monkeypatch.setattr(
+        plain,
+        "_validate_resources",
+        lambda *, export_graphs=False: (9, [11, 12], spans),
+    )
+    assert "host_embed" not in plain.manifest()
+    assert "host_embed" not in plain.export_manifest()

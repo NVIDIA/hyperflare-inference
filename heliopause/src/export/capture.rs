@@ -91,7 +91,7 @@ impl Cuda {
     fn synchronize(&self) -> ExportResult<()> {
         cu!(self, "cuCtxSynchronize", ())
     }
-    fn is_device(&self, address: u64) -> ExportResult<bool> {
+    fn memory_type(&self, address: u64) -> ExportResult<i32> {
         let mut memory = 0i32;
         cu!(
             self,
@@ -101,7 +101,7 @@ impl Cuda {
             2,
             address
         )?;
-        Ok(memory == 2)
+        Ok(memory)
     }
 }
 
@@ -608,6 +608,100 @@ fn record_kernel(
     })
 }
 
+fn resolve_copy_node(
+    params: &CopyParams,
+    mut query_memory_type: impl FnMut(u64) -> ExportResult<i32>,
+) -> ExportResult<RecordedNode> {
+    const HOST: c_int = 1;
+    const DEVICE: c_int = 2;
+    const UNIFIED: c_int = 4;
+
+    if params.height != 1 || params.depth != 1 {
+        return Err(invalid(
+            "only contiguous device-to-device and host-to-device graph copies are supported",
+        ));
+    }
+    for endpoint in [&params.source, &params.destination] {
+        if endpoint.y != 0 || endpoint.z != 0 || endpoint.lod != 0 {
+            return Err(invalid(
+                "only contiguous device-to-device and host-to-device graph copies are supported",
+            ));
+        }
+    }
+    let source = match params.source.memory {
+        HOST => {
+            if params.source.host.is_null() {
+                return Err(invalid("host-to-device graph copy source is null"));
+            }
+            let base = params.source.host as usize as u64;
+            if query_memory_type(base)? != HOST {
+                return Err(invalid(
+                    "host-to-device graph copy source must be registered mapped host memory",
+                ));
+            }
+            base.checked_add(params.source.x as u64)
+                .ok_or_else(|| invalid("copy source address overflow"))?
+        }
+        DEVICE => params
+            .source
+            .device
+            .checked_add(params.source.x as u64)
+            .ok_or_else(|| invalid("copy source address overflow"))?,
+        UNIFIED => {
+            if params.source.device == 0 {
+                return Err(invalid("unified graph copy source address is null"));
+            }
+            let kind = query_memory_type(params.source.device)?;
+            if kind != HOST && kind != DEVICE {
+                return Err(invalid(
+                    "only contiguous device-to-device and host-to-device graph copies are supported",
+                ));
+            }
+            params
+                .source
+                .device
+                .checked_add(params.source.x as u64)
+                .ok_or_else(|| invalid("copy source address overflow"))?
+        }
+        _ => {
+            return Err(invalid(
+                "only contiguous device-to-device and host-to-device graph copies are supported",
+            ));
+        }
+    };
+    let destination = match params.destination.memory {
+        DEVICE => params
+            .destination
+            .device
+            .checked_add(params.destination.x as u64)
+            .ok_or_else(|| invalid("copy destination address overflow"))?,
+        UNIFIED => {
+            if params.destination.device == 0
+                || query_memory_type(params.destination.device)? != DEVICE
+            {
+                return Err(invalid(
+                    "only contiguous device-to-device and host-to-device graph copies are supported",
+                ));
+            }
+            params
+                .destination
+                .device
+                .checked_add(params.destination.x as u64)
+                .ok_or_else(|| invalid("copy destination address overflow"))?
+        }
+        _ => {
+            return Err(invalid(
+                "only contiguous device-to-device and host-to-device graph copies are supported",
+            ));
+        }
+    };
+    Ok(RecordedNode::Copy {
+        source,
+        destination,
+        nbytes: params.width as u64,
+    })
+}
+
 fn record_graph(
     cuda: &Cuda,
     graph: usize,
@@ -644,36 +738,7 @@ fn record_graph(
                     node,
                     &mut params
                 )?;
-                if params.height != 1 || params.depth != 1 {
-                    return Err(invalid(
-                        "only contiguous device-to-device graph copies are supported",
-                    ));
-                }
-                for endpoint in [&params.source, &params.destination] {
-                    if ![2, 4].contains(&endpoint.memory)
-                        || endpoint.y != 0
-                        || endpoint.z != 0
-                        || endpoint.lod != 0
-                        || (endpoint.memory == 4 && !cuda.is_device(endpoint.device)?)
-                    {
-                        return Err(invalid(
-                            "only contiguous device-to-device graph copies are supported",
-                        ));
-                    }
-                }
-                RecordedNode::Copy {
-                    source: params
-                        .source
-                        .device
-                        .checked_add(params.source.x as u64)
-                        .ok_or_else(|| invalid("copy source address overflow"))?,
-                    destination: params
-                        .destination
-                        .device
-                        .checked_add(params.destination.x as u64)
-                        .ok_or_else(|| invalid("copy destination address overflow"))?,
-                    nbytes: params.width as u64,
-                }
+                resolve_copy_node(&params, |addr| cuda.memory_type(addr))?
             }
             2 => {
                 let mut params = MemsetParams::default();
@@ -968,6 +1033,35 @@ fn encode_kernel(
     })
 }
 
+fn encode_copy_node(
+    allocations: &[Allocation],
+    source: u64,
+    destination: u64,
+    nbytes: u64,
+) -> ExportResult<wire::Copy> {
+    let src_ref = reference(allocations, source, nbytes)?;
+    let dst_ref = reference(allocations, destination, nbytes)?;
+    let src_mem = allocations
+        .iter()
+        .find(|a| a.name == src_ref.allocation)
+        .map(|a| a.memory.as_str());
+    let dst_mem = allocations
+        .iter()
+        .find(|a| a.name == dst_ref.allocation)
+        .map(|a| a.memory.as_str());
+    helios_core::runtime_core::validate_copy_direction(
+        src_mem == Some("mapped_host"),
+        dst_mem == Some("mapped_host"),
+        dst_mem == Some("peer"),
+    )
+    .map_err(invalid)?;
+    Ok(wire::Copy {
+        source: Some(src_ref),
+        destination: Some(dst_ref),
+        nbytes,
+    })
+}
+
 fn capture_graph(
     cuda: &Cuda,
     name: &str,
@@ -1015,11 +1109,12 @@ fn capture_graph(
                     source,
                     destination,
                     nbytes,
-                } => Operation::Copy(wire::Copy {
-                    source: Some(reference(allocations, *source, *nbytes)?),
-                    destination: Some(reference(allocations, *destination, *nbytes)?),
-                    nbytes: *nbytes,
-                }),
+                } => Operation::Copy(encode_copy_node(
+                    allocations,
+                    *source,
+                    *destination,
+                    *nbytes,
+                )?),
                 RecordedNode::Memset {
                     destination,
                     pitch,
@@ -6958,6 +7053,199 @@ mod tests {
             assert_eq!(kernel.module, function.module);
             assert!(stripped.contains_key(&kernel.module));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_copy_node_accepts_d2d_and_h2d_and_rejects_invalid_directions() -> ExportResult<()> {
+        let host_base = 0xc000_0000_0000u64;
+        let dev_base = 0x8000_0000_0000u64;
+        let query = |addr: u64| -> ExportResult<i32> {
+            if addr == host_base {
+                Ok(1)
+            } else if addr == dev_base {
+                Ok(2)
+            } else {
+                Err(invalid("unregistered address"))
+            }
+        };
+
+        let mut h2d = CopyParams {
+            width: 4096,
+            height: 1,
+            depth: 1,
+            ..Default::default()
+        };
+        h2d.source.memory = 1;
+        h2d.source.host = host_base as usize as Handle;
+        h2d.source.x = 64;
+        h2d.destination.memory = 2;
+        h2d.destination.device = dev_base;
+        h2d.destination.x = 128;
+        match resolve_copy_node(&h2d, query)? {
+            RecordedNode::Copy {
+                source,
+                destination,
+                nbytes,
+            } => {
+                assert_eq!(source, host_base + 64);
+                assert_eq!(destination, dev_base + 128);
+                assert_eq!(nbytes, 4096);
+            }
+            _ => panic!("expected RecordedNode::Copy"),
+        }
+
+        let mut d2d = CopyParams {
+            width: 512,
+            height: 1,
+            depth: 1,
+            ..Default::default()
+        };
+        d2d.source.memory = 2;
+        d2d.source.device = dev_base;
+        d2d.destination.memory = 2;
+        d2d.destination.device = dev_base + 512;
+        assert!(matches!(
+            resolve_copy_node(&d2d, query)?,
+            RecordedNode::Copy { nbytes: 512, .. }
+        ));
+
+        let mut d2h = d2d;
+        d2h.destination.memory = 1;
+        d2h.destination.host = host_base as usize as Handle;
+        assert!(resolve_copy_node(&d2h, query).is_err());
+
+        // UNIFIED mapped-host source (the exact `CopyParams` layout used by
+        // `helios::runtime_core::build_copy_params(..., host_vmm = true)`) must resolve
+        // cleanly when `cuPointerGetAttribute(MEMORY_TYPE)` reports `CU_MEMORYTYPE_HOST` (1).
+        let mut unified_h2d = CopyParams {
+            width: 4096,
+            height: 1,
+            depth: 1,
+            ..Default::default()
+        };
+        unified_h2d.source.memory = 4;
+        unified_h2d.source.device = host_base;
+        unified_h2d.source.x = 64;
+        unified_h2d.destination.memory = 2;
+        unified_h2d.destination.device = dev_base;
+        unified_h2d.destination.x = 128;
+        match resolve_copy_node(&unified_h2d, query)? {
+            RecordedNode::Copy {
+                source,
+                destination,
+                nbytes,
+            } => {
+                assert_eq!(source, host_base + 64);
+                assert_eq!(destination, dev_base + 128);
+                assert_eq!(nbytes, 4096);
+            }
+            _ => panic!("expected RecordedNode::Copy for UNIFIED host->device copy"),
+        }
+
+        // UNIFIED device source -> UNIFIED device destination resolves cleanly.
+        let mut unified_d2d = CopyParams {
+            width: 512,
+            height: 1,
+            depth: 1,
+            ..Default::default()
+        };
+        unified_d2d.source.memory = 4;
+        unified_d2d.source.device = dev_base;
+        unified_d2d.destination.memory = 4;
+        unified_d2d.destination.device = dev_base;
+        unified_d2d.destination.x = 512;
+        assert!(matches!(
+            resolve_copy_node(&unified_d2d, query)?,
+            RecordedNode::Copy {
+                source,
+                destination,
+                nbytes: 512,
+            } if source == dev_base && destination == dev_base + 512
+        ));
+
+        // UNIFIED host destinations must be rejected regardless of source kind.
+        let mut d2_unified_h = CopyParams {
+            width: 512,
+            height: 1,
+            depth: 1,
+            ..Default::default()
+        };
+        d2_unified_h.source.memory = 2;
+        d2_unified_h.source.device = dev_base;
+        d2_unified_h.destination.memory = 4;
+        d2_unified_h.destination.device = host_base;
+        assert!(resolve_copy_node(&d2_unified_h, query).is_err());
+
+        let mut unified_h2h = unified_h2d;
+        unified_h2h.destination.memory = 4;
+        unified_h2h.destination.device = host_base;
+        assert!(resolve_copy_node(&unified_h2h, query).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn encode_copy_node_validates_mapped_host_and_peer_allocation_combinations() -> ExportResult<()> {
+        let alloc = |name: &str, address: u64, nbytes: u64, memory: &str| -> Allocation {
+            serde_json::from_value(serde_json::json!({
+                "name": name,
+                "address": address,
+                "nbytes": nbytes,
+                "memory": memory,
+                "initialize": "zero",
+                "preserve_address": true
+            }))
+            .unwrap()
+        };
+        let allocations = vec![
+            alloc("host_stage", 0xc000_0000_0000, 0x10_0000, "mapped_host"),
+            alloc("pool0", 0x8000_0000_0000, 0x10_0000, "device"),
+            alloc("peer1", 0x9000_0000_0000, 0x10_0000, "peer"),
+        ];
+
+        // Round-trip both HOST (host_vmm = false) and UNIFIED (host_vmm = true) copy params
+        // through resolve_copy_node -> encode_copy_node and verify identical encoded wire::Copy.
+        let query = |addr: u64| -> ExportResult<i32> {
+            match addr {
+                0xc000_0000_0000 => Ok(1),
+                0x8000_0000_1000 => Ok(2),
+                _ => Err(invalid("unregistered address")),
+            }
+        };
+        for src_memory in [1i32, 4i32] {
+            let mut params = CopyParams {
+                width: 4096,
+                height: 1,
+                depth: 1,
+                ..Default::default()
+            };
+            params.source.memory = src_memory;
+            if src_memory == 1 {
+                params.source.host = 0xc000_0000_0000usize as Handle;
+            } else {
+                params.source.device = 0xc000_0000_0000;
+            }
+            params.destination.memory = 2;
+            params.destination.device = 0x8000_0000_1000;
+            let RecordedNode::Copy {
+                source,
+                destination,
+                nbytes,
+            } = resolve_copy_node(&params, query)?
+            else {
+                panic!("expected RecordedNode::Copy");
+            };
+            let copy = encode_copy_node(&allocations, source, destination, nbytes)?;
+            assert_eq!(copy.source.as_ref().unwrap().allocation, "host_stage");
+            assert_eq!(copy.source.as_ref().unwrap().offset, 0);
+            assert_eq!(copy.destination.as_ref().unwrap().allocation, "pool0");
+            assert_eq!(copy.destination.as_ref().unwrap().offset, 0x1000);
+            assert_eq!(copy.nbytes, 4096);
+        }
+
+        assert!(encode_copy_node(&allocations, 0x8000_0000_0000, 0xc000_0000_0000, 4096).is_err());
+        assert!(encode_copy_node(&allocations, 0xc000_0000_0000, 0xc000_0000_1000, 4096).is_err());
+        assert!(encode_copy_node(&allocations, 0xc000_0000_0000, 0x9000_0000_0000, 4096).is_err());
         Ok(())
     }
 }

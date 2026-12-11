@@ -307,6 +307,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 "multi-rank output_bindings require rank_zero_only = true",
             ));
         }
+        if manifest.host_embed.is_some() {
+            return Err(invalid(
+                "host_embed is only supported on single-host ThreadedExecutor (multi-process TensorParallelExecutor is unsupported)",
+            ));
+        }
         manifest.validate()?;
         wire::validate_completion_packet(&manifest)?;
         let expected = layout(&manifest);
@@ -1587,6 +1592,14 @@ pub unsafe fn serve_rank_with_sleep(
             drained: true,
             error: Some(invalid(
                 "multi-rank output_bindings require rank_zero_only = true",
+            )),
+        };
+    }
+    if manifest.host_embed.is_some() {
+        return Shutdown {
+            drained: true,
+            error: Some(invalid(
+                "host_embed is only supported on single-host ThreadedExecutor (multi-process TensorParallelExecutor is unsupported)",
             )),
         };
     }
