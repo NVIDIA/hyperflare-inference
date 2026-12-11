@@ -41,7 +41,7 @@ Single-host execution and cross-node tensor parallelism are in scope (Orbit supe
   - New captured-graph operation families or changed operation contracts require prior explicit approval from project owner Luke Alonso (`lalonso@gmail.com`).
   - Keep `ignition/components/` limited to the 14 Helios-ABI runtime interface modules (`async_transfer`, `capacity`, `completion`, `engram`, `flashinfer_sampling`, `logprobs`, `ngram_delivery`, `readiness`, `roce`, `sampling`, `state`, `state_transfer`, `vision_delivery`, `vision_state`), enforced by `tests/preparation/test_core_boundary.py`. Put reusable b12x/Triton model blocks and non-RoCE collective wrappers in `hyperflare_recipes/components/` in `hyperflare-recipes`. Core `ignition` must never import `hyperflare_recipes` or add plugin discovery.
   - DeepSeek DSML markup parsing belongs to the pinned `deepseek-recipe` crate; fix the dependency and bump its pin rather than adding a second parser in Helios.
-  - Never read environment variables as feature toggles, tuning overrides, or debug switches; only the documented CUDA device/toolkit, credential, terminal, temporary-directory, and test-opt-in variables ([docs/cli-design.md](docs/cli-design.md)) are permitted, and test variables must not alter code under test.
+  - Never read environment variables as feature toggles, tuning overrides, or debug switches; only the documented CUDA, credential, terminal, temporary-directory, and test-opt-in variables ([docs/cli-design.md](docs/cli-design.md)) are permitted, and test variables must not alter code under test.
 
 ## CUDA kernel and model optimization authorship
 

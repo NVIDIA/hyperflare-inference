@@ -15,7 +15,10 @@ and mDNS records, see [native inference APIs](api.md).
   never in core `ignition`.
 - **Two-level precedence, no settings env layer.** Flags > `~/.config/flare/config.toml`
   > recipe/core defaults. Flare reads environment variables only for:
-  `CUDA_VISIBLE_DEVICES` (`--gpus` ordinals); non-Windows CUDA toolkit fallback
+  `CUDA_VISIBLE_DEVICES` (`--gpus` ordinals); `CUDA_DEVICE_MAX_CONNECTIONS`
+  (preserved when set to a non-empty value; `flare` defaults it to `32` before
+  CUDA initialization when selecting more than one local GPU); non-Windows
+  CUDA toolkit fallback
   when `[paths] cuda` is unset (`ignition/cli/environment.py`: non-empty
   `CUDA_HOME`, else `/usr/local/cuda`, unsetting blank `CUDA_HOME`; keeps
   pre-set `TRITON_PTXAS_PATH` and prepends `<toolkit>/include` to `CPATH`);
