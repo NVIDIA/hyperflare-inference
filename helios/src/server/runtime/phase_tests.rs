@@ -268,6 +268,7 @@ impl Fixture {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
+                coalesce_wait: PrefixCoalesceWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
             },
@@ -2218,13 +2219,14 @@ impl flare_selene::HostStore for FakeStore {
         before: u64,
     ) -> Option<flare_selene::HostHit> {
         self.tickets_seen.push(ticket.is_some());
-        if ticket.is_some()
-            && let Some(hit) = self.pool_hit.clone().filter(|hit| {
-                history.key_at(hit.consumed_tokens) == Some(hit.key)
-                    && hit.consumed_tokens > resident
-                    && hit.consumed_tokens <= history.token_count()
-                    && hit.consumed_tokens < before
-            })
+        if let Some(hit) = self.pool_hit.clone().filter(|hit| {
+            ticket.is_some_and(|ticket| matches!(ticket.state(), flare_selene::pool::LookupState::Ready(answer)
+                if answer.candidates.iter().any(|candidate| candidate.plan.key == hit.key)))
+                && history.key_at(hit.consumed_tokens) == Some(hit.key)
+                && hit.consumed_tokens > resident
+                && hit.consumed_tokens <= history.token_count()
+                && hit.consumed_tokens < before
+        })
         {
             return Some(hit);
         }
@@ -3032,6 +3034,187 @@ fn host_restore_waits_for_free_inbound_slot_and_restores() {
 }
 
 #[test]
+fn host_restore_wait_competes_with_a_live_prefix_leader() {
+    for depth in [69, 70] {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+        // Expire the leader wait explicitly, independently of test execution speed.
+        worker.scheduler.configure_policy(crate::scheduler::PolicyConfig {
+            prefix_coalesce_min_wait_ms: 15_000,
+            prefix_coalesce_max_wait_ms: 15_000,
+            ..*worker.scheduler.policy()
+        }).unwrap();
+        let (holder, _holder_gen, occupied) = incoming_with_hit(&fixture, vec![1; 70], 4, 70);
+        let (leader, _leader_gen) = fixture.incoming(vec![0; 70], 4);
+        let (follower, follower_gen, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, depth);
+        let (runner, runner_gen) = fixture.incoming(vec![2; 70], 4);
+        let mut store = FakeStore::new(Some(occupied.clone()));
+        store.max_inbound = Some(1);
+        worker.attach_store(Some(Box::new(store)));
+        sender.send(WorkerMessage::Text(vec![holder, leader])).unwrap();
+        let _ = worker.admit().unwrap();
+        assert!(worker.scheduler.has_inbound_ticket(&occupied.key));
+        let plan = worker.scheduler.plan_admission(&follower.spec(false)).unwrap();
+        let target = worker.scheduler.inflight_prefix_leader(&plan).unwrap();
+        assert_eq!(target.matched_tokens, 70);
+        let store = fake_store(&mut worker);
+        store.inbound_in_flight = 1;
+        store.hit = Some(hit.clone());
+        sender.send(WorkerMessage::Text(vec![follower, runner])).unwrap();
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.pending.len(), 1);
+        assert!(Arc::ptr_eq(&worker.pending[0].cancelled, &follower_gen.cancelled));
+        let runner = worker.active.iter().flatten()
+            .find(|a| Arc::ptr_eq(&a.incoming.cancelled, &runner_gen.cancelled))
+            .expect("unrelated request behind the waiting follower must admit").request;
+        if depth < target.matched_tokens {
+            let waiting = &mut worker.pending[0];
+            assert_eq!(waiting.coalesce_wait.leader, Some(target));
+            assert!(waiting.restore_wait.started.is_none());
+            waiting.coalesce_wait.deadline = Some(std::time::Instant::now());
+            let _ = worker.admit().unwrap();
+        }
+        assert_eq!(worker.pending.len(), 1);
+        assert!(
+            matches!(worker.pending[0].blocked, Some(AdmissionBlock::StoreInbound)),
+            "host depth {depth} must wait for inbound capacity, not for leader publication"
+        );
+        assert!(!worker.pending[0].awaits_coalesce());
+        assert!(worker.scheduler.is_prefix_leader_active(target));
+        assert!(!worker.scheduler.has_inbound_ticket(&hit.key));
+        assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+        advance(&mut worker, GraphKind::Init, 1, None);
+        assert_eq!(worker.scheduler.request(runner).unwrap().phase, RequestPhase::Prefill);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+
+        let store = fake_store(&mut worker);
+        store.inbound_in_flight = 0;
+        store.events.push_back(flare_selene::StoreEvent::Fetched {
+            key: occupied.key,
+            result: Ok(occupied.bytes),
+        });
+        worker.service_store().unwrap();
+        assert_eq!(worker.scheduler.stats().host_hits, 1);
+        let _ = worker.admit().unwrap();
+        assert!(worker.pending.is_empty(), "released slot must wake the follower");
+        let active = worker.active.iter().flatten()
+            .find(|a| Arc::ptr_eq(&a.incoming.cancelled, &follower_gen.cancelled)).unwrap();
+        let handle = active.request;
+        assert_eq!(worker.scheduler.request(handle).unwrap().phase, RequestPhase::Inbound);
+        let store = fake_store(&mut worker);
+        assert_eq!(store.fetched.len(), 2);
+        assert_eq!(store.fetched[1].1.key, hit.key);
+        store.events.push_back(flare_selene::StoreEvent::Fetched {
+            key: hit.key,
+            result: Ok(hit.bytes),
+        });
+        worker.service_store().unwrap();
+        let live = worker.scheduler.request(handle).unwrap();
+        assert_eq!((live.phase, live.reused_prompt_tokens()), (RequestPhase::Restore, depth));
+        let id = live.prefix().unwrap();
+        assert!(fake_store(&mut worker).stored.iter().any(|p| p.id == id && p.key == hit.key));
+        let stats = worker.scheduler.stats();
+        assert_eq!((stats.host_hits, stats.host_reused_tokens), (2, occupied.consumed_tokens + depth));
+        assert_eq!(worker.scheduler.is_prefix_leader_active(target), depth < target.matched_tokens);
+    }
+}
+
+#[test]
+fn coalesce_waits_for_the_leader_when_an_equal_depth_host_hit_is_too_expensive() {
+    for (transfer_seconds, restores) in [(0.005, true), (0.015, false)] {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        set_measured_prefill_ns(&fixture, &mut worker, 10_000_000);
+        worker.scheduler.configure_policy(crate::scheduler::PolicyConfig {
+            prefix_coalesce_min_wait_ms: 15_000,
+            prefix_coalesce_max_wait_ms: 15_000,
+            ..*worker.scheduler.policy()
+        }).unwrap();
+        let (leader, _leader_guard) = fixture.incoming(vec![0; 70], 4);
+        sender.send(WorkerMessage::Text(vec![leader])).unwrap();
+        let _ = worker.admit().unwrap();
+        let (follower, _follower_guard, mut hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+        let plan = worker.scheduler.plan_admission(&follower.spec(false)).unwrap();
+        let target = worker.scheduler.inflight_prefix_leader(&plan).unwrap();
+        assert_eq!(hit.consumed_tokens, target.matched_tokens);
+        hit.tier = flare_selene::Tier::Nvme;
+        hit.estimated_seconds = transfer_seconds;
+        worker.attach_store(Some(Box::new(FakeStore::new(Some(hit.clone())))));
+        sender.send(WorkerMessage::Text(vec![follower])).unwrap();
+        let _ = worker.admit().unwrap();
+        if restores {
+            assert!(worker.pending.is_empty());
+            let active = worker.active[1].as_ref().unwrap();
+            assert_eq!(worker.scheduler.request(active.request).unwrap().phase, RequestPhase::Inbound);
+            assert_eq!(fake_store(&mut worker).fetched[0].1.key, hit.key);
+        } else {
+            assert_eq!(worker.pending.len(), 1, "cost-rejected host hit must wait for the leader");
+            assert_eq!(worker.pending[0].coalesce_wait.leader, Some(target));
+            assert!(fake_store(&mut worker).fetched.is_empty());
+            assert_eq!(worker.scheduler.stats().host_lookups, 0);
+        }
+    }
+}
+
+#[test]
+fn late_pool_answer_competes_with_the_waited_checkpoint_depth() {
+    use flare_selene::pool::{Answer, LookupState};
+    for (depth, transfer_seconds, releases) in [
+        (69, 0.005, false), (70, 0.005, true), (70, 0.015, false), (71, 0.005, true),
+    ] {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        set_measured_prefill_ns(&fixture, &mut worker, 10_000_000);
+        worker.scheduler.configure_policy(crate::scheduler::PolicyConfig {
+            prefix_coalesce_min_wait_ms: 15_000,
+            prefix_coalesce_max_wait_ms: 15_000,
+            ..*worker.scheduler.policy()
+        }).unwrap();
+        let (leader, _g0) = fixture.incoming(vec![0; 70], 4);
+        sender.send(WorkerMessage::Text(vec![leader])).unwrap();
+        let _ = worker.admit().unwrap();
+        let (follower, _g1, mut hit) = incoming_with_hit(&fixture, vec![0; depth.max(70) as usize], 4, depth);
+        hit.pooled = true;
+        hit.estimated_seconds = transfer_seconds;
+        let mut store = FakeStore::new(None);
+        store.pooled = true;
+        store.pending_tickets = true;
+        store.pool_hit = Some(hit.clone());
+        worker.attach_store(Some(Box::new(store)));
+        worker.enqueue(vec![follower]);
+        let ticket = worker.pending[0].pool_lookup.as_ref().unwrap();
+        assert!(matches!(ticket.state(), LookupState::Pending));
+        worker.pending[0].pool_lookup_started = Some(std::time::Instant::now() - ticket.grace());
+        let _ = worker.admit().unwrap();
+        let target = worker.pending[0].coalesce_wait.leader.unwrap();
+        let deadline = worker.pending[0].coalesce_wait.deadline;
+        assert_eq!(target.matched_tokens, 70);
+        assert!(fake_store(&mut worker).fetched.is_empty());
+        worker.pending[0].pool_lookup.as_ref().unwrap().set_state(LookupState::Ready(Arc::new(Answer {
+            candidates: vec![pool_dram_candidate(hit.key)],
+        })));
+        let _ = worker.admit().unwrap();
+        assert!(worker.scheduler.is_prefix_leader_active(target));
+        if !releases {
+            assert_eq!(worker.pending.len(), 1, "shallow or cost-rejected pool hit must preserve the wait");
+            assert_eq!(worker.pending[0].coalesce_wait.leader, Some(target));
+            assert_eq!(worker.pending[0].coalesce_wait.deadline, deadline);
+            assert!(fake_store(&mut worker).fetched.is_empty());
+            assert_eq!(worker.scheduler.stats().host_lookups, 0);
+        } else {
+            assert!(worker.pending.is_empty(), "late covering pool hit must release the follower");
+            let active = worker.active[1].as_ref().unwrap();
+            assert_eq!(worker.scheduler.request(active.request).unwrap().phase, RequestPhase::Inbound);
+            assert_eq!(fake_store(&mut worker).fetched[0].1.key, hit.key);
+        }
+    }
+}
+
+#[test]
 fn host_restore_inbound_slot_wait_expires_to_enqueue_rejected() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
@@ -3583,6 +3766,101 @@ fn a_store_that_rejects_a_pinned_export_gets_the_pin_back() {
     worker.service_store().unwrap();
     assert_eq!(pins(&worker, id), base);
     assert!(worker.exports.is_empty());
+}
+
+#[test]
+fn export_headroom_skips_waiting_follower_until_its_deadline() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 8;
+    fixture.config.limits.max_sequence_tokens = 512;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.configure_policy(crate::scheduler::PolicyConfig {
+        prefix_coalesce_min_wait_ms: 15_000,
+        prefix_coalesce_max_wait_ms: 15_000,
+        ..*worker.scheduler.policy()
+    }).unwrap();
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    let key = worker.scheduler.cache().checkpoint(id).unwrap().prefix();
+    let (leader, _g1) = fixture.incoming(vec![1; 64], 4);
+    let (short, _g2) = fixture.incoming(vec![1; 64], 4);
+    sender.send(WorkerMessage::Text(vec![leader, short])).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].awaits_coalesce());
+    let (long, _g3) = fixture.incoming(vec![2; 508], 4);
+    worker.pending.push_back(long);
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    worker.attach_store(Some(Box::new(store)));
+    fake_store(&mut worker).events.push_back(export_request(1, key, id.value(), 0));
+    fake_store(&mut worker).events.push_back(export_request(3, key, id.value(), 0));
+    let before = RequestScheduler::uncached_checkpoint_selections();
+    worker.service_store().unwrap();
+    assert_eq!(RequestScheduler::uncached_checkpoint_selections() - before, 0,
+        "unchanged scheduler state during store offers must skip follower checkpoint re-selection");
+    assert!(fake_store(&mut worker).refused.iter().any(|(e,r)| e.0 == 1 && *r == flare_selene::ExportRefusal::NoHeadroom));
+    assert!(!worker.exports.contains_key(&flare_selene::ExportId(1)));
+    worker.pending[0].coalesce_wait.deadline = Some(std::time::Instant::now());
+    fake_store(&mut worker).events.push_back(export_request(2, key, id.value(), 0));
+    worker.service_store().unwrap();
+    assert_eq!(worker.exports.get(&flare_selene::ExportId(2)), Some(&id));
+}
+
+#[test]
+fn fetched_prefix_wakes_follower_before_same_batch_export_and_copyout() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 8;
+    fixture.config.limits.max_sequence_tokens = 512;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    worker.scheduler.configure_policy(crate::scheduler::PolicyConfig {
+        prefix_coalesce_min_wait_ms: 15_000,
+        prefix_coalesce_max_wait_ms: 15_000,
+        ..*worker.scheduler.policy()
+    }).unwrap();
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 1, 64);
+    let key = worker.scheduler.cache().checkpoint(id).unwrap().prefix();
+    let (leader, _g0) = fixture.incoming(vec![0; 70], 4);
+    let (follower, _g1) = fixture.incoming(vec![0; 250], 4);
+    sender.send(WorkerMessage::Text(vec![leader, follower])).unwrap();
+    let _ = worker.admit().unwrap();
+    let target = worker.pending[0].coalesce_wait.leader.unwrap();
+    let (restore, _g2, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    assert_eq!(target.key, hit.key);
+    fake_store(&mut worker).hit = Some(hit.clone());
+    sender.send(WorkerMessage::Text(vec![restore])).unwrap();
+    let _ = worker.admit().unwrap();
+    assert!(worker.scheduler.has_inbound_ticket(&hit.key));
+    assert_eq!(worker.pending[0].coalesce_wait.leader, Some(target));
+    assert!(worker.scheduler.export_fits(id, None));
+    assert!(!worker.scheduler.export_fits(id, Some(crate::scheduler::NextAdmission {
+        prompt_tokens: 250, max_new_tokens: 4, growable: true,
+    })));
+
+    // The first offer samples the waiting queue. The fetch then publishes the
+    // target while the prefill leader still owns its slot.
+    fake_store(&mut worker).events.extend([
+        export_request(1, hit.key, id.value(), 0),
+        flare_selene::StoreEvent::Fetched { key: hit.key, result: Ok(hit.bytes) },
+        export_request(2, key, id.value(), 0),
+    ]);
+    worker.service_store().unwrap();
+    assert_eq!(fake_store(&mut worker).refused, [
+        (flare_selene::ExportId(1), flare_selene::ExportRefusal::NotFound),
+        (flare_selene::ExportId(2), flare_selene::ExportRefusal::NoHeadroom),
+    ], "fetched prefix must protect the follower before the next export");
+    assert!(worker.deferred_copyouts.contains(&id));
+    assert_eq!(pins(&worker, id), 0);
+    assert!(!worker.pending[0].awaits_coalesce());
+    let _ = worker.admit().unwrap();
+    let live = worker.active.iter().flatten().map(|a| worker.scheduler.request(a.request).unwrap())
+        .find(|r| r.prompt_tokens == 250).unwrap();
+    assert_eq!((live.phase, live.reused_prompt_tokens()), (RequestPhase::Restore, 70));
 }
 
 #[test]
@@ -15578,6 +15856,344 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
         "Selene inbound pages should allocate in device VRAM after demotion"
     );
     worker.scheduler.cancel(handle).unwrap();
+}
+
+#[test]
+fn coalesce_wait_requires_matching_parameters_and_conditioning() {
+    let mut fixture = Fixture::new();
+    enable_core_parameter(&mut fixture.config);
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.configure_policy(crate::scheduler::PolicyConfig {
+        prefix_coalesce_min_wait_ms: 15_000,
+        prefix_coalesce_max_wait_ms: 15_000,
+        ..Default::default()
+    }).unwrap();
+    let (requests, readers): (Vec<_>, Vec<_>) = [(0.25, 1), (0.25, 1), (0.75, 1), (0.25, 2)]
+        .into_iter().map(|(gain, image)| {
+            let (mut request, reader) = fixture.incoming(vec![1; 64], 4);
+            request.prompt.core_parameters.insert("gain".into(), gain);
+            request.prompt.conditioning.push(ConditioningEvent { position: 0, identity: [image; 32] });
+            (request, reader)
+        }).unzip();
+    sender.send(WorkerMessage::Text(requests)).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.active.iter().flatten().count(), 3);
+    assert_eq!(worker.pending.len(), 1);
+    let follower = &worker.pending[0];
+    assert!(Arc::ptr_eq(&follower.cancelled, &readers[1].cancelled));
+    let leader = follower.coalesce_wait.leader.unwrap();
+    let active = worker.active[leader.handle.slot as usize].as_ref().unwrap();
+    assert_eq!(active.request, leader.handle);
+    assert!(Arc::ptr_eq(&active.incoming.cancelled, &readers[0].cancelled));
+}
+
+#[test]
+fn prefix_policy_controls_whether_and_how_long_a_follower_is_deferred() {
+    use crate::scheduler::PolicyConfig;
+    use std::time::{Duration, Instant};
+
+    for (multiplier, floor, ceiling, expected_ms) in [
+        (1.5, 0, 0, 0),
+        (1.5, 500, 0, 0),
+        (0.0, 0, 1000, 0),
+        (1e-20, 0, 1000, 0), // Positive wait rounded to zero nanoseconds.
+        (0.0, 500, 1000, 500),
+        (f64::MAX, 0, 15000, 15000),
+    ] {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        // A two-second prefill price makes f64::MAX times the saved work overflow.
+        let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
+        for graph in &mut graphs {
+            graph.estimated_duration_ns = 2_000_000_000;
+        }
+        worker.scheduler.measured_graph_durations(&graphs).unwrap();
+        worker.prefill_rate = 1.0;
+        assert!(estimated_prefill_saved_ns(&worker.scheduler, 64, 0, 64, false, &[], &[], worker.prefill_rate) > 1_000_000_000);
+        worker.scheduler.configure_policy(PolicyConfig {
+            prefix_coalesce_wait_fraction: multiplier,
+            prefix_coalesce_min_wait_ms: floor,
+            prefix_coalesce_max_wait_ms: ceiling,
+            ..Default::default()
+        }).unwrap();
+        let (leader, _leader_reader) = fixture.incoming(vec![0; 64], 8);
+        let (follower, _follower_reader) = fixture.incoming(vec![0; 64], 8);
+        assert_eq!(follower.prefix_coalesce_budget(&worker.scheduler, 0, 64, worker.prefill_rate),
+            Duration::from_millis(expected_ms));
+        sender.send(WorkerMessage::Text(vec![leader, follower])).unwrap();
+        let before = Instant::now();
+        let _ = worker.admit().unwrap();
+        if expected_ms == 0 {
+            assert_eq!(worker.active.iter().flatten().count(), 2, "zero wait must admit the follower immediately");
+            assert!(worker.active.iter().flatten().all(|a| !a.incoming.coalesce_wait.completed));
+            assert!(worker.pending.is_empty());
+        } else {
+            let wait = Duration::from_millis(expected_ms);
+            let deadline = worker.pending[0].coalesce_wait.deadline.unwrap();
+            assert!((before + wait..=Instant::now() + wait).contains(&deadline));
+        }
+    }
+}
+
+#[test]
+fn coalesce_poll_selects_checkpoint_cuts_once_per_leader_per_pass() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.configure_policy(crate::scheduler::PolicyConfig {
+        prefix_coalesce_min_wait_ms: 15_000,
+        prefix_coalesce_max_wait_ms: 15_000,
+        ..*worker.scheduler.policy()
+    }).unwrap();
+    let (requests, _generations): (Vec<_>, Vec<_>) =
+        (0..4).map(|_| fixture.incoming(vec![0; 64], 8)).unzip();
+    sender.send(WorkerMessage::Text(requests)).unwrap();
+    let before = RequestScheduler::uncached_checkpoint_selections();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 3);
+    assert_eq!(RequestScheduler::uncached_checkpoint_selections() - before, 1, "initial followers share one leader quote");
+    for _ in 0..2 {
+        let before = RequestScheduler::uncached_checkpoint_selections();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+        assert!(worker.pending.iter().all(Incoming::awaits_coalesce));
+        assert_eq!(
+            RequestScheduler::uncached_checkpoint_selections() - before,
+            0,
+            "unchanged spin ticks must skip checkpoint re-selection"
+        );
+    }
+
+    // Admit an unrelated request. Existing followers must re-evaluate once after
+    // that admission mutates scheduler state, and the new leader is quoted once.
+    let (requests, _other_generations): (Vec<_>, Vec<_>) =
+        (0..2).map(|_| fixture.incoming(vec![1; 64], 8)).unzip();
+    sender.send(WorkerMessage::Text(requests)).unwrap();
+    let before = RequestScheduler::uncached_checkpoint_selections();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(RequestScheduler::uncached_checkpoint_selections() - before, 3);
+    let other = worker.active.iter().flatten().find(|a| a.incoming.prompt.tokens[0] == 1).unwrap();
+    assert_eq!(worker.pending.len(), 4);
+    assert_eq!(worker.pending.back().unwrap().coalesce_wait.leader.unwrap().handle, other.request);
+
+    // Subsequent unchanged spin ticks across both leaders again perform zero selections.
+    for _ in 0..2 {
+        let before = RequestScheduler::uncached_checkpoint_selections();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+        assert!(worker.pending.iter().all(Incoming::awaits_coalesce));
+        assert_eq!(
+            RequestScheduler::uncached_checkpoint_selections() - before,
+            0,
+            "unchanged spin ticks across multiple leaders must skip re-selection"
+        );
+    }
+}
+
+#[test]
+fn idle_service_store_skips_coalesce_reselection_and_store_admission() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.attach_store(Some(Box::new(two_prompt_store(fixture.config.identity))));
+    worker.scheduler.configure_policy(crate::scheduler::PolicyConfig {
+        prefix_coalesce_min_wait_ms: 15_000,
+        prefix_coalesce_max_wait_ms: 15_000,
+        ..*worker.scheduler.policy()
+    }).unwrap();
+    let (requests, _generations): (Vec<_>, Vec<_>) =
+        (0..3).map(|_| fixture.incoming(vec![0; 64], 8)).unzip();
+    sender.send(WorkerMessage::Text(requests)).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 2);
+    assert!(worker.pending.iter().all(Incoming::awaits_coalesce));
+
+    // With no store events, pending publications, or deferred copyouts, idle
+    // service_store passes must skip store_admission and perform zero selections.
+    for _ in 0..3 {
+        let before = RequestScheduler::uncached_checkpoint_selections();
+        assert!(!worker.service_store().unwrap());
+        assert_eq!(
+            RequestScheduler::uncached_checkpoint_selections() - before,
+            0,
+            "idle service_store pass must not re-evaluate coalesce cuts"
+        );
+    }
+    assert!(worker.pending.iter().all(Incoming::awaits_coalesce));
+}
+
+#[test]
+fn simultaneous_identical_prefix_requests_coalesce_onto_leader_checkpoint_zero_copy() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.configure_policy(crate::scheduler::PolicyConfig {
+        prefix_coalesce_min_wait_ms: 250,
+        prefix_coalesce_max_wait_ms: 15_000,
+        ..Default::default()
+    }).unwrap();
+    let shared_tokens = vec![0u32; 64];
+    let other_tokens = vec![1u32; 64];
+
+    let (r1, _g1) = fixture.incoming(shared_tokens.clone(), 8);
+    let (r2, _g2) = fixture.incoming(shared_tokens.clone(), 8);
+    let (r3, _g3) = fixture.incoming(shared_tokens.clone(), 8);
+    let (unrelated, _gu) = fixture.incoming(other_tokens, 8);
+    sender.send(WorkerMessage::Text(vec![r1, r2, r3, unrelated])).unwrap();
+
+    // First admit admits r1 (leader) and unrelated, while deferring r2 and r3 as coalescing followers.
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let active_handles: Vec<_> = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|a| a.request)
+        .collect();
+    assert_eq!(active_handles.len(), 2, "leader and unrelated should both admit immediately");
+    assert_eq!(worker.pending.len(), 2, "two identical-prefix followers should wait in pending");
+    assert!(
+        worker
+            .pending
+            .iter()
+            .all(|inc| inc.awaits_coalesce()),
+        "deferred followers must be waiting on leader prefix publication"
+    );
+
+    // Drive active requests (leader + unrelated) through Init -> Prefill -> Snapshot so leader publishes,
+    // calling worker.admit() on EVERY tick (including during RequestPhase::Snapshot) to verify followers
+    // do not wake prematurely before publish_boundary() finishes.
+    let mut seq = 1_u64;
+    let mut saw_snapshot_phase = false;
+    let leader_handle = active_handles[0];
+    while worker.scheduler.request(leader_handle).unwrap().phase != RequestPhase::Decode {
+        if worker.scheduler.request(leader_handle).unwrap().phase == RequestPhase::Snapshot {
+            saw_snapshot_phase = true;
+            let _ = worker.admit().unwrap();
+            assert_eq!(
+                worker.pending.len(),
+                2,
+                "followers must stay deferred while leader is still executing RequestPhase::Snapshot"
+            );
+        } else {
+            let _ = worker.admit().unwrap();
+        }
+        let step = worker.scheduler.plan().unwrap();
+        let kind = step.kind;
+        worker.scheduler.commit(&step, Fence(seq)).unwrap();
+        let tok = kind.is_prefill().then_some(2);
+        let frame = completion(&worker, &step, seq, tok);
+        worker.complete(kind, frame).unwrap();
+        seq += 1;
+    }
+    assert!(saw_snapshot_phase, "test must exercise RequestPhase::Snapshot deferral");
+
+    // Leader published its 64-token checkpoint -> next admit wakes both followers straight into Restore!
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty(), "both followers must wake and admit after leader publishes");
+    let restored_followers: Vec<_> = worker
+        .active
+        .iter()
+        .flatten()
+        .filter(|a| !active_handles.contains(&a.request))
+        .collect();
+    assert_eq!(restored_followers.len(), 2);
+    for follower in restored_followers {
+        let live = worker.scheduler.request(follower.request).unwrap();
+        assert_eq!(
+            live.phase,
+            RequestPhase::Restore,
+            "coalesced follower must attach zero-copy via Restore"
+        );
+        assert_eq!(
+            live.reused_prompt_tokens(),
+            64,
+            "coalesced follower must reuse all 64 leader prefix tokens"
+        );
+    }
+}
+
+#[test]
+fn coalesced_follower_wakes_on_leader_cancel_and_deadline_expiry_without_redeferral() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.configure_policy(crate::scheduler::PolicyConfig {
+        prefix_coalesce_min_wait_ms: 250,
+        prefix_coalesce_max_wait_ms: 15_000,
+        ..Default::default()
+    }).unwrap();
+    let shared_tokens = vec![0u32; 64];
+
+    // 1. Leader cancelled while follower is waiting -> follower wakes immediately and admits cold.
+    let (r1, g1) = fixture.incoming(shared_tokens.clone(), 8);
+    let (r2, _g2) = fixture.incoming(shared_tokens.clone(), 8);
+    sender.send(WorkerMessage::Text(vec![r1, r2])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(worker.pending.len(), 1);
+    let cancelled = worker.pending[0].coalesce_wait.leader.unwrap();
+    drop(g1); // Cancels leader!
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty(), "follower must wake immediately when leader cancels");
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+
+    // 2. Follower whose coalesce deadline expires while a new leader is active admits once and does not re-defer.
+    let (r3, _g3) = fixture.incoming(shared_tokens, 8);
+    sender.send(WorkerMessage::Text(vec![r3])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].awaits_coalesce());
+    let replacement = worker.pending[0].coalesce_wait.leader.unwrap();
+    assert_eq!(replacement.handle.slot, cancelled.handle.slot);
+    assert_ne!(replacement.handle.generation, cancelled.handle.generation);
+    assert!(!worker.scheduler.is_prefix_leader_active(cancelled));
+    // Force deadline expiry in the past.
+    worker.pending[0].coalesce_wait.deadline =
+        Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(
+        worker.pending.is_empty(),
+        "expired follower must admit itself and never re-defer on the same leader"
+    );
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+}
+
+#[test]
+fn inflight_prefix_leader_skips_uncut_interior_message_boundary_under_zero_extra_work_fraction() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.prefill_chunk_size = 128;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.configure_policy(crate::scheduler::PolicyConfig {
+        checkpoint_extra_work_fraction: 0.0,
+        prefix_coalesce_min_wait_ms: 250,
+        prefix_coalesce_max_wait_ms: 15_000,
+        ..Default::default()
+    }).unwrap();
+
+    // Leader has a 96-token prompt (96 + 8 <= max_sequence_tokens=128) with an interior message
+    // boundary at 64. Under checkpoint_extra_work_fraction == 0.0, only the zero-split prompt end
+    // (96) is cut, NOT boundary 64. A follower sharing only the first 64 tokens must NOT defer!
+    let mut leader_tokens = vec![7u32; 64];
+    leader_tokens.extend(vec![8u32; 32]);
+    let (mut leader_inc, _g1) = fixture.incoming(leader_tokens, 8);
+    leader_inc.prompt.message_boundaries = vec![64];
+
+    let mut follower_tokens = vec![7u32; 64];
+    follower_tokens.extend(vec![9u32; 32]);
+    let (follower_inc, _g2) = fixture.incoming(follower_tokens, 8);
+
+    sender.send(WorkerMessage::Text(vec![leader_inc, follower_inc])).unwrap();
+    let _ = worker.admit().unwrap();
+    assert!(
+        worker.pending.is_empty(),
+        "follower must not defer onto an un-cut interior message boundary"
+    );
+    assert_eq!(
+        worker.active.iter().flatten().count(),
+        2,
+        "both leader and divergent follower must admit immediately"
+    );
 }
 
 #[test]

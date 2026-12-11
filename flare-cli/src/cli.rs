@@ -688,6 +688,7 @@ impl OrbitPush {
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
+            prefix_policy: PrefixPolicyOptions::default(),
             bypass_performance_check: false,
             serving: self.serving.clone(),
         }
@@ -807,6 +808,9 @@ pub struct OrbitRun {
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
 
+    #[command(flatten)]
+    pub prefix_policy: PrefixPolicyOptions,
+
     /// File on rank zero's node containing the serving API key; overrides its [server].api_key.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
@@ -862,6 +866,7 @@ impl OrbitRun {
         if let Some(fraction) = self.scheduler_checkpoint_extra_work_fraction {
             options.extend(["--scheduler-checkpoint-extra-work-fraction".into(), fraction.to_string()]);
         }
+        self.prefix_policy.rank_zero_options(&mut options);
         if let Some(path) = &self.api_key_file {
             options.extend(["--api-key-file".into(), path.display().to_string()]);
         }
@@ -896,6 +901,7 @@ impl OrbitRun {
             scheduler_terminal_value: self.scheduler_terminal_value,
             scheduler_terminal_age_price: self.scheduler_terminal_age_price,
             scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
+            prefix_policy: self.prefix_policy,
             bypass_performance_check: false,
             serving: self.serving.clone(),
         }
@@ -1062,6 +1068,9 @@ pub struct Run {
     /// Terminal checkpoints also earn allowance from completed decode work.
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+
+    #[command(flatten)]
+    pub prefix_policy: PrefixPolicyOptions,
 
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
     #[arg(long, help_heading = "Serving options")]
@@ -1304,6 +1313,51 @@ pub struct ServingOptions {
         help_heading = "Prefix cache options"
     )]
     pub prefix_cache_pool_ca: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug, Default, Clone, Copy)]
+pub struct PrefixPolicyOptions {
+    /// Multiply estimated prefill time saved by this nonnegative factor [default: 1.5].
+    #[arg(long, value_name = "FACTOR", value_parser = scheduler_coefficient, help_heading = "Serving options")]
+    scheduler_prefix_coalesce_wait_fraction: Option<f64>,
+
+    /// Minimum follower wait budget in milliseconds when coalescing is enabled [default: 0].
+    #[arg(long, value_name = "MS", value_parser = prefix_wait_ms(), help_heading = "Serving options")]
+    scheduler_prefix_coalesce_min_wait_ms: Option<u64>,
+
+    /// Maximum follower wait budget in milliseconds; 0 disables prefix coalescing [default: 0].
+    #[arg(long, value_name = "MS", value_parser = prefix_wait_ms(), help_heading = "Serving options")]
+    scheduler_prefix_coalesce_max_wait_ms: Option<u64>,
+}
+
+fn prefix_wait_ms() -> clap::builder::RangedU64ValueParser<u64> {
+    clap::value_parser!(u64).range(..=flare_helios::scheduler::PolicyConfig::PREFIX_COALESCE_WAIT_LIMIT_MS)
+}
+
+impl PrefixPolicyOptions {
+    fn rank_zero_options(&self, options: &mut Vec<String>) {
+        if let Some(v) = self.scheduler_prefix_coalesce_wait_fraction {
+            options.extend(["--scheduler-prefix-coalesce-wait-fraction".into(), v.to_string()]);
+        }
+        if let Some(v) = self.scheduler_prefix_coalesce_min_wait_ms {
+            options.extend(["--scheduler-prefix-coalesce-min-wait-ms".into(), v.to_string()]);
+        }
+        if let Some(v) = self.scheduler_prefix_coalesce_max_wait_ms {
+            options.extend(["--scheduler-prefix-coalesce-max-wait-ms".into(), v.to_string()]);
+        }
+    }
+
+    pub fn apply(&self, config: &mut serde_json::Value) {
+        if let Some(v) = self.scheduler_prefix_coalesce_wait_fraction {
+            config["scheduler_prefix_coalesce_wait_fraction"] = v.into();
+        }
+        if let Some(v) = self.scheduler_prefix_coalesce_min_wait_ms {
+            config["scheduler_prefix_coalesce_min_wait_ms"] = v.into();
+        }
+        if let Some(v) = self.scheduler_prefix_coalesce_max_wait_ms {
+            config["scheduler_prefix_coalesce_max_wait_ms"] = v.into();
+        }
+    }
 }
 
 fn served_model_name(value: &str) -> Result<String, String> {
@@ -1659,6 +1713,39 @@ mod tests {
         assert!(help.contains("--core-cache"));
         assert!(!help.contains("--package-cache"));
         assert!(!help.contains("--model-cache"));
+    }
+
+    #[test]
+    fn prefix_policy_rank_zero_flags_override_only_explicit_native_settings() {
+        let cli = Cli::try_parse_from([
+            "flare", "orbit", "run", "model", "--scheduler-prefix-coalesce-max-wait-ms", "0",
+            "--scheduler-prefix-coalesce-min-wait-ms", "120",
+            "--scheduler-prefix-coalesce-wait-fraction", "2.5",
+        ]).unwrap();
+        let Command::Orbit(orbit) = cli.command else { panic!() };
+        let OrbitCommand::Run(orbit) = orbit.command else { panic!() };
+        let cli = Cli::try_parse_from(["flare", "run", "model"].map(String::from)
+            .into_iter().chain(orbit.rank_zero_options())).unwrap();
+        let Command::Run(run) = cli.command else { panic!() };
+        let mut native = serde_json::json!({"scheduler_prefix_coalesce_max_wait_ms": 900});
+        run.prefix_policy.apply(&mut native);
+        assert_eq!(native, serde_json::json!({
+            "scheduler_prefix_coalesce_max_wait_ms": 0,
+            "scheduler_prefix_coalesce_min_wait_ms": 120,
+            "scheduler_prefix_coalesce_wait_fraction": 2.5,
+        }));
+        let saved = native.clone();
+        let Command::Run(run) = Cli::try_parse_from(["flare", "run", "model"]).unwrap().command else { panic!() };
+        run.prefix_policy.apply(&mut native);
+        assert_eq!(native, saved);
+        for (flag, value) in [
+            ("--scheduler-prefix-coalesce-wait-fraction", "inf"),
+            ("--scheduler-prefix-coalesce-wait-fraction", "-0.1"),
+            ("--scheduler-prefix-coalesce-min-wait-ms", "1.4"),
+            ("--scheduler-prefix-coalesce-max-wait-ms", "15001"),
+        ] {
+            assert!(Cli::try_parse_from(["flare", "run", "model", flag, value]).is_err());
+        }
     }
 
     #[test]

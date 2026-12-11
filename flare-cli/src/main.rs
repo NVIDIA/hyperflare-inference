@@ -391,6 +391,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(fraction) = args.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
+    args.prefix_policy.apply(&mut config);
     if let Some(name) = args.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }

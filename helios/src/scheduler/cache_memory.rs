@@ -252,24 +252,6 @@ impl<'a> SnapshotQuotePool<'a> {
         }
     }
 
-    fn simulate_quote(
-        self,
-        rows: usize,
-        keep_pages: usize,
-        rank: crate::cache::RetentionRank,
-        protected_token_budget: Option<u64>,
-        allowed: Option<&BTreeSet<SnapshotId>>,
-    ) -> Option<SnapshotQuote> {
-        self.simulate_quote_after_check(
-            rows,
-            keep_pages,
-            rank,
-            protected_token_budget,
-            allowed,
-            false,
-        )
-    }
-
     fn simulate_quote_after_check(
         mut self,
         rows: usize,
@@ -667,6 +649,7 @@ impl RequestScheduler {
             );
         }
         self.snapshot_pages = ranges.to_vec();
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -685,6 +668,7 @@ impl RequestScheduler {
 
     pub(super) fn reserve_snapshot_id(&mut self, id: SnapshotId) {
         assert!(self.free_snapshots.remove(&id));
+        self.bump_planning_revision();
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
             for page in range.clone() {
                 self.remove_free_page(PageId(page));
@@ -789,6 +773,41 @@ impl RequestScheduler {
         Some(current)
     }
 
+    fn try_select_snapshots_immediate(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        let keep_pages = keep_pages.max(self.decode_growth_pages());
+        let candidates =
+            allowed.map(|allowed| self.free_snapshots.intersection(allowed).copied().collect());
+        let active_candidates = candidates.as_ref().unwrap_or(&self.free_snapshots);
+        if self.free_pages.len() < keep_pages || active_candidates.len() < rows {
+            return None;
+        }
+        let backing = self.free_backing();
+        let snapshots = select_snapshots(
+            &backing,
+            &self.page_snapshot_refs,
+            &self.snapshot_pages,
+            active_candidates,
+            keep_pages,
+            rows,
+        )?;
+        Some(SnapshotQuote {
+            witness: snapshots.clone(),
+            snapshots,
+            victims: Vec::new(),
+            planned_rows: rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+        })
+    }
+
     fn simulate_snapshot_quote(
         &self,
         rows: usize,
@@ -797,12 +816,32 @@ impl RequestScheduler {
         protected_token_budget: Option<u64>,
         allowed: Option<&BTreeSet<SnapshotId>>,
     ) -> Option<SnapshotQuote> {
-        self.snapshot_quote_pool().simulate_quote(
+        if let Some(quote) = self.try_select_snapshots_immediate(
             rows,
             keep_pages,
             rank,
             protected_token_budget,
             allowed,
+        ) {
+            return Some(quote);
+        }
+        if self
+            .cache
+            .evictable_snapshots(Some(rank), true, protected_token_budget)
+            .next()
+            .is_none()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        SNAPSHOT_POOL_CLONES.set(SNAPSHOT_POOL_CLONES.get() + 1);
+        self.snapshot_quote_pool().simulate_quote_after_check(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            allowed,
+            true,
         )
     }
 
@@ -1259,6 +1298,7 @@ impl RequestScheduler {
 
     pub(super) fn release_snapshot(&mut self, id: SnapshotId) {
         assert!(self.free_snapshots.insert(id), "snapshot released twice");
+        self.bump_planning_revision();
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
             for page in range.clone() {
                 let count = &mut self.page_snapshot_refs[page as usize];
@@ -4150,5 +4190,95 @@ mod tests {
         assert!(!s.has_pinned_eviction_pressure());
         s.ensure_resources(1, 0).unwrap();
         assert!(!s.has_pinned_eviction_pressure());
+    }
+
+    #[test]
+    fn direct_quote_avoids_pool_clone_on_immediate_hit_and_unevictable_miss() {
+        let mut scheduler = super::super::tests::scheduler(4, 32, 4);
+        let rank = capture_rank();
+
+        // Immediate fast path: both rows == planned_rows and rows < planned_rows succeed
+        // without cloning SnapshotQuotePool or running eviction simulation.
+        SNAPSHOT_POOL_CLONES.set(0);
+        STORAGE_SIMULATIONS.set(0);
+        let q1 = scheduler
+            .quote_snapshots_preserving_with_budget(1, 1, 0, rank, None)
+            .expect("single-row immediate quote");
+        assert!(q1.victims.is_empty());
+        assert_eq!(q1.snapshots.len(), 1);
+        let q2 = scheduler
+            .quote_snapshots_preserving_with_budget(1, 2, 0, rank, None)
+            .expect("preserving immediate quote");
+        assert!(q2.victims.is_empty());
+        assert_eq!(q2.snapshots.len(), 1);
+        assert_eq!(q2.witness.len(), 2);
+        assert_eq!(SNAPSHOT_POOL_CLONES.get(), 0);
+        assert_eq!(STORAGE_SIMULATIONS.get(), 0);
+
+        // Exhaust snapshots with zero evictable checkpoints: still zero pool clones.
+        for _ in 0..4 {
+            assert!(scheduler.reserve_snapshot(0).is_some());
+        }
+        SNAPSHOT_POOL_CLONES.set(0);
+        STORAGE_SIMULATIONS.set(0);
+        assert!(
+            scheduler
+                .quote_snapshots_preserving_with_budget(1, 1, 0, rank, None)
+                .is_none()
+        );
+        assert_eq!(SNAPSHOT_POOL_CLONES.get(), 0);
+        assert_eq!(STORAGE_SIMULATIONS.get(), 0);
+    }
+
+    #[test]
+    fn prefix_coalesce_stamp_skips_recheck_on_clock_advance_and_invalidates_on_mutations() {
+        let mut scheduler = super::super::tests::scheduler(4, 32, 4);
+        let h = scheduler.admit(super::super::tests::spec(64, 8)).unwrap();
+        let leader = super::super::PrefixLeader {
+            handle: h,
+            matched_tokens: 64,
+            key: scheduler.request(h).unwrap().history.key_at(64).unwrap(),
+        };
+        let stamp0 = scheduler.prefix_coalesce_stamp();
+        assert_eq!(
+            scheduler.is_prefix_leader_active_cached(leader, None, || {}),
+            Some(stamp0)
+        );
+
+        // Clock advancement alone must not invalidate the planning watermark.
+        scheduler.advance_to(1_000_000).unwrap();
+        assert_eq!(scheduler.prefix_coalesce_stamp(), stamp0);
+        let mut rechecked = false;
+        assert_eq!(
+            scheduler.is_prefix_leader_active_cached(leader, Some(stamp0), || rechecked = true),
+            Some(stamp0)
+        );
+        assert!(!rechecked, "unchanged watermark must skip leader recheck");
+
+        // Any state mutation advances the watermark and forces recheck.
+        let h2 = scheduler.admit(super::super::tests::spec(32, 8)).unwrap();
+        let stamp1 = scheduler.prefix_coalesce_stamp();
+        assert_ne!(stamp1, stamp0);
+        let mut rechecked = false;
+        assert_eq!(
+            scheduler.is_prefix_leader_active_cached(leader, Some(stamp0), || rechecked = true),
+            Some(stamp1)
+        );
+        assert!(rechecked, "admission must invalidate watermark and recheck");
+
+        // Host restore hint clearing and cancellation also advance the watermark.
+        scheduler.clear_host_restore_hints();
+        let stamp2 = scheduler.prefix_coalesce_stamp();
+        assert_ne!(stamp2, stamp1);
+        scheduler.cancel(h2).unwrap();
+        let stamp3 = scheduler.prefix_coalesce_stamp();
+        assert_ne!(stamp3, stamp2);
+        scheduler.cancel(h).unwrap();
+        let mut rechecked = false;
+        assert_eq!(
+            scheduler.is_prefix_leader_active_cached(leader, Some(stamp3), || rechecked = true),
+            None
+        );
+        assert!(rechecked, "leader cancellation must invalidate watermark");
     }
 }

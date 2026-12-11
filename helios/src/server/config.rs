@@ -470,6 +470,24 @@ impl Bootstrap {
                 .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
                 .ok_or("scheduler_checkpoint_extra_work_fraction must be finite and between zero and one")?;
         }
+        if let Some(value) = object.get("scheduler_prefix_coalesce_wait_fraction") {
+            reject_for_diffusion(
+                model.contract.is_diffusion_only(),
+                "scheduler_prefix_coalesce_wait_fraction",
+            )?;
+            scheduling_policy.prefix_coalesce_wait_fraction = value.as_f64()
+                .ok_or("scheduler_prefix_coalesce_wait_fraction must be a number")?;
+        }
+        for (name, field) in [
+            ("scheduler_prefix_coalesce_min_wait_ms", &mut scheduling_policy.prefix_coalesce_min_wait_ms),
+            ("scheduler_prefix_coalesce_max_wait_ms", &mut scheduling_policy.prefix_coalesce_max_wait_ms),
+        ] {
+            if let Some(value) = object.get(name) {
+                reject_for_diffusion(model.contract.is_diffusion_only(), name)?;
+                *field = value.as_u64().ok_or_else(|| format!("{name} must be a nonnegative integer"))?;
+            }
+        }
+        scheduling_policy.validate_prefix_policy()?;
         if let Some(value) = object.get("mtp_adaptive_verification_alpha") {
             reject_for_diffusion(
                 model.contract.is_diffusion_only(),
@@ -911,6 +929,30 @@ mod tests {
                 assert_eq!(defaults.server.diffusion_scheduling_policy.delivery_fairness, 0.0);
                 assert_eq!(defaults.server.diffusion_scheduling_policy.step_age_price, 0.0);
                 assert!(defaults.server.diffusion_scheduling_policy.fairness > 0.0);
+            }
+            assert_eq!(defaults.server.scheduling_policy.prefix_coalesce_max_wait_ms, 0);
+            let mut prefix = configured.clone();
+            prefix["scheduler_prefix_coalesce_min_wait_ms"] = json!(17);
+            prefix["scheduler_prefix_coalesce_max_wait_ms"] = json!(45);
+            prefix["scheduler_prefix_coalesce_wait_fraction"] = json!(2.5);
+            let loaded = Bootstrap::load(&prefix.to_string(), &manifest).unwrap();
+            let mut scheduler = crate::scheduler::RequestScheduler::new(
+                loaded.model.identity, loaded.model.limits,
+                crate::model::scheduler_capabilities_with_manifest(&loaded.model, &manifest).unwrap(),
+            ).unwrap();
+            scheduler.configure_policy(loaded.server.scheduling_policy).unwrap();
+            let policy = scheduler.policy();
+            assert_eq!((policy.prefix_coalesce_min_wait_ms, policy.prefix_coalesce_max_wait_ms), (17, 45));
+            assert_eq!(policy.prefix_coalesce_wait_fraction, 2.5);
+            for (key, value) in [
+                ("scheduler_prefix_coalesce_min_wait_ms", json!(46)),
+                ("scheduler_prefix_coalesce_max_wait_ms", json!(1.5)),
+                ("scheduler_prefix_coalesce_wait_fraction", json!("NaN")),
+            ] {
+                let mut bad = prefix.clone();
+                bad[key] = value;
+                let error = Bootstrap::load(&bad.to_string(), &manifest).err().unwrap();
+                assert!(error.to_string().contains(key), "{error}");
             }
             for fraction in [0.0, 0.05, 1.0] {
                 let mut overrides = configured.clone();

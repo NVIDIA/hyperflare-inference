@@ -75,6 +75,21 @@ use the ordinary preparation stages. Equivalent test states are pruned using
 selected request, submission, retirement, resource, and statistics fields.
 This is bounded conformance testing, not exhaustive Rust-state exploration.
 
+Prefix coalescing happens in the worker queue before slot admission. Its deadline
+and leader handle are not states in `Lifecycle.tla`. The CPU worker tests in
+`server::runtime::phase_tests` exercise one leader, two waiting followers and an
+unrelated admission through checkpoint publication and restore. Separate cases
+expire a follower's deadline, replace a cancelled leader in the same slot, and
+compare a 70-token leader cut with 69- and 70-token host checkpoints under
+inbound pressure. A pending pool ticket answers after grace expiry with 69, 70
+or 71 tokens; equal-depth answers with different transfer costs exercise the
+same profitability decision as admission. Separate admission tests exercise the
+row-only latency floor by source tier. A separate restore publishes the waited
+key between two export offers, before local copy-out.
+`check.py --mutations` checks zero-wait, publication, equal-depth host
+preference, late pool completion, restore cost rejection and same-batch
+headroom refresh; these behavioral tests do not prove wall-clock liveness.
+
 Each operation emits its before state, action, and after state. The runner writes
 these observed edges into a temporary `Observed.tla` module whose `Observed.cfg`
 retains every `INVARIANT` from `<module>.cfg` alongside `INVARIANT Corresponds`.
