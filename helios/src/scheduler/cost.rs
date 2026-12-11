@@ -231,18 +231,23 @@ impl PrefillPredictor {
                 // capacity only ever seen as a deep-context tail chunk keeps its measured
                 // runtime at pos_h_at_umax and scales upward at deeper contexts rather than
                 // staying flat forever and hijacking larger prefill capacities. Cap both shift
-                // and theta[2] together so the measured point stays anchored identically while
-                // keeping theta[0] >= 0 and base_at_umax - applied_shift >= 0.25 * base_at_umax.
+                // and theta[2] together at 0.75 * base_at_umax, absorbing from theta[1] * pos_u_max
+                // first (matching h's linear scaling with u) and any remainder from theta[0] so
+                // theta[0] == 0 fits still borrow context slope while keeping theta >= 0 and
+                // base'_at_umax >= 0.25 * base_at_umax.
                 let shift = theta2 * self.pos_h_at_umax;
                 let base_at_umax = self.theta[0] + self.theta[1] * self.pos_u_max;
-                let max_shift = self.theta[0].min(0.75 * base_at_umax);
+                let max_shift = 0.75 * base_at_umax;
                 let applied_theta2 = if shift > max_shift {
                     max_shift / self.pos_h_at_umax
                 } else {
                     theta2
                 };
                 let applied_shift = applied_theta2 * self.pos_h_at_umax;
-                self.theta[0] = (self.theta[0] - applied_shift).max(0.0);
+                let from_t1 = applied_shift.min(self.theta[1] * self.pos_u_max);
+                self.theta[1] = (self.theta[1] - from_t1 / self.pos_u_max).max(0.0);
+                let from_t0 = applied_shift - from_t1;
+                self.theta[0] = (self.theta[0] - from_t0).max(0.0);
                 self.pos_t_at_umax =
                     (self.pos_t_at_umax - applied_shift).max(0.25 * self.pos_t_at_umax);
                 applied_theta2
@@ -561,6 +566,9 @@ impl PrefillCostModel {
         let mut best_sse = f64::INFINITY;
         let mut best_params = usize::MAX;
         for mask in 1u8..8u8 {
+            if !has_deep_context && (mask & 4) != 0 {
+                continue;
+            }
             let mut idx = [0usize; 3];
             let mut k = 0usize;
             for j in 0..3 {
@@ -4124,9 +4132,11 @@ mod tests {
         );
         assert!(pred.theta[0] >= 0.0);
 
-        // Also verify the tighter theta[0] < 0.75 * base_at_umax cap when theta[1] > 0:
-        // two observations in the same deep context stratum (>= 131_072) keep has_deep_context = false,
-        // with theta = [4 ms, 8 ms, 0] at u = 0.5 -> 8 ms, u = 1.0 -> 12 ms (max_shift = min(4, 9) = 4 ms).
+        // Also verify absorbing the borrowed shift from theta[1] * pos_u_max first (then theta[0])
+        // up to 0.75 * base_at_umax: two observations in the same deep context stratum (>= 131_072)
+        // keep has_deep_context = false, with theta = [4 ms, 8 ms, 0] at u = 0.5 -> 8 ms,
+        // u = 1.0 -> 12 ms (max_shift = 0.75 * 12 = 9 ms; absorbs 8 ms from theta[1] and 1 ms
+        // from theta[0], leaving theta' = [3 ms, 0 ms, 9/32 ms]).
         let mut partial_costs = ActionCosts::prepared(&graphs, 1).unwrap();
         partial_costs.advance_to(1_000_000_000, 30_000_000_000);
         partial_costs.observe(
@@ -4148,16 +4158,114 @@ mod tests {
         let partial_pred = partial_costs
             .prefill_predictor(GraphKind::Prefill, 4096)
             .expect("p4096 partial+full predictor must exist");
-        assert!(partial_pred.theta[0] >= 0.0);
+        assert!(partial_pred.theta[0] >= 0.0 && partial_pred.theta[1] >= 0.0);
         assert_eq!(
             partial_pred.predict(4096, 131_072),
             12 * MS,
-            "theta[0]-capped borrowed slope must preserve the exact measured deep anchor (12 ms)"
+            "capped borrowed slope must preserve the exact measured deep anchor (12 ms)"
         );
         assert_eq!(
             partial_pred.predict(4096, 0),
-            8 * MS,
-            "theta[0]-capped zero-context prediction must stay >= 0.25 * base_at_umax (8 ms)"
+            3 * MS,
+            "capped zero-context prediction must equal 0.25 * base_at_umax (3 ms)"
+        );
+        assert_eq!(
+            partial_pred.predict(4096, 262_144),
+            21 * MS,
+            "deeper context must scale monotonically beyond the measured deep anchor (3 + 9*2 = 21 ms)"
+        );
+    }
+
+    #[test]
+    fn single_stratum_theta0_zero_and_multi_position_fits_never_collapse_or_zero_borrowed_slope() {
+        const MS: u64 = 1_000_000;
+        let graphs = vec![
+            make_test_graph("p8192", GraphKind::Prefill, 1, 8192),
+            make_test_graph("p4096", GraphKind::Prefill, 1, 4096),
+        ];
+        let step_at = |cap, work, pos| ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: pos,
+                tokens: work,
+            }],
+            requires_feedback: false,
+        };
+
+        // Case 1: proportional single-stratum fill observations select mask = 2 (theta[0] == 0,
+        // theta[1] = 8 ms). Borrowing context slope from p8192 must absorb from theta[1] rather
+        // than choking on theta[0] == 0, preserving both measured points and scaling deeper context.
+        let mut mask2_costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        mask2_costs.advance_to(1_000_000_000, 30_000_000_000);
+        mask2_costs.observe(&step_at(8192, 8192, 0), make_test_timing(20 * MS));
+        // h = 1.0 * 32768 / 4096 = 8.0 => theta2_8192 = 8 ms / 8 = 1.0 ms => borrowed theta2_4096 = 0.5 ms
+        mask2_costs.observe(&step_at(8192, 8192, 32_768), make_test_timing(28 * MS));
+        // Both points lie in ctx_bin = 1 (4K..32K): exact mask = 2 fit theta = [0, 8 ms, 0].
+        mask2_costs.observe(&step_at(4096, 1024, 32_768), make_test_timing(2 * MS));
+        mask2_costs.observe(&step_at(4096, 4096, 32_768), make_test_timing(8 * MS));
+        let pred_m2 = mask2_costs
+            .prefill_predictor(GraphKind::Prefill, 4096)
+            .expect("p4096 mask=2 predictor must exist");
+        assert!(!pred_m2.has_deep_context());
+        assert!(pred_m2.theta[2] > 0.0, "theta[0] == 0 fit must still borrow positive context slope");
+        assert_eq!(pred_m2.predict(1024, 32_768), 2 * MS);
+        assert_eq!(pred_m2.predict(4096, 32_768), 8 * MS);
+        assert_eq!(
+            pred_m2.predict(4096, 131_072),
+            20 * MS,
+            "borrowed slope must scale deeper context (4 + 32 * 0.5 = 20 ms)"
+        );
+
+        // Case 2: two fill-bin observations at different positions within one context stratum
+        // (ctx_bin = 1: 4K..32K). Previously fit() could choose mask = 4 (theta = [0, 0, theta2]),
+        // causing with_borrowed_context_slope to zero theta[2] -> 1 ns everywhere and persist 1 ns.
+        let mut single_stratum = ActionCosts::prepared(&graphs, 1).unwrap();
+        single_stratum.advance_to(1_000_000_000, 30_000_000_000);
+        single_stratum.observe(&step_at(8192, 8192, 0), make_test_timing(20 * MS));
+        single_stratum.observe(&step_at(8192, 8192, 32_768), make_test_timing(28 * MS));
+        single_stratum.observe(&step_at(4096, 1024, 4_096), make_test_timing(1 * MS));
+        single_stratum.observe(&step_at(4096, 4096, 16_384), make_test_timing(16 * MS));
+
+        let pred_ss = single_stratum
+            .prefill_predictor(GraphKind::Prefill, 4096)
+            .expect("p4096 single-stratum predictor must exist");
+        assert!(!pred_ss.has_deep_context());
+        assert!(
+            pred_ss.theta[0] + pred_ss.theta[1] > 0.0,
+            "single-stratum fit must never collapse base theta[0..2] to zero"
+        );
+        let dur_zero = single_stratum
+            .prefill_duration(GraphKind::Prefill, 4096, 4096, 0)
+            .expect("p4096 zero-context duration must exist");
+        let dur_16k = single_stratum
+            .prefill_duration(GraphKind::Prefill, 4096, 4096, 16_384)
+            .expect("p4096 16k duration must exist");
+        let dur_128k = single_stratum
+            .prefill_duration(GraphKind::Prefill, 4096, 4096, 131_072)
+            .expect("p4096 128k duration must exist");
+        assert!(
+            dur_zero >= 2 * MS,
+            "zero-context prediction must stay positive and realistic, got {dur_zero} ns"
+        );
+        assert!(
+            dur_16k >= 4 * MS && dur_128k > dur_16k,
+            "single-stratum relative-error NNLS fit (80/17 ms = 4.71 ms at 16k) must remain anchored and grow with context: 16k={dur_16k}, 128k={dur_128k}"
+        );
+        let saved = single_stratum.retained_durations();
+        let p4096_saved = saved
+            .iter()
+            .find(|r| r.key == "Prefill:1:0:4096:0:0")
+            .expect("p4096 must be persisted");
+        assert!(
+            p4096_saved.nanos >= 1 * MS,
+            "persisted zero-context estimate must never collapse to 1 ns, got {:?}",
+            p4096_saved
         );
     }
 
