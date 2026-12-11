@@ -4540,8 +4540,8 @@ mod tests {
         // `DiskReader::gather` (`workers = 2` scoped `flare-table-io-*` helpers) and
         // `copy_cached_hits` (`hits.len() >= 2048` scoped fan-out helpers) with
         // `crate::os::unpin_current_thread()` on worker entry.
-        let rows = 64usize;
-        let row_bytes = 64usize;
+        let rows = 2304usize;
+        let row_bytes = 2048usize;
         let data: Vec<u8> = (0..rows * row_bytes)
             .map(|i| ((i * 31 + 7) & 0xff) as u8)
             .collect();
@@ -4553,7 +4553,10 @@ mod tests {
         std::fs::write(&path, &data).unwrap();
         let file = Arc::new(open_file(&path).unwrap());
         let planes = Planes::single(Plane::single(0, 0, rows * row_bytes, row_bytes));
-        let ids: Vec<i64> = (0..2560usize).map(|i| (i % rows) as i64).collect();
+        // 2304 unique rows * 2048 B = 4.5 MiB = 72 64 KiB chunks (> lane_depth 64),
+        // exercising both `DiskReader::gather` (`flare-table-io-1` fan-out) and
+        // `copy_cached_hits` (`hit_groups.len() == 2304 >= PARALLEL_GATHER_MIN_ROWS`).
+        let ids: Vec<i64> = (0..rows).map(|i| i as i64).collect();
         let mut expected = vec![0u8; ids.len() * row_bytes];
         for (slot, &id) in ids.iter().enumerate() {
             let r = id as usize;
@@ -4567,18 +4570,18 @@ mod tests {
                 std::slice::from_ref(&file),
                 &planes,
                 false,
-                512 << 10,
+                8 << 20,
                 ids.len(),
                 Arc::default(),
                 2,
                 false,
             )
             .unwrap();
-            // First gather populates disk lanes (`flare-table-io-1`) + row cache.
+            // First gather spans 72 64 KiB reads (`lane_fanout(72, 2) == Some((2, 36))`) -> spawns `flare-table-io-1`.
             let mut out1 = vec![0xAAu8; expected.len()];
             reader.gather(&planes, &ids, &mut out1).unwrap();
             assert_eq!(out1, expected);
-            // Second gather hits the row cache for all 2560 rows (>= 2048 -> `copy_cached_hits` fan-out).
+            // Second gather hits the row cache for all 2304 unique rows (`>= 2048` -> `copy_cached_hits` fan-out).
             let mut out2 = vec![0xBBu8; expected.len()];
             reader.gather(&planes, &ids, &mut out2).unwrap();
             assert_eq!(out2, expected);

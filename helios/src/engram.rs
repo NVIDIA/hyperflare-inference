@@ -2247,9 +2247,16 @@ impl Shared {
         }
         let layer = &self.layers[table];
         let (lane, state_rank, state_ranks) = layer.lane_routing(rank, self.ranks);
-        let states = layer.states[lane].lock().unwrap();
+        let states = layer.states[lane]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for staging in layer.staging[lane].iter() {
-            if let Some(error) = staging.error.lock().unwrap().as_ref() {
+            if let Some(error) = staging
+                .error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+            {
                 return Err(error.clone());
             }
         }
@@ -2274,9 +2281,16 @@ impl Shared {
         }
         let layer = &self.layers[table];
         let (lane, state_rank, state_ranks) = layer.lane_routing(rank, self.ranks);
-        let mut states = layer.states[lane].lock().unwrap();
+        let mut states = layer.states[lane]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for staging in layer.staging[lane].iter() {
-            if let Some(error) = staging.error.lock().unwrap().as_ref() {
+            if let Some(error) = staging
+                .error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+            {
                 return Err(error.clone());
             }
         }
@@ -2307,10 +2321,18 @@ impl Shared {
         let mut error = None;
         for layer in &self.layers {
             let (lane, state_rank, _) = layer.lane_routing(rank, self.ranks);
-            let mut states = layer.states[lane].lock().unwrap();
+            let mut states = layer.states[lane]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let frame = sequence as usize % STAGING_FRAMES;
             states[frame].finish(state_rank, sequence)?;
-            error = error.or_else(|| layer.staging[lane][frame].error.lock().unwrap().clone());
+            error = error.or_else(|| {
+                layer.staging[lane][frame]
+                    .error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            });
         }
         error.map_or(Ok(()), Err)
     }
