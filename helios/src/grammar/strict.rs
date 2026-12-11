@@ -4920,6 +4920,7 @@ mod tests {
                 (call.to_owned(), true),
                 (format!("Checking. {call}"), true),
                 (format!("{call}\n{call}"), !single_call),
+                (format!("{call}{call}"), !single_call),
                 (call.replace("Berlin</parameter>", "Berlin"), false),
                 (
                     call.replace('\x01', "<tool_call>")
