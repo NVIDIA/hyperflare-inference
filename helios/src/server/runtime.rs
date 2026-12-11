@@ -5186,11 +5186,25 @@ impl<'a> Worker<'a> {
                 StoreEvent::Stored {
                     checkpoint, result, ..
                 } => {
-                    if let Err(error) = &result {
-                        eprintln!(
-                            "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
-                            checkpoint.value()
-                        );
+                    match &result {
+                        Ok(bytes) => {
+                            let stats = store.stats();
+                            let rate_bps = if stats.slots_total > stats.intake_slots {
+                                flare_selene::INITIAL_MEMORY_RATE
+                            } else {
+                                flare_selene::INITIAL_STAGED_DISK_RATE
+                            };
+                            let transfer_ns = ((*bytes as f64 / rate_bps) * 1e9).round() as u64;
+                            let restore_ns = 2_000_000u64.saturating_add(transfer_ns);
+                            self.scheduler
+                                .mark_checkpoint_host_resident(checkpoint, Some(restore_ns));
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
+                                checkpoint.value()
+                            );
+                        }
                     }
                     self.metrics.host_retry_abandoned[5]
                         .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);

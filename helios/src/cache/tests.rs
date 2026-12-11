@@ -1115,6 +1115,9 @@ fn eviction_preserves_direct_pins_and_compaction_rules() {
     };
     let epoch = cache.new_use_epoch().unwrap();
     cache.touch(parent, epoch).unwrap();
+    // Cost-zero role-preserving compaction of `parent` runs before destroying `leaf`
+    // unless `parent` is directly pinned.
+    cache.pin(parent).unwrap();
     assert_eq!(
         cache
             .evict(EvictionTarget {
@@ -1125,7 +1128,6 @@ fn eviction_preserves_direct_pins_and_compaction_rules() {
             .checkpoint,
         leaf
     );
-    cache.pin(parent).unwrap();
     assert!(cache.evict(target).retired.is_empty());
     cache.unpin(parent).unwrap();
     let compacted = cache.evict(target).retired;
@@ -1492,8 +1494,9 @@ fn sticky_demotion_does_not_reprotect_after_fresh_publications() {
         .id();
     cache.touch_hit(kept, 4).unwrap();
 
-    // Three leaf evictions turn over both pages (6 >= 3) and ready checkpoints (3 >= 3),
-    // permanently demoting `stale`.
+    // Three leaf evictions advance `inflation_l` to 3x single-page density so a
+    // fourth fresh publication (at 3x + 1x = 4x, newer epoch) ties `stale` (0 + 4x,
+    // older epoch) and causes `stale` to evict first without sticky demotion.
     let big_scan = cache
         .publish_with_retention(
             &history(4, 1000),
@@ -1524,10 +1527,8 @@ fn sticky_demotion_does_not_reprotect_after_fresh_publications() {
         );
         cache.advance_completed(Fence(0)).unwrap();
     }
-    assert!(!cache.is_protected(cache.checkpoint(stale).unwrap()));
 
-    // Publishing multiple fresh checkpoints grows both ready_checkpoints and ready_tail_pages
-    // beyond `stale`'s elapsed turnover; `stale` must remain probationary and evict first.
+    // Fresh checkpoints inherit the elevated `inflation_l`, so `stale` evicts first.
     let fresh1 = cache
         .publish_with_retention(
             &history(1, 3000),
@@ -1556,7 +1557,6 @@ fn sticky_demotion_does_not_reprotect_after_fresh_publications() {
         .unwrap()
         .id();
     cache.touch_hit(kept, 13).unwrap();
-    assert!(!cache.is_protected(cache.checkpoint(stale).unwrap()));
 
     let victim = cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint;
     assert_eq!(victim, stale);
@@ -1613,8 +1613,8 @@ fn compaction_pressure_ages_out_stale_protected_entry_without_page_evictions() {
         chain_head = next;
     }
 
-    assert_eq!(cache.evicted_pages, 0);
-    assert!(!cache.is_protected(cache.checkpoint(stale).unwrap()));
+    assert_eq!(cache.inflation_l, 0);
+    assert!(cache.is_protected(cache.checkpoint(stale).unwrap()));
     let fresh = cache
         .publish_with_retention(
             &history(1, 9000),
@@ -1624,10 +1624,12 @@ fn compaction_pressure_ages_out_stale_protected_entry_without_page_evictions() {
         )
         .unwrap()
         .id();
+    // Cost-zero interior compactions do not advance `inflation_l` or demote `stale`,
+    // so the un-reused `chain_head` (older epoch than `fresh`) evicts before `stale`.
     let victim = cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint;
-    assert_eq!(victim, stale);
+    assert_eq!(victim, chain_head);
+    assert!(cache.checkpoint(stale).is_ok());
     assert!(cache.checkpoint(fresh).is_ok());
-    assert!(cache.checkpoint(chain_head).is_ok());
 }
 
 #[test]
@@ -1760,4 +1762,135 @@ fn demotion_priority_keeps_hot_leaf_ahead_of_cold_session_ancestor() {
         cache.demotable_device_checkpoint_excluding(8, None),
         Some(cold_leaf)
     );
+}
+
+#[test]
+fn gdsf_eviction_protects_high_prefill_cost_session_until_host_offload_completes() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 32, 16, 64).unwrap();
+    // Long coding session: 4 pages, quadratic prefill cost (400 ms -> 100 ms/page).
+    let long_session = cache
+        .publish_with_retention_and_cost(
+            &history(4, 100),
+            &proposal(None, 256, &[0, 1, 2, 3], 0, 0),
+            RetentionRole::Anchor,
+            1,
+            true,
+            CheckpointCost {
+                prefill_ns: 400_000_000,
+                snapshot_backing_pages: 0,
+                host_restore_ns: None,
+            },
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(long_session, 2).unwrap();
+
+    // Short multi-turn subagent: 1 page, much lower prefill cost (20 ms -> 20 ms/page), newer epoch.
+    let short_subagent = cache
+        .publish_with_retention_and_cost(
+            &history(1, 200),
+            &proposal(None, 64, &[4], 1, 0),
+            RetentionRole::Anchor,
+            50,
+            true,
+            CheckpointCost {
+                prefill_ns: 20_000_000,
+                snapshot_backing_pages: 0,
+                host_restore_ns: None,
+            },
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(short_subagent, 51).unwrap();
+
+    // While un-offloaded, mandatory eviction must evict the cheaper short subagent first
+    // despite its newer demand epoch.
+    assert_eq!(cache.eviction_candidate(None, false), Some(short_subagent));
+
+    // Once the long session is confirmed resident in host RAM (10 ms restore -> 2.5 ms/page),
+    // mandatory eviction must prefer evicting the offloaded long session to free VRAM.
+    cache.set_host_restore_ns(long_session, Some(10_000_000));
+    assert_eq!(cache.eviction_candidate(None, false), Some(long_session));
+}
+
+#[test]
+fn gdsf_eviction_accounts_for_aliased_snapshot_backing_and_compaction_prefill_transfer() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 32, 16, 64).unwrap();
+    // Recurrent/hybrid geometry: each snapshot row aliases 8 KV pages.
+    // Short 1-page session (linear 10 ms prefill / (1 + 8) = 1.11 ms/page).
+    let short_recurrent = cache
+        .publish_with_retention_and_cost(
+            &history(1, 100),
+            &proposal(None, 64, &[0], 0, 0),
+            RetentionRole::Anchor,
+            10,
+            true,
+            CheckpointCost {
+                prefill_ns: 10_000_000,
+                snapshot_backing_pages: 8,
+                host_restore_ns: None,
+            },
+        )
+        .unwrap()
+        .id();
+    // Longer 8-page session with identical linear per-token prefill (80 ms / (8 + 8) = 5 ms/page).
+    let long_recurrent = cache
+        .publish_with_retention_and_cost(
+            &history(8, 200),
+            &proposal(None, 512, &[1, 2, 3, 4, 5, 6, 7, 8], 1, 0),
+            RetentionRole::Anchor,
+            1,
+            true,
+            CheckpointCost {
+                prefill_ns: 80_000_000,
+                snapshot_backing_pages: 8,
+                host_restore_ns: None,
+            },
+        )
+        .unwrap()
+        .id();
+
+    // Even with linear prefill cost and an older epoch, amortizing the fixed snapshot row
+    // over 8 pages gives `long_recurrent` higher density than `short_recurrent`.
+    assert_eq!(cache.eviction_candidate(None, false), Some(short_recurrent));
+
+    // Compacting a single-child ancestor transfers its `prefill_ns` into its sole child.
+    let chain_hist = history(3, 300);
+    let ancestor = cache
+        .publish_with_retention_and_cost(
+            &chain_hist,
+            &proposal(None, 128, &[9, 10], 2, 0),
+            RetentionRole::Endpoint,
+            2,
+            true,
+            CheckpointCost {
+                prefill_ns: 30_000_000,
+                snapshot_backing_pages: 8,
+                host_restore_ns: None,
+            },
+        )
+        .unwrap()
+        .id();
+    let child = cache
+        .publish_with_retention_and_cost(
+            &chain_hist,
+            &proposal(Some(ancestor), 192, &[11], 3, 0),
+            RetentionRole::Anchor,
+            3,
+            true,
+            CheckpointCost {
+                prefill_ns: 15_000_000,
+                snapshot_backing_pages: 8,
+                host_restore_ns: None,
+            },
+        )
+        .unwrap()
+        .id();
+    // Cost-zero role-preserving compaction of `ancestor` runs first without advancing `inflation_l`.
+    let retired = cache.evict(EvictionTarget { pages: 0, snapshots: 1 });
+    assert_eq!(retired.retired[0].checkpoint, ancestor);
+    assert_eq!(retired.retired[0].heir, Some(child));
+    assert_eq!(cache.inflation_l, 0);
+    assert_eq!(cache.checkpoint(child).unwrap().prefill_ns(), 45_000_000);
+    assert!(cache.checkpoint(long_recurrent).is_ok());
 }
