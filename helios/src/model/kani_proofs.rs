@@ -187,12 +187,12 @@ fn completions_meeting_token_and_cursor_requirements_are_accepted() {
 #[kani::proof]
 fn output_readback_bytes_matches_wide_arithmetic_and_rejects_overflow() {
     let per_item_bytes: usize = kani::any();
-    let active_batch: usize = kani::any();
-    let wide = (per_item_bytes as u128) * (active_batch as u128);
-    let expected = (per_item_bytes > 0 && active_batch > 0 && wide <= usize::MAX as u128)
+    let batch_capacity: usize = kani::any();
+    let wide = (per_item_bytes as u128) * (batch_capacity as u128);
+    let expected = (per_item_bytes > 0 && batch_capacity > 0 && wide <= usize::MAX as u128)
         .then_some(wide as usize);
     assert_eq!(
-        crate::execution::checked_output_readback_bytes(per_item_bytes, active_batch),
+        crate::execution::checked_output_readback_bytes(per_item_bytes, batch_capacity),
         expected
     );
 }

@@ -1351,8 +1351,8 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         let Some(descriptor) = self.local.manifest().graphs.get(graph) else {
             return Ok(None);
         };
-        let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();
-        let blocks_following = blocks_following || !descriptor.can_pipeline();
+        let (requires_empty_queue, blocks_following) =
+            protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
         if self.poison.is_some()
             || self.shutdown.is_some()
             || !protocol::can_submit_pending_step(

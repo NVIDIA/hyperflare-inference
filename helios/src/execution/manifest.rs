@@ -196,13 +196,13 @@ pub struct OutputReadback {
     pub rank_zero_only: bool,
 }
 
-/// Compute checked byte extent for reading back `active_batch` leading items from an output buffer.
+/// Compute checked byte extent for an output buffer covering `batch_capacity` items.
 pub(crate) fn checked_output_readback_bytes(
     per_item_bytes: usize,
-    active_batch: usize,
+    batch_capacity: usize,
 ) -> Option<usize> {
     per_item_bytes
-        .checked_mul(active_batch)
+        .checked_mul(batch_capacity)
         .filter(|&bytes| bytes > 0)
 }
 

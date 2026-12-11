@@ -240,8 +240,10 @@ impl DeploymentCapabilities {
         let is_spec_graph = |graph: &rwire::GraphContract, exec: Option<&rwire::ExecutionGraph>| {
             match exec {
                 Some(eg) => {
+                    let is_diffusion = crate::execution::GraphKind::try_from(eg.kind.as_str())
+                        .is_ok_and(crate::execution::GraphKind::is_diffusion);
                     eg.kind != "decode"
-                        && eg.speculation_enabled != Some(false)
+                        && (is_diffusion || eg.speculation_enabled != Some(false))
                         && eg.draft_source != 2
                 }
                 None => graph.kind != rwire::GraphOperation::Decode as i32,
@@ -4521,5 +4523,70 @@ mod tests {
                 .unwrap(),
             Feasibility::Feasible
         );
+    }
+
+    #[test]
+    fn from_bodies_counts_diffusion_state_rows_under_speculation_when_speculation_disabled() {
+        let dep = pwire::DeploymentBody {
+            deployment_id: "sm120-spec-omni".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            contract: Some(rwire::ServingContract {
+                max_active: Some(2),
+                speculative_widths: vec![1, 4],
+                speculative_token_capacity: 8,
+                model_contract: Some(rwire::ModelContract {
+                    graphs: vec![
+                        rwire::GraphContract {
+                            graph: "spec_b1_w4".into(),
+                            kind: rwire::GraphOperation::Speculative as i32,
+                            state_rows_per_request: 2,
+                            ..Default::default()
+                        },
+                        rwire::GraphContract {
+                            graph: "diffusion_denoise_b1".into(),
+                            kind: rwire::GraphOperation::DiffusionDenoise as i32,
+                            state_rows_per_request: 4,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rank = pwire::RankBody {
+            rank: 0,
+            execution: Some(rwire::Execution {
+                max_active: 2,
+                graphs: vec![
+                    rwire::ExecutionGraph {
+                        name: "spec_b1_w4".into(),
+                        kind: "speculative".into(),
+                        batch_capacity: 1,
+                        token_capacity: 4,
+                        draft_tokens: Some(3),
+                        verify_tokens: Some(4),
+                        draft_source: 1,
+                        speculation_enabled: Some(true),
+                        ..Default::default()
+                    },
+                    rwire::ExecutionGraph {
+                        name: "diffusion_denoise_b1".into(),
+                        kind: "diffusion_denoise".into(),
+                        batch_capacity: 1,
+                        token_capacity: 256,
+                        speculation_enabled: Some(false),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cap = DeploymentCapabilities::from_bodies(0, "gb202", &dep, &[rank]).unwrap();
+        assert_eq!(cap.spec_state_rows_per_request, 4);
+        assert_eq!(cap.plain_state_rows_per_request, 4);
     }
 }

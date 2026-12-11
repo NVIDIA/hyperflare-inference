@@ -242,7 +242,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        9,
+        10,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,

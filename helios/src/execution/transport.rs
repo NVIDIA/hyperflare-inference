@@ -1271,9 +1271,12 @@ impl GraphExecutor {
         let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
             Error::execution(ExecutionError::State, "graph index out of range")
         })?;
-        let has_outputs = !graph.output_bindings.is_empty();
-        let blocks_following = blocks_following || !graph.can_pipeline();
-        let requires_empty_queue = requires_empty_queue || has_outputs;
+        let (requires_empty_queue, blocks_following) =
+            super::threaded::protocol::effective_step_barriers(
+                graph,
+                requires_empty_queue,
+                blocks_following,
+            );
         let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
             graph.kind,
             requires_empty_queue,

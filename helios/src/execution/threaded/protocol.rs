@@ -63,6 +63,18 @@ pub(crate) fn can_submit_pending<P: PendingFrame>(
         })
 }
 
+/// Returns effective `(requires_empty_queue, blocks_following)` barrier flags
+/// after incorporating `descriptor`'s bulk output readback and pipelining rules.
+pub(in crate::execution) fn effective_step_barriers(
+    descriptor: &crate::execution::GraphDescriptor,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+) -> (bool, bool) {
+    let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();
+    let blocks_following = blocks_following || !descriptor.can_pipeline();
+    (requires_empty_queue, blocks_following)
+}
+
 pub(crate) fn can_submit_pending_step<P: PendingFrame>(
     pending: &VecDeque<P>,
     graph: usize,
@@ -73,8 +85,8 @@ pub(crate) fn can_submit_pending_step<P: PendingFrame>(
     let Some(descriptor) = manifest.graphs.get(graph) else {
         return false;
     };
-    let blocks_following = blocks_following || !descriptor.can_pipeline();
-    let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();
+    let (requires_empty_queue, blocks_following) =
+        effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
     let pending_matches_predecessor =
         trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
             pending.iter().all(|frame| {
