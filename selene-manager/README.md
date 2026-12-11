@@ -117,7 +117,11 @@ default is too small). Budgets cover record and window extents, not total proces
 - **Keep `--nvme` larger than `--memory`.** `--nvme` bounds rounded arena extents, padded disk
   files, expected disk sizes of unfinished puts, and two-window staging holds of streamed puts.
   Because DRAM eviction requires NVMe durability, a full `--nvme` budget blocks DRAM eviction
-  (`BUDGET`), and any record exceeding `--nvme` fails `OVERSIZE`.
+  (`BUDGET`), and any record exceeding `--nvme` fails `OVERSIZE`. Eviction uses independent L1
+  arena and L2 NVMe GDSF inflation clocks (`arena_inflation_l` and `disk_inflation_l`) with 4x
+  reuse credit on completed `Get` restores (protecting RAM-served shared ancestors in L1 and
+  restored endpoint tips in L2) while keeping single-child durable endpoint compaction clock-neutral
+  and LRU-ordered.
 - **NIC aggregate bottleneck.** Every cross-host copy passes through the manager's staging and
   data listener, so the manager host's NIC bounds aggregate cross-host bandwidth across all
   instances and ranks in both directions. Multi-process instances multiply concurrent transfers
@@ -167,9 +171,11 @@ recomputation.
 and legacy-role disk records keep available rows; an `Endpoint` tip omits its row when an
 ancestor on its path already holds a row on the same page. Expiry (`--max-age`) is off by
 default; when enabled, puts, gets, and child publications refresh the required chain in memory
-only. Recovery seeds timestamps from file `mtime`, so after restart a reused un-rewritten disk
-record can expire up to one `max-age` early, and enabling expiry on an existing root can expire
-old files on the first sweep. The 10 ms store tick sweeps each namespace at most once per minute
+only. Recovery seeds timestamps from file `mtime` and initializes GDSF reuse flags and clock bases to
+zero (per-process reuse protection resets on manager restart until records receive new completed
+`Get` restores), so after restart a reused un-rewritten disk record can expire up to one `max-age`
+early, and enabling expiry on an existing root can expire old files on the first sweep. The 10 ms
+store tick sweeps each namespace at most once per minute
 from oldest entry, skipping interior nodes, pins, and active I/O, removing up to 64 expired
 leaves per sweep and pruning childless page-only ancestors.
 
