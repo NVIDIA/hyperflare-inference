@@ -7,6 +7,7 @@
 //! Native ownership and reconstruction of prepared CUDA graph cores.
 
 mod archive;
+pub(crate) use archive::legacy_envelope_digest;
 mod cache_memory;
 #[cfg(test)]
 mod cooperative_tests;
