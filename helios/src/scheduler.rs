@@ -3002,6 +3002,11 @@ impl RequestScheduler {
         self.cache.set_host_restore_ns(id, restore_ns);
     }
 
+    /// Clear all host-resident restore latency hints after host-store eviction or expiry.
+    pub fn clear_host_restore_hints(&mut self) {
+        self.cache.clear_host_restore_hints();
+    }
+
     pub(crate) fn has_pinned_checkpoints(&self) -> bool {
         self.cache.has_pins()
     }

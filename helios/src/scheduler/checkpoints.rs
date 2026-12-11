@@ -461,6 +461,7 @@ impl RequestScheduler {
     /// when `candidate_start <= resident_start` or bounds are invalid, so callers can
     /// apply a cold fallback estimate. Returns `Some(0)` when both start positions
     /// price identically (for example, both fit in the same partial tail chunk).
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn estimate_prefill_delta_ns(
         &self,
         prompt_tokens: usize,
@@ -540,7 +541,8 @@ impl RequestScheduler {
                 measured
             }
         } else {
-            end.saturating_sub(start).saturating_mul(125_000)
+            end.saturating_sub(start)
+                .saturating_mul(crate::cache::FALLBACK_NS_PER_TOKEN)
         }
     }
 

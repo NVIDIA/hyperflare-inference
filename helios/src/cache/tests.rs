@@ -482,10 +482,10 @@ fn ancestor_compaction_preserves_pins_page_order_and_pending_gpu_reads() {
             .is_empty()
     );
     let reclaimed = cache.advance_completed(Fence(20)).unwrap().reusable;
-    assert_eq!(reclaimed.pages, [PageId(0), PageId(1), PageId(2)]);
+    assert_eq!(reclaimed.pages, [PageId(1), PageId(2), PageId(0)]);
     assert_eq!(
         reclaimed.snapshots,
-        [SnapshotId(1), SnapshotId(0), SnapshotId(2)]
+        [SnapshotId(1), SnapshotId(2), SnapshotId(0)]
     );
     assert_eq!(cache.stats().owned_pages, 0);
     assert_eq!(cache.stats().owned_snapshots, 0);
@@ -672,8 +672,8 @@ fn cancelled_request_unpins_but_shared_pages_wait_for_gpu_retirement() {
     );
     assert_eq!(cache.stats().owned_snapshots, 2);
     let reusable = cache.advance_completed(Fence(20)).unwrap().reusable;
-    assert_eq!(reusable.pages, [PageId(0), PageId(1)]);
-    assert_eq!(reusable.snapshots, [SnapshotId(0), SnapshotId(1)]);
+    assert_eq!(reusable.pages, [PageId(1), PageId(0)]);
+    assert_eq!(reusable.snapshots, [SnapshotId(1), SnapshotId(0)]);
     assert_eq!(cache.stats().owned_pages, 0);
     assert!(
         cache
@@ -958,28 +958,35 @@ fn bucket_digest_names_the_aligned_boundary_at_or_below_the_endpoint() {
 }
 
 #[test]
-fn oldest_ancestor_compacts_before_a_newer_unpinned_leaf() {
-    for target in [
-        EvictionTarget {
-            pages: 0,
-            snapshots: 1,
-        },
-        EvictionTarget {
-            pages: 1,
-            snapshots: 0,
-        },
-    ] {
-        let full = history(4, 0);
-        let mut cache = cache();
-        let root = created(&mut cache, &full, &proposal(None, 64, &[0], 0, 0));
-        let child = created(&mut cache, &full, &proposal(Some(root), 128, &[1], 1, 0));
-        let other = history(4, 9);
-        let leaf = created(&mut cache, &other, &proposal(None, 64, &[2], 2, 0));
-        let report = cache.evict(target);
-        assert_eq!(report.retired[0].checkpoint, root);
-        assert!(cache.checkpoint(leaf).is_ok());
-        assert_eq!(cache.page_chain(child).unwrap(), [PageId(0), PageId(1)]);
-    }
+fn oldest_ancestor_compacts_under_snapshot_pressure_and_leaf_evicts_under_page_pressure() {
+    let full = history(4, 0);
+    let other = history(4, 9);
+    // Snapshot-only pressure compacts `root` without losing `leaf` or `child`'s pages.
+    let mut cache_snap = cache();
+    let root = created(&mut cache_snap, &full, &proposal(None, 64, &[0], 0, 0));
+    let child = created(&mut cache_snap, &full, &proposal(Some(root), 128, &[1], 1, 0));
+    let leaf = created(&mut cache_snap, &other, &proposal(None, 64, &[2], 2, 0));
+    let report = cache_snap.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    assert_eq!(report.retired[0].checkpoint, root);
+    assert!(cache_snap.checkpoint(leaf).is_ok());
+    assert_eq!(cache_snap.page_chain(child).unwrap(), [PageId(0), PageId(1)]);
+
+    // Page pressure on a non-aliased cache evicts `leaf` (frees 1 page) instead of
+    // compacting `root` (frees 0 pages).
+    let mut cache_page = cache();
+    let root = created(&mut cache_page, &full, &proposal(None, 64, &[0], 0, 0));
+    let child = created(&mut cache_page, &full, &proposal(Some(root), 128, &[1], 1, 0));
+    let leaf = created(&mut cache_page, &other, &proposal(None, 64, &[2], 2, 0));
+    let report = cache_page.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(report.retired[0].checkpoint, leaf);
+    assert!(cache_page.checkpoint(root).is_ok());
+    assert!(cache_page.checkpoint(child).is_ok());
 }
 
 #[test]
@@ -1115,9 +1122,6 @@ fn eviction_preserves_direct_pins_and_compaction_rules() {
     };
     let epoch = cache.new_use_epoch().unwrap();
     cache.touch(parent, epoch).unwrap();
-    // Cost-zero role-preserving compaction of `parent` runs before destroying `leaf`
-    // unless `parent` is directly pinned.
-    cache.pin(parent).unwrap();
     assert_eq!(
         cache
             .evict(EvictionTarget {
@@ -1128,6 +1132,7 @@ fn eviction_preserves_direct_pins_and_compaction_rules() {
             .checkpoint,
         leaf
     );
+    cache.pin(parent).unwrap();
     assert!(cache.evict(target).retired.is_empty());
     cache.unpin(parent).unwrap();
     let compacted = cache.evict(target).retired;
@@ -1567,7 +1572,7 @@ fn sticky_demotion_does_not_reprotect_after_fresh_publications() {
 }
 
 #[test]
-fn compaction_pressure_ages_out_stale_protected_entry_without_page_evictions() {
+fn cost_zero_compactions_do_not_advance_inflation_clock_or_demote_reused_entry() {
     let mut cache = cache();
     let stale = cache
         .publish_with_retention(
@@ -1811,6 +1816,75 @@ fn gdsf_eviction_protects_high_prefill_cost_session_until_host_offload_completes
     // mandatory eviction must prefer evicting the offloaded long session to free VRAM.
     cache.set_host_restore_ns(long_session, Some(10_000_000));
     assert_eq!(cache.eviction_candidate(None, false), Some(long_session));
+
+    // Clearing host-restore hints (e.g., after host eviction/expiry) restores full prefill pricing.
+    cache.clear_host_restore_hints();
+    assert_eq!(cache.eviction_candidate(None, false), Some(short_subagent));
+}
+
+#[test]
+fn page_only_eviction_on_non_aliased_cache_evicts_cold_leaf_before_hot_interior_boundary() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 32, 16, 64).unwrap();
+    let active_hist = history(3, 100);
+    let interior_anchor = cache
+        .publish_with_retention_and_cost(
+            &active_hist,
+            &proposal(None, 128, &[0, 1], 0, 0),
+            RetentionRole::Anchor,
+            50,
+            true,
+            CheckpointCost {
+                prefill_ns: 200_000_000,
+                snapshot_backing_pages: 0,
+                host_restore_ns: None,
+            },
+        )
+        .unwrap()
+        .id();
+    let active_child = cache
+        .publish_with_retention_and_cost(
+            &active_hist,
+            &proposal(Some(interior_anchor), 192, &[2], 1, 0),
+            RetentionRole::Anchor,
+            51,
+            true,
+            CheckpointCost {
+                prefill_ns: 50_000_000,
+                snapshot_backing_pages: 0,
+                host_restore_ns: None,
+            },
+        )
+        .unwrap()
+        .id();
+    cache.pin(active_child).unwrap();
+
+    let cold_leaf = cache
+        .publish_with_retention_and_cost(
+            &history(1, 900),
+            &proposal(None, 64, &[3], 2, 0),
+            RetentionRole::Endpoint,
+            1,
+            true,
+            CheckpointCost {
+                prefill_ns: 20_000_000,
+                snapshot_backing_pages: 0,
+                host_restore_ns: None,
+            },
+        )
+        .unwrap()
+        .id();
+
+    // Requesting pages on a non-aliased cache must evict `cold_leaf` (releases 1 KV page)
+    // instead of stripping `interior_anchor` (releases 0 KV pages).
+    let report = cache.evict(EvictionTarget {
+        pages: 1,
+        snapshots: 0,
+    });
+    assert_eq!(report.retired.len(), 1);
+    assert_eq!(report.retired[0].checkpoint, cold_leaf);
+    assert_eq!(report.pages_scheduled, 1);
+    assert!(cache.checkpoint(interior_anchor).is_ok());
+    assert!(cache.checkpoint(active_child).is_ok());
 }
 
 #[test]

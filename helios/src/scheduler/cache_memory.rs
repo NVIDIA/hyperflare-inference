@@ -337,13 +337,14 @@ impl<'a> SnapshotQuotePool<'a> {
                     Some(rank),
                     true,
                     remaining_budget,
-                    |node, role_preserving| {
+                    |node, role_preserving, spends_protected_budget| {
                         page_pressure_victim_priority(
                             &self.cache,
                             &scheduler.snapshot_pages,
                             freeable_prefix,
                             node,
                             role_preserving,
+                            spends_protected_budget,
                         )
                     },
                 )?
@@ -614,17 +615,16 @@ fn fill_freeable_page_prefix(
 /// Under page pressure, prefer victims that can release at least one usable KV page
 /// (leaf tail pages, or snapshot-backing pages not held by any non-evictable owner)
 /// over rows whose entire backing span is blocked by non-evictable owners. Among
-/// candidates with equal page-release potential, order by GDSF priority using the
-/// exact freeable snapshot-page count.
-fn page_pressure_victim_priority(
-    cache: &crate::cache::PrefixCheckpointCache,
+/// candidates with equal page-release potential, preserve zero-budget-cost preference
+/// for optional Endpoint captures, then order by GDSF priority using the exact
+/// freeable snapshot-page count.
+fn freeable_snapshot_pages_for(
     snapshot_pages: &[std::ops::Range<u32>],
     freeable_prefix: Option<&[i32]>,
-    node: &crate::cache::Checkpoint,
-    role_preserving_compaction: bool,
-) -> (bool, u128) {
-    let freeable_snap = snapshot_pages
-        .get(node.snapshot().0 as usize)
+    snapshot: SnapshotId,
+) -> usize {
+    snapshot_pages
+        .get(snapshot.0 as usize)
         .map_or(0usize, |range| {
             if range.start >= range.end {
                 0
@@ -633,11 +633,23 @@ fn page_pressure_victim_priority(
             } else {
                 range.len()
             }
-        });
+        })
+}
+
+fn page_pressure_victim_priority(
+    cache: &crate::cache::PrefixCheckpointCache,
+    snapshot_pages: &[std::ops::Range<u32>],
+    freeable_prefix: Option<&[i32]>,
+    node: &crate::cache::Checkpoint,
+    role_preserving_compaction: bool,
+    spends_protected_budget: bool,
+) -> (bool, bool, u128) {
+    let freeable_snap =
+        freeable_snapshot_pages_for(snapshot_pages, freeable_prefix, node.snapshot());
     let can_free_page = (node.child_count() == 0 && !node.tail_pages().is_empty())
         || freeable_snap > 0;
     let priority = cache.gdsf_priority(node, role_preserving_compaction, Some(freeable_snap));
-    (!can_free_page, priority)
+    (!can_free_page, spends_protected_budget, priority)
 }
 
 impl RequestScheduler {
@@ -1206,18 +1218,22 @@ impl RequestScheduler {
             None,
             false,
             None,
-            |node, role_preserving| {
+            |node, role_preserving, spends_protected_budget| {
                 page_pressure_victim_priority(
                     &self.cache,
                     &self.snapshot_pages,
                     freeable_prefix,
                     node,
                     role_preserving,
+                    spends_protected_budget,
                 )
             },
         ) else {
             return EvictionReport::default();
         };
+        let freeable_snap = self.cache.checkpoint(id).ok().map(|node| {
+            freeable_snapshot_pages_for(&self.snapshot_pages, freeable_prefix, node.snapshot())
+        });
         // Retiring a leaf whose parent drops from 2 -> 1 children can make the parent newly
         // evictable, shrinking the set of blocked snapshot owners.
         if self.cache.checkpoint(id).is_ok_and(|node| {
@@ -1229,7 +1245,10 @@ impl RequestScheduler {
         }) {
             *prefix_state = None;
         }
-        let retired = self.cache.evict_checkpoint(id).unwrap();
+        let retired = self
+            .cache
+            .evict_checkpoint_with_freeable_snapshot_pages(id, freeable_snap)
+            .unwrap();
         let mut report = EvictionReport::default();
         report.pages_scheduled += retired.pages.len();
         report.snapshots_scheduled += 1;
@@ -1844,7 +1863,7 @@ mod tests {
                         Some(rank),
                         true,
                         None,
-                        |node, role_preserving| {
+                        |node, role_preserving, spends_protected_budget| {
                             let freeable_snap = s
                                 .snapshot_pages
                                 .get(node.snapshot().0 as usize)
@@ -1858,6 +1877,7 @@ mod tests {
                                 || freeable_snap > 0;
                             (
                                 !can_free_page,
+                                spends_protected_budget,
                                 cache.gdsf_priority(node, role_preserving, Some(freeable_snap)),
                             )
                         },
