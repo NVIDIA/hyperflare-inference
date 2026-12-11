@@ -779,6 +779,7 @@ mod tests {
             address_toward: None,
             host_memory_total: None,
             host_memory_free: None,
+            supports_spec_digest: true,
         };
         (name.into(), status)
     }
