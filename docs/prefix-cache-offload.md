@@ -402,10 +402,14 @@ contiguous VMA before CUDA registration.
 - **Shutdown drain (`--prefix-cache-drain-on-shutdown[=DURATION]`).** Off by
   default. Saves parked DRAM records to local disk (recent endpoints first after
   required ancestors) or to the pool when DRAM feeds the manager directly,
-  accepting bare flag (unlimited), positive duration, or `=off`. While preserving
-  committed disk records, the local drain does not schedule new row truncations
-  to make space. Unreserved records that do not fit are skipped; extending the
-  timeout does not increase the disk budget.
+  accepting bare flag (unlimited), positive duration, or `=off`. When the local
+  disk tier is full, the drain may thin redundant rows and evict committed disk
+  leaves strictly colder than the incoming DRAM record (never evicting warmer
+  committed records or records written during the same drain) only when those
+  colder records can cover the incoming record's size. Poll-time background row
+  thinning remains disabled during drain, and `close()` enforces blanket
+  preservation once the drain completes. Unreserved records that still do not
+  fit are skipped; extending the timeout does not increase the disk budget.
   Size container stop grace as normal stop time plus `DRAM bytes / disk write rate`.
   On timeout or write error, shutdown still drains accepted transfers before
   releasing memory.
