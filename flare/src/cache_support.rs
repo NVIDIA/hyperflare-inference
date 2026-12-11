@@ -8,6 +8,7 @@
 //! Unix-specific rank transport and locking remain in `core_cache`.
 
 use crate::configuration::{Configuration, expand};
+use flare_helios::core::protection;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -177,16 +178,22 @@ fn select_verified_deployments(
     ),
     Failure,
 > {
-    use flare_helios::core::protection;
+    let catalog = protection::verify_metadata(metadata, publishers, protection::Selection::Catalog)?;
+    select_from_catalog(metadata, catalog, sizes, fallback_gpu_count, rank, bound_envelope)
+}
 
+/// Select deployments from the same catalog that authenticated the publisher claim.
+pub(crate) fn select_from_catalog(
+    metadata: &flare_helios::core::reader::Metadata,
+    catalog: protection::VerifiedCore,
+    sizes: &[u32],
+    fallback_gpu_count: Option<usize>,
+    rank: Option<u32>,
+    bound_envelope: Option<[u8; 32]>,
+) -> Result<(Vec<protection::Selection>, Vec<protection::VerifiedCore>), Failure> {
     if rank.is_some() && sizes.len() > 1 {
         return Err("--rank requires a single --tensor-parallel size".into());
     }
-    let catalog = protection::verify_metadata(
-        metadata,
-        publishers,
-        protection::Selection::Catalog,
-    )?;
     if let Some(expected) = bound_envelope
         && catalog.envelope_digest() != expected
     {

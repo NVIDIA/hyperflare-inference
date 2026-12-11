@@ -138,7 +138,8 @@ transfer and serving.
   free space that never rejects acquisition); downloads survive controller disconnect in the
   node's resumable transport cache.
 - **Metadata, executable, and startup:** For `NODE:PATH`, the controller mirrors headers and
-  the signed index via `GET` (256 MiB per-request cap), verifies signatures and publisher
+  the signed index via `GET` (1 GiB per request, 4 GiB total for external metadata
+  bodies), verifies signatures and publisher
   acceptance, and computes rank ranges (`runtime_core::rank_ranges`). Rank zero queries
   `STATUS` with `toward` set to the first peer for its rendezvous IP. Ranks default to each
   node's installed binary advertised in `HELLO.executable` (refused before payload transfer

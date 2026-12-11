@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use flare_helios::core::cache::{self as helios_cache, Entry as CacheEntry, Root as CacheRoot};
+use flare_helios::core::{protection, reader};
 use flare_helios::execution::roce_fabric::Selection;
 use flare_helios::runtime_core::{CoreFormat, NativeResources, Publisher, VerifiedCore};
 use serde::{Deserialize, Serialize};
@@ -926,6 +927,14 @@ fn verify_core_inner(
     private_staging: bool,
 ) -> Result<Option<VerifiedCoreMeta>, Failure> {
     let core = open_verified_core(primary, publisher, rank, tensor_parallel, deployment_id)?;
+    verify_open_core(core, expected_envelope, private_staging)
+}
+
+fn verify_open_core(
+    core: VerifiedCore,
+    expected_envelope: Option<[u8; 32]>,
+    private_staging: bool,
+) -> Result<Option<VerifiedCoreMeta>, Failure> {
     let envelope = core.envelope_digest();
     if let Some(expected) = expected_envelope
         && envelope != expected
@@ -3636,43 +3645,51 @@ fn entry_trusted_envelope(
         .find_map(|r| r.expected_envelope().filter(|d| *d != [0u8; 32])))
 }
 
-/// Positively authenticate a warm cached primary against `expected_envelope` (falling back to the
-/// entry's trusted publication envelope when `expected_envelope` is `None`) and `publisher`.
-///
-/// Dispatches on the container's declared format so both payload cores (`PAYLOAD_FORMAT`) and
-/// signed legacy cores (`"flare"` / `"flare-snapshot"`) verify their exact signed envelope digest
-/// and publisher signature without opening companion files. Whenever an expected or trusted
-/// envelope digest is known, unrecognized or non-core primaries fail closed as `StaleOrCorrupt`;
-/// only synthetic envelope-less test fixtures bypass container checks when `expected_envelope` is
-/// `None`.
+type WarmPayload = (reader::Metadata, protection::VerifiedCore);
+
+fn authenticate_warm_payload(
+    envelope: &[u8],
+    bodies: Arc<dyn protection::BodyStore>,
+    expected_envelope: Option<[u8; 32]>,
+    publisher: &Publisher,
+) -> Result<protection::VerifiedCore, WarmAuthFailure> {
+    if let Some(expected) = expected_envelope
+        && protection::sha256(envelope) != expected
+    {
+        return Err(WarmAuthFailure::StaleOrCorrupt(
+            "cached primary signed envelope differs from the grant".into(),
+        ));
+    }
+    let resolved = protection::resolve_with_bodies(envelope, Some(bodies))
+        .map_err(|error| WarmAuthFailure::StaleOrCorrupt(error.to_string()))?;
+    protection::verify_resolved(
+        resolved,
+        std::slice::from_ref(publisher),
+        protection::Selection::Catalog,
+    )
+    .map_err(|error| WarmAuthFailure::PublisherMismatch(error.to_string()))
+}
+
+/// Authenticate the cached primary without opening companions. Keep a payload
+/// catalog pinned if missing verification evidence requires a full data check.
 fn authenticate_warm_primary(
     entry_primary: &Path,
     expected_envelope: Option<[u8; 32]>,
     publisher: &Publisher,
-) -> Result<(), WarmAuthFailure> {
+) -> Result<Option<WarmPayload>, WarmAuthFailure> {
     let format = flare_helios::core::reader::declared_format(entry_primary)
         .map_err(|error| WarmAuthFailure::StaleOrCorrupt(error.to_string()))?;
     match format.as_deref() {
         Some(flare_helios::core::container::PAYLOAD_FORMAT) => {
-            let metadata = flare_helios::core::reader::Metadata::open(entry_primary)
+            let metadata = reader::Metadata::open(entry_primary)
                 .map_err(|error| WarmAuthFailure::StaleOrCorrupt(error.to_string()))?;
-            if let Some(expected) = expected_envelope
-                && flare_helios::core::protection::sha256(&metadata.envelope) != expected
-            {
-                return Err(WarmAuthFailure::StaleOrCorrupt(
-                    "cached primary signed envelope differs from the grant".into(),
-                ));
-            }
-            if let Err(error) = flare_helios::core::protection::envelope(&metadata.envelope) {
-                return Err(WarmAuthFailure::StaleOrCorrupt(error.to_string()));
-            }
-            flare_helios::core::protection::verify(
+            let catalog = authenticate_warm_payload(
                 &metadata.envelope,
-                std::slice::from_ref(publisher),
-                flare_helios::core::protection::Selection::Catalog,
-            )
-            .map_err(|error| WarmAuthFailure::PublisherMismatch(error.to_string()))?;
-            Ok(())
+                metadata.body_store(),
+                expected_envelope,
+                publisher,
+            )?;
+            Ok(Some((metadata, catalog)))
         }
         Some("flare" | "flare-snapshot") => {
             flare_helios::runtime_core::authenticate_legacy_envelope(
@@ -3680,7 +3697,7 @@ fn authenticate_warm_primary(
                 expected_envelope,
                 publisher,
             )
-            .map(|_| ())
+            .map(|_| None)
             .map_err(|error| match error {
                 flare_helios::runtime_core::LegacyEnvelopeAuthError::StaleOrCorrupt(reason) => {
                     WarmAuthFailure::StaleOrCorrupt(reason)
@@ -3696,23 +3713,9 @@ fn authenticate_warm_primary(
                     "cached primary is not a recognized signed core format".into(),
                 ));
             }
-            Ok(())
+            Ok(None)
         }
     }
-}
-
-/// Return `true` when `entry_primary` holds `expected_envelope` with a structurally valid envelope
-/// whose catalog-level authentication fails under `publisher` (wrong key, namespace, or profile).
-/// Such policy rejections must not poison a healthy canonical entry for other valid publishers.
-fn failure_is_publisher_mismatch(
-    entry_primary: &Path,
-    expected_envelope: Option<[u8; 32]>,
-    publisher: &Publisher,
-) -> bool {
-    matches!(
-        authenticate_warm_primary(entry_primary, expected_envelope, publisher),
-        Err(WarmAuthFailure::PublisherMismatch(_))
-    )
 }
 
 /// Per-session memoization of verified orbit-ref and canonical-entry lookups so multi-file `HAVE`
@@ -4100,6 +4103,25 @@ fn transfer(
         }
         Ok(true)
     };
+    let verify_cached = |path: &Path, payload: Option<WarmPayload>| {
+        let selected_rank = (rank != 0).then_some(rank);
+        let tp = grant.core.tensor_parallel;
+        let id = grant.core.deployment_id.as_deref();
+        let result = if agent.verify_envelope_on_run
+            && let Some((metadata, catalog)) = payload
+        {
+            let rank_id = selected_rank
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| WarmAuthFailure::StaleOrCorrupt("rank id exceeds the core rank domain".into()))?;
+            let core = VerifiedCore::open_payload_catalog(metadata, catalog, tp, id, rank_id)
+                .map_err(|error| WarmAuthFailure::StaleOrCorrupt(error.to_string()))?;
+            verify_open_core(core, expected_envelope, false)
+        } else {
+            (agent.verifier)(path, selected_rank, tp, id, expected_envelope, &publisher)
+        };
+        result.map_err(|error| WarmAuthFailure::StaleOrCorrupt(error.to_string()))
+    };
     // Re-check any earlier HAVE misses so entries published concurrently by another session are
     // reused instead of duplicated as suffixed versions.
     session_cache.clear_misses_for(directory, expected_envelope);
@@ -4128,18 +4150,7 @@ fn transfer(
         )
     {
         let entry_primary = downloads[idx].directory().join("model.safetensors");
-        let warm_auth = match expected_envelope {
-            Some(expected) => authenticate_warm_primary(&entry_primary, Some(expected), &publisher),
-            None => match agent
-                .core_root()
-                .map_err(|e| e.to_string())
-                .and_then(|root| entry_trusted_envelope(&root, &downloads[idx]))
-            {
-                Ok(trusted) => authenticate_warm_primary(&entry_primary, trusted, &publisher),
-                Err(reason) => Err(WarmAuthFailure::StaleOrCorrupt(reason)),
-            },
-        };
-        let warm_auth = warm_auth.and_then(|()| {
+        let warm_auth = (|| {
             let entry_dir = downloads[idx].directory();
             let complete = rank == 0;
             let peer_marker_name = (!complete).then(|| {
@@ -4168,9 +4179,24 @@ fn transfer(
                     ),
                 )
             };
+            let missing = marker_read.1.as_ref().is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+            let pre_stats = if missing {
+                snapshot_requested_file_stats(entry_dir, &requested_file_ranges)
+            } else {
+                None
+            };
+            let trusted = match expected_envelope {
+                Some(expected) => Some(expected),
+                None => agent
+                    .core_root()
+                    .map_err(|e| e.to_string())
+                    .and_then(|root| entry_trusted_envelope(&root, &downloads[idx]))
+                    .map_err(WarmAuthFailure::StaleOrCorrupt)?,
+            };
+            let payload = authenticate_warm_primary(&entry_primary, trusted, &publisher)?;
             match marker_read.1 {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    let is_signed_core = expected_envelope.is_some()
+                Err(_) if missing => {
+                    let is_signed_core = trusted.is_some()
                         || flare_helios::core::reader::declared_format(&entry_primary)
                             .ok()
                             .flatten()
@@ -4178,16 +4204,7 @@ fn transfer(
                     if !is_signed_core {
                         return Ok(());
                     }
-                    let pre_stats =
-                        snapshot_requested_file_stats(entry_dir, &requested_file_ranges);
-                    match (agent.verifier)(
-                        &entry_primary,
-                        (!complete).then_some(rank),
-                        grant.core.tensor_parallel,
-                        grant.core.deployment_id.as_deref(),
-                        expected_envelope,
-                        &publisher,
-                    ) {
+                    match verify_cached(&entry_primary, payload) {
                         Ok(Some(verified)) => {
                             let Some(before) = pre_stats.as_deref() else {
                                 return Err(WarmAuthFailure::StaleOrCorrupt(
@@ -4235,17 +4252,7 @@ fn transfer(
                         Ok(None) => Err(WarmAuthFailure::StaleOrCorrupt(
                             "cached files failed stored-data verification".to_owned(),
                         )),
-                        Err(err) => {
-                            if failure_is_publisher_mismatch(
-                                &entry_primary,
-                                expected_envelope,
-                                &publisher,
-                            ) {
-                                Err(WarmAuthFailure::PublisherMismatch(err.to_string()))
-                            } else {
-                                Err(WarmAuthFailure::StaleOrCorrupt(err.to_string()))
-                            }
-                        }
+                        Err(err) => Err(err),
                     }
                 }
                 Err(err) => Err(WarmAuthFailure::StaleOrCorrupt(format!(
@@ -4284,7 +4291,7 @@ fn transfer(
                     }
                 }
             }
-        });
+        })();
         match warm_auth {
             Ok(()) => {
                 return Ok(json!({"received": 0, "verified": false})
@@ -4331,14 +4338,9 @@ fn transfer(
         let entry_primary = downloads[idx].directory().join("model.safetensors");
         let pre_stats =
             snapshot_requested_file_stats(downloads[idx].directory(), &requested_file_ranges);
-        match (agent.verifier)(
-            &entry_primary,
-            (!complete).then_some(rank),
-            grant.core.tensor_parallel,
-            grant.core.deployment_id.as_deref(),
-            expected_envelope,
-            &publisher,
-        ) {
+        match authenticate_warm_primary(&entry_primary, expected_envelope, &publisher)
+            .and_then(|payload| verify_cached(&entry_primary, payload))
+        {
             Ok(Some(verified)) => {
                 let root = agent.core_root()?;
                 let entry = &downloads[idx];
@@ -4436,13 +4438,13 @@ fn transfer(
                     "{directory}: existing cached core verification returned no metadata; fetching fresh copy from {address}"
                 );
             }
-            Err(error) => {
-                if failure_is_publisher_mismatch(&entry_primary, expected_envelope, &publisher) {
-                    return Err(format!(
-                        "{directory}: cached core rejected by publisher profile: {error}"
-                    )
-                    .into());
-                }
+            Err(WarmAuthFailure::PublisherMismatch(error)) => {
+                return Err(format!(
+                    "{directory}: cached core rejected by publisher profile: {error}"
+                )
+                .into());
+            }
+            Err(WarmAuthFailure::StaleOrCorrupt(error)) => {
                 // Disqualify this on-disk entry identity so subsequent HAVE calls do not hit it
                 // while it remains corrupted on disk, without poisoning unrelated cache entries.
                 let entry = downloads.swap_remove(idx);
@@ -4883,8 +4885,8 @@ fn get(session: &mut Session, request: &Value) -> Result<(), Failure> {
     }
     let offset = request["offset"].as_u64().ok_or("request lacks offset")?;
     let nbytes = request["nbytes"].as_u64().ok_or("request lacks nbytes")?;
-    if nbytes > 256 << 20 {
-        return Err("GET reads at most 256 MiB".into());
+    if nbytes > flare_helios::core::schema::MAX_BODY as u64 {
+        return Err("GET reads at most 1 GiB".into());
     }
     let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let size = file.metadata()?.len();
@@ -8719,6 +8721,9 @@ pub mod tests {
         let (tag, length) = session.read_header().unwrap();
         assert_eq!((tag, length), (frame::OK, 16));
         assert_eq!(session.read_body(16, 16).unwrap(), bytes[50_000..50_016]);
+        let oversized = json!({"path": core, "offset": 0, "nbytes": (1u64 << 30) + 1});
+        let error = session.request(frame::GET, &oversized).unwrap_err();
+        assert!(error.to_string().contains("GET reads at most 1 GiB"), "{error}");
         assert!(
             session
                 .request(frame::STAT, &json!({"path": "relative"}))
@@ -14371,5 +14376,150 @@ exit 0
             err.contains("refusing self-update on Linux x86_64 RoCE build"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn authenticate_warm_primary_handles_spilled_core_body_valid_mismatch_and_corrupt() {
+        use flare_helios::core::{
+            container::{self, Source, Writer},
+            protection::{self, EnvelopeBuilder},
+            reader, schema,
+            schema::wire,
+        };
+        use prost::Message;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (base_dir, publisher, _, _) =
+            build_signed_payload_core(temp.path(), "base-core", &[1], 0x42, 0x77, None);
+        let key = Ed25519KeyPair::from_seed_unchecked(&[29u8; 32]).unwrap();
+        let wrong_key = Ed25519KeyPair::from_seed_unchecked(&[30u8; 32]).unwrap();
+        let wrong_pub: [u8; 32] = wrong_key.public_key().as_ref().try_into().unwrap();
+        let wrong_publisher = Publisher {
+            name: "Other".into(),
+            namespace: "local-development".into(),
+            public_key: wrong_pub,
+            development: true,
+        };
+
+        let base_meta = reader::Metadata::open(&base_dir).unwrap();
+        let base_env = protection::envelope(&base_meta.envelope).unwrap();
+        let core_id: [u8; 32] = base_env.core_id.as_slice().try_into().unwrap();
+        let mut builder = EnvelopeBuilder::new(
+            base_env.core_body.clone(),
+            publisher.public_key,
+            core_id,
+        )
+        .unwrap()
+        .with_inline_limit(1);
+        for dep in &base_env.deployments {
+            builder.deployment(dep.index, dep.body.clone()).unwrap();
+        }
+        for rank in &base_env.ranks {
+            builder
+                .rank(rank.deployment, rank.rank, rank.body.clone())
+                .unwrap();
+        }
+        let signed = builder.sign_envelope(&key).unwrap();
+        let spilled_env = protection::envelope(&signed.manifest).unwrap();
+        assert!(spilled_env.core_body.is_empty());
+        assert!(spilled_env.external_core_body.is_some());
+        let expected_env = protection::sha256(&signed.manifest);
+
+        let locations = wire::LocationSet {
+            version: schema::FORMAT_VERSION,
+            locations: vec![],
+            available_deployments: vec![],
+            external_repositories: vec![],
+        }
+        .encode_to_vec();
+
+        let write_core = |path: &Path, bodies: &[([u8; 32], Vec<u8>)]| {
+            let mut out = fs::File::create(path).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    reader::MANIFEST,
+                    signed.manifest.len() as u64,
+                    Source::Bytes(signed.manifest.clone()),
+                )
+                .unwrap();
+            writer
+                .add(
+                    reader::LOCATIONS,
+                    locations.len() as u64,
+                    Source::Bytes(locations.clone()),
+                )
+                .unwrap();
+            for (digest, stored) in bodies {
+                let name = reader::external_body_tensor(digest);
+                writer
+                    .add(&name, stored.len() as u64, Source::Bytes(stored.clone()))
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        };
+
+        let valid_path = temp.path().join("valid.safetensors");
+        write_core(&valid_path, &signed.external_bodies);
+        struct CountingStore {
+            inner: Arc<dyn protection::BodyStore>,
+            reads: AtomicUsize,
+        }
+        impl protection::BodyStore for CountingStore {
+            fn read_body(&self, digest: &[u8; 32], size: u64) -> flare_helios::Result<Vec<u8>> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.read_body(digest, size)
+            }
+        }
+        let metadata = reader::Metadata::open(&valid_path).unwrap();
+        let store = Arc::new(CountingStore {
+            inner: metadata.body_store(),
+            reads: AtomicUsize::new(0),
+        });
+        for profile in [&publisher, &wrong_publisher] {
+            let result = authenticate_warm_payload(
+                &metadata.envelope,
+                store.clone(),
+                Some(expected_env),
+                profile,
+            );
+            assert_eq!(result.is_ok(), profile == &publisher);
+            assert_eq!(store.reads.swap(0, Ordering::Relaxed), 1);
+        }
+        assert!(
+            authenticate_warm_primary(&valid_path, Some(expected_env), &publisher).is_ok(),
+            "valid spilled CoreBody must pass warm authentication"
+        );
+
+        // 2. Wrong publisher classifies strictly as PublisherMismatch.
+        assert!(matches!(
+            authenticate_warm_primary(&valid_path, Some(expected_env), &wrong_publisher),
+            Err(WarmAuthFailure::PublisherMismatch(_))
+        ));
+
+        // 3. Tampered external body tensor classifies strictly as StaleOrCorrupt (NOT PublisherMismatch).
+        let tampered_path = temp.path().join("tampered.safetensors");
+        let tampered_bodies: Vec<_> = signed.external_bodies
+            .iter()
+            .map(|(k, v)| {
+                let mut bad = v.clone();
+                bad[0] ^= 0xFF;
+                (*k, bad)
+            })
+            .collect();
+        write_core(&tampered_path, &tampered_bodies);
+        assert!(matches!(
+            authenticate_warm_primary(&tampered_path, Some(expected_env), &publisher),
+            Err(WarmAuthFailure::StaleOrCorrupt(_))
+        ));
+
+        // 4. Missing external body tensor classifies strictly as StaleOrCorrupt (NOT PublisherMismatch).
+        let missing_path = temp.path().join("missing.safetensors");
+        write_core(&missing_path, &[]);
+        assert!(matches!(
+            authenticate_warm_primary(&missing_path, Some(expected_env), &publisher),
+            Err(WarmAuthFailure::StaleOrCorrupt(_))
+        ));
     }
 }

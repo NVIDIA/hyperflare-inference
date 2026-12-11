@@ -129,7 +129,11 @@ impl CoreClaim {
             .is_some_and(|format| format == crate::core::container::PAYLOAD_FORMAT)
         {
             let metadata = payload_reader::Metadata::open(path)?;
-            let claim = payload_auth::Claim::read(&metadata.envelope)?;
+            let bodies = metadata.body_store();
+            let claim = payload_auth::Claim::read_with_bodies(
+                &metadata.envelope,
+                Some(bodies.as_ref()),
+            )?;
             return Ok(Self {
                 signer: claim.signer,
                 namespace: claim.namespace,
@@ -942,12 +946,7 @@ impl VerifiedCore {
                     &profiles,
                     payload_auth::Selection::Catalog,
                 )?;
-                let deployment = select_deployment(&verified, None)?;
-                Self::open_selected(
-                    path,
-                    &profiles,
-                    payload_auth::Selection::Deployment { deployment, rank },
-                )
+                Self::from_payload_catalog(metadata, verified, None, None, rank)
             }
         }
     }
@@ -969,12 +968,7 @@ impl VerifiedCore {
             &profiles,
             payload_auth::Selection::Catalog,
         )?;
-        let deployment = select_deployment(&verified, Some(tensor_parallel))?;
-        Self::open_selected(
-            path,
-            &profiles,
-            payload_auth::Selection::Deployment { deployment, rank },
-        )
+        Self::from_payload_catalog(metadata, verified, Some(tensor_parallel), None, rank)
     }
     /// Authenticated deployment ID for payload-format cores, or `None` for legacy cores.
     pub fn deployment_id(&self) -> Option<&str> {
@@ -1001,26 +995,51 @@ impl VerifiedCore {
             &profiles,
             payload_auth::Selection::Catalog,
         )?;
-        let mut available = Vec::with_capacity(verified.deployment_count());
-        let mut found = None;
-        for index in 0..verified.deployment_count() {
-            let body = verified.deployment_body(index)?;
-            if body.deployment_id == deployment_id {
-                found = Some(index);
-                break;
-            }
-            available.push(body.deployment_id);
+        Self::from_payload_catalog(metadata, verified, None, Some(deployment_id), rank)
+    }
+
+    /// Promote an authenticated primary to stored-data verification without reopening it.
+    /// An explicit deployment ID takes precedence over the tensor-parallel size.
+    pub fn open_payload_catalog(
+        metadata: payload_reader::Metadata,
+        catalog: payload_auth::VerifiedCore,
+        tensor_parallel: Option<u32>,
+        deployment_id: Option<&str>,
+        rank: Option<u32>,
+    ) -> Result<Self> {
+        if !catalog.matches_envelope(&metadata.envelope) {
+            return Err(invalid("verified catalog does not match this primary"));
         }
-        let deployment = found.ok_or_else(|| {
-            invalid(format!(
-                "core has no deployment named {deployment_id:?} (available: {available:?})"
-            ))
-        })?;
-        Self::open_selected(
-            path,
-            &profiles,
-            payload_auth::Selection::Deployment { deployment, rank },
-        )
+        payload_publisher_profiles(std::slice::from_ref(catalog.publisher()))?;
+        Self::from_payload_catalog(metadata, catalog, tensor_parallel, deployment_id, rank)
+    }
+
+    fn from_payload_catalog(
+        metadata: payload_reader::Metadata,
+        catalog: payload_auth::VerifiedCore,
+        tensor_parallel: Option<u32>,
+        deployment_id: Option<&str>,
+        rank: Option<u32>,
+    ) -> Result<Self> {
+        let deployment = if let Some(id) = deployment_id {
+            let mut available = Vec::with_capacity(catalog.deployment_count());
+            let mut found = None;
+            for index in 0..catalog.deployment_count() {
+                let body = catalog.deployment_body(index)?;
+                if body.deployment_id == id {
+                    found = Some(index);
+                    break;
+                }
+                available.push(body.deployment_id);
+            }
+            found.ok_or_else(|| {
+                invalid(format!("core has no deployment named {id:?} (available: {available:?})"))
+            })?
+        } else {
+            select_deployment(&catalog, tensor_parallel)?
+        };
+        let verified = catalog.into_deployment(deployment, rank)?;
+        Ok(Self::Payload(PayloadVerifiedCore::from_verified(metadata, verified)?))
     }
 
     /// Authenticate deployment and rank metadata for every deployment in a payload core without
@@ -2754,6 +2773,13 @@ impl PayloadVerifiedCore {
         let profiles = payload_publisher_profiles(publishers)?;
         let metadata = payload_reader::Metadata::open(path)?;
         let verified = payload_auth::verify_metadata(&metadata, &profiles, selection)?;
+        Self::from_verified(metadata, verified)
+    }
+
+    fn from_verified(
+        metadata: payload_reader::Metadata,
+        verified: payload_auth::VerifiedCore,
+    ) -> Result<Self> {
         let deployment = verified
             .deployment()
             .ok_or_else(|| invalid("catalog verification selects no deployment"))?;
@@ -6017,7 +6043,7 @@ mod payload_core_tests {
         let _guard = TempDirGuard(root.clone());
 
         // Each rank declares MAX_BODY - 4096 decoded bytes (individually valid under MAX_BODY),
-        // while `over_count` ranks together exceed MAX_SELECTED_RANK_METADATA (1 GiB).
+        // while `over_count` ranks together exceed MAX_SELECTED_RANK_METADATA.
         let per_rank_decoded = crate::core::schema::MAX_BODY as u64 - 4096;
         let over_count =
             (crate::core::schema::MAX_SELECTED_RANK_METADATA / per_rank_decoded) as usize + 1;
@@ -6095,6 +6121,7 @@ mod payload_core_tests {
                 signature: vec![],
             }],
             ranks,
+            external_core_body: None,
         }
         .encode_to_vec();
         let primary = root.join("model.safetensors");
@@ -6137,7 +6164,7 @@ mod payload_core_tests {
         );
 
         // Narrowing to rank 0 (which has a valid inline catalog) succeeds even though
-        // ranks 1..=over_count carry invalid zstd and exceed 1 GiB combined, proving
+        // ranks 1..=over_count carry invalid zstd and exceed the aggregate limit, proving
         // non-selected ranks are neither budgeted nor decompressed.
         let narrowed = crate::runtime_core::unverified_metadata_selected(
             &primary,

@@ -22,6 +22,7 @@ use hf_hub::{
 };
 use sha2::Digest as _;
 use flare_helios::core::progress::AcquisitionPhase;
+use flare_helios::core::protection;
 
 use crate::http_client::{HttpClient, HttpError, HttpResponse};
 use crate::options::HubOptions;
@@ -367,19 +368,10 @@ fn download_for_model_at(
         let (entry, expected_envelope) =
             offline_entry_with_expected(&model_root, id, &revision, options, gpu_count)?;
         let primary = entry_primary(&entry)?;
-        if flare_helios::core::conversion::form(&primary)
-            .map_err(|error| error.to_string())?
-            .is_some()
+        if flare_helios::core::reader::declared_format(&primary)?.as_deref()
+            == Some(flare_helios::core::container::PAYLOAD_FORMAT)
         {
             let metadata = flare_helios::core::reader::Metadata::open(&primary)?;
-            let claim = payload_core_claim(&metadata.envelope)?;
-            let resolved = crate::trust::resolve_identity_for_claim(
-                claim,
-                publisher_keys,
-                supplied_profiles,
-                options,
-                trust_store,
-            )?;
             let actual = *flare_helios::core::PayloadId::of(&metadata.envelope).as_bytes();
             if actual != expected_envelope {
                 return Err(format!(
@@ -387,9 +379,17 @@ fn download_for_model_at(
                 )
                 .into());
             }
+            let (claim, body) = payload_core_claim(&metadata)?;
+            let resolved = crate::trust::resolve_identity_for_claim(
+                claim,
+                publisher_keys,
+                supplied_profiles,
+                options,
+                trust_store,
+            )?;
             let source = select_core_source_for_options(
                 metadata,
-                Some(expected_envelope),
+                Some((expected_envelope, body)),
                 &resolved.profiles,
                 options,
                 gpu_count,
@@ -2585,54 +2585,33 @@ fn authenticated_source(
 
 fn select_core_source_for_options(
     metadata: flare_helios::core::reader::Metadata,
-    expected_envelope: Option<[u8; 32]>,
+    bound: Option<([u8; 32], protection::ResolvedCore)>,
     publishers: &[flare_helios::runtime_core::Publisher],
     options: &HubOptions,
     gpu_count: usize,
 ) -> Result<flare_helios::core::cache::CoreSource<'static>> {
-    if gpu_count == 0
-        && options.tensor_parallel.is_empty()
-        && let Some(auto_gpu_count) = options.auto_gpu_count.filter(|&n| n > 0)
-    {
-        match expected_envelope {
-            Some(expected) => crate::cache_support::select_bound_core_source_for_host(
-                metadata,
-                expected,
-                publishers,
-                &[],
-                auto_gpu_count,
-                options.rank,
-            ),
-            None => crate::cache_support::select_core_source_for_host(
-                metadata,
-                publishers,
-                &[],
-                auto_gpu_count,
-                options.rank,
-            ),
-        }
-        .map_err(|error| error.to_string().into())
-    } else {
-        let sizes =
-            crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
-                .map_err(|error| error.to_string())?;
-        match expected_envelope {
-            Some(expected) => crate::cache_support::select_bound_core_source_with_rank(
-                metadata,
-                expected,
-                publishers,
-                &sizes,
-                options.rank,
-            ),
-            None => crate::cache_support::select_core_source_with_rank(
-                metadata,
-                publishers,
-                &sizes,
-                options.rank,
-            ),
-        }
-        .map_err(|error| error.to_string().into())
-    }
+    let sizes = crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
+        .map_err(|error| error.to_string())?;
+    let (catalog, expected) = match bound {
+        Some((expected, body)) => (
+            protection::verify_resolved(body, publishers, protection::Selection::Catalog)?,
+            Some(expected),
+        ),
+        None => (
+            protection::verify_metadata(&metadata, publishers, protection::Selection::Catalog)?,
+            None,
+        ),
+    };
+    let (_, verified) = crate::cache_support::select_from_catalog(
+        &metadata,
+        catalog,
+        &sizes,
+        options.auto_gpu_count,
+        options.rank,
+        expected,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(flare_helios::core::cache::CoreSource::from_verified(metadata, verified)?)
 }
 
 fn source_envelope_and_sizes(
@@ -2656,15 +2635,17 @@ fn source_envelope_and_sizes(
 }
 
 fn payload_core_claim(
-    envelope: &[u8],
-) -> Result<flare_helios::runtime_core::CoreClaim> {
-    let claim = flare_helios::core::protection::Claim::read(envelope)?;
-    Ok(flare_helios::runtime_core::CoreClaim {
+    metadata: &flare_helios::core::reader::Metadata,
+) -> Result<(flare_helios::runtime_core::CoreClaim, protection::ResolvedCore)> {
+    let body = protection::resolve_metadata(metadata)?;
+    let claim = body.claim()?;
+    let claim = flare_helios::runtime_core::CoreClaim {
         signer: claim.signer,
         namespace: claim.namespace,
         official_source: claim.official_source,
         development: claim.development,
-    })
+    };
+    Ok((claim, body))
 }
 
 #[cfg(test)]
@@ -3180,6 +3161,7 @@ fn warm_entry_for_commit(
             }
         }
     }
+    let mut seen = BTreeSet::new();
     for selector in selectors {
         let (reference, entry) = match store.resolve_source_ref_record(&selector) {
             Ok(Some(found)) => found,
@@ -3193,7 +3175,9 @@ fn warm_entry_for_commit(
         let Some(expected_envelope) = reference.expected_envelope() else {
             continue;
         };
-        if expected_model.is_some_and(|model| model != entry.model()) {
+        if expected_model.is_some_and(|model| model != entry.model())
+            || !seen.insert((entry.model().to_owned(), entry.id().to_owned(), expected_envelope))
+        {
             continue;
         }
         match store.entry_source(&entry) {
@@ -3205,13 +3189,12 @@ fn warm_entry_for_commit(
         let Ok(primary) = entry_primary(&entry) else {
             continue;
         };
-        let is_payload = match flare_helios::core::conversion::form(&primary) {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
+        let format = match flare_helios::core::reader::declared_format(&primary) {
+            Ok(format) => format,
             Err(error) if is_fd_exhaustion_error(&error) => return Err(error.into()),
             Err(_) => continue,
         };
-        if is_payload {
+        if format.as_deref() == Some(flare_helios::core::container::PAYLOAD_FORMAT) {
             let metadata = match flare_helios::core::reader::Metadata::open(&primary) {
                 Ok(metadata) => metadata,
                 Err(error) if is_fd_exhaustion_error(&error) => return Err(error.into()),
@@ -3224,7 +3207,7 @@ fn warm_entry_for_commit(
             {
                 continue;
             }
-            let Ok(claim) = payload_core_claim(&metadata.envelope) else {
+            let Ok((claim, body)) = payload_core_claim(&metadata) else {
                 continue;
             };
             let Ok(resolved) = crate::trust::resolve_identity_for_claim(
@@ -3245,7 +3228,7 @@ fn warm_entry_for_commit(
             }
             let Ok(source) = select_core_source_for_options(
                 metadata,
-                Some(expected_envelope),
+                Some((expected_envelope, body)),
                 &publishers,
                 options,
                 gpu_count,
@@ -17879,6 +17862,62 @@ pub(crate) mod tests {
         assert_eq!(resolved_sizes, vec![2]);
         let candidate = acquisition_candidate(platform.as_deref(), &sizes, Some(1)).unwrap();
         assert!(candidate.starts_with("gb202-tp2-rank1-"), "{candidate}");
+    }
+
+    #[test]
+    fn payload_core_claim_resolves_external_core_body() {
+        use flare_helios::core::{container, reader, schema::wire};
+        use prost::Message;
+        use std::io::{Seek, SeekFrom};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (directory, _, publisher, _) = signed_payload_fixture(temp.path());
+        let original = reader::Metadata::open(&directory).unwrap();
+        let mut envelope = protection::envelope(&original.envelope).unwrap();
+        let raw = std::mem::take(&mut envelope.core_body);
+        let (stored, _) = protection::compress(&raw).unwrap();
+        let digest = protection::sha256(&stored);
+        envelope.external_core_body = Some(wire::ExternalBody {
+            sha256: digest.to_vec(),
+            stored_nbytes: stored.len() as u64,
+            decoded_nbytes: raw.len() as u64,
+        });
+        let tensor = reader::external_body_tensor(&digest);
+        let primary = directory.join("spilled.safetensors");
+        let mut out = std::fs::File::create(&primary).unwrap();
+        let mut writer = container::Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+        for (name, bytes) in [
+            (reader::MANIFEST, envelope.encode_to_vec()),
+            (reader::LOCATIONS, original.locations.encode_to_vec()),
+            (tensor.as_str(), stored),
+        ] {
+            writer.add(name, bytes.len() as u64, container::Source::Bytes(bytes)).unwrap();
+        }
+        writer.finish().unwrap();
+        let metadata = reader::Metadata::open(&primary).unwrap();
+        let expected = protection::sha256(&metadata.envelope);
+        assert!(protection::Claim::read(&metadata.envelope).is_err());
+        let (claim, body) = payload_core_claim(&metadata).unwrap();
+        assert_eq!(claim.signer, publisher.fingerprint());
+        assert_eq!(claim.namespace, "local-development");
+        assert_eq!(claim.official_source, "local-development");
+        assert!(claim.development);
+
+        // A second read would see the damaged frame. Selection must authenticate
+        // the exact bytes used for the claim, not reopen the shared body.
+        let offset = metadata.primary().tensor(&tensor).unwrap().offset();
+        out.seek(SeekFrom::Start(offset)).unwrap();
+        out.write_all(&[0]).unwrap();
+        assert!(payload_core_claim(&metadata).is_err());
+        let source = select_core_source_for_options(
+            metadata,
+            Some((expected, body)),
+            &[publisher],
+            &HubOptions::default(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(source_envelope_and_sizes(&source).unwrap(), (expected, vec![1]));
     }
 }
 

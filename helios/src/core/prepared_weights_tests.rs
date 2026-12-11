@@ -281,10 +281,12 @@ fn compressed_wrapper_and_reconstructed_rank_lengths_are_bounded() {
             .decoded_nbytes = length;
         assert!(validate_wrapper(&body).is_err());
     }
-    let mut body = invalid_frame(schema::MAX_BODY as u64 - 1024);
+    let limit = 1usize << 30;
+    let mut body = invalid_frame(limit as u64 - 1024);
     let encoded = body.encoded_len();
-    assert!(reconstructed_rank_nbytes(&body, encoded).unwrap() < schema::MAX_BODY as u64);
-    assert!(reconstructed_rank_nbytes(&body, encoded + 2048).is_err());
+    let remaining = limit - reconstructed_rank_nbytes(&body, encoded).unwrap() as usize;
+    assert_eq!(reconstructed_rank_nbytes(&body, encoded + remaining).unwrap(), limit as u64);
+    assert!(reconstructed_rank_nbytes(&body, encoded + remaining + 1).is_err());
     body.compressed_prepared_weights
         .as_mut()
         .unwrap()
