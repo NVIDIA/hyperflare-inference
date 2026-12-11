@@ -1497,9 +1497,10 @@ impl Agent {
         let entry = staging.commit().map_err(|e| Failure::from(e.to_string()))?;
         let _ = fs::remove_dir_all(staged_dir);
         let marker_result = (|| -> Result<(), Failure> {
-            fs::write(
-                entry.directory().join(VERIFIED),
-                format!("{} {}\n", grant.primary(), grant.core.length),
+            crate::distribution::write_metadata_file_atomic(
+                entry.directory(),
+                VERIFIED,
+                format!("{} {}\n", grant.primary(), grant.core.length).as_bytes(),
             )?;
             crate::distribution::write_verified_marker_for(
                 entry.directory(),
@@ -1642,9 +1643,10 @@ impl Agent {
         let entry = staging.commit().map_err(|e| Failure::from(e.to_string()))?;
         let _ = fs::remove_dir_all(staged_dir);
         let marker_result = (|| -> Result<(), Failure> {
-            fs::write(
-                entry.directory().join(VERIFIED),
-                format!("{} {}\n", grant.primary(), grant.core.length),
+            crate::distribution::write_metadata_file_atomic(
+                entry.directory(),
+                VERIFIED,
+                format!("{} {}\n", grant.primary(), grant.core.length).as_bytes(),
             )?;
             if real_core {
                 crate::distribution::write_verified_marker_for(
@@ -2432,10 +2434,9 @@ fn entry_matches_orbit_coverage(
                     return false;
                 }
             }
-            // Fail closed on older or incomplete markers lacking per-file range evidence or
-            // matching on-disk file identities across both payload and legacy cores. On legacy
-            // warm TRANSFER, companions are still validated while `model.safetensors` passes to
-            // `authenticate_warm_primary` so tampered legacy primaries are disqualified.
+            // Warm TRANSFER defers every file-identity check until after
+            // `authenticate_warm_primary`; HAVE validates those identities here. The deferred
+            // post-authentication check covers both primary and companion files.
             let files_match = if for_transfer {
                 true
             } else {
@@ -2458,15 +2459,7 @@ fn entry_matches_orbit_coverage(
                 return false;
             }
             if let Some(req_dep) = deployment_id {
-                let dep_matches = marker.deployment_id.as_deref() == Some(req_dep)
-                    || (marker.complete
-                        && req_rank.is_some_and(|r| {
-                            marker
-                                .verified_ranks
-                                .iter()
-                                .any(|(d, rk)| d == req_dep && *rk == r)
-                        }));
-                if !dep_matches {
+                if marker.deployment_id.as_deref() != Some(req_dep) {
                     return false;
                 }
             } else if let Some(req_tp) = tensor_parallel {

@@ -289,6 +289,19 @@ pub(crate) fn is_content_addressed_name(name: &str) -> bool {
     blob_name(name).is_some()
 }
 
+/// True when the ranges cover every byte in `0..size`, including adjacent full-coverage ranges.
+pub(crate) fn is_whole_file(size: u64, ranges: &[(u64, u64)]) -> bool {
+    let mut end = 0;
+    for &(offset, count) in ranges {
+        if offset != end {
+            return false;
+        }
+        let Some(next) = offset.checked_add(count) else { return false };
+        end = next;
+    }
+    end == size
+}
+
 fn blob_name(name: &str) -> Option<&str> {
     let file = name.rsplit('/').next()?;
     let hash = file.strip_suffix(".safetensors")?;
@@ -411,7 +424,7 @@ pub fn store_core_parallel<R: Read>(
     if !(1..=64).contains(&streams) {
         return Err("transfer streams must be in 1..=64".into());
     }
-    let content_blob = (!(allow_sparse && ranges != [(0, size)]))
+    let content_blob = (!allow_sparse || is_whole_file(size, ranges))
         .then(|| blob_name(name))
         .flatten();
     store_entry(cache, "core", name, size, ranges, allow_sparse, |partial| {
@@ -498,11 +511,12 @@ fn store_entry(
     let kind = if kind == "package" { "core" } else { kind };
     let path = entry(cache, kind_directory(kind)?, name)?;
     validate_ranges(size, ranges)?;
-    let content_blob = (kind == "core" && !(allow_sparse && ranges != [(0, size)]))
-        .then(|| blob_name(name))
-        .flatten();
-    if content_blob.is_some() && ranges != [(0, size)] {
-        return Err("content-addressed payloads must be transferred whole".into());
+    let mut content_blob = (kind == "core").then(|| blob_name(name)).flatten();
+    if content_blob.is_some() && !is_whole_file(size, ranges) {
+        if !allow_sparse {
+            return Err("content-addressed payloads must be transferred whole".into());
+        }
+        content_blob = None;
     }
     if kind == "binary" && ranges != [(0, size)] {
         return Err("only cores arrive as byte ranges".into());
@@ -560,7 +574,7 @@ fn store_partial(
     source: &mut dyn Read,
 ) -> Result<(), Failure> {
     let content_blob = (matches!(kind, "core" | "package")
-        && !(allow_sparse && ranges != [(0, size)]))
+        && (!allow_sparse || is_whole_file(size, ranges)))
     .then(|| blob_name(name))
     .flatten();
     let mut output = File::create(partial)?;
@@ -993,6 +1007,91 @@ mod tests {
             "expected digest mismatch for corrupt package blob, got: {pkg_err}"
         );
         assert!(!pkg_temp.path().join("blobs").join(&blob).exists());
+    }
+
+    #[test]
+    fn digest_named_ranges_distinguish_full_coverage_from_sparse_transfer() {
+        use std::os::unix::fs::MetadataExt;
+
+        let bytes = b"0123456789abcdef";
+        let size = bytes.len() as u64;
+        let blob = format!("{}.safetensors", super::hex(&Sha256::digest(bytes)));
+        let name = format!("rank/{blob}");
+        let full = [(0, size / 2), (size / 2, size - size / 2)];
+
+        // Adjacent ranges covering 0..size are whole transfers on both storage paths, even when
+        // the caller also permits sparse containers.
+        for parallel in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = if parallel {
+                store_core_parallel(temp.path(), &name, size, &full, true, 2, |_, part| {
+                    let data = part
+                        .iter()
+                        .flat_map(|&(offset, count)| {
+                            bytes[offset as usize..(offset + count) as usize]
+                                .iter()
+                                .copied()
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(std::io::Cursor::new(data))
+                })
+                .unwrap()
+            } else {
+                store_core(temp.path(), &name, size, &full, true, &mut &bytes[..]).unwrap()
+            };
+            let stored_blob = temp.path().join("blobs").join(&blob);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(stored_blob.is_file());
+            assert_eq!(
+                fs::metadata(&path).unwrap().ino(),
+                fs::metadata(stored_blob).unwrap().ino()
+            );
+        }
+
+        // Full coverage still authenticates the assembled bytes rather than bypassing the digest.
+        let corrupt_temp = tempfile::tempdir().unwrap();
+        let mut corrupt = bytes.to_vec();
+        corrupt[0] ^= 1;
+        let err = store_core(
+            corrupt_temp.path(),
+            &name,
+            size,
+            &full,
+            true,
+            &mut &corrupt[..],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("payload digest mismatch"));
+        assert!(!corrupt_temp.path().join("blobs").join(&blob).exists());
+
+        // A genuine hole remains sparse only when explicitly supported; otherwise it is rejected
+        // before a content-addressed partial file can be published.
+        let sparse_temp = tempfile::tempdir().unwrap();
+        let sparse_path = store_core(
+            sparse_temp.path(),
+            &name,
+            size,
+            &[(0, 4)],
+            true,
+            &mut &bytes[..4],
+        )
+        .unwrap();
+        assert_eq!(&fs::read(&sparse_path).unwrap()[..4], &bytes[..4]);
+        assert!(fs::read(&sparse_path).unwrap()[4..].iter().all(|&b| b == 0));
+        assert!(!sparse_temp.path().join("blobs").join(&blob).exists());
+
+        let unsupported_temp = tempfile::tempdir().unwrap();
+        let err = store_core(
+            unsupported_temp.path(),
+            &name,
+            size,
+            &[(0, 4)],
+            false,
+            &mut &bytes[..4],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must be transferred whole"));
+        assert!(!unsupported_temp.path().join("cores").join(&name).exists());
     }
 
     #[test]

@@ -2826,9 +2826,7 @@ type PendingCoreSend<'a> = (PathBuf, String, u64, Option<&'a [(u64, u64)]>, bool
 /// their full extent while keeping non-digest files sparse.
 fn widen_sparse_digest_files_for_legacy_v7(rank_files: &mut [RankFile]) {
     for file in rank_files {
-        if !crate::distribution::ranges_cover(&file.ranges, &[(0, file.size)])
-            && cache::is_content_addressed_name(&file.name)
-        {
+        if file.ranges != [(0, file.size)] && cache::is_content_addressed_name(&file.name) {
             file.ranges = vec![(0, file.size)];
         }
     }
@@ -2876,7 +2874,7 @@ fn select_missing_core_files<'a>(
         {
             let ranges = ranged.then_some(file.ranges.as_slice());
             let is_primary = primary_name == Some(file.name.as_str());
-            let is_sparse = ranges.is_some_and(|r| r != [(0, file.size)]);
+            let is_sparse = ranges.is_some_and(|r| !cache::is_whole_file(file.size, r));
             needed += ranges.map_or(file.size, cache::range_bytes);
             sends.push((
                 root.join(&file.name),
@@ -2898,7 +2896,7 @@ fn select_missing_core_files<'a>(
             let name = format!("{directory}/{}", file.name);
             let ranges = ranged.then_some(file.ranges.as_slice());
             let is_primary = primary_name == Some(file.name.as_str());
-            let is_sparse = ranges.is_some_and(|r| r != [(0, file.size)]);
+            let is_sparse = ranges.is_some_and(|r| !cache::is_whole_file(file.size, r));
             needed += ranges.map_or(file.size, cache::range_bytes);
             sends.push((
                 root.join(&file.name),
@@ -3095,7 +3093,7 @@ fn transfer(
         "streams": streams,
         "files": files
             .iter()
-            .map(|f| json!({"name": f.name, "size": f.size, "ranges": f.ranges, "sparse": f.ranges != [(0, f.size)]}))
+            .map(|f| json!({"name": f.name, "size": f.size, "ranges": f.ranges, "sparse": !cache::is_whole_file(f.size, &f.ranges)}))
             .collect::<Vec<_>>(),
     });
     let reply: Value = serde_json::from_slice(&session.request(frame::TRANSFER, &request)?)?;
@@ -9740,7 +9738,7 @@ mod tests {
         server.join().unwrap();
 
         // 2. Verify whole-file fallback helper widens digest-named sparse files for pre-sparse v7
-        // receivers while preserving non-digest sparse files and adjacent whole-file ranges.
+        // receivers, preserves non-digest sparse files, and normalizes adjacent full coverage.
         let shared_len = fs::metadata(core_dir.join(&shared_rel)).unwrap().len();
         let half = shared_len / 2;
         let mut peer_files = vec![
@@ -9763,7 +9761,7 @@ mod tests {
         widen_sparse_digest_files_for_legacy_v7(&mut peer_files);
         assert_eq!(peer_files[0].ranges, vec![(0, shared_len)]);
         assert_eq!(peer_files[1].ranges, vec![(0, 128)]);
-        assert_eq!(peer_files[2].ranges, vec![(0, half), (half, shared_len - half)]);
+        assert_eq!(peer_files[2].ranges, vec![(0, shared_len)]);
 
         // 3. Verify Should Fix 4: grouped canonical companion lookup opens each unique companion
         // file exactly once even when multiple located tensors share one companion container.

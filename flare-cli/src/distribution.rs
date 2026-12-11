@@ -842,8 +842,6 @@ pub(crate) struct VerifiedMarker {
     pub tensor_parallel: Option<u32>,
     #[serde(default)]
     pub complete: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub verified_ranks: Vec<(String, usize)>,
     pub primary_sha256: String,
     pub files: Vec<VerifiedFile>,
 }
@@ -1176,7 +1174,6 @@ pub(crate) fn write_verified_marker_at(
         deployment_id: deployment_id.map(str::to_owned),
         tensor_parallel,
         complete,
-        verified_ranks: Vec::new(),
         primary_sha256,
         files,
     };
@@ -1265,21 +1262,10 @@ fn plan_is_complete(plan: &Plan, rank: usize) -> bool {
 /// because linking or unlinking sibling cache entries sharing a deduplicated `blobs/` inode bumps
 /// `ctime` without altering file bytes.
 pub(crate) fn verified_marker_files_match_disk(root: &Path, marker: &VerifiedMarker) -> bool {
-    verified_marker_files_match_disk_inner(root, marker, false)
-}
-
-fn verified_marker_files_match_disk_inner(
-    root: &Path,
-    marker: &VerifiedMarker,
-    skip_primary: bool,
-) -> bool {
     if marker.files.is_empty() {
         return false;
     }
     for expected in &marker.files {
-        if skip_primary && expected.name == "model.safetensors" {
-            continue;
-        }
         let Ok(metadata) = fs::symlink_metadata(root.join(&expected.name)) else {
             return false;
         };
@@ -1355,13 +1341,7 @@ fn verified_marker_file_matches(
         .filter(|id| !id.is_empty())
         .or_else(|| (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str()));
     if let Some(dep) = expected_deployment {
-        let dep_matches = marker.deployment_id.as_deref() == Some(dep)
-            || (marker.complete
-                && marker
-                    .verified_ranks
-                    .iter()
-                    .any(|(d, r)| d == dep && *r == rank));
-        if !dep_matches {
+        if marker.deployment_id.as_deref() != Some(dep) {
             return false;
         }
     } else if plan.tensor_parallel > 0 {
@@ -1659,7 +1639,8 @@ fn receive_files(cache: &Path, plan: &Plan, relay: &Relay) -> Result<(), Failure
             if cache::have(&cache, "core", &name, file.size)?.is_some() {
                 continue;
             }
-            let allow_sparse = file.name == plan.primary || file.ranges != [(0, file.size)];
+            let allow_sparse =
+                file.name == plan.primary || !cache::is_whole_file(file.size, &file.ranges);
             cache::store_core_parallel(
                 cache,
                 &name,
@@ -2662,9 +2643,9 @@ mod tests {
             ],
         )
         .unwrap();
-        // Seal entry files read-only as published cache entries are, then verify a complete
-        // marker for A is preserved across a peer rank-1 write for B while recording
-        // ("sm120-tp2-b", 1) in verified_ranks (unverified B rank 0 must still NOT match).
+        // Seal entry files read-only as published cache entries are. Peer verification for
+        // deployment B writes an independent rank-1 marker while preserving complete marker A;
+        // unverified B rank 0 must still NOT match.
         #[cfg(unix)]
         for rel in [
             "model.safetensors",
@@ -2697,7 +2678,6 @@ mod tests {
         assert!(preserved.complete);
         assert_eq!(preserved.rank, 0);
         assert_eq!(preserved.deployment_id.as_deref(), Some("sm120-tp2-a"));
-        assert!(preserved.verified_ranks.is_empty());
         let peer_b: VerifiedMarker = serde_json::from_slice(
             &fs::read(root.join(peer_rank_marker_name(1, Some("sm120-tp2-b")))).unwrap(),
         )
@@ -3260,7 +3240,6 @@ mod tests {
             deployment_id: None,
             tensor_parallel: Some(2),
             complete: false,
-            verified_ranks: Vec::new(),
             primary_sha256: hex_bytes(&[0u8; 32]),
             files: Vec::new(),
         };

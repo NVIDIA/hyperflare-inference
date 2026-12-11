@@ -373,16 +373,6 @@ fn companion_name(
     Err(format!("cannot assign a unique companion path to payload {identity}").into())
 }
 
-/// Outcome of [`Root::deduplicate_staged_companions`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DeduplicationReport {
-    /// Companion files replaced with hardlinks to verified shared objects under `blobs/`.
-    pub deduplicated: usize,
-    /// Verified companion files kept as standalone staged copies because deduplication was skipped
-    /// (for example, a pre-existing corrupt blob under `blobs/` or cross-device hardlink failure).
-    pub skipped: usize,
-}
-
 impl Root {
     /// Valid optional derivation sources for already located selected targets.
     ///
@@ -1693,125 +1683,6 @@ impl Root {
         staging.commit()
     }
 
-    /// Install verified single-tensor companion files in a staged directory core
-    /// into the shared content-addressed blob store and replace them with hardlinks
-    /// to those shared blobs.
-    ///
-    /// Staged-companion structural, symlink, path-escape, format, extra-tensor, and
-    /// digest violations return `Err`. Recoverable blob-store obstacles (such as a
-    /// pre-existing corrupt blob under `blobs/` or cross-device hardlink failure)
-    /// skip only the affected companion, leaving its verified staged copy intact and
-    /// continuing to deduplicate remaining companions.
-    pub fn deduplicate_staged_companions(
-        &self,
-        staging: &Staging,
-        primary: &Path,
-    ) -> Result<DeduplicationReport> {
-        if staging.root.path() != self.path() {
-            return Err("staging tree belongs to another cache".into());
-        }
-        let metadata = reader::Metadata::open(primary)?;
-        let candidates = unique_staged_companions(&metadata, true);
-        let mut report = DeduplicationReport::default();
-        for (relative, raw_id) in candidates {
-            validate_relative_path(relative)?;
-            let path = staging.directory().join(relative);
-            match fs::symlink_metadata(&path) {
-                Ok(info) if info.file_type().is_symlink() => {
-                    return Err(format!("staged companion {relative} is a symlink").into());
-                }
-                Ok(info) if info.is_file() => {}
-                Ok(_) => {
-                    return Err(format!("staged companion {relative} is not a regular file").into());
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(failure(error)),
-            }
-            let identity = PayloadId::from_bytes(
-                raw_id
-                    .try_into()
-                    .map_err(|_| "payload identity is not 32 bytes".to_string())?,
-            );
-            // Open every path component without following symlinks before inspecting headers.
-            let (_resolved, file) = open_relative(staging.directory(), relative)?;
-            let container = Container::open_pinned(file)?;
-            if container.format() != PAYLOAD_FORMAT {
-                return Err(format!(
-                    "staged companion {relative} has unsupported container format {:?}",
-                    container.format()
-                )
-                .into());
-            }
-            let payload_tensors: Vec<&str> = container.payload_names().collect();
-            if payload_tensors.as_slice() != [COMPANION_TENSOR] {
-                return Err(format!(
-                    "staged companion {relative} is not a single-tensor {COMPANION_TENSOR} container (found {payload_tensors:?})"
-                )
-                .into());
-            }
-            let slice = container.tensor(COMPANION_TENSOR)?;
-            let actual = slice.digest()?;
-            if actual != identity {
-                return Err(format!(
-                    "staged companion {relative} digest {actual} does not match its declared identity {identity}"
-                )
-                .into());
-            }
-            let object = if let Some(existing) = self.payload(identity)? {
-                if validate_hit(&existing, identity, slice.len(), None).is_err() {
-                    // Pre-existing cached blob is corrupt on disk; preserve the verified
-                    // staged companion and continue deduplicating remaining files.
-                    report.skipped += 1;
-                    continue;
-                }
-                existing
-            } else {
-                match self.insert_payload(
-                    identity,
-                    slice.len(),
-                    SliceReader { slice, offset: 0 },
-                ) {
-                    Ok(object) => object,
-                    Err(_) if self.payload(identity)?.is_some() => {
-                        report.skipped += 1;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
-            if self.replace_staged_companion_with_blob(object.path(), &path)? {
-                report.deduplicated += 1;
-            } else {
-                report.skipped += 1;
-            }
-        }
-        Ok(report)
-    }
-
-    /// Hard-link `blob_path` to a unique temporary file beside `staged_path` and atomically rename
-    /// it over `staged_path` under the shared publication lock so concurrent `Root::collect()`
-    /// never observes a vanishing link. Returns `Ok(false)` on cross-device link refusal.
-    fn replace_staged_companion_with_blob(
-        &self,
-        blob_path: &Path,
-        staged_path: &Path,
-    ) -> Result<bool> {
-        let temp = staged_dedup_temp_path(staged_path)?;
-        let _publication = Lock::shared(self.publication_lock())?;
-        match fs::hard_link(blob_path, &temp) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                return Ok(false);
-            }
-            Err(error) => return Err(failure(error)),
-        }
-        if let Err(error) = fs::rename(&temp, staged_path) {
-            let _ = remove_file(&temp);
-            return Err(failure(error));
-        }
-        Ok(true)
-    }
-
     /// Atomically rename an already-linked temporary companion `temp` over `staged_path` under the
     /// shared publication lock, cleaning up `temp` if locking or renaming fails.
     fn publish_linked_temp(&self, temp: &Path, staged_path: &Path) -> Result<()> {
@@ -2389,11 +2260,12 @@ impl Root {
     /// existing file in `blobs/` is corrupt, it is never linked; the staged file is re-verified
     /// against `declared` and kept so warm-corruption rebuilds recover while corrupt staged data
     /// always fails closed.
+    #[cfg(test)]
     pub fn deduplicate_staged_payloads(&self, staging: &Staging) -> Result<usize> {
         self.deduplicate_staged_payloads_verified(staging, &VerifiedStagedPayloads::new())
     }
 
-    /// Deduplicate canonical single-payload companion files like [`Self::deduplicate_staged_payloads`],
+    /// Deduplicate canonical single-payload companion files in a verified staged tree,
     /// skipping the redundant second SHA-256 pass on newly adopted staged inodes whose exact
     /// `(PayloadId, inode, offset, len)` range is already proven by `verified`. Existing `blobs/`
     /// files and concurrent race winners are always hashed before reuse.
@@ -2414,7 +2286,7 @@ impl Root {
         }
         let metadata = reader::Metadata::open(&primary)?;
         let mut deduplicated = 0usize;
-        for (relative, raw_id) in unique_staged_companions(&metadata, false) {
+        for (relative, raw_id) in unique_staged_companions(&metadata) {
             let Ok(id_bytes) = <[u8; 32]>::try_from(raw_id) else {
                 continue;
             };
@@ -5361,23 +5233,14 @@ fn read_dir(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Return unique single-tensor `COMPANION_TENSOR` companion files referenced by `metadata` with
-/// their raw `payload_id` byte slices.
-///
-/// When `single_location_only` is `true`, files referenced by more than one location entry are
-/// excluded before payload-ID validation (matching `deduplicate_staged_companions` semantics).
-/// When `false`, identical repeated `(payload_id, tensor)` references to the same file remain
-/// eligible while conflicting references are excluded (matching `deduplicate_staged_payloads`).
-fn unique_staged_companions(
-    metadata: &reader::Metadata,
-    single_location_only: bool,
-) -> Vec<(&str, &[u8])> {
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+/// their raw `payload_id` byte slices. Repeated references remain eligible only when they declare
+/// the same payload identity and tensor; conflicting references are excluded.
+fn unique_staged_companions(metadata: &reader::Metadata) -> Vec<(&str, &[u8])> {
     let mut by_file: BTreeMap<&str, Option<(&[u8], &str)>> = BTreeMap::new();
     for location in &metadata.locations.locations {
         if location.file.is_empty() {
             continue;
         }
-        *counts.entry(location.file.as_str()).or_default() += 1;
         let candidate = (location.payload_id.as_slice(), location.tensor.as_str());
         by_file
             .entry(location.file.as_str())
@@ -5390,9 +5253,6 @@ fn unique_staged_companions(
     }
     let mut out = Vec::new();
     for (relative, slot) in by_file {
-        if single_location_only && counts.get(relative).copied().unwrap_or(0) != 1 {
-            continue;
-        }
         let Some((raw_id, tensor)) = slot else {
             continue;
         };
@@ -9864,322 +9724,6 @@ mod tests {
                 .iter()
                 .all(|loc| loc.external_repository_id == 0)
         );
-    }
-
-    #[test]
-    fn deduplicate_staged_companions_shares_inodes_through_blob_store() {
-        let temporary = Temporary::new();
-        let root = temporary.root();
-        let source_dir = temporary.0.join("dedup-source");
-        let bytes = b"shared-lcm-shard-bytes-0123456789";
-        let id = PayloadId::of(bytes);
-        let _publisher = publish_fixture(&source_dir, &[("shard", bytes)], &[(id, 0)]);
-
-        let staging = root.stage("dedup-model", "entry-1").unwrap();
-        super::copy_tree(&source_dir, staging.directory()).unwrap();
-        let report = root
-            .deduplicate_staged_companions(&staging, &staging.directory().join("model.safetensors"))
-            .unwrap();
-        assert!(report.deduplicated >= 1);
-        assert_eq!(report.skipped, 0);
-        let entry1 = staging.commit().unwrap();
-        let blob = root.payload(id).unwrap().expect("blob must be installed");
-
-        let staging2 = root.stage("dedup-model", "entry-2").unwrap();
-        super::copy_tree(&source_dir, staging2.directory()).unwrap();
-        let report2 = root
-            .deduplicate_staged_companions(
-                &staging2,
-                &staging2.directory().join("model.safetensors"),
-            )
-            .unwrap();
-        assert_eq!(report2, report);
-        let entry2 = staging2.commit().unwrap();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let meta = reader::Metadata::open(entry1.directory()).unwrap();
-            let loc = meta
-                .locations
-                .locations
-                .iter()
-                .find(|loc| loc.payload_id == id.as_bytes().as_slice())
-                .unwrap();
-            let ino_blob = fs::metadata(blob.path()).unwrap().ino();
-            let ino1 = fs::metadata(entry1.directory().join(&loc.file)).unwrap().ino();
-            let ino2 = fs::metadata(entry2.directory().join(&loc.file)).unwrap().ino();
-            assert_eq!(ino_blob, ino1);
-            assert_eq!(ino_blob, ino2);
-        }
-    }
-
-    #[test]
-    fn deduplicate_staged_companions_rejects_symlinks_multi_tensor_wrong_format_and_corruption() {
-        let temporary = Temporary::new();
-        let root = temporary.root();
-        let source_dir = temporary.0.join("dedup-adv-source");
-        let bytes = b"adversarial-companion-payload-bytes";
-        let id = PayloadId::of(bytes);
-        let _publisher = publish_fixture(&source_dir, &[("shard", bytes)], &[(id, 0)]);
-
-        let meta = reader::Metadata::open(&source_dir).unwrap();
-        let loc = meta
-            .locations
-            .locations
-            .iter()
-            .find(|loc| loc.payload_id == id.as_bytes().as_slice())
-            .unwrap()
-            .clone();
-
-        // 1. Symlink staged companion must be rejected without following or mutating target.
-        #[cfg(unix)]
-        {
-            let staging = root.stage("adv-symlink", "entry").unwrap();
-            super::copy_tree(&source_dir, staging.directory()).unwrap();
-            let target_outside = temporary.0.join("outside-target.safetensors");
-            fs::copy(staging.directory().join(&loc.file), &target_outside).unwrap();
-            let staged_path = staging.directory().join(&loc.file);
-            fs::remove_file(&staged_path).unwrap();
-            std::os::unix::fs::symlink(&target_outside, &staged_path).unwrap();
-            let err = root
-                .deduplicate_staged_companions(
-                    &staging,
-                    &staging.directory().join("model.safetensors"),
-                )
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("symlink"), "unexpected error: {err}");
-            assert!(fs::symlink_metadata(&staged_path).unwrap().file_type().is_symlink());
-            assert!(root.payload(id).unwrap().is_none());
-            staging.abort();
-        }
-
-        // 2. Multi-tensor companion (extra tensor alongside flare.payload) must be rejected without data loss.
-        {
-            let staging = root.stage("adv-multitensor", "entry").unwrap();
-            super::copy_tree(&source_dir, staging.directory()).unwrap();
-            let staged_path = staging.directory().join(&loc.file);
-            let extra = b"preserve-me-extra-tensor";
-            {
-                let mut file = File::create(&staged_path).unwrap();
-                let mut writer = Writer::new(&mut file, PAYLOAD_FORMAT).unwrap();
-                writer
-                    .add(
-                        COMPANION_TENSOR,
-                        bytes.len() as u64,
-                        Source::Bytes(bytes.to_vec()),
-                    )
-                    .unwrap();
-                writer
-                    .add("extra.keep", extra.len() as u64, Source::Bytes(extra.to_vec()))
-                    .unwrap();
-                writer.finish().unwrap();
-                file.sync_all().unwrap();
-            }
-            let err = root
-                .deduplicate_staged_companions(
-                    &staging,
-                    &staging.directory().join("model.safetensors"),
-                )
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("single-tensor"), "unexpected error: {err}");
-            // Verify both tensors remain intact on disk.
-            let container = Container::open(&staged_path).unwrap();
-            let mut got_extra = vec![0u8; extra.len()];
-            container
-                .tensor("extra.keep")
-                .unwrap()
-                .read_at(0, &mut got_extra)
-                .unwrap();
-            assert_eq!(got_extra, extra);
-            assert_eq!(
-                container.tensor(COMPANION_TENSOR).unwrap().digest().unwrap(),
-                id
-            );
-            assert!(root.payload(id).unwrap().is_none());
-            staging.abort();
-        }
-
-        // 3. Unsupported container format must be rejected without modifying the staged file.
-        {
-            let staging = root.stage("adv-format", "entry").unwrap();
-            super::copy_tree(&source_dir, staging.directory()).unwrap();
-            let staged_path = staging.directory().join(&loc.file);
-            {
-                let mut file = File::create(&staged_path).unwrap();
-                let mut writer = Writer::new(&mut file, "foreign-format").unwrap();
-                writer
-                    .add(
-                        COMPANION_TENSOR,
-                        bytes.len() as u64,
-                        Source::Bytes(bytes.to_vec()),
-                    )
-                    .unwrap();
-                writer.finish().unwrap();
-                file.sync_all().unwrap();
-            }
-            let err = root
-                .deduplicate_staged_companions(
-                    &staging,
-                    &staging.directory().join("model.safetensors"),
-                )
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("unsupported container format"), "unexpected error: {err}");
-            assert!(root.payload(id).unwrap().is_none());
-            staging.abort();
-        }
-
-        // 4. Corrupt staged companion must fail digest verification without poisoning blobs/.
-        {
-            let staging = root.stage("adv-corrupt-staged", "entry").unwrap();
-            super::copy_tree(&source_dir, staging.directory()).unwrap();
-            let staged_path = staging.directory().join(&loc.file);
-            let mut bad_bytes = bytes.to_vec();
-            bad_bytes[0] ^= 0xff;
-            {
-                let mut file = File::create(&staged_path).unwrap();
-                let mut writer = Writer::new(&mut file, PAYLOAD_FORMAT).unwrap();
-                writer
-                    .add(
-                        COMPANION_TENSOR,
-                        bad_bytes.len() as u64,
-                        Source::Bytes(bad_bytes),
-                    )
-                    .unwrap();
-                writer.finish().unwrap();
-                file.sync_all().unwrap();
-            }
-            let err = root
-                .deduplicate_staged_companions(
-                    &staging,
-                    &staging.directory().join("model.safetensors"),
-                )
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("does not match"), "unexpected error: {err}");
-            assert!(
-                root.payload(id).unwrap().is_none(),
-                "corrupt staged companion must never populate blobs/"
-            );
-            staging.abort();
-        }
-
-        // 5. Corrupt pre-existing cached blob skips only that companion without replacing it,
-        //    while continuing to deduplicate remaining healthy companions (including aligned ones).
-        {
-            let source2_dir = temporary.0.join("dedup-partial-source");
-            let bytes_a = b"companion-a-corrupt-existing-blob-bytes";
-            let bytes_b = b"companion-b-healthy-aligned-payload-bytes";
-            let id_a = PayloadId::of(bytes_a);
-            let id_b = PayloadId::of(bytes_b);
-            let _publisher2 = publish_fixture(
-                &source2_dir,
-                &[("shard-a", bytes_a), ("shard-b", bytes_b)],
-                &[(id_a, 0), (id_b, 8)],
-            );
-            let meta2 = reader::Metadata::open(&source2_dir).unwrap();
-            let loc_a = meta2
-                .locations
-                .locations
-                .iter()
-                .find(|l| l.payload_id == id_a.as_bytes().as_slice())
-                .unwrap()
-                .clone();
-            let loc_b = meta2
-                .locations
-                .locations
-                .iter()
-                .find(|l| l.payload_id == id_b.as_bytes().as_slice())
-                .unwrap()
-                .clone();
-
-            // Pre-populate and tamper blob A in place.
-            let inserted = root
-                .insert_payload(id_a, bytes_a.len() as u64, bytes_a.as_slice())
-                .unwrap();
-            let blob_a_path = inserted.path().to_path_buf();
-            drop(inserted);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&blob_a_path, fs::Permissions::from_mode(0o644)).unwrap();
-            }
-            #[cfg(not(unix))]
-            {
-                let mut perms = fs::metadata(&blob_a_path).unwrap().permissions();
-                perms.set_readonly(false);
-                fs::set_permissions(&blob_a_path, perms).unwrap();
-            }
-            let mut blob_raw = fs::read(&blob_a_path).unwrap();
-            let last = blob_raw.len() - 1;
-            blob_raw[last] ^= 0xff;
-            fs::write(&blob_a_path, &blob_raw).unwrap();
-
-            let staging = root.stage("adv-partial-corrupt-blob", "entry").unwrap();
-            super::copy_tree(&source2_dir, staging.directory()).unwrap();
-            // Rewrite staged companion B with an alignment padding tensor alongside
-            // flare.payload to confirm aligned companions are accepted for deduplication.
-            let staged_b = staging.directory().join(&loc_b.file);
-            {
-                let pad_len = 4096usize;
-                let end_b = pad_len + bytes_b.len();
-                let mut header = format!(
-                    r#"{{"__metadata__":{{"format":"{PAYLOAD_FORMAT}"}},"align.000000":{{"dtype":"U8","shape":[{pad_len}],"data_offsets":[0,{pad_len}]}},"{COMPANION_TENSOR}":{{"dtype":"U8","shape":[{}],"data_offsets":[{pad_len},{end_b}]}}}}"#,
-                    bytes_b.len()
-                )
-                .into_bytes();
-                let total_prefix = 8 + header.len();
-                let header_pad = (4096 - total_prefix % 4096) % 4096;
-                header.resize(header.len() + header_pad, b' ');
-                let mut raw = Vec::with_capacity(8 + header.len() + end_b);
-                raw.extend_from_slice(&(header.len() as u64).to_le_bytes());
-                raw.extend_from_slice(&header);
-                raw.resize(raw.len() + pad_len, 0u8);
-                raw.extend_from_slice(bytes_b);
-                fs::write(&staged_b, &raw).unwrap();
-            }
-
-            let report = root
-                .deduplicate_staged_companions(
-                    &staging,
-                    &staging.directory().join("model.safetensors"),
-                )
-                .unwrap();
-            assert_eq!(report.skipped, 1, "corrupt blob A must be skipped");
-            assert!(
-                report.deduplicated >= 1,
-                "healthy aligned companion B must still be deduplicated"
-            );
-
-            // Staged companion A must still hold original verified bytes, not the corrupt blob.
-            let staged_a = staging.directory().join(&loc_a.file);
-            let container_a = Container::open(&staged_a).unwrap();
-            assert_eq!(
-                container_a.tensor(COMPANION_TENSOR).unwrap().digest().unwrap(),
-                id_a
-            );
-            // Companion B must be installed in blobs/ and hardlinked to staged_b.
-            let blob_b = root
-                .payload(id_b)
-                .unwrap()
-                .expect("healthy companion B must populate blobs/");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                assert_ne!(
-                    fs::metadata(&staged_a).unwrap().ino(),
-                    fs::metadata(&blob_a_path).unwrap().ino()
-                );
-                assert_eq!(
-                    fs::metadata(&staged_b).unwrap().ino(),
-                    fs::metadata(blob_b.path()).unwrap().ino()
-                );
-            }
-            staging.abort();
-        }
     }
 
     struct DedupFixtureSpec<'a> {
