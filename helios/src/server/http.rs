@@ -612,6 +612,7 @@ pub(super) async fn start_generation(
     encoder.set_tool_grammars(tool_grammars);
     encoder.set_strict_validators(strict_validators);
     encoder.set_continuous_usage(continuous_usage);
+    encoder.set_emit_stream_timings(decoded.stream);
     let streaming = decoded.stream;
     let stream_state = state.clone();
     let stream_id = id.clone();
@@ -692,7 +693,7 @@ pub(super) async fn start_generation(
             let frames = if warmup_only {
                 Ok(encoder.finish_warmup())
             } else {
-                encoder.finish(i, crate::output::Termination::OutputLimit, 0, 0, None)
+                encoder.finish(i, crate::output::Termination::OutputLimit, 0, 0, None, None)
             };
             match frames {
                 Ok(frames) => {
@@ -806,6 +807,7 @@ pub(super) async fn start_generation(
                     reused_prompt_tokens,
                     termination,
                     stop_sequence,
+                    timings,
                     ..
                 } => {
                     reused_total += reused_prompt_tokens;
@@ -823,6 +825,7 @@ pub(super) async fn start_generation(
                                 generated_tokens,
                                 reused_prompt_tokens,
                                 stop_sequence,
+                                timings,
                             )?;
                             if protocol == Protocol::Chat {
                                 for frame in &mut final_frames {

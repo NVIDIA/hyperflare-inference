@@ -153,6 +153,7 @@ fn feed_reply(incoming: Incoming, frontend: &Frontend, reply_text: &str) {
         reason: "stop",
         termination: crate::output::Termination::Eos,
         stop_sequence: None,
+        timings: None,
     });
 }
 

@@ -542,6 +542,17 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   string stops set `stop_sequence`). Chat/Completions SSE
   `stream_options: {"include_usage": true, "continuous_usage_stats": true}`
   emits cumulative usage on every chunk plus the final usage chunk.
+- **Timings.** Non-cancelled, non-failed final responses emit a llama.cpp-compatible
+  top-level `timings` object (`cache_n`, `prompt_n`, `prompt_ms`,
+  `prompt_per_token_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms`,
+  `predicted_per_token_ms`, `predicted_per_second`, plus `draft_n` and
+  `draft_n_accepted` when speculative drafts were offered) whenever at least one
+  choice recorded runtime times. Non-streaming places `timings` at the top level
+  of the response body across all four protocols; streaming places it on the
+  usage chunk (when `stream_options.include_usage` is set) or the final
+  choice-completing chunk for Chat/Completions (never `[DONE]`), on
+  `message_delta` for Messages, and beside `response` on `response.completed` /
+  `response.incomplete` for Responses.
 
 ## Raw completions
 

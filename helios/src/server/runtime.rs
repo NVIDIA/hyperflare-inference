@@ -89,6 +89,21 @@ impl Prompt {
     }
 }
 
+/// Per-choice runtime timing and speculative verification counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestTimings {
+    /// Monotonic timestamp (ns) of the earliest model step that included this request.
+    pub first_step_ns: Option<u64>,
+    /// Monotonic timestamp (ns) of the earliest committed generated token.
+    pub first_token_ns: Option<u64>,
+    /// Monotonic timestamp (ns) of the latest committed generated token.
+    pub last_token_ns: Option<u64>,
+    /// Speculative drafts offered for verification across all rounds.
+    pub draft_n: u64,
+    /// Speculative drafts accepted across all rounds.
+    pub draft_n_accepted: u64,
+}
+
 #[derive(Clone, Debug)]
 pub enum GenerationEvent {
     Token(u32),
@@ -106,6 +121,7 @@ pub enum GenerationEvent {
         reason: &'static str,
         termination: crate::output::Termination,
         stop_sequence: Option<String>,
+        timings: Option<RequestTimings>,
     },
     AdmissionRejected(Error),
     Error(Error),
@@ -598,6 +614,7 @@ impl Incoming {
             reason: "stop",
             termination: crate::output::Termination::Cancelled,
             stop_sequence: None,
+            timings: None,
         });
     }
 
@@ -809,6 +826,52 @@ struct Carried {
     /// Most recent output publication time carried across preemption/readmission so
     /// readmitted streams do not inherit stale pre-generation arrival age.
     last_output_ns: Option<u64>,
+    /// Monotonic timestamp (ns) of the earliest model step that included this request.
+    first_step_ns: Option<u64>,
+    /// Monotonic timestamp (ns) of the earliest committed generated token.
+    first_token_ns: Option<u64>,
+    /// Monotonic timestamp (ns) of the latest committed generated token.
+    last_token_ns: Option<u64>,
+    /// Speculative drafts offered for verification across all rounds.
+    draft_n: u64,
+    /// Speculative drafts accepted across all rounds.
+    draft_n_accepted: u64,
+}
+
+impl Carried {
+    fn record_step(&mut self, submitted_ns: u64) {
+        self.first_step_ns.get_or_insert(submitted_ns);
+    }
+
+    fn record_token(&mut self, committed_ns: u64) {
+        self.first_token_ns.get_or_insert(committed_ns);
+        self.last_token_ns = Some(
+            self.last_token_ns
+                .map_or(committed_ns, |prev| prev.max(committed_ns)),
+        );
+    }
+
+    fn record_drafts(&mut self, offered: u64, accepted: u64) {
+        self.draft_n = self.draft_n.saturating_add(offered);
+        self.draft_n_accepted = self.draft_n_accepted.saturating_add(accepted);
+    }
+
+    fn timings(&self) -> Option<RequestTimings> {
+        if self.first_step_ns.is_none()
+            && self.first_token_ns.is_none()
+            && self.last_token_ns.is_none()
+            && self.draft_n == 0
+        {
+            return None;
+        }
+        Some(RequestTimings {
+            first_step_ns: self.first_step_ns,
+            first_token_ns: self.first_token_ns,
+            last_token_ns: self.last_token_ns,
+            draft_n: self.draft_n,
+            draft_n_accepted: self.draft_n_accepted,
+        })
+    }
 }
 
 /// The sampling seed of a preempted request's continuation after `generated` tokens.
@@ -899,6 +962,7 @@ impl Active<'_> {
             guard.advance_injected(close);
         }
         self.incoming.observe_token(close, reused_prompt_tokens);
+        self.carried.record_token(super::observation::monotonic_ns());
         self.last_token = Some(close);
         self.carried.generated_tokens += 1;
         self.emit_output(close, eos, None)
@@ -3744,8 +3808,16 @@ impl<'a> Worker<'a> {
                             (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));
                         verification_drafts += offered as u64;
                         if offered > 0 {
-                            accepted += (vector.accepted_drafts as usize).min(offered) as u64;
+                            let lane_accepted =
+                                (vector.accepted_drafts as usize).min(offered) as u64;
+                            accepted += lane_accepted;
                             draft_rounds += 1;
+                            if let Some(active) = self.active[lane.request.slot as usize]
+                                .as_mut()
+                                .filter(|a| a.request == lane.request)
+                            {
+                                active.carried.record_drafts(offered as u64, lane_accepted);
+                            }
                         }
                     }
                 }
@@ -3762,6 +3834,11 @@ impl<'a> Worker<'a> {
                 completion.fence, &completion.records, completion.timing,
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
+        };
+        let committed_at_ns = if generated.is_empty() {
+            completed_at_ns
+        } else {
+            super::observation::monotonic_ns()
         };
         self.metrics
             .progress(prefill, generated.len(), accepted, draft_rounds,
@@ -3890,6 +3967,7 @@ impl<'a> Worker<'a> {
                     .text_stops
                     .as_ref()
                     .and_then(|s| s.matched().map(str::to_owned)),
+                timings: request.carried.timings(),
             });
         };
         let mut stopped = Vec::new();
@@ -3960,6 +4038,7 @@ impl<'a> Worker<'a> {
                                     injected,
                                     request.carried.reused_prompt_tokens.unwrap_or(reused),
                                 );
+                                request.carried.record_token(committed_at_ns);
                                 request.last_token = Some(injected);
                                 if let Some(reasoning) = &mut request.reasoning {
                                     if let Err(error) = reasoning.push(injected) {
@@ -4006,6 +4085,7 @@ impl<'a> Worker<'a> {
                                             .text_stops
                                             .as_ref()
                                             .and_then(|s| s.matched().map(str::to_owned)),
+                                        timings: request.carried.timings(),
                                     });
                                     stopped.push(token.request);
                                 } else {
@@ -4165,6 +4245,7 @@ impl<'a> Worker<'a> {
                         None => self.scheduler.request(token.request)?.reused_prompt_tokens(),
                     })
                 })?;
+                request.carried.record_token(committed_at_ns);
                 request.last_token = Some(token.token);
                 let was_open = request
                     .reasoning
@@ -4307,6 +4388,7 @@ impl<'a> Worker<'a> {
                                 .text_stops
                                 .as_ref()
                                 .and_then(|s| s.matched().map(str::to_owned)),
+                            timings: request.carried.timings(),
                         });
                     stopped.push(token.request);
                 } else if speculative_grammar && !is_open {
@@ -4776,6 +4858,7 @@ impl<'a> Worker<'a> {
                                 } else {
                                     crate::output::Termination::OutputLimit
                                 },
+                                timings: request.carried.timings(),
                             });
                         if user_stop {
                             let handle = request.request;
@@ -4935,6 +5018,7 @@ impl<'a> Worker<'a> {
                 generated_tokens,
                 seed: Some(seed),
                 last_output_ns,
+                ..active.carried
             },
         };
         self.parked.push_back((incoming, parked));
@@ -5054,6 +5138,29 @@ impl<'a> Worker<'a> {
                 step,
                 &self.admissions,
             )?;
+        }
+        if matches!(
+            step.kind,
+            GraphKind::Init
+                | GraphKind::Restore
+                | GraphKind::Vision
+                | GraphKind::Prefill
+                | GraphKind::TerminalPrefill
+                | GraphKind::ScoredPrefill
+                | GraphKind::Decode
+                | GraphKind::Speculative
+                | GraphKind::Mixed
+                | GraphKind::Resume
+        ) {
+            let submitted_ns = super::observation::monotonic_ns();
+            for lane in &step.lanes {
+                if let Some(active) = self.active[lane.request.slot as usize]
+                    .as_mut()
+                    .filter(|a| a.request == lane.request)
+                {
+                    active.carried.record_step(submitted_ns);
+                }
+            }
         }
         Ok(())
     }
@@ -7192,6 +7299,7 @@ mod tests {
             reason: "stop",
             stop_sequence: None,
             termination: crate::output::Termination::Eos,
+            timings: None,
         };
 
         // Event-budget overflow during token emission or terminal `Finished`

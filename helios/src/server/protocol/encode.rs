@@ -149,6 +149,9 @@ pub(crate) struct Encoder {
     prompts: Vec<PromptUsage>,
     choices_per_prompt: usize,
     usage: Vec<Usage>,
+    timings: Vec<Option<crate::server::runtime::RequestTimings>>,
+    emit_stream_timings: bool,
+    cancelled: bool,
     reasons: Vec<Option<&'static str>>,
     stop: Option<String>,
     sequence: u64,
@@ -196,6 +199,9 @@ impl Encoder {
                 .collect(),
             outputs: (0..choices).map(|_| ResponseOutput::default()).collect(),
             usage: vec![Usage::default(); choices],
+            timings: vec![None; choices],
+            emit_stream_timings: true,
+            cancelled: false,
             reasons: vec![None; choices],
             id,
             model,
@@ -319,6 +325,10 @@ impl Encoder {
         self.continuous_usage = self.include_usage && enabled;
     }
 
+    pub fn set_emit_stream_timings(&mut self, enabled: bool) {
+        self.emit_stream_timings = enabled;
+    }
+
     /// Count raw generated tokens before text decoding can merge or hide them.
     pub fn observe_generated_token(&mut self, index: usize) {
         self.usage[index].generated += 1;
@@ -358,14 +368,14 @@ impl Encoder {
             Protocol::Chat => vec![self.chunk(0, json!({"role":"assistant","content":""}), Value::Null)],
             Protocol::Completions => vec![],
             Protocol::Messages => {
-                let mut message = self.response();
+                let mut message = self.response_object();
                 message["content"] = json!([]);
                 message["stop_reason"] = Value::Null;
                 message["usage"]["output_tokens"] = json!(0);
                 vec![self.named("message_start", json!({"message":message}))]
             }
             Protocol::Responses => {
-                let response = self.response();
+                let response = self.response_object();
                 vec![
                     self.named("response.created", json!({"response": response.clone()})),
                     self.named("response.in_progress", json!({"response": response})),
@@ -708,7 +718,8 @@ impl Encoder {
     pub fn finish_warmup(&mut self) -> Vec<Frame> {
         self.reasons[0] = Some("stop");
         self.usage[0] = Usage::default();
-        let response = self.response();
+        self.timings[0] = None;
+        let response = self.response_object();
         vec![self.named("response.completed", json!({"response": response}))]
     }
     pub fn finish(
@@ -718,6 +729,7 @@ impl Encoder {
         generated: u32,
         cached: u64,
         stop: Option<String>,
+        timings: Option<crate::server::runtime::RequestTimings>,
     ) -> Result<Vec<Frame>> {
         let cause = if self.tool_limit_reached { Termination::Cancelled } else { cause };
         if let Some((_, name, _, _)) = self.pending_strict_calls[index].take()
@@ -772,6 +784,12 @@ impl Encoder {
             cached,
             reasoning: self.usage[index].reasoning,
         };
+        if cause == Termination::Cancelled {
+            self.cancelled = true;
+            self.timings[index] = None;
+        } else {
+            self.timings[index] = timings;
+        }
         self.stop = stop;
         if matches!(self.protocol, Protocol::Chat | Protocol::Completions) {
             frames.push(self.chunk(
@@ -785,13 +803,24 @@ impl Encoder {
             ));
         }
         if self.reasons.iter().all(Option::is_some) {
+            let timings = self
+                .emit_stream_timings
+                .then(|| self.timings_value())
+                .flatten();
             match self.protocol {
                 Protocol::Chat | Protocol::Completions => {
                     if self.include_usage {
                         let mut frame = self.chunk(0, Value::Null, Value::Null);
                         frame.data["choices"] = json!([]);
                         frame.data["usage"] = self.usage_value();
+                        if let Some(timings) = timings {
+                            frame.data["timings"] = timings;
+                        }
                         frames.push(frame);
+                    } else if let Some(timings) = timings
+                        && let Some(last) = frames.last_mut()
+                    {
+                        last.data["timings"] = timings;
                     }
                     frames.push(Frame {
                         event: None,
@@ -800,19 +829,33 @@ impl Encoder {
                     });
                 }
                 Protocol::Messages => {
-                    let response = self.response();
-                    frames.push(self.named("message_delta",json!({"delta":{"stop_reason":response["stop_reason"],"stop_sequence":response["stop_sequence"]},"usage":self.usage_value()})));
+                    let response = self.response_object();
+                    let mut delta = json!({
+                        "delta": {
+                            "stop_reason": response["stop_reason"],
+                            "stop_sequence": response["stop_sequence"]
+                        },
+                        "usage": self.usage_value()
+                    });
+                    if let Some(timings) = timings {
+                        delta["timings"] = timings;
+                    }
+                    frames.push(self.named("message_delta", delta));
                     frames.push(self.named("message_stop", json!({})));
                 }
                 Protocol::Responses => {
-                    let response = self.response();
+                    let response = self.response_object();
+                    let mut data = json!({"response": response});
+                    if let Some(timings) = timings {
+                        data["timings"] = timings;
+                    }
                     frames.push(self.named(
                         if reason == "length" {
                             "response.incomplete"
                         } else {
                             "response.completed"
                         },
-                        json!({"response":response}),
+                        data,
                     ));
                 }
             }
@@ -853,7 +896,108 @@ impl Encoder {
             }
         }
     }
+    pub fn timings_value(&self) -> Option<Value> {
+        if self.cancelled || !self.reasons.iter().all(Option::is_some) {
+            return None;
+        }
+        let mut saw_runtime_timing = false;
+        let mut earliest_step_ns: Option<u64> = None;
+        let mut earliest_token_ns: Option<u64> = None;
+        let mut latest_token_ns: Option<u64> = None;
+        let mut draft_n: u64 = 0;
+        let mut draft_n_accepted: u64 = 0;
+        for timing in self.timings.iter().flatten() {
+            saw_runtime_timing = true;
+            if let Some(step_ns) = timing.first_step_ns {
+                earliest_step_ns = Some(earliest_step_ns.map_or(step_ns, |v| v.min(step_ns)));
+            }
+            if let Some(token_ns) = timing.first_token_ns {
+                earliest_token_ns = Some(earliest_token_ns.map_or(token_ns, |v| v.min(token_ns)));
+            }
+            if let Some(token_ns) = timing.last_token_ns {
+                latest_token_ns = Some(latest_token_ns.map_or(token_ns, |v| v.max(token_ns)));
+            }
+            draft_n = draft_n.saturating_add(timing.draft_n);
+            draft_n_accepted = draft_n_accepted.saturating_add(timing.draft_n_accepted);
+        }
+        if !saw_runtime_timing {
+            return None;
+        }
+
+        let prompt_tokens: u64 = self.prompts.iter().map(|p| p.tokens as u64).sum();
+        let cache_n: u64 = self
+            .usage
+            .iter()
+            .step_by(self.choices_per_prompt)
+            .map(|u| u.cached)
+            .sum();
+        let prompt_n = prompt_tokens.saturating_sub(cache_n);
+        let predicted_n: u64 = self.usage.iter().map(|u| u.generated as u64).sum();
+
+        let prompt_ms = match (earliest_step_ns, earliest_token_ns) {
+            (Some(step_ns), Some(token_ns)) => {
+                token_ns.saturating_sub(step_ns) as f64 / 1_000_000.0
+            }
+            _ => 0.0,
+        };
+        let prompt_per_token_ms = if prompt_n > 0 {
+            prompt_ms / prompt_n as f64
+        } else {
+            0.0
+        };
+        let prompt_per_second = if prompt_n > 0 && prompt_ms > 0.0 {
+            prompt_n as f64 * 1000.0 / prompt_ms
+        } else {
+            0.0
+        };
+
+        let predicted_ms = match (earliest_token_ns, latest_token_ns) {
+            (Some(first_ns), Some(last_ns)) => {
+                last_ns.saturating_sub(first_ns) as f64 / 1_000_000.0
+            }
+            _ => 0.0,
+        };
+        let intervals: u64 = self
+            .usage
+            .iter()
+            .map(|u| u64::from(u.generated.saturating_sub(1)))
+            .sum();
+        let predicted_per_token_ms = if intervals > 0 {
+            predicted_ms / intervals as f64
+        } else {
+            0.0
+        };
+        let predicted_per_second = if intervals > 0 && predicted_ms > 0.0 {
+            intervals as f64 * 1000.0 / predicted_ms
+        } else {
+            0.0
+        };
+
+        let mut timings = json!({
+            "cache_n": cache_n,
+            "prompt_n": prompt_n,
+            "prompt_ms": prompt_ms,
+            "prompt_per_token_ms": prompt_per_token_ms,
+            "prompt_per_second": prompt_per_second,
+            "predicted_n": predicted_n,
+            "predicted_ms": predicted_ms,
+            "predicted_per_token_ms": predicted_per_token_ms,
+            "predicted_per_second": predicted_per_second,
+        });
+        if draft_n > 0 {
+            timings["draft_n"] = json!(draft_n);
+            timings["draft_n_accepted"] = json!(draft_n_accepted);
+        }
+        Some(timings)
+    }
     pub fn response(&self) -> Value {
+        let mut response = self.response_object();
+        if let Some(timings) = self.timings_value() {
+            response["timings"] = timings;
+        }
+        response
+    }
+    fn response_object(&self) -> Value {
         match self.protocol {
             Protocol::Chat => {
                 let mut response = json!({"id":self.id,"object":"chat.completion","created":self.created,"model":self.model,"choices":[{"index":0,"message":self.chats[0].message(),"finish_reason":self.reasons[0]}],"usage":self.usage_value()});
@@ -906,7 +1050,7 @@ impl Encoder {
         match self.protocol {
             Protocol::Messages => Frame::named("error", body),
             Protocol::Responses => {
-                let mut response = self.response();
+                let mut response = self.response_object();
                 response["status"] = json!("failed");
                 response["error"] =
                     json!({"code":body["error"]["code"],"message":body["error"]["message"]});

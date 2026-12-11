@@ -280,7 +280,7 @@ mod tests {
                 }
             }
             encoder.apply(0, decoder.finish(Termination::OutputLimit).unwrap()).unwrap();
-            encoder.finish(0, Termination::OutputLimit, 4, 0, None).unwrap();
+            encoder.finish(0, Termination::OutputLimit, 4, 0, None, None).unwrap();
             let response = encoder.response();
             let part = &response["output"][1]["content"][0];
             assert_eq!(part["text"], "OKfine");
@@ -335,7 +335,7 @@ mod tests {
                     streamed.extend(frame.data["logprobs"].as_array().unwrap().iter().cloned());
                 }
             }
-            encoder.finish(0, Termination::Eos, 6, 0, None).unwrap();
+            encoder.finish(0, Termination::Eos, 6, 0, None, None).unwrap();
             let response = encoder.response();
             let part = &response["output"][1]["content"][0];
             assert_eq!(
@@ -434,7 +434,7 @@ mod tests {
             encoder.apply(0, tail).unwrap();
             encoder.report_reasoning_tokens(0, decoder.reasoning_tokens());
             encoder
-                .finish(0, Termination::Eos, pieces.len() as u32, 0, None)
+                .finish(0, Termination::Eos, pieces.len() as u32, 0, None, None)
                 .unwrap();
             let response = encoder.response();
             assert_eq!(response["status"], "completed");
@@ -490,7 +490,7 @@ mod tests {
                 assert_eq!(final_frames.len(), 1);
                 assert_eq!(final_frames[0].data["choices"][0]["delta"][channel], &token_text[4..]);
                 frames.extend(final_frames);
-                frames.extend(encoder.finish(0, Termination::OutputLimit, 1, 0, None).unwrap());
+                frames.extend(encoder.finish(0, Termination::OutputLimit, 1, 0, None, None).unwrap());
 
                 let mut available = Vec::new();
                 let (mut consumed, mut entries, mut pending, mut loader_missing) = (0, 0, 0, 0);

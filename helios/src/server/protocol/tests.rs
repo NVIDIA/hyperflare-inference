@@ -238,7 +238,7 @@ fn named_calls_strip_answer_text_and_validate_before_emitting_other_tools() {
             for chunk in generated.chunks(if chunked { 1 } else { generated.len() }) {
                 frames.extend(enc.apply(0, chunk.to_vec()).unwrap());
             }
-            frames.extend(enc.finish(0, Termination::Eos, 19, 0, None).unwrap());
+            frames.extend(enc.finish(0, Termination::Eos, 19, 0, None, None).unwrap());
             assert!(enc.outputs[0].blocks.iter().all(|b| !matches!(b, Block::Text(_))));
             assert!(enc.outputs[0].blocks.iter().any(|b| matches!(b, Block::Reasoning(s) if s == "考え")));
             assert!(enc.outputs[0].blocks.iter().any(|b| matches!(b,
@@ -280,7 +280,7 @@ fn named_calls_strip_answer_text_and_validate_before_emitting_other_tools() {
             ] {
                 let mut enc = encoder_with_choice(protocol, ToolChoice::Named("lookup".into()));
                 enc.apply(0, generated).unwrap();
-                let error = enc.finish(0, cause, 19, 0, None).unwrap_err();
+                let error = enc.finish(0, cause, 19, 0, None, None).unwrap_err();
                 let failure = enc.failure(&error);
                 assert!(!failure.done);
                 if protocol == Protocol::Responses {
@@ -306,7 +306,7 @@ fn named_custom_tool_choice_preserves_input_and_response_metadata() {
         Event::ToolArguments { index: 0, text: "{\"input\":\"exact\\ntext\"}".into() },
         Event::ToolEnd { index: 0 },
     ]).unwrap();
-    enc.finish(0, Termination::Eos, 12, 0, None).unwrap();
+    enc.finish(0, Termination::Eos, 12, 0, None, None).unwrap();
     assert!(frames.iter().any(|f| f.data["type"] == "response.custom_tool_call_input.done"
         && f.data["input"] == "exact\ntext"));
     let response = enc.response();
@@ -369,7 +369,7 @@ fn required_tool_choice_fails_without_a_completed_call_for_every_termination() {
                 let mut enc = encoder_with_choice(protocol, ToolChoice::Required);
                 enc.start();
                 enc.apply(0, events).unwrap();
-                let error = enc.finish(0, cause, 1, 0, None).unwrap_err();
+                let error = enc.finish(0, cause, 1, 0, None, None).unwrap_err();
                 assert!(
                     error
                         .to_string()
@@ -404,7 +404,7 @@ fn required_tool_choice_accepts_complete_calls_and_rejects_unknown_or_unfinished
         let mut enc = encoder_with_choice(protocol, ToolChoice::Required);
         let mut frames = enc.start();
         frames.extend(enc.apply(0, events()).unwrap());
-        frames.extend(enc.finish(0, Termination::Eos, 12, 0, None).unwrap());
+        frames.extend(enc.finish(0, Termination::Eos, 12, 0, None, None).unwrap());
         match protocol {
             Protocol::Chat => {
                 assert_eq!(enc.response()["choices"][0]["finish_reason"], "tool_calls")
@@ -421,7 +421,7 @@ fn required_tool_choice_accepts_complete_calls_and_rejects_unknown_or_unfinished
         unfinished.pop();
         enc.apply(0, unfinished).unwrap();
         assert!(
-            enc.finish(0, Termination::OutputLimit, 12, 0, None)
+            enc.finish(0, Termination::OutputLimit, 12, 0, None, None)
                 .is_err()
         );
         let mut enc = encoder_with_choice(protocol, ToolChoice::Required);
@@ -563,7 +563,7 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                 let parsed = parser.finish(Termination::Eos).unwrap();
                 events.extend(parsed.clone());
                 frames.extend(enc.apply(0, parsed).unwrap());
-                frames.extend(enc.finish(0, Termination::Eos, 12, 0, None).unwrap());
+                frames.extend(enc.finish(0, Termination::Eos, 12, 0, None, None).unwrap());
                 let response = enc.response();
                 let expected = json!({"query":"café"});
                 match protocol {
@@ -689,7 +689,7 @@ fn glm_arguments_that_mismatch_declared_types_complete_every_protocol() {
         }
         let parsed = parser.finish(Termination::Eos).unwrap();
         frames.extend(enc.apply(0, parsed).unwrap());
-        frames.extend(enc.finish(0, Termination::Eos, 12, 0, None).unwrap());
+        frames.extend(enc.finish(0, Termination::Eos, 12, 0, None, None).unwrap());
         let response = enc.response();
         let arguments = match protocol {
             Protocol::Chat => {
@@ -786,7 +786,7 @@ fn disabled_parallel_calls_stop_before_the_second_call_is_emitted() {
                     let cause = if parallel { Termination::Eos } else if together {
                         Termination::UserStop
                     } else { Termination::OutputLimit };
-                    enc.finish(0, cause, 12, 0, Some("discarded stop".into())).unwrap();
+                    enc.finish(0, cause, 12, 0, Some("discarded stop".into()), None).unwrap();
                     if !parallel && protocol == Protocol::Messages {
                         assert!(enc.response()["stop_sequence"].is_null());
                     }
@@ -819,7 +819,7 @@ fn disabled_parallel_calls_allow_zero_or_one_and_combine_with_required() {
                     },
                 )
                 .unwrap();
-                let result = enc.finish(0, Termination::Eos, 12, 0, None);
+                let result = enc.finish(0, Termination::Eos, 12, 0, None, None);
                 assert_eq!(result.is_ok(), count == 1 || choice == ToolChoice::Auto);
                 if protocol == Protocol::Responses {
                     assert_eq!(enc.response()["parallel_tool_calls"], false);
@@ -1139,7 +1139,7 @@ fn custom_tool_input_requires_a_string_before_completion() {
         );
         if args.contains("hello") {
             assert!(result.is_ok());
-            e.finish(0, Termination::Eos, 5, 0, None).unwrap();
+            e.finish(0, Termination::Eos, 5, 0, None, None).unwrap();
             assert_eq!(e.response()["output"][0]["input"], "hello");
         } else {
             assert!(result.is_err());
@@ -1171,7 +1171,7 @@ fn messages_stream_reconstructs_ordered_buffered_blocks() {
     let mut encoder = encoder(Protocol::Messages);
     let mut frames = encoder.start();
     frames.extend(encoder.apply(0, events()).unwrap());
-    frames.extend(encoder.finish(0, Termination::Eos, 12, 3, None).unwrap());
+    frames.extend(encoder.finish(0, Termination::Eos, 12, 3, None, None).unwrap());
     let expected = encoder.response();
     assert_eq!(expected["stop_reason"], "tool_use");
     assert_eq!(expected["usage"]["input_tokens"], 14);
@@ -1228,7 +1228,7 @@ fn chat_usage_reports_reasoning_tokens_and_completions_omits_them() {
     let mut frames = chat.start();
     frames.extend(chat.apply(0, events()).unwrap());
     chat.report_reasoning_tokens(0, 5);
-    frames.extend(chat.finish(0, Termination::Eos, 12, 3, None).unwrap());
+    frames.extend(chat.finish(0, Termination::Eos, 12, 3, None, None).unwrap());
     assert_eq!(
         chat.response()["usage"]["completion_tokens_details"]["reasoning_tokens"],
         5,
@@ -1247,7 +1247,7 @@ fn chat_usage_reports_reasoning_tokens_and_completions_omits_them() {
     let mut frames = plain.start();
     frames.extend(plain.apply(0, events()).unwrap());
     plain.report_reasoning_tokens(0, 5);
-    frames.extend(plain.finish(0, Termination::Eos, 12, 3, None).unwrap());
+    frames.extend(plain.finish(0, Termination::Eos, 12, 3, None, None).unwrap());
     assert!(
         plain.response()["usage"].get("completion_tokens_details").is_none(),
         "raw completions has no reasoning region to report"
@@ -1260,7 +1260,7 @@ fn responses_stream_has_stable_ids_sequence_and_terminal_output() {
     let mut frames = encoder.start();
     frames.extend(encoder.apply(0, events()).unwrap());
     encoder.report_reasoning_tokens(0, 7);
-    frames.extend(encoder.finish(0, Termination::Eos, 12, 3, None).unwrap());
+    frames.extend(encoder.finish(0, Termination::Eos, 12, 3, None, None).unwrap());
     for (i, frame) in frames.iter().enumerate() {
         assert_eq!(frame.data["sequence_number"], i as u64);
     }
@@ -1306,7 +1306,7 @@ fn thinking_markers_round_trip_and_foreign_opaque_history_is_rejected() {
         .apply(0, vec![Event::Reasoning("think".into())])
         .unwrap();
     encoder
-        .finish(0, Termination::OutputLimit, 1, 0, None)
+        .finish(0, Termination::OutputLimit, 1, 0, None, None)
         .unwrap();
     let output = encoder.response();
     assert!(decode(Protocol::Messages,json!({"messages":[{"role":"assistant","content":output["content"]},{"role":"user","content":"next"}],"max_tokens":2}),false).is_ok());
@@ -1338,7 +1338,7 @@ fn usage_reports_uncached_partial_and_full_prefix_reuse() {
                 );
             }
             let frames = enc
-                .finish(0, Termination::OutputLimit, generated, cached, None)
+                .finish(0, Termination::OutputLimit, generated, cached, None, None)
                 .unwrap();
             let response = enc.response();
             let usage = &response["usage"];
@@ -1416,7 +1416,7 @@ fn image_usage_is_a_prompt_subset_and_stream_usage_remains_opt_in() {
         );
         let mut frames = enc.start();
         frames.extend(enc.apply(0, vec![Event::Content("answer".into())]).unwrap());
-        frames.extend(enc.finish(0, Termination::Eos, 4, 9, None).unwrap());
+        frames.extend(enc.finish(0, Termination::Eos, 4, 9, None, None).unwrap());
         let expected = json!({"prompt_tokens":17,"completion_tokens":4,"total_tokens":21,
             "prompt_tokens_details":{"cached_tokens":9,"multimodal_tokens":{"image":8}},
             "completion_tokens_details":{"reasoning_tokens":0}});
@@ -1450,7 +1450,7 @@ fn continuous_usage_counts_hidden_and_merged_tokens_without_extra_text_frames() 
         encoder.observe_generated_token(0);
         encoder.observe_generated_token(0);
         assert!(encoder.apply(0, vec![]).unwrap().is_empty());
-        let terminal = encoder.finish(0, Termination::Eos, 5, 0, None).unwrap();
+        let terminal = encoder.finish(0, Termination::Eos, 5, 0, None, None).unwrap();
         for frame in terminal.iter().filter(|frame| frame.data["usage"].is_object()) {
             assert_eq!(frame.data["usage"]["completion_tokens"], 5);
             assert_eq!(frame.data["usage"]["total_tokens"], 22);
@@ -1470,11 +1470,11 @@ fn continuous_usage_sums_choices_without_counting_finished_choices_twice() {
     let frames = encoder.apply(1, vec![Event::Content("second".into())]).unwrap();
     assert_eq!(frames[0].data["choices"][0]["index"], 1);
     assert_eq!(frames[0].data["usage"]["completion_tokens"], 5);
-    encoder.finish(0, Termination::Eos, 3, 9, None).unwrap();
+    encoder.finish(0, Termination::Eos, 3, 9, None, None).unwrap();
     encoder.observe_generated_token(1);
     let frames = encoder.apply(1, vec![Event::Content(" choice".into())]).unwrap();
     assert_eq!(frames[0].data["usage"]["completion_tokens"], 6);
-    encoder.finish(1, Termination::OutputLimit, 3, 9, None).unwrap();
+    encoder.finish(1, Termination::OutputLimit, 3, 9, None, None).unwrap();
     assert_eq!(encoder.usage_value()["completion_tokens"], 6);
     assert_eq!(encoder.usage_value()["prompt_tokens"], 17);
 }
@@ -1518,7 +1518,7 @@ fn continuous_usage_reports_cached_tokens_before_finish() {
                 cached
             );
             assert_eq!(frames[0].data["usage"]["completion_tokens"], 1);
-            let terminal = encoder.finish(0, Termination::Eos, 1, cached, None).unwrap();
+            let terminal = encoder.finish(0, Termination::Eos, 1, cached, None, None).unwrap();
             let usage_frames: Vec<_> = terminal
                 .iter()
                 .filter(|frame| frame.data["usage"].is_object())
@@ -1573,7 +1573,7 @@ fn continuous_usage_multi_choice_reports_first_choice_cached_tokens_per_prompt()
     );
     for (choice, cached) in [(0, 5), (1, 9), (2, 3), (3, 7)] {
         let terminal = encoder
-            .finish(choice, Termination::OutputLimit, 1, cached, None)
+            .finish(choice, Termination::OutputLimit, 1, cached, None, None)
             .unwrap();
         for frame in terminal
             .iter()
@@ -1617,7 +1617,7 @@ fn batch_stream_indices_echo_and_totals() {
             .unwrap();
         assert_eq!(frames[0].data["choices"][0]["index"], i);
         let frames = encoder
-            .finish(i, Termination::OutputLimit, 2, [1, 3, 2, 4][i], None)
+            .finish(i, Termination::OutputLimit, 2, [1, 3, 2, 4][i], None, None)
             .unwrap();
         if i == 1 {
             assert!(frames.last().unwrap().done);
@@ -1652,7 +1652,7 @@ fn failures_have_no_success_terminal_and_stops_remain_exact() {
         }
     }
     let mut enc = encoder(Protocol::Messages);
-    enc.finish(0, Termination::UserStop, 3, 0, Some("世界".into()))
+    enc.finish(0, Termination::UserStop, 3, 0, Some("世界".into()), None)
         .unwrap();
     assert_eq!(enc.response()["stop_sequence"], "世界");
     assert_eq!(enc.response()["stop_reason"], "stop_sequence");
@@ -1739,7 +1739,7 @@ fn output_limit_marks_only_the_open_response_item_incomplete() {
             ],
         )
         .unwrap();
-    frames.extend(e.finish(0, Termination::OutputLimit, 4, 0, None).unwrap());
+    frames.extend(e.finish(0, Termination::OutputLimit, 4, 0, None, None).unwrap());
     let response = e.response();
     assert_eq!(response["status"], "incomplete");
     assert_eq!(response["output"][0]["status"], "completed");
@@ -2109,7 +2109,7 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
             )
             .unwrap();
         assert!(!end_frames.is_empty());
-        enc.finish(0, Termination::Eos, 8, 0, None).unwrap();
+        enc.finish(0, Termination::Eos, 8, 0, None, None).unwrap();
 
         // Validation must not convert a generated integer through binary64.
         let mut enc = make_enc();
@@ -2122,7 +2122,7 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
         assert!(held.is_empty());
         let frames = enc.apply(0, vec![Event::ToolEnd { index: 0 }]).unwrap();
         assert!(!frames.is_empty());
-        enc.finish(0, Termination::Eos, 8, 0, None).unwrap();
+        enc.finish(0, Termination::Eos, 8, 0, None, None).unwrap();
 
         // 2. Invalid schema value fails at ToolEnd with zero previously leaked tool frames
         let mut enc = make_enc();
@@ -2172,7 +2172,7 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
             )
             .unwrap();
         assert!(held.is_empty());
-        assert!(enc.finish(0, Termination::Eos, 8, 0, None).is_err());
+        assert!(enc.finish(0, Termination::Eos, 8, 0, None, None).is_err());
 
         // 3b. Truncated strict call at OutputLimit under Auto drops the unvalidated call and reports length
         let mut enc = make_enc();
@@ -2194,7 +2194,7 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
             )
             .unwrap();
         assert!(held.is_empty());
-        enc.finish(0, Termination::OutputLimit, 8, 0, None).unwrap();
+        enc.finish(0, Termination::OutputLimit, 8, 0, None, None).unwrap();
         if protocol == Protocol::Chat {
             assert_eq!(enc.response()["choices"][0]["finish_reason"], "length");
             assert!(enc.response()["choices"][0]["message"]["tool_calls"].is_null());
@@ -2437,7 +2437,7 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
         let tail = parser.finish(Termination::Eos).unwrap();
         assert!(encoder.apply(0, tail).unwrap().is_empty());
         let _ = encoder
-            .finish(0, Termination::Eos, 1, 0, None)
+            .finish(0, Termination::Eos, 1, 0, None, None)
             .unwrap();
         let response = encoder.response();
         let arguments = response["choices"][0]["message"]["tool_calls"][0]["function"]
@@ -2492,7 +2492,7 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
         assert!(tail.is_empty(), "{} parser emitted a truncated call", case.name);
         assert!(encoder.apply(0, tail).unwrap().is_empty());
         let _ = encoder
-            .finish(0, Termination::OutputLimit, 1, 0, None)
+            .finish(0, Termination::OutputLimit, 1, 0, None, None)
             .unwrap();
         assert!(
             encoder.response()["choices"][0]["message"]["tool_calls"].is_null(),
@@ -2629,7 +2629,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
             }
             let tail = parser.finish(Termination::Eos).unwrap();
             frames.extend(enc.apply(0, tail).unwrap());
-            frames.extend(enc.finish(0, Termination::Eos, 12, 0, None).unwrap());
+            frames.extend(enc.finish(0, Termination::Eos, 12, 0, None, None).unwrap());
             let response = enc.response();
             let expected = json!({"query":"café"});
             match protocol {
@@ -2694,7 +2694,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
             req_ok.apply(0, ev1).unwrap();
             let ev2 = parser.finish(Termination::Eos).unwrap();
             req_ok.apply(0, ev2).unwrap();
-            req_ok.finish(0, Termination::Eos, 12, 0, None).unwrap();
+            req_ok.finish(0, Termination::Eos, 12, 0, None, None).unwrap();
             match protocol {
                 Protocol::Chat => assert_eq!(req_ok.response()["choices"][0]["finish_reason"], "tool_calls"),
                 Protocol::Messages => assert_eq!(req_ok.response()["stop_reason"], "tool_use"),
@@ -2710,7 +2710,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
             named.apply(0, ev1).unwrap();
             let ev2 = parser.finish(Termination::Eos).unwrap();
             named.apply(0, ev2).unwrap();
-            named.finish(0, Termination::Eos, 12, 0, None).unwrap();
+            named.finish(0, Termination::Eos, 12, 0, None, None).unwrap();
             let named_resp = named.response();
             match protocol {
                 Protocol::Chat => {
@@ -2734,7 +2734,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
             events.extend(parser.finish(Termination::Eos).unwrap());
             let mut auto_enc = encoder(protocol);
             auto_enc.apply(0, events.clone()).unwrap();
-            auto_enc.finish(0, Termination::Eos, 8, 0, None).unwrap();
+            auto_enc.finish(0, Termination::Eos, 8, 0, None, None).unwrap();
             let mut required_enc = encoder_with_choice(protocol, ToolChoice::Required);
             assert!(required_enc.apply(0, events.clone()).is_err(), "{} {protocol:?}", case.name);
             let mut wrong_named = encoder_with_choice(protocol, ToolChoice::Named("lookup".into()));
@@ -2772,7 +2772,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
             let ev2 = parser.finish(Termination::Eos).unwrap();
             single.apply(0, ev2).unwrap();
             assert!(single.tool_limit_reached, "{} {protocol:?}", case.name);
-            single.finish(0, Termination::Eos, 12, 0, None).unwrap();
+            single.finish(0, Termination::Eos, 12, 0, None, None).unwrap();
             let single_resp = single.response();
             match protocol {
                 Protocol::Chat => {
@@ -2803,7 +2803,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
             let ev2 = parser.finish(Termination::OutputLimit).unwrap();
             assert!(ev2.is_empty(), "{}", case.name);
             limited.apply(0, ev2).unwrap();
-            limited.finish(0, Termination::OutputLimit, 12, 0, None).unwrap();
+            limited.finish(0, Termination::OutputLimit, 12, 0, None, None).unwrap();
             let limited_resp = limited.response();
             match protocol {
                 Protocol::Chat => {
@@ -2831,7 +2831,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
             assert!(ev2.is_empty(), "{}", case.name);
             stopped.apply(0, ev2).unwrap();
             stopped
-                .finish(0, Termination::UserStop, 12, 0, Some("STOP".into()))
+                .finish(0, Termination::UserStop, 12, 0, Some("STOP".into()), None)
                 .unwrap();
             let stopped_resp = stopped.response();
             match protocol {
@@ -2916,7 +2916,7 @@ fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() 
                 evs.push(Event::ToolEnd { index });
             }
             frames.extend(enc.apply(choice, evs).unwrap());
-            frames.extend(enc.finish(choice, Termination::Eos, 12, 0, None).unwrap());
+            frames.extend(enc.finish(choice, Termination::Eos, 12, 0, None, None).unwrap());
         }
         let response = enc.response();
         for choice in 0..2 {
@@ -2988,7 +2988,7 @@ fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() 
                 evs.push(Event::ToolEnd { index });
             }
             frames.extend(enc.apply(0, evs).unwrap());
-            frames.extend(enc.finish(0, Termination::Eos, 12, 0, None).unwrap());
+            frames.extend(enc.finish(0, Termination::Eos, 12, 0, None, None).unwrap());
             let response = enc.response();
 
             let (streamed_ids, buffered_ids) = match protocol {
@@ -3130,7 +3130,7 @@ fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() 
             )
             .unwrap(),
         );
-        frames.extend(enc.finish(0, Termination::Eos, 8, 0, None).unwrap());
+        frames.extend(enc.finish(0, Termination::Eos, 8, 0, None, None).unwrap());
         let response = enc.response();
         let (streamed_id, buffered_id) = match protocol {
             Protocol::Chat => (
@@ -3224,7 +3224,7 @@ fn synthesized_high_counter_tool_call_ids_round_trip_through_decode_and_template
             ],
         )
         .unwrap();
-        enc.finish(0, Termination::Eos, 12, 0, None).unwrap();
+        enc.finish(0, Termination::Eos, 12, 0, None, None).unwrap();
         let response = enc.response();
 
         let (id0, id1, follow_up) = match protocol {
@@ -4051,7 +4051,7 @@ fn an_announced_call_is_omitted_when_the_response_truncates() {
                         "{protocol:?} publishes one fragment frame"
                     );
                 }
-                let finished = encoder.finish(0, cause, 4, 0, None).unwrap();
+                let finished = encoder.finish(0, cause, 4, 0, None, None).unwrap();
                 assert!(!finished.is_empty(), "{protocol:?} reports its finish");
                 match protocol {
                     Protocol::Chat => {}
@@ -4146,7 +4146,7 @@ fn a_truncated_second_call_keeps_the_completed_first_call() {
                     ],
                 )
                 .unwrap();
-            encoder.finish(0, cause, 4, 0, None).unwrap();
+            encoder.finish(0, cause, 4, 0, None, None).unwrap();
             let response = encoder.response();
             match protocol {
                 Protocol::Chat => {
@@ -4238,7 +4238,7 @@ fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
     }
     let tail = parser.finish(Termination::Eos).unwrap();
     encoder.apply(0, tail).unwrap();
-    encoder.finish(0, Termination::Eos, 8, 0, None).unwrap();
+    encoder.finish(0, Termination::Eos, 8, 0, None, None).unwrap();
     assert!(named, "the call name never reached the wire");
     assert!(
         arguments_before_close > 2,
@@ -4284,7 +4284,7 @@ fn a_truncated_custom_call_closes_incomplete_without_failing_the_request() {
                 )
                 .unwrap();
             assert_eq!(opening.len(), 1, "{cause:?} {partial:?}");
-            let frames = encoder.finish(0, cause, 3, 0, None).unwrap();
+            let frames = encoder.finish(0, cause, 3, 0, None, None).unwrap();
             let done: Vec<_> = frames
                 .iter()
                 .filter(|frame| frame.event.as_deref() == Some("response.output_item.done"))
@@ -4333,7 +4333,7 @@ fn an_abandoned_function_call_reports_incomplete() {
                     == Some("response.function_call_arguments.delta")),
             "{cause:?}"
         );
-        let frames = encoder.finish(0, cause, 2, 0, None).unwrap();
+        let frames = encoder.finish(0, cause, 2, 0, None, None).unwrap();
         let done: Vec<_> = frames
             .iter()
             .filter(|frame| frame.event.as_deref() == Some("response.output_item.done"))
@@ -4378,7 +4378,7 @@ fn a_truncated_call_does_not_satisfy_a_required_tool_choice() {
                 )
                 .unwrap();
             let error = encoder
-                .finish(0, Termination::UserStop, 2, 0, None)
+                .finish(0, Termination::UserStop, 2, 0, None, None)
                 .unwrap_err();
             assert!(
                 error
@@ -4388,4 +4388,467 @@ fn a_truncated_call_does_not_satisfy_a_required_tool_choice() {
             );
         }
     }
+}
+
+
+#[test]
+fn timings_emitted_across_all_four_protocols_streaming_and_non_streaming() {
+    use crate::server::runtime::RequestTimings;
+
+    let sample = RequestTimings {
+        first_step_ns: Some(1_000_000_000),
+        first_token_ns: Some(1_050_000_000), // prompt_ms = 50.0
+        last_token_ns: Some(1_150_000_000),  // predicted_ms = 100.0
+        draft_n: 0,
+        draft_n_accepted: 0,
+    };
+    let spec_sample = RequestTimings {
+        draft_n: 8,
+        draft_n_accepted: 5,
+        ..sample
+    };
+    // prompt_tokens = 17, cache_n = 7 => prompt_n = 10; predicted_n = 5 => intervals = 4
+    // prompt_per_token_ms = 5.0, prompt_per_second = 200.0
+    // predicted_per_token_ms = 25.0, predicted_per_second = 40.0
+    let assert_timings = |t: &Value, expected_drafts: Option<(u64, u64)>| {
+        assert_eq!(t["cache_n"], 7);
+        assert_eq!(t["prompt_n"], 10);
+        assert!((t["prompt_ms"].as_f64().unwrap() - 50.0).abs() < 1e-9);
+        assert!((t["prompt_per_token_ms"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+        assert!((t["prompt_per_second"].as_f64().unwrap() - 200.0).abs() < 1e-9);
+        assert_eq!(t["predicted_n"], 5);
+        assert!((t["predicted_ms"].as_f64().unwrap() - 100.0).abs() < 1e-9);
+        assert!((t["predicted_per_token_ms"].as_f64().unwrap() - 25.0).abs() < 1e-9);
+        assert!((t["predicted_per_second"].as_f64().unwrap() - 40.0).abs() < 1e-9);
+        match expected_drafts {
+            None => {
+                assert!(t.get("draft_n").is_none());
+                assert!(t.get("draft_n_accepted").is_none());
+            }
+            Some((offered, accepted)) => {
+                assert_eq!(t["draft_n"], offered);
+                assert_eq!(t["draft_n_accepted"], accepted);
+            }
+        }
+    };
+
+    for (timings_in, expected_drafts) in [(sample, None), (spec_sample, Some((8, 5)))] {
+        // 1 & 2. Chat and Completions: both include_usage=true and include_usage=false
+        for protocol in [Protocol::Chat, Protocol::Completions] {
+            for include_usage in [false, true] {
+                let mut enc = Encoder::new(
+                    protocol,
+                    "req".into(),
+                    "model".into(),
+                    1,
+                    1,
+                    vec![PromptUsage { tokens: 17, image_tokens: 0 }],
+                    vec![],
+                    ToolChoice::Auto,
+                    true,
+                    include_usage,
+                    json!({}),
+                );
+                let start_frames = enc.start();
+                for f in &start_frames {
+                    assert!(f.data.get("timings").is_none());
+                }
+                let content_frames = enc.apply(0, vec![Event::Content("hello".into())]).unwrap();
+                for f in &content_frames {
+                    assert!(f.data.get("timings").is_none());
+                }
+                let final_frames = enc
+                    .finish(0, Termination::Eos, 5, 7, None, Some(timings_in))
+                    .unwrap();
+                let done = final_frames.last().unwrap();
+                assert!(done.done);
+                assert!(done.data.is_null(), "[DONE] must never carry timings");
+                if include_usage {
+                    // [finish_chunk, usage_chunk, done]
+                    assert_eq!(final_frames.len(), 3);
+                    assert!(
+                        final_frames[0].data.get("timings").is_none(),
+                        "with include_usage=true, finish chunk must not carry timings"
+                    );
+                    assert_eq!(final_frames[1].data["choices"], json!([]));
+                    assert!(final_frames[1].data.get("usage").is_some());
+                    assert_timings(&final_frames[1].data["timings"], expected_drafts);
+                } else {
+                    // [finish_chunk, done]
+                    assert_eq!(final_frames.len(), 2);
+                    assert_eq!(final_frames[0].data["choices"][0]["finish_reason"], "stop");
+                    assert_timings(&final_frames[0].data["timings"], expected_drafts);
+                }
+                // Non-streaming body carries top-level timings
+                let body = enc.response();
+                assert_timings(&body["timings"], expected_drafts);
+            }
+        }
+
+        // 3. Messages: streaming puts timings on message_delta (not message_start or message_stop)
+        let mut enc = encoder(Protocol::Messages);
+        for f in enc.start() {
+            assert!(f.data.get("timings").is_none());
+        }
+        for f in enc.apply(0, vec![Event::Content("hi".into())]).unwrap() {
+            assert!(f.data.get("timings").is_none());
+        }
+        let final_frames = enc
+            .finish(0, Termination::Eos, 5, 7, None, Some(timings_in))
+            .unwrap();
+        let delta = final_frames
+            .iter()
+            .find(|f| f.event.as_deref() == Some("message_delta"))
+            .expect("message_delta frame");
+        assert_timings(&delta.data["timings"], expected_drafts);
+        let stop = final_frames
+            .iter()
+            .find(|f| f.event.as_deref() == Some("message_stop"))
+            .expect("message_stop frame");
+        assert!(stop.data.get("timings").is_none());
+        let body = enc.response();
+        assert_timings(&body["timings"], expected_drafts);
+
+        // 4. Responses: streaming puts timings beside `response` on response.completed and response.incomplete
+        for (cause, expected_event) in [
+            (Termination::Eos, "response.completed"),
+            (Termination::OutputLimit, "response.incomplete"),
+        ] {
+            let mut enc = encoder(Protocol::Responses);
+            for f in enc.start() {
+                assert!(f.data.get("timings").is_none());
+                assert!(f.data["response"].get("timings").is_none());
+            }
+            for f in enc.apply(0, vec![Event::Content("hi".into())]).unwrap() {
+                assert!(f.data.get("timings").is_none());
+            }
+            let final_frames = enc
+                .finish(0, cause, 5, 7, None, Some(timings_in))
+                .unwrap();
+            let terminal = final_frames.last().unwrap();
+            assert_eq!(terminal.event.as_deref(), Some(expected_event));
+            assert!(
+                terminal.data["response"].get("timings").is_none(),
+                "Responses streaming must place timings beside `response`, never inside it"
+            );
+            assert_timings(&terminal.data["timings"], expected_drafts);
+            let body = enc.response();
+            assert_timings(&body["timings"], expected_drafts);
+        }
+    }
+}
+
+#[test]
+fn timings_multi_choice_aggregation_and_zero_division_guards() {
+    use crate::server::runtime::RequestTimings;
+
+    // Multi-choice Completions (n = 2, include_usage = false):
+    // prompt_tokens = 20, choice 0 cached = 8 (representative), choice 1 cached = 20 (sibling reuse)
+    // => cache_n = 8, prompt_n = 12, predicted_n = 4 + 6 = 10, intervals = (4-1) + (6-1) = 8
+    // earliest_step = 100ms, earliest_token = 124ms => prompt_ms = 24ms (2.0 ms/tok, 500 tok/s)
+    // latest_token = 204ms => predicted_ms = 80ms (10.0 ms/tok, 100 tok/s)
+    let mut enc = Encoder::new(
+        Protocol::Completions,
+        "cmpl-multi".into(),
+        "model".into(),
+        1,
+        2,
+        vec![PromptUsage { tokens: 20, image_tokens: 0 }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    let f0 = enc
+        .finish(
+            0,
+            Termination::Eos,
+            4,
+            8,
+            None,
+            Some(RequestTimings {
+                first_step_ns: Some(100_000_000),
+                first_token_ns: Some(130_000_000),
+                last_token_ns: Some(180_000_000),
+                draft_n: 3,
+                draft_n_accepted: 0,
+            }),
+        )
+        .unwrap();
+    assert_eq!(f0.len(), 1);
+    assert!(f0[0].data.get("timings").is_none(), "intermediate choice must not emit timings");
+
+    let f1 = enc
+        .finish(
+            1,
+            Termination::Eos,
+            6,
+            20,
+            None,
+            Some(RequestTimings {
+                first_step_ns: Some(110_000_000),
+                first_token_ns: Some(124_000_000),
+                last_token_ns: Some(204_000_000),
+                draft_n: 0,
+                draft_n_accepted: 0,
+            }),
+        )
+        .unwrap();
+    assert_eq!(f1.len(), 2);
+    assert!(f1[1].done);
+    let t = &f1[0].data["timings"];
+    assert_eq!(t["cache_n"], 8);
+    assert_eq!(t["prompt_n"], 12);
+    assert!((t["prompt_ms"].as_f64().unwrap() - 24.0).abs() < 1e-9);
+    assert!((t["prompt_per_token_ms"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+    assert!((t["prompt_per_second"].as_f64().unwrap() - 500.0).abs() < 1e-9);
+    assert_eq!(t["predicted_n"], 10);
+    assert!((t["predicted_ms"].as_f64().unwrap() - 80.0).abs() < 1e-9);
+    assert!((t["predicted_per_token_ms"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+    assert!((t["predicted_per_second"].as_f64().unwrap() - 100.0).abs() < 1e-9);
+    // draft_n > 0 with draft_n_accepted == 0 must include both keys
+    assert_eq!(t["draft_n"], 3);
+    assert_eq!(t["draft_n_accepted"], 0);
+
+    // Multi-choice [1, 1] 100ms apart: neither choice decoded a second token => 0 intervals => 0.0 rate
+    let mut enc = Encoder::new(
+        Protocol::Completions,
+        "cmpl-1-1".into(),
+        "model".into(),
+        1,
+        2,
+        vec![PromptUsage { tokens: 10, image_tokens: 0 }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    enc.finish(
+        0,
+        Termination::Eos,
+        1,
+        0,
+        None,
+        Some(RequestTimings {
+            first_step_ns: Some(10_000_000),
+            first_token_ns: Some(20_000_000),
+            last_token_ns: Some(20_000_000),
+            draft_n: 0,
+            draft_n_accepted: 0,
+        }),
+    )
+    .unwrap();
+    enc.finish(
+        1,
+        Termination::Eos,
+        1,
+        0,
+        None,
+        Some(RequestTimings {
+            first_step_ns: Some(110_000_000),
+            first_token_ns: Some(120_000_000),
+            last_token_ns: Some(120_000_000),
+            draft_n: 0,
+            draft_n_accepted: 0,
+        }),
+    )
+    .unwrap();
+    let t = &enc.response()["timings"];
+    assert_eq!(t["predicted_n"], 2);
+    assert!((t["predicted_ms"].as_f64().unwrap() - 100.0).abs() < 1e-9);
+    assert_eq!(t["predicted_per_token_ms"], 0.0);
+    assert_eq!(t["predicted_per_second"], 0.0);
+
+    // Multi-choice [0, 1, 3] where choice 0 ran a step at 10ms (and offered drafts) but committed 0 tokens:
+    // choice 0 still contributes earliest first_step_ns (10ms) and draft_n (2); intervals = 0 + 0 + 2 = 2
+    let mut enc = Encoder::new(
+        Protocol::Completions,
+        "cmpl-0-1-3".into(),
+        "model".into(),
+        1,
+        3,
+        vec![PromptUsage { tokens: 12, image_tokens: 0 }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    enc.finish(
+        0,
+        Termination::OutputLimit,
+        0,
+        0,
+        None,
+        Some(RequestTimings {
+            first_step_ns: Some(10_000_000),
+            first_token_ns: None,
+            last_token_ns: None,
+            draft_n: 2,
+            draft_n_accepted: 1,
+        }),
+    )
+    .unwrap();
+    enc.finish(
+        1,
+        Termination::Eos,
+        1,
+        0,
+        None,
+        Some(RequestTimings {
+            first_step_ns: Some(50_000_000),
+            first_token_ns: Some(70_000_000),
+            last_token_ns: Some(70_000_000),
+            draft_n: 0,
+            draft_n_accepted: 0,
+        }),
+    )
+    .unwrap();
+    enc.finish(
+        2,
+        Termination::Eos,
+        3,
+        0,
+        None,
+        Some(RequestTimings {
+            first_step_ns: Some(55_000_000),
+            first_token_ns: Some(75_000_000),
+            last_token_ns: Some(110_000_000),
+            draft_n: 4,
+            draft_n_accepted: 2,
+        }),
+    )
+    .unwrap();
+    let t = &enc.response()["timings"];
+    assert_eq!(t["prompt_n"], 12);
+    assert!((t["prompt_ms"].as_f64().unwrap() - 60.0).abs() < 1e-9);
+    assert!((t["prompt_per_token_ms"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+    assert!((t["prompt_per_second"].as_f64().unwrap() - 200.0).abs() < 1e-9);
+    assert_eq!(t["predicted_n"], 4);
+    assert!((t["predicted_ms"].as_f64().unwrap() - 40.0).abs() < 1e-9);
+    assert!((t["predicted_per_token_ms"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+    assert!((t["predicted_per_second"].as_f64().unwrap() - 50.0).abs() < 1e-9);
+    assert_eq!(t["draft_n"], 6);
+    assert_eq!(t["draft_n_accepted"], 3);
+
+    // Zero-division guards: 100% cache hit (prompt_n = 0), prompt_ms = 0, single token (intervals = 0)
+    let mut enc = Encoder::new(
+        Protocol::Chat,
+        "chat-zero".into(),
+        "model".into(),
+        1,
+        1,
+        vec![PromptUsage { tokens: 16, image_tokens: 0 }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    enc.finish(
+        0,
+        Termination::Eos,
+        1,
+        16,
+        None,
+        Some(RequestTimings {
+            first_step_ns: Some(500_000_000),
+            first_token_ns: Some(500_000_000),
+            last_token_ns: Some(500_000_000),
+            draft_n: 0,
+            draft_n_accepted: 0,
+        }),
+    )
+    .unwrap();
+    let body = enc.response();
+    let t = &body["timings"];
+    assert_eq!(t["cache_n"], 16);
+    assert_eq!(t["prompt_n"], 0);
+    assert_eq!(t["prompt_ms"], 0.0);
+    assert_eq!(t["prompt_per_token_ms"], 0.0);
+    assert_eq!(t["prompt_per_second"], 0.0);
+    assert_eq!(t["predicted_n"], 1);
+    assert_eq!(t["predicted_ms"], 0.0);
+    assert_eq!(t["predicted_per_token_ms"], 0.0);
+    assert_eq!(t["predicted_per_second"], 0.0);
+    assert!(t.get("draft_n").is_none());
+    assert!(t.get("draft_n_accepted").is_none());
+}
+
+#[test]
+fn timings_omitted_on_cancelled_failed_warmup_and_no_runtime_times() {
+    use crate::server::runtime::RequestTimings;
+
+    let sample = RequestTimings {
+        first_step_ns: Some(1_000_000),
+        first_token_ns: Some(2_000_000),
+        last_token_ns: Some(4_000_000),
+        draft_n: 2,
+        draft_n_accepted: 1,
+    };
+
+    // Cancelled single choice omits timings even if runtime timestamps were present
+    for protocol in [Protocol::Chat, Protocol::Completions, Protocol::Messages, Protocol::Responses] {
+        let mut enc = encoder(protocol);
+        let frames = enc
+            .finish(0, Termination::Cancelled, 3, 0, None, Some(sample))
+            .unwrap();
+        for f in &frames {
+            assert!(f.data.get("timings").is_none(), "{protocol:?} cancelled frame leaked timings");
+        }
+        assert!(enc.response().get("timings").is_none(), "{protocol:?} cancelled body leaked timings");
+    }
+
+    // Cancelled second choice in multi-choice suppresses timings for the whole response
+    let mut enc = Encoder::new(
+        Protocol::Completions,
+        "cmpl-cancel".into(),
+        "model".into(),
+        1,
+        2,
+        vec![PromptUsage { tokens: 10, image_tokens: 0 }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    enc.finish(0, Termination::Eos, 2, 0, None, Some(sample)).unwrap();
+    let frames = enc
+        .finish(1, Termination::Cancelled, 1, 0, None, Some(sample))
+        .unwrap();
+    for f in &frames {
+        assert!(f.data.get("timings").is_none());
+    }
+    assert!(enc.response().get("timings").is_none());
+
+    // Failure frame omits timings across all protocols (including Responses response.failed)
+    let err = crate::Error::execution(crate::ExecutionError::Worker, "boom");
+    for protocol in [Protocol::Chat, Protocol::Completions, Protocol::Messages, Protocol::Responses] {
+        let mut enc = encoder(protocol);
+        let frame = enc.failure(&err);
+        assert!(frame.data.get("timings").is_none());
+        if protocol == Protocol::Responses {
+            assert!(frame.data["response"].get("timings").is_none());
+        }
+    }
+
+    // Warmup omits timings
+    let mut enc = encoder(Protocol::Responses);
+    let frames = enc.finish_warmup();
+    assert!(frames[0].data.get("timings").is_none());
+    assert!(frames[0].data["response"].get("timings").is_none());
+    assert!(enc.response().get("timings").is_none());
+
+    // No runtime times (e.g. max_tokens=0 without GPU work) omits timings
+    let mut enc = encoder(Protocol::Completions);
+    let frames = enc
+        .finish(0, Termination::OutputLimit, 0, 0, None, None)
+        .unwrap();
+    for f in &frames {
+        assert!(f.data.get("timings").is_none());
+    }
+    assert!(enc.response().get("timings").is_none());
 }

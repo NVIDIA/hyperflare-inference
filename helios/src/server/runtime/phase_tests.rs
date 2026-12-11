@@ -1053,7 +1053,7 @@ fn reasoning_budget_streams_reasoning_then_content_on_chat_and_messages() {
                     );
                     frames.extend(
                         encoder
-                            .finish(0, termination, generated_tokens, reused_prompt_tokens, None)
+                            .finish(0, termination, generated_tokens, reused_prompt_tokens, None, None)
                             .unwrap(),
                     );
                 }
@@ -5188,6 +5188,7 @@ async fn first_response_http_nonstream_records_only_when_completed_body_is_offer
             prompt_tokens: incoming[0].prompt.tokens.len(), generated_tokens: 1,
             reused_prompt_tokens: 0, reason: "length", stop_sequence: None,
             termination: crate::output::Termination::OutputLimit,
+            timings: None,
         });
         let response = response.await.unwrap();
         assert_eq!(state.first_response.snapshot().samples, 0);
@@ -5227,6 +5228,7 @@ async fn unread_http_stream_preserves_all_tokens_and_its_terminal_event() {
                 prompt_tokens: incoming[0].prompt.tokens.len(), generated_tokens: 100,
                 reused_prompt_tokens: 0, reason: "length", stop_sequence: None,
                 termination: crate::output::Termination::OutputLimit,
+                timings: None,
             });
         }
         assert!(!incoming[0].cancelled.load(Ordering::Acquire));
@@ -5562,6 +5564,7 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
                     reason: "length",
                     stop_sequence: None,
                     termination,
+                    timings: None,
                 });
             } else {
                 for tok in full_tokens {
@@ -5574,6 +5577,7 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
                     reason: "stop",
                     stop_sequence: None,
                     termination,
+                    timings: None,
                 });
             }
             drop(incoming);
@@ -5697,6 +5701,7 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
             reason: "length",
             termination: crate::output::Termination::OutputLimit,
             stop_sequence: None,
+            timings: None,
         });
         assert!(!incoming.cancelled.load(Ordering::Acquire));
         assert_eq!(incoming.publications.get(), 3000);
@@ -5919,6 +5924,7 @@ async fn responses_carry_the_first_non_empty_served_name() {
         prompt_tokens: incoming[0].prompt.tokens.len(), generated_tokens: 1,
         reused_prompt_tokens: 0, reason: "stop", stop_sequence: None,
         termination: crate::output::Termination::OutputLimit,
+        timings: None,
     });
     let bytes = axum::body::to_bytes(response.into_body(), 131072).await.unwrap();
     let body = std::str::from_utf8(&bytes).unwrap();
@@ -5949,6 +5955,7 @@ async fn responses_carry_the_first_non_empty_served_name() {
         prompt_tokens: incoming[0].prompt.tokens.len(), generated_tokens: 1,
         reused_prompt_tokens: 0, reason: "length", stop_sequence: None,
         termination: crate::output::Termination::OutputLimit,
+        timings: None,
     });
     let response = response.await.unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
@@ -5967,6 +5974,7 @@ async fn responses_carry_the_first_non_empty_served_name() {
         prompt_tokens: incoming[0].prompt.tokens.len(), generated_tokens: 1,
         reused_prompt_tokens: 0, reason: "length", stop_sequence: None,
         termination: crate::output::Termination::OutputLimit,
+        timings: None,
     });
     let response = response.await.unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
@@ -6511,6 +6519,7 @@ fn failed_host_restore_replans_all_images_from_the_shallower_prefix() {
         generated_tokens: 7,
         seed: Some(99),
         last_output_ns: None,
+        ..Carried::default()
     };
     worker.active[0].as_mut().unwrap().last_token = Some(2);
     let (_, ticket) = fake_store(&mut worker).fetched.pop().unwrap();
@@ -11937,6 +11946,7 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
         reason: "stop",
         stop_sequence: None,
         termination: crate::output::Termination::Eos,
+        timings: None,
     });
     drop(choice1);
     // Fail choice 0 on its first event (cursor starts at 0) while choice 1's
@@ -12391,6 +12401,7 @@ async fn completions_continuous_usage_tracks_staggered_first_choice_readiness() 
             reason: "stop",
             termination: crate::output::Termination::Eos,
             stop_sequence: None,
+            timings: None,
         });
     }
     let mut final_usage = None;
@@ -15365,4 +15376,343 @@ fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags
     let undrained: Arc<dyn crate::execution::SleepController> = Arc::new(UndrainedMock(true));
     apply_sleep_undrained_shutdown(&mut shutdown, Some(&undrained));
     assert!(!shutdown.drained);
+}
+
+
+#[test]
+fn worker_records_request_timings_and_speculative_drafts_through_preemption_and_cancellation() {
+    let mut fixture = Fixture::new();
+    fixture.config.speculative_widths = vec![1, 4];
+    fixture.config.speculative_fixed_width = Some(4);
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, mut generation) = fixture.incoming(vec![0; 13], 10);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.enable_speculation(&[1, 4]).unwrap();
+    worker.scheduler.fixed_speculative_width(Some(4)).unwrap();
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    // Speculative step: 3 drafts offered, 2 accepted, emitting 3 tokens (total 4 generated)
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
+    let mut frame = completion(&worker, &step, 4, None);
+    let slot = step.lanes[0].request.slot as usize;
+    frame.records[slot].consumed_tokens = 16;
+    frame.records[slot].generated_tokens = 4;
+    frame.records[slot].token_id = 2;
+    frame.records[slot].vector = Some(crate::execution::TokenVector {
+        emitted_count: 3,
+        offered_drafts: 3,
+        accepted_drafts: 2,
+        copy_offered_mask: 0,
+        verification_width: 4,
+        draft_cache_consumed: 15,
+        tokens: vec![1, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+        ..Default::default()
+    });
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+
+    let first_step_before_park = worker.active[slot].as_ref().unwrap().carried.first_step_ns;
+    let first_token_before_park = worker.active[slot].as_ref().unwrap().carried.first_token_ns;
+    assert!(first_step_before_park.is_some());
+    assert!(first_token_before_park.is_some());
+
+    // Simulate park/readmission, then finish remaining 2 tokens (including a second speculative round)
+    let parked_tokens = worker
+        .scheduler
+        .request(step.lanes[0].request)
+        .unwrap()
+        .tokens()
+        .to_vec();
+    worker
+        .park_with_tokens(slot, parked_tokens, 4, 6, false, None, false)
+        .unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let mut seq = 5u64;
+    loop {
+        let (Some(step), _) = worker.plan().unwrap() else {
+            break;
+        };
+        let kind = step.kind;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        if kind == GraphKind::Speculative {
+            let mut frame = completion(&worker, &step, seq, None);
+            let slot = step.lanes[0].request.slot as usize;
+            let live = worker.scheduler.request(step.lanes[0].request).unwrap();
+            let eos = fixture.config.eos_token_ids[0];
+            frame.records[slot].consumed_tokens = (live.consumed_tokens as i64) + 1;
+            frame.records[slot].generated_tokens = live.generated_tokens as i64 + 1;
+            frame.records[slot].token_id = eos as i64;
+            frame.records[slot].status = 2;
+            frame.records[slot].vector = Some(crate::execution::TokenVector {
+                emitted_count: 1,
+                offered_drafts: 3,
+                accepted_drafts: 0,
+                copy_offered_mask: 0,
+                verification_width: 4,
+                draft_cache_consumed: live.consumed_tokens as i64,
+                tokens: vec![eos as i64, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                ..Default::default()
+            });
+            worker.complete(kind, frame).unwrap();
+            break;
+        } else {
+            let sampled = matches!(
+                kind,
+                GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Resume | GraphKind::Decode
+            )
+            .then_some(1);
+            let frame = completion(&worker, &step, seq, sampled);
+            worker.complete(kind, frame).unwrap();
+        }
+        seq += 1;
+    }
+    worker.publish().unwrap();
+
+    let mut finished_timings = None;
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Finished {
+            generated_tokens,
+            timings,
+            ..
+        } = event
+        {
+            assert_eq!(generated_tokens, 6);
+            finished_timings = timings;
+        }
+    }
+    let t = finished_timings.expect("completed request must emit RequestTimings");
+    assert_eq!(t.first_step_ns, first_step_before_park);
+    assert_eq!(t.first_token_ns, first_token_before_park);
+    assert!(t.first_step_ns.unwrap() <= t.first_token_ns.unwrap());
+    assert!(t.first_token_ns.unwrap() <= t.last_token_ns.unwrap());
+    assert_eq!(t.draft_n, 6);
+    assert_eq!(t.draft_n_accepted, 2);
+
+    // Cancelled request after running steps must emit timings: None
+    let (cancel_incoming, mut cancel_generation) = fixture.incoming(vec![1; 13], 6);
+    sender.send(WorkerMessage::Text(vec![cancel_incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, seq + 1, None);
+    advance(&mut worker, GraphKind::Prefill, seq + 2, Some(1));
+    cancel_generation.cancel();
+    let _ = worker.admit().unwrap();
+    let mut saw_cancelled = false;
+    while let Ok(event) = cancel_generation.events.try_recv() {
+        if let GenerationEvent::Finished {
+            termination,
+            timings,
+            ..
+        } = event
+        {
+            assert_eq!(termination, crate::output::Termination::Cancelled);
+            assert!(timings.is_none(), "cancelled request must emit no timings");
+            saw_cancelled = true;
+        }
+    }
+    assert!(saw_cancelled);
+}
+
+#[tokio::test]
+async fn http_endpoints_emit_timings_in_exact_locations_and_omit_on_cancel_or_error() {
+    use super::super::http;
+    use axum::{Extension, extract::State};
+
+    let sample = RequestTimings {
+        first_step_ns: Some(2_000_000_000),
+        first_token_ns: Some(2_020_000_000),
+        last_token_ns: Some(2_060_000_000),
+        draft_n: 4,
+        draft_n_accepted: 3,
+    };
+
+    let send_http = |path: &'static str, body: serde_json::Value| async move {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(Fixture::new(), sender, None, &[]);
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json");
+        if path == "/v1/messages" {
+            builder = builder.header("anthropic-version", "2023-06-01");
+        }
+        let request = builder
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = tokio::spawn(http::generate(State(state), Extension(ingress), request));
+        let incoming = tokio::task::spawn_blocking(move || receiver.recv().unwrap().into_text())
+            .await
+            .unwrap();
+        (response, incoming)
+    };
+
+    // Non-streaming across all 4 protocols
+    for (path, req) in [
+        ("/v1/chat/completions", serde_json::json!({"messages":[{"role":"user","content":"a"}],"max_tokens":3,"stream":false})),
+        ("/v1/completions", serde_json::json!({"prompt":"a","max_tokens":3,"stream":false})),
+        ("/v1/messages", serde_json::json!({"messages":[{"role":"user","content":"a"}],"max_tokens":3,"stream":false})),
+        ("/v1/responses", serde_json::json!({"input":"a","max_output_tokens":3,"stream":false})),
+    ] {
+        let (handle, incoming) = send_http(path, req).await;
+        incoming[0].notify_admission(Ok(()));
+        incoming[0].observe_token(1, 0);
+        incoming[0].emit_token(1);
+        incoming[0].emit_token(2);
+        incoming[0].emit_token(3);
+        incoming[0].emit(GenerationEvent::Finished {
+            prompt_tokens: incoming[0].prompt.tokens.len(),
+            generated_tokens: 3,
+            reused_prompt_tokens: 0,
+            reason: "length",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+            timings: Some(sample),
+        });
+        drop(incoming);
+        let resp = handle.await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK, "{path}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let t = &body["timings"];
+        assert_eq!(t["predicted_n"], 3, "{path}: {body}");
+        assert!((t["prompt_ms"].as_f64().unwrap() - 20.0).abs() < 1e-9, "{path}");
+        assert!((t["predicted_ms"].as_f64().unwrap() - 40.0).abs() < 1e-9, "{path}");
+        assert!((t["predicted_per_token_ms"].as_f64().unwrap() - 20.0).abs() < 1e-9, "{path}");
+        assert!((t["predicted_per_second"].as_f64().unwrap() - 50.0).abs() < 1e-9, "{path}");
+        assert_eq!(t["draft_n"], 4, "{path}");
+        assert_eq!(t["draft_n_accepted"], 3, "{path}");
+    }
+
+    // Streaming Responses: timings beside `response` on response.incomplete, NOT inside `response`
+    let (handle, incoming) = send_http(
+        "/v1/responses",
+        serde_json::json!({"input":"a","max_output_tokens":2,"stream":true}),
+    )
+    .await;
+    incoming[0].notify_admission(Ok(()));
+    incoming[0].observe_token(1, 0);
+    incoming[0].emit_token(1);
+    incoming[0].emit_token(2);
+    incoming[0].emit(GenerationEvent::Finished {
+        prompt_tokens: incoming[0].prompt.tokens.len(),
+        generated_tokens: 2,
+        reused_prompt_tokens: 0,
+        reason: "length",
+        stop_sequence: None,
+        termination: crate::output::Termination::OutputLimit,
+        timings: Some(sample),
+    });
+    drop(incoming);
+    let resp = handle.await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let sse = std::str::from_utf8(&bytes).unwrap();
+    let events: Vec<serde_json::Value> = sse
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let terminal = events
+        .iter()
+        .find(|e| e["type"] == "response.incomplete")
+        .expect("response.incomplete SSE event");
+    assert!(terminal["response"].get("timings").is_none());
+    assert_eq!(terminal["timings"]["predicted_n"], 2);
+    assert_eq!(terminal["timings"]["draft_n"], 4);
+    assert_eq!(terminal["timings"]["draft_n_accepted"], 3);
+
+    // Streaming Chat without include_usage vs with include_usage
+    for include_usage in [false, true] {
+        let mut req = serde_json::json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 2,
+            "stream": true,
+        });
+        if include_usage {
+            req["stream_options"] = serde_json::json!({"include_usage": true});
+        }
+        let (handle, incoming) = send_http("/v1/chat/completions", req).await;
+        incoming[0].notify_admission(Ok(()));
+        incoming[0].observe_token(1, 0);
+        incoming[0].emit_token(1);
+        incoming[0].emit_token(2);
+        incoming[0].emit(GenerationEvent::Finished {
+            prompt_tokens: incoming[0].prompt.tokens.len(),
+            generated_tokens: 2,
+            reused_prompt_tokens: 0,
+            reason: "length",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+            timings: Some(sample),
+        });
+        drop(incoming);
+        let resp = handle.await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let sse = std::str::from_utf8(&bytes).unwrap();
+        let data_lines: Vec<&str> = sse.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+        assert_eq!(data_lines.last().copied(), Some("[DONE]"));
+        let chunks: Vec<serde_json::Value> = data_lines[..data_lines.len() - 1]
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let timings_chunks: Vec<&serde_json::Value> =
+            chunks.iter().filter(|c| c.get("timings").is_some()).collect();
+        assert_eq!(timings_chunks.len(), 1);
+        if include_usage {
+            assert_eq!(timings_chunks[0]["choices"], serde_json::json!([]));
+            assert!(timings_chunks[0].get("usage").is_some());
+        } else {
+            assert_eq!(timings_chunks[0]["choices"][0]["finish_reason"], "length");
+        }
+    }
+
+    // Streaming Messages: timings on message_delta only
+    let (handle, incoming) = send_http(
+        "/v1/messages",
+        serde_json::json!({"messages":[{"role":"user","content":"a"}],"max_tokens":2,"stream":true}),
+    )
+    .await;
+    incoming[0].notify_admission(Ok(()));
+    incoming[0].observe_token(1, 0);
+    incoming[0].emit_token(1);
+    incoming[0].emit_token(2);
+    incoming[0].emit(GenerationEvent::Finished {
+        prompt_tokens: incoming[0].prompt.tokens.len(),
+        generated_tokens: 2,
+        reused_prompt_tokens: 0,
+        reason: "length",
+        stop_sequence: None,
+        termination: crate::output::Termination::OutputLimit,
+        timings: Some(sample),
+    });
+    drop(incoming);
+    let resp = handle.await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let sse = std::str::from_utf8(&bytes).unwrap();
+    let events: Vec<serde_json::Value> = sse
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let timings_events: Vec<&serde_json::Value> =
+        events.iter().filter(|e| e.get("timings").is_some()).collect();
+    assert_eq!(timings_events.len(), 1);
+    assert_eq!(timings_events[0]["type"], "message_delta");
+
+    // Failed request emits no timings
+    let (handle, incoming) = send_http(
+        "/v1/responses",
+        serde_json::json!({"input":"a","max_output_tokens":2,"stream":true}),
+    )
+    .await;
+    incoming[0].notify_admission(Ok(()));
+    incoming[0].fail(Error::execution(ExecutionError::Worker, "injected error"));
+    drop(incoming);
+    let resp = handle.await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let sse = std::str::from_utf8(&bytes).unwrap();
+    assert!(!sse.contains("\"timings\""), "failed stream must not emit timings: {sse}");
 }
