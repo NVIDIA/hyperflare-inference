@@ -111,6 +111,10 @@ struct EngineState {
     override_validate_on_call: Option<(usize, Result<Option<Fence>>)>,
     validate_calls: usize,
     parked_after_validate: bool,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    sleep_hint: Option<Duration>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    hint_queries_after_validate: usize,
     fail_submit_on_call: Option<(usize, Result<Option<Fence>>)>,
     commit_barrier: Option<Arc<TimedBarrier>>,
     submit_calls: usize,
@@ -272,6 +276,15 @@ impl ParallelRankEngine for MockEngine {
         true
     }
 
+    fn park_sleep_hint(&self) -> Option<Duration> {
+        let mut state = self.control.state.lock().unwrap();
+        if state.hint_queries_after_validate < 2 {
+            state.hint_queries_after_validate += 1;
+            self.control.changed.notify_all();
+        }
+        state.sleep_hint
+    }
+
     fn can_submit(&self, grammar: bool) -> bool {
         let state = self.control.state.lock().unwrap();
         state.shutdown.is_none() && state.outstanding < 2 && (!grammar || state.outstanding == 0)
@@ -295,6 +308,7 @@ impl ParallelRankEngine for MockEngine {
         let mut state = self.control.state.lock().unwrap();
         state.validate_calls += 1;
         state.parked_after_validate = false;
+        state.hint_queries_after_validate = 0;
         self.control.changed.notify_all();
         if let Some((call, result)) = &state.override_validate_on_call
             && *call == state.validate_calls
@@ -698,6 +712,11 @@ fn three_rank_pipelined_execution_and_coordinated_drain_on_unix_and_tcp() {
 
         // Complete frame 1 across all 3 ranks and verify merged timings & queued flag.
         local_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 100));
+        assert!(coordinator.poll().unwrap().is_none());
+        assert_eq!(coordinator.local.outstanding(), 1);
+        assert!(coordinator.park());
+        assert!(local_ctrl.state.lock().unwrap().parked_after_validate,
+            "rank zero must still service its second local frame");
         peer1_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 200));
         peer2_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 300));
         let c_frame1 = poll_until_some(&mut coordinator);
@@ -790,22 +809,22 @@ fn commit_waits_for_all_peers_ready_and_rejects_bad_readiness_over_socket() {
     for (tag, payload, expected) in [
         (
             READY,
-            identity(Fence(99), 0),
+            identity(Fence(99), 0).as_slice(),
             "unexpected rank readiness fence",
         ),
         (
             READY,
-            identity(Fence(1), 1),
+            identity(Fence(1), 1).as_slice(),
             "readiness identity or state differs",
         ),
-        (DRAIN, vec![], "unexpected rank message"),
+        (DRAIN, &[], "unexpected rank message"),
     ] {
         let local_ctrl = MockControl::new();
         let (mut coord, mut peers) =
             start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 1);
         assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
         assert_eq!(wait_channel_message(&mut peers[0]).unwrap().0, PREPARE);
-        peers[0].send(tag, &payload).unwrap();
+        peers[0].send(tag, payload).unwrap();
         let err = poll_until_err(&mut coord);
         assert!(err.contains(expected), "tag={tag}: {err}");
         assert_eq!(local_ctrl.state.lock().unwrap().submitted.len(), 0);
@@ -830,14 +849,63 @@ fn commit_waits_for_all_peers_ready_and_rejects_bad_readiness_over_socket() {
     assert!(!shutdown.drained);
 }
 
+#[cfg(unix)]
 #[test]
-fn peer_control_loop_holds_ready_during_offload_drain_and_rejects_protocol_violations() {
+fn pipelined_commit_services_the_socket_without_a_local_fence_wake() {
+    for hint in [None, Some(Duration::from_millis(1))] {
+        let manifest = pipelined_manifest();
+        let ctrl = MockControl::new();
+        ctrl.state.lock().unwrap().sleep_hint = hint;
+        let (root, peer) = tcp_pair();
+        let mut channel = Channel::new(root).unwrap();
+        let engine = MockEngine::new(manifest.clone(), ctrl.clone());
+        let worker = thread::spawn(move || {
+            serve_rank_with(peer, 1, 2, PeerGraphLeases::new(None, vec![]), engine)
+        });
+        channel.receive(HELLO).unwrap();
+        channel.send(READY, &[]).unwrap();
+        channel.receive(STARTED).unwrap();
+        for seq in 1..=2 {
+            let fence = Fence(seq);
+            wire::prepare(&manifest, fence, 0, false, &[], |tag, bytes| channel.send(tag, bytes)).unwrap();
+            assert_eq!(read_identity(&channel.receive(READY).unwrap()).unwrap(), (fence, 0));
+            if seq == 2 {
+                // Two decisions after READY distinguish skipping the first fence-only park
+                // from merely observing the loop before it calls park().
+                let (state, _) = ctrl.changed.wait_timeout_while(
+                    ctrl.state.lock().unwrap(), Duration::from_secs(5),
+                    |s| s.hint_queries_after_validate < 2,
+                ).unwrap();
+                assert_eq!(state.hint_queries_after_validate, 2);
+                assert_eq!(state.outstanding, 1);
+                assert!(!state.parked_after_validate, "socket-blind wait before COMMIT");
+            }
+            channel.send(COMMIT, &identity(fence, 0)).unwrap();
+            ctrl.wait_submitted(seq as usize);
+        }
+        for seq in 1..=2 {
+            ctrl.complete_frame(default_completion(&manifest, Fence(seq), 0, 200));
+            channel.receive(COMPLETE).unwrap();
+        }
+        channel.send(DRAIN, &[]).unwrap();
+        channel.receive(DRAINED).unwrap();
+        channel.send(RELEASE, &[]).unwrap();
+        assert!(worker.join().unwrap().drained);
+    }
+}
+
+#[test]
+fn peer_ready_pending_drains_offload_copy_gate_before_acknowledging_frame_two() {
+    for pair in [crate::execution::rank_stream::test_pair, crate::execution::rank_stream::test_tcp_pair] {
+        assert_ready_withheld_for_offload(pair().unwrap());
+    }
+}
+
+fn assert_ready_withheld_for_offload((root_stream, peer_stream): (RankStream, RankStream)) {
     let manifest = pipelined_manifest();
 
-    // 1. Offload CopyEngineGate yield holds READY until active frame finishes and releases lease.
     let gate = Arc::new(CopyEngineGate::new());
     let peer_ctrl = MockControl::new();
-    let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
     let mut root_chan = Channel::new(root_stream).unwrap();
     let peer_manifest = manifest.clone();
     let c = peer_ctrl.clone();
@@ -922,6 +990,11 @@ fn peer_control_loop_holds_ready_during_offload_drain_and_rejects_protocol_viola
     root_chan.send(RELEASE, &[]).unwrap();
     let shutdown = peer_thread.join().unwrap();
     assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+}
+
+#[test]
+fn peer_control_loop_rejects_protocol_violations() {
+    let manifest = pipelined_manifest();
 
     // 2. COMMIT arriving while ready_pending is rejected with FAILED + abandoned shutdown.
     let gate = Arc::new(CopyEngineGate::new());

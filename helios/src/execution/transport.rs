@@ -122,6 +122,22 @@ enum ParkMode {
 }
 
 impl ParkMode {
+    #[cfg(target_os = "linux")]
+    fn predicted_wait(
+        &self,
+        durations_ns: &[u64],
+        frame: &Pending,
+        last_completion: Option<Instant>,
+    ) -> ParkAction {
+        if !matches!(self, Self::Predictive { .. }) {
+            return ParkAction::Land;
+        }
+        // A pipelined frame cannot start before the preceding frame completes.
+        let start = frame.dispatched.max(last_completion.unwrap_or(frame.dispatched));
+        let elapsed_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        decide_park(elapsed_us, durations_ns[frame.graph_index] / 1_000)
+    }
+
     fn wake(&self) -> Option<&CompletionWake> {
         match self {
             Self::Spin => None,
@@ -1082,12 +1098,7 @@ impl GraphExecutor {
             if matches!(resources.park_mode, ParkMode::Spin) {
                 return false;
             }
-            let Some(pending) = resources
-                .frames
-                .iter()
-                .filter_map(|frame| frame.pending.as_ref())
-                .min_by_key(|pending| pending.fence)
-            else {
+            let Some(pending) = Self::oldest_pending(resources) else {
                 return false;
             };
             match &resources.park_mode {
@@ -1111,20 +1122,9 @@ impl GraphExecutor {
                     #[cfg(target_arch = "aarch64")]
                     wfe_wake,
                 } => {
-                    // For a frame pipelined behind an earlier frame, GPU execution begins once
-                    // the earlier frame finishes rather than when this frame was queued.
-                    let gpu_start = match self.last_completion_at {
-                        Some(completed) if completed > pending.dispatched => completed,
-                        _ => pending.dispatched,
-                    };
-                    let elapsed_us = gpu_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                    let expected_us = self
-                        .graph_duration_ns
-                        .get(pending.graph_index)
-                        .copied()
-                        .unwrap_or(0)
-                        / 1_000;
-                    match decide_park(elapsed_us, expected_us) {
+                    match resources.park_mode.predicted_wait(
+                        &self.graph_duration_ns, pending, self.last_completion_at,
+                    ) {
                         ParkAction::Sleep(duration) => {
                             std::thread::sleep(duration);
                             true
@@ -1155,6 +1155,35 @@ impl GraphExecutor {
         {
             let _ = &self.resources;
             false
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn oldest_pending(resources: &Resources) -> Option<&Pending> {
+        resources
+            .frames
+            .iter()
+            .filter_map(|frame| frame.pending.as_ref())
+            .min_by_key(|pending| pending.fence)
+    }
+
+    /// Only predictive parking can lend its sleep interval to a socket wait.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) fn park_sleep_hint(&self) -> Option<std::time::Duration> {
+        #[cfg(target_os = "linux")]
+        {
+            let resources = self.resources.as_ref()?;
+            let pending = Self::oldest_pending(resources)?;
+            match resources.park_mode.predicted_wait(
+                &self.graph_duration_ns, pending, self.last_completion_at,
+            ) {
+                ParkAction::Sleep(duration) => Some(duration),
+                ParkAction::Land => None,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
         }
     }
 
@@ -2655,6 +2684,24 @@ mod confidence_tests {
         assert_eq!(update_duration_estimate(10_000, 6_000), 8_000);
         // Longer observation moves one quarter upward.
         assert_eq!(update_duration_estimate(10_000, 14_000), 11_000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handoff_sleep_is_predictive_only_even_with_a_warm_duration() {
+        let pending = Pending {
+            logprobs: 0, logprob_width: 0, logprob_token_ids: vec![], prompt_rows: 0,
+            fence: Fence(2), graph_index: 0, blocks_following: false,
+            dispatched: Instant::now(), queued: true,
+        };
+        let predictive = ParkMode::Predictive {
+            #[cfg(target_arch = "aarch64")]
+            wfe_wake: None,
+        };
+        for duration in [0, 120_000_000] {
+            assert_eq!(ParkMode::Spin.predicted_wait(&[duration], &pending, None), ParkAction::Land);
+            assert!(matches!(predictive.predicted_wait(&[duration], &pending, None), ParkAction::Sleep(_)));
+        }
     }
 
     #[test]
