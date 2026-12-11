@@ -15,7 +15,6 @@ use crate::{
 use super::{
     COMPLETION_METADATA_FIELDS, CollectiveHandle, DEFAULT_COMPLETION_TOKEN_CAPACITY, Dtype,
     ExecutionManifest, GraphDescriptor, GraphKind, REQUEST_LANES, ReadinessIntervals,
-    output_readback_bytes,
 };
 
 /// Frame-completion wake for integrated GPUs whose CPU and GPU share a SoC power budget.
@@ -448,10 +447,11 @@ impl ExecutionTiming {
     }
 }
 
-struct PendingOutputReadback {
+struct ResolvedOutputReadback {
     buffer_name: String,
     dtype: Dtype,
     shape: Vec<usize>,
+    device_address: u64,
     host_offset: usize,
     nbytes: usize,
 }
@@ -461,7 +461,6 @@ struct Pending {
     logprob_width: usize,
     logprob_token_ids: Vec<Vec<u32>>,
     prompt_rows: usize,
-    output_readbacks: Vec<PendingOutputReadback>,
     fence: Fence,
     graph_index: usize,
     blocks_following: bool,
@@ -685,7 +684,7 @@ struct Resources {
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
 pub struct GraphExecutor {
     manifest: ExecutionManifest,
-    rank_zero: bool,
+    output_readbacks: Vec<Vec<ResolvedOutputReadback>>,
     pub(super) copy_logprobs: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
@@ -732,7 +731,34 @@ impl GraphExecutor {
         rank_zero: bool,
     ) -> Result<Self> {
         manifest.validate()?;
-        let max_output_bytes = manifest.max_output_readback_bytes(rank_zero)?;
+        let mut max_output_bytes = 0usize;
+        let mut output_readbacks = Vec::with_capacity(manifest.graphs.len());
+        for graph in &manifest.graphs {
+            let mut graph_readbacks = Vec::new();
+            let mut host_offset = 0usize;
+            for binding in &graph.output_bindings {
+                if !rank_zero && binding.rank_zero_only {
+                    continue;
+                }
+                let buffer = manifest.buffer(&binding.buffer_name)?;
+                graph_readbacks.push(ResolvedOutputReadback {
+                    buffer_name: binding.buffer_name.clone(),
+                    dtype: buffer.dtype,
+                    shape: buffer.shape.clone(),
+                    device_address: buffer.address as u64,
+                    host_offset,
+                    nbytes: buffer.nbytes,
+                });
+                host_offset = host_offset.checked_add(buffer.nbytes).ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Manifest,
+                        "output readback byte size overflow",
+                    )
+                })?;
+            }
+            max_output_bytes = max_output_bytes.max(host_offset);
+            output_readbacks.push(graph_readbacks);
+        }
         let upload_capacity = manifest
             .graphs
             .iter()
@@ -868,7 +894,7 @@ impl GraphExecutor {
             .transpose()?;
         Ok(Self {
             manifest,
-            rank_zero,
+            output_readbacks,
             copy_logprobs: rank_zero,
             resources: Some(Resources {
                 model,
@@ -1430,40 +1456,11 @@ impl GraphExecutor {
             }
             bytes / 4
         } else { 0 };
-        let active_batch = graph.batch_capacity;
-        let mut output_readbacks = Vec::new();
-        if !graph.output_bindings.is_empty() {
-            let mut host_offset = 0usize;
-            for binding in &graph.output_bindings {
-                if !self.rank_zero && binding.rank_zero_only {
-                    continue;
-                }
-                let buffer = self.manifest.buffer(&binding.buffer_name)?;
-                let per_item_bytes = buffer.nbytes / graph.batch_capacity;
-                let nbytes = output_readback_bytes(per_item_bytes, active_batch)?;
-                let mut shape = buffer.shape.clone();
-                shape[0] = active_batch;
-                output_readbacks.push(PendingOutputReadback {
-                    buffer_name: binding.buffer_name.clone(),
-                    dtype: buffer.dtype,
-                    shape,
-                    host_offset,
-                    nbytes,
-                });
-                host_offset = host_offset.checked_add(nbytes).ok_or_else(|| {
-                    Error::execution(
-                        ExecutionError::Manifest,
-                        "output readback byte size overflow",
-                    )
-                })?;
-            }
-        }
         frame.pending = Some(Pending {
             logprobs,
             logprob_width,
             logprob_token_ids,
             prompt_rows,
-            output_readbacks,
             fence,
             graph_index,
             blocks_following,
@@ -1561,7 +1558,8 @@ impl GraphExecutor {
                         )?;
                     }
                 }
-                if !frame.pending.as_ref().unwrap().output_readbacks.is_empty() {
+                let graph_readbacks = &self.output_readbacks[graph_index];
+                if !graph_readbacks.is_empty() {
                     let host = resources.output_readback.as_ref().ok_or_else(|| {
                         Error::execution(
                             ExecutionError::State,
@@ -1569,11 +1567,10 @@ impl GraphExecutor {
                         )
                     })?;
                     let base = host.address() as u64;
-                    for item in &frame.pending.as_ref().unwrap().output_readbacks {
-                        let output_buffer = self.manifest.buffer(&item.buffer_name)?;
+                    for item in graph_readbacks {
                         downloads.push_and_flush(
                             base + item.host_offset as u64,
-                            output_buffer.address as u64,
+                            item.device_address,
                             item.nbytes,
                             &mut submit_downloads,
                         )?;
@@ -1652,8 +1649,9 @@ impl GraphExecutor {
         // Copy declared output buffers out of the pinned readback buffer while
         // `frame.pending` still guards the slot after `frame.transferred` completes.
         let outputs = {
-            let pending_ref = resources.frames[frame_idx].pending.as_ref().unwrap();
-            if pending_ref.output_readbacks.is_empty() {
+            let graph_readbacks =
+                &self.output_readbacks[resources.frames[frame_idx].pending.as_ref().unwrap().graph_index];
+            if graph_readbacks.is_empty() {
                 Vec::new()
             } else {
                 let host = resources
@@ -1661,8 +1659,7 @@ impl GraphExecutor {
                     .as_ref()
                     .expect("validated output readback host buffer");
                 let host_bytes = host.bytes();
-                pending_ref
-                    .output_readbacks
+                graph_readbacks
                     .iter()
                     .map(|item| BufferReadback {
                         buffer_name: item.buffer_name.clone(),
@@ -2833,5 +2830,271 @@ mod confidence_tests {
         assert!(err.contains("gpu control timeout"), "{err}");
         assert_eq!(fake.health_calls.load(Ordering::Relaxed), 1);
         assert!(poison.is_some());
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device selected through CUDA_VISIBLE_DEVICES"]
+    fn cuda_output_readback_serializes_and_copies_exact_bytes() {
+        use super::super::{
+            ABI_VERSION, BufferDescriptor, InputBinding, OutputReadback, SamplingMode,
+        };
+
+        const BATCH: usize = 4;
+        const HEIGHT: usize = 16;
+        const WIDTH: usize = 16;
+        const PIXEL_BYTES: usize = BATCH * HEIGHT * WIDTH * 3;
+        const RECORD_FIELDS: usize = COMPLETION_METADATA_FIELDS + DEFAULT_COMPLETION_TOKEN_CAPACITY;
+        const SLOT_BYTES: usize = BATCH * RECORD_FIELDS * 8;
+        const RECORDS_BYTES: usize = 2 * SLOT_BYTES;
+
+        let driver = Driver::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        let mut device = 0;
+        let mut allocations = Vec::new();
+        let alloc = |allocations: &mut Vec<u64>, nbytes: usize| -> u64 {
+            let mut ptr = 0u64;
+            unsafe {
+                driver
+                    .check("cuMemAlloc_v2", (driver.allocate)(&mut ptr, nbytes))
+                    .unwrap();
+                driver
+                    .check("cuMemsetD8_v2", (driver.zero)(ptr, 0, nbytes))
+                    .unwrap();
+            }
+            allocations.push(ptr);
+            ptr
+        };
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            driver
+                .check(
+                    "cuCtxCreate_v2",
+                    (driver.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxSetCurrent", (driver.context_set)(context))
+                .unwrap();
+        }
+
+        let frame_index = alloc(&mut allocations, 4);
+        let submission_sequence = alloc(&mut allocations, 8);
+        let completion_records = alloc(&mut allocations, RECORDS_BYTES);
+        let pixel_input = alloc(&mut allocations, PIXEL_BYTES);
+        let pixel_output = alloc(&mut allocations, PIXEL_BYTES);
+
+        // Capture a real CUDA graph that copies uploaded pixels into the single-buffered
+        // `rgb_output` buffer (leaving completion records zeroed with status = 0).
+        let mut graph = std::ptr::null_mut();
+        let mut executable = std::ptr::null_mut();
+        unsafe {
+            driver
+                .check("cuGraphCreate", (driver.graph_create)(&mut graph, 0))
+                .unwrap();
+            let endpoint = |addr| CopyEndpoint {
+                memory_type: 2,
+                device: addr,
+                pitch: PIXEL_BYTES,
+                height: 1,
+                ..CopyEndpoint::default()
+            };
+            let params = CopyParams {
+                source: endpoint(pixel_input),
+                destination: endpoint(pixel_output),
+                width: PIXEL_BYTES,
+                height: 1,
+                depth: 1,
+            };
+            let mut node = std::ptr::null_mut();
+            driver
+                .check(
+                    "cuGraphAddMemcpyNode",
+                    (driver.graph_copy)(
+                        &mut node,
+                        graph,
+                        std::ptr::null(),
+                        0,
+                        &params,
+                        context,
+                    ),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (driver.graph_instantiate)(&mut executable, graph, 0),
+                )
+                .unwrap();
+        }
+
+        let input_frame_bytes = 64 + PIXEL_BYTES;
+        let manifest = ExecutionManifest {
+            abi_version: ABI_VERSION,
+            completion_token_capacity: DEFAULT_COMPLETION_TOKEN_CAPACITY,
+            context: context as usize,
+            device,
+            max_active: BATCH,
+            input_frame_bytes,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            cache: None,
+            buffers: vec![
+                BufferDescriptor {
+                    name: "frame_index".into(),
+                    address: frame_index as usize,
+                    nbytes: 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "submission_sequence".into(),
+                    address: submission_sequence as usize,
+                    nbytes: 8,
+                    dtype: Dtype::Int64,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "completion_records".into(),
+                    address: completion_records as usize,
+                    nbytes: RECORDS_BYTES,
+                    dtype: Dtype::Int64,
+                    shape: vec![2, BATCH, RECORD_FIELDS],
+                    strides: vec![BATCH * RECORD_FIELDS, RECORD_FIELDS, 1],
+                },
+                BufferDescriptor {
+                    name: "pixel_input".into(),
+                    address: pixel_input as usize,
+                    nbytes: PIXEL_BYTES,
+                    dtype: Dtype::Uint8,
+                    shape: vec![BATCH, HEIGHT, WIDTH, 3],
+                    strides: vec![HEIGHT * WIDTH * 3, WIDTH * 3, 3, 1],
+                },
+                BufferDescriptor {
+                    name: "rgb_output".into(),
+                    address: pixel_output as usize,
+                    nbytes: PIXEL_BYTES,
+                    dtype: Dtype::Uint8,
+                    shape: vec![BATCH, HEIGHT, WIDTH, 3],
+                    strides: vec![HEIGHT * WIDTH * 3, WIDTH * 3, 3, 1],
+                },
+            ],
+            graphs: vec![GraphDescriptor {
+                name: "diffusion_decode_b4".into(),
+                kind: GraphKind::DiffusionDecode,
+                sampling_mode: SamplingMode::General,
+                handle: executable as usize,
+                batch_capacity: BATCH,
+                token_capacity: 64,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                confidence_width: 0,
+                draft_tokens: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![
+                    InputBinding {
+                        buffer_name: "frame_index".into(),
+                        host_offset: 0,
+                        nbytes: 4,
+                    },
+                    InputBinding {
+                        buffer_name: "submission_sequence".into(),
+                        host_offset: 8,
+                        nbytes: 8,
+                    },
+                    InputBinding {
+                        buffer_name: "pixel_input".into(),
+                        host_offset: 64,
+                        nbytes: PIXEL_BYTES,
+                    },
+                ],
+                tuned_bindings: vec![],
+                output_bindings: vec![OutputReadback {
+                    buffer_name: "rgb_output".into(),
+                    rank_zero_only: true,
+                }],
+            }],
+            peer_copy_graphs: vec![],
+            tuning_graphs: vec![],
+            persistent_workers: vec![],
+            engram: None,
+            offload: None,
+            collectives: None,
+            async_transfers: None,
+        };
+
+        let mut executor = unsafe { GraphExecutor::new(manifest) }.unwrap();
+        let frame1: Vec<u8> = (0..PIXEL_BYTES).map(|i| ((i * 7 + 1) & 0xff) as u8).collect();
+        let frame2: Vec<u8> = (0..PIXEL_BYTES).map(|i| ((i * 13 + 9) & 0xff) as u8).collect();
+
+        let upload1 = [Upload {
+            buffer: "pixel_input",
+            offset: 0,
+            bytes: &frame1,
+        }];
+        let upload2 = [Upload {
+            buffer: "pixel_input",
+            offset: 0,
+            bytes: &frame2,
+        }];
+
+        // Submit frame 1; back-to-back submission must block until frame 1 completes.
+        let fence1 = executor.submit(0, &upload1, false).unwrap().unwrap();
+        assert_eq!(fence1, Fence(1));
+        assert!(
+            executor.submit(0, &upload2, false).unwrap().is_none(),
+            "output_bindings graph must serialize until its readback completes"
+        );
+        let completion1 = loop {
+            if let Some(done) = executor.poll().unwrap() {
+                break done;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(completion1.fence, Fence(1));
+        assert_eq!(completion1.outputs.len(), 1);
+        assert_eq!(completion1.outputs[0].buffer_name, "rgb_output");
+        assert_eq!(completion1.outputs[0].dtype, Dtype::Uint8);
+        assert_eq!(completion1.outputs[0].shape, vec![BATCH, HEIGHT, WIDTH, 3]);
+        assert_eq!(completion1.outputs[0].bytes, frame1);
+
+        // Once frame 1 finishes, frame 2 submits and returns its exact untorn payload.
+        let fence2 = executor.submit(0, &upload2, false).unwrap().unwrap();
+        assert_eq!(fence2, Fence(2));
+        let completion2 = loop {
+            if let Some(done) = executor.poll().unwrap() {
+                break done;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(completion2.fence, Fence(2));
+        assert_eq!(completion2.outputs.len(), 1);
+        assert_eq!(completion2.outputs[0].bytes, frame2);
+
+        let shutdown = executor.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+
+        unsafe {
+            driver
+                .check(
+                    "cuGraphExecDestroy",
+                    (driver.executable_destroy)(executable),
+                )
+                .unwrap();
+            driver
+                .check("cuGraphDestroy", (driver.graph_destroy)(graph))
+                .unwrap();
+            for ptr in allocations {
+                driver.check("cuMemFree_v2", (driver.free)(ptr)).unwrap();
+            }
+            driver
+                .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
+                .unwrap();
+        }
     }
 }

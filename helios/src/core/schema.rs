@@ -428,69 +428,63 @@ pub fn effective_tensor_parallel(body: &wire::DeploymentBody) -> Option<u32> {
     }
 }
 
-/// Whether a protobuf `ModelContract` declares an iterative diffusion serving contract.
-pub fn is_diffusion_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
-    model.iteration_bounds.is_some()
-        || model.graphs.iter().any(|graph| {
-            matches!(
-                crate::runtime_core::wire::GraphOperation::try_from(graph.kind),
-                Ok(crate::runtime_core::wire::GraphOperation::DiffusionEncode
-                    | crate::runtime_core::wire::GraphOperation::DiffusionDenoise
-                    | crate::runtime_core::wire::GraphOperation::DiffusionDecode)
-            )
-        })
+/// High-level serving modality derived from a `ModelContract`'s graph operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContractMode {
+    Text,
+    DiffusionOnly,
+    Omni,
 }
 
-/// Whether a protobuf `ModelContract` declares autoregressive text-forward graphs.
-pub fn has_text_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
-    model.graphs.iter().any(|graph| {
-        matches!(
-            crate::runtime_core::wire::GraphOperation::try_from(graph.kind),
-            Ok(crate::runtime_core::wire::GraphOperation::Prefill
+/// Classify a protobuf `ModelContract` from its declared graph operations in one scan.
+pub fn contract_mode(model: &crate::runtime_core::wire::ModelContract) -> ContractMode {
+    let mut has_diffusion = false;
+    let mut has_text = false;
+    for graph in &model.graphs {
+        match crate::runtime_core::wire::GraphOperation::try_from(graph.kind) {
+            Ok(
+                crate::runtime_core::wire::GraphOperation::DiffusionEncode
+                | crate::runtime_core::wire::GraphOperation::DiffusionDenoise
+                | crate::runtime_core::wire::GraphOperation::DiffusionDecode,
+            ) => has_diffusion = true,
+            Ok(
+                crate::runtime_core::wire::GraphOperation::Prefill
                 | crate::runtime_core::wire::GraphOperation::TerminalPrefill
                 | crate::runtime_core::wire::GraphOperation::ScoredPrefill
                 | crate::runtime_core::wire::GraphOperation::Resume
                 | crate::runtime_core::wire::GraphOperation::Decode
                 | crate::runtime_core::wire::GraphOperation::Speculative
-                | crate::runtime_core::wire::GraphOperation::Mixed)
-        )
-    })
+                | crate::runtime_core::wire::GraphOperation::Mixed,
+            ) => has_text = true,
+            _ => {}
+        }
+    }
+    match (has_text, has_diffusion) {
+        (false, true) => ContractMode::DiffusionOnly,
+        (true, true) => ContractMode::Omni,
+        _ => ContractMode::Text,
+    }
+}
+
+/// Classify a deployment body's serving modality from its embedded `ModelContract`.
+pub fn deployment_contract_mode(body: &wire::DeploymentBody) -> ContractMode {
+    body.contract
+        .as_ref()
+        .and_then(|contract| contract.model_contract.as_ref())
+        .map_or(ContractMode::Text, contract_mode)
 }
 
 /// Whether a protobuf `ModelContract` declares diffusion graphs with no text-forward graphs.
 pub fn is_diffusion_only_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
-    is_diffusion_contract(model) && !has_text_contract(model)
+    contract_mode(model) == ContractMode::DiffusionOnly
 }
 
-/// Whether a deployment declares an iterative diffusion serving contract.
-pub fn is_diffusion_deployment(body: &wire::DeploymentBody) -> bool {
-    body.contract
-        .as_ref()
-        .and_then(|contract| contract.model_contract.as_ref())
-        .is_some_and(is_diffusion_contract)
-}
-
-/// Whether a deployment declares diffusion graphs with no text-forward graphs.
-pub fn is_diffusion_only_deployment(body: &wire::DeploymentBody) -> bool {
-    body.contract
-        .as_ref()
-        .and_then(|contract| contract.model_contract.as_ref())
-        .is_some_and(is_diffusion_only_contract)
-}
-
-/// Validate that deployments with text generation carry core sampling defaults.
-pub fn validate_core_deployment_sampling(
+/// Validate one deployment body against its owning core body and extend the catalog with its payloads.
+pub fn validate_deployment(
     core: &wire::CoreBody,
-    deployment: &wire::DeploymentBody,
-) -> Result<()> {
-    if !is_diffusion_only_deployment(deployment) && core.sampling_defaults.is_none() {
-        return Err(invalid("core has no sampling defaults"));
-    }
-    Ok(())
-}
-
-/// Validate one deployment body and extend the catalog with its payloads.
-pub fn validate_deployment(body: &wire::DeploymentBody, catalog: &mut Catalog) -> Result<u32> {
+    body: &wire::DeploymentBody,
+    catalog: &mut Catalog,
+) -> Result<u32> {
     bounded_name(&body.deployment_id, 128, "deployment id")?;
     // Compute capability is (major, minor); a minor of zero is the normal core form.
     if body.architecture.len() != 2
@@ -504,6 +498,11 @@ pub fn validate_deployment(body: &wire::DeploymentBody, catalog: &mut Catalog) -
     }
     if body.contract.is_none() {
         return Err(invalid("deployment has no serving contract"));
+    }
+    if deployment_contract_mode(body) != ContractMode::DiffusionOnly
+        && core.sampling_defaults.is_none()
+    {
+        return Err(invalid("core has no sampling defaults"));
     }
     let ranks = u32::try_from(body.ranks.len()).map_err(|_| invalid("too many ranks"))?;
     if ranks == 0 {

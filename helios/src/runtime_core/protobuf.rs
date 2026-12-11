@@ -2380,12 +2380,19 @@ mod payload_tests {
         assert_eq!(decoded["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
         assert_eq!(decoded["eos_token_ids"], serde_json::json!([]));
 
-        // Schema sampling validation allows None for diffusion deployments, rejects for text.
+        // Schema deployment validation allows absent sampling_defaults only for diffusion-only deployments.
         let core_body = payload::CoreBody {
             sampling_defaults: None,
             ..Default::default()
         };
+        let rank_commitment = payload::RankCommitment {
+            rank: 0,
+            body_digest: vec![0x11; 32],
+        };
         let text_dep = payload::DeploymentBody {
+            deployment_id: "dep-sm120".into(),
+            architecture: vec![12, 0],
+            ranks: vec![rank_commitment],
             contract: Some(wire::ServingContract {
                 model_contract: Some(wire::ModelContract {
                     version: 3,
@@ -2395,10 +2402,12 @@ mod payload_tests {
             }),
             ..Default::default()
         };
-        assert!(crate::core::schema::validate_core_deployment_sampling(&core_body, &text_dep).is_err());
+        let mut catalog = crate::core::schema::Catalog::default();
+        assert!(crate::core::schema::validate_deployment(&core_body, &text_dep, &mut catalog).is_err());
 
-        let mut diffusion_dep = text_dep.clone();
-        diffusion_dep
+        // Stray iteration_bounds without diffusion graphs still classifies as Text and requires sampling_defaults.
+        let mut stray_bounds_dep = text_dep.clone();
+        stray_bounds_dep
             .contract
             .as_mut()
             .unwrap()
@@ -2410,7 +2419,57 @@ mod payload_tests {
             min_steps: 4,
             max_steps: 50,
         });
-        crate::core::schema::validate_core_deployment_sampling(&core_body, &diffusion_dep).unwrap();
+        assert_eq!(
+            crate::core::schema::deployment_contract_mode(&stray_bounds_dep),
+            crate::core::schema::ContractMode::Text
+        );
+        let mut catalog = crate::core::schema::Catalog::default();
+        assert!(
+            crate::core::schema::validate_deployment(&core_body, &stray_bounds_dep, &mut catalog)
+                .is_err()
+        );
+
+        let mut diffusion_dep = stray_bounds_dep.clone();
+        diffusion_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .graphs = vec![wire::GraphContract {
+            graph: "encode_b1".into(),
+            kind: wire::GraphOperation::DiffusionEncode as i32,
+            ..Default::default()
+        }];
+        assert_eq!(
+            crate::core::schema::deployment_contract_mode(&diffusion_dep),
+            crate::core::schema::ContractMode::DiffusionOnly
+        );
+        let mut catalog = crate::core::schema::Catalog::default();
+        crate::core::schema::validate_deployment(&core_body, &diffusion_dep, &mut catalog).unwrap();
+
+        // Omni deployments (both diffusion and text graphs) still require sampling_defaults.
+        let mut omni_dep = diffusion_dep;
+        omni_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .graphs
+            .push(wire::GraphContract {
+                graph: "decode_b1".into(),
+                kind: wire::GraphOperation::Decode as i32,
+                ..Default::default()
+            });
+        assert_eq!(
+            crate::core::schema::deployment_contract_mode(&omni_dep),
+            crate::core::schema::ContractMode::Omni
+        );
+        let mut catalog = crate::core::schema::Catalog::default();
+        assert!(crate::core::schema::validate_deployment(&core_body, &omni_dep, &mut catalog).is_err());
     }
 
     #[test]

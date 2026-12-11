@@ -206,16 +206,6 @@ pub(crate) fn checked_output_readback_bytes(
         .filter(|&bytes| bytes > 0)
 }
 
-/// Compute checked byte extent for reading back `active_batch` leading items from an output buffer.
-pub fn output_readback_bytes(per_item_bytes: usize, active_batch: usize) -> Result<usize> {
-    checked_output_readback_bytes(per_item_bytes, active_batch).ok_or_else(|| {
-        Error::execution(
-            ExecutionError::Manifest,
-            "output readback requires positive item size and active batch without overflow",
-        )
-    })
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(deny_unknown_fields))]
@@ -614,12 +604,6 @@ impl ExecutionManifest {
         if let Some(health) = &self.async_transfers {
             health.check()?;
         }
-        if self.max_output_readback_bytes(true)? > isize::MAX as usize {
-            return Err(Error::execution(
-                ExecutionError::Manifest,
-                "output readback extent exceeds addressable memory",
-            ));
-        }
         Ok(())
     }
 
@@ -700,12 +684,6 @@ impl ExecutionManifest {
                 }
             }
         }
-        if self.max_output_readback_bytes(true)? > isize::MAX as usize {
-            return Err(Error::execution(
-                ExecutionError::Manifest,
-                "output readback extent exceeds addressable memory",
-            ));
-        }
         Ok(())
     }
 
@@ -760,12 +738,6 @@ impl ExecutionManifest {
                     return Err("tuned bindings must name their exact persistent output producer".into());
                 }
             }
-        }
-        if self.max_output_readback_bytes(true)? > isize::MAX as usize {
-            return Err(Error::execution(
-                ExecutionError::Manifest,
-                "output readback extent exceeds addressable memory",
-            ));
         }
         Ok(())
     }
@@ -904,6 +876,16 @@ impl ExecutionManifest {
             })
     }
 
+    /// Whether any graph declares a bulk output readback with `rank_zero_only == false`.
+    pub(crate) fn has_peer_output_readbacks(&self) -> bool {
+        self.graphs.iter().any(|graph| {
+            graph
+                .output_bindings
+                .iter()
+                .any(|binding| !binding.rank_zero_only)
+        })
+    }
+
     /// Maximum total readback bytes across any graph for outputs this rank participates in.
     pub fn max_output_readback_bytes(&self, rank_zero: bool) -> Result<usize> {
         let mut max_bytes = 0usize;
@@ -914,18 +896,19 @@ impl ExecutionManifest {
                     continue;
                 }
                 let buffer = self.buffer(&binding.buffer_name)?;
-                if graph.batch_capacity == 0 || !buffer.nbytes.is_multiple_of(graph.batch_capacity) {
+                if graph.batch_capacity == 0
+                    || buffer.nbytes == 0
+                    || !buffer.nbytes.is_multiple_of(graph.batch_capacity)
+                {
                     return Err(Error::execution(
                         ExecutionError::Manifest,
                         format!(
-                            "output binding {:?} in {} is not divisible by batch_capacity",
+                            "output binding {:?} in {} requires positive byte extent divisible by batch_capacity",
                             binding.buffer_name, graph.name
                         ),
                     ));
                 }
-                let per_item_bytes = buffer.nbytes / graph.batch_capacity;
-                let nbytes = output_readback_bytes(per_item_bytes, graph.batch_capacity)?;
-                graph_bytes = graph_bytes.checked_add(nbytes).ok_or_else(|| {
+                graph_bytes = graph_bytes.checked_add(buffer.nbytes).ok_or_else(|| {
                     Error::execution(
                         ExecutionError::Manifest,
                         format!("output readback byte size overflow in {}", graph.name),
@@ -1132,19 +1115,18 @@ impl ExecutionManifest {
                 }
                 let out_buf = self.buffer(&binding.buffer_name)?;
                 if graph.batch_capacity == 0
+                    || out_buf.nbytes == 0
                     || out_buf.shape.first() != Some(&graph.batch_capacity)
                     || !out_buf.nbytes.is_multiple_of(graph.batch_capacity)
                 {
                     return Err(Error::execution(
                         ExecutionError::Manifest,
                         format!(
-                            "output binding {:?} in {} must match leading batch_capacity {} with evenly divisible byte extent",
+                            "output binding {:?} in {} must match leading batch_capacity {} with positive evenly divisible byte extent",
                             binding.buffer_name, graph.name, graph.batch_capacity
                         ),
                     ));
                 }
-                let per_item_bytes = out_buf.nbytes / graph.batch_capacity;
-                output_readback_bytes(per_item_bytes, graph.batch_capacity)?;
             }
             if graph.kind == GraphKind::Speculative {
                 if graph.packed_token_capacity < graph.batch_capacity

@@ -7,7 +7,7 @@
 use super::{
     ExecutionManifest, Fence, FrameCompletion, Result, VecDeque, invalid, mpsc, protocol::*,
 };
-use crate::execution::{CompletionRecord, ExecutionTiming, GraphKind};
+use crate::execution::{BufferDescriptor, CompletionRecord, Dtype, ExecutionTiming, GraphKind, OutputReadback};
 use std::collections::{BTreeSet, HashSet};
 
 fn manifest() -> ExecutionManifest {
@@ -19,8 +19,28 @@ fn manifest() -> ExecutionManifest {
     let mut terminal = manifest.graphs[0].clone();
     terminal.name = "terminal_prefill".into();
     terminal.kind = GraphKind::TerminalPrefill;
+    let mut denoise = manifest.graphs[0].clone();
+    denoise.name = "diffusion_denoise".into();
+    denoise.kind = GraphKind::DiffusionDenoise;
+    let mut denoise_readback = manifest.graphs[0].clone();
+    denoise_readback.name = "diffusion_denoise_readback".into();
+    denoise_readback.kind = GraphKind::DiffusionDenoise;
+    denoise_readback.output_bindings = vec![OutputReadback {
+        buffer_name: "output_preview".into(),
+        rank_zero_only: true,
+    }];
+    manifest.buffers.push(BufferDescriptor {
+        name: "output_preview".into(),
+        address: 0x40_0000,
+        nbytes: denoise_readback.batch_capacity * 16,
+        dtype: Dtype::Uint8,
+        shape: vec![denoise_readback.batch_capacity, 16],
+        strides: vec![16, 1],
+    });
     manifest.graphs.push(prefill);
     manifest.graphs.push(terminal);
+    manifest.graphs.push(denoise);
+    manifest.graphs.push(denoise_readback);
     manifest
 }
 
@@ -172,19 +192,55 @@ fn rank_coordinator_matches_model_edges() {
         };
         if state.pending.len() == 1
             && state.pending[0].committed
-            && state.pending[0].graph == 0
             && !state.pending[0].blocks_following
         {
-            assert!(
-                !can_submit_pending_step(&state.pending, 1, false, true, &manifest),
-                "Decode must not chain a blocking Prefill or TerminalPrefill step"
-            );
-            assert!(
-                !can_submit_pending_step(&state.pending, 2, false, true, &manifest),
-                "Decode must not chain a blocking Prefill or TerminalPrefill step"
-            );
+            match state.pending[0].graph {
+                0 => {
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 1, false, true, &manifest),
+                        "Decode must not chain a blocking Prefill or TerminalPrefill step"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 2, false, true, &manifest),
+                        "Decode must not chain a blocking Prefill or TerminalPrefill step"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 3, false, true, &manifest),
+                        "Decode must not chain a blocking DiffusionDenoise step"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 4, false, false, &manifest),
+                        "Decode must not chain an output_bindings graph"
+                    );
+                }
+                1 => {
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 3, false, true, &manifest),
+                        "Prefill must not chain a blocking DiffusionDenoise step"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 4, false, false, &manifest),
+                        "Prefill must not chain an output_bindings graph"
+                    );
+                }
+                3 => {
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 1, false, true, &manifest),
+                        "DiffusionDenoise must not chain a blocking Prefill step"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 2, false, true, &manifest),
+                        "DiffusionDenoise must not chain a TerminalPrefill step"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 4, false, false, &manifest),
+                        "DiffusionDenoise must not chain an output_bindings graph"
+                    );
+                }
+                _ => {}
+            }
         }
-        for graph in 0..3 {
+        for graph in 0..5 {
             for (requires_empty_queue, blocks_following) in
                 [(false, false), (false, true), (true, true)]
             {
@@ -253,7 +309,7 @@ fn rank_coordinator_matches_model_edges() {
             }
             let mut rejected = state.fork();
             assert!(
-                record_ready(&mut rejected.pending, 0, fence, (pending.graph + 1) % 3).is_err()
+                record_ready(&mut rejected.pending, 0, fence, (pending.graph + 1) % 5).is_err()
             );
             assert_eq!(rejected.projection(), before);
             edge(rejected, [6, 0, 0]);
@@ -293,6 +349,18 @@ fn rank_coordinator_matches_model_edges() {
             .iter()
             .any(|state| state[2] == 2 && state[4] == 1 && state[5] == 0 && state[10] == 2 && state[11] == 1),
         "model exploration must cover chained TerminalPrefill tail"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|state| state[2] == 2 && state[4] == 3 && state[5] == 0 && state[10] == 3 && state[11] == 1),
+        "model exploration must cover chained trailing-barrier DiffusionDenoise tail"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|state| state[2] == 1 && state[4] == 4 && state[5] == 1),
+        "model exploration must cover exclusive output_bindings DiffusionDenoise frame"
     );
     println!("RANK_COUNTS states={} edges={}", states.len(), edges.len());
     for (before, action, after) in edges {
@@ -449,6 +517,17 @@ fn rank_coordinator_matches_model_pending_window() {
     pending[0].completions[2] = Some(completion(1, 0));
     pop_completed_front(&mut pending).unwrap();
     assert!(can_submit_pending(&pending, false, &manifest));
+
+    // A committed frame whose graph declares output_bindings (graph 4) blocks following
+    // submissions even if the frame flag were false, because !descriptor.can_pipeline().
+    pending.clear();
+    let mut readback_frame = frame(3, 4, false);
+    readback_frame.committed = true;
+    pending.push_back(readback_frame);
+    assert!(
+        !can_submit_pending(&pending, false, &manifest),
+        "graph with output_bindings must not pipeline"
+    );
 }
 
 #[test]
@@ -626,8 +705,9 @@ fn diffusion_denoise_trailing_barrier_chains_only_behind_non_barrier_denoise() {
     manifest.graphs[1].kind = GraphKind::DiffusionDenoise;
     manifest.graphs[2].kind = GraphKind::DiffusionDecode;
     let mut prefill = manifest.graphs[1].clone();
-    prefill.name = "prefill".into();
+    prefill.name = "prefill_extra".into();
     prefill.kind = GraphKind::Prefill;
+    let prefill_index = manifest.graphs.len();
     manifest.graphs.push(prefill);
 
     // Non-barrier denoise pending: another non-barrier denoise AND trailing-barrier denoise may chain.
@@ -642,7 +722,7 @@ fn diffusion_denoise_trailing_barrier_chains_only_behind_non_barrier_denoise() {
     assert!(!can_submit_pending_step(&pending, 0, false, false, &manifest));
     assert!(!can_submit_pending_step(&pending, 2, false, false, &manifest));
     // Prefill trailing-barrier must not chain behind DiffusionDenoise.
-    assert!(!can_submit_pending_step(&pending, 3, false, true, &manifest));
+    assert!(!can_submit_pending_step(&pending, prefill_index, false, true, &manifest));
 
     // Trailing-barrier denoise pending blocks everything (including non-barrier denoise).
     pending[0].blocks_following = true;
@@ -652,7 +732,7 @@ fn diffusion_denoise_trailing_barrier_chains_only_behind_non_barrier_denoise() {
 
     // Non-barrier Prefill pending must not allow trailing-barrier DiffusionDenoise to chain.
     pending[0].blocks_following = false;
-    pending[0].graph = 3;
+    pending[0].graph = prefill_index;
     assert!(!can_submit_pending_step(&pending, 1, false, true, &manifest));
 
     // Empty queue allows Encode, Denoise, and Decode.

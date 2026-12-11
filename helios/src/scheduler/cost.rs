@@ -757,6 +757,9 @@ impl ActionCosts {
         let mut entries = Vec::with_capacity(graphs.len());
         let mut index = std::collections::HashMap::with_capacity(graphs.len());
         for graph in graphs {
+            if graph.kind.is_diffusion() {
+                continue;
+            }
             let key = Key {
                 drafts: graph.draft_tokens,
                 kind: graph.kind,
@@ -2538,5 +2541,43 @@ mod tests {
         assert!(a2.has_measured_scored_prefill);
         costs.set_measured(&scored, 0);
         assert!(!costs.prefill_discovery_availability().has_measured_scored_prefill);
+    }
+
+    #[test]
+    fn prepared_skips_multi_aspect_ratio_diffusion_graphs_on_omni_cores() {
+        let mut decode_landscape =
+            make_test_graph("decode_b1_1024x512", GraphKind::DiffusionDecode, 1, 2048);
+        decode_landscape.output_bindings = vec![crate::execution::OutputReadback {
+            buffer_name: "rgb_landscape".into(),
+            rank_zero_only: true,
+        }];
+        let mut decode_portrait =
+            make_test_graph("decode_b1_512x1024", GraphKind::DiffusionDecode, 1, 2048);
+        decode_portrait.output_bindings = vec![crate::execution::OutputReadback {
+            buffer_name: "rgb_portrait".into(),
+            rank_zero_only: true,
+        }];
+        let graphs = vec![
+            make_test_graph("decode_b1", GraphKind::Decode, 1, 1),
+            make_test_graph("prefill_256", GraphKind::Prefill, 1, 256),
+            make_test_graph("encode_b1", GraphKind::DiffusionEncode, 1, 128),
+            make_test_graph("denoise_b1_2048", GraphKind::DiffusionDenoise, 1, 2048),
+            decode_landscape,
+            decode_portrait,
+        ];
+        let costs = ActionCosts::prepared(&graphs, 256).unwrap();
+        assert_eq!(costs.len(), 2);
+        assert_eq!(costs.batches(GraphKind::Decode), &[1]);
+        assert_eq!(costs.batches(GraphKind::Prefill), &[1]);
+        assert!(costs.batches(GraphKind::DiffusionEncode).is_empty());
+        assert!(costs.batches(GraphKind::DiffusionDenoise).is_empty());
+        assert!(costs.batches(GraphKind::DiffusionDecode).is_empty());
+
+        // Duplicate text graph shapes are still rejected.
+        let duplicate_text = vec![
+            make_test_graph("decode_b1_a", GraphKind::Decode, 1, 1),
+            make_test_graph("decode_b1_b", GraphKind::Decode, 1, 1),
+        ];
+        assert!(ActionCosts::prepared(&duplicate_text, 256).is_err());
     }
 }

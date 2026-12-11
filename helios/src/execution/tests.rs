@@ -1527,10 +1527,10 @@ fn output_readback_manifest_validation_checks_generic_bindings_drain_and_overlap
     assert!(crate::model::contract::GraphOperation::try_from(GraphKind::DiffusionEncode).is_ok());
     assert!(crate::model::contract::GraphOperation::try_from(GraphKind::DiffusionDenoise).is_ok());
     assert!(crate::model::contract::GraphOperation::try_from(GraphKind::DiffusionDecode).is_ok());
-    assert_eq!(output_readback_bytes(1024, 2).unwrap(), 2048);
-    assert!(output_readback_bytes(0, 2).is_err());
-    assert!(output_readback_bytes(1024, 0).is_err());
-    assert!(output_readback_bytes(usize::MAX, 2).is_err());
+    assert_eq!(checked_output_readback_bytes(1024, 2), Some(2048));
+    assert_eq!(checked_output_readback_bytes(0, 2), None);
+    assert_eq!(checked_output_readback_bytes(1024, 0), None);
+    assert_eq!(checked_output_readback_bytes(usize::MAX, 2), None);
 
     let mut base = manifest();
     let payload_bytes = 2 * 64 * 64 * 3;
@@ -1685,4 +1685,14 @@ fn output_readback_manifest_validation_checks_generic_bindings_drain_and_overlap
     let mut changed_buf = base.clone();
     changed_buf.graphs[2].output_bindings[0].buffer_name = "out_other".into();
     assert_ne!(layout_base, parallel::wire::layout(&changed_buf));
+
+    // ThreadedExecutor rejects peer output readbacks (`rank_zero_only: false`) on multi-rank cores.
+    assert!(base.has_peer_output_readbacks());
+    let threaded_err = unsafe { threaded::ThreadedExecutor::new(base.clone(), vec![base.clone()]) }
+        .err()
+        .expect("ThreadedExecutor::new must reject rank_zero_only = false output bindings");
+    assert!(
+        threaded_err.to_string().contains("rank_zero_only"),
+        "unexpected error: {threaded_err}"
+    );
 }

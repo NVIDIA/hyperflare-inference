@@ -952,6 +952,13 @@ impl ThreadedExecutor {
                 "persistent workers are only supported on single-rank cores",
             ));
         }
+        if manifest.has_peer_output_readbacks()
+            || ranks.iter().any(ExecutionManifest::has_peer_output_readbacks)
+        {
+            return Err(invalid(
+                "multi-rank output_bindings require rank_zero_only = true",
+            ));
+        }
         for rank in &ranks {
             rank.validate()?;
             if !same_layout(&manifest, rank) {
@@ -1123,7 +1130,7 @@ impl ThreadedExecutor {
     pub fn outstanding(&self) -> usize {
         self.0.outstanding()
     }
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     pub fn can_submit(&self, grammar: bool) -> bool {
         self.0.can_submit(grammar)
@@ -1207,7 +1214,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     fn outstanding(&self) -> usize {
         self.pending.len()
     }
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn can_submit(&self, grammar: bool) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()

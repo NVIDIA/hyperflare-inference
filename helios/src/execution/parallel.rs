@@ -302,6 +302,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 "persistent workers are only supported on single-rank cores",
             ));
         }
+        if manifest.has_peer_output_readbacks() {
+            return Err(invalid(
+                "multi-rank output_bindings require rank_zero_only = true",
+            ));
+        }
         manifest.validate()?;
         wire::validate_completion_packet(&manifest)?;
         let expected = layout(&manifest);
@@ -1577,6 +1582,14 @@ pub unsafe fn serve_rank_with_sleep(
             )),
         };
     }
+    if manifest.has_peer_output_readbacks() {
+        return Shutdown {
+            drained: true,
+            error: Some(invalid(
+                "multi-rank output_bindings require rank_zero_only = true",
+            )),
+        };
+    }
     if let Err(error) = manifest.validate().and_then(|_| wire::validate_completion_packet(&manifest)) {
         return Shutdown { drained: true, error: Some(error) };
     }
@@ -1584,7 +1597,7 @@ pub unsafe fn serve_rank_with_sleep(
         manifest.offload.as_ref().and_then(|b| b.copy_gate()),
         manifest.peer_copy_graphs.clone(),
     );
-    let mut executor = match unsafe { GraphExecutor::new_unstarted_peer(manifest) } {
+    let executor = match unsafe { GraphExecutor::new_unstarted_peer(manifest) } {
         Ok(executor) => executor,
         Err(error) => {
             return Shutdown {
@@ -1593,7 +1606,6 @@ pub unsafe fn serve_rank_with_sleep(
             };
         }
     };
-    executor.copy_logprobs = false;
     serve_rank_with_controller(socket, rank, world, leases, executor, sleep_controller)
 }
 

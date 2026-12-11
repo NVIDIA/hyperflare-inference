@@ -727,8 +727,7 @@ impl PreparedContract {
     }
 
     pub fn has_diffusion(&self) -> bool {
-        self.iteration_bounds.is_some()
-            || self.graphs.iter().any(|graph| graph.kind.is_diffusion())
+        self.graphs.iter().any(|graph| graph.kind.is_diffusion())
     }
 
     pub fn is_diffusion(&self) -> bool {
@@ -787,11 +786,13 @@ impl PreparedContract {
         let has_text = self.has_text();
         let has_diffusion = self.has_diffusion();
         let diffusion_only = has_diffusion && !has_text;
-        if let Some(bounds) = &self.iteration_bounds {
+        if has_diffusion {
+            let Some(bounds) = &self.iteration_bounds else {
+                return Err("diffusion model contract requires iteration_bounds".into());
+            };
             bounds.validate()?;
-        }
-        if has_diffusion && self.iteration_bounds.is_none() {
-            return Err("diffusion model contract requires iteration_bounds".into());
+        } else if self.iteration_bounds.is_some() {
+            return Err("iteration_bounds requires at least one diffusion graph".into());
         }
         if ((!diffusion_only) && (self.vocabulary == 0 || self.cache.page_tokens == 0))
             || self.input_vocabulary == 0
@@ -2963,5 +2964,25 @@ mod tests {
             .inputs
             .push(guidance_binding);
         assert!(on_vision.validate(&vision_manifest).is_err());
+    }
+
+    #[test]
+    fn text_contract_rejects_stray_iteration_bounds() {
+        let config = crate::model::tests::config();
+        let manifest = crate::model::testing::manifest(&config);
+        let mut config = config;
+        config.contract.iteration_bounds = Some(IterationBounds {
+            default_steps: 20,
+            min_steps: 1,
+            max_steps: 50,
+        });
+        assert!(!config.contract.has_diffusion());
+        assert!(!config.contract.is_diffusion_only());
+        assert!(!config.contract.is_omni());
+        let err = config.contract.validate(&manifest).unwrap_err();
+        assert!(
+            err.to_string().contains("iteration_bounds"),
+            "unexpected error: {err}"
+        );
     }
 }

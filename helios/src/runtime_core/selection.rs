@@ -346,7 +346,7 @@ impl LoadOptions {
                     | GraphKind::DiffusionDecode => {
                         (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity)
                             && graph.token_capacity > 0
-                            && graph.speculation_enabled.is_none()
+                            && graph.speculation_enabled != Some(true)
                     }
                     _ => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && graph.token_capacity == 1,
                 };
@@ -355,6 +355,16 @@ impl LoadOptions {
                     !binding.buffer_name.is_empty()
                         && output_names.insert(binding.buffer_name.as_str())
                 }) && (kind != GraphKind::DiffusionDecode || !graph.output_bindings.is_empty());
+                if multi_rank
+                    && graph
+                        .output_bindings
+                        .iter()
+                        .any(|binding| !binding.rank_zero_only)
+                {
+                    return Err(invalid(
+                        "multi-rank output_bindings require rank_zero_only = true",
+                    ));
+                }
                 let output_key: Vec<(String, bool)> = graph
                     .output_bindings
                     .iter()
@@ -2787,6 +2797,46 @@ mod tests {
             .rank_zero_only = false;
         let mut cfg = serde_json::json!({ "page_tokens": 0 });
         assert!(LoadOptions::default().select(&mut mismatched_rank_zero, &mut cfg).is_err());
+
+        // Multi-rank selection rejects rank_zero_only = false output bindings even when ranks agree,
+        // while single-rank selection accepts both rank_zero_only values.
+        let mut peer_readback = [make_diffusion_core(), make_diffusion_core()];
+        for rank in &mut peer_readback {
+            rank.execution.as_mut().unwrap().graphs[2].output_bindings[0].rank_zero_only = false;
+        }
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        let err = LoadOptions::default()
+            .select(&mut peer_readback, &mut cfg)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("rank_zero_only"),
+            "unexpected error: {err}"
+        );
+        let mut single_rank_peer_flag = make_diffusion_core();
+        single_rank_peer_flag.execution.as_mut().unwrap().graphs[2].output_bindings[0]
+            .rank_zero_only = false;
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        assert_eq!(
+            LoadOptions::default()
+                .select(&mut [single_rank_peer_flag], &mut cfg)
+                .unwrap(),
+            4
+        );
+
+        // Diffusion graphs accept speculation_enabled = Some(false) and reject Some(true).
+        let mut explicit_false = make_diffusion_core();
+        explicit_false.execution.as_mut().unwrap().graphs[0].speculation_enabled = Some(false);
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        assert_eq!(
+            LoadOptions::default()
+                .select(&mut [explicit_false], &mut cfg)
+                .unwrap(),
+            4
+        );
+        let mut explicit_true = make_diffusion_core();
+        explicit_true.execution.as_mut().unwrap().graphs[0].speculation_enabled = Some(true);
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        assert!(LoadOptions::default().select(&mut [explicit_true], &mut cfg).is_err());
 
         // Reject mixing diffusion graphs with an incomplete text graph set (missing init/restore/snapshot/prefill).
         let mut mixed = make_diffusion_core();

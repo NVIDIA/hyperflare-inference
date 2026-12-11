@@ -259,10 +259,13 @@ inputs, with `shape[0] == batch_capacity` and `nbytes` divisible by
 `batch_capacity`. Participating ranks copy the buffer to a preallocated pinned
 host staging buffer after `frame.produced` and return each copy in
 `FrameCompletion.outputs` (`Vec<BufferReadback>`); non-zero ranks skip copies
-marked `rank_zero_only = true`. Because bulk readback buffers are
-single-buffered on device, any graph with non-empty `output_bindings` drains
-in-flight frames before launch and blocks subsequent frames until its transfer
-completes.
+marked `rank_zero_only = true`. Multi-rank deployments (`world_size > 1`)
+currently require `rank_zero_only = true` on every `OutputReadback` and reject
+`rank_zero_only = false` at load and executor startup; cross-rank output
+gathering and agreement for `rank_zero_only = false` is designed, not
+implemented. Because bulk readback buffers are single-buffered on device, any
+graph with non-empty `output_bindings` drains in-flight frames before launch
+and blocks subsequent frames until its transfer completes.
 
 `request_slots` equals `max_active.next_power_of_two()`; runtime admission may
 use a smaller `SchedulerLimits.max_active` while transport buffers retain their
