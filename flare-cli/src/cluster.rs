@@ -19,7 +19,7 @@ pub struct Routing {
 }
 
 use flare_helios::{
-    execution::{CollectiveHealth, RankStream},
+    execution::{CollectiveHandle, RankStream},
     runtime_core::{ClusterRank, NativeModel},
     startup::StartupProgress,
 };
@@ -54,12 +54,12 @@ pub struct Joined<S> {
     pub records: Option<flare_helios::offload::shard::Service>,
 }
 
-/// The check every completed frame passes: a failed transport poisons the rank.
-pub fn health(transport: &Arc<RoceTransport>) -> CollectiveHealth {
+/// The collective transport handle bound to each rank's manifest for poll-time health checks and
+/// coordinated between-frame sequence rollover.
+pub fn collectives(transport: &Arc<RoceTransport>) -> CollectiveHandle {
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
     {
-        let transport = transport.clone();
-        CollectiveHealth(Arc::new(move || transport.health()))
+        CollectiveHandle::new(transport.clone())
     }
     #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
     {
@@ -176,6 +176,14 @@ impl flare_helios::runtime_core::CacheAgreement for Membership {
         match self {
             Membership::Zero(peers) => rendezvous::agree_device_pools(peers, local),
             Membership::Peer(stream) => rendezvous::propose_device_pools(stream, local),
+        }
+    }
+
+    fn device_pages(&mut self, local_device: u64) -> flare_helios::Result<u64> {
+        use flare_helios::execution::rendezvous;
+        match self {
+            Membership::Zero(peers) => rendezvous::agree_device_pages(peers, local_device),
+            Membership::Peer(stream) => rendezvous::propose_device_pages(stream, local_device),
         }
     }
 

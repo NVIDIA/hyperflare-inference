@@ -350,6 +350,15 @@ impl Bootstrap {
                     error,
                 ))
             })?,
+            device_pages: match object.get("device_pages").filter(|v| !v.is_null()) {
+                None => None,
+                Some(_) => Some(u32::try_from(integer("device_pages", None)?).map_err(|error| {
+                    crate::ExecutionError::Manifest(crate::Failure::caused_by(
+                        "device KV page capacity overflow",
+                        error,
+                    ))
+                })?),
+            },
         };
         model
             .contract

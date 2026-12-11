@@ -18,7 +18,7 @@ use flare_helios::{
         KvCompression, PoolOptions, PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age,
         parse_pool_address, parse_size,
     },
-    runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
+    runtime_core::{KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
 };
 
 /// The serving option that routes every peer over subnets every rank holds.
@@ -1125,6 +1125,11 @@ pub struct ServingOptions {
     )]
     pub kv_cache_limit: KvCacheLimit,
 
+    /// Online KV cache extension beyond device VRAM via host-backed CUDA VMM: off, auto, ram,
+    /// or a target total token capacity (512k, 2M).
+    #[arg(long, value_name = "MODE", help_heading = "Serving options")]
+    pub kv_cache_extend: Option<KvCacheExtend>,
+
     /// Per-GPU serving memory: occupied size (30G), free reserve (-30G), or total fraction (0.8).
     /// Omitted: memory.reserve from configuration, then the core serving reserve.
     #[arg(
@@ -1377,6 +1382,9 @@ impl ServingOptions {
         if self.kv_cache_limit != KvCacheLimit::Memory {
             options.extend(["--kv-cache-limit".into(), self.kv_cache_limit.to_string()]);
         }
+        if let Some(extend) = self.kv_cache_extend {
+            options.extend(["--kv-cache-extend".into(), extend.to_string()]);
+        }
         if let Some(limit) = self.memory_limit {
             options.push(format!("--memory-limit={limit}"));
         }
@@ -1501,6 +1509,7 @@ impl ServingOptions {
     pub fn load_options(&self, cluster_rank: Option<usize>) -> LoadOptions {
         LoadOptions {
             kv_cache_limit: self.kv_cache_limit,
+            kv_cache_extend: self.kv_cache_extend.unwrap_or_default(),
             memory_limit: self.memory_limit,
             pool_vram_limit: self.pool_vram,
             pool_ram_limit: self.pool_ram,

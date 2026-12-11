@@ -25,9 +25,13 @@ The native catalog covers solo and optional packed multi-request `PREFILL` and
 `TERMINAL_PREFILL` ([packed-prefill-design.md](packed-prefill-design.md)),
 `SCORED_PREFILL`, `DECODE`, complete `SPECULATIVE` (proposals, optional GPU
 confidence/prefix allocation, verification, and commit as one quantum),
-`MIXED`, `VISION`, `RESUME`, `INIT`, `RESTORE`, and `SNAPSHOT`. Ignition
-captures mixed graphs only with `--mixed-prefill` for recipes declaring mixed
-capture.
+`MIXED`, `VISION`, `RESUME`, `INIT`, `RESTORE`, and `SNAPSHOT`. The execution
+manifest and contract schema also define `DIFFUSION_ENCODE`,
+`DIFFUSION_DENOISE`, and `DIFFUSION_DECODE`; unified diffusion scheduling and
+cost modeling in `RequestScheduler` are designed, not implemented
+([helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)).
+Ignition captures mixed graphs only with `--mixed-prefill` for recipes declaring
+mixed capture.
 
 ## Speculative graph coverage
 
@@ -414,9 +418,15 @@ already-armed checkpoint capture, completion input, probe, or stale cost barrier
 is active. Armed checkpoint captures record their arming fence so completing an
 earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
 chunk (while still releasing unconsumed captures whose fence has completed).
-`SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, state ops, unknown/stale costs,
-grammar, copy-only proposals, host-fed pending tokens/committed cursors,
-history inputs, and phase transitions drain the window before replay. Note that
+`SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, `DIFFUSION_ENCODE`,
+`DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state
+ops, unknown/stale costs, grammar, copy-only proposals, host-fed pending
+tokens/committed cursors, history inputs, and phase transitions drain the
+window before replay (and graphs declaring `output_bindings` also set a
+trailing barrier so single-buffered readback storage cannot be overwritten
+before host copy completion; `DIFFUSION_DENOISE` without `output_bindings`
+pipelines and may chain a trailing barrier behind non-barrier
+`DIFFUSION_DENOISE` in the transport layer). Note that
 multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`)
 conservatively collapses both flags to an empty-queue drain; tail chaining
 applies to single-rank `GraphExecutor` and same-process `ThreadedExecutor`. Checkpoint cuts budget
@@ -474,6 +484,42 @@ request seed and pre-preemption generated count. Requests exceeding the whole
 pool end at that length. Image and conditioned requests retain reconstructible
 sources and re-plan image work from the restored endpoint
 ([multimodal identity](gpu-prefix-cache.md#multimodal-identity)).
+
+### Online KV tiering at admission
+
+When host-backed CUDA VMM extends the KV pool beyond device VRAM
+(`device_pages < pages`, configured via `RequestScheduler::set_device_pages`),
+physical `PageId` slots `[0, device_pages)` reside in device VRAM on every rank
+and `[device_pages, pages)` reside in host-backed CUDA VMM on at least one rank.
+Active requests allocate lowest page IDs first (`BTreeSet::pop_first`), filling
+device VRAM before overflowing into host VMM.
+
+Inter-tier migration runs only on an idle scheduler (`active_request_count() == 0`,
+no pending submissions, `executor.outstanding() == 0`) inside planned admission
+after `can_admit_planned` succeeds, so synchronous plane copies never stall
+concurrent decoders or mutate VRAM for rejected requests:
+
+- **Subtree-aware coalesced demotion:** `begin_device_demotion_batch_excluding`
+  ranks all idle, unpinned, GPU-quiescent checkpoints holding device pages in a
+  single bottom-up pass that propagates descendant reuse protection and access
+  recency upward (within each protection tier, access recency precedes
+  `child_count > 0` and `RetentionRole`, so every child demotes before its own
+  ancestor while hot session leaves are not demoted ahead of dead sessions'
+  interior checkpoints) while excluding the incoming prefix hit's ancestor chain.
+  The full admission demotion demand coalesces across cold checkpoints into one
+  synchronized plane-copy batch (chunked internally by
+  `GraphExecutor::migrate_kv_pages`) targeting unaliased host VMM pages.
+- **Selective promotion on hit:** decode-bound prefix hits
+  (`!spec.prompt_logprobs` and `spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS`,
+  where `MIN_PROMOTE_DECODE_TOKENS = 8`) promote unpinned host VMM prefix pages
+  back into device VRAM while reserving VRAM for the request's private tail
+  pages, then refresh `AdmissionPlan` in place before commit. Short replies
+  (`max_new_tokens < 8`) and `prompt_logprobs` requests attend directly to host
+  VMM pages without bulk promotion.
+- **Formal lifecycle verification:** `verification/helios-lifecycle/KvMigration.tla`
+  and `helios/src/scheduler/kv_migration_lifecycle_tests.rs` check page
+  ownership, pin/quiescence gating, snapshot-alias disjointness, and rollback
+  conservation across demotion, promotion, and abort paths.
 
 ## Policy preferences
 

@@ -24,7 +24,7 @@ _SECTIONS = {
     "server": {"host": str, "port": int, "api_key": str, "advertise": bool, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float)},
     "defaults": {"model": str, "max_concurrency": int},
-    "memory": {"reserve": str, "pool_vram": str, "pool_ram": str},
+    "memory": {"reserve": str, "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
     "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str},
     "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
                      "compression": str},
@@ -44,6 +44,7 @@ _BUILT_IN = {
     "memory.reserve": "0",
     "memory.pool_vram": "",
     "memory.pool_ram": "",
+    "memory.kv_cache_extend": "",
     "preparation.compile_workers": 0,
     "preparation.autotune_effort": "default",
     "preparation.checkpoint_token_file": "~/.config/flare/agent.token",
@@ -97,6 +98,33 @@ def _validate_pool_memory_limit(text: str, what: str) -> None:
         raise UsageError(message)
 
 
+def _validate_kv_cache_extend(text: str, what: str) -> None:
+    """Validate `[memory] kv_cache_extend` matching `KvCacheExtend`."""
+    value = text.strip()
+    if not value:
+        return
+    lower = value.lower()
+    if lower in ("off", "auto", "ram"):
+        return
+    message = (
+        f"{what} {text!r} must be off, auto, ram, or a positive token count (512k, 2M)"
+    )
+    suffix = value[-1]
+    if suffix in ("k", "K"):
+        digits, mult = value[:-1], 1_000
+    elif suffix in ("m", "M"):
+        digits, mult = value[:-1], 1_000_000
+    elif suffix.isascii() and suffix.isdigit():
+        digits, mult = value, 1
+    else:
+        raise UsageError(message)
+    if not digits or not all(ch.isascii() and ch.isdigit() for ch in digits):
+        raise UsageError(message)
+    count = int(digits) * mult
+    if count <= 0 or count >= (1 << 64):
+        raise UsageError(message)
+
+
 @dataclass(frozen=True)
 class Setting:
     value: object
@@ -138,6 +166,9 @@ class Configuration:
             value = configuration.get(key).value
             if value.strip():
                 _validate_pool_memory_limit(value, key.replace(".", " "))
+        kv_extend = configuration.get("memory.kv_cache_extend").value
+        if kv_extend.strip():
+            _validate_kv_cache_extend(kv_extend, "memory kv_cache_extend")
         for key in ("prefix_cache.memory", "prefix_cache.disk_limit"):
             if configuration.get(key).value:
                 parse_size(configuration.get(key).value, key.replace(".", " "))

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify native Rust RoCE proxy ABI-14 contract and Ignition RoCE runtime wiring."""
+"""Verify native Rust RoCE proxy ABI-15 contract and Ignition RoCE runtime wiring."""
 
 from __future__ import annotations
 
@@ -25,9 +25,9 @@ def test_native_rust_roce_proxy_abi_and_layout_match_ignition_roce():
     import flare_heliopause
     from ignition.components.roce._proxy import ABI_VERSION, Layout, load
 
-    assert int(flare_heliopause.roce_abi_version()) == ABI_VERSION == 14
+    assert int(flare_heliopause.roce_abi_version()) == ABI_VERSION == 15
     assert int(flare_heliopause.roce_blob_bytes()) == 1176
-    assert load().roce_abi_version() == 14
+    assert load().roce_abi_version() == 15
     assert load().roce_blob_bytes() == 1176
 
     for world, slot_bytes, pipe_bytes, varlen_bytes in (
@@ -46,7 +46,7 @@ def test_native_rust_roce_proxy_abi_and_layout_match_ignition_roce():
         assert layout.total_bytes == raw[4]
         assert layout.flag_stride == raw[5] == 128
         assert layout.slots == raw[6] == 2
-        assert layout.pipe_send_off == raw[7]
+        assert layout.pipe_send_off == raw[7] == layout.ctrl_off + 8192
         assert layout.pipe_recv_off == raw[8]
         assert layout.pipe_flag_off == raw[9]
         assert layout.shard_cap == raw[10]

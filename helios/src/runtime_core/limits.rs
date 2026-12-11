@@ -48,6 +48,82 @@ impl fmt::Display for KvCacheLimit {
     }
 }
 
+/// Online KV cache extension beyond device VRAM via host-backed CUDA VMM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvCacheExtend {
+    /// Keep all online KV pages in device memory (VRAM).
+    #[default]
+    Off,
+    /// Automatically extend online KV into host-backed CUDA VMM RAM on discrete GPUs
+    /// that support it, leaving integrated and unsupported devices single-tier VRAM.
+    /// On cores with `Capacity::DEVICE_POOL`, reserves a device L0 working floor
+    /// before sizing device pools when host-backed extension is eligible, and backs
+    /// additional KV pages in free host RAM.
+    Auto,
+    /// Explicitly extend online KV into available host-backed CUDA VMM RAM; fails
+    /// startup when host-backed VMM is unavailable or on integrated devices.
+    Ram,
+    /// Target total online KV token capacity across device L0 and host L1
+    /// (for example `512k`, `2M`, `4M`). Fails startup if the prepared virtual
+    /// extent, `--kv-cache-limit`, or available host RAM cannot satisfy the target.
+    Tokens(NonZeroU64),
+}
+
+impl FromStr for KvCacheExtend {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let trimmed = value.trim();
+        let invalid = || {
+            "KV cache extend must be off, auto, ram, or a positive token count (512k, 2M)"
+                .to_owned()
+        };
+        match trimmed.to_ascii_lowercase().as_str() {
+            "off" => return Ok(Self::Off),
+            "auto" => return Ok(Self::Auto),
+            "ram" => return Ok(Self::Ram),
+            "" => return Err(invalid()),
+            _ => {}
+        }
+        let (digits, multiplier) = match trimmed.as_bytes().last().copied() {
+            Some(b'k' | b'K') => (&trimmed[..trimmed.len() - 1], 1_000u64),
+            Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 1_000_000u64),
+            Some(b'0'..=b'9') => (trimmed, 1u64),
+            _ => return Err(invalid()),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let count = digits
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(multiplier))
+            .and_then(NonZeroU64::new)
+            .ok_or_else(invalid)?;
+        Ok(Self::Tokens(count))
+    }
+}
+
+impl fmt::Display for KvCacheExtend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::Auto => f.write_str("auto"),
+            Self::Ram => f.write_str("ram"),
+            Self::Tokens(tokens) => {
+                let n = tokens.get();
+                if n.is_multiple_of(1_000_000) {
+                    write!(f, "{}M", n / 1_000_000)
+                } else if n.is_multiple_of(1_000) {
+                    write!(f, "{}k", n / 1_000)
+                } else {
+                    write!(f, "{n}")
+                }
+            }
+        }
+    }
+}
+
 /// A per-device serving budget, or the memory to leave available at startup.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MemoryLimit {
@@ -265,5 +341,26 @@ mod tests {
         assert_eq!(PoolMemoryLimit(MemoryLimit::Fraction(0.25)).cap_bytes(100, 200), 50);
         assert!("-0.5".parse::<PoolMemoryLimit>().is_err());
         assert!("1.1".parse::<PoolMemoryLimit>().is_err());
+    }
+
+    #[test]
+    fn kv_cache_extend_parses_and_round_trips() {
+        for (text, expected) in [
+            ("off", KvCacheExtend::Off),
+            ("OFF", KvCacheExtend::Off),
+            ("auto", KvCacheExtend::Auto),
+            ("ram", KvCacheExtend::Ram),
+            ("512k", KvCacheExtend::Tokens(NonZeroU64::new(512_000).unwrap())),
+            ("2M", KvCacheExtend::Tokens(NonZeroU64::new(2_000_000).unwrap())),
+            ("250000", KvCacheExtend::Tokens(NonZeroU64::new(250_000).unwrap())),
+            ("131072", KvCacheExtend::Tokens(NonZeroU64::new(131_072).unwrap())),
+        ] {
+            let parsed: KvCacheExtend = text.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string().parse::<KvCacheExtend>().unwrap(), parsed);
+        }
+        for invalid in ["", "0", "0k", "0M", "-1M", "1.5M", "2G", "disk", "k", "M", "99999999999999999999M"] {
+            assert!(invalid.parse::<KvCacheExtend>().is_err(), "{invalid}");
+        }
     }
 }

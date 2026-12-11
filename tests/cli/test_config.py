@@ -269,6 +269,18 @@ def test_pool_memory_limits_require_string_values(tmp_path, key, literal):
         load(tmp_path, f"[memory]\n{key} = {literal}\n")
 
 
+@pytest.mark.parametrize("value", ["", "  ", "off", "OFF", "auto", "ram", "512k", "2M", "250000"])
+def test_kv_cache_extend_accepts_valid_values(tmp_path, value):
+    config = load(tmp_path, f'[memory]\nkv_cache_extend = "{value}"\n')
+    assert config.get("memory.kv_cache_extend") == Setting(value, "[memory]")
+
+
+@pytest.mark.parametrize("value", ["0", "0M", "-1M", "1.5M", "2G", "disk", "k", "M", "99999999999999999999M"])
+def test_kv_cache_extend_rejects_invalid_values(tmp_path, value):
+    with pytest.raises(UsageError, match="memory kv_cache_extend"):
+        load(tmp_path, f'[memory]\nkv_cache_extend = "{value}"\n')
+
+
 def _parse_rust_configuration_schema(rust_source: str) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     """Extract section fields and serde aliases declared by `flare::configuration::Configuration`."""
     import re
@@ -333,6 +345,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("memory", "reserve"): '"4G"',
         ("memory", "pool_vram"): '"12G"',
         ("memory", "pool_ram"): '"-16G"',
+        ("memory", "kv_cache_extend"): '"auto"',
         ("prefix_cache", "memory"): '"2G"',
         ("prefix_cache", "disk_limit"): '"10G"',
         ("prefix_cache", "drain_on_shutdown"): '"30s"',
@@ -360,6 +373,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     loaded = load(tmp_path, "\n".join(lines))
     assert loaded.get("memory.pool_vram") == Setting("12G", "[memory]")
     assert loaded.get("memory.pool_ram") == Setting("-16G", "[memory]")
+    assert loaded.get("memory.kv_cache_extend") == Setting("auto", "[memory]")
 
     for section, section_aliases in rust_aliases.items():
         for alias in section_aliases:

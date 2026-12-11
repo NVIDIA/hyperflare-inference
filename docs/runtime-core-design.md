@@ -83,9 +83,11 @@ CPU and GPU.
 
 A CUPTI subscriber tracks driver allocations and clears records on context
 destruction. Persistent external device allocations outside the arena are
-grouped into complete VMM pages in granularity-aligned reservations, checked
-for serving-context ownership, and stored only across live byte spans (page
-gaps are zero). On Linux integrated GPUs, preparation reserves the low address
+grouped into complete VMM pages in granularity-aligned reservations (keeping
+external spans wholly inside `request.inactive`, such as primed library scratch
+pools, isolated across adjacent granule boundaries from neighbouring spans),
+checked for serving-context ownership, and stored only across live byte spans
+(page gaps are zero). On Linux integrated GPUs, preparation reserves the low address
 window up to `CoreStorage.EXTERNAL_FLOOR` (256 GiB default; 36 GiB on
 integrated GA10B / SM 8.7 with a 48 GiB device base and 48 GiB reservation,
 leaving `[36 GiB, 40 GiB)` for external allocations and `[40 GiB, 48 GiB)` for
@@ -513,6 +515,42 @@ rows, saving `(floor(row_bytes / alignment) - 1) * alignment` physical bytes
 per rank. Remaining budget backs KV pages within virtual limits, requiring at
 least 8,192 cached tokens per active request.
 
+**Two-tier online KV cache (`--kv-cache-extend`).** On discrete GPUs whose
+CUDA driver supports host-backed VMM (preferring
+`CU_MEM_LOCATION_TYPE_HOST_NUMA` when `CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM == 1`,
+falling back to `CU_MEM_LOCATION_TYPE_HOST` where supported), a single
+`KV_PAGES` virtual reservation may be backed by device VRAM for page IDs
+`[0..device_pages)` and host VMM for page IDs `[device_pages..total_pages)`.
+When host VMM and free host RAM are available, `allocate_caches` protects a
+device VRAM L0 KV floor before sizing `Capacity::DEVICE_POOL` (clamped to half
+the surplus above `DEVICE_POOL`'s `Sizing.minimum` so pooled GPUs retain expert
+capacity; integrated or unsupported GPUs skip L0 reservation completely).
+`auto` and `ram` respect `--kv-cache-limit` ceilings and coordinate host RAM
+with unpinned `AsyncTransfer` pools; explicit token targets fail early if they
+exceed `--kv-cache-limit` or virtual capacity. Host-tier sizing accounts for
+peer-reader GPU page tables and VMM mapping metadata (`1/256` per local mapping)
+and capture-growth overhead, and `compact_cache_layouts` reserves the tier-split handle delta
+within Linux's 524,288 `RS_UNIQUE_HANDLE_RANGE` limit before mapping. Because
+the scheduler pops lowest free page IDs first, active requests fill device VRAM
+before spilling into host RAM, and parked `STATE_ROWS` snapshots alias onto the
+highest host page IDs. Across multi-host clusters,
+`CacheAgreement::device_pages` negotiates the cluster-wide minimum device page
+boundary (`cluster_device_pages`) for rank zero's scheduler while each host
+maps its own local VRAM/host split within its budget. During admission of a
+validated, feasible plan when the scheduler and executor are idle
+(`active_request_count() == 0` and `outstanding() == 0`), the runtime performs
+demand-driven checkpoint page migration across local, threaded, and
+socket-coordinated ranks without stalling concurrent decoders or mutating VRAM
+on failed admissions: unrelated idle checkpoints demote device pages to host
+RAM (propagating descendant recency and reuse protection upward so shared
+system-prompt roots demote last), and decode-bound prefix hits
+(`!prompt_logprobs && max_new_tokens >= 8`) promote host pages back into device
+VRAM and refresh the admission plan in place while reserving device pages for
+new prompt tail and Selene inbound pages. Single-GPU SM103/SM120 and
+single-host TP2 SM120 two-tier VMM and migration are live-qualified; cross-host
+multi-node migration and `device_pages` agreement are verified by CPU
+loopback-socket tests only.
+
 **Driver handle compaction (`RS_UNIQUE_HANDLE_RANGE`).** Linux UVM duplicates
 external mappings into a shared NVIDIA RM client limited to 524,288 automatic
 handles (`RS_UNIQUE_HANDLE_RANGE` in drivers 580.105.08 and 615.71.10);
@@ -557,21 +595,33 @@ counts unowned virtual slots. Loading separates `Allocate model memory`
 record at a time, drops CUDA graph templates after instantiation/upload, maps
 cubins from file spans, and frees index metadata after startup.
 
-Each graph's declared `min_compute_sms`, `max_cluster_size`, and per-node
-`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` bounds are validated against the active
-Green Context partition's SM count when partitioned and against the physical
-device's SM count otherwise (failing before memory allocation if bounds exceed
-physical SMs). Each cooperative kernel node (`CU_LAUNCH_ATTRIBUTE_COOPERATIVE`)
-carries an optional `CooperativeGridPolicy` (`UNSPECIFIED`,
-`CLAMP_LARGEST_AXIS`, or `FIXED`): `FIXED` kernels (such as Inductor
-cooperative reductions via `ignition.runtime_patches.static_triton`, which bake
-`RSPLIT` as a compile-time constant and record occupancy-derived
-`min_compute_sms`) fail loading whenever resident CTA capacity
-(`blocks_per_sm * available_sms`) is smaller than the captured grid or on
-`CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`; `CLAMP_LARGEST_AXIS` and
-`UNSPECIFIED` kernels query max active blocks per SM, reduce the single largest
-grid dimension (X, Y, or Z) to fit `blocks_per_sm * available_sms`, and retry
-once (failing load if single-dimension reduction cannot fit).
+Before reserving virtual addresses for a green partition, the loader resolves
+`min_compute_sms` and `max_cluster_size` across non-worker graphs. For graphs
+with a zero `max_cluster_size` (including legacy cores), it scans recorded
+regular cluster dimensions (attribute 4). SM bounds apply to the compute
+partition, or to the physical device for unpartitioned loads. Structured splits
+must also satisfy the required co-scheduled alignment.
+
+On a count-based compute partition, a regular cluster wider than the reported
+alignment requires both sufficient potential width (`cuOccupancyMaxPotentialClusterSize`)
+and positive active residency (`cuOccupancyMaxActiveClusters`). Cooperative
+clustered nodes require residency for the entire final grid even within the
+alignment. Queries use the loaded function and compute stream; only invalid
+context (201) or invalid handle (400) permits one null-stream retry with the
+compute context still current. Missing or failed required queries reject the
+load. If setting a kernel-node attribute or instantiating a partitioned graph returns
+`CUDA_ERROR_INVALID_CLUSTER_SIZE` (912), the diagnostic includes the graph and
+partition geometry. This status does not trigger an occupancy retry.
+
+Cooperative grid capacity in CTAs is `blocks_per_sm * available_sms`. For a
+clustered cooperative node on a count-based compute partition, capacity is the
+lesser of that bound and `active_clusters * regular_cluster_size`. `FIXED`
+preserves the captured grid (for example, a reduction with a compiled-in
+`RSPLIT`) and rejects insufficient capacity or `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`.
+`CLAMP_LARGEST_AXIS` and legacy `UNSPECIFIED` reduce only the largest axis. On
+the count-based clustered path, the reduced extent rounds down to a positive
+multiple of the effective preferred cluster dimension on that axis, or the
+regular dimension without a preference. If no such grid fits, loading fails.
 
 Clean core file pages are released before CUDA context creation and after
 payload load (preventing file cache from shrinking reported free DRAM on
