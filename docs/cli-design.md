@@ -167,6 +167,12 @@ flag set (including `--roce-switch-only`); `flare run --help` works before or
 after `CORE` without opening the core or initializing CUDA (exit 0 help, 2
 usage). For containers, see [serving container](packaging-and-release.md#serving-container).
 
+- **Prompt priority.** `flare run` and `flare orbit run` accept two rank-zero
+  flags. `--scheduler-bulk-threshold` (positive signed 32-bit integer, default
+  `100`) sets the first bulk request priority. `--scheduler-max-interactive-burst N`
+  (positive unsigned 32-bit integer, default `8`) reserves every `N + 1`
+  admissions and text steps for
+  [aged prompts](scheduling-runtime-design.md#prompt-priority-and-aging).
 - **Deployment pinning (`--deployment ID`).** `flare run`, `flare orbit run`,
   and `flare orbit push` accept `--deployment ID` to select one authenticated
   deployment directly by signed `deployment_id` from a payload-format core

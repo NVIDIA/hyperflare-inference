@@ -110,6 +110,18 @@ and Messages reject `prompt_logprobs`.
 
 ## Transport and admission
 
+Text generation requests accept an optional top-level `priority` (signed 32-bit
+integer, default `0`), distinct from OpenAI `service_tier` (which remains
+rejected for values other than `auto` and `default`). Lower values go first at
+admission and during prompt processing. Use `"priority": 100` for background
+work with the default bulk threshold. Null, fractional, out-of-range and
+nonnumeric values return HTTP 400. `/v1/messages/count_tokens` validates and
+ignores `priority`; image endpoints do not accept `priority`. Equal priorities
+keep queue order when priority scheduling is active. With all priorities zero,
+admission and graph selection use the ordinary policy. Priority does not bypass
+ingress limits, interrupt submitted work, or reorder decoding or terminal
+cleanup. See [prompt priority and aging](scheduling-runtime-design.md#prompt-priority-and-aging).
+
 Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
 `GET /v1/responses`. Non-WebSocket `GET /v1/responses` returns HTTP 400
 `invalid_request_error`; background execution, `conversation`, and hosted tools

@@ -385,6 +385,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(value) = args.scheduler_terminal_value {
         config["scheduler_terminal_value"] = value.into();
     }
+    if let Some(threshold) = args.priority.scheduler_bulk_threshold {
+        config["scheduler_bulk_threshold"] = threshold.into();
+    }
+    if let Some(burst) = args.priority.scheduler_max_interactive_burst {
+        config["scheduler_max_interactive_burst"] = burst.into();
+    }
     if let Some(price) = args.scheduler_terminal_age_price {
         config["scheduler_terminal_age_price"] = price.into();
     }

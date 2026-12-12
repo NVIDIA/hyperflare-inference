@@ -8,7 +8,7 @@ admission, commit, completion, and request resources; its submodules in
 
 | Module | Responsibility |
 |---|---|
-| `policy.rs`, `utility.rs`, `service.rs` | Candidate selection, padding dominance, `ServicePrice`/`LaneValue`/`ValueRate`, exact cohort solvers, rate normalizers, and delivery references |
+| `policy.rs`, `priority.rs`, `utility.rs`, `service.rs` | Candidate selection, request priority/aging gating, padding dominance, `ServicePrice`/`LaneValue`/`ValueRate`, exact cohort solvers, rate normalizers, and delivery references |
 | `cost.rs`, `refresh.rs`, `learning.rs` | Retained duration estimates, prefill NNLS/interpolation, timing-refresh and acceptance-learning ledgers, and acceptance probes |
 | `rounds.rs`, `speculation.rs` | Packed speculative pricing, hierarchical drafter calibration, allocation surplus, and per-request acceptance estimates |
 | `checkpoints.rs`, `cache_memory.rs`, `sharing.rs` | Exact-prefix cut selection and work accounting, snapshot-alias/KV-page quoting, and shared-pool eviction notices, export chains, and headroom checks |
@@ -454,6 +454,40 @@ queueing until feedback without disqualifying the graph). A queued speculative
 lane advances at most `min(lane ceiling, P)` tokens; page reservations cover
 full ceiling and draft storage through the last submitted fence.
 
+## Prompt priority and aging
+
+`priority.rs` orders requests before capacity reservation and again when selecting
+prompt work, including initialization, restore and checkpoint prerequisites.
+Lower signed values take precedence. Ties use queue order before admission and
+admission sequence afterward, not the slot index. Packed prompts and mixed
+prefill steps select only the active leader (and equal-priority peers for packed
+prefill), including during cold-seed discovery and packed prefill resize. Decode,
+speculative verification, resume, and terminal cleanup always retain their
+utility prices without priority overrides. All-zero traffic retains ordinary
+admission, batching and selection.
+
+Bulk priority starts at `priority.bulk_threshold` (default `100`). When active
+text requests are all bulk and concurrency exceeds one, bulk admission leaves
+one request slot free for late interactive arrivals (including on bulk aging
+turns). Bulk admission waits behind runnable interactive prompts except on an
+aging turn. No KV pages are preallocated for future arrivals.
+
+With `priority.max_interactive_burst = N` (default `8`), every `N + 1` text
+admissions and independently every `N + 1` committed prompt steps give the oldest
+eligible waiter prompt-work precedence if it has waited at least `N` ticks (decode
+and terminal-cleanup steps do not advance the prompt-aging clock).
+Admission age starts at initial queue entry and is preserved across parking and
+readmission. A due reservation short of pages stops smaller requests from
+backfilling released capacity while export headroom checks still account for
+that due waiter. Prompt age starts at admission and resets on each dispatch.
+New arrivals cannot overtake an older eligible waiter on an aging turn, and
+optimistic acceptance probes do not preempt an aged prompt that won ordinary
+utility selection. After reaching the age threshold, a waiter with `k` older
+eligible prompt peers receives prompt-work precedence within at most `k + 1`
+aging turns if capacity becomes available and its graph competes on utility.
+External transfers, unavailable resources, already submitted work, decode utility
+competition, and other modalities preclude a wall-clock latency bound.
+
 ## Page growth, preemption, and readmission
 
 Context limit bounds one request; aggregate page capacity bounds all active and
@@ -531,6 +565,8 @@ concurrent decoders or mutate VRAM for rejected requests:
 | `output_token_value` | 64 | Prompt-value units per output token |
 | `token_fairness` | 16 | Token-rate log-utility coefficient, value/ms |
 | `delivery_fairness` | 4 | Delivery-share log-utility coefficient, value/ms |
+| `priority.bulk_threshold` | 100 | First signed request priority treated as bulk (`--scheduler-bulk-threshold`) |
+| `priority.max_interactive_burst` | 8 | Aging period `N` (`N + 1` admissions / text steps, `--scheduler-max-interactive-burst`) |
 | `decode_age_price` | 0.1 | Linear output-age cost coefficient, value/ms² |
 | `terminal_value` | 256 | Value per terminal retirement, in prompt-token units |
 | `terminal_age_price` | 1 | Linear terminal-wait cost coefficient, value/ms² |

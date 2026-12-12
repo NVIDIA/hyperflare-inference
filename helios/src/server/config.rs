@@ -461,6 +461,18 @@ impl Bootstrap {
                     .ok_or_else(|| format!("{name} must be finite and nonnegative"))?;
             }
         }
+        if let Some(value) = object.get("scheduler_bulk_threshold") {
+            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_bulk_threshold")?;
+            scheduling_policy.priority.bulk_threshold = value.as_u64()
+                .and_then(|n| i32::try_from(n).ok()).filter(|&n| n > 0)
+                .ok_or("scheduler_bulk_threshold must be a positive signed 32-bit integer")?;
+        }
+        if let Some(value) = object.get("scheduler_max_interactive_burst") {
+            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_max_interactive_burst")?;
+            scheduling_policy.priority.max_interactive_burst = value.as_u64()
+                .and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0)
+                .ok_or("scheduler_max_interactive_burst must be a positive unsigned 32-bit integer")?;
+        }
         if let Some(value) = object.get("scheduler_checkpoint_extra_work_fraction") {
             reject_for_diffusion(
                 model.contract.is_diffusion_only(),
@@ -889,6 +901,20 @@ mod tests {
         let loaded = Bootstrap::load(&legacy.to_string(), &manifest).unwrap();
         assert_eq!(loaded.frontend.prompt_encoder(), PromptEncoder::Jinja);
         assert_eq!(loaded.server.scheduling_policy.adaptive_verification_alpha, 1.0);
+        let mut priorities = legacy.clone();
+        priorities["scheduler_bulk_threshold"] = 7.into();
+        priorities["scheduler_max_interactive_burst"] = 3.into();
+        let configured = Bootstrap::load(&priorities.to_string(), &manifest).unwrap();
+        let priority = configured.server.scheduling_policy.priority;
+        assert_eq!((priority.bulk_threshold, priority.max_interactive_burst), (7, 3));
+        for key in ["scheduler_bulk_threshold", "scheduler_max_interactive_burst"] {
+            for invalid in [json!(0), json!(-1), json!(null), json!(1.1), json!(u64::MAX)] {
+                let mut bad = priorities.clone();
+                bad[key] = invalid;
+                let error = Bootstrap::load(&bad.to_string(), &manifest).err().unwrap();
+                assert!(error.to_string().contains(key), "{error}");
+            }
+        }
         for preference in ["balanced", "throughput"] {
             let mut configured = legacy.clone();
             configured["scheduler_policy"] = preference.into();

@@ -20,6 +20,8 @@ use std::sync::atomic::AtomicUsize;
 #[path = "capture_pressure_tests.rs"]
 mod capture_pressure_tests;
 
+#[path = "priority_tests.rs"]
+mod priority_tests;
 #[path = "response_lifecycle_tests.rs"]
 mod response_lifecycle_tests;
 #[path = "responses_websocket_tests.rs"]
@@ -210,6 +212,7 @@ impl Fixture {
     fn prompt_for(tokens: Vec<u32>, limit: u32, data: PromptData) -> Prompt {
         Prompt {
             tokens,
+            priority: 0,
             message_boundaries: vec![],
             data,
             conditioned_inputs: vec![],
@@ -246,6 +249,7 @@ impl Fixture {
         (
             Incoming {
                 _capacity: None,
+                queued_at: 0,
                 arrival_ns: super::super::observation::monotonic_ns(),
                 publications: Default::default(),
                 prompt: Self::prompt_for(tokens, limit, data),

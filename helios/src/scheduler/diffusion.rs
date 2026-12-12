@@ -808,6 +808,8 @@ impl RequestScheduler {
             submitted: Fence(0),
             now_ns: 0,
             policy: PolicyConfig::default(),
+            text_admissions: 0,
+            text_steps: 0,
             candidates: policy::scratch(),
             checkpoint_selections: Default::default(),
             stats: SchedulerStats::default(),
