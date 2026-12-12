@@ -645,12 +645,11 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
     } else {
         None
     };
+    let mut effort_none = false;
     if let Some(effort) = effort.filter(|v| !v.is_null()) {
         let native = match effort.as_str() {
             Some("none") => {
-                options
-                    .template
-                    .insert("enable_thinking".into(), false.into());
+                effort_none = true;
                 None
             }
             Some("minimal") => Some(Effort::Minimal),
@@ -673,6 +672,7 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         }
     }
     if protocol == Protocol::Messages && present(body, "thinking") {
+        effort_none = false;
         let enabled = thinking_mode(&body["thinking"])?;
         options
             .template
@@ -766,7 +766,11 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         );
     }
     let has_template_key = |key: &str| options.template.get(key).is_some_and(|v| !v.is_null());
-    if let Some(enabled) = chat_thinking
+    if effort_none && !has_template_key("enable_thinking") {
+        options
+            .template
+            .insert("enable_thinking".into(), false.into());
+    } else if let Some(enabled) = chat_thinking
         && options.effort.is_none()
         && !has_template_key("enable_thinking")
         && !has_template_key("reasoning_effort")
@@ -2873,6 +2877,28 @@ mod native_prompt_tests {
             }))
             .starts_with("effort=xhigh;think=false;")
         );
+        assert!(
+            prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({
+                "thinking": true
+            }))
+            .starts_with("effort=xhigh;think=true;")
+        );
+        assert!(
+            prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({
+                "reasoning_effort": "none",
+                "thinking": true,
+                "enable_thinking": null
+            }))
+            .starts_with("effort=xhigh;think=false;")
+        );
+        assert!(
+            prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({
+                "reasoning": {"effort": "none"},
+                "thinking": true,
+                "chat_template_kwargs": {"enable_thinking": null}
+            }))
+            .starts_with("effort=xhigh;think=false;")
+        );
 
         // 3. TMLv0 (`Inkling 2`): Chat `medium` preserves native `0.7` while Responses `medium` stays `0.9`.
         let tml_frontend = tml_frontend(false);
@@ -2924,6 +2950,10 @@ mod native_prompt_tests {
         assert_eq!(chat_tml(json!({"thinking": false})), chat_tml(json!({"reasoning_effort": 0})));
         assert_eq!(chat_tml(json!({"thinking": false, "enable_thinking": null})), chat_tml(json!({"reasoning_effort": 0})));
         assert_eq!(chat_tml(json!({"thinking": false, "chat_template_kwargs": {"enable_thinking": null}})), chat_tml(json!({"reasoning_effort": 0})));
+        assert_eq!(chat_tml(json!({"thinking": true})), chat_tml(json!({})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "none", "enable_thinking": null})), chat_tml(json!({"reasoning_effort": 0})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "none", "thinking": true, "enable_thinking": null})), chat_tml(json!({"reasoning_effort": 0})));
+        assert_eq!(chat_tml(json!({"reasoning": {"effort": "none"}, "thinking": true, "chat_template_kwargs": {"enable_thinking": null}})), chat_tml(json!({"reasoning_effort": 0})));
         assert_eq!(chat_tml(json!({"thinking": false, "reasoning_effort": 0.5})), chat_tml(json!({"reasoning_effort": 0.5})));
         assert_eq!(chat_tml(json!({"thinking": false, "reasoning_effort": " low "})), chat_tml(json!({"reasoning_effort": 0.2})));
         for invalid in [json!("bogus"), json!(2.0)] {
@@ -2984,6 +3014,10 @@ mod native_prompt_tests {
         assert_eq!(prepare_ds(json!({"thinking": false, "chat_template_kwargs": {"enable_thinking": null}})), ds_none);
         assert_eq!(prepare_ds(json!({"thinking": false, "reasoning_effort": 75})), ds_xhigh);
         assert_eq!(prepare_ds(json!({"thinking": false, "chat_template_kwargs": {"reasoning_effort": 50}})), ds_low);
+        assert!(prepare_ds(json!({"thinking": true})).ends_with("<think>"));
+        assert_eq!(prepare_ds(json!({"reasoning_effort": "none", "enable_thinking": null})), ds_none);
+        assert_eq!(prepare_ds(json!({"reasoning_effort": "none", "thinking": true, "enable_thinking": null})), ds_none);
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "none"}, "thinking": true, "chat_template_kwargs": {"enable_thinking": null}})), ds_none);
     }
 
     #[test]

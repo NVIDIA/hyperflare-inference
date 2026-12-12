@@ -1157,6 +1157,16 @@ fn chat_thinkoff_shorthands_normalize_with_explicit_override_precedence() {
         nested_effort_on.options.template.get("enable_thinking"),
         Some(&json!(false))
     );
+    // Explicit enable_thinking: null must not clobber effort="none" or let thinking: true invert it.
+    for body in [
+        json!({"messages":[{"role":"user","content":"x"}],"reasoning_effort":"none","enable_thinking":null}),
+        json!({"messages":[{"role":"user","content":"x"}],"reasoning_effort":"none","thinking":true,"enable_thinking":null}),
+        json!({"messages":[{"role":"user","content":"x"}],"reasoning":{"effort":"none"},"thinking":true,"chat_template_kwargs":{"enable_thinking":null}}),
+    ] {
+        let req = request(Protocol::Chat, body);
+        assert_eq!(req.options.effort, None);
+        assert_eq!(req.options.template.get("enable_thinking"), Some(&json!(false)));
+    }
     for body in [
         json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"reasoning_effort":75}),
         json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"reasoning_effort":0.5}),
