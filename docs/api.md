@@ -605,6 +605,17 @@ without GPU submission unless prompt scoring is requested.
 
 ## Image generation and editing
 
+The rejection rules below apply by default. For clients that always send
+optional OpenAI image parameters, `flare run --ignore-unsupported-image-params`
+validates but ignores these values on both routes, including multipart edits:
+`quality` (`auto`, `low`, `medium`, `high`, `standard`, `hd`), `style` (`vivid`,
+`natural`), `background` (`auto`, `opaque`, `transparent`), `moderation` (`auto`,
+`low`), `partial_images` (integer 0 to 3), and `input_fidelity` (`low`, `high`).
+The `X-Flare-Ignored-Image-Params` response header lists the ignored fields.
+Flare performs no image moderation and returns no partial images. Invalid values
+return HTTP 400 `invalid_request`. URL responses, masks, and nonempty negative
+prompts remain unsupported.
+
 - **`POST /v1/images/generations`.** Enabled on cores whose `CoreCapabilities`
   declare `image` output (`IMAGE_RGB_U8` or `IMAGE_RGBA_U8`). Accepts JSON
   requests with a nonempty `prompt`, optional `size` (`WxH` snapped to the

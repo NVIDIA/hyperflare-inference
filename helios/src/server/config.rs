@@ -537,6 +537,11 @@ impl Bootstrap {
                     .ok_or("server configuration thinking_token_budget must be a positive 32-bit integer"))
                 .transpose()?,
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
+            ignore_unsupported_image_params: match object.get("ignore_unsupported_image_params") {
+                None => false,
+                Some(Value::Bool(enabled)) => *enabled,
+                Some(_) => return Err("server configuration ignore_unsupported_image_params must be a boolean".into()),
+            },
             served_names,
             context_hint: optional_text("context_hint")?,
             capacity_hint: optional_text("capacity_hint")?,

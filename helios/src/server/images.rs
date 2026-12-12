@@ -108,6 +108,7 @@ struct DecodedImageRequest {
     resolution_index: usize,
     size_label: String,
     explicit_size: bool,
+    ignored_params: String,
     n: usize,
     output_format: OutputFormat,
     output_compression: u8,
@@ -328,11 +329,27 @@ fn resolve_diffusion_core_parameters(
         .map_err(|e| Error::admission(AdmissionError::Invalid, e.to_string()))
 }
 
+fn valid_ignored_image_param(field: &str, value: &Value) -> bool {
+    match field {
+        "quality" => matches!(
+            value.as_str(),
+            Some("auto" | "low" | "medium" | "high" | "standard" | "hd")
+        ),
+        "style" => matches!(value.as_str(), Some("vivid" | "natural")),
+        "background" => matches!(value.as_str(), Some("auto" | "opaque" | "transparent")),
+        "moderation" => matches!(value.as_str(), Some("auto" | "low")),
+        "partial_images" => matches!(value.as_u64(), Some(0..=3)),
+        "input_fidelity" => matches!(value.as_str(), Some("low" | "high")),
+        _ => false,
+    }
+}
+
 fn decode_request(
     body: Value,
     contract: &PreparedContract,
     capabilities: &CoreCapabilities,
     max_n: usize,
+    ignore_unsupported_image_params: bool,
 ) -> Result<DecodedImageRequest> {
     if !capabilities.produces(crate::model::Modality::Image) {
         return Err(Error::admission(
@@ -346,6 +363,7 @@ fn decode_request(
             "image generation is not supported by this model core",
         )
     })?;
+    let mut ignored_params = String::new();
     let object = body.as_object().ok_or_else(|| {
         Error::admission(
             AdmissionError::Invalid,
@@ -354,15 +372,31 @@ fn decode_request(
     })?;
 
     for field in UNSUPPORTED_STANDARD_IMAGE_FIELDS {
-        if let Some(value) = object.get(field)
-            && !value.is_null()
-            && value != &Value::Bool(false)
-        {
+        let Some(value) = object.get(field) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        if !ignore_unsupported_image_params {
+            if value == &Value::Bool(false) {
+                continue;
+            }
             return Err(Error::admission(
                 AdmissionError::Feature,
                 format!("{field} is not supported"),
             ));
         }
+        if !valid_ignored_image_param(field, value) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("invalid value for {field}"),
+            ));
+        }
+        if !ignored_params.is_empty() {
+            ignored_params.push_str(", ");
+        }
+        ignored_params.push_str(field);
     }
 
     if let Some(model) = object.get("model")
@@ -546,6 +580,7 @@ fn decode_request(
         resolution_index,
         size_label,
         explicit_size,
+        ignored_params,
         n,
         output_format,
         output_compression,
@@ -743,6 +778,19 @@ fn rejection(state: &HttpState, id: &str, stage: &str, failure: Error) -> Respon
     with_request_id((status, Json(body)).into_response(), id)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct IgnoreUnsupportedImageParams;
+
+fn with_ignored_params(mut response: Response, ignored: String) -> Response {
+    if !ignored.is_empty() {
+        response.headers_mut().insert(
+            "x-flare-ignored-image-params",
+            header::HeaderValue::try_from(ignored).expect("static image field names are ASCII"),
+        );
+    }
+    response
+}
+
 /// Handler for `POST /v1/images/generations`.
 pub(super) async fn generate(
     State(state): State<Arc<HttpState>>,
@@ -760,6 +808,10 @@ pub(super) async fn generate(
         return rejection(&state, &id, "admission", failure);
     }
 
+    let ignore_unsupported_image_params = request
+        .extensions()
+        .get::<IgnoreUnsupportedImageParams>()
+        .is_some();
     let encoding = request
         .headers()
         .get(header::CONTENT_ENCODING)
@@ -784,6 +836,7 @@ pub(super) async fn generate(
         &state.runtime.config().contract,
         &state.capabilities,
         state.ingress_capacity,
+        ignore_unsupported_image_params,
     ) {
         Ok(decoded) => decoded,
         Err(failure) => return rejection(&state, &id, "decode", failure),
@@ -898,7 +951,7 @@ pub(super) async fn generate(
         Err(failure) => return rejection(&state, &id, "admission", failure),
     };
 
-    if decoded.stream {
+    let response = if decoded.stream {
         stream_response(
             id,
             "image_generation",
@@ -921,7 +974,8 @@ pub(super) async fn generate(
             extra_ingress,
         )
         .await
-    }
+    };
+    with_ignored_params(response, decoded.ignored_params)
 }
 
 fn sniff_image_encoding(bytes: &[u8], content_type: Option<&str>) -> Option<ImageEncoding> {
@@ -1138,6 +1192,7 @@ async fn parse_multipart_edit_payload(
     bytes: axum::body::Bytes,
     max_encoded_bytes: usize,
     contract: &PreparedContract,
+    ignore_unsupported_image_params: bool,
 ) -> Result<(Value, Vec<RawImagePayload>)> {
     let request = Request::from_parts(parts, axum::body::Body::from(bytes));
     let mut multipart = Multipart::from_request(request, &()).await.map_err(|error| {
@@ -1274,18 +1329,41 @@ async fn parse_multipart_edit_payload(
                 }
             }
             other if UNSUPPORTED_STANDARD_IMAGE_FIELDS.contains(&other) => {
+                if ignore_unsupported_image_params
+                    && (field.file_name().is_some() || fields.contains_key(other))
+                {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!("{name} must be a single form value"),
+                    ));
+                }
                 let text = field.text().await.map_err(|error| {
                     Error::admission(
                         AdmissionError::Invalid,
                         format!("invalid UTF-8 in field '{name}': {error}"),
                     )
                 })?;
-                if !text.trim().is_empty() {
+                let text = text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                if !ignore_unsupported_image_params {
                     return Err(Error::admission(
                         AdmissionError::Feature,
                         format!("{name} is not supported"),
                     ));
                 }
+                let value = if name == "partial_images" {
+                    Value::from(text.parse::<u64>().map_err(|_| {
+                        Error::admission(
+                            AdmissionError::Invalid,
+                            "partial_images must be an integer",
+                        )
+                    })?)
+                } else {
+                    Value::String(text.to_owned())
+                };
+                fields.insert(name, value);
             }
             other if matches!(other, "guidance_scale" | "true_cfg_scale")
                 || contract.core_parameter(other).is_some() =>
@@ -1555,6 +1633,10 @@ pub(super) async fn edit(
     };
 
     let (parts, body) = request.into_parts();
+    let ignore_unsupported_image_params = parts
+        .extensions
+        .get::<IgnoreUnsupportedImageParams>()
+        .is_some();
     let content_type = parts
         .headers
         .get(header::CONTENT_TYPE)
@@ -1592,7 +1674,15 @@ pub(super) async fn edit(
                 &id,
             );
         }
-        match parse_multipart_edit_payload(parts, bytes, max_encoded_bytes, contract).await {
+        match parse_multipart_edit_payload(
+            parts,
+            bytes,
+            max_encoded_bytes,
+            contract,
+            ignore_unsupported_image_params,
+        )
+        .await
+        {
             Ok(parsed) => parsed,
             Err(failure) => return rejection(&state, &id, "decode", failure),
         }
@@ -1639,6 +1729,7 @@ pub(super) async fn edit(
         &config.contract,
         &state.capabilities,
         state.ingress_capacity,
+        ignore_unsupported_image_params,
     ) {
         Ok(decoded) => decoded,
         Err(failure) => return rejection(&state, &id, "decode", failure),
@@ -1839,7 +1930,7 @@ pub(super) async fn edit(
         Err(failure) => return rejection(&state, &id, "admission", failure),
     };
 
-    if decoded.stream {
+    let response = if decoded.stream {
         stream_response(
             id,
             "image_edit",
@@ -1862,7 +1953,8 @@ pub(super) async fn edit(
             extra_ingress,
         )
         .await
-    }
+    };
+    with_ignored_params(response, decoded.ignored_params)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2859,6 +2951,20 @@ mod tests {
         assert!(loaded.model.contract.is_diffusion());
         assert_eq!(loaded.model.limits.pages, 0);
         assert_eq!(loaded.model.max_new_tokens, 0);
+        assert!(!loaded.server.ignore_unsupported_image_params);
+        let mut options = base_config.clone();
+        options["ignore_unsupported_image_params"] = json!(true);
+        let enabled = crate::server::Bootstrap::load(&options.to_string(), &manifest).unwrap();
+        assert!(enabled.server.ignore_unsupported_image_params);
+        options["ignore_unsupported_image_params"] = json!("true");
+        let error = crate::server::Bootstrap::load(&options.to_string(), &manifest)
+            .err()
+            .expect("a string must not opt in");
+        assert!(
+            error
+                .to_string()
+                .contains("ignore_unsupported_image_params")
+        );
 
         for (key, val) in [
             ("thinking_token_budget", json!(512)),
@@ -5453,8 +5559,14 @@ mod tests {
         assert!(shutdown.error.is_none());
     }
 
-    #[tokio::test]
-    async fn diffusion_only_vision_http_discovery_edits_and_generations() {
+    async fn diffusion_vision_http_app(
+        ignore_unsupported_image_params: bool,
+    ) -> (
+        SocketAddr,
+        tokio::task::JoinHandle<()>,
+        Arc<DiffusionRuntime>,
+        Arc<Mutex<Vec<RecordedSubmission>>>,
+    ) {
         use crate::frontend::images::{
             ImageLimits, ImageProcessor, ImageSettings, QwenImageSettings,
         };
@@ -5625,12 +5737,185 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
-        let app = router(state, &[], 4 * 1024 * 1024);
+        let app = crate::server::ServerConfig {
+            ignore_unsupported_image_params,
+            max_body_bytes: state.max_body_bytes,
+            log_to_stderr: false,
+            ..Default::default()
+        }
+        .http_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let serving = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
+        (addr, serving, runtime, recorded)
+    }
+
+    #[tokio::test]
+    async fn image_params_are_strict_by_default_and_reported_when_ignored() {
+        let png =
+            encode_image_bytes(32, 32, 3, &pattern_rgb(32, 32, 3), OutputFormat::Png, 90).unwrap();
+        let image = base64::engine::general_purpose::STANDARD.encode(&png);
+        let fields = json!({
+            "quality": "hd", "style": "natural", "background": "opaque",
+            "moderation": "auto", "partial_images": 3, "input_fidelity": "low"
+        });
+        let ignored = "x-flare-ignored-image-params: quality, style, background, moderation, partial_images, input_fidelity";
+        for enabled in [false, true] {
+            let (addr, serving, runtime, recorded) = diffusion_vision_http_app(enabled).await;
+            for path in ["/v1/images/generations", "/v1/images/edits"] {
+                let mut body = json!({"prompt": "cat", "seed": 42});
+                if path == "/v1/images/edits" {
+                    body["image"] = json!(image);
+                }
+                let (status, headers, bytes) =
+                    send_json(addr, "POST", path, Some(body.clone())).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                assert!(
+                    !headers
+                        .to_lowercase()
+                        .contains("x-flare-ignored-image-params")
+                );
+                let baseline: Value = serde_json::from_slice(&bytes).unwrap();
+                let mut with_nulls = body.clone();
+                with_nulls["quality"] = Value::Null;
+                with_nulls["partial_images"] = Value::Null;
+                let (status, headers, bytes) =
+                    send_json(addr, "POST", path, Some(with_nulls)).await;
+                let null_result: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(status, StatusCode::OK, "{path} nulls: {null_result}");
+                assert!(
+                    !headers
+                        .to_lowercase()
+                        .contains("x-flare-ignored-image-params")
+                );
+                assert_eq!(
+                    null_result["data"][0]["b64_json"],
+                    baseline["data"][0]["b64_json"]
+                );
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                let (status, headers, bytes) =
+                    send_json(addr, "POST", path, Some(body.clone())).await;
+                let result: Value = serde_json::from_slice(&bytes).unwrap();
+                if enabled {
+                    assert_eq!(status, StatusCode::OK, "{path}: {result}");
+                    assert!(headers.to_lowercase().contains(ignored));
+                    assert_eq!(
+                        result["data"][0]["b64_json"],
+                        baseline["data"][0]["b64_json"]
+                    );
+                } else {
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                    assert_eq!(result["error"]["code"], "unsupported_feature");
+                    continue;
+                }
+                recorded.lock().unwrap().clear();
+                for (field, value, code) in [
+                    ("response_format", json!("url"), "unsupported_feature"),
+                    ("negative_prompt", json!("dog"), "unsupported_feature"),
+                    ("quality", json!(false), "invalid_request"),
+                    ("style", json!(["natural"]), "invalid_request"),
+                    ("background", json!("green"), "invalid_request"),
+                    ("moderation", json!("off"), "invalid_request"),
+                    ("partial_images", json!("2"), "invalid_request"),
+                    ("partial_images", json!(1.5), "invalid_request"),
+                    ("partial_images", json!(-1), "invalid_request"),
+                    ("partial_images", json!(4), "invalid_request"),
+                    ("input_fidelity", json!({}), "invalid_request"),
+                ] {
+                    let mut invalid = body.clone();
+                    invalid[field] = value;
+                    let (status, _, bytes) = send_json(addr, "POST", path, Some(invalid)).await;
+                    let error: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {field}: {error}");
+                    assert_eq!(error["error"]["code"], code, "{path} {field}: {error}");
+                }
+                assert!(recorded.lock().unwrap().is_empty());
+            }
+            let path = "/v1/images/edits";
+            let parts = [
+                ("image", Some(("cat.png", "image/png")), png.as_slice()),
+                ("prompt", None, b"cat"),
+                ("quality", None, b"high"),
+                ("style", None, b"vivid"),
+                ("background", None, b"transparent"),
+                ("moderation", None, b"low"),
+                ("partial_images", None, b"0"),
+                ("input_fidelity", None, b"high"),
+            ];
+            let (status, headers, bytes) = send_multipart(addr, path, "edit", &parts).await;
+            let result: Value = serde_json::from_slice(&bytes).unwrap();
+            if enabled {
+                assert_eq!(status, StatusCode::OK, "{result}");
+                assert!(result["data"][0]["b64_json"].is_string());
+                assert!(headers.to_lowercase().contains(ignored));
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(result["error"]["code"], "unsupported_feature");
+            }
+            let blank_parts = [
+                parts[0],
+                parts[1],
+                ("quality", None, b"".as_slice()),
+                ("partial_images", None, b"  ".as_slice()),
+            ];
+            let (status, headers, bytes) = send_multipart(addr, path, "edit", &blank_parts).await;
+            let blank_result: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, StatusCode::OK, "blank multipart: {blank_result}");
+            assert!(blank_result["data"][0]["b64_json"].is_string());
+            assert!(
+                !headers
+                    .to_lowercase()
+                    .contains("x-flare-ignored-image-params")
+            );
+            recorded.lock().unwrap().clear();
+            for (field, text, code) in [
+                ("response_format", "url", "unsupported_feature"),
+                ("mask", "mask", "unsupported_feature"),
+                ("quality", "ultra", "invalid_request"),
+                ("style", "false", "invalid_request"),
+                ("background", "unknown", "invalid_request"),
+                ("moderation", "none", "invalid_request"),
+                ("partial_images", "1.5", "invalid_request"),
+                ("partial_images", "4", "invalid_request"),
+                ("input_fidelity", "medium", "invalid_request"),
+            ] {
+                let code = if enabled { code } else { "unsupported_feature" };
+                let form = [parts[0], parts[1], (field, None, text.as_bytes())];
+                let (status, _, bytes) = send_multipart(addr, path, "edit", &form).await;
+                let error: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {error}");
+                assert_eq!(error["error"]["code"], code, "{field}: {error}");
+            }
+            if enabled {
+                let file = ("quality", Some(("value", "text/plain")), b"high".as_slice());
+                for form in [
+                    &[parts[0], parts[1], file][..],
+                    &[parts[0], parts[1], parts[2], parts[2]][..],
+                ] {
+                    let (status, _, bytes) = send_multipart(addr, path, "edit", form).await;
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                    let error: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(error["error"]["code"], "invalid_request");
+                }
+            }
+            assert!(recorded.lock().unwrap().is_empty());
+            serving.abort();
+            assert!(runtime.close().drained);
+        }
+    }
+
+    #[tokio::test]
+    async fn diffusion_only_vision_http_discovery_edits_and_generations() {
+        let (addr, serving, runtime, recorded) = diffusion_vision_http_app(false).await;
 
         // 1. /v1/models and /v1/model/info advertise diffusion-only vision image editing.
         let (models_status, _, models_bytes) = send_json(addr, "GET", "/v1/models", None).await;

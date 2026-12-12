@@ -670,6 +670,7 @@ impl OrbitPush {
             host: "127.0.0.1".parse().unwrap(),
             port: 8000,
             served_model_name: None,
+            ignore_unsupported_image_params: false,
             no_advertise: false,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -911,6 +912,7 @@ impl OrbitRun {
             host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
             port: self.port.unwrap_or(8000),
             served_model_name: self.served_model_name.clone(),
+            ignore_unsupported_image_params: false,
             no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -981,6 +983,11 @@ pub struct Run {
         help_heading = "Serving options"
     )]
     pub port: u16,
+
+    /// Validate but ignore quality, style, background, moderation, partial_images and
+    /// input_fidelity on image requests. Flare does not perform image moderation.
+    #[arg(long, help_heading = "Serving options")]
+    pub ignore_unsupported_image_params: bool,
 
     /// Replace the core's serving alias; the canonical model ID remains accepted.
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
@@ -1875,6 +1882,23 @@ mod tests {
             panic!("expected run")
         };
         *args
+    }
+
+    #[test]
+    fn ignoring_unsupported_image_params_requires_opt_in() {
+        assert!(!run(&["flare", "run", "model.safetensors"]).ignore_unsupported_image_params);
+        let flag = "--ignore-unsupported-image-params";
+        assert!(run(&["flare", "run", flag, "model.safetensors"]).ignore_unsupported_image_params);
+        assert!(run(&["flare", "run", "model.safetensors", flag]).ignore_unsupported_image_params);
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--ignore-unsupported-image-params=maybe"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

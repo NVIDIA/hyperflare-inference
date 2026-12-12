@@ -130,6 +130,8 @@ pub struct ServerConfig {
     pub event_capacity: usize,
     pub frontend_workers: usize,
     pub max_body_bytes: usize,
+    /// Validate and ignore optional OpenAI image parameters instead of rejecting them.
+    pub ignore_unsupported_image_params: bool,
     /// Serving key; Messages also accepts `x-api-key`. `/health` and `/metrics`
     /// are unauthenticated.
     pub api_key: Option<String>,
@@ -160,6 +162,7 @@ impl Default for ServerConfig {
             event_capacity: 128,
             frontend_workers: 2,
             max_body_bytes: 32 * 1024 * 1024,
+            ignore_unsupported_image_params: false,
             api_key: None,
             served_names: Vec::new(),
             thinking_token_budget: None,
@@ -694,7 +697,7 @@ impl Server {
                             idle_sleep_loop(idle_state, idle_timeout).await;
                         });
                     }
-                    let router = router(state, &config.served_names, config.max_body_bytes);
+                    let router = config.http_router(state);
                     let listener = match tokio::net::TcpListener::bind(config.bind).await {
                         Ok(listener) => listener,
                         Err(error) => {
@@ -951,6 +954,21 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+impl ServerConfig {
+    fn http_router(&self, state: Arc<HttpState>) -> Router {
+        let app = router(state, &self.served_names, self.max_body_bytes);
+        if !self.ignore_unsupported_image_params {
+            return app;
+        }
+        if self.log_to_stderr {
+            eprintln!(
+                "warning: ignoring optional OpenAI image parameters; Flare does not perform image moderation"
+            );
+        }
+        app.layer(Extension(images::IgnoreUnsupportedImageParams))
     }
 }
 
