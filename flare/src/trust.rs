@@ -166,6 +166,14 @@ fn fingerprint_valid(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+#[cfg(unix)]
+fn format_home_directory_error(error: io::Error) -> String {
+    if error.raw_os_error().is_some() {
+        format!("cannot resolve home directory: {error}; specify --trust-store")
+    } else {
+        format!("{error}; specify --trust-store")
+    }
+}
 fn store_path(given: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = given {
         return Ok(path.to_owned());
@@ -174,24 +182,9 @@ fn store_path(given: Option<&Path>) -> Result<PathBuf> {
     return Ok(crate::windows::trust_path()?);
     #[cfg(unix)]
     {
-        let mut storage = vec![0u8; 65536];
-        let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut result = std::ptr::null_mut();
-        // The passwd entry is copied before its backing buffer is released.
-        let status = unsafe {
-            libc::getpwuid_r(
-                libc::getuid(),
-                record.as_mut_ptr(),
-                storage.as_mut_ptr().cast(),
-                storage.len(),
-                &mut result,
-            )
-        };
-        if status != 0 || result.is_null() {
-            return Err("cannot resolve home directory; specify --trust-store".into());
-        }
-        let home = unsafe { std::ffi::CStr::from_ptr((*result).pw_dir) }.to_str()?;
-        Ok(Path::new(home).join(".config/flare/trust.toml"))
+        let home =
+            crate::environment::home_directory().map_err(format_home_directory_error)?;
+        Ok(home.join(".config/flare/trust.toml"))
     }
 }
 fn load_store(path: &Path) -> Result<Store> {
@@ -900,6 +893,26 @@ mod tests {
             );
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn format_home_directory_error_handles_os_and_validation_errors() {
+        let os_msg = format_home_directory_error(io::Error::from_raw_os_error(libc::EMFILE));
+        assert!(
+            os_msg.starts_with("cannot resolve home directory: "),
+            "unexpected OS error format: {os_msg}"
+        );
+        assert!(os_msg.ends_with("; specify --trust-store"));
+        assert!(!os_msg.contains("(("));
+
+        let val_msg = format_home_directory_error(io::Error::other(
+            "cannot resolve home directory for UID 65432: missing",
+        ));
+        assert_eq!(
+            val_msg,
+            "cannot resolve home directory for UID 65432: missing; specify --trust-store"
+        );
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -938,4 +951,5 @@ mod windows_tests {
         assert!(load_store(&path).unwrap().trusted.is_empty());
         fs::remove_dir_all(directory).unwrap();
     }
+
 }

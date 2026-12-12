@@ -197,11 +197,6 @@
     than rank zero (flare-cli/src/orbit/controller.rs), while orbit.md gives a
     default of 8.
 
-[ ] Decide whether the container runs under a UID absent from its user
-    database. Flare exits when the home directory cannot be resolved
-    (home_directory in flare/src/environment.rs), and the image defines only
-    UID 10001. See packaging-and-release.md#serving-container.
-
 [ ] Qualify the remaining Windows serving configurations on RTX Spark N1X:
     concurrent generation, where Qwen3.8 27B requests can emit EOS early and
     tests/server/test_scheduler.py does not pass in full; repeatable loading
