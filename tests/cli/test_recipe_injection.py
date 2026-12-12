@@ -7,7 +7,7 @@ from types import MappingProxyType
 
 import pytest
 
-from ignition.cli import main
+from ignition.cli import main, parse_args
 from ignition.declaration import Checkpoint, RankCosts, Recipe, SamplingDefaults
 from ignition.parameters import RecipeParameters
 from ignition.preparation import provenance
@@ -73,6 +73,21 @@ def test_explicit_recipe_and_prog_appear_in_help_without_global_registry(capsys)
     assert "example/Custom-Toy-1B" in out
     assert "1..8; default: 4" in normalized
     assert "64..8192; multiple of 64; default: 1024" in normalized
+
+
+def test_prepared_weight_import_is_not_a_cli_command(capsys):
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["rebuild", "core"])
+    assert exc.value.code == 2
+    assert "invalid choice: 'rebuild'" in capsys.readouterr().err
+    assert parse_args(["convert", "core", "--form", "packed"]).form == "packed"
+
+
+def test_recipe_does_not_accept_a_rebuild_hook():
+    from dataclasses import replace
+
+    with pytest.raises(TypeError, match="rebuild"):
+        replace(_sample_recipe(), rebuild=lambda *args: None)
 
 
 def test_main_binds_source_roots_for_source_identity(tmp_path, monkeypatch):

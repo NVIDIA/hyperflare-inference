@@ -112,6 +112,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     super::core::register(module)?;
     super::conversion::register(module)?;
     super::weight_reuse::register(module)?;
+    super::weight_import::register(module)?;
     #[cfg(unix)]
     super::transfer::register(module)?;
     module.add_function(wrap_pyfunction!(export_source_identity, module)?)?;

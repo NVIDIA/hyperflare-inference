@@ -224,9 +224,15 @@ After reachability pruning, retained recipe weight views serialize into
 `BundleIndex.rebuild_weights` and then `RankBody`'s `PreparedWeightCatalog`
 (stored inline or as a single zstd level-3 frame checked against decoded-size
 bounds before single-catalog decompression); meta tensors, discarded storage,
-and disposable scratch are marked unavailable. Designed, not implemented: a
-recipe importer and core rebuild command consuming those catalogs. `flare
-inspect` exposes `preparation` / `rebuild` (from the verified selected
+and disposable scratch are marked unavailable. `PreparedCoreSource` in
+`ignition/preparation/weight_import.py` opens a selected deployment of a signed
+format-2 payload core. Its native reader verifies signatures and required payload
+digests before exposing tensor views, Engram planes, or frontend assets.
+`PreparedWeightImporter` checks declared expectations and weight-scoped parameters
+and requires unavailable inputs to be supplied or explicitly ignored.
+Designed, not implemented: `Recipe.rebuild` and the `ignition rebuild` command.
+
+`flare inspect` exposes `preparation` / `rebuild` (from the verified selected
 deployment or bounded `--unverified` primary metadata) and per-rank
 `rebuild_weights` (`version`, `tensors`, `unavailable`; `--all` includes full
 `RebuildWeights` or `PreparedWeightCatalog` catalogs) for both logical-resource

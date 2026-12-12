@@ -156,8 +156,9 @@
     read rank data staged by `flare orbit push` through `helios/src/core/cache.rs`
     instead of `flare-cli/src/core_cache.rs`. See core-format-design.md and orbit.md.
 
-[ ] Implement the recipe importer that validates a prepared-weight catalog and
-    the core rebuild command designed in runtime-core-design.md.
+[ ] Designed, not implemented: a recipe hook and `ignition rebuild` command for
+    graph capture from imported weights. Require a recipe consumer and qualify
+    end-to-end rebuild on GPU before exposing either interface.
 
 [ ] Run the host offload isolation measurements for the memory tier and the
     composite store with qualify/host_cache_isolation.py in
