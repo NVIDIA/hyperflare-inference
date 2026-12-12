@@ -474,3 +474,44 @@ def test_persistent_multi_slab_rollover_enforces_aggregate_budget(packed_storage
     storage.close()
     assert storage._persistent_closed
     assert not storage.memory.mapped
+
+
+def test_persistent_copy_preserve_host_with_packed_storage(packed_storage):
+    from types import SimpleNamespace
+    from ignition.preparation.persistent import persistent_copy
+
+    host_buf = torch.arange(16, dtype=torch.int32)
+    region = SimpleNamespace(
+        address=host_buf.data_ptr(),
+        extent=host_buf.numel() * host_buf.element_size(),
+        closed=False,
+    )
+    packed_storage.host_regions = [region]
+    with packed_storage:
+        kept = persistent_copy(host_buf, preserve_host=True)
+        # Active host region tensor is preserved in place when preserve_host=True.
+        assert kept is host_buf
+        # Closed host region or preserve_host=False allocates a fresh copy in packed storage.
+        cuda_like = torch.arange(16, dtype=torch.int32)
+        cuda_region = SimpleNamespace(
+            address=cuda_like.data_ptr(),
+            extent=cuda_like.numel() * cuda_like.element_size(),
+            closed=True,
+        )
+        packed_storage.host_regions = [cuda_region]
+        not_kept = persistent_copy(cuda_like, preserve_host=True)
+        assert not_kept is not cuda_like
+        assert torch.equal(not_kept, cuda_like)
+    packed_storage.close()
+
+
+def test_persistent_full_packs_and_fills_value(packed_storage):
+    from ignition.preparation.persistent import persistent_full
+
+    with packed_storage:
+        filled = persistent_full((8,), -1.0, torch.float32, "cuda:0")
+    assert filled.shape == (8,)
+    assert filled.dtype is torch.float32
+    assert filled.eq(-1.0).all()
+    assert packed_storage.memory.address <= filled.data_ptr() < packed_storage.memory.address + packed_storage._persistent_arena.used
+    packed_storage.close()

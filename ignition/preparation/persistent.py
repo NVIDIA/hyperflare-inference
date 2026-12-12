@@ -225,8 +225,39 @@ def persistent_zeros(shape, dtype, device, *, stride=None, alignment=256):
     return persistent_empty(shape, dtype, device, stride=stride, alignment=alignment).zero_()
 
 
-def persistent_copy(tensor, *, alignment=256):
-    """Copy a final tensor into packed storage while preserving its shape and strides."""
+def persistent_full(shape, fill_value, dtype, device, *, stride=None, alignment=256):
+    """Allocate and fill a final tensor destination."""
+    return persistent_empty(shape, dtype, device, stride=stride, alignment=alignment).fill_(fill_value)
+
+
+def _in_active_host_region(tensor, storage):
+    if storage is None or tensor.numel() == 0:
+        return False
+    regions = getattr(storage, "host_regions", None)
+    if not regions:
+        return False
+    ptr = tensor.data_ptr()
+    _, _, nbytes = _layout(tensor.shape, tensor.dtype, tensor.stride())
+    end = ptr + nbytes
+    return any(
+        not getattr(region, "closed", False)
+        and region.address <= ptr
+        and end <= region.address + region.extent
+        for region in regions
+    )
+
+
+def persistent_copy(tensor, *, alignment=256, preserve_host: bool = False):
+    """Copy a final tensor into packed device storage while preserving its shape and strides.
+
+    When ``preserve_host=True`` and ``tensor`` is already backed by an active ``CoreStorage``
+    ``MappedHost`` region, it is retained in place rather than copied back into device VRAM.
+    Default ``preserve_host=False`` guarantees callers always materialize a true VRAM copy.
+    """
+    if preserve_host:
+        storage = active_core_storage()
+        if _in_active_host_region(tensor, storage):
+            return tensor
     return persistent_empty(tensor.shape, tensor.dtype, tensor.device,
                             stride=tensor.stride(), alignment=alignment).copy_(tensor)
 
