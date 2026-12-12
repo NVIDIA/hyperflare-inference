@@ -433,7 +433,7 @@ impl CompositeStore {
     }
 
     /// A hit for `chain` priced at the disk rate for the records read from
-    /// their files and the memory rate for the whole upload.
+    /// their files and the active memory rate for the whole upload.
     fn hit(&self, chain: Match) -> HostHit {
         let layout = self.disk.layout();
         let last = chain.nodes.len().saturating_sub(1);
@@ -449,7 +449,7 @@ impl CompositeStore {
             }
         }
         let bytes = layout.record_bytes(chain.pages as u64);
-        let memory_rate = self.memory.stats().inbound_rate.max(1.0);
+        let memory_rate = self.memory.active_inbound_rate().max(1.0);
         HostHit {
             key: chain.key,
             consumed_tokens: chain.consumed_tokens,
@@ -10235,7 +10235,7 @@ mod tests {
     }
 
     #[test]
-    fn nvme_spill_profitability_uses_active_inbound_rate_while_hit_uses_wall_rate() {
+    fn composite_hit_and_nvme_spill_use_active_inbound_rate_while_stats_keep_wall_rate() {
         struct SplitTimingCopier {
             layout: Layout,
             inner: crate::copier::SharedCopier,
@@ -10358,11 +10358,17 @@ mod tests {
         events.clear();
         poll_until(&mut store, &mut events, |s| s.stats().fetched >= 1);
 
-        // Online restore admission pricing (CompositeStore::hit) keeps wall-clock inbound_rate.
+        // Wall-clock telemetry keeps gate contention, while CompositeStore::hit prices
+        // DRAM upload with active_inbound_rate.
         let contended_hit = store.lookup(&h, 0, u64::MAX).unwrap();
+        let wall_estimate = contended_hit.bytes as f64 / store.stats().inbound_rate.max(1.0);
         assert!(
-            !crate::worth_restore(contended_hit.estimated_seconds, 0.100),
-            "CompositeStore::hit should reflect contended wall-clock inbound_rate: estimated={}s",
+            !crate::worth_restore(wall_estimate, 0.100),
+            "CompositeStore::stats().inbound_rate lost wall-clock wait: wall_estimate={wall_estimate}s"
+        );
+        assert!(
+            crate::worth_restore(contended_hit.estimated_seconds, 0.100),
+            "CompositeStore::hit must use active_inbound_rate under gate contention: estimated={}s",
             contended_hit.estimated_seconds
         );
 
@@ -10424,9 +10430,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let contended_disk_hit = store.disk.lookup(&h2, 0, u64::MAX).unwrap();
+        let disk_wall_estimate =
+            contended_disk_hit.bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
         assert!(
-            !crate::worth_restore(contended_disk_hit.estimated_seconds, 0.100),
-            "DiskStore::hit should reflect contended wall-clock wait: estimated={}s (inbound_rate={})",
+            !crate::worth_restore(disk_wall_estimate, 0.100),
+            "DiskStore::stats().inbound_rate lost wall-clock wait: wall_estimate={disk_wall_estimate}s (inbound_rate={})",
+            store.disk.stats().inbound_rate
+        );
+        assert!(
+            crate::worth_restore(contended_disk_hit.estimated_seconds, 0.100),
+            "DiskStore::hit must use active_inbound_rate under gate contention: estimated={}s (inbound_rate={})",
             contended_disk_hit.estimated_seconds,
             store.disk.stats().inbound_rate
         );
@@ -10466,6 +10479,23 @@ mod tests {
             "oversize composite record bypassing DRAM must remain eligible under fast disk active_inbound_rate"
         );
         poll_until(&mut store, &mut events, |s| s.disk.index().complete(&cp3.key));
+
+        // Evicting DRAM copy keeps the disk_inbound_rate component in CompositeStore::hit:
+        // a slow NVMe read rate still rejects cold restores even when active DRAM rate is fast.
+        store.remove_copy(cp.key);
+        let cold_fast = store.lookup(&h, 0, u64::MAX).unwrap();
+        assert_eq!(cold_fast.tier, crate::Tier::Nvme);
+        let cold_disk_bytes = cold_fast.bytes;
+        store
+            .disk_inbound_rate
+            .observe(cold_disk_bytes, Duration::from_millis(200));
+        let cold_slow_disk = store.lookup(&h, 0, u64::MAX).unwrap();
+        assert_eq!(cold_slow_disk.tier, crate::Tier::Nvme);
+        assert!(
+            !crate::worth_restore(cold_slow_disk.estimated_seconds, 0.100),
+            "CompositeStore::hit must preserve disk_inbound_rate component on slow NVMe: estimated={}s",
+            cold_slow_disk.estimated_seconds
+        );
 
         store.close().unwrap();
         drop(store);

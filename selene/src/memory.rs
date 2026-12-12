@@ -2195,7 +2195,7 @@ impl Core {
             bytes,
             tier: Tier::Dram,
             pooled: false,
-            estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
+            estimated_seconds: bytes as f64 / self.active_inbound_rate.get().max(1.0),
             chain,
         })
     }
@@ -8249,19 +8249,103 @@ mod tests {
             active_rate > wall_rate * 100.0,
             "active_inbound_rate ({active_rate}) should track active_elapsed independently of wall inbound_rate ({wall_rate})"
         );
-        // Online hit pricing still uses wall-clock inbound_rate (not active_inbound_rate).
+        // Online hit pricing uses active_inbound_rate so gate/queue wait does not
+        // depress restore admission, while StoreStats::inbound_rate keeps wall time.
         let priced_hit = core.lookup(&full, 0, u64::MAX).unwrap();
         let expected_wall_seconds = priced_hit.bytes as f64 / wall_rate.max(1.0);
-        let active_seconds = priced_hit.bytes as f64 / active_rate.max(1.0);
+        let expected_active_seconds = priced_hit.bytes as f64 / active_rate.max(1.0);
         assert!(
-            priced_hit.estimated_seconds >= expected_wall_seconds * 0.95
-                && priced_hit.estimated_seconds <= expected_wall_seconds * 1.01
-                && priced_hit.estimated_seconds > active_seconds * 100.0,
-            "MemoryStore::lookup must keep wall-clock inbound_rate pricing: estimated={}, expected_wall={}, active={}",
+            priced_hit.estimated_seconds >= expected_active_seconds * 0.95
+                && priced_hit.estimated_seconds <= expected_active_seconds * 1.05
+                && expected_wall_seconds > priced_hit.estimated_seconds * 100.0,
+            "MemoryStore::lookup must price from active_inbound_rate while stats keep wall rate: estimated={}, expected_active={}, expected_wall={}",
             priced_hit.estimated_seconds,
-            expected_wall_seconds,
-            active_seconds
+            expected_active_seconds,
+            expected_wall_seconds
         );
+    }
+
+    #[test]
+    fn restore_prices_active_work_across_a_burst_and_falls_back_without_it() {
+        let run_sample = |core: &mut Core,
+                          full: &PrefixHistory,
+                          key: PrefixKey,
+                          slot_id: u32,
+                          elapsed: Duration,
+                          active_elapsed: Option<Duration>| {
+            let hit = core.lookup(full, 0, u64::MAX).unwrap();
+            assert_eq!(hit.pages, 2);
+            core.fetch_chain(
+                &hit.chain,
+                InboundTicket {
+                    key,
+                    pages: vec![PageId(10 + slot_id * 2), PageId(11 + slot_id * 2)],
+                    slot: StateSlotId(slot_id),
+                },
+            )
+            .unwrap();
+            let mut submitted = Vec::new();
+            core.pump(&mut |job| {
+                submitted.push(job);
+                Ok(())
+            });
+            assert_eq!(submitted.len(), 1);
+            core.absorb(Reply {
+                id: submitted[0].id,
+                window: submitted[0].window,
+                direction: Direction::In,
+                result: Ok(()),
+                bytes: 2 * PAGE + ROW,
+                elapsed,
+                active_elapsed,
+            });
+            let mut events = Vec::new();
+            core.settle(&mut events);
+            assert!(matches!(
+                events.as_slice(),
+                [StoreEvent::Fetched { result: Ok(_), .. }]
+            ));
+        };
+
+        let mut core = store_core(16, 4, false);
+        let full = history(3 * PT, 11);
+        let cp = published(&full, 2 * PT + 5, None, 0, 1);
+        assert!(core.store(&cp).unwrap());
+        finish(&mut core);
+
+        // Replay a burst on a cold estimator, not a wall-clock sleep. The
+        // 34.5 s observed latency includes queueing; the saved graph costs 5.3 s.
+        let saved = 5.3;
+        let wall = Duration::from_millis(34_500);
+        let fast = Duration::from_secs(1);
+        for _ in 0..48 {
+            let hit = core.lookup(&full, 0, u64::MAX).unwrap();
+            assert!(crate::worth_restore(hit.estimated_seconds, saved));
+            run_sample(&mut core, &full, cp.key, 2, wall, Some(fast));
+        }
+        let calm = core.lookup(&full, 0, u64::MAX).unwrap();
+        let wall_estimate = calm.bytes as f64 / core.stats().inbound_rate.max(1.0);
+        assert!(!crate::worth_restore(wall_estimate, saved));
+        assert!(crate::worth_restore(calm.estimated_seconds, saved));
+
+        // A real slowdown must still close the gate. Three fresh transfers
+        // refill the median and must restore admission in either direction.
+        for (active, profitable) in [(wall, false), (fast, true)] {
+            for _ in 0..3 {
+                run_sample(&mut core, &full, cp.key, 2, wall, Some(active));
+            }
+            let hit = core.lookup(&full, 0, u64::MAX).unwrap();
+            assert_eq!(crate::worth_restore(hit.estimated_seconds, saved), profitable);
+        }
+
+        // A copier that cannot separate active work must still charge elapsed time.
+        let mut fallback = store_core(16, 4, false);
+        let cp_fb = published(&full, 2 * PT + 5, None, 0, 1);
+        assert!(fallback.store(&cp_fb).unwrap());
+        finish(&mut fallback);
+        run_sample(&mut fallback, &full, cp_fb.key, 2, wall, None);
+        let fb_hit = fallback.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(!crate::worth_restore(fb_hit.estimated_seconds, saved));
     }
 
     #[test]

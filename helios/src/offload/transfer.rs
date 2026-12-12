@@ -2053,7 +2053,7 @@ mod tests {
     }
 
     #[test]
-    fn composite_nvme_spill_survives_gate_contention_while_admission_keeps_wall_rate() {
+    fn composite_restore_and_nvme_spill_survive_gate_contention_while_stats_keep_wall_rate() {
         use flare_selene::{
             HostStore, InboundTicket, StoreEvent, StoreOutcome,
             composite::CompositeStore,
@@ -2167,13 +2167,19 @@ mod tests {
                 .any(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }))
         );
 
-        // Online restore admission pricing preserves wall-clock contention (#628):
-        // 6 MiB over >= 500 ms yields <= 12 MiB/s, so estimated_seconds >= 0.50 s
-        // exceeds half of a 400 ms prefill.
+        // Wall-clock telemetry preserves gate contention (6 MiB over >= 500 ms yields <= 12 MiB/s),
+        // while online restore admission prices from active_inbound_rate so busy-GPU gate wait
+        // does not reject profitable restores (#741).
         let contended_hit = store.lookup(&hist_a, 0, u64::MAX).unwrap();
+        let wall_estimate = contended_hit.bytes as f64 / store.stats().inbound_rate.max(1.0);
         assert!(
-            !flare_selene::worth_restore(contended_hit.estimated_seconds, 0.400),
-            "online admission pricing lost wall-clock gate wait: estimated_seconds={:.4}s (inbound_rate={} B/s)",
+            !flare_selene::worth_restore(wall_estimate, 0.400),
+            "wall-clock telemetry lost gate wait: wall_estimate={wall_estimate:.4}s (inbound_rate={} B/s)",
+            store.stats().inbound_rate
+        );
+        assert!(
+            flare_selene::worth_restore(contended_hit.estimated_seconds, 0.400),
+            "online admission pricing must use active_inbound_rate under gate contention: estimated_seconds={:.4}s (wall inbound_rate={} B/s)",
             contended_hit.estimated_seconds,
             store.stats().inbound_rate
         );
@@ -2219,7 +2225,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_disk_nvme_spill_survives_gate_contention_while_admission_keeps_wall_rate() {
+    fn standalone_disk_restore_and_nvme_spill_survive_gate_contention_while_stats_keep_wall_rate() {
         use flare_selene::{
             HostStore, InboundTicket, StoreEvent, StoreOutcome,
             disk::DiskThread,
@@ -2324,12 +2330,18 @@ mod tests {
         );
 
         let contended_hit = store.lookup(&hist_a, 0, u64::MAX).unwrap();
+        let wall_estimate = contended_hit.bytes as f64 / store.stats().inbound_rate.max(1.0);
         assert!(
-            !flare_selene::worth_restore(
+            !flare_selene::worth_restore(wall_estimate, prefill_saved_ms as f64 / 1000.0),
+            "standalone DiskStore wall telemetry lost gate wait: wall_estimate={wall_estimate:.4}s (inbound_rate={} B/s)",
+            store.stats().inbound_rate
+        );
+        assert!(
+            flare_selene::worth_restore(
                 contended_hit.estimated_seconds,
                 prefill_saved_ms as f64 / 1000.0,
             ),
-            "standalone DiskStore online admission lost wall-clock wait: estimated_seconds={:.4}s (inbound_rate={} B/s)",
+            "standalone DiskStore online admission must use active_inbound_rate under gate contention: estimated_seconds={:.4}s (wall inbound_rate={} B/s)",
             contended_hit.estimated_seconds,
             store.stats().inbound_rate
         );
@@ -2371,6 +2383,7 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_dir_all(directory);
     }
+
     #[cfg(feature = "runtime-core")]
     #[test]
     #[ignore = "requires FLARE_OFFLOAD_TEST_CORE naming an exported core and a free GPU 0"]
