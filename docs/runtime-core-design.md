@@ -96,9 +96,9 @@ without physical backing. Export on integrated platforms rejects reachable
 external device storage below that floor, where context mappings prevent replay.
 
 **Reachability and pruning.** Export retains allocations reachable from graph
-arguments, copy/memset endpoints, module globals, native execution buffers, and
-declared peer storage, following pointer-bearing contents while writing
-payloads. Checkpoint transfers record weak-owned numeric tensor spans; live
+arguments, copy/memset/batch-mem-op endpoints, module globals, native execution
+buffers, and declared peer storage, following pointer-bearing contents while
+writing payloads. Checkpoint transfers record weak-owned numeric tensor spans; live
 floating-point views add numeric spans (excluding integer aliases crossing
 coverage boundaries and strided holes); native I/O buffers are numeric by
 contract. Numeric spans and verified compiler-declared scalar arguments are
