@@ -207,6 +207,25 @@ fn validate_persistent_worker_topology(
     Ok(())
 }
 
+fn validate_grammar_delivery_topology(
+    cores: &[Core],
+    cluster: Option<&ClusterRank>,
+) -> Result<()> {
+    if let Some(cluster) = cluster
+        && cluster.rank != 0
+        && cores.iter().any(|core| {
+            core.execution
+                .as_ref()
+                .is_some_and(|execution| execution.grammar_delivery.is_some())
+        })
+    {
+        return Err(invalid(
+            "multi-host grammar_delivery is supported only on rank 0 (replicated sampling)",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_output_readback_topology(
     cores: &[Core],
     cluster: Option<&ClusterRank>,
@@ -601,6 +620,7 @@ impl NativeModel {
         }
         validate_persistent_worker_topology(&cores, cluster.as_ref())?;
         validate_output_readback_topology(&cores, cluster.as_ref())?;
+        validate_grammar_delivery_topology(&cores, cluster.as_ref())?;
         let roce = transports
             .into_iter()
             .zip(&cores)

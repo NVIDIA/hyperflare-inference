@@ -363,8 +363,16 @@ impl ExecutionTiming {
         self.gpu_ns[rank] = peer.gpu_ns[0];
         match (&mut self.readiness, peer.readiness) {
             (Some(local), Some(remote)) => local.merge(remote),
+            (Some(local), None) if local.len == 0 => Ok(()),
+            (None, Some(remote)) if remote.len == 0 => {
+                self.readiness = Some(remote);
+                Ok(())
+            }
             (None, None) => Ok(()),
-            _ => Err(Error::execution(ExecutionError::Completion, "rank readiness timestamp bindings differ")),
+            _ => Err(Error::execution(
+                ExecutionError::Completion,
+                "rank readiness timestamp bindings differ",
+            )),
         }
     }
 }
@@ -598,6 +606,7 @@ struct Resources {
     frames: [Frame; 2],
     output_readback: Option<PinnedHost>,
     engram: Option<crate::engram::Transfers>,
+    grammar_delivery: Option<crate::grammar_delivery::Transfers>,
     input_copies: InputCopyBatches,
     queued_copy: Option<crate::queued_copy::QueuedCopy>,
     park_mode: ParkMode,
@@ -814,6 +823,13 @@ impl GraphExecutor {
             .clone()
             .map(|binding| crate::engram::Transfers::new(binding, &manifest, queued_sm_uploads))
             .transpose()?;
+        let grammar_delivery = manifest
+            .grammar_delivery
+            .clone()
+            .map(|binding| {
+                crate::grammar_delivery::Transfers::new(binding, &manifest, queued_sm_uploads)
+            })
+            .transpose()?;
         Ok(Self {
             manifest,
             output_readbacks,
@@ -824,6 +840,7 @@ impl GraphExecutor {
                 frames,
                 output_readback,
                 engram,
+                grammar_delivery,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 queued_copy,
                 park_mode,
@@ -1266,6 +1283,15 @@ impl GraphExecutor {
                 engram.validate(fence.0, self.manifest.graphs[graph].packed_tokens(), uploads)?;
             }
         }
+        if self.manifest.graphs[graph].grammar_delivery {
+            if let Some(gd) = self
+                .resources
+                .as_ref()
+                .and_then(|resources| resources.grammar_delivery.as_ref())
+            {
+                gd.validate(fence.0)?;
+            }
+        }
         Ok(Some(fence))
     }
 
@@ -1361,6 +1387,11 @@ impl GraphExecutor {
                 engram.validate(self.next_sequence, graph.packed_tokens(), uploads)?;
             }
         }
+        if graph.grammar_delivery {
+            if let Some(gd) = &resources.grammar_delivery {
+                gd.validate(self.next_sequence)?;
+            }
+        }
         let fence = Fence(self.next_sequence);
         let queued = resources.frames.iter().any(|frame| frame.pending.is_some());
         let frame = &mut resources.frames[index];
@@ -1421,6 +1452,11 @@ impl GraphExecutor {
                     engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
                 }
             }
+            if graph.grammar_delivery {
+                if let Some(gd) = &mut resources.grammar_delivery {
+                    gd.enqueue(fence.0, graph.sampling_rows(), &frame.started, compute)?;
+                }
+            }
             resources.model.launch(graph.handle)?;
             resources.model.record(&frame.produced)?;
             resources.copy.wait(&frame.produced)?;
@@ -1472,7 +1508,17 @@ impl GraphExecutor {
                         )?;
                     }
                 }
-                if crate::engram::consumes(graph.kind) {
+                let grammar_readiness = graph.grammar_delivery
+                    && self
+                        .manifest
+                        .grammar_delivery
+                        .as_ref()
+                        .and_then(|b| b.controller.descriptor().readiness_interval)
+                        .is_some();
+                if (crate::engram::consumes(graph.kind)
+                    && (resources.engram.is_some() || self.manifest.grammar_delivery.is_none()))
+                    || grammar_readiness
+                {
                     if let Some(readback) = &frame.readiness {
                         let buffer = self.manifest.buffer("readiness_timestamps")?;
                         downloads.push_readback(
@@ -1605,6 +1651,14 @@ impl GraphExecutor {
                 }
             }
         }
+        if self.manifest.graphs[pending.graph_index].grammar_delivery {
+            if let Some(gd) = &resources.grammar_delivery {
+                if let Err(error) = gd.finish(pending.fence.0) {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+            }
+        }
         self.completed = pending.fence;
         // SAFETY: The transfer event covers this frame's records. Its slot cannot
         // be submitted again until poll returns the decoded completion.
@@ -1667,12 +1721,58 @@ impl GraphExecutor {
             self.last_completion_at = Some(Instant::now());
             *slot = update_duration_estimate(*slot, elapsed_ns);
         }
-        let readiness = if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
+        let graph_desc = &self.manifest.graphs[pending.graph_index];
+        let engram_tables = self.manifest.engram.as_ref().map_or(0, |b| b.events.len());
+        let engram_readiness = engram_tables > 0 && crate::engram::consumes(graph_desc.kind);
+        let grammar_interval = if graph_desc.grammar_delivery {
+            self.manifest
+                .grammar_delivery
+                .as_ref()
+                .and_then(|b| b.controller.descriptor().readiness_interval)
+        } else {
+            None
+        };
+        let readiness = if engram_readiness || grammar_interval.is_some() {
             frame.readiness.as_ref().map(|readback| {
                 // SAFETY: The frame's transfer event completed before decoding its retained readback.
+                let bytes = unsafe { readback.bytes() };
+                let grammar_wait = match grammar_interval {
+                    Some(idx) => {
+                        let start = idx * 24;
+                        let end = start + 24;
+                        if end > bytes.len() {
+                            return Err(Error::execution(
+                                ExecutionError::Completion,
+                                "grammar readiness interval exceeds readiness_timestamps extent",
+                            ));
+                        }
+                        ReadinessIntervals::decode_grammar_only(&bytes[start..end])?
+                            .grammar_wait_ns()
+                    }
+                    None => 0,
+                };
+                if engram_readiness {
+                    let engram_bytes = engram_tables * 24;
+                    if engram_bytes > bytes.len() {
+                        return Err(Error::execution(
+                            ExecutionError::Completion,
+                            "embedding readiness intervals exceed readiness_timestamps extent",
+                        ));
+                    }
+                    Ok(ReadinessIntervals::decode(&bytes[..engram_bytes])?
+                        .with_grammar_wait(grammar_wait))
+                } else {
+                    Ok(ReadinessIntervals::default().with_grammar_wait(grammar_wait))
+                }
+            }).transpose()
+        } else if crate::engram::consumes(graph_desc.kind) && engram_tables == 0 {
+            frame.readiness.as_ref().map(|readback| {
+                // Retain backward compatibility with synthetic tests providing readiness_timestamps without engram::Binding.
                 ReadinessIntervals::decode(unsafe { readback.bytes() })
             }).transpose()
-        } else { Ok(None) };
+        } else {
+            Ok(None)
+        };
         let readiness = match readiness {
             Ok(value) if value.is_none_or(|sample| sample.wait_ns() <= elapsed_ns) => value,
             value => {
@@ -1774,6 +1874,9 @@ impl GraphExecutor {
         resources.copy.synchronize().map_err(Error::drain)?;
         if let Some(engram) = &resources.engram {
             engram.drain().map_err(Error::drain)?;
+        }
+        if let Some(gd) = &resources.grammar_delivery {
+            gd.drain().map_err(Error::drain)?;
         }
         Ok(())
     }
@@ -1880,12 +1983,20 @@ impl GraphExecutor {
         if let Some(engram) = &resources.engram {
             engram.cancel();
         }
+        if let Some(gd) = &resources.grammar_delivery {
+            gd.cancel();
+        }
         let compute = resources.model.synchronize().map_err(Error::drain);
         let copy = resources.copy.synchronize().map_err(Error::drain);
         let engram = resources
             .engram
             .as_ref()
             .map_or(Ok(()), |e| e.drain())
+            .map_err(Error::drain);
+        let grammar = resources
+            .grammar_delivery
+            .as_ref()
+            .map_or(Ok(()), |g| g.drain())
             .map_err(Error::drain);
         let worker = self
             .manifest
@@ -1894,11 +2005,16 @@ impl GraphExecutor {
             .and_then(|worker| worker.control.as_ref())
             .map_or(Ok(()), |control| control.stop())
             .map_err(Error::drain);
-        let drained = compute.is_ok() && copy.is_ok() && engram.is_ok() && worker.is_ok();
+        let drained = compute.is_ok()
+            && copy.is_ok()
+            && engram.is_ok()
+            && grammar.is_ok()
+            && worker.is_ok();
         let error = compute
             .err()
             .or(copy.err())
             .or(engram.err())
+            .or(grammar.err())
             .or(worker.err())
             .or(self.poison.take());
         if drained {
@@ -2865,6 +2981,7 @@ mod confidence_tests {
             input_frame_bytes,
             async_transfer_channels: 0,
             queued_upload_module: None,
+            grammar_delivery: None,
             cache: None,
             buffers: vec![
                 BufferDescriptor {
@@ -2920,6 +3037,7 @@ mod confidence_tests {
                 confidence_width: 0,
                 draft_tokens: 0,
                 estimated_duration_ns: 0,
+                grammar_delivery: false,
                 input_bindings: vec![
                     InputBinding {
                         buffer_name: "frame_index".into(),

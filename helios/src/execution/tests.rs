@@ -166,6 +166,7 @@ pub(super) fn manifest() -> ExecutionManifest {
     ];
     let graph = GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
         output_bindings: vec![],
+        grammar_delivery: false,
         name: "decode4".into(),
         kind: GraphKind::Decode,
         sampling_mode: SamplingMode::General,
@@ -194,6 +195,7 @@ pub(super) fn manifest() -> ExecutionManifest {
     };
     ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![], persistent_workers: vec![],
         engram: None,
+        grammar_delivery: None,
         collectives: None,
         async_transfers: None,
         cache: None,

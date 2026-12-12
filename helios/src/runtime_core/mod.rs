@@ -242,6 +242,7 @@ pub struct NativeResources {
     green_partition: Option<persistent_worker::GreenContextPartition>,
     persistent_worker: Option<Arc<persistent_worker::PersistentWorkerRuntime>>,
     async_transfers: Vec<Arc<crate::async_transfer::AsyncTransferRuntime>>,
+    grammar_delivery: Option<crate::grammar_delivery::Binding>,
     applied_stack_limit: Option<stack_limit::AutoStackLimit>,
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
@@ -934,6 +935,7 @@ impl NativeResources {
                 green_partition: None,
                 persistent_worker: None,
                 async_transfers: Vec::new(),
+                grammar_delivery: None,
                 applied_stack_limit: None,
                 shared_cache_plan: None,
                 vmm_sleep: None,
@@ -1928,6 +1930,12 @@ impl NativeResources {
                 let mut nodes = Vec::with_capacity(graph.node_count);
                 let mut has_peer_copies = false;
                 let mut has_peer_access = false;
+                let mut has_grammar_wait = false;
+                let grammar_event_name = core
+                    .execution
+                    .as_ref()
+                    .and_then(|exec| exec.grammar_delivery.as_ref())
+                    .map(|gd| gd.ready_event.as_str());
                 let mut confirmed_max_cluster = 0u32;
                 let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> =
                     HashMap::new();
@@ -2309,6 +2317,9 @@ impl NativeResources {
                             )?;
                         }
                         Node::EventWait { event } => {
+                            if grammar_event_name == Some(event.as_str()) {
+                                has_grammar_wait = true;
+                            }
                             driver.check(
                                 "cuGraphAddEventWaitNode",
                                 (driver.graph_event_wait)(
@@ -2407,6 +2418,19 @@ impl NativeResources {
                 }
                 dependencies.finish()?;
                 records.finish()?;
+                if grammar_event_name.is_some() {
+                    let declared = core
+                        .execution
+                        .as_ref()
+                        .and_then(|exec| exec.graphs.iter().find(|g| g.name == graph.name))
+                        .is_some_and(|g| g.grammar_delivery);
+                    if has_grammar_wait != declared {
+                        return Err(invalid(format!(
+                            "graph {:?} grammar_delivery flag ({declared}) disagrees with its EventWait node ({has_grammar_wait})",
+                            graph.name
+                        )));
+                    }
+                }
                 let mut executable = null_mut();
                 let instantiate_status =
                     (driver.graph_instantiate)(&mut executable, handle, graph.flags);
@@ -2523,6 +2547,40 @@ impl NativeResources {
                     metrics_address,
                     metrics_count,
                 ));
+            }
+            if let Some(execution) = core.execution.as_ref()
+                && let Some(gd) = execution.grammar_delivery.as_ref()
+            {
+                let event = *self
+                    .events
+                    .get(&gd.ready_event)
+                    .ok_or_else(|| invalid("grammar delivery ready_event missing"))?
+                    as usize;
+                let req_cap = protobuf::size(execution.max_active)?
+                    .checked_next_power_of_two()
+                    .ok_or_else(|| invalid("execution max_active overflow"))?;
+                let completion_cap = crate::execution::resolve_completion_token_capacity(
+                    execution.completion_token_capacity,
+                );
+                let descriptor = crate::grammar_delivery::Descriptor {
+                    mailbox_buffer: gd.mailbox_buffer.clone(),
+                    row_mask_index_buffer: gd.row_mask_index_buffer.clone(),
+                    masks_buffer: gd.masks_buffer.clone(),
+                    ready_event: gd.ready_event.clone(),
+                    max_packed_rows: gd.max_packed_rows as usize,
+                    mask_words: gd.mask_words as usize,
+                    commit_token_capacity: gd.commit_token_capacity as usize,
+                    readiness_interval: gd.readiness_interval.map(|v| v as usize),
+                    vocab_word_offset: gd.vocab_word_offset as usize,
+                };
+                let controller = crate::grammar_delivery::Controller::new(
+                    descriptor,
+                    req_cap,
+                    completion_cap,
+                    self.execution_context() as usize,
+                    self.device,
+                )?;
+                self.grammar_delivery = Some(crate::grammar_delivery::Binding { controller, event });
             }
         }
         Ok(())
@@ -3166,6 +3224,7 @@ impl NativeResources {
             }
             self.async_transfers.clear();
             self.persistent_worker = None;
+            self.grammar_delivery = None;
             if had_previous && previous != self.context {
                 (self.driver.context_set)(previous);
             }
@@ -3217,10 +3276,17 @@ impl NativeResources {
 
 impl Drop for NativeResources {
     fn drop(&mut self) {
+        if let Some(gd) = &self.grammar_delivery {
+            gd.controller.cancel();
+        }
         // SAFETY: This owner is the sole resource destroyer. On a failed drain,
         // retain the driver and all GPU resources until process termination.
-        if self.drain_execution_context() && self.destroy_execution_resources() {
-            self.release_reservations_and_context();
+        if self.drain_execution_context() {
+            // Join flare-grammar and free pinned staging while the CUDA context is still live.
+            drop(self.grammar_delivery.take());
+            if self.destroy_execution_resources() {
+                self.release_reservations_and_context();
+            }
         }
     }
 }

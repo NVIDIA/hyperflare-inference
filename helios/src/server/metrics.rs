@@ -98,6 +98,8 @@ pub struct Snapshot {
     pub replay_gpu_ns: u64,
     /// Sum of exposed embedding readiness delay measured by instrumented graphs.
     pub replay_readiness_wait_ns: u64,
+    /// Sum of exposed asynchronous grammar delivery readiness delay measured on GPU.
+    pub grammar_readiness_wait_ns: u64,
     /// Completed graphs with prepared readiness timing outputs.
     pub replay_readiness_samples: u64,
     /// Tokens covered by checkpoints returned from GPU prefix lookups.
@@ -236,6 +238,7 @@ pub(super) struct Metrics {
     pub failed: AtomicU64,
     replay_gpu_ns: AtomicU64,
     replay_readiness_wait_ns: AtomicU64,
+    grammar_readiness_wait_ns: AtomicU64,
     replay_readiness_samples: AtomicU64,
     launches: [AtomicU64; 12],
     sampling_launches: [AtomicU64; 5],
@@ -389,6 +392,7 @@ impl Metrics {
             failed: self.failed.load(Ordering::Relaxed),
             replay_gpu_ns: self.replay_gpu_ns.load(Ordering::Relaxed),
             replay_readiness_wait_ns: self.replay_readiness_wait_ns.load(Ordering::Relaxed),
+            grammar_readiness_wait_ns: self.grammar_readiness_wait_ns.load(Ordering::Relaxed),
             replay_readiness_samples: self.replay_readiness_samples.load(Ordering::Relaxed),
             reused_tokens: self.reused_tokens.load(Ordering::Relaxed),
             cached_pages: self.cached_pages.load(Ordering::Relaxed),
@@ -420,7 +424,10 @@ impl Metrics {
             plot.record(completed_at_ns, raw, prefill);
         }
         if let Some(intervals) = timing.readiness {
-            self.replay_readiness_wait_ns.fetch_add(intervals.wait_ns(), Ordering::Relaxed);
+            self.replay_readiness_wait_ns
+                .fetch_add(intervals.embedding_wait_ns(), Ordering::Relaxed);
+            self.grammar_readiness_wait_ns
+                .fetch_add(intervals.grammar_wait_ns(), Ordering::Relaxed);
             self.replay_readiness_samples.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1034,6 +1041,7 @@ impl Metrics {
         for (name, help, count) in [
             ("replay_gpu_nanoseconds_total", "Sum of maximum rank-local CUDA durations of completed graphs, including readiness waits.", &self.replay_gpu_ns),
             ("replay_readiness_wait_nanoseconds_total", "Exposed embedding readiness delay measured across ranks; includes RAM and disk delivery.", &self.replay_readiness_wait_ns),
+            ("grammar_readiness_wait_nanoseconds_total", "Exposed asynchronous grammar mask readiness delay measured on GPU before logit masking.", &self.grammar_readiness_wait_ns),
             ("replay_readiness_samples_total", "Completed graphs with prepared readiness timing outputs.", &self.replay_readiness_samples),
         ] {
             let _ = writeln!(text, "# HELP flare_{name} {help}\n# TYPE flare_{name} counter\nflare_{name} {}",
@@ -2348,4 +2356,25 @@ fn copy_gate_metrics_render_live_stats_when_attached() {
         .expect("missing wait metric");
     let wait_ns: u64 = wait_line.split_whitespace().nth(1).unwrap().parse().unwrap();
     assert!(wait_ns > 0);
+}
+
+#[cfg(test)]
+#[test]
+fn grammar_readiness_wait_renders_separately_from_embedding_readiness_wait() {
+    let metrics = Metrics::new(0, 0, 0, 8);
+    let raw: Vec<u8> = [100u64, 115, 120]
+        .into_iter()
+        .flat_map(u64::to_ne_bytes)
+        .collect();
+    let readiness = crate::execution::ReadinessIntervals::decode(&raw)
+        .unwrap()
+        .with_grammar_wait(42);
+    let timing = crate::execution::ExecutionTiming {
+        readiness: Some(readiness),
+        ..Default::default()
+    };
+    metrics.replay_completed(1_000, timing, 0);
+    let rendered = metrics.render();
+    assert!(rendered.contains("flare_replay_readiness_wait_nanoseconds_total 15\n"));
+    assert!(rendered.contains("flare_grammar_readiness_wait_nanoseconds_total 42\n"));
 }
