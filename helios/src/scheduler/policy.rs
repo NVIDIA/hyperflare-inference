@@ -401,8 +401,7 @@ impl RequestScheduler {
     }
 
     pub(super) fn eligible(&self, request: &LiveRequest) -> bool {
-        if request.paused_for_park
-            || request.window_snapshot_ready
+        if request.window_snapshot_ready
             || self.request_kind(request).is_none()
             || (request.phase == RequestPhase::Vision && !request.conditioned_inputs_ready)
         {
@@ -416,7 +415,18 @@ impl RequestScheduler {
                     && request.scheduled_consumed < request.prefill_limit() as u64
                     && request.scheduled_consumed < request.prompt_tokens as u64))
                 && request.pending < 2
-                && !request.grammar_constrained)
+                && (!request.grammar_constrained
+                    || (request.phase == RequestPhase::Decode
+                        && self.decode_uses_async_grammar(request))
+                    || (request.phase == RequestPhase::Prefill
+                        && request.async_grammar
+                        && self
+                            .capabilities
+                            .async_grammar_graphs
+                            .iter()
+                            .any(|&(kind, ..)| {
+                                matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                            }))))
         {
             return false;
         }
@@ -1051,6 +1061,9 @@ impl RequestScheduler {
             let Some(predictor) = self.costs.mixed_entry(batch, width, prefill) else {
                 continue;
             };
+            if !self.mixed_allows_request(r, batch, width, prefill) {
+                continue;
+            }
             if r.consumed_tokens < r.prompt_tokens as u64
                 && !r.prompt_logprobs
                 && !r.deferred_prefill
@@ -1296,6 +1309,9 @@ impl RequestScheduler {
                     let Some(request) = entry.request.as_ref() else {
                         continue;
                     };
+                    if !self.mixed_allows_request(request, batch, width, prefill) {
+                        continue;
+                    }
                     let offered = mask & (1 << slot) != 0;
                     if offered && terminal_cleanup(request) {
                         continue;
@@ -1345,6 +1361,9 @@ impl RequestScheduler {
                         if offered && terminal_cleanup(request) {
                             finishing[f] = (slot, values[slot].finish(first_ms, total_ms));
                             f += 1;
+                            continue;
+                        }
+                        if !self.mixed_allows_request(request, batch, width, prefill) {
                             continue;
                         }
                         let promoted_kind = offered
@@ -1468,7 +1487,8 @@ impl RequestScheduler {
                     .flatten();
                 let accepts = |k: GraphKind| {
                     if mixed {
-                        (k == GraphKind::Prefill && !request.deferred_prefill) || k == decode
+                        self.mixed_allows_request(request, batch, width, prefill)
+                            && ((k == GraphKind::Prefill && !request.deferred_prefill) || k == decode)
                     } else {
                         k == following
                     }
@@ -2311,7 +2331,10 @@ impl RequestScheduler {
         })
             || !kind.pipelines()
             || bits(selected).any(|slot| {
-                self.slots[slot].request.as_ref().unwrap().grammar_constrained
+                self.requires_sync_grammar(
+                    self.slots[slot].request.as_ref().unwrap(),
+                    (kind, batch, drafts, capacity, packed, 0),
+                )
             });
         let (selected, rate) = self
             .continuation_candidate(
@@ -2574,7 +2597,9 @@ impl RequestScheduler {
             let mut prefill_slots = [(0usize, 0usize, 0u64); REQUEST_LANES];
             let mut prefill_count = 0usize;
             for (slot, entry) in self.slots.iter().enumerate() {
-                let Some(r) = entry.request.as_ref().filter(|r| self.eligible(r)) else {
+                let Some(r) = entry.request.as_ref().filter(|r| {
+                    self.eligible(r) && self.mixed_allows_request(r, batch, width, prefill)
+                }) else {
                     continue;
                 };
                 match self.request_kind(r) {

@@ -278,10 +278,10 @@ nonzero manifest values. `cost.rs` keys entries by `(kind, batch, tokens,
 drafts, prefill, packed)`—where `packed` identifies packed verification or
 packed multi-request prefill—independent of active row count (smaller captured
 producers retain actual `B/D/W/P`). Observations take max positive rank-local
-CUDA replay interval minus exposed frame-owned embedding-readiness delay
-(RAM/disk/mailbox); service charges and throughput use raw replay/wall times,
-host dispatch/polling are excluded, and missing/zero intervals neither update
-nor freshen estimates.
+CUDA replay interval minus exposed frame-owned embedding-readiness and
+grammar-readiness delay (RAM/disk/mailbox); service charges and throughput use
+raw replay/wall times, host dispatch/polling are excluded, and missing/zero
+intervals neither update nor freshen estimates.
 
 Fixed-work graphs and packed multi-request prefill graphs (`batch >= 2`) take
 the flat 9-sample rolling median (middle-pair mean for even counts `< 9`). Solo
@@ -420,13 +420,16 @@ earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
 chunk (while still releasing unconsumed captures whose fence has completed).
 `SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, `DIFFUSION_ENCODE`,
 `DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state
-ops, unknown/stale costs, grammar, copy-only proposals, host-fed pending
-tokens/committed cursors, history inputs, and phase transitions drain the
-window before replay (and graphs declaring `output_bindings` also set a
-trailing barrier so single-buffered readback storage cannot be overwritten
-before host copy completion; `DIFFUSION_DENOISE` without `output_bindings`
-pipelines and may chain a trailing barrier behind non-barrier
-`DIFFUSION_DENOISE` in the transport layer). Note that
+ops, unknown/stale costs, synchronous host-uploaded grammar constraints,
+copy-only proposals, host-fed pending tokens/committed cursors, history inputs,
+and phase transitions drain the window before replay (graphs declaring
+`ExecutionGraph.grammar_delivery = true` serve asynchronous-grammar requests at
+full speculative widths with two-frame pipelining, while `MIXED` graphs without
+`grammar_delivery` exclude asynchronous-grammar lanes; graphs declaring
+`output_bindings` also set a trailing barrier so single-buffered readback
+storage cannot be overwritten before host copy completion; `DIFFUSION_DENOISE`
+without `output_bindings` pipelines and may chain a trailing barrier behind
+non-barrier `DIFFUSION_DENOISE` in the transport layer). Note that
 multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`)
 conservatively collapses both flags to an empty-queue drain; tail chaining
 applies to single-rank `GraphExecutor` and same-process `ThreadedExecutor`. Checkpoint cuts budget

@@ -1638,7 +1638,7 @@ mod tests {
 
     #[test]
     fn unmeasured_packed_sibling_does_not_zero_measured_round_duration() {
-        let make = |name: &str, drafts, width, packed| GraphDescriptor { output_bindings: vec![],
+        let make = |name: &str, drafts, width, packed| GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Speculative,
             sampling_mode: SamplingMode::General,
@@ -1688,7 +1688,7 @@ mod tests {
     fn snapshot_fixture(batches: &[usize]) -> ActionCosts {
         let graphs: Vec<_> = batches
             .iter()
-            .map(|&batch| GraphDescriptor { output_bindings: vec![],
+            .map(|&batch| GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("snapshot-b{batch}"),
                 kind: GraphKind::Snapshot,
                 sampling_mode: SamplingMode::General,
@@ -1779,7 +1779,7 @@ mod tests {
         use crate::execution::ExecutionTiming;
         use crate::scheduler::{RequestHandle, ScheduledLane};
 
-        let make_prefill = |name: &str, cap: usize| GraphDescriptor { output_bindings: vec![],
+        let make_prefill = |name: &str, cap: usize| GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
@@ -1884,7 +1884,7 @@ mod tests {
         use crate::execution::ExecutionTiming;
         use crate::scheduler::{RequestHandle, ScheduledLane};
 
-        let make_prefill = |name: &str, cap: usize| GraphDescriptor { output_bindings: vec![],
+        let make_prefill = |name: &str, cap: usize| GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
@@ -1968,6 +1968,7 @@ mod tests {
 
     fn make_test_graph(name: &str, kind: GraphKind, batch: usize, cap: usize) -> GraphDescriptor {
         GraphDescriptor { output_bindings: vec![],
+            grammar_delivery: false,
             name: name.into(),
             kind,
             sampling_mode: SamplingMode::General,
@@ -2234,7 +2235,7 @@ mod tests {
     fn mixed_cost_model_tracks_zero_fill_partial_fill_deep_context_and_peer_slope() {
         use crate::scheduler::{MixedStep, RequestHandle, ScheduledLane};
 
-        let make_mixed = |name: &str, batch: usize, width: usize, prefill: usize| GraphDescriptor { output_bindings: vec![],
+        let make_mixed = |name: &str, batch: usize, width: usize, prefill: usize| GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Mixed,
             sampling_mode: SamplingMode::General,

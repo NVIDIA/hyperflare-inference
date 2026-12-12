@@ -534,6 +534,12 @@ def _track_capture_cooperative_policies():
     return track_capture_cooperative_policies()
 
 
+def _track_capture_grammar_delivery():
+    from ignition.components.grammar_delivery import track_capture_grammar_delivery
+
+    return track_capture_grammar_delivery()
+
+
 def _capture_order(names, compiled, coordinator):
     sizes = {name: forward.capture_allocation_sizes for name, forward in compiled.items()}
     return allocation_order(names, sizes, coordinator)
@@ -805,7 +811,11 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         with torch.cuda.stream(warm):
                             before_run(name)
                         stream.wait_stream(warm)
-                    with _track_capture_min_compute_sms() as sm_tracker, _track_capture_cooperative_policies() as coop_policies:
+                    with (
+                        _track_capture_min_compute_sms() as sm_tracker,
+                        _track_capture_cooperative_policies() as coop_policies,
+                        _track_capture_grammar_delivery() as grammar_trace,
+                    ):
                         with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
                             if not pool_primed:
                                 # Prime the shared graph pool with separate work, carry, and 32 MiB
@@ -831,6 +841,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         graph._flare_min_compute_sms = min_compute_sms
                     if coop_policies:
                         graph._flare_cooperative_grid_policies = dict(coop_policies)
+                    graph._flare_grammar_trace = grammar_trace.freeze()
                 except Exception as error:
                     error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
                     raise
