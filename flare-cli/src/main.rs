@@ -396,6 +396,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     }
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
+    config["thinking_token_budget_notice"] =
+        serde_json::json!(configuration.thinking_token_budget_notice());
     phase.finish(config["model_id"].as_str().unwrap_or_default());
     serve(owner, config, progress, cluster, routing, advertise)?;
     #[cfg(unix)]

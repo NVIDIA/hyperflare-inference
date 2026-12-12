@@ -31,6 +31,7 @@ pub struct Settings {
     pub trust_store: Option<PathBuf>,
     pub publisher_keys: Vec<PathBuf>,
     pub thinking_token_budget: Option<u32>,
+    pub thinking_token_budget_notice: Option<String>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
     pub prefix_cache: PrefixCacheOffload,
     pub prefix_cache_background_batch_bytes: Option<usize>,
@@ -231,6 +232,7 @@ impl Settings {
             pool: None,
         };
         let thinking_token_budget = configuration.thinking_token_budget();
+        let thinking_token_budget_notice = configuration.thinking_token_budget_notice().map(str::to_owned);
         let model_concurrency = configuration
             .models
             .into_iter()
@@ -284,6 +286,7 @@ impl Settings {
             trust_store: None,
             publisher_keys: Vec::new(),
             thinking_token_budget,
+            thinking_token_budget_notice,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
             prefix_cache,
             prefix_cache_background_batch_bytes,

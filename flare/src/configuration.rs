@@ -36,6 +36,7 @@ pub struct Server {
     /// advertises and the desktop application does not.
     pub advertise: Option<bool>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
+    pub thinking_token_budget_notice: Option<String>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
 }
 
@@ -103,6 +104,12 @@ impl Configuration {
         if configuration.server.scheduler_checkpoint_extra_work_fraction.is_some_and(|value|
             !value.is_finite() || !(0.0..=1.0).contains(&value)) {
             return Err("server.scheduler_checkpoint_extra_work_fraction must be finite and between zero and one".into());
+        }
+        if let Some(notice) = configuration.server.thinking_token_budget_notice.as_deref() {
+            flare_helios::server::validate_thinking_budget_notice(
+                notice,
+                "server.thinking_token_budget_notice",
+            )?;
         }
         size(configuration.memory.reserve.as_deref(), "memory.reserve")?;
         if let Some(value) = nonempty(configuration.memory.pool_vram.as_deref()) {
@@ -186,6 +193,10 @@ impl Configuration {
         self.server
             .thinking_token_budget
             .map(std::num::NonZeroU32::get)
+    }
+
+    pub fn thinking_token_budget_notice(&self) -> Option<&str> {
+        self.server.thinking_token_budget_notice.as_deref()
     }
 }
 

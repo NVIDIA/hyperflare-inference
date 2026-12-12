@@ -555,6 +555,24 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             budget,
         )?)));
     }
+    if let Some(notice) = body.get("thinking_token_budget_notice") {
+        if notice.is_null() {
+            if protocol != Protocol::Completions {
+                options.thinking_budget_notice = ThinkingBudgetNotice::Disabled;
+            }
+        } else {
+            if protocol == Protocol::Completions {
+                return Err(
+                    "thinking_token_budget_notice is not supported by raw Completions".into(),
+                );
+            }
+            let text = notice
+                .as_str()
+                .ok_or("thinking_token_budget_notice must be a nonempty string")?;
+            validate_thinking_budget_notice(text, "thinking_token_budget_notice")?;
+            options.thinking_budget_notice = ThinkingBudgetNotice::Custom(text.to_owned());
+        }
+    }
     let limit = match protocol {
         Protocol::Responses => body.get("max_output_tokens"),
         Protocol::Chat => body
@@ -1941,6 +1959,77 @@ mod native_prompt_tests {
     }
 
     #[test]
+    fn thinking_token_budget_notice_decodes_on_conversation_protocols() {
+        for protocol in [Protocol::Chat, Protocol::Responses, Protocol::Messages] {
+            let mut body = match protocol {
+                Protocol::Responses => json!({"input":"Hello"}),
+                _ => json!({"messages":[{"role":"user","content":"Hello"}],"max_tokens":32}),
+            };
+            assert_eq!(
+                decode(protocol, body.clone(), false)
+                    .unwrap()
+                    .request
+                    .options
+                    .thinking_budget_notice,
+                ThinkingBudgetNotice::Default
+            );
+            body["thinking_token_budget_notice"] = json!("\nTime is up, write your answer.\n");
+            assert_eq!(
+                decode(protocol, body.clone(), false)
+                    .unwrap()
+                    .request
+                    .options
+                    .thinking_budget_notice,
+                ThinkingBudgetNotice::Custom("\nTime is up, write your answer.\n".into())
+            );
+            body["thinking_token_budget_notice"] = Value::Null;
+            assert_eq!(
+                decode(protocol, body.clone(), false)
+                    .unwrap()
+                    .request
+                    .options
+                    .thinking_budget_notice,
+                ThinkingBudgetNotice::Disabled
+            );
+            for value in [
+                json!(""),
+                json!("x".repeat(MAX_THINKING_BUDGET_NOTICE_BYTES + 1)),
+                json!(16),
+                json!(true),
+                json!({}),
+                json!([]),
+            ] {
+                body["thinking_token_budget_notice"] = value;
+                let error = decode(protocol, body.clone(), false).err().unwrap();
+                assert!(
+                    error.to_string().contains("thinking_token_budget_notice"),
+                    "{error}"
+                );
+            }
+        }
+        assert_eq!(
+            decode(
+                Protocol::Completions,
+                json!({"prompt":"Hello","thinking_token_budget_notice":null}),
+                false
+            )
+            .unwrap()
+            .request
+            .options
+            .thinking_budget_notice,
+            ThinkingBudgetNotice::Default
+        );
+        let error = decode(
+            Protocol::Completions,
+            json!({"prompt":"Hello","thinking_token_budget_notice":"Wrap up."}),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("thinking_token_budget_notice"));
+    }
+
+    #[test]
     fn messages_budgets_agree_and_keep_effort_mapping() {
         for mode in ["enabled", "adaptive"] {
             for (budget, effort) in [
@@ -2451,6 +2540,90 @@ mod native_prompt_tests {
         let cut = messages.prompt.reasoning_cut.as_ref().unwrap();
         assert_eq!(cut.close, vec![end_message, model_tok, text_tok]);
         assert_eq!(cut.after, 16);
+
+        // Custom wrap-up notice prepends ordinary tokens before <|end_message|> + text frame opener.
+        let notice = "Hi";
+        let notice_ids = frontend.encode_ordinary(notice).unwrap();
+        assert!(!notice_ids.is_empty());
+        let with_notice = prepare(
+            Protocol::Chat,
+            json!({
+                "max_tokens": 32,
+                "thinking_token_budget": 16,
+                "thinking_token_budget_notice": notice,
+                "messages": [{"role": "user", "content": "Hi"}]
+            }),
+        );
+        let mut expected_close = notice_ids.clone();
+        expected_close.extend([end_message, model_tok, text_tok]);
+        assert_eq!(
+            with_notice.prompt.reasoning_cut.as_ref().unwrap().close,
+            expected_close
+        );
+
+        // Tight remaining capacity prioritizes structural close + frame opener over the optional notice.
+        let tight_budget = 32 - (1 + 2 + notice_ids.len() as u32);
+        let tight_notice = prepare(
+            Protocol::Chat,
+            json!({
+                "max_tokens": 32,
+                "thinking_token_budget": tight_budget,
+                "thinking_token_budget_notice": notice,
+                "messages": [{"role": "user", "content": "Hi"}]
+            }),
+        );
+        assert_eq!(
+            tight_notice.prompt.reasoning_cut.as_ref().unwrap().close,
+            vec![end_message, model_tok, text_tok]
+        );
+
+        // Structured output grammar skips both notice and frame opener so single-token grammar close holds.
+        let grammar_notice = prepare(
+            Protocol::Chat,
+            json!({
+                "max_tokens": 32,
+                "thinking_token_budget": 16,
+                "thinking_token_budget_notice": notice,
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "user", "content": "Hi"}]
+            }),
+        );
+        assert_eq!(
+            grammar_notice.prompt.reasoning_cut.as_ref().unwrap().close,
+            vec![end_message]
+        );
+
+        // Notice without thinking_token_budget or containing the close delimiter is rejected.
+        for bad_body in [
+            json!({
+                "max_tokens": 32,
+                "thinking_token_budget_notice": notice,
+                "messages": [{"role": "user", "content": "Hi"}]
+            }),
+            json!({
+                "max_tokens": 32,
+                "thinking_token_budget": 16,
+                "thinking_token_budget_notice": "Hi <|end_message|>",
+                "messages": [{"role": "user", "content": "Hi"}]
+            }),
+        ] {
+            let decoded = decode(Protocol::Chat, bad_body, false).unwrap();
+            let error = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                error.to_string().contains("thinking_token_budget_notice"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

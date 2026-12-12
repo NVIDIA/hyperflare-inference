@@ -147,6 +147,32 @@ impl ThinkingBudget {
     }
 }
 
+pub const MAX_THINKING_BUDGET_NOTICE_BYTES: usize = 1024;
+
+pub fn validate_thinking_budget_notice(value: &str, label: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(format!("{label} must be a nonempty string").into());
+    }
+    if value.len() > MAX_THINKING_BUDGET_NOTICE_BYTES {
+        return Err(format!(
+            "{label} exceeds {MAX_THINKING_BUDGET_NOTICE_BYTES} bytes"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ThinkingBudgetNotice {
+    /// Inherit `[server] thinking_token_budget_notice` when a thinking budget is active.
+    #[default]
+    Default,
+    /// Explicitly disable any operator-configured wrap-up notice (`null`).
+    Disabled,
+    /// Inject caller-supplied wrap-up text before the forced reasoning close delimiter.
+    Custom(String),
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
     pub sampling: Sampling,
@@ -156,6 +182,7 @@ pub struct Options {
     pub effort: Option<Effort>,
     pub output_limit: Option<u64>,
     pub thinking_budget: Option<ThinkingBudget>,
+    pub thinking_budget_notice: ThinkingBudgetNotice,
     pub stops: Vec<String>,
     pub token_stops: Vec<Vec<u32>>,
     pub constraint: Option<Constraint>,

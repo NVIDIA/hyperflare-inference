@@ -490,6 +490,20 @@ impl Bootstrap {
                     .filter(|&value| value > 0)
                     .ok_or("server configuration thinking_token_budget must be a positive 32-bit integer"))
                 .transpose()?,
+            thinking_token_budget_notice: object
+                .get("thinking_token_budget_notice")
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    let text = value
+                        .as_str()
+                        .ok_or("server configuration thinking_token_budget_notice must be a nonempty string")?;
+                    super::inference::validate_thinking_budget_notice(
+                        text,
+                        "server configuration thinking_token_budget_notice",
+                    )?;
+                    Ok::<_, crate::Error>(text.to_owned())
+                })
+                .transpose()?,
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
             served_names,
             context_hint: optional_text("context_hint")?,
@@ -562,6 +576,7 @@ impl ServerConfig {
         frontend: &Frontend,
         model: &ModelConfig,
     ) -> Result<()> {
+        let mut budget_close = None;
         if self.thinking_token_budget.is_some() {
             reject_for_diffusion(model.contract.is_diffusion_only(), "thinking_token_budget")?;
             let unsupported = "server configuration thinking_token_budget is not supported by this model's reasoning format";
@@ -580,9 +595,19 @@ impl ServerConfig {
                 &[],
             )
             .map_err(|error| format!("{unsupported}: {error}"))?;
-            super::request::thinking_budget_close(frontend, model, output.content.start)
-                .map_err(|error| format!("server configuration {error}"))?
-                .ok_or(unsupported)?;
+            budget_close = Some(
+                super::request::thinking_budget_close(frontend, model, output.content.start)
+                    .map_err(|error| format!("server configuration {error}"))?
+                    .ok_or(unsupported)?,
+            );
+        }
+        if let Some(notice) = self.thinking_token_budget_notice.as_deref() {
+            reject_for_diffusion(
+                model.contract.is_diffusion_only(),
+                "thinking_token_budget_notice",
+            )?;
+            super::request::thinking_budget_notice_tokens(frontend, model, budget_close, notice)
+                .map_err(|error| format!("server configuration {error}"))?;
         }
         Ok(())
     }
@@ -847,6 +872,43 @@ mod tests {
                 });
             let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
             assert_eq!(loaded.server.thinking_token_budget, Some(16));
+            assert_eq!(loaded.server.thinking_token_budget_notice, None);
+
+            // Valid server wrap-up notice works both with and without server thinking_token_budget.
+            let mut with_notice = configured.clone();
+            with_notice["thinking_token_budget_notice"] = json!("hello");
+            let loaded = Bootstrap::load(&with_notice.to_string(), &manifest).unwrap();
+            assert_eq!(loaded.server.thinking_token_budget, Some(16));
+            assert_eq!(
+                loaded.server.thinking_token_budget_notice.as_deref(),
+                Some("hello")
+            );
+
+            let mut notice_only = configured.clone();
+            notice_only.as_object_mut().unwrap().remove("thinking_token_budget");
+            notice_only["thinking_token_budget_notice"] = json!("hello");
+            let loaded = Bootstrap::load(&notice_only.to_string(), &manifest).unwrap();
+            assert_eq!(loaded.server.thinking_token_budget, None);
+            assert_eq!(
+                loaded.server.thinking_token_budget_notice.as_deref(),
+                Some("hello")
+            );
+
+            for bad_notice in [
+                json!(""),
+                json!("x".repeat(super::super::inference::MAX_THINKING_BUDGET_NOTICE_BYTES + 1)),
+                json!(42),
+                json!(true),
+                json!("hello <|end_message|>"),
+            ] {
+                let mut bad = notice_only.clone();
+                bad["thinking_token_budget_notice"] = bad_notice;
+                let error = Bootstrap::load(&bad.to_string(), &manifest).err().unwrap();
+                assert!(
+                    error.to_string().contains("thinking_token_budget_notice"),
+                    "{error}"
+                );
+            }
         }
         for (selector, expected) in [
             (1, PromptEncoder::DeepseekV4),

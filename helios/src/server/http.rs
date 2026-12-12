@@ -352,6 +352,25 @@ pub(super) async fn start_generation(
                 decoded.request.options.thinking_budget.or(prepare_state
                     .thinking_token_budget
                     .map(|tokens| super::inference::ThinkingBudget::Required(u64::from(tokens))));
+            match &decoded.request.options.thinking_budget_notice {
+                super::inference::ThinkingBudgetNotice::Custom(_)
+                    if decoded.request.options.thinking_budget.is_none() =>
+                {
+                    return Err(PreparationError::Http(
+                        StatusCode::BAD_REQUEST,
+                        "thinking_token_budget_notice requires thinking_token_budget".into(),
+                    ));
+                }
+                super::inference::ThinkingBudgetNotice::Default
+                    if decoded.request.options.thinking_budget.is_some() =>
+                {
+                    if let Some(notice) = prepare_state.thinking_token_budget_notice.clone() {
+                        decoded.request.options.thinking_budget_notice =
+                            super::inference::ThinkingBudgetNotice::Custom(notice);
+                    }
+                }
+                _ => {}
+            }
         }
         let (model, grammar) = prepare_state.text_runtime().map_err(PreparationError::Failure)?;
         let tool_grammars = decoded

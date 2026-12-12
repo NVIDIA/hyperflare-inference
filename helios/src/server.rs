@@ -12,6 +12,7 @@ mod diffusion_runtime;
 mod http;
 mod images;
 mod inference;
+pub use inference::validate_thinking_budget_notice;
 mod listener;
 mod latency;
 pub use latency::FirstResponseSnapshot;
@@ -136,6 +137,8 @@ pub struct ServerConfig {
     pub served_names: Vec<String>,
     /// Default reasoning-token cap for conversational requests without a budget.
     pub thinking_token_budget: Option<u32>,
+    /// Optional wrap-up notice injected inside reasoning before a forced budget close.
+    pub thinking_token_budget_notice: Option<String>,
     /// Setting that raises the per-request context, appended to context rejections.
     pub context_hint: String,
     /// Setting that raises request or page capacity, appended to capacity rejections.
@@ -155,6 +158,7 @@ impl Default for ServerConfig {
             api_key: None,
             served_names: Vec::new(),
             thinking_token_budget: None,
+            thinking_token_budget_notice: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
@@ -341,6 +345,7 @@ struct HttpState {
     ids: AtomicU64,
     api_key: Option<String>,
     thinking_token_budget: Option<u32>,
+    thinking_token_budget_notice: Option<String>,
     context_hint: String,
     capacity_hint: String,
     response_model: String,
@@ -599,6 +604,7 @@ impl Server {
             ids: AtomicU64::new(1),
             api_key: config.api_key.clone(),
             thinking_token_budget: config.thinking_token_budget,
+            thinking_token_budget_notice: config.thinking_token_budget_notice.clone(),
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
             response_model: models::response_name(runtime.config(), &config.served_names).to_owned(),
@@ -903,6 +909,7 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
             &state.capabilities,
             served_names,
             state.thinking_token_budget,
+            state.thinking_token_budget_notice.as_deref(),
         ))
         .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/edits", post(images::edit).layer(middleware::from_fn_with_state(state.clone(), admit_http)))

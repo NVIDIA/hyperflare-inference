@@ -443,16 +443,33 @@ pub(super) fn prepare_validated_inference_with_prefix(
             }
             close
         };
+        let notice_tokens = match &opts.thinking_budget_notice {
+            super::inference::ThinkingBudgetNotice::Custom(notice) => {
+                thinking_budget_notice_tokens(frontend, config, close, notice)?
+            }
+            super::inference::ThinkingBudgetNotice::Default
+            | super::inference::ThinkingBudgetNotice::Disabled => Vec::new(),
+        };
         if let Some(close) = close {
             (budget.tokens() < u64::from(max_new_tokens)).then(|| {
                 let budget = budget.tokens() as u32;
                 let after = max_new_tokens - budget;
-                let mut tokens = vec![close];
+                let mut tokens = Vec::new();
                 if grammar.is_none() {
                     let tail = output.reasoning_close_tail();
-                    if !tail.is_empty() && tokens.len() + tail.len() < after as usize {
+                    let include_tail = !tail.is_empty() && 1 + tail.len() < after as usize;
+                    let structural_len = 1 + if include_tail { tail.len() } else { 0 };
+                    if !notice_tokens.is_empty()
+                        && notice_tokens.len() + structural_len < after as usize
+                    {
+                        tokens.extend(notice_tokens);
+                    }
+                    tokens.push(close);
+                    if include_tail {
                         tokens.extend(tail);
                     }
+                } else {
+                    tokens.push(close);
                 }
                 max_new_tokens = budget;
                 ReasoningCut {
@@ -465,6 +482,12 @@ pub(super) fn prepare_validated_inference_with_prefix(
             None
         }
     } else {
+        if matches!(
+            opts.thinking_budget_notice,
+            super::inference::ThinkingBudgetNotice::Custom(_)
+        ) {
+            return Err("thinking_token_budget_notice requires thinking_token_budget".into());
+        }
         None
     };
     let ignore_eos = opts.ignore_eos;
@@ -686,6 +709,59 @@ pub(super) fn thinking_budget_close(
         [close] => Some(*close),
         _ => None,
     })
+}
+
+pub(super) fn thinking_budget_notice_tokens(
+    frontend: &Frontend,
+    config: &ModelConfig,
+    close: Option<u32>,
+    notice: &str,
+) -> Result<Vec<u32>> {
+    super::inference::validate_thinking_budget_notice(notice, "thinking_token_budget_notice")?;
+    let close_id = if let Some(close) = close {
+        Some(close)
+    } else if let Some(syntax) = &config.contract.frontend.reasoning {
+        let encoded = frontend.encode(&syntax.close, false)?;
+        match encoded.as_slice() {
+            [id] => Some(*id),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(syntax) = &config.contract.frontend.reasoning {
+        if !syntax.close.is_empty() && notice.contains(&syntax.close) {
+            return Err(
+                "thinking_token_budget_notice must not contain the reasoning close delimiter"
+                    .into(),
+            );
+        }
+        if syntax
+            .terminal_markers
+            .iter()
+            .any(|marker| !marker.is_empty() && notice.contains(marker))
+        {
+            return Err(
+                "thinking_token_budget_notice must not contain a reasoning terminal marker".into(),
+            );
+        }
+    }
+    let tokens = frontend.encode_ordinary(notice)?;
+    if tokens.is_empty() {
+        return Err("thinking_token_budget_notice must encode to at least one token".into());
+    }
+    if tokens
+        .iter()
+        .any(|token| config.eos_token_ids.contains(token))
+    {
+        return Err("thinking_token_budget_notice must not contain end-of-sequence tokens".into());
+    }
+    if close_id.is_some_and(|id| tokens.contains(&id)) {
+        return Err(
+            "thinking_token_budget_notice must not contain the reasoning close token".into(),
+        );
+    }
+    Ok(tokens)
 }
 
 fn output_limit(

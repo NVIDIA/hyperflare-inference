@@ -413,7 +413,7 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_checkpoint_extra_work_fraction` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `thinking_token_budget_notice`, `scheduler_checkpoint_extra_work_fraction` |
 | `[defaults]` | `model`, `max_concurrency` | — |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file` |
 | `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
@@ -436,7 +436,8 @@ filename or `--served-model-name` (conflicts error unless `--max-concurrency`
 overrides). On `orbit run`, host `[memory] reserve` applies when neither flags
 nor a saved group set `--memory-limit` and never persists into saved group
 definitions. Sampling defaults and bounds come from core metadata (only
-`[server] thinking_token_budget` is configurable).
+`[server] thinking_token_budget` and `[server] thinking_token_budget_notice` are
+configurable).
 
 ### 3.4 Configuration boundaries
 

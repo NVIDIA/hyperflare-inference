@@ -27,6 +27,7 @@ def test_absent_default_file_yields_built_in_values(tmp_path, monkeypatch):
     assert configuration.get("server.host") == Setting("127.0.0.1", "default")
     assert configuration.get("server.port") == Setting(8000, "default")
     assert configuration.get("server.thinking_token_budget") == Setting(None, "default")
+    assert configuration.get("server.thinking_token_budget_notice") == Setting(None, "default")
     assert configuration.get("server.advertise") == Setting(True, "default")
     assert configuration.reserve_bytes == 0 and configuration.model is None
     assert configuration.directory("hub_cache") == tmp_path / ".cache/huggingface/hub"
@@ -73,6 +74,7 @@ host = "0.0.0.0"
 port = 9000
 advertise = false
 thinking_token_budget = 1536
+thinking_token_budget_notice = "\\nTime is up, write your answer now.\\n"
 
 [defaults]
 model = "qwen3.8-flash"
@@ -88,6 +90,9 @@ max_concurrency = 2
     assert configuration.get("server.port") == Setting(9000, "[server]")
     assert configuration.get("server.port", 7000) == Setting(7000, "flag")
     assert configuration.get("server.thinking_token_budget") == Setting(1536, "[server]")
+    assert configuration.get("server.thinking_token_budget_notice") == Setting(
+        "\nTime is up, write your answer now.\n", "[server]"
+    )
     assert configuration.get("server.advertise") == Setting(False, "[server]")
     assert configuration.model == "qwen3.8-flash" and configuration.reserve_bytes == 16 << 30
 
@@ -176,6 +181,10 @@ def test_export_recipe_parameter_keys_are_rejected_in_config_toml(tmp_path, text
     ("[server]\nthinking_token_budget = 1.5\n", "must be int"),
     ("[server]\nthinking_token_budget = true\n", "must be int"),
     ("[server]\nthinking_token_budget = \"1536\"\n", "must be int"),
+    ("[server]\nthinking_token_budget_notice = \"\"\n", "nonempty string"),
+    (f'[server]\nthinking_token_budget_notice = "{"x" * 1025}"\n', "exceeds 1024 bytes"),
+    ("[server]\nthinking_token_budget_notice = 42\n", "must be str"),
+    ("[server]\nthinking_token_budget_notice = true\n", "must be str"),
     ("[defaults]\nmax_concurrency = true\n", "must be int"),
     ("[defaults]\nmax_concurrency = 0\n", "at least 1"),
     ("[memory]\nconversation_cache = 16\n", "unknown key conversation_cache"),
@@ -351,6 +360,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "api_key"): '"secret"',
         ("server", "advertise"): "false",
         ("server", "thinking_token_budget"): "1024",
+        ("server", "thinking_token_budget_notice"): '"Time is up, write your answer."',
         ("server", "scheduler_checkpoint_extra_work_fraction"): "0.1",
         ("defaults", "max_concurrency"): "4",
         ("models", "max_concurrency"): "2",

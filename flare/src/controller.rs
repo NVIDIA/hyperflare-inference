@@ -2923,6 +2923,8 @@ impl Worker {
         let phase = progress.phase("Load tokenizer", None);
         let mut config = owner.server_config().clone();
         config["thinking_token_budget"] = serde_json::json!(self.settings.thinking_token_budget);
+        config["thinking_token_budget_notice"] =
+            serde_json::json!(self.settings.thinking_token_budget_notice);
         if let Some(fraction) = self.settings.scheduler_checkpoint_extra_work_fraction {
             config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
         }

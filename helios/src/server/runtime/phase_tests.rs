@@ -1101,6 +1101,172 @@ fn reasoning_budget_streams_reasoning_then_content_on_chat_and_messages() {
 }
 
 #[test]
+fn reasoning_budget_notice_injects_into_reasoning_and_transitions_to_content() {
+    use crate::server::protocol::{Encoder, PromptUsage, Protocol};
+    use serde_json::json;
+    for protocol in [Protocol::Chat, Protocol::Messages] {
+        let fixture = Fixture::reasoning();
+        let token = |text| fixture.frontend.tokenizer().token_to_id(text).unwrap();
+        let close = token("</think>");
+        let notice_tokens = fixture.frontend.encode_ordinary("cd").unwrap();
+        assert_eq!(notice_tokens, vec![token("c"), token("d")]);
+        let (incoming, mut generation, mut decoder, prompt_tokens) = prepared_budget_request(
+            &fixture,
+            protocol,
+            json!({
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 8,
+                "thinking_token_budget": 2,
+                "thinking_token_budget_notice": "cd",
+                "add_generation_prompt": true,
+                "stream": true
+            }),
+        );
+        let cut = incoming.prompt.reasoning_cut.as_ref().unwrap();
+        assert_eq!(cut.close, vec![token("c"), token("d"), close]);
+        assert_eq!(cut.after, 6);
+        let mut encoder = Encoder::new(
+            protocol,
+            "cut-notice".into(),
+            "local".into(),
+            0,
+            1,
+            vec![PromptUsage {
+                tokens: prompt_tokens,
+                image_tokens: 0,
+            }],
+            vec![],
+            crate::server::inference::ToolChoice::Auto,
+            true,
+            true,
+            json!({}),
+        );
+        let mut frames = encoder.start();
+        let (sender, receiver) = mpsc::channel();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        let _ = worker.admit().unwrap();
+        let mut sequence = 0;
+        // Pass 1 hits the 2-token thinking budget while reasoning is still open.
+        budget_pass(&mut worker, &mut sequence, &[token("b"), token("b")]);
+        let (parked_incoming, parked) = worker.parked.front().unwrap();
+        assert_eq!(
+            &parked_incoming.prompt.tokens[prompt_tokens..],
+            &[token("b"), token("b"), token("c"), token("d"), close]
+        );
+        assert_eq!(parked_incoming.prompt.max_new_tokens, 3);
+        assert_eq!(parked.carried.generated_tokens, 5);
+        assert_eq!(worker.metrics.snapshot(false).reasoning_budget_cuts, 1);
+        let _ = worker.admit().unwrap();
+        // Pass 2 generates 3 answer tokens after the injected notice + </think>.
+        budget_pass(
+            &mut worker,
+            &mut sequence,
+            &[token("x"), token("x"), token("x")],
+        );
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::Token(tok) => {
+                    frames.extend(encoder.apply(0, decoder.push(tok).unwrap()).unwrap())
+                }
+                GenerationEvent::Finished {
+                    termination,
+                    generated_tokens,
+                    reused_prompt_tokens,
+                    ..
+                } => {
+                    frames.extend(encoder.apply(0, decoder.finish(termination).unwrap()).unwrap());
+                    frames.extend(
+                        encoder
+                            .finish(0, termination, generated_tokens, reused_prompt_tokens, None)
+                            .unwrap(),
+                    );
+                }
+                GenerationEvent::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        let (reasoning, content) = if protocol == Protocol::Chat {
+            (
+                frames
+                    .iter()
+                    .filter_map(|f| f.data["choices"][0]["delta"]["reasoning_content"].as_str())
+                    .collect::<String>(),
+                frames
+                    .iter()
+                    .filter_map(|f| f.data["choices"][0]["delta"]["content"].as_str())
+                    .collect::<String>(),
+            )
+        } else {
+            (
+                frames
+                    .iter()
+                    .filter_map(|f| f.data["delta"]["thinking"].as_str())
+                    .collect::<String>(),
+                frames
+                    .iter()
+                    .filter_map(|f| f.data["delta"]["text"].as_str())
+                    .collect::<String>(),
+            )
+        };
+        assert_eq!((reasoning.as_str(), content.as_str()), ("bbcd", "xxx"));
+        assert_eq!(
+            encoder.usage_value()[if protocol == Protocol::Chat {
+                "completion_tokens"
+            } else {
+                "output_tokens"
+            }],
+            8
+        );
+    }
+
+    // Notice containing a reasoning terminal marker is rejected before generation.
+    let mut fixture = Fixture::reasoning();
+    fixture
+        .config
+        .contract
+        .frontend
+        .reasoning
+        .as_mut()
+        .unwrap()
+        .terminal_markers = vec!["<tool_call>".into()];
+    let decoded = crate::server::protocol::decode(
+        Protocol::Chat,
+        json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 8,
+            "thinking_token_budget": 2,
+            "thinking_token_budget_notice": "c <tool_call>",
+            "add_generation_prompt": true
+        }),
+        false,
+    )
+    .unwrap();
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let error = crate::server::request::prepare_inference(
+        &fixture.frontend,
+        None,
+        &compiler,
+        &fixture.config,
+        &decoded.request,
+        0,
+        false,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        error.to_string().contains("thinking_token_budget_notice"),
+        "{error}"
+    );
+}
+
+#[test]
 fn reasoning_budget_does_not_readmit_eos_or_user_stops() {
     for (strings, sequences, samples, generated) in [
         (vec![], vec![], vec![5], 1),
@@ -4914,6 +5080,7 @@ fn http_state_for(
         ids: Default::default(),
         api_key,
         thinking_token_budget: None,
+        thinking_token_budget_notice: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model,
@@ -5796,6 +5963,134 @@ async fn http_operator_thinking_budget_defaults_and_request_overrides() {
             }
             response.abort();
         }
+    }
+}
+
+#[tokio::test]
+async fn http_operator_thinking_budget_notice_defaults_overrides_and_validation() {
+    use super::super::http;
+    use axum::{Extension, extract::State, http::StatusCode};
+    use serde_json::json;
+
+    // 1. Server with both thinking_token_budget and thinking_token_budget_notice:
+    //    omitted inherits default, custom string overrides, null suppresses default.
+    for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+        for (override_val, expected_prefix) in [
+            (None, vec!["c"]),
+            (Some(json!("d")), vec!["d"]),
+            (Some(serde_json::Value::Null), vec![]),
+        ] {
+            let fixture = Fixture::reasoning();
+            let token = |text| fixture.frontend.tokenizer().token_to_id(text).unwrap();
+            let close = token("</think>");
+            let expected_close: Vec<u32> = expected_prefix
+                .iter()
+                .map(|t| token(t))
+                .chain(std::iter::once(close))
+                .collect();
+            let (sender, receiver) = mpsc::sync_channel(4);
+            let mut state = http_state_for(fixture, sender, None, &[]);
+            Arc::get_mut(&mut state).unwrap().thinking_token_budget = Some(2);
+            Arc::get_mut(&mut state).unwrap().thinking_token_budget_notice = Some("c".into());
+            let mut body = json!({
+                "model": "qwen-worker-phases",
+                "max_tokens": 8,
+                "max_output_tokens": 8,
+                "add_generation_prompt": true
+            });
+            if path == "/v1/responses" {
+                body["input"] = json!("a");
+            } else {
+                body["messages"] = json!([{"role": "user", "content": "a"}]);
+            }
+            if let Some(val) = override_val {
+                body["thinking_token_budget_notice"] = val;
+            }
+            let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("anthropic-version", "2023-06-01")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let response = tokio::spawn(http::generate(State(state), Extension(ingress), request));
+            let incoming = tokio::task::spawn_blocking(move || {
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .into_text()
+            })
+            .await
+            .unwrap();
+            let cut = incoming[0].prompt.reasoning_cut.as_ref().unwrap();
+            assert_eq!(cut.close, expected_close, "path={path}");
+            response.abort();
+        }
+    }
+
+    // 2. Server with ONLY thinking_token_budget_notice (no default budget):
+    //    budgetless request succeeds uncapped, budgeted request inherits server notice,
+    //    and budgetless request with an explicit notice returns HTTP 400.
+    {
+        let fixture = Fixture::reasoning();
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let mut state = http_state_for(fixture, sender, None, &[]);
+        Arc::get_mut(&mut state).unwrap().thinking_token_budget_notice = Some("c".into());
+        let body = json!({
+            "model": "qwen-worker-phases",
+            "max_tokens": 8,
+            "add_generation_prompt": true,
+            "messages": [{"role": "user", "content": "a"}]
+        });
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = tokio::spawn(http::generate(State(state), Extension(ingress), request));
+        let incoming = tokio::task::spawn_blocking(move || {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .into_text()
+        })
+        .await
+        .unwrap();
+        assert!(incoming[0].prompt.reasoning_cut.is_none());
+        assert_eq!(incoming[0].prompt.max_new_tokens, 8);
+        response.abort();
+    }
+    {
+        let fixture = Fixture::reasoning();
+        let (sender, _receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        let body = json!({
+            "model": "qwen-worker-phases",
+            "max_tokens": 8,
+            "thinking_token_budget_notice": "c",
+            "add_generation_prompt": true,
+            "messages": [{"role": "user", "content": "a"}]
+        });
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = http::generate(State(state), Extension(ingress), request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            text.contains("thinking_token_budget_notice requires thinking_token_budget"),
+            "{text}"
+        );
     }
 }
 
@@ -14667,6 +14962,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         ids: Default::default(),
         api_key: Some("secret-admin-key".into()),
         thinking_token_budget: None,
+        thinking_token_budget_notice: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
@@ -15003,6 +15299,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         ids: Default::default(),
         api_key: None,
         thinking_token_budget: None,
+        thinking_token_budget_notice: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),

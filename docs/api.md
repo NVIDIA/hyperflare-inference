@@ -513,9 +513,17 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   stops are mutually exclusive.
 - **`thinking_token_budget` & reasoning effort.** Positive 32-bit integer on
   Chat, Responses, and Messages (defaultable via `[server] thinking_token_budget`;
-  raw Completions rejects it). At the cap, if reasoning is open with remaining
+  raw Completions rejects it). Optional `thinking_token_budget_notice` (nonempty
+  UTF-8 string up to 1,024 bytes; defaultable via `[server]
+  thinking_token_budget_notice`, or `null` per request to suppress an operator
+  default; raw Completions and budgetless requests reject custom notices) is
+  encoded as ordinary text without special tokens and injected immediately before
+  the forced close delimiter when no structured grammar is active and remaining
+  capacity fits the notice, close delimiter, optional frame opener, and at least
+  one answer token. At the cap, if reasoning is open with remaining
   budget and grammar allows, Helios trims incomplete UTF-8 tail tokens from the
-  re-prefilled continuation context and injects the single-token close
+  re-prefilled continuation context and injects the notice (if active and
+  fitting) plus the single-token close
   delimiter (counted in usage, omitted from logprobs); on TMLv0 `ContentHeaders`
   with no active tools/grammar and remaining capacity, it also emits
   `<|message_model|><|content_text|>` after `<|end_message|>`. On Messages,
@@ -549,7 +557,7 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
 of token-ID arrays (empty text needs BOS; empty token arrays fail) without chat
 templates or parsers. `n` generates choices indexed `prompt_index * n +
 choice_index` with advancing seed (`best_of == n`; rejects `suffix`, `tools`,
-`tool_choice`, `thinking_token_budget`). `max_tokens: 0` tokenizes/echoes
+`tool_choice`, `thinking_token_budget`, `thinking_token_budget_notice`). `max_tokens: 0` tokenizes/echoes
 without GPU submission unless prompt scoring is requested.
 
 ## Image generation and editing

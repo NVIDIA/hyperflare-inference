@@ -45,6 +45,7 @@ impl ModelCatalog {
         capabilities: &CoreCapabilities,
         served_names: &[String],
         thinking_token_budget: Option<u32>,
+        thinking_token_budget_notice: Option<&str>,
     ) -> Self {
         // The timestamp describes this serving instance, not the source checkpoint.
         let created = SystemTime::now()
@@ -112,6 +113,10 @@ impl ModelCatalog {
             flare.insert(
                 "thinking_token_budget".into(),
                 json!(thinking_token_budget),
+            );
+            flare.insert(
+                "thinking_token_budget_notice".into(),
+                json!(thinking_token_budget_notice),
             );
             flare.insert("sampling_ranges".into(), json!(model.sampling_ranges));
         }
@@ -319,6 +324,7 @@ pub(super) fn router<S>(
     capabilities: &CoreCapabilities,
     served_names: &[String],
     thinking_token_budget: Option<u32>,
+    thinking_token_budget_notice: Option<&str>,
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -336,6 +342,7 @@ where
             capabilities,
             served_names,
             thinking_token_budget,
+            thinking_token_budget_notice,
         )))
 }
 
@@ -469,13 +476,14 @@ mod tests {
     #[test]
     fn metadata_reports_effective_limits_and_prepared_modalities() {
         let mut model = config();
-        let text = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
+        let text = ModelCatalog::new(&model, &capabilities_for(&model), &[], None, None).card;
         assert_eq!(text["max_model_len"], 8192);
         assert_eq!(text["flare"]["max_concurrency"], 3);
         assert_eq!(text["flare"]["prefill_chunk_size"], 512);
         assert_eq!(text["flare"]["vocab_size"], 1024);
         assert_eq!(text["flare"]["default_max_tokens"], 2048);
         assert_eq!(text["flare"]["thinking_token_budget"], Value::Null);
+        assert_eq!(text["flare"]["thinking_token_budget_notice"], Value::Null);
         assert_eq!(
             text["flare"]["sampling_defaults"],
             json!(model.sampling_defaults)
@@ -501,7 +509,7 @@ mod tests {
             },
         ];
         let parameter_card =
-            ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
+            ModelCatalog::new(&model, &capabilities_for(&model), &[], None, None).card;
         assert_eq!(
             parameter_card["flare"]["core_parameters"],
             json!([
@@ -538,7 +546,7 @@ mod tests {
 
         assert_eq!(text["flare"]["max_top_logprobs"], 0);
         model.max_top_logprobs = crate::execution::MAX_TOP_LOGPROBS;
-        let logprobs = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
+        let logprobs = ModelCatalog::new(&model, &capabilities_for(&model), &[], None, None).card;
         assert_eq!(logprobs["permission"][0]["allow_logprobs"], true);
         assert_eq!(
             logprobs["flare"]["max_top_logprobs"],
@@ -552,7 +560,7 @@ mod tests {
             patches_per_feature: 4,
             patch_capacities: vec![1024],
         };
-        let vision = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
+        let vision = ModelCatalog::new(&model, &capabilities_for(&model), &[], None, None).card;
         assert_eq!(vision["max_model_len"], 4096);
         assert_eq!(
             vision["flare"]["input_modalities"],
@@ -591,7 +599,7 @@ mod tests {
         ] {
             let aliases = aliases.into_iter().map(String::from).collect::<Vec<_>>();
             let model = config();
-            let catalog = ModelCatalog::new(&model, &capabilities_for(&model), &aliases, None);
+            let catalog = ModelCatalog::new(&model, &capabilities_for(&model), &aliases, None, None);
             assert_eq!(catalog.card["id"], expected);
             assert_eq!(catalog.card["root"], "organization/model");
             assert!(catalog.names.contains("organization/model"));
@@ -660,7 +668,7 @@ mod tests {
                         wrapping_newlines: 0,
                         terminal_markers: vec![],
                     });
-                    let catalog = ModelCatalog::new(&model, &capabilities_for(&model), &[], None);
+                    let catalog = ModelCatalog::new(&model, &capabilities_for(&model), &[], None, None);
                     let capabilities = catalog.ollama_info["capabilities"].as_array().unwrap();
                     assert!(capabilities.contains(&json!("completion")));
                     assert_eq!(capabilities.contains(&json!("vision")), vision);
@@ -679,23 +687,23 @@ mod tests {
     fn ollama_digest_invalidates_cached_metadata() {
         let mut model = config();
         let caps = capabilities_for(&model);
-        let original = ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"].clone();
+        let original = ModelCatalog::new(&model, &caps, &[], None, None).ollama_model["digest"].clone();
         assert_eq!(
             original,
-            ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"]
+            ModelCatalog::new(&model, &caps, &[], None, None).ollama_model["digest"]
         );
         model.limits.max_sequence_tokens /= 2;
-        let reduced = ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"].clone();
+        let reduced = ModelCatalog::new(&model, &caps, &[], None, None).ollama_model["digest"].clone();
         assert_ne!(original, reduced);
         model.identity[0] = 1;
         assert_ne!(
             reduced,
-            ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"]
+            ModelCatalog::new(&model, &caps, &[], None, None).ollama_model["digest"]
         );
         let fresh = config();
         assert_ne!(
             original,
-            ModelCatalog::new(&fresh, &capabilities_for(&fresh), &["alias".into()], None)
+            ModelCatalog::new(&fresh, &capabilities_for(&fresh), &["alias".into()], None, None)
                 .ollama_model["digest"]
         );
     }
@@ -711,7 +719,7 @@ mod tests {
         ]
         .map(String::from);
         let model = config();
-        let router = router::<()>(&model, &capabilities_for(&model), &aliases, None)
+        let router = router::<()>(&model, &capabilities_for(&model), &aliases, None, None)
             .layer(axum::extract::DefaultBodyLimit::max(1024));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -780,7 +788,7 @@ mod tests {
         ]
         .map(String::from);
         let model = config();
-        let router = router::<()>(&model, &capabilities_for(&model), &aliases, Some(1536));
+        let router = router::<()>(&model, &capabilities_for(&model), &aliases, Some(1536), Some("Wrap up.\n"));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -798,6 +806,7 @@ mod tests {
             assert_eq!(card.get("parent"), Some(&Value::Null));
             assert_eq!(card["max_model_len"], 8192);
             assert_eq!(card["flare"]["thinking_token_budget"], 1536);
+            assert_eq!(card["flare"]["thinking_token_budget_notice"], "Wrap up.\n");
             assert_eq!(card["permission"][0]["object"], "model_permission");
             for path in [
                 "/v1/models/organization/model",

@@ -22,6 +22,7 @@ DEFAULT_PATH = Path("~/.config/flare/config.toml")
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
     "server": {"host": str, "port": int, "api_key": str, "advertise": bool, "thinking_token_budget": int,
+               "thinking_token_budget_notice": str,
                "scheduler_checkpoint_extra_work_fraction": (int, float)},
     "defaults": {"model": str, "max_concurrency": int},
     "memory": {"reserve": str, "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
@@ -34,12 +35,15 @@ _SECTIONS = {
 }
 # A host opens at most this many RoCE devices (`roce_fabric::MAX_DEVICES` in Helios).
 _MAX_ROCE_DEVICES = 4
+# Maximum UTF-8 byte length of `[server] thinking_token_budget_notice` (matches Helios).
+_MAX_THINKING_BUDGET_NOTICE_BYTES = 1024
 _MODEL_KEYS = {"max_concurrency": int}
 # Empty prefix-cache values leave the decision to Flare, which derives them from the host.
 _BUILT_IN = {
     "server.host": "127.0.0.1", "server.port": 8000, "server.api_key": "",
     "server.advertise": True,
     "server.thinking_token_budget": None,
+    "server.thinking_token_budget_notice": None,
     "server.scheduler_checkpoint_extra_work_fraction": 0.05,
     "memory.reserve": "0",
     "memory.pool_vram": "",
@@ -219,6 +223,14 @@ class Configuration:
                 raise UsageError(f"{path}: port in [{section}] must be 1 through 65535")
             if key == "thinking_token_budget" and not 1 <= value <= 2**32 - 1:
                 raise UsageError(f"{path}: thinking_token_budget in [{section}] must be a positive 32-bit integer")
+            if key == "thinking_token_budget_notice":
+                if not value:
+                    raise UsageError(f"{path}: thinking_token_budget_notice in [{section}] must be a nonempty string")
+                if len(value.encode("utf-8")) > _MAX_THINKING_BUDGET_NOTICE_BYTES:
+                    raise UsageError(
+                        f"{path}: thinking_token_budget_notice in [{section}] exceeds "
+                        f"{_MAX_THINKING_BUDGET_NOTICE_BYTES} bytes"
+                    )
             if key in ("max_concurrency", "compile_workers") and value < 1:
                 raise UsageError(f"{path}: {key} in [{section}] must be at least 1")
             if key == "traffic_class" and not 0 <= value <= 255:
