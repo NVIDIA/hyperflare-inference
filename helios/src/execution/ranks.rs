@@ -174,6 +174,16 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
+    fn zero_kv_pages(&mut self, pages: &mut [u32]) -> Result<()> {
+        match self {
+            Self::Local(executor) => executor.zero_kv_pages(pages),
+            // Multi-rank zeroing is deferred to a hardware-validated follow-up PR;
+            // preserve `main`'s non-fatal behavior on Parallel and Threaded ranks.
+            Self::Parallel(_) | Self::Threaded(_) => Ok(()),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -380,6 +390,18 @@ impl RankExecutor {
             RankExecutorInner::Threaded(executor) => executor.migrate_kv_pages(pairs),
             RankExecutorInner::Parallel(executor) => executor.migrate_kv_pages(pairs),
         }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn zero_kv_pages(&mut self, pages: &mut [u32]) -> Result<()> {
+        let zeroed = self.inner.zero_kv_pages(pages);
+        if let Err(error) = &zeroed
+            && self.inner.is_poisoned()
+            && !self.leases.is_empty()
+        {
+            self.leases.poison(error.to_string());
+        }
+        zeroed
     }
 
     pub(crate) fn close(&mut self) -> Shutdown {

@@ -3272,7 +3272,9 @@ impl NativeResources {
             for name in &plan.allocation_names {
                 self.grant_storage_access(name)?;
             }
-            // Zero each physical byte once, before any graph or transfer can read an alias.
+            // Zero each physical byte at load time (and on VMM wake) before any graph or transfer
+            // can read an alias. On Local execution, GraphExecutor::zero_kv_pages also zeroes
+            // reclaimed snapshot pages before reuse.
             for &(address, bytes) in &plan.zero_ranges {
                 self.driver
                     .check("cuMemsetD8_v2", (self.driver.zero)(address, 0, bytes))?;
