@@ -2427,6 +2427,25 @@ impl Root {
     }
 
 
+    /// Lease one published entry without blocking on exclusive locks.
+    pub(crate) fn try_entry(&self, model: &str, entry: &str) -> Result<Option<Entry>> {
+        validate_name(model, "model key")?;
+        validate_name(entry, "entry id")?;
+        let Some(lease) = Lock::try_shared(self.entry_lock(model, entry))? else {
+            return Ok(None);
+        };
+        let directory = self.root.join("models").join(model).join(entry);
+        if !directory.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(Entry {
+            model: model.to_owned(),
+            id: entry.to_owned(),
+            directory,
+            _lease: lease,
+        }))
+    }
+
     /// Lease one published entry without consulting the ref.
     pub fn entry(&self, model: &str, entry: &str) -> Result<Entry> {
         validate_name(model, "model key")?;
@@ -4522,6 +4541,15 @@ impl Lock {
         Ok(self)
     }
 
+
+    fn try_shared(path: impl AsRef<Path>) -> Result<Option<Self>> {
+        let file = open_lock(path.as_ref())?;
+        match lock(&file, false, false) {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(failure(error)),
+        }
+    }
 
     fn try_exclusive(path: impl AsRef<Path>) -> Result<Option<Self>> {
         let file = open_lock(path.as_ref())?;
@@ -10432,6 +10460,32 @@ mod selection_tests {
         );
         drop(reacquired);
         drop(inherited);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn try_entry_skips_missing_and_exclusively_locked_entries() {
+        let path = std::env::temp_dir().join(format!(
+            "flare-cache-try-entry-{}",
+            TRANSACTION.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        let root = Root::open(&path).unwrap();
+        assert!(root.try_entry("model-a", "v1").unwrap().is_none());
+
+        publish_dir(&root, "model-a", "v1");
+        let leased = root.try_entry("model-a", "v1").unwrap();
+        assert!(leased.is_some());
+        drop(leased);
+
+        let exclusive = Lock::exclusive(root.entry_lock("model-a", "v1")).unwrap();
+        assert!(
+            root.try_entry("model-a", "v1").unwrap().is_none(),
+            "try_entry must return Ok(None) without blocking while an exclusive lock is held"
+        );
+        drop(exclusive);
+
+        assert!(root.try_entry("model-a", "v1").unwrap().is_some());
         let _ = fs::remove_dir_all(path);
     }
 }
