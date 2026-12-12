@@ -45,6 +45,9 @@ const MAX_PACKET: usize = 64 * 1024 * 1024;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const SLEEP_TIMEOUT_PAD: Duration = Duration::from_secs(300);
 pub(super) const WAKE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Aggregate time budget for post-wake startup tuning replay on one rank (covers large NVMe
+/// pool pre-warm while staying below [`WAKE_TIMEOUT`]).
+pub(super) const WAKE_TUNING_TIMEOUT: Duration = Duration::from_secs(540);
 
 pub(super) fn invalid(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Worker, message)

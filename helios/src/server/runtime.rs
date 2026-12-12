@@ -1050,6 +1050,9 @@ pub(crate) trait RuntimeExecutor: 'static {
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         Ok(None)
     }
+    fn replay_wake_tuning_graphs(&mut self, _timeout: std::time::Duration) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
 }
 
@@ -1129,6 +1132,9 @@ impl RuntimeExecutor for RankExecutor {
         timeout: std::time::Duration,
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         RankExecutor::wake_peers(self, current_level, timeout)
+    }
+    fn replay_wake_tuning_graphs(&mut self, timeout: std::time::Duration) -> Result<()> {
+        RankExecutor::replay_wake_tuning_graphs(self, timeout)
     }
     fn close(&mut self) -> Shutdown {
         RankExecutor::close(self)
@@ -2609,12 +2615,6 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep is not configured for this runtime",
                 )
             })?;
-        if executor.is_multi_host() && executor.manifest().async_transfers.is_some() {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "GPU sleep for cores declaring Execution.async_transfers is unsupported on multi-host distributed clusters because wake-time startup tuning replay is not yet coordinated across hosts",
-            ));
-        }
         if let Some(current) = self.sleeping_level() {
             if current == level {
                 let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2802,6 +2802,17 @@ impl<'a> Worker<'a> {
         let local = match controller.sleep(level) {
             Ok(local) => local,
             Err(err) => {
+                // If peers already slept on an async_transfers cluster, waking peers requires
+                // coordinated tuning replay across all ranks while rank 0 never unmapped or
+                // reset its channels; fail closed rather than leaving uninitialized pools.
+                if peer.is_some() && executor.manifest().async_transfers.is_some() {
+                    return Err(Error::execution(
+                        ExecutionError::Worker,
+                        format!(
+                            "multi-rank sleep failed on rank 0 after peers slept with Execution.async_transfers: {err}"
+                        ),
+                    ));
+                }
                 // If peers slept and rank 0 rejected with a recoverable admission/OOM rollback,
                 // wake peers back up so the cluster returns cleanly to awake.
                 if peer.is_some()
@@ -2883,6 +2894,9 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        if executor.is_multi_host() && executor.manifest().async_transfers.is_some() {
+            executor.replay_wake_tuning_graphs(wake_timeout)?;
+        }
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));

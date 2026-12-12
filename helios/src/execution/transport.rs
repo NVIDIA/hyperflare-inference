@@ -906,6 +906,123 @@ impl GraphExecutor {
         Ok(())
     }
 
+    /// Replay one referenced startup tuning graph after VMM wake under an aggregate deadline.
+    ///
+    /// While the graph runs, each poll checks the collective transport's running state and
+    /// async-transfer health so a dead proxy or faulted channel fails the wake instead of
+    /// waiting out the deadline. Any failure poisons the executor; when the stream cannot be
+    /// confirmed drained within [`WAKE_TUNING_DRAIN_TIMEOUT`], the pinned status buffers and
+    /// completion event are retained because the graph may still write through them.
+    pub(super) fn replay_wake_tuning_graph(&mut self, index: usize, deadline: Instant) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if !self.startup_ready {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot replay wake tuning graph before startup completes",
+            ));
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot replay wake tuning graph while execution frames are outstanding",
+            ));
+        }
+        if !self.manifest.referenced_tuning_graphs().contains(&index) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!("wake tuning graph index {index} is not referenced by the manifest"),
+            ));
+        }
+        let graph = &self.manifest.tuning_graphs[index];
+        let graph_name = graph.name.clone();
+        let graph_handle = graph.handle;
+        let status = self.manifest.buffer(&graph.status_buffer)?;
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let mut reset = resources.model.host_buffer(4)?;
+        reset.bytes_mut().copy_from_slice(&(-1i32).to_ne_bytes());
+        let readback = resources.model.host_buffer(4)?;
+        let completed = resources.model.event()?;
+        let mut enqueued = false;
+        let result = (|| -> Result<()> {
+            if Instant::now() >= deadline {
+                if let Some(collectives) = &self.manifest.collectives {
+                    collectives.health()?;
+                }
+                return Err(Error::execution(
+                    ExecutionError::Drain,
+                    format!("wake tuning graph {graph_name:?} exceeded aggregate completion deadline"),
+                ));
+            }
+            self.manifest.check_async_transfers()?;
+            if let Some(collectives) = &self.manifest.collectives {
+                collectives.check_running()?;
+            }
+            enqueued = true;
+            // Pinned buffers remain alive until the event confirms all transfers or are leaked
+            // below when drain is unconfirmed.
+            unsafe {
+                resources.model.upload(status.address, &reset, 0, 4)?;
+            }
+            resources.model.launch(graph_handle)?;
+            unsafe {
+                resources.model.download(&readback, status.address, 4)?;
+            }
+            resources.model.record(&completed)?;
+            poll_wake_tuning_completion(
+                || completed.completed(),
+                self.manifest.collectives.as_ref(),
+                || self.manifest.check_async_transfers(),
+                &graph_name,
+                deadline,
+                Instant::now,
+                || std::thread::sleep(std::time::Duration::from_micros(50)),
+            )
+        })();
+        if let Err(error) = result {
+            self.poison = Some(error.clone());
+            let mut drained = !enqueued;
+            if enqueued && resources.model.record(&completed).is_ok() {
+                let drain_started = Instant::now();
+                while drain_started.elapsed() <= WAKE_TUNING_DRAIN_TIMEOUT {
+                    match completed.completed() {
+                        Ok(true) => {
+                            drained = true;
+                            break;
+                        }
+                        Ok(false) => std::thread::sleep(std::time::Duration::from_micros(50)),
+                        Err(_) => break,
+                    }
+                }
+            }
+            if !drained {
+                std::mem::forget(reset);
+                std::mem::forget(readback);
+                std::mem::forget(completed);
+                // The executor stays poisoned, so its owner is abandoned rather than closed.
+            }
+            return Err(error);
+        }
+        let status = i32::from_ne_bytes(readback.bytes().try_into().unwrap());
+        if status != 0 {
+            let err = Error::execution(
+                ExecutionError::Worker,
+                format!("wake tuning graph {graph_name:?} failed with status {status}"),
+            );
+            self.poison = Some(err.clone());
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_startup(&mut self) -> Result<()> {
         if self.startup_next != self.manifest.referenced_tuning_graphs().len() {
             return Err("startup tuning graphs have not completed".into());
@@ -1932,6 +2049,42 @@ fn check_collectives_for_poll(
     Ok(())
 }
 
+/// Bounded drain grace period after a failed or timed-out wake tuning graph before its pinned
+/// status buffers and completion event are retained for the process lifetime.
+const WAKE_TUNING_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn poll_wake_tuning_completion(
+    mut check_completed: impl FnMut() -> Result<bool>,
+    collectives: Option<&CollectiveHandle>,
+    mut check_async_transfers: impl FnMut() -> Result<()>,
+    graph_name: &str,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(),
+) -> Result<()> {
+    while !check_completed()? {
+        if now() >= deadline {
+            if let Some(collectives) = collectives {
+                collectives.health()?;
+            }
+            return Err(Error::execution(
+                ExecutionError::Drain,
+                format!("wake tuning graph {graph_name:?} exceeded aggregate completion deadline"),
+            ));
+        }
+        if let Some(collectives) = collectives {
+            collectives.check_running()?;
+        }
+        check_async_transfers()?;
+        sleep();
+    }
+    if let Some(collectives) = collectives {
+        collectives.health()?;
+    }
+    check_async_transfers()?;
+    Ok(())
+}
+
 impl Drop for GraphExecutor {
     fn drop(&mut self) {
         self.close();
@@ -2755,6 +2908,160 @@ mod confidence_tests {
         assert!(err.contains("gpu control timeout"), "{err}");
         assert_eq!(fake.health_calls.load(Ordering::Relaxed), 1);
         assert!(poison.is_some());
+    }
+
+    #[test]
+    fn poll_wake_tuning_completion_polls_collective_and_async_transfer_health() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        struct FakeCollectives {
+            running_fail: AtomicBool,
+            health_fail: AtomicBool,
+            running_calls: AtomicUsize,
+            health_calls: AtomicUsize,
+        }
+
+        impl super::super::CollectiveTransport for FakeCollectives {
+            fn check_running(&self) -> Result<()> {
+                self.running_calls.fetch_add(1, Ordering::Relaxed);
+                if self.running_fail.load(Ordering::Acquire) {
+                    return Err(
+                        ExecutionError::Poisoned(Failure::new("roce proxy died during wake")).into(),
+                    );
+                }
+                Ok(())
+            }
+
+            fn health(&self) -> Result<()> {
+                self.health_calls.fetch_add(1, Ordering::Relaxed);
+                if self.health_fail.load(Ordering::Acquire) {
+                    return Err(
+                        ExecutionError::Poisoned(Failure::new("roce post-graph control fault"))
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        let base = Instant::now();
+        let deadline = base + std::time::Duration::from_secs(10);
+
+        // 1. Healthy multi-poll completion checks running state each poll and full health once at end.
+        let fake = Arc::new(FakeCollectives {
+            running_fail: AtomicBool::new(false),
+            health_fail: AtomicBool::new(false),
+            running_calls: AtomicUsize::new(0),
+            health_calls: AtomicUsize::new(0),
+        });
+        let handle = CollectiveHandle::new(fake.clone());
+        let mut polls = 0usize;
+        let mut async_checks = 0usize;
+        let mut sleeps = 0usize;
+        poll_wake_tuning_completion(
+            || {
+                polls += 1;
+                Ok(polls >= 3)
+            },
+            Some(&handle),
+            || {
+                async_checks += 1;
+                Ok(())
+            },
+            "pool_init",
+            deadline,
+            || base + std::time::Duration::from_secs(1),
+            || sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(fake.running_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(fake.health_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(async_checks, 3);
+        assert_eq!(sleeps, 2);
+
+        // 2. Mid-graph proxy death fails fast via check_running() without touching health().
+        fake.running_fail.store(true, Ordering::Release);
+        fake.running_calls.store(0, Ordering::Relaxed);
+        fake.health_calls.store(0, Ordering::Relaxed);
+        let err = poll_wake_tuning_completion(
+            || Ok(false),
+            Some(&handle),
+            || Ok(()),
+            "pool_init",
+            deadline,
+            || base + std::time::Duration::from_secs(1),
+            || {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("roce proxy died during wake"), "{err}");
+        assert_eq!(fake.running_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.health_calls.load(Ordering::Relaxed), 0);
+
+        // 3. Post-completion control fault surfaces through health().
+        fake.running_fail.store(false, Ordering::Release);
+        fake.health_fail.store(true, Ordering::Release);
+        fake.health_calls.store(0, Ordering::Relaxed);
+        let err = poll_wake_tuning_completion(
+            || Ok(true),
+            Some(&handle),
+            || Ok(()),
+            "pool_init",
+            deadline,
+            || base,
+            || {},
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("roce post-graph control fault"),
+            "{err}"
+        );
+        assert_eq!(fake.health_calls.load(Ordering::Relaxed), 1);
+
+        // 4. Deadline expiry checks collective health first; when collectives are healthy it
+        // reports ExecutionError::Drain.
+        let err = poll_wake_tuning_completion(
+            || Ok(false),
+            Some(&handle),
+            || Ok(()),
+            "pool_init",
+            deadline,
+            || deadline,
+            || {},
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("roce post-graph control fault"),
+            "{err}"
+        );
+
+        fake.health_fail.store(false, Ordering::Release);
+        let err = poll_wake_tuning_completion(
+            || Ok(false),
+            Some(&handle),
+            || Ok(()),
+            "pool_init",
+            deadline,
+            || deadline,
+            || {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Execution(ExecutionError::Drain(_))), "{err:?}");
+
+        // 5. Async-transfer channel fault fails fast mid-graph.
+        let err = poll_wake_tuning_completion(
+            || Ok(false),
+            Some(&handle),
+            || Err(Error::execution(ExecutionError::Worker, "async transfer fault")),
+            "pool_init",
+            deadline,
+            || base,
+            || {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("async transfer fault"), "{err}");
     }
 
     #[test]

@@ -225,11 +225,14 @@ paused or sleeping server (`helios/src/server.rs`,
   host backups and reloads from local core files on wake. Transitioning from
   level `1` to level `2` while sleeping drops the host backup without waking;
   level `2` to level `1` returns HTTP 400. Cores using non-VMM device
-  allocations (`cuMemAlloc_v2`), cores declaring `Execution.async_transfers`
-  without resolvable referenced `Execution.tuning_graphs`, and multi-host
-  distributed clusters serving `Execution.async_transfers` cores reject sleep
-  with HTTP 400 (`unsupported_feature`). While sleeping, generation routes
-  return HTTP 503 (`server is sleeping`).
+  allocations (`cuMemAlloc_v2`) and cores declaring `Execution.async_transfers`
+  without resolvable referenced `Execution.tuning_graphs` reject sleep with
+  HTTP 400 (`unsupported_feature`). While sleeping, generation routes return
+  HTTP 503 (`server is sleeping`). On multi-host distributed clusters serving
+  `Execution.async_transfers` cores, a split outcome where only some ranks
+  enter sleep (a peer rejects after another peer slept, or rank 0 rejects after
+  a peer slept) fails closed instead of rolling ranks back, because waking the
+  sleeping ranks would leave their pool directories unrebuilt.
 - `POST /v1/wake_up`: recreates VMM physical handles across the retained fixed
   virtual addresses (preserving multi-VA physical aliasing in shared KV/state
   pools and cross-GPU P2P access grants), restores weights (host RAM for level
@@ -242,10 +245,20 @@ paused or sleeping server (`helios/src/server.rs`,
   channels and replays referenced `Execution.tuning_graphs` (verifying terminal
   status `0` under an aggregate 540 s per-rank deadline) before restarting
   persistent workers, and resumes HTTP admission if sleep paused it (preserving
-  any explicit `Server::pause_admission()`). If CUDA memory allocation fails
-  with OOM during wake, newly mapped ranges roll back cleanly and backups stay
-  intact so `POST /v1/wake_up` can be retried once VRAM is free. Idempotent
-  when already awake.
+  any explicit `Server::pause_admission()`). On multi-host distributed clusters
+  (`RankExecutor::Parallel`) serving `Execution.async_transfers` cores, wake
+  runs in two stages: every peer and then rank 0 remap their VMM allocations
+  and restart async-transfer channels, and only after all of them succeed does
+  the rank coordinator replay each referenced `Execution.tuning_graphs` entry
+  concurrently on every rank (dispatching `TUNE`, replaying on rank 0, and
+  collecting `TUNED` from every peer while polling collective transport
+  health). A failed or unconfirmed replay on any rank fails the wake closed:
+  the worker turns unhealthy and the server stays asleep. This multi-host path
+  has CPU protocol coverage only; end-to-end multi-host RoCE qualification is
+  tracked in [docs/TODO.txt](TODO.txt). If CUDA memory allocation fails with
+  OOM during the VMM remap stage, newly mapped ranges roll back cleanly and
+  backups stay intact so `POST /v1/wake_up` can be retried once VRAM is free.
+  Idempotent when already awake.
 - `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
   notifies any attached host store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
