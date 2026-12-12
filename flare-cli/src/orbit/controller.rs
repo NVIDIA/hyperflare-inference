@@ -614,15 +614,7 @@ impl Controller {
     pub fn status(&self, cluster: Option<&str>) -> Result<(), Failure> {
         let (name, nodes) = self.cluster(cluster)?;
         let results = parallel(&nodes, |_, node| self.query_status(node, None));
-        // Propagate rank zero's observed sleep state to peer ranks of the same multi-host group
-        // because only rank zero serves `/metrics?format=json` and `/v1/sleep`.
-        let rank_zero_sleep: BTreeMap<String, Option<u8>> = results
-            .iter()
-            .filter_map(|r| r.as_ref().ok())
-            .flat_map(|s| s.groups.iter())
-            .filter(|g| g.rank == 0 && g.running && g.sleeping)
-            .map(|g| (g.id.clone(), g.sleep_level))
-            .collect();
+        let rank_zero_sleep = rank_zero_sleep(&results);
         let width = nodes.iter().map(|n| n.name.len()).max().unwrap_or(0).max(4);
         println!("cluster {name}");
         println!(
@@ -635,13 +627,8 @@ impl Controller {
                     let running: Vec<String> = status
                         .running()
                         .map(|g| {
-                            let (sleeping, sleep_level) = if g.sleeping {
-                                (true, g.sleep_level)
-                            } else if let Some(&level) = rank_zero_sleep.get(&g.id) {
-                                (true, level)
-                            } else {
-                                (false, None)
-                            };
+                            let (sleeping, sleep_level) =
+                                effective_sleep_state(g, &rank_zero_sleep);
                             if sleeping {
                                 match sleep_level {
                                     Some(level) => {
@@ -722,13 +709,7 @@ impl Controller {
     pub fn ls(&self, cluster: Option<&str>) -> Result<(), Failure> {
         let (name, nodes) = self.cluster(cluster)?;
         let results = parallel(&nodes, |_, node| self.query_status(node, None));
-        let rank_zero_sleep: BTreeMap<String, Option<u8>> = results
-            .iter()
-            .filter_map(|r| r.as_ref().ok())
-            .flat_map(|s| s.groups.iter())
-            .filter(|g| g.rank == 0 && g.running && g.sleeping)
-            .map(|g| (g.id.clone(), g.sleep_level))
-            .collect();
+        let rank_zero_sleep = rank_zero_sleep(&results);
         println!("cluster {name}");
         for spec in &self.orbit.group {
             if !spec.nodes.is_empty() && !nodes.iter().any(|node| spec.nodes.contains(&node.name)) {
@@ -756,16 +737,7 @@ impl Controller {
                                     .map_or_else(|| uuid.clone(), |gpu| gpu.index.to_string())
                             })
                             .collect();
-                        let (sleeping, sleep_level) = if g.running && g.sleeping {
-                            (true, g.sleep_level)
-                        } else if g.running {
-                            match rank_zero_sleep.get(&g.id) {
-                                Some(&level) => (true, level),
-                                None => (false, None),
-                            }
-                        } else {
-                            (false, None)
-                        };
+                        let (sleeping, sleep_level) = effective_sleep_state(g, &rank_zero_sleep);
                         println!(
                             "{:<16}  {:<36}  {:<10}  {:>4}  {:<24}  {}",
                             g.name,
@@ -4224,6 +4196,33 @@ fn saved_group_state(spec: &GroupSpec, statuses: &[Result<NodeStatus, Failure>])
         "unknown (node unreachable)"
     } else {
         "stopped"
+    }
+}
+
+/// Map running group IDs whose rank zero reports sleeping to rank zero's sleep level.
+/// Only rank zero serves `/metrics?format=json` and `/v1/sleep`, so peer ranks inherit its state.
+fn rank_zero_sleep(statuses: &[Result<NodeStatus, Failure>]) -> BTreeMap<String, Option<u8>> {
+    statuses
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .flat_map(|s| s.groups.iter())
+        .filter(|g| g.rank == 0 && g.running && g.sleeping)
+        .map(|g| (g.id.clone(), g.sleep_level))
+        .collect()
+}
+
+fn effective_sleep_state(
+    group: &GroupStatus,
+    rank_zero_sleep: &BTreeMap<String, Option<u8>>,
+) -> (bool, Option<u8>) {
+    if !group.running {
+        (false, None)
+    } else if group.sleeping {
+        (true, group.sleep_level)
+    } else if let Some(&level) = rank_zero_sleep.get(&group.id) {
+        (true, level)
+    } else {
+        (false, None)
     }
 }
 
@@ -9910,5 +9909,65 @@ mod tests {
             unique_companions.len(),
             "grouped canonical lookup must open each unique companion once, not once per tensor location"
         );
+    }
+
+    #[test]
+    fn rank_zero_sleep_projects_to_running_peer_ranks_only() {
+        let make_group = |id: &str, rank: usize, running: bool, sleeping: bool, level: Option<u8>| {
+            GroupStatus {
+                id: id.into(),
+                name: id.into(),
+                rank,
+                gpus: vec!["GPU-0".into()],
+                running,
+                sleeping,
+                sleep_level: level,
+                exit: (!running).then_some(0),
+                uptime_seconds: 10,
+            }
+        };
+        let make_node = |groups: Vec<GroupStatus>| NodeStatus {
+            fingerprint: "fp".into(),
+            free_bytes: 0,
+            controllers_revision: 1,
+            group: None,
+            groups,
+            gpus: Vec::new(),
+            gpus_error: None,
+            cores: Vec::new(),
+            address_toward: None,
+            host_memory_total: None,
+            host_memory_free: None,
+        };
+        let r0_sleeping = make_group("grp-mh", 0, true, true, Some(2));
+        let r1_running = make_group("grp-mh", 1, true, false, None);
+        let r1_exited = make_group("grp-mh", 1, false, false, None);
+        let r0_exited = make_group("grp-exited", 0, false, true, Some(1));
+        let r1_for_exited = make_group("grp-exited", 1, true, false, None);
+        let awake_solo = make_group("grp-awake", 0, true, false, None);
+
+        let statuses = vec![
+            Ok(make_node(vec![
+                r0_sleeping.clone(),
+                r0_exited,
+                awake_solo.clone(),
+            ])),
+            Ok(make_node(vec![
+                r1_running.clone(),
+                r1_exited.clone(),
+                r1_for_exited.clone(),
+            ])),
+            Err(Failure::from("unreachable")),
+        ];
+        let map = rank_zero_sleep(&statuses);
+        assert_eq!(map.get("grp-mh"), Some(&Some(2)));
+        assert!(!map.contains_key("grp-exited"));
+        assert!(!map.contains_key("grp-awake"));
+
+        assert_eq!(effective_sleep_state(&r0_sleeping, &map), (true, Some(2)));
+        assert_eq!(effective_sleep_state(&r1_running, &map), (true, Some(2)));
+        assert_eq!(effective_sleep_state(&r1_exited, &map), (false, None));
+        assert_eq!(effective_sleep_state(&r1_for_exited, &map), (false, None));
+        assert_eq!(effective_sleep_state(&awake_solo, &map), (false, None));
     }
 }
