@@ -738,3 +738,740 @@ def test_remote_weight_session_closes_super_when_memfd_creation_fails(tmp_path):
             with pytest.raises(OSError, match="unavailable"):
                 remote_weights.RemoteWeightSession(client, manifest, device=0)
     assert closed == [True]
+
+
+def _write_safetensors(path, tensors):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = {}
+    payload = bytearray()
+    for name, raw in tensors.items():
+        start = len(payload)
+        payload.extend(raw)
+        header[name] = {"dtype": "U8", "shape": [len(raw)], "data_offsets": [start, len(payload)]}
+    encoded = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + bytes(payload))
+    return 8 + len(encoded)
+
+
+def _two_shard_checkpoint(directory, *, nested=False):
+    directory.mkdir(parents=True, exist_ok=True)
+    shard_a = "weights-00001.safetensors"
+    shard_b = "carrier/weights-00002.safetensors" if nested else "weights-00002.safetensors"
+    payload_a = bytes((index * 3) % 251 for index in range(64))
+    payload_b = bytes((index * 7 + 11) % 251 for index in range(64))
+    off_a = _write_safetensors(directory / shard_a, {"a": payload_a})
+    off_b = _write_safetensors(directory / shard_b, {"b": payload_b})
+    (directory / "config.json").write_text("{}")
+    (directory / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": len(payload_a) + len(payload_b)},
+        "weight_map": {"a": shard_a, "b": shard_b},
+    }))
+    return (shard_a, off_a, payload_a), (shard_b, off_b, payload_b)
+
+
+def _populate_hub_snapshot(hub_cache, repository, revision, source_dir, *, symlinks=True,
+                           repo_dir_name=None):
+    name = repo_dir_name or f"models--{repository.replace('/', '--')}"
+    repo_root = hub_cache / name
+    blobs = repo_root / "blobs"
+    snap = repo_root / "snapshots" / revision
+    blobs.mkdir(parents=True, exist_ok=True)
+    snap.mkdir(parents=True, exist_ok=True)
+    for src in sorted(source_dir.rglob("*")):
+        if not src.is_file():
+            continue
+        rel = src.relative_to(source_dir)
+        dst = snap / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        raw = src.read_bytes()
+        if symlinks and rel.suffix == ".safetensors":
+            import hashlib
+
+            blob = blobs / hashlib.sha256(raw).hexdigest()
+            blob.write_bytes(raw)
+            dst.symlink_to(os.path.relpath(blob, dst.parent))
+        else:
+            dst.write_bytes(raw)
+    return snap
+
+
+def _require_odirect_tmp(tmp_path):
+    if not hasattr(os, "O_DIRECT"):
+        pytest.skip("O_DIRECT not available on this platform")
+    probe = tmp_path / ".odirect-probe"
+    probe.write_bytes(b"\0" * 4096)
+    try:
+        fd = os.open(probe, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+    except OSError as error:
+        pytest.skip(f"tmp_path does not support O_DIRECT ({error})")
+    else:
+        os.close(fd)
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+@contextmanager
+def _connected_custom(root_dir, description, tmp_path, *, hub_cache=None, local_checkpoint=None, streams=1):
+    root = transport.RootSource(root_dir, description)
+    sender, receiver = socket.socketpair()
+    sender.settimeout(5)
+    receiver.settimeout(5)
+    server = transport.SourceServer(root, sender, b"k" * 32, 1, "code")
+    server.thread.start()
+    client = None
+    channels = []
+    try:
+        client = transport.RemoteSource(
+            receiver, b"k" * 32, 1, "code", description,
+            directory=tmp_path, hub_cache=hub_cache, local_checkpoint=local_checkpoint,
+        )
+        server.wait_ready()
+        if streams > 1:
+            client.control_stats = dict(client.stats)
+            client.channels = queue.Queue()
+            client.streams = streams
+            for _ in range(streams):
+                left, right = socket.socketpair()
+                left.settimeout(5)
+                right.settimeout(5)
+                reader = transport.SourceServer(root, left, b"k" * 32, 1, "code")
+                reader.thread.start()
+                channels.append((reader, right))
+                channel, _ = transport.authenticate(right, b"k" * 32, rank=1, identity="code")
+                channel.receive("catalog")
+                channel.send("ready")
+                channel.receive("ready")
+                stats = dict(payload_bytes=0, metadata_bytes=0, requests=0)
+                client.channel_stats.append((channel, stats))
+                client.channels.put((channel, stats))
+        yield client, server
+        if not client.finished and server.error is None:
+            client.finish()
+        if server.error is None:
+            server.join()
+        for reader, _ in channels:
+            reader.join()
+        if client.finished:
+            assert {field: server.stats[field] + sum(reader.stats[field] for reader, _ in channels)
+                    for field in client.stats} == client.stats
+    finally:
+        for reader, connection in channels:
+            connection.close()
+            try:
+                reader.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            reader.thread.join(5)
+            reader.connection.close()
+        receiver.close()
+        try:
+            sender.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        server.thread.join(5)
+        assert not server.thread.is_alive()
+        sender.close()
+        if client is not None:
+            client.close()
+        root.close()
+
+
+def test_local_checkpoint_require_hub_snapshot_reads_locally_with_zero_wire_payload(tmp_path):
+    _require_odirect_tmp(tmp_path)
+    rank0_dir = tmp_path / "rank0"
+    (shard_a, off_a, payload_a), (shard_b, off_b, payload_b) = _two_shard_checkpoint(rank0_dir, nested=True)
+    hub_cache = tmp_path / "peer-hub"
+    repo, rev = "org/model-v4", "a" * 40
+    _populate_hub_snapshot(hub_cache, repo, rev, rank0_dir, symlinks=True)
+    desc = SimpleNamespace(repository=repo, revision=rev)
+
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_cache, local_checkpoint="require") as (client, server):
+        assert sorted(client.local_files) == sorted([shard_a, shard_b])
+        assert client.local_files_total == 2
+        assert (client.snapshot / "config.json").is_file()
+        assert not list(client.snapshot.rglob("*.safetensors"))
+        assert client.read(shard_a, off_a, 16) == payload_a[:16]
+        assert client.read(shard_b, off_b + 8, 8, 2, 16) == payload_b[8:16] + payload_b[24:32]
+        assert client.stats["payload_bytes"] == 0
+        assert server.stats["payload_bytes"] == 0
+        assert client.local_stats["payload_bytes"] == 32
+        assert client.local_stats["requests"] == 2
+        report = client.report()
+        assert report["local_checkpoint"] == "require"
+        assert report["local_files_admitted"] == 2
+        assert report["local_files_total"] == 2
+        assert report["local_payload_bytes"] == 32
+        with client.activate():
+            manifest = inspect_indexed_checkpoint(client.snapshot)
+            scalar = transport.read_small_tensor(manifest, "a", limit=64)
+            assert bytes(scalar.tolist()) == payload_a
+        assert client.stats["payload_bytes"] == 0
+        assert server.stats["payload_bytes"] == 0
+
+
+def test_local_checkpoint_rejects_directory_non_sha_and_marker_snapshots(tmp_path):
+    rank0_dir = tmp_path / "local-dir-ckpt"
+    (shard_a, off_a, payload_a), _ = _two_shard_checkpoint(rank0_dir, nested=False)
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir()
+
+    # 1. Directory path checkpoints are refused in require mode and fall back to rank zero in prefer mode.
+    dir_desc = SimpleNamespace(repository=str(rank0_dir), revision="local")
+    with pytest.raises(RuntimeError, match="not a directory path"):
+        with _connected_custom(rank0_dir, dir_desc, tmp_path, hub_cache=hub_cache, local_checkpoint="require"):
+            pass
+    with _connected_custom(rank0_dir, dir_desc, tmp_path, hub_cache=hub_cache, local_checkpoint="prefer") as (client, server):
+        assert client.local_files == {}
+        assert client.read(shard_a, off_a, 12) == payload_a[:12]
+        assert server.stats["payload_bytes"] == 12
+
+    # 2. Non-40-hex symbolic revision is refused in require mode and falls back in prefer mode.
+    sym_desc = SimpleNamespace(repository="org/model-v4", revision="main")
+    _populate_hub_snapshot(hub_cache, "org/model-v4", "main", rank0_dir, symlinks=False)
+    with pytest.raises(RuntimeError, match="not a pinned 40-hex commit SHA"):
+        with _connected_custom(rank0_dir, sym_desc, tmp_path, hub_cache=hub_cache, local_checkpoint="require"):
+            pass
+    with _connected_custom(rank0_dir, sym_desc, tmp_path, hub_cache=hub_cache, local_checkpoint="prefer") as (client, server):
+        assert client.local_files == {}
+        assert client.read(shard_a, off_a, 8) == payload_a[:8]
+        assert server.stats["payload_bytes"] == 8
+
+    # 3. A Hub snapshot directory carrying MARKER is rejected.
+    rev = "b" * 40
+    marked_snap = _populate_hub_snapshot(hub_cache, "org/marked", rev, rank0_dir, symlinks=False)
+    (marked_snap / transport.MARKER).write_text("{}")
+    resolved, reason = transport._resolve_local_snapshots(
+        SimpleNamespace(repository="org/marked", revision=rev), hub_cache
+    )
+    assert resolved == () and "metadata-only remote source" in reason
+
+
+def test_local_checkpoint_require_rejects_missing_size_header_and_direct_io_failures(tmp_path, monkeypatch):
+    rank0_dir = tmp_path / "rank0"
+    (shard_a, _, _), (shard_b, _, _) = _two_shard_checkpoint(rank0_dir, nested=False)
+    repo, rev = "org/model-v4", "c" * 40
+    desc = SimpleNamespace(repository=repo, revision=rev)
+
+    # 1. Missing snapshot directory
+    empty_hub = tmp_path / "empty-hub"
+    empty_hub.mkdir()
+    with pytest.raises(RuntimeError, match="local checkpoint required but unavailable"):
+        with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=empty_hub, local_checkpoint="require"):
+            pass
+
+    # 2. Missing shard
+    hub_missing = tmp_path / "hub-missing"
+    snap = _populate_hub_snapshot(hub_missing, repo, rev, rank0_dir, symlinks=False)
+    (snap / shard_b).unlink()
+    with pytest.raises(RuntimeError, match=shard_b):
+        with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_missing, local_checkpoint="require"):
+            pass
+
+    # 3. Size mismatch
+    hub_size = tmp_path / "hub-size"
+    snap = _populate_hub_snapshot(hub_size, repo, rev, rank0_dir, symlinks=False)
+    (snap / shard_a).write_bytes((snap / shard_a).read_bytes() + b"x")
+    with pytest.raises(RuntimeError, match="size mismatch"):
+        with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_size, local_checkpoint="require"):
+            pass
+
+    # 4. Same size, header sha256 mismatch
+    hub_hdr = tmp_path / "hub-hdr"
+    snap = _populate_hub_snapshot(hub_hdr, repo, rev, rank0_dir, symlinks=False)
+    raw = bytearray((snap / shard_a).read_bytes())
+    raw[10] ^= 0x01
+    (snap / shard_a).write_bytes(bytes(raw))
+    with pytest.raises(RuntimeError, match="header sha256 mismatch"):
+        with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_hdr, local_checkpoint="require"):
+            pass
+
+    # 5. O_DIRECT open rejected
+    hub_direct = tmp_path / "hub-direct"
+    _populate_hub_snapshot(hub_direct, repo, rev, rank0_dir, symlinks=False)
+    monkeypatch.setattr(transport, "_probe_direct_open",
+                        lambda *a, **kw: (_ for _ in ()).throw(OSError(22, "Invalid argument")))
+    with pytest.raises(RuntimeError, match="direct I/O open failed"):
+        with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_direct, local_checkpoint="require"):
+            pass
+
+    # 6. Invalid mode rejected before touching the network
+    with pytest.raises(ValueError, match="local_checkpoint must be"):
+        transport._validate_local_checkpoint_mode("always")
+
+
+def test_local_checkpoint_handles_fifo_cyclic_symlink_and_permission_errors(tmp_path, monkeypatch):
+    _require_odirect_tmp(tmp_path)
+    rank0_dir = tmp_path / "rank0"
+    (shard_a, off_a, payload_a), (shard_b, off_b, payload_b) = _two_shard_checkpoint(rank0_dir, nested=False)
+    repo, rev = "org/model-v4", "d" * 40
+    desc = SimpleNamespace(repository=repo, revision=rev)
+
+    # 1. FIFO in place of shard_b must never block: require fails cleanly, prefer falls back to rank zero.
+    hub_fifo = tmp_path / "hub-fifo"
+    snap = _populate_hub_snapshot(hub_fifo, repo, rev, rank0_dir, symlinks=False)
+    (snap / shard_b).unlink()
+    os.mkfifo(snap / shard_b)
+    with pytest.raises(RuntimeError, match="regular file"):
+        with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_fifo, local_checkpoint="require"):
+            pass
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_fifo, local_checkpoint="prefer") as (client, server):
+        assert list(client.local_files) == [shard_a]
+        assert shard_b not in client.local_files
+        assert client.read(shard_a, off_a, 8) == payload_a[:8]
+        assert client.read(shard_b, off_b, 8) == payload_b[:8]
+        assert client.local_stats["payload_bytes"] == 8
+        assert server.stats["payload_bytes"] == 8
+
+    # 2. Cyclic symlink on shard_b must not raise uncaught RuntimeError/OSError in prefer mode.
+    hub_loop = tmp_path / "hub-loop"
+    snap = _populate_hub_snapshot(hub_loop, repo, rev, rank0_dir, symlinks=False)
+    (snap / shard_b).unlink()
+    loop_other = snap / "loop_other.safetensors"
+    (snap / shard_b).symlink_to(loop_other.name)
+    loop_other.symlink_to(shard_b)
+    with pytest.raises(RuntimeError, match=shard_b):
+        with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_loop, local_checkpoint="require"):
+            pass
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_loop, local_checkpoint="prefer") as (client, server):
+        assert list(client.local_files) == [shard_a]
+        assert shard_b not in client.local_files
+        assert client.read(shard_b, off_b, 8) == payload_b[:8]
+        assert server.stats["payload_bytes"] == 8
+
+    # 3. Unreadable hub_cache during case-folded directory enumeration falls back cleanly in prefer mode.
+    hub_perm = tmp_path / "hub-perm"
+    hub_perm.mkdir()
+    real_iterdir = type(hub_perm).iterdir
+
+    def deny_iterdir(self):
+        if self == hub_perm:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_iterdir(self)
+
+    monkeypatch.setattr(type(hub_perm), "iterdir", deny_iterdir)
+    with pytest.raises(RuntimeError, match="cannot access local checkpoint snapshot"):
+        with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_perm, local_checkpoint="require"):
+            pass
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_perm, local_checkpoint="prefer") as (client, server):
+        assert client.local_files == {}
+        assert client.read(shard_a, off_a, 8) == payload_a[:8]
+        assert server.stats["payload_bytes"] == 8
+
+
+def test_local_checkpoint_prefer_falls_back_per_shard_and_preserves_accounting(tmp_path):
+    _require_odirect_tmp(tmp_path)
+    rank0_dir = tmp_path / "rank0"
+    (shard_a, off_a, payload_a), (shard_b, off_b, payload_b) = _two_shard_checkpoint(rank0_dir, nested=False)
+    repo, rev = "org/model-v4", "e" * 40
+    desc = SimpleNamespace(repository=repo, revision=rev)
+
+    # Case-folded hub repo dir with shard_a intact and shard_b header-mismatched.
+    hub_cache = tmp_path / "hub-prefer"
+    snap = _populate_hub_snapshot(hub_cache, repo, rev, rank0_dir, symlinks=False,
+                                  repo_dir_name="models--ORG--Model-V4")
+    raw_b = bytearray((snap / shard_b).read_bytes())
+    raw_b[10] ^= 0x01
+    (snap / shard_b).write_bytes(bytes(raw_b))
+
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_cache, local_checkpoint="prefer",
+                           streams=2) as (client, server):
+        assert list(client.local_files) == [shard_a]
+        assert shard_b not in client.local_files
+        assert client.read(shard_a, off_a, 16) == payload_a[:16]
+        assert client.read(shard_b, off_b, 20) == payload_b[:20]
+        assert client.local_stats["payload_bytes"] == 16
+        assert client.stats["payload_bytes"] == 20
+        assert client.report()["local_files_admitted"] == 1
+        assert client.report()["local_files_total"] == 2
+
+    # Missing local snapshot in prefer mode falls back completely to rank zero.
+    empty_hub = tmp_path / "hub-empty"
+    empty_hub.mkdir()
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=empty_hub, local_checkpoint="prefer") as (client, server):
+        assert client.local_files == {}
+        assert client.read(shard_a, off_a, 8) == payload_a[:8]
+        assert client.stats["payload_bytes"] == 8
+        assert server.stats["payload_bytes"] == 8
+
+
+def test_local_checkpoint_hybrid_weight_session_batches_local_and_checks_identity(tmp_path):
+    _require_odirect_tmp(tmp_path)
+    from ignition.preparation.remote_weights import RemoteWeightSession
+
+    rank0_dir = tmp_path / "rank0"
+    (shard_a, off_a, payload_a), (shard_b, off_b, payload_b) = _two_shard_checkpoint(rank0_dir, nested=False)
+    repo, rev = "org/model-v4", "f" * 40
+    desc = SimpleNamespace(repository=repo, revision=rev)
+    hub_cache = tmp_path / "hub-hybrid"
+    snap = _populate_hub_snapshot(hub_cache, repo, rev, rank0_dir, symlinks=False)
+    (snap / shard_b).unlink()
+
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_cache, local_checkpoint="prefer") as (client, server):
+        with client.activate():
+            manifest = inspect_indexed_checkpoint(client.snapshot)
+        adapter = RemoteWeightSession.__new__(RemoteWeightSession)
+        adapter.source, adapter.checkpoint = client, manifest
+        adapter.names = (shard_a, shard_b)
+        buf_path = tmp_path / "bounded-buffer"
+        adapter.buffer_write = os.open(buf_path, os.O_RDWR | os.O_CREAT, 0o600)
+        adapter.buffer_read = os.open(buf_path, os.O_RDONLY)
+        admitted_a = client.local_files[shard_a]
+        local_fd_a = os.open(admitted_a.path, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+        adapter.local_fds = {0: transport.HeldFile(admitted_a.path, local_fd_a, admitted_a.identity, shard_a)}
+        observed = []
+
+        def fake_execute(self, records):
+            vals = list(records)
+            if vals[4] == 2:
+                observed.append(("scalar", vals, None))
+            elif vals[0] == local_fd_a:
+                observed.append(("local_batch", vals, len(vals) // 8))
+            else:
+                observed.append(("remote", vals, os.pread(vals[0], vals[2] * vals[5], 0)))
+
+        try:
+            with mock.patch("b12x.loader._checkpoint.DirectWeightSession._execute", fake_execute):
+                adapter._execute(array("Q", (
+                    0, off_a, 8, 1000, 0, 2, 8, 8,
+                    1, off_b + 4, 12, 2000, 0, 1, 0, 0,
+                    0, off_a + 16, 4, 3000, 0, 2, 8, 8,
+                    0, 9000, 4, 4000, 2, 1, 0, 0,
+                )))
+            assert observed[0][0] == "local_batch"
+            assert observed[0][2] == 2
+            assert observed[0][1][:8] == [local_fd_a, off_a, 8, 1000, 0, 2, 8, 8]
+            assert observed[0][1][8:16] == [local_fd_a, off_a + 16, 4, 3000, 0, 2, 8, 8]
+            assert observed[1][0] == "remote" and observed[1][2] == payload_b[4:16]
+            assert observed[2][0] == "scalar" and observed[2][1] == [0, 9000, 4, 4000, 2, 1, 0, 0]
+            assert client.local_stats["payload_bytes"] == 24
+            assert client.local_stats["requests"] == 2
+            assert client.stats["payload_bytes"] == 12
+            assert server.stats["payload_bytes"] == 12
+
+            # Overlapping destinations across local + remote records fail closed before any execution.
+            observed.clear()
+            with pytest.raises(ValueError, match="overlapping"), \
+                    mock.patch("b12x.loader._checkpoint.DirectWeightSession._execute", fake_execute):
+                adapter._execute(array("Q", (
+                    0, off_a, 8, 1000, 0, 1, 0, 0,
+                    1, off_b, 8, 1004, 0, 1, 0, 0,
+                )))
+            assert observed == []
+
+            # Mutating the local file mid-batch fails post-batch validation.
+            def mutate_mid_batch(self, records):
+                raw = admitted_a.path.read_bytes()
+                admitted_a.path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 0xFF]))
+
+            with pytest.raises(RuntimeError, match="changed after admission"), \
+                    mock.patch("b12x.loader._checkpoint.DirectWeightSession._execute", mutate_mid_batch):
+                adapter._execute(array("Q", (0, off_a, 8, 1000, 0, 1, 0, 0)))
+
+            # Subsequent pre-batch _execute, _read_local, and client.finish() all fail closed.
+            with pytest.raises(RuntimeError, match="changed after admission"), \
+                    mock.patch("b12x.loader._checkpoint.DirectWeightSession._execute", fake_execute):
+                adapter._execute(array("Q", (0, off_a, 8, 1000, 0, 1, 0, 0)))
+            with pytest.raises(RuntimeError, match="changed after admission"):
+                client.read(shard_a, off_a, 8)
+            with pytest.raises(RuntimeError, match="changed after admission"):
+                client.finish()
+            client.finished = True
+            with pytest.raises(RuntimeError, match="already drained"):
+                adapter._execute(array("Q", (0, off_a, 8, 1000, 0, 1, 0, 0)))
+            server.error = RuntimeError("expected mutation abort")
+        finally:
+            adapter._close_local_fds()
+            os.close(adapter.buffer_read)
+            os.close(adapter.buffer_write)
+
+
+def test_local_checkpoint_weight_session_init_threads_and_error_cleanup(tmp_path, monkeypatch):
+    _require_odirect_tmp(tmp_path)
+    from ignition.preparation.remote_weights import RemoteWeightSession
+
+    rank0_dir = tmp_path / "rank0"
+    (shard_a, _, _), (shard_b, _, _) = _two_shard_checkpoint(rank0_dir, nested=False)
+    repo, rev = "org/model-v4", "0123456789abcdef0123456789abcdef01234567"
+    desc = SimpleNamespace(repository=repo, revision=rev)
+    hub_cache = tmp_path / "hub-init"
+    _populate_hub_snapshot(hub_cache, repo, rev, rank0_dir, symlinks=False)
+
+    if not hasattr(os, "memfd_create"):
+        buf_counter = iter(range(100))
+
+        def fake_memfd_create(_name, _flags=0):
+            return os.open(tmp_path / f"memfd-{next(buf_counter)}", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+
+        monkeypatch.setattr(os, "memfd_create", fake_memfd_create, raising=False)
+        monkeypatch.setattr(os, "MFD_CLOEXEC", 1, raising=False)
+
+    init_threads = []
+
+    def fake_super_init(self, *, device, io_threads, read_mode):
+        init_threads.append((device, io_threads, read_mode))
+
+    def fake_super_close(self):
+        pass
+
+    # All-local session opens no network staging memfd/direct descriptor pair.
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_cache, local_checkpoint="require") as (client, _):
+        with client.activate():
+            manifest = inspect_indexed_checkpoint(client.snapshot)
+        with mock.patch("b12x.loader._checkpoint.DirectWeightSession.__init__", fake_super_init), \
+                mock.patch("b12x.loader._checkpoint.DirectWeightSession._close", fake_super_close):
+            session = RemoteWeightSession(client, manifest, device=0)
+            assert init_threads[-1] == (0, 8, "bounce")
+            assert sorted(session.local_fds) == [0, 1]
+            assert session.buffer_write is None
+            assert session.buffer_read is None
+            fds = [held.descriptor for held in session.local_fds.values()]
+            session._close()
+            for fd in fds:
+                with pytest.raises(OSError):
+                    os.fstat(fd)
+
+        # Mutate shard_b so RemoteWeightSession.__init__ fails after opening shard_a,
+        # verifying zero leaked file descriptors.
+        path_b = client.local_files[shard_b].path
+        raw_b = path_b.read_bytes()
+        path_b.write_bytes(raw_b[:-1] + bytes([raw_b[-1] ^ 0xFF]))
+        opened_before = len(os.listdir("/proc/self/fd"))
+        with mock.patch("b12x.loader._checkpoint.DirectWeightSession.__init__", fake_super_init), \
+                mock.patch("b12x.loader._checkpoint.DirectWeightSession._close", fake_super_close):
+            with pytest.raises(RuntimeError, match="changed after admission"):
+                RemoteWeightSession(client, manifest, device=0)
+        assert len(os.listdir("/proc/self/fd")) == opened_before
+        client.local_files.pop(shard_b)
+
+        # Mixed local + remote session allocates staging descriptors and closes both on _close().
+        with mock.patch("b12x.loader._checkpoint.DirectWeightSession.__init__", fake_super_init), \
+                mock.patch("b12x.loader._checkpoint.DirectWeightSession._close", fake_super_close):
+            mixed = RemoteWeightSession(client, manifest, device=0)
+            assert init_threads[-1] == (0, 8, "bounce")
+            assert sorted(mixed.local_fds) == [0]
+            assert mixed.buffer_write is not None and mixed.buffer_read is not None
+            mixed_fds = [held.descriptor for held in mixed.local_fds.values()] + [mixed.buffer_read, mixed.buffer_write]
+            mixed._close()
+            for fd in mixed_fds:
+                with pytest.raises(OSError):
+                    os.fstat(fd)
+            with pytest.raises(RuntimeError, match="already closed"):
+                mixed._execute(array("Q", (1, 0, 8, 1000, 0, 1, 0, 0)))
+            assert mixed.buffer_write is None and mixed.buffer_read is None
+
+    # Purely remote session (no local files) keeps io_threads=1 and allocates staging descriptors.
+    with _connected_custom(rank0_dir, desc, tmp_path) as (remote_client, _):
+        with remote_client.activate():
+            manifest = inspect_indexed_checkpoint(remote_client.snapshot)
+        with mock.patch("b12x.loader._checkpoint.DirectWeightSession.__init__", fake_super_init), \
+                mock.patch("b12x.loader._checkpoint.DirectWeightSession._close", fake_super_close):
+            session = RemoteWeightSession(remote_client, manifest, device=0)
+            assert init_threads[-1] == (0, 1, "bounce")
+            assert session.local_fds == {}
+            assert session.buffer_write is not None and session.buffer_read is not None
+            buf_r, buf_w = session.buffer_read, session.buffer_write
+            session._close()
+            for fd in (buf_r, buf_w):
+                with pytest.raises(OSError):
+                    os.fstat(fd)
+
+
+def test_local_checkpoint_batch_validation_rejects_before_any_submission_or_accounting(tmp_path):
+    _require_odirect_tmp(tmp_path)
+    from ignition.preparation.remote_weights import RemoteWeightSession
+
+    rank0_dir = tmp_path / "rank0"
+    (shard_a, off_a, _), (shard_b, off_b, _) = _two_shard_checkpoint(rank0_dir, nested=False)
+    repo, rev = "org/model-v4", "1122334455667788990011223344556677889900"
+    desc = SimpleNamespace(repository=repo, revision=rev)
+    hub_cache = tmp_path / "hub-validate"
+    snap = _populate_hub_snapshot(hub_cache, repo, rev, rank0_dir, symlinks=False)
+    (snap / shard_b).unlink()
+
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_cache, local_checkpoint="prefer",
+                           streams=2) as (client, server):
+        assert list(client.local_files) == [shard_a]
+        adapter = object.__new__(RemoteWeightSession)
+        adapter.source = client
+        adapter.names = (shard_a, shard_b)
+        buf_path = tmp_path / "buf"
+        adapter.buffer_write = os.open(buf_path, os.O_RDWR | os.O_CREAT, 0o600)
+        adapter.buffer_read = os.open(buf_path, os.O_RDONLY)
+        admitted_a = client.local_files[shard_a]
+        local_fd = os.open(admitted_a.path, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+        adapter.local_fds = {0: transport.HeldFile(admitted_a.path, local_fd, admitted_a.identity, shard_a)}
+        submitted = []
+
+        def fake_execute(self, records):
+            submitted.append(list(records))
+
+        try:
+            with mock.patch("b12x.loader._checkpoint.DirectWeightSession._execute", fake_execute):
+                # 1. Invalid remote record (odd-width BF16 expansion) first + valid local record second.
+                with pytest.raises(ValueError, match="expansion"):
+                    adapter._execute(array("Q", (
+                        1, off_b, 3, 1000, 1, 1, 0, 0,
+                        0, off_a, 8, 2000, 0, 1, 0, 0,
+                    )))
+                assert submitted == []
+                assert client.local_stats == {"payload_bytes": 0, "requests": 0}
+                assert client.stats["payload_bytes"] == 0
+                assert server.stats["payload_bytes"] == 0
+
+                # 2. Valid local record first + invalid remote record second.
+                with pytest.raises(ValueError, match="expansion"):
+                    adapter._execute(array("Q", (
+                        0, off_a, 8, 2000, 0, 1, 0, 0,
+                        1, off_b, 3, 1000, 1, 1, 0, 0,
+                    )))
+                assert submitted == []
+                assert client.local_stats == {"payload_bytes": 0, "requests": 0}
+                assert client.stats["payload_bytes"] == 0
+
+                # 3. Local record itself with odd-width BF16 expansion.
+                with pytest.raises(ValueError, match="expansion"):
+                    adapter._execute(array("Q", (0, off_a, 3, 2000, 1, 1, 0, 0)))
+                assert submitted == []
+                assert client.local_stats == {"payload_bytes": 0, "requests": 0}
+
+                # 4. Local record with signed-bounds overflow in destination.
+                with pytest.raises(ValueError, match="overflows signed bounds"):
+                    adapter._execute(array("Q", (0, off_a, 8, (1 << 63) - 4, 0, 1, 0, 0)))
+                assert submitted == []
+                assert client.local_stats == {"payload_bytes": 0, "requests": 0}
+        finally:
+            adapter._close_local_fds()
+            adapter._close_staging_buffers()
+
+
+def test_local_checkpoint_two_directory_partial_cache_fallback(tmp_path):
+    _require_odirect_tmp(tmp_path)
+    from ignition.registry import snapshot_directory
+
+    rank0_dir = tmp_path / "rank0"
+    (shard_a, off_a, payload_a), (shard_b, off_b, payload_b) = _two_shard_checkpoint(rank0_dir, nested=False)
+    repo, rev = "Org/Model-V4", "2233445566778899001122334455667788990011"
+    desc = SimpleNamespace(repository=repo, revision=rev, overlay=None)
+
+    # Empty exact-spelling snapshot dir + complete differently capitalized Hub cache dir.
+    hub_cache = tmp_path / "hub-two-dir"
+    empty_exact = hub_cache / "models--Org--Model-V4" / "snapshots" / rev
+    empty_exact.mkdir(parents=True)
+    complete_alt = _populate_hub_snapshot(
+        hub_cache, repo, rev, rank0_dir, symlinks=False, repo_dir_name="models--org--model-v4"
+    )
+    assert snapshot_directory(hub_cache, desc) == complete_alt
+
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_cache, local_checkpoint="require") as (client, server):
+        assert sorted(client.local_files) == [shard_a, shard_b]
+        assert client.read(shard_a, off_a, 8) == payload_a[:8]
+        assert client.read(shard_b, off_b, 8) == payload_b[:8]
+        assert client.local_stats["payload_bytes"] == 16
+        assert server.stats["payload_bytes"] == 0
+
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_cache, local_checkpoint="prefer") as (client, server):
+        assert sorted(client.local_files) == [shard_a, shard_b]
+        assert client.read(shard_a, off_a, 8) == payload_a[:8]
+        assert server.stats["payload_bytes"] == 0
+
+    # Partial exact-spelling dir (shard_a only) still admits shard_b from the complete alternate.
+    (empty_exact / shard_a).write_bytes((rank0_dir / shard_a).read_bytes())
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_cache, local_checkpoint="require") as (client, _):
+        assert sorted(client.local_files) == [shard_a, shard_b]
+        assert client.local_files[shard_a].path == (empty_exact / shard_a).resolve()
+        assert client.local_files[shard_b].path == (complete_alt / shard_b).resolve()
+
+    # Alternate carrying MARKER must still be ignored even when exact-spelling dir is empty.
+    hub_marked = tmp_path / "hub-marked-alt"
+    (hub_marked / "models--Org--Model-V4" / "snapshots" / rev).mkdir(parents=True)
+    marked_alt = _populate_hub_snapshot(
+        hub_marked, repo, rev, rank0_dir, symlinks=False, repo_dir_name="models--org--model-v4"
+    )
+    (marked_alt / transport.MARKER).write_text("{}")
+    with pytest.raises(RuntimeError, match="did not match rank zero"):
+        with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_marked, local_checkpoint="require"):
+            pass
+
+    # Empty exact-spelling dir plus header-mismatched alternate surfaces the header mismatch in require mode.
+    hub_mismatch = tmp_path / "hub-empty-exact-mismatch-alt"
+    (hub_mismatch / "models--Org--Model-V4" / "snapshots" / rev).mkdir(parents=True)
+    bad_alt = _populate_hub_snapshot(
+        hub_mismatch, repo, rev, rank0_dir, symlinks=False, repo_dir_name="models--org--model-v4"
+    )
+    raw = bytearray((bad_alt / shard_b).read_bytes())
+    raw[10] ^= 0x01
+    (bad_alt / shard_b).write_bytes(bytes(raw))
+    with pytest.raises(RuntimeError, match="header sha256 mismatch"):
+        with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_mismatch, local_checkpoint="require"):
+            pass
+
+
+def test_local_checkpoint_shared_commit_predicate_mixed_case(tmp_path):
+    _require_odirect_tmp(tmp_path)
+    from ignition.registry import is_commit_sha, snapshot_directory
+
+    rank0_dir = tmp_path / "rank0"
+    (shard_a, off_a, payload_a), (shard_b, _, _) = _two_shard_checkpoint(rank0_dir, nested=False)
+    repo = "Org/Model-Mixed"
+    mixed_rev = "AbCdEf0123456789aBcDeF0123456789AbCdEf01"
+    lower_rev = mixed_rev.lower()
+    desc = SimpleNamespace(repository=repo, revision=mixed_rev, overlay=None)
+
+    assert is_commit_sha(mixed_rev)
+    assert is_commit_sha(lower_rev)
+    for bad in ("main", "refs/heads/main", "a" * 39, "a" * 41, "g" * 40, "", None):
+        assert not is_commit_sha(bad)
+
+    # Canonical lowercase snapshot directory on disk resolved consistently by registry and peer.
+    hub_lower = tmp_path / "hub-lower"
+    snap_lower = _populate_hub_snapshot(hub_lower, repo, lower_rev, rank0_dir, symlinks=False)
+    assert snapshot_directory(hub_lower, desc) == snap_lower
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_lower, local_checkpoint="require") as (client, server):
+        assert sorted(client.local_files) == [shard_a, shard_b]
+        assert client.read(shard_a, off_a, 8) == payload_a[:8]
+        assert server.stats["payload_bytes"] == 0
+
+    # Exact mixed-case snapshot directory on disk also works consistently.
+    hub_exact = tmp_path / "hub-exact"
+    snap_exact = _populate_hub_snapshot(hub_exact, repo, mixed_rev, rank0_dir, symlinks=False)
+    assert snapshot_directory(hub_exact, desc) == snap_exact
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub_exact, local_checkpoint="require") as (client, _):
+        assert sorted(client.local_files) == [shard_a, shard_b]
+
+    # Symbolic refs remain rejected by both registry predicate and peer local admission.
+    hub_sym = tmp_path / "hub-sym"
+    _populate_hub_snapshot(hub_sym, repo, "main", rank0_dir, symlinks=False)
+    sym_desc = SimpleNamespace(repository=repo, revision="main", overlay=None)
+    with pytest.raises(RuntimeError, match="pinned 40-hex commit SHA"):
+        with _connected_custom(rank0_dir, sym_desc, tmp_path, hub_cache=hub_sym, local_checkpoint="require"):
+            pass
+
+
+def test_snapshot_candidates_are_named_for_the_requested_digest(tmp_path):
+    from ignition.registry import revision_snapshots
+
+    revision = "ab" * 20
+    variant = "Ab" * 20
+    for name in (variant, revision, "old-backup", "c" * 40):
+        (tmp_path / name).mkdir()
+    assert revision_snapshots(tmp_path, revision) == [tmp_path / revision, tmp_path / variant]
+
+
+def test_probe_direct_open_fails_closed_when_o_direct_unavailable(tmp_path, monkeypatch):
+    rank0_dir = tmp_path / "rank0"
+    (shard_a, off_a, payload_a), (shard_b, off_b, payload_b) = _two_shard_checkpoint(rank0_dir, nested=False)
+    repo, rev = "org/model-v4", "e" * 40
+    desc = SimpleNamespace(repository=repo, revision=rev)
+    hub = tmp_path / "hub-no-odirect"
+    _populate_hub_snapshot(hub, repo, rev, rank0_dir, symlinks=False)
+
+    monkeypatch.delattr(os, "O_DIRECT", raising=False)
+    with pytest.raises(RuntimeError, match="O_DIRECT is not supported"):
+        with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub, local_checkpoint="require"):
+            pass
+    with _connected_custom(rank0_dir, desc, tmp_path, hub_cache=hub, local_checkpoint="prefer") as (client, server):
+        assert client.local_files == {}
+        assert client.read(shard_a, off_a, 8) == payload_a[:8]
+        assert client.read(shard_b, off_b, 8) == payload_b[:8]
+        assert client.local_stats["payload_bytes"] == 0
+        assert server.stats["payload_bytes"] == 16

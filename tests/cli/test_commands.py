@@ -224,3 +224,21 @@ def test_custom_recipe_parameters_forward_through_serve_and_bench(tmp_path, monk
     with pytest.raises(StopAfterSelect):
         bench.run(bench_args)
     assert bench_seen == [(True, True)]
+
+
+def test_join_parses_local_checkpoint_modes():
+    args_default = parse_args(["join", "10.200.0.12:29630", "--rank", "1", "--ranks", "2"])
+    assert args_default.local_checkpoint is None
+
+    args_bare = parse_args(["join", "10.200.0.12:29630", "--rank", "1", "--ranks", "2", "--local-checkpoint"])
+    assert args_bare.local_checkpoint == "require"
+
+    args_req = parse_args(["join", "10.200.0.12:29630", "--rank", "1", "--ranks", "2", "--local-checkpoint", "require"])
+    assert args_req.local_checkpoint == "require"
+
+    args_pref = parse_args(["join", "10.200.0.12:29630", "--rank", "1", "--ranks", "2", "--local-checkpoint", "prefer"])
+    assert args_pref.local_checkpoint == "prefer"
+
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["join", "10.200.0.12:29630", "--rank", "1", "--ranks", "2", "--local-checkpoint", "invalid"])
+    assert exc.value.code != 0

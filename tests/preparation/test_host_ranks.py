@@ -827,3 +827,152 @@ def test_host_export_preserves_lcm_and_remote_cache_options_on_rank_zero(tmp_pat
             group, None, options={}, export_id="export", images=None,
             storage=storage, publisher=object(),
         )
+
+
+def test_join_forwards_local_checkpoint_to_serve_peer(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ignition.cli import serve
+    from ignition.cli.config import Configuration
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("")
+    config = Configuration.load(cfg_path)
+    gpu = SimpleNamespace(index=0, name="NVIDIA GB10", uuid="GPU-peer", total_bytes=1 << 37,
+                          free_bytes=1 << 36, capability=(12, 1))
+    captured = {}
+
+    monkeypatch.setattr(serve.Configuration, "load", lambda path: config)
+    monkeypatch.setattr(serve.Host, "discover", lambda: SimpleNamespace(gpus=(gpu,)))
+    monkeypatch.setattr(host_ranks, "source_identity", lambda: "id")
+    monkeypatch.setattr(host_ranks, "local_topology", lambda g: {"host": "peer"})
+    monkeypatch.setattr(host_ranks, "knock",
+                        lambda *a, **kw: (SimpleNamespace(close=lambda: None), SimpleNamespace(close=lambda: None), {}))
+    monkeypatch.setattr(serve.environment, "apply", lambda *a, **kw: None)
+    monkeypatch.setattr(host_ranks, "serve_peer", lambda *a, **kw: captured.update(kw))
+
+    args = SimpleNamespace(config=cfg_path, gpu=0, rendezvous="127.0.0.1:29630", rank=1, ranks=2,
+                           local_checkpoint="prefer")
+    assert serve.join(args) == 0
+    assert captured["local_checkpoint"] == "prefer"
+
+    captured.clear()
+    args_none = SimpleNamespace(config=cfg_path, gpu=0, rendezvous="127.0.0.1:29630", rank=1, ranks=2,
+                                local_checkpoint=None)
+    assert serve.join(args_none) == 0
+    assert "local_checkpoint" not in captured
+
+
+def test_serve_peer_passes_local_checkpoint_and_reports_local_bytes(tmp_path, monkeypatch):
+    import contextlib
+    import signal
+    from types import SimpleNamespace
+    import torch.distributed as dist
+
+    from ignition.preparation import checkpoint_source as transport
+    from ignition.preparation.bootstrap import BasePreparationConfig
+
+    observed = {}
+    messages = []
+
+    def prepare(snapshot, config, *, rank, group, progress=None):
+        return SimpleNamespace(memory_report={}, manifest=lambda: None, close=lambda: None)
+
+    class FakeSource:
+        def __init__(self, *args, **kwargs):
+            observed["source_kwargs"] = kwargs
+            self.stats = {"payload_bytes": 1 << 20}
+            self.streams = 4
+            self.channel_stats = []
+            self.local_files = {"a.safetensors": object()}
+            self.local_files_total = 2
+
+        def activate(self):
+            return contextlib.nullcontext(tmp_path)
+
+        def finish(self, *, keep_transport=False):
+            pass
+
+        def report(self):
+            return {
+                "transport": "fabric-tcp",
+                "payload_seconds": 0.5,
+                "payload_gbps": 0.016,
+                "local_checkpoint": "prefer",
+                "local_files_admitted": 1,
+                "local_files_total": 2,
+                "local_payload_bytes": 2 << 30,
+                "local_payload_seconds": 0.4,
+                "local_payload_gbps": 40.0,
+            }
+
+        def close_transport(self):
+            pass
+
+        def close(self):
+            pass
+
+    class Control:
+        def getsockname(self):
+            return ("127.0.0.1", 12345)
+
+        def close(self):
+            pass
+
+    inbound = iter([
+        ("checkpoint-source", SimpleNamespace(repository="org/model", revision="rev1")),
+        {"config": BasePreparationConfig(), "prepare": prepare, "store": ("127.0.0.1", 29500), "exporting": False},
+        "close",
+    ])
+    sent = []
+
+    monkeypatch.setattr(host_ranks, "_watch_until_closed", lambda *a, **kw: None)
+    monkeypatch.setattr(signal, "signal", lambda *a, **kw: None)
+    monkeypatch.setattr(transport, "token", lambda path: b"k" * 32)
+    monkeypatch.setattr(transport, "RemoteSource", FakeSource)
+    monkeypatch.setattr(host_ranks, "receive_object", lambda conn: next(inbound))
+    monkeypatch.setattr(host_ranks, "send_object", lambda conn, obj: sent.append(obj))
+    monkeypatch.setattr(host_ranks, "_use_interface", lambda addr: None)
+    monkeypatch.setattr(dist, "TCPStore", lambda *a, **kw: object())
+    monkeypatch.setattr(dist, "init_process_group", lambda *a, **kw: None)
+    monkeypatch.setattr(dist, "destroy_process_group", lambda *a, **kw: None)
+
+    host_ranks.serve_peer(
+        Control(), Control(), 1, 2,
+        hub_cache=tmp_path / "hub",
+        progress=messages.append,
+        identity="test",
+        local_checkpoint="prefer",
+    )
+    assert observed["source_kwargs"]["hub_cache"] == tmp_path / "hub"
+    assert observed["source_kwargs"]["local_checkpoint"] == "prefer"
+    assert any("admitted 1/2 local checkpoint shards (prefer; 1 via rank zero)" in m for m in messages)
+    assert any("loaded 2.00 GiB from local checkpoint (1/2 shards" in m for m in messages)
+
+
+def test_rendezvous_prepare_accepts_case_variant_40_hex_snapshot(tmp_path, monkeypatch):
+    import torch.distributed as dist
+
+    from ignition.preparation import checkpoint_source as transport
+    from ignition.registry import Checkpoint
+
+    upper_rev = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
+    snap = tmp_path / "models--org--demo" / "snapshots" / upper_rev.lower()
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}")
+
+    class _StopAfterValidation(RuntimeError):
+        pass
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(host_ranks, "_watch_until_closed", lambda *a, **kw: None)
+    monkeypatch.setattr(transport, "RootSource", lambda *a, **kw: (_ for _ in ()).throw(_StopAfterValidation("reached")))
+
+    rendezvous = object.__new__(host_ranks.HostRendezvous)
+    rendezvous.peers = {1: type("Peer", (), {"control": object()})()}
+    rendezvous.world = 2
+    rendezvous.stopping = threading.Event()
+    checkpoint = Checkpoint(alias="demo", repository="org/demo", revision=upper_rev, architecture="test", stored_bytes=1, device_bytes=1)
+
+    with pytest.raises(_StopAfterValidation, match="reached"):
+        rendezvous.prepare(snap, config=None, prepare=lambda *a, **kw: None, checkpoint=checkpoint)

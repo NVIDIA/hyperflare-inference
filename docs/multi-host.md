@@ -220,6 +220,24 @@ Key preparation constraints:
 - **Admission environment:** Rank zero sends the recipe's non-cache `B12X_*`
   `b12x_environment` settings during admission; each peer applies them with its local
   `kernel_cache` before importing preparation libraries.
+- **Peer-local checkpoint loading (`--local-checkpoint [require|prefer]`):**
+  Opt-in for peers holding rank zero's pinned 40-hex Hub snapshot in local
+  `hub_cache` (`ignition join ADDR:PORT --rank R --ranks N --local-checkpoint`).
+  Admission still receives rank zero's authenticated catalog, non-safetensors
+  metadata, and `.safetensors` headers over the control channel. A local
+  `.safetensors` shard is admitted only for a pinned 40-hex Hub commit SHA
+  (not directory checkpoints or symbolic refs) when it is a regular file whose
+  size and header SHA-256 match rank zero's catalog and opens with `O_DIRECT`
+  (platforms lacking `os.O_DIRECT` fail `require` and fall back to rank zero in
+  `prefer`). `require` (default when no value is given) fails join if any
+  `.safetensors` shard cannot be admitted; `prefer` reads admitted GPU weights
+  locally via `b12x`'s native `O_DIRECT` batch reader (checking file identity
+  before/after every batch and at completion; small CPU reads via
+  `RemoteSource.read()` use buffered `os.pread` with `POSIX_FADV_RANDOM` and
+  `release_read_pages`) and falls back to rank zero for unadmitted shards.
+  Beyond size, header SHA-256, and file identity, payload bytes are trusted per
+  pinned commit. Single-host SM120 loopback native `b12x` loading is qualified;
+  physical two-host multi-node GPU qualification remains open.
 - **Warmup timeout widening:** RoCEnante collectives time out after ~20 seconds during
   serving and captured graphs; preparation widens this wait to ~10 minutes during
   compiled-forward warmup alone to tolerate first-use Triton compilation skew across ranks.

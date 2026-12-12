@@ -33,7 +33,9 @@ This repository installs recipe-free `ignition` and console script
 `ignition-core` (`python -m ignition`); `ignition` with bundled official
 recipes comes from [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes).
 Subcommands (`ignition/cli/__init__.py`): `export`, `debug-serve`, `bench`,
-`join`, `convert`, `edit`, `keygen`, `key-password`, `sign`, `relocate-weights`. `MODEL`
+`join` (with opt-in `--local-checkpoint [require|prefer]` to read verified
+pinned-commit `.safetensors` shards from a peer's local `hub_cache`),
+`convert`, `edit`, `keygen`, `key-password`, `sign`, `relocate-weights`. `MODEL`
 is a recipe alias, Hub ID (`org/name[@revision]`), or local checkpoint
 directory; when omitted, `export`, `debug-serve`, and `bench` all call
 `resolve_model()` (`defaults.model`, else `UsageError`; `bench` has no
