@@ -2477,11 +2477,12 @@ impl<'a> Worker<'a> {
             });
             if !progress {
                 if executor.outstanding() > 0 {
-                    // A park is bounded; the yield keeps the old loop's cooperative handoff.
+                    // A park already yielded to the kernel or hardware wait; only fall back to
+                    // cooperative spin-yield when the executor did not park.
                     if !executor.park() {
                         std::hint::spin_loop();
+                        thread::yield_now();
                     }
-                    thread::yield_now();
                 } else {
                     self.scheduler.assert_idle()?;
                     let wait = self.idle_wait();

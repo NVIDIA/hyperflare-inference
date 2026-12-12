@@ -110,8 +110,11 @@
 [ ] Qualify prompt scoring on remaining recipes and cache lifecycles;
     see docs/logprobs-design.md#prompt-scoring for contract and numerical limits.
 
-[ ] Measure cross-host rank handoff polling and completion yielding: CPU time,
-    request p99, and complete-round latency under active and idle workloads.
+[ ] Measure cross-host rank handoff polling and completion yielding across
+    physical multi-host clusters: CPU time, request p99, and complete-round
+    latency under active and idle workloads (scripts/benchmark_rank_handoff.py
+    and the 4-GPU loopback TCP harness cover single-host loopback TCP and
+    synthetic 10 ms tests; physical multi-host serving remains unmeasured).
     See helios/src/execution/parallel.rs and performance-work.md.
 
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
