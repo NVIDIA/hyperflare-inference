@@ -293,12 +293,17 @@
     placement on CUDA 13.1 and clustered cooperative replay with an effective
     preferred cluster dimension (attribute 11).
 
-[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`) on a physical
+[ ] Qualify end-to-end HTTP GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`)
+    with an exported `Execution.async_transfers` core on a physical
     unified-memory integrated GPU host (GB10 or Jetson with
-    `CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`), verifying HTTP 400 rejection of
-    level-1 sleep and physical unified-DRAM reclamation plus post-wake serving
-    under level-2 sleep (including an `Execution.async_transfers` core). Close
-    when verified on physical GB10 or Jetson hardware.
+    `CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`). Non-`async_transfers` single-rank
+    `flare run` serving (HTTP 400 level-1 rejection, level-2 physical
+    unified-DRAM reclamation, HTTP 503 while sleeping, and post-wake serving
+    parity) and the live CUDA VMM `Execution.async_transfers` level-2
+    sleep/wake, direct-I/O reload, tuning-graph replay, and channel-reset test
+    in `helios/src/runtime_core/sleep.rs` are qualified on physical GB10. Close
+    when live HTTP `flare run` serving passes on an exported
+    `Execution.async_transfers` core on GB10 or Jetson.
 
 [ ] Support GPU sleep and wake for `Execution.async_transfers` cores on
     multi-host distributed clusters (`RankExecutor::Parallel`) by splitting

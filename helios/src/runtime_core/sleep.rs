@@ -2490,7 +2490,27 @@ mod tests {
             ],
             shared_cache: None,
             allocation_bases,
-            reload_plan: None,
+            reload_plan: if integrated {
+                let weights_path = dir.join("weights.bin");
+                {
+                    let mut wf = std::fs::File::create(&weights_path).unwrap();
+                    wf.write_all(&static_pattern).unwrap();
+                    wf.sync_all().unwrap();
+                }
+                let wf = std::sync::Arc::new(std::fs::File::open(&weights_path).unwrap());
+                let mut device_plan =
+                    payload::test_device_load_plan(wf, 0, weights_va, static_pattern.len());
+                device_plan.rebind_to_direct().unwrap();
+                Some(DeviceReloadPlan {
+                    source_path: weights_path,
+                    device_plan,
+                    relocations: Vec::new(),
+                    capacity_target: None,
+                    tuning_output_spans: Vec::new(),
+                })
+            } else {
+                None
+            },
             active_mappings,
             sleeping_level: None,
             poisoned: false,
@@ -2541,7 +2561,13 @@ mod tests {
             assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
             assert!(err.to_string().contains("level=2"), "{err}");
             assert!(controller.sleep(SleepLevel::Level1).is_err());
+        }
+        let active_level = if integrated {
+            SleepLevel::Level2
         } else {
+            SleepLevel::Level1
+        };
+        {
             // 1. Pre-sleep demand transfer into DEVICE_POOL with cookie 500 and epoch 5.
             unsafe {
                 let hdr = &*(ctrl_addr as *const ControlHeader);
@@ -2566,10 +2592,14 @@ mod tests {
             assert_eq!(read_host_comp(1), 500);
             assert_eq!(read_dev_comp(1), 500);
 
-            // 2. Level-1 sleep: skips backing up DEVICE_POOL while reclaiming both slabs.
-            let slept = controller.sleep(SleepLevel::Level1).unwrap();
-            assert_eq!(slept.level, 1);
-            assert_eq!(slept.host_backup_bytes, weights_bytes as u64);
+            // 2. Sleep: level 1 on discrete GPUs (host backup of weights only), level 2 on
+            //    unified-memory integrated GPUs (zero host backup, direct-I/O reload on wake).
+            let slept = controller.sleep(active_level).unwrap();
+            assert_eq!(slept.level, active_level.as_u8());
+            assert_eq!(
+                slept.host_backup_bytes,
+                if integrated { 0 } else { weights_bytes as u64 }
+            );
             assert_eq!(slept.reclaimed_bytes, (weights_bytes + pool_bytes) as u64);
             assert_eq!(channel.state(), ChannelState::Idle);
 
@@ -2677,11 +2707,11 @@ mod tests {
 
             // 5. Nonzero wake tuning status fails wake cleanly and poisons the controller.
             vmm.lock().unwrap().wake_tuning_graphs[0].executable = bad_exec;
-            controller.sleep(SleepLevel::Level1).unwrap();
+            controller.sleep(active_level).unwrap();
             let err = controller.wake().unwrap_err();
             assert!(matches!(err, Error::Execution(ExecutionError::Worker(_))));
             assert!(err.to_string().contains("failed with status 7"), "{err}");
-            assert!(controller.validate(SleepLevel::Level1).is_err());
+            assert!(controller.validate(active_level).is_err());
             assert!(controller.wake().is_err());
         }
 
