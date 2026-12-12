@@ -3889,7 +3889,7 @@ impl DiskStore {
         Ok(plan)
     }
 
-    /// A hit for `chain` priced at this store's measured inbound rate.
+    /// A hit for `chain` priced at this store's measured active inbound rate.
     pub fn hit(&self, chain: Match) -> HostHit {
         let bytes = self.layout.record_bytes(chain.pages as u64);
         HostHit {
@@ -3900,7 +3900,7 @@ impl DiskStore {
             bytes,
             tier: Tier::Nvme,
             pooled: false,
-            estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
+            estimated_seconds: bytes as f64 / self.active_inbound_rate.get().max(1.0),
             chain,
         }
     }
@@ -4260,6 +4260,7 @@ impl HostStore for DiskStore {
                 + self.budget.as_ref().map_or(0, |budget| budget.progress()),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
+            active_inbound_rate: self.active_inbound_rate.get(),
             ..self.stats
         }
     }
@@ -10744,7 +10745,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_disk_spill_uses_active_inbound_rate_while_hit_keeps_wall_rate() {
+    fn standalone_disk_admission_and_spill_use_active_inbound_rate_while_stats_keep_wall_rate() {
         let full = history(500);
         let rec_header = header(&geometry(), &full, 2 * PAGE_TOKENS, None);
         let (mut store, log) = store_with(
@@ -10780,13 +10781,22 @@ mod tests {
             &mut store,
         );
 
-        // Online restore admission (`DiskStore::hit` and `StoreStats::inbound_rate`) retains wall clock.
+        // `StoreStats::inbound_rate` preserves contended wall-clock throughput for observability,
+        // while `DiskStore::hit` uses `active_inbound_rate` to match uncontended prefill pricing.
+        let stats = store.stats();
+        let wall_seconds = bytes as f64 / stats.inbound_rate.max(1.0);
+        assert!(
+            !crate::worth_restore(wall_seconds, 0.100),
+            "StoreStats::inbound_rate lost wall-clock wait: wall_seconds={wall_seconds}s (inbound_rate={})",
+            stats.inbound_rate
+        );
         let contended_hit = store.lookup(&full, 0, u64::MAX).unwrap();
         assert!(
-            !crate::worth_restore(contended_hit.estimated_seconds, 0.100),
-            "DiskStore::hit lost wall-clock wait: estimated={}s (inbound_rate={})",
+            crate::worth_restore(contended_hit.estimated_seconds, 0.100),
+            "DiskStore::hit must price with active_inbound_rate: estimated={}s (active_rate={}, wall_rate={})",
             contended_hit.estimated_seconds,
-            store.stats().inbound_rate
+            stats.active_inbound_rate,
+            stats.inbound_rate
         );
 
         // Standalone write-side NVMe spill profitability uses active_inbound_rate.
@@ -10808,7 +10818,8 @@ mod tests {
             store.stats().inbound_rate
         );
 
-        // Genuine slow NVMe (zero excluded_wait) still degrades active_inbound_rate and rejects spills.
+        // Genuine slow NVMe (zero excluded_wait) still degrades active_inbound_rate and rejects
+        // both online restores and spills.
         for seq in 0..3u32 {
             let h = store.lookup(&full, 0, u64::MAX).unwrap();
             let b = h.bytes;
@@ -10835,6 +10846,13 @@ mod tests {
                 &mut store,
             );
         }
+        let slow_hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(
+            !crate::worth_restore(slow_hit.estimated_seconds, 0.100),
+            "genuine slow NVMe must reject online restores: estimated={}s (active_rate={})",
+            slow_hit.estimated_seconds,
+            store.active_inbound_rate.get()
+        );
         assert!(
             !store.spill_eligible_nvme_with_rates(&candidate, true, None).0,
             "genuine slow NVMe must degrade active_inbound_rate ({}) and skip unprofitable spills",

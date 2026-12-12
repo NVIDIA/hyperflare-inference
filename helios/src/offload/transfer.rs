@@ -2053,7 +2053,7 @@ mod tests {
     }
 
     #[test]
-    fn composite_nvme_spill_survives_gate_contention_while_admission_keeps_wall_rate() {
+    fn composite_admission_and_nvme_spill_survive_gate_contention_while_stats_keep_wall_rate() {
         use flare_selene::{
             HostStore, InboundTicket, StoreEvent, StoreOutcome,
             composite::CompositeStore,
@@ -2167,15 +2167,24 @@ mod tests {
                 .any(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }))
         );
 
-        // Online restore admission pricing preserves wall-clock contention (#628):
-        // 6 MiB over >= 500 ms yields <= 12 MiB/s, so estimated_seconds >= 0.50 s
-        // exceeds half of a 400 ms prefill.
+        // Wall-clock observability (`stats().inbound_rate`) preserves CopyEngineGate contention:
+        // 6 MiB over >= 500 ms yields <= 12 MiB/s (wall transfer >= 0.50 s > 0.5 * 0.40 s).
+        // Online restore admission pricing (`HostHit::estimated_seconds`) uses `active_inbound_rate`
+        // so gate wait does not cause false `cost_rejected` refusals against idle prefill estimates.
         let contended_hit = store.lookup(&hist_a, 0, u64::MAX).unwrap();
+        let wall_stats = store.stats();
+        let wall_transfer_seconds = contended_hit.bytes as f64 / wall_stats.inbound_rate.max(1.0);
         assert!(
-            !flare_selene::worth_restore(contended_hit.estimated_seconds, 0.400),
-            "online admission pricing lost wall-clock gate wait: estimated_seconds={:.4}s (inbound_rate={} B/s)",
+            !flare_selene::worth_restore(wall_transfer_seconds, 0.400),
+            "StoreStats::inbound_rate lost wall-clock gate wait: wall_transfer={wall_transfer_seconds:.4}s (inbound_rate={} B/s)",
+            wall_stats.inbound_rate
+        );
+        assert!(
+            flare_selene::worth_restore(contended_hit.estimated_seconds, 0.400),
+            "online admission pricing must use active_inbound_rate under gate wait: estimated_seconds={:.4}s (active_rate={} B/s, wall_rate={} B/s)",
             contended_hit.estimated_seconds,
-            store.stats().inbound_rate
+            wall_stats.active_inbound_rate,
+            wall_stats.inbound_rate
         );
 
         // Write-side NVMe spill profitability (#694) uses active transfer rate so a
@@ -2219,7 +2228,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_disk_nvme_spill_survives_gate_contention_while_admission_keeps_wall_rate() {
+    fn standalone_disk_admission_and_nvme_spill_survive_gate_contention_while_stats_keep_wall_rate() {
         use flare_selene::{
             HostStore, InboundTicket, StoreEvent, StoreOutcome,
             disk::DiskThread,
@@ -2324,14 +2333,25 @@ mod tests {
         );
 
         let contended_hit = store.lookup(&hist_a, 0, u64::MAX).unwrap();
+        let wall_stats = store.stats();
+        let wall_transfer_seconds = contended_hit.bytes as f64 / wall_stats.inbound_rate.max(1.0);
         assert!(
             !flare_selene::worth_restore(
+                wall_transfer_seconds,
+                prefill_saved_ms as f64 / 1000.0,
+            ),
+            "standalone DiskStore stats().inbound_rate lost wall-clock wait: wall_transfer={wall_transfer_seconds:.4}s (inbound_rate={} B/s)",
+            wall_stats.inbound_rate
+        );
+        assert!(
+            flare_selene::worth_restore(
                 contended_hit.estimated_seconds,
                 prefill_saved_ms as f64 / 1000.0,
             ),
-            "standalone DiskStore online admission lost wall-clock wait: estimated_seconds={:.4}s (inbound_rate={} B/s)",
+            "standalone DiskStore online admission must use active_inbound_rate under gate wait: estimated_seconds={:.4}s (active_rate={} B/s, wall_rate={} B/s)",
             contended_hit.estimated_seconds,
-            store.stats().inbound_rate
+            wall_stats.active_inbound_rate,
+            wall_stats.inbound_rate
         );
 
         let mut hist_b = TestHistory::new([0x7c; 32]);
@@ -2371,6 +2391,191 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_dir_all(directory);
     }
+
+    #[test]
+    fn disk_store_concurrent_burst_under_copy_engine_gate_avoids_cost_rejection() {
+        use flare_selene::{
+            HostStore, InboundTicket, StoreEvent, StoreOutcome,
+            disk::DiskThread,
+            disk_store::{DiskStore, RECORDS_IN_FLIGHT, Staged},
+            geometry::fingerprint,
+            slab::SlabPool,
+            testing::{Ids, TestHistory, checkpoint, directory_lock, test_directory},
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let Some(directory) = test_directory("disk-store", "issue741-concurrent-burst") else {
+            return;
+        };
+        let rank_geom = geometry(64, &[("kv", 16 << 10)], 16 << 10);
+        let geom = vec![rank_geom.clone(), rank_geom];
+        let layout = Layout::new(&geom).unwrap();
+        let fp = fingerprint(&geom);
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        let slow_active = Arc::new(AtomicBool::new(false));
+        let slow_flag = Arc::clone(&slow_active);
+
+        let disk_transfers =
+            spawn_test_transfers(&geom, Some(Arc::clone(&gate)), move |_rank, job, gate, pb, rb| {
+                let _lease = gate
+                    .unwrap()
+                    .enter_offload_batch(offload_priority(job.direction))
+                    .unwrap();
+                let work_ms = if slow_flag.load(Ordering::Relaxed) {
+                    260
+                } else {
+                    1
+                };
+                std::thread::sleep(Duration::from_millis(work_ms));
+                (Ok(()), job_bytes(job, pb, rb))
+            });
+        let burst = RECORDS_IN_FLIGHT;
+        let pool = SlabPool::new(layout.page_record_bytes, burst * 4, burst * 4).unwrap();
+        let mut store = DiskStore::new(
+            directory_lock(&directory).unwrap(),
+            [0x7d; 32],
+            fp,
+            1 << 30,
+            geom,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                disk_transfers,
+                DiskThread::start("issue741-burst-disk").unwrap(),
+            )),
+        )
+        .unwrap();
+
+        let mut ids = Ids::new();
+        let mut histories = Vec::with_capacity(burst);
+        let mut events = Vec::new();
+        for idx in 0..burst {
+            let mut h = TestHistory::new([0x7d; 32]);
+            let base = (idx as u32 + 1) * 10_000;
+            h.append(&(base..base + 128).collect::<Vec<_>>(), &[])
+                .unwrap();
+            let cp = checkpoint(
+                &mut ids,
+                &h,
+                128,
+                None,
+                vec![PageId(idx as u32 * 2), PageId(idx as u32 * 2 + 1)],
+                2,
+                StateSlotId(idx as u32 + 1),
+            );
+            assert_eq!(store.store(&cp).unwrap(), StoreOutcome::Queued);
+            histories.push((h, cp.key));
+        }
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(15),
+            |s| s.disk_records >= burst,
+        );
+
+        // Hold CopyEngineGate across all RECORDS_IN_FLIGHT concurrent restores so wall-clock
+        // throughput collapses under peer-graph contention while active copy work stays fast.
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        for (idx, (h, key)) in histories.iter().enumerate() {
+            let hit = store.lookup(h, 0, u64::MAX).unwrap();
+            store
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key: *key,
+                        pages: vec![
+                            PageId(100 + idx as u32 * 2),
+                            PageId(100 + idx as u32 * 2 + 1),
+                        ],
+                        slot: StateSlotId(10 + idx as u32),
+                    },
+                )
+                .unwrap();
+        }
+        let gate_hold_ms = if cfg!(windows) { 1500 } else { 400 };
+        let prefill_saved_s = if cfg!(windows) { 1.200 } else { 0.350 };
+        let gate_waiter = Arc::clone(&gate);
+        let releaser = std::thread::spawn(move || {
+            gate_waiter.wait_offload_waiting(2, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(gate_hold_ms));
+            drop(peer_guard);
+        });
+        events.clear();
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(20),
+            |s| s.fetched >= burst as u64,
+        );
+        releaser.join().unwrap();
+
+        let burst_stats = store.stats();
+        let probe_hit = store.lookup(&histories[0].0, 0, u64::MAX).unwrap();
+        let wall_seconds = probe_hit.bytes as f64 / burst_stats.inbound_rate.max(1.0);
+        assert!(
+            !flare_selene::worth_restore(wall_seconds, prefill_saved_s),
+            "wall-clock inbound_rate must reflect concurrent gate contention: wall={wall_seconds:.4}s (inbound_rate={})",
+            burst_stats.inbound_rate
+        );
+        // Zero false cost rejections across every record immediately after the burst.
+        let rejected = histories
+            .iter()
+            .filter(|(h, _)| {
+                let hit = store.lookup(h, 0, u64::MAX).unwrap();
+                !flare_selene::worth_restore(hit.estimated_seconds, prefill_saved_s)
+            })
+            .count();
+        assert_eq!(
+            rejected, 0,
+            "concurrent burst under CopyEngineGate contention must not cost-reject active-fast restores (active_rate={}, wall_rate={})",
+            burst_stats.active_inbound_rate, burst_stats.inbound_rate
+        );
+
+        // Genuine slow active transfers (no gate hold) still depress active_inbound_rate and reject.
+        slow_active.store(true, Ordering::Relaxed);
+        for seq in 0..3usize {
+            let (h, key) = &histories[seq];
+            let hit = store.lookup(h, 0, u64::MAX).unwrap();
+            let before = store.stats().fetched;
+            store
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key: *key,
+                        pages: vec![
+                            PageId(200 + seq as u32 * 2),
+                            PageId(200 + seq as u32 * 2 + 1),
+                        ],
+                        slot: StateSlotId(20 + seq as u32),
+                    },
+                )
+                .unwrap();
+            events.clear();
+            poll_until_stats(
+                &mut store,
+                &mut events,
+                Instant::now() + Duration::from_secs(15),
+                |s| s.fetched > before,
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }))
+            );
+        }
+        let slow_hit = store.lookup(&histories[0].0, 0, u64::MAX).unwrap();
+        assert!(
+            !flare_selene::worth_restore(slow_hit.estimated_seconds, 0.350),
+            "genuine slow active copy must still fail worth_restore: estimated={:.4}s (active_rate={})",
+            slow_hit.estimated_seconds,
+            store.stats().active_inbound_rate
+        );
+
+        store.close().unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     #[cfg(feature = "runtime-core")]
     #[test]
     #[ignore = "requires FLARE_OFFLOAD_TEST_CORE naming an exported core and a free GPU 0"]

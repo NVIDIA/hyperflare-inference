@@ -447,9 +447,13 @@ and retrying capacity deferrals after progress.
 Admission prices saved prefill time via the scheduler's read-only prefill-delta
 estimator over prepared graph timings (covering terminal/scored variants,
 sliding-window tails, atomic spans, and partial fills, with a cold per-token
-fallback only before prefill graphs are measured) and fetches when effective
-transfer time is below half the saved prefill time; row-only restores
-(`pages == 0`) track setup/transfer latency separately from bulk bandwidth. If
+fallback only before prefill graphs are measured) and compares it against
+active restore transfer time (`HostHit::estimated_seconds`, priced from active
+inbound rates excluding copier queue, `CopyEngineGate`, and host poll wait so
+both sides of `worth_restore` share the same uncontended service-time basis),
+fetching when effective transfer time is below half the saved prefill time;
+row-only restores (`pages == 0`) track setup/transfer latency separately from
+bulk bandwidth. If
 a distinct restore key cannot start immediately because the store has reached
 its inbound concurrency limit (`!scheduler.has_inbound_ticket(&hit.key)` and
 `!store.can_fetch(&hit)` while `store.inbound_in_flight() > 0`), or if GPU
@@ -842,25 +846,30 @@ change of default disk transport:
 | Inbound latency | 8K, 32K, and 100K token prefixes, through each store and transport | admission to `Restore` submission | reported beside the prefill time of the same prefix |
 | Copy-out bandwidth | per rank, each transport | bytes per second from store counters | reported |
 
-**Wall-clock vs active-time rate accounting.** Across all stores, online restore
-admission and wait budgeting use **wall-clock** end-to-end transfer time
-(`StoreStats.inbound_rate`, `pool_inbound_rates`) so admission reflects live
-contention. On `DiskStore`, `bytes_in` credits restored payload bytes per
-completed fetch (raw for v1–v3, compressed for v4, including coalesced
-followers), while `inbound_rate` divides uncompressed checkpoint bytes by fetch
-wall time; coalesced followers joining an in-flight shared segment update
-`inbound_rate` only downward so pre-staged windows never inflate bandwidth while
-slowdowns still lower it (`CompositeStore` tracks `disk_inbound_rate` over
-`read_into`/`read_into_packed` completions). Write-side spill profitability uses
+**Wall-clock vs active-time rate accounting.** Across all stores, observability
+gauges (`StoreStats.inbound_rate`, `StoreStats.pool_inbound_rates`) report
+**wall-clock** end-to-end transfer throughput so operators see live contention,
+while restore admission pricing (`HostHit::estimated_seconds`, `worth_restore`,
+`RestoreWait`), GDSF offload-cost hints (`StoreStats.active_inbound_rate`),
+pool-vs-local degradation ranking, and write-side spill profitability use
 **active** transfer time (`Reply::active_elapsed`, slowest participating rank
-from worker dequeue to reply—including codec and stream sync, excluding queue
-wait, `CopyEngineGate` wait, and host poll delay; `DiskStore` and `PooledStore`
-subtract non-overlapping copier wait `excluded_wait`, with `Sharded` computing
-collective wait from the slowest rank's active duration so slow peer disks are
-never masked). In multi-process pooled deployments, `RankAgent` forwards
-inbound copier wait via the trailing `excluded_wait` ns field on
-`Msg::WindowDone` and `Msg::Done` (requiring matching builds across rank
-processes; mixed-build peers fail frame decoding and close the rank link):
+from worker dequeue to reply—including codec and stream sync, excluding copier
+queue wait, `CopyEngineGate` wait, and host poll delay). On `DiskStore`,
+`bytes_in` credits restored payload bytes per completed fetch (raw for v1–v3,
+compressed for v4, including coalesced followers), while `inbound_rate` divides
+uncompressed checkpoint bytes by fetch wall time and `active_inbound_rate`
+divides by `elapsed - excluded_wait` (tracking copier-queue backpressure once
+staging windows finish reading from disk); coalesced followers joining an
+in-flight shared segment update both rates only downward so pre-staged windows
+never inflate bandwidth while slowdowns still lower them (`CompositeStore`
+tracks `disk_inbound_rate` over `read_into`/`read_into_packed` completions and
+pairs it with `MemoryStore::active_inbound_rate`). `DiskStore` and
+`PooledStore` subtract non-overlapping copier wait `excluded_wait`, with
+`Sharded` computing collective wait from the slowest rank's active duration so
+slow peer disks are never masked. In multi-process pooled deployments,
+`RankAgent` forwards inbound copier wait via the trailing `excluded_wait` ns
+field on `Msg::WindowDone` and `Msg::Done` (requiring matching builds across
+rank processes; mixed-build peers fail frame decoding and close the rank link):
 lockstep shared-memory ranks estimate copier-busy wait by summing
 `episode_wall.saturating_sub(episode_active)` across busy episodes capped by
 reported waits, and independent data-channel peers use per-rank
@@ -868,7 +877,7 @@ reported waits, and independent data-channel peers use per-rank
 copier wait overlapping upstream source/storage/network readiness across
 pipelined windows remains in estimated excluded wait). Genuine storage,
 decode, or uncontended network slowdowns stay in active time and still
-suppress unprofitable spills.
+suppress unprofitable restores and spills.
 
 ## 5. Known limitations
 

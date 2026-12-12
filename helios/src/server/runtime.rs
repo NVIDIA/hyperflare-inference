@@ -5191,8 +5191,10 @@ impl<'a> Worker<'a> {
             self.scheduler.clear_host_restore_hints();
         }
         let estimate_restore_ns = |bytes: u64| -> u64 {
-            let rate_bps = if poll_stats.inbound_rate.is_finite() && poll_stats.inbound_rate > 0.0 {
-                poll_stats.inbound_rate
+            let rate_bps = if poll_stats.active_inbound_rate.is_finite()
+                && poll_stats.active_inbound_rate > 0.0
+            {
+                poll_stats.active_inbound_rate
             } else if poll_stats.slots_total > poll_stats.intake_slots {
                 flare_selene::INITIAL_MEMORY_RATE
             } else {

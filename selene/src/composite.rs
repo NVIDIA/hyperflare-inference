@@ -209,6 +209,7 @@ impl CompositeStore {
             stats: StoreStats {
                 outbound_rate: memory_stats.outbound_rate,
                 inbound_rate: memory_stats.inbound_rate,
+                active_inbound_rate: memory_stats.active_inbound_rate,
                 ..StoreStats::default()
             },
             outbound: HashMap::new(),
@@ -429,11 +430,12 @@ impl CompositeStore {
         }
         if after.fetched > before.fetched {
             self.stats.inbound_rate = after.inbound_rate;
+            self.stats.active_inbound_rate = after.active_inbound_rate;
         }
     }
 
     /// A hit for `chain` priced at the disk rate for the records read from
-    /// their files and the memory rate for the whole upload.
+    /// their files and the active memory rate for the whole upload.
     fn hit(&self, chain: Match) -> HostHit {
         let layout = self.disk.layout();
         let last = chain.nodes.len().saturating_sub(1);
@@ -449,7 +451,7 @@ impl CompositeStore {
             }
         }
         let bytes = layout.record_bytes(chain.pages as u64);
-        let memory_rate = self.memory.stats().inbound_rate.max(1.0);
+        let (disk_rate, memory_rate) = self.composite_spill_rates();
         HostHit {
             key: chain.key,
             consumed_tokens: chain.consumed_tokens,
@@ -462,8 +464,7 @@ impl CompositeStore {
                 Tier::Nvme
             },
             pooled: false,
-            estimated_seconds: disk_bytes as f64 / self.disk_inbound_rate.get().max(1.0)
-                + bytes as f64 / memory_rate,
+            estimated_seconds: disk_bytes as f64 / disk_rate + bytes as f64 / memory_rate,
             chain,
         }
     }
@@ -1885,6 +1886,7 @@ impl CompositeStore {
                 self.stats.bytes_in += bytes;
                 self.stats.reused_tokens += inbound.tokens;
                 self.stats.inbound_rate = self.memory.stats().inbound_rate;
+                self.stats.active_inbound_rate = self.memory.active_inbound_rate();
             }
             Err(_) => {
                 self.stats.fetch_failed += 1;
@@ -3888,6 +3890,7 @@ mod tests {
                 intake_slots: store.memory.pool().intake_slots(),
                 outbound_rate: INITIAL_MEMORY_RATE,
                 inbound_rate: INITIAL_MEMORY_RATE,
+                active_inbound_rate: INITIAL_MEMORY_RATE,
                 ..StoreStats::default()
             }
         );
@@ -4441,7 +4444,7 @@ mod tests {
         let hit = store.lookup(&full, 500, u64::MAX).unwrap();
         assert_eq!(hit.tier, Tier::Nvme);
         let expected = (10 * PAGE_RECORD + ROW_RECORD) as f64 / store.disk_inbound_rate.get()
-            + hit.bytes as f64 / store.memory.stats().inbound_rate;
+            + hit.bytes as f64 / store.memory.active_inbound_rate();
         assert!((hit.estimated_seconds - expected).abs() < 1e-9);
         store
             .fetch(
@@ -9053,7 +9056,7 @@ mod tests {
         let raw_bytes = PAGE_RECORD + ROW_RECORD;
         assert_eq!(store.standalone_nvme_bytes(&cp.key, true), raw_bytes);
         let disk_rate = store.disk_inbound_rate.get().max(1.0);
-        let memory_rate = store.memory.stats().inbound_rate.max(1.0);
+        let memory_rate = store.memory.active_inbound_rate().max(1.0);
         let write_gate_seconds = raw_bytes as f64 / disk_rate + raw_bytes as f64 / memory_rate;
 
         // When skipped as unprofitable, skipped NVMe write volume still credits packed stored bytes.
@@ -10235,7 +10238,7 @@ mod tests {
     }
 
     #[test]
-    fn nvme_spill_profitability_uses_active_inbound_rate_while_hit_uses_wall_rate() {
+    fn composite_admission_and_spill_use_active_inbound_rate_while_stats_keep_wall_rate() {
         struct SplitTimingCopier {
             layout: Layout,
             inner: crate::copier::SharedCopier,
@@ -10358,12 +10361,20 @@ mod tests {
         events.clear();
         poll_until(&mut store, &mut events, |s| s.stats().fetched >= 1);
 
-        // Online restore admission pricing (CompositeStore::hit) keeps wall-clock inbound_rate.
+        // Wall-clock observability (`stats().inbound_rate`) reflects contention, while online
+        // restore pricing (`CompositeStore::hit`) uses `active_inbound_rate` to match idle prefill.
         let contended_hit = store.lookup(&h, 0, u64::MAX).unwrap();
+        let wall_dram_seconds = contended_hit.bytes as f64 / store.stats().inbound_rate.max(1.0);
         assert!(
-            !crate::worth_restore(contended_hit.estimated_seconds, 0.100),
-            "CompositeStore::hit should reflect contended wall-clock inbound_rate: estimated={}s",
-            contended_hit.estimated_seconds
+            !crate::worth_restore(wall_dram_seconds, 0.100),
+            "StoreStats::inbound_rate lost wall-clock wait: wall_seconds={wall_dram_seconds}s"
+        );
+        assert!(
+            crate::worth_restore(contended_hit.estimated_seconds, 0.100),
+            "CompositeStore::hit should price with active_inbound_rate: estimated={}s (active_rate={}, wall_rate={})",
+            contended_hit.estimated_seconds,
+            store.stats().active_inbound_rate,
+            store.stats().inbound_rate
         );
 
         // Parked write-side NVMe spill profitability uses active_inbound_rate.
@@ -10424,10 +10435,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let contended_disk_hit = store.disk.lookup(&h2, 0, u64::MAX).unwrap();
+        let disk_wall_seconds =
+            contended_disk_hit.bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
         assert!(
-            !crate::worth_restore(contended_disk_hit.estimated_seconds, 0.100),
-            "DiskStore::hit should reflect contended wall-clock wait: estimated={}s (inbound_rate={})",
+            !crate::worth_restore(disk_wall_seconds, 0.100),
+            "DiskStore::stats().inbound_rate lost wall-clock wait: wall_seconds={disk_wall_seconds}s"
+        );
+        assert!(
+            crate::worth_restore(contended_disk_hit.estimated_seconds, 0.100),
+            "DiskStore::hit should price with active_inbound_rate: estimated={}s (active_rate={}, wall_rate={})",
             contended_disk_hit.estimated_seconds,
+            store.disk.stats().active_inbound_rate,
             store.disk.stats().inbound_rate
         );
 
