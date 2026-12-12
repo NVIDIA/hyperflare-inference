@@ -4,21 +4,105 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Shared native cache of executables and rank core files, under `~/.cache/flare`.
+//! Local transfer staging and executable cache helpers for Orbit and peer rank transfers.
 //!
-//! Executables live in `bin/` under their SHA-256 names and run only from there. Core files
-//! live in `cores/<directory>/<filename>`: one directory per core and rank, holding each
-//! file at its logical length with only the transferred byte ranges written, so a rank's copy is
-//! a sparse file. Content-addressed payloads arrive whole and are hardlinked from `blobs/`,
-//! so core directories share their immutable bytes. Entries are pinned by transferring
-//! sessions and running groups; core eviction preserves the reusable blob store.
+//! Executables live in `bin/` under their SHA-256 names and run only from there. Temporary Orbit
+//! core transfers stage under `<cache>/staging/orbit/cores/<directory>/<filename>` before
+//! publication into `helios::core::cache::Root` (`models/` and `blobs/`), which owns persistent
+//! core storage and peer serving reuse. Entries are pinned by active transfers and running groups;
+//! eviction preserves managed Helios cache directories and reaps orphaned `.partial` files.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static PARTIAL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
+
+fn process_nonce() -> u64 {
+    *PROCESS_NONCE.get_or_init(|| {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u128(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
+        hasher.finish()
+    })
+}
+
+fn partial_target_name(name: &str) -> Option<&str> {
+    let body = name.strip_prefix('.')?.strip_suffix(".partial")?;
+    if body.is_empty() {
+        return None;
+    }
+    // New format: `.{target}.{pid}.{16-hex-nonce}.{seq}.partial`
+    if let Some((prefix_seq, seq)) = body.rsplit_once('.')
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && let Some((prefix_nonce, nonce)) = prefix_seq.rsplit_once('.')
+        && nonce.len() == 16
+        && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Some((target, pid)) = prefix_nonce.rsplit_once('.')
+        && !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && component_valid(target)
+    {
+        return Some(target);
+    }
+    // Previous format: `.{target}.{pid}.{seq}.partial`
+    if let Some((prefix_seq, seq)) = body.rsplit_once('.')
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && let Some((target, pid)) = prefix_seq.rsplit_once('.')
+        && !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && component_valid(target)
+    {
+        return Some(target);
+    }
+    // Legacy format: `.{target}.partial`
+    component_valid(body).then_some(body)
+}
+
+fn reap_stale_binary_partials(directory: &Path, target_name: &str) {
+    let current_prefix = format!(
+        ".{target_name}.{}.{:016x}.",
+        std::process::id(),
+        process_nonce()
+    );
+    let target_prefix = format!(".{target_name}.");
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(&target_prefix) || !name.ends_with(".partial") {
+            continue;
+        }
+        if name.starts_with(&current_prefix) {
+            continue;
+        }
+        if partial_target_name(name) == Some(target_name)
+            && fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file())
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
 
 use sha2::{Digest, Sha256};
 
@@ -246,7 +330,20 @@ pub fn evict(directory: &Path, pins: &Pins) -> Result<Vec<PathBuf>, Failure> {
         let hidden = name.is_none_or(|name| name.starts_with('.'));
         let managed = name
             .is_some_and(|name| flare_helios::core::cache::ROOT_DIRECTORIES.contains(&name));
-        if !hidden && !managed && !pins.contains_key(&path) {
+        if hidden {
+            if let Some(target) = name.and_then(partial_target_name) {
+                let target_path = directory.join(target);
+                if !pins.contains_key(&target_path)
+                    && fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file())
+                    && let Some(_lease) = Lease::evict(&target_path)?
+                {
+                    fs::remove_file(&path)?;
+                    removed.push(path);
+                }
+            }
+            continue;
+        }
+        if !managed && !pins.contains_key(&path) {
             let Some(_lease) = Lease::evict(&path)? else {
                 continue;
             };
@@ -348,7 +445,9 @@ pub fn range_bytes(ranges: &[(u64, u64)]) -> u64 {
 }
 
 /// Store `ranges` of an entry of `size` bytes, read in order from `source`, as `kind`/`name`.
-/// Bytes outside the ranges stay holes. An executable must hash to its name.
+/// Bytes outside the ranges stay holes. An executable must hash to its name. Callers storing
+/// `"binary"` entries must hold [`Lease::write`] on the target unit because publication reaps
+/// stale other-process `.partial` files for that target.
 pub fn store(
     cache: &Path,
     kind: &str,
@@ -405,6 +504,97 @@ fn split_ranges(ranges: &[(u64, u64)], streams: usize) -> Vec<Vec<(u64, u64)>> {
     parts
 }
 
+/// Write disjoint `ranges` of a file of `size` bytes directly to `output_path` across
+/// `streams` concurrent workers, syncing and releasing page cache on completion.
+///
+/// Each worker buffers at most 1 MiB and all workers drain before returning on error. When
+/// `expected_file_blob` is `Some("<64-hex>.safetensors")`, hashes the complete assembled file
+/// against the digest and seals it read-only (`0o444`) before returning.
+pub(crate) fn write_ranges_parallel<R: Read>(
+    output_path: &Path,
+    name: &str,
+    size: u64,
+    ranges: &[(u64, u64)],
+    expected_file_blob: Option<&str>,
+    streams: usize,
+    source: impl Fn(usize, &[(u64, u64)]) -> Result<R, Failure> + Sync,
+) -> Result<(), Failure> {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if !(1..=64).contains(&streams) {
+        return Err("transfer streams must be in 1..=64".into());
+    }
+    validate_ranges(size, ranges)?;
+    let output = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(output_path)?;
+    output.set_len(size)?;
+    let parts = split_ranges(ranges, streams);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let workers = parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                let source = &source;
+                let output = &output;
+                let failed = &failed;
+                scope.spawn(move || {
+                    let result = (|| -> Result<(), Failure> {
+                        let mut reader = source(index, part)?;
+                        let mut buffer = vec![0; 1 << 20];
+                        for &(mut offset, mut count) in part {
+                            while count > 0 {
+                                if failed.load(Ordering::Relaxed) {
+                                    return Ok(()); // Another worker's error prevents publication.
+                                }
+                                let take = count.min(buffer.len() as u64) as usize;
+                                reader.read_exact(&mut buffer[..take])?;
+                                output.write_all_at(&buffer[..take], offset)?;
+                                offset += take as u64;
+                                count -= take as u64;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if result.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    result
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut result = Ok(());
+        for worker in workers {
+            let joined = worker
+                .join()
+                .unwrap_or_else(|_| Err("transfer worker panicked".into()));
+            if joined.is_err() {
+                failed.store(true, Ordering::Relaxed);
+                result = joined;
+            }
+        }
+        result
+    })?;
+    output.sync_all()?;
+    if let Some(blob) = expected_file_blob {
+        // Parallel writes cannot update one ordered digest. Hash the assembled file before
+        // it can enter the shared immutable blob store, including on a cache collision.
+        let mut digest = Sha256::new();
+        std::io::copy(&mut &output, &mut digest)?;
+        if format!("{}.safetensors", hex(&digest.finalize())) != blob {
+            flare_helios::release_page_cache(&output);
+            return Err(format!("{name}: payload digest mismatch").into());
+        }
+        output.set_permissions(fs::Permissions::from_mode(0o444))?;
+    }
+    flare_helios::release_page_cache(&output);
+    Ok(())
+}
+
 /// Fetch disjoint ranges on independent connections, then publish the cache entry.
 /// Each worker holds at most 1 MiB of file data; all workers drain before cleanup or publication.
 /// Parallel variant of [`store_core`] that distinguishes sparse containers (`allow_sparse = true`)
@@ -418,9 +608,6 @@ pub fn store_core_parallel<R: Read>(
     streams: usize,
     source: impl Fn(usize, &[(u64, u64)]) -> Result<R, Failure> + Sync,
 ) -> Result<PathBuf, Failure> {
-    use std::os::unix::fs::FileExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     if !(1..=64).contains(&streams) {
         return Err("transfer streams must be in 1..=64".into());
     }
@@ -428,75 +615,18 @@ pub fn store_core_parallel<R: Read>(
         .then(|| blob_name(name))
         .flatten();
     store_entry(cache, "core", name, size, ranges, allow_sparse, |partial| {
-        let output = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(partial)?;
-        output.set_len(size)?;
-        let parts = split_ranges(ranges, streams);
-        let failed = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let workers = parts
-                .iter()
-                .enumerate()
-                .map(|(index, part)| {
-                    let source = &source;
-                    let output = &output;
-                    let failed = &failed;
-                    scope.spawn(move || {
-                        let result = (|| -> Result<(), Failure> {
-                            let mut reader = source(index, part)?;
-                            let mut buffer = vec![0; 1 << 20];
-                            for &(mut offset, mut count) in part {
-                                while count > 0 {
-                                    if failed.load(Ordering::Relaxed) {
-                                        return Ok(()); // Another worker's error prevents publication.
-                                    }
-                                    let take = count.min(buffer.len() as u64) as usize;
-                                    reader.read_exact(&mut buffer[..take])?;
-                                    output.write_all_at(&buffer[..take], offset)?;
-                                    offset += take as u64;
-                                    count -= take as u64;
-                                }
-                            }
-                            Ok(())
-                        })();
-                        if result.is_err() {
-                            failed.store(true, Ordering::Relaxed);
-                        }
-                        result
-                    })
-                })
-                .collect::<Vec<_>>();
-            let mut result = Ok(());
-            for worker in workers {
-                let joined = worker
-                    .join()
-                    .unwrap_or_else(|_| Err("transfer worker panicked".into()));
-                if joined.is_err() {
-                    failed.store(true, Ordering::Relaxed);
-                    result = joined;
-                }
-            }
-            result
-        })?;
-        output.sync_all()?;
-        if let Some(blob) = content_blob {
-            // Parallel writes cannot update one ordered digest. Hash the assembled file before
-            // it can enter the shared immutable blob store, including on a cache collision.
-            let mut digest = Sha256::new();
-            std::io::copy(&mut &output, &mut digest)?;
-            if format!("{}.safetensors", hex(&digest.finalize())) != blob {
-                flare_helios::release_page_cache(&output);
-                return Err(format!("{name}: payload digest mismatch").into());
-            }
-            output.set_permissions(fs::Permissions::from_mode(0o444))?;
-        }
-        flare_helios::release_page_cache(&output);
-        Ok(())
+        write_ranges_parallel(partial, name, size, ranges, content_blob, streams, source)
     })
+}
+
+fn unique_partial_path(path: &Path) -> PathBuf {
+    let seq = PARTIAL_SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
+    path.with_file_name(format!(
+        ".{}.{}.{:016x}.{seq}.partial",
+        path.file_name().unwrap().to_string_lossy(),
+        std::process::id(),
+        process_nonce()
+    ))
 }
 
 fn store_entry(
@@ -522,46 +652,56 @@ fn store_entry(
         return Err("only cores arrive as byte ranges".into());
     }
     fs::create_dir_all(path.parent().unwrap())?;
-    let partial = path.with_file_name(format!(
-        ".{}.partial",
-        path.file_name().unwrap().to_string_lossy()
-    ));
-    let result = write(&partial);
-    if result.is_err() {
-        let _ = fs::remove_file(&partial);
-        return result.map(|_| path);
-    }
-    if let Some(blob) = content_blob {
-        let directory = cache.join("blobs");
-        fs::create_dir_all(&directory)?;
-        let stored = directory.join(blob);
-        match fs::hard_link(&partial, &stored) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut source = fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(&stored)?;
-                let metadata = source.metadata()?;
-                if !metadata.is_file() || metadata.len() != size {
-                    return Err("invalid cached payload blob".into());
+    let partial = unique_partial_path(&path);
+    let publish = (|| -> Result<(), Failure> {
+        write(&partial)?;
+        if let Some(blob) = content_blob {
+            let directory = cache.join("blobs");
+            fs::create_dir_all(&directory)?;
+            let stored = directory.join(blob);
+            match fs::hard_link(&partial, &stored) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut source = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&stored)?;
+                    let metadata = source.metadata()?;
+                    if !metadata.is_file() || metadata.len() != size {
+                        return Err("invalid cached payload blob".into());
+                    }
+                    let mut digest = Sha256::new();
+                    let copied = std::io::copy(&mut source, &mut digest);
+                    flare_helios::release_page_cache(&source);
+                    copied?;
+                    if format!("{}.safetensors", hex(&digest.finalize())) != blob {
+                        return Err("cached payload digest mismatch".into());
+                    }
                 }
-                let mut digest = Sha256::new();
-                let copied = std::io::copy(&mut source, &mut digest);
-                flare_helios::release_page_cache(&source);
-                copied?;
-                if format!("{}.safetensors", hex(&digest.finalize())) != blob {
-                    return Err("cached payload digest mismatch".into());
-                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
+            fs::remove_file(&partial)?;
+            fs::hard_link(stored, &partial)?;
         }
-        fs::remove_file(&partial)?;
-        fs::hard_link(stored, &partial)?;
+        fs::rename(&partial, &path)?;
+        // POSIX `rename` is a no-op when both paths hardlink the same inode (for example when
+        // concurrent writers publish the same deduplicated blob). Remove any leftover temp link.
+        if partial != path && fs::symlink_metadata(&partial).is_ok() {
+            let _ = fs::remove_file(&partial);
+        }
+        if kind == "binary"
+            && let (Some(parent), Some(target_name)) =
+                (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        {
+            reap_stale_binary_partials(parent, target_name);
+        }
+        Ok(())
+    })();
+    if publish.is_err() {
+        let _ = fs::remove_file(&partial);
     }
-    fs::rename(&partial, &path)?;
-    Ok(path)
+    publish.map(|()| path)
 }
 
 fn store_partial(
@@ -1630,5 +1770,121 @@ mod entry_path_tests {
                 "managed directory {managed} must survive evict"
             );
         }
+    }
+
+    #[test]
+    fn concurrent_stores_use_unique_partials_and_clean_up_on_corrupt_blob_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = b"concurrent unique partial payload bytes";
+        let blob = format!("{}.safetensors", super::hex(&Sha256::digest(bytes)));
+        let name = format!("rank/{blob}");
+        let size = bytes.len() as u64;
+
+        // Concurrent writers targeting the exact same path must not clobber each other's partial.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let cache = temp.path();
+                let name = &name;
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    store_core(cache, name, size, &[(0, size)], false, &mut &bytes[..]).unwrap()
+                }));
+            }
+            for handle in handles {
+                let path = handle.join().unwrap();
+                assert_eq!(fs::read(path).unwrap(), bytes);
+            }
+        });
+        let leftovers: Vec<_> = fs::read_dir(temp.path().join("cores/rank"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover partial files: {leftovers:?}");
+
+        // A corrupt existing blob collision must fail closed AND clean up its unique partial file.
+        let corrupt_cache = tempfile::tempdir().unwrap();
+        fs::create_dir_all(corrupt_cache.path().join("blobs")).unwrap();
+        let mut bad = bytes.to_vec();
+        bad[0] ^= 0xff;
+        fs::write(corrupt_cache.path().join("blobs").join(&blob), &bad).unwrap();
+        let err = store_core(
+            corrupt_cache.path(),
+            &name,
+            size,
+            &[(0, size)],
+            false,
+            &mut &bytes[..],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cached payload digest mismatch"), "{err}");
+        let leaked: Vec<_> = fs::read_dir(corrupt_cache.path().join("cores/rank"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "corrupt blob collision must not leak partial files: {leaked:?}"
+        );
+    }
+
+    #[test]
+    fn bin_stale_partials_are_reaped_on_evict_and_retry_while_active_leases_survive() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+
+        // 1. Unleased stale partial from a crashed transfer must be reaped by evict().
+        let stale_old = bin.join(".flare-deadbeef0001.1.0123456789abcdef.0.partial");
+        fs::write(&stale_old, b"orphan").unwrap();
+
+        // 2. Partial whose target currently holds an active write lease must survive evict().
+        let busy_target = bin.join("flare-active000002");
+        let busy_lease = Lease::write(&busy_target).unwrap();
+        let busy_partial = bin.join(".flare-active000002.1.fedcba9876543210.0.partial");
+        fs::write(&busy_partial, b"in-flight").unwrap();
+
+        let pins: Pins = Arc::new(Mutex::new(HashMap::new()));
+        let removed = evict(&bin, &pins).unwrap();
+        assert!(removed.contains(&stale_old), "removed={removed:?}");
+        assert!(!stale_old.exists());
+        assert!(
+            busy_partial.exists(),
+            "active leased binary partial must not be evicted"
+        );
+        drop(busy_lease);
+
+        // Once the lease drops, evict() reaps the orphaned partial cleanly.
+        let removed_after = evict(&bin, &pins).unwrap();
+        assert!(removed_after.contains(&busy_partial));
+        assert!(!busy_partial.exists());
+
+        // 3. Re-storing the same binary after a PID-1 container crash reaps stale partials from
+        // the prior process nonce immediately upon publication.
+        let binary_bytes = b"#!/bin/sh
+echo flare-binary
+";
+        let bin_name = binary_name(binary_bytes);
+        let crashed_same_target = bin.join(format!(".{bin_name}.1.aaaaaaaaaaaaaaaa.0.partial"));
+        fs::write(&crashed_same_target, b"half-written").unwrap();
+        let _retry_lease = Lease::write(&bin.join(&bin_name)).unwrap();
+        let stored = store(
+            temp.path(),
+            "binary",
+            &bin_name,
+            binary_bytes.len() as u64,
+            &[(0, binary_bytes.len() as u64)],
+            &mut &binary_bytes[..],
+        )
+        .unwrap();
+        assert_eq!(fs::read(&stored).unwrap(), binary_bytes);
+        assert!(
+            !crashed_same_target.exists(),
+            "stale binary partial from crashed prior process must be reaped on retry"
+        );
     }
 }

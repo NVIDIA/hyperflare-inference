@@ -200,8 +200,11 @@ cache (`--core-cache`, then `[paths].core_cache`, then `~/.cache/flare/cores`: `
 `sources/` with `orbit:<dir>`, `<export>-complete`, `<export>-rank<R>`, and `staging/orbit/`).
 Every launched rank receives `--core-cache` pointing at that root. Both `orbit push` and
 serving bootstrap publish verified rank slices under `<export>-rank<R>` with `.verified` and
-`.flare-verified.json` markers so later launches skip re-transfer. Peers store sparse rank
-files (inspect with `du`); `NODE:PATH` sources outside cache are read in place.
+`.flare-verified.json` markers so later launches skip re-transfer; peer serving receivers also
+reuse complete pre-staged entries (`<export>-complete` and envelope-matching entries in `models/`)
+and verified `blobs/` companions directly through `helios/src/core/cache.rs` before fetching
+missing files over CX7. Peers store sparse rank files (inspect with `du`); `NODE:PATH` sources
+outside cache are read in place.
 
 Running groups and active controller sessions hold `flock` leases on published entries.
 Receiving cores never evicts published entries under `models/`; unleased abandoned

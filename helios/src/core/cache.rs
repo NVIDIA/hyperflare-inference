@@ -961,6 +961,11 @@ impl Root {
             let _ = remove_file(temp);
             return Err(failure(err));
         }
+        // POSIX `rename` is a no-op when both paths hardlink the same inode; remove any
+        // leftover temporary link while still holding the shared publication lock.
+        if temp != staged_path && fs::symlink_metadata(temp).is_ok() {
+            let _ = remove_file(temp);
+        }
         Ok(())
     }
 
@@ -1592,10 +1597,11 @@ impl Root {
                 continue;
             };
 
-            if staged_dedup_temp_path(&staged_path).is_err() {
+            if staged_temp_path(&staged_path, "dedup").is_err() {
                 continue;
             }
-            let make_temp = || staged_dedup_temp_path(&staged_path).expect("validated staged path");
+            let make_temp =
+                || staged_temp_path(&staged_path, "dedup").expect("validated staged path");
 
             enum ExistingState {
                 AlreadyShared,
@@ -1661,11 +1667,17 @@ impl Root {
 
             match state {
                 ExistingState::AlreadyShared => {
-                    // Verify the pinned inode outside the cache locks so an already-linked
-                    // companion (for example via `Staging::link` or another deployment) with
-                    // corrupted bytes fails closed instead of being counted as verified reuse.
-                    verify_slice(&slice, declared, None)?;
-                    crate::os::release_page_cache(slice.file());
+                    if verified
+                        .matches_immutable_file(declared, slice.file(), slice.offset(), length)
+                        .is_none()
+                    {
+                        // Verify the pinned inode outside the cache locks so an already-linked
+                        // companion without same-transaction immutable verification evidence (for
+                        // example via `Staging::link` or another deployment) with corrupted bytes
+                        // fails closed instead of being counted as verified reuse.
+                        verify_slice(&slice, declared, None)?;
+                        crate::os::release_page_cache(slice.file());
+                    }
                     deduplicated += 1;
                 }
                 ExistingState::LinkRefused => {
@@ -1770,6 +1782,289 @@ impl Root {
         Ok(deduplicated)
     }
 
+    /// Pre-stage already-cached canonical companions from `blobs/` (or `blobs/legacy/` for
+    /// digest-named legacy containers) into an exclusively-locked [`Staging`] tree before
+    /// fetching missing companions over the network.
+    ///
+    /// Reads `staging/model.safetensors`, which the caller has already written and authenticated.
+    /// For each whole-file companion named in `eligible_files` (entry-relative path to expected
+    /// complete file length in bytes) whose verified blob exists on disk:
+    ///
+    /// 1. Under strict `publication (shared) -> blob (shared)` lock order, validates regular-file
+    ///    metadata without following symlinks, checks the exact file length and canonical wrapper
+    ///    framing, and hardlinks the blob to a unique temporary file inside `staging`. Because
+    ///    `staging` holds its exclusive staging lock, [`Root::collect`] preserves the linked inode
+    ///    once the publication and blob locks drop.
+    /// 2. Outside all cache locks, verifies the linked temporary file's full SHA-256 digest
+    ///    against the declared identity and releases its page cache.
+    /// 3. Under `publication (shared)`, atomically renames the verified temporary file into its
+    ///    canonical entry-relative destination inside `staging`, avoiding partial-write visibility
+    ///    and concurrent collection races.
+    ///
+    /// Absent, truncated, partial, non-regular, non-canonical, or corrupted blobs in `blobs/`,
+    /// as well as hardlink-refusing filesystems, are skipped cleanly with any rejected temporary
+    /// link removed so the caller can fetch clean bytes from the sender. Genuine cache lock or
+    /// staging-root I/O errors propagate directly.
+    ///
+    /// Returns the entry-relative companion paths materialized into `staging` from cache along
+    /// with crate-sealed immutable inode verification evidence for those companions so subsequent
+    /// verification and staged deduplication in the same transaction skip redundant SHA-256 passes.
+    pub fn prestage_cached_companions(
+        &self,
+        staging: &Staging,
+        eligible_files: &BTreeMap<String, u64>,
+    ) -> Result<PrestagedCompanions> {
+        if staging.root.path() != self.path() {
+            return Err("staging tree belongs to another cache".into());
+        }
+        let mut prestaged = PrestagedCompanions::default();
+        if eligible_files.is_empty() {
+            return Ok(prestaged);
+        }
+        let primary = staging.directory().join("model.safetensors");
+        if !primary.is_file() {
+            return Ok(prestaged);
+        }
+        if reader::declared_format(&primary)?.as_deref() == Some(PAYLOAD_FORMAT) {
+            let metadata = reader::Metadata::open(&primary)?;
+            for (relative, raw_id) in unique_staged_companions(&metadata) {
+                let Some(&expected_file_size) = eligible_files.get(relative) else {
+                    continue;
+                };
+                if validate_relative_path(relative).is_err() {
+                    continue;
+                }
+                let Ok(id_bytes) = <[u8; 32]>::try_from(raw_id) else {
+                    continue;
+                };
+                let declared = PayloadId::from_bytes(id_bytes);
+                let staged_path = staging.directory().join(relative);
+                if fs::symlink_metadata(&staged_path).is_ok() {
+                    continue;
+                }
+                if self.prestage_one_blob(
+                    PrestageBlobKind::Payload,
+                    declared,
+                    expected_file_size,
+                    relative,
+                    &staged_path,
+                    &mut prestaged.verified,
+                )? {
+                    prestaged.files.insert(relative.to_owned());
+                }
+            }
+            return Ok(prestaged);
+        }
+        for (relative, &expected_file_size) in eligible_files {
+            if validate_relative_path(relative).is_err() {
+                continue;
+            }
+            let Some(file_name) = Path::new(relative).file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = file_name.strip_suffix(".safetensors") else {
+                continue;
+            };
+            let Ok(declared) = PayloadId::parse(stem) else {
+                continue;
+            };
+            let staged_path = staging.directory().join(relative);
+            if fs::symlink_metadata(&staged_path).is_ok() {
+                continue;
+            }
+            if self.prestage_one_blob(
+                PrestageBlobKind::Legacy,
+                declared,
+                expected_file_size,
+                relative,
+                &staged_path,
+                &mut prestaged.verified,
+            )? {
+                prestaged.files.insert(relative.to_owned());
+            }
+        }
+        Ok(prestaged)
+    }
+
+    fn prestage_one_blob(
+        &self,
+        kind: PrestageBlobKind,
+        declared: PayloadId,
+        expected_file_size: u64,
+        relative: &str,
+        staged_path: &Path,
+        verified: &mut VerifiedStagedPayloads,
+    ) -> Result<bool> {
+        let (subdir, label) = match kind {
+            PrestageBlobKind::Payload => ("blobs", "cached blob"),
+            PrestageBlobKind::Legacy => ("blobs/legacy", "cached legacy blob"),
+        };
+        let linked = {
+            let _publication = Lock::shared(self.publication_lock())?;
+            let _blob = Lock::shared(self.lock_path("blobs", &declared.to_hex()))?;
+            let blob_path = self.root.join(subdir).join(declared.file_name());
+            match fs::symlink_metadata(&blob_path) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Err(failure(err)),
+                Ok(meta) if !meta.file_type().is_file() => {
+                    warn_skipping_prestage(
+                        &format!("{label} {declared} is not a regular file"),
+                        relative,
+                    );
+                    None
+                }
+                Ok(meta) if meta.len() != expected_file_size => {
+                    warn_skipping_prestage(
+                        &format!(
+                            "{label} {declared} has length {}, expected {expected_file_size}",
+                            meta.len()
+                        ),
+                        relative,
+                    );
+                    None
+                }
+                Ok(_) => match open_regular_nofollow(&blob_path) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                    Err(err) if is_symlink_loop(&err) => {
+                        warn_skipping_prestage(
+                            &format!("{label} {declared} is a symlink"),
+                            relative,
+                        );
+                        None
+                    }
+                    Err(err) => return Err(failure(err)),
+                    Ok(file) => {
+                        let meta = file.metadata().map_err(failure)?;
+                        if !meta.file_type().is_file() || meta.len() != expected_file_size {
+                            warn_skipping_prestage(
+                                &format!("{label} {declared} changed or is not a regular file"),
+                                relative,
+                            );
+                            None
+                        } else {
+                            let payload_len = match kind {
+                                PrestageBlobKind::Payload => {
+                                    match Container::open_pinned(Arc::new(file))
+                                        .and_then(|c| canonical_companion_slice(&c))
+                                    {
+                                        Ok((_, payload_len)) => Some(payload_len),
+                                        Err(err) => {
+                                            warn_skipping_prestage(
+                                                &format!(
+                                                    "{label} {declared} is unreadable ({err})"
+                                                ),
+                                                relative,
+                                            );
+                                            None
+                                        }
+                                    }
+                                }
+                                PrestageBlobKind::Legacy => {
+                                    drop(file);
+                                    Some(expected_file_size)
+                                }
+                            };
+                            if let Some(payload_len) = payload_len {
+                                if let Some(parent) = staged_path.parent() {
+                                    fs::create_dir_all(parent).map_err(failure)?;
+                                }
+                                let temp = staged_temp_path(staged_path, "prestage")?;
+                                match hard_link_file(&blob_path, &temp) {
+                                    Ok(()) => Some((temp, payload_len)),
+                                    Err(err) => {
+                                        if !is_hardlink_refusal(&err) {
+                                            warn_skipping_prestage(
+                                                &format!(
+                                                    "could not hardlink {label} {declared} ({err})"
+                                                ),
+                                                relative,
+                                            );
+                                        }
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                },
+            }
+        };
+        let Some((temp, payload_len)) = linked else {
+            return Ok(false);
+        };
+        match kind {
+            PrestageBlobKind::Payload => {
+                match verify_linked_temp_with_evidence(&temp, declared, payload_len) {
+                    Ok(snap) => {
+                        self.publish_linked_temp(&temp, staged_path)?;
+                        #[cfg(unix)]
+                        if let Some((dev, ino, offset, len, file_len, mtime_sec, mtime_nsec)) = snap
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            if let Ok(published) = fs::symlink_metadata(staged_path)
+                                && published.is_file()
+                                && (published.mode() & 0o222) == 0
+                                && published.dev() == dev
+                                && published.ino() == ino
+                                && published.len() == file_len
+                                && published.mtime() == mtime_sec
+                                && published.mtime_nsec() == mtime_nsec
+                            {
+                                verified.record(
+                                    declared,
+                                    dev,
+                                    ino,
+                                    offset,
+                                    len,
+                                    file_len,
+                                    mtime_sec,
+                                    mtime_nsec,
+                                    published.ctime(),
+                                    published.ctime_nsec(),
+                                );
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        let _ = (snap, verified);
+                        Ok(true)
+                    }
+                    Err(err) => {
+                        self.discard_linked_temp(&temp)?;
+                        warn_skipping_prestage(
+                            &format!("{label} {declared} failed verification ({err})"),
+                            relative,
+                        );
+                        Ok(false)
+                    }
+                }
+            }
+            PrestageBlobKind::Legacy => match hash_file(&temp, true) {
+                Ok(actual) if actual == declared => {
+                    self.publish_linked_temp(&temp, staged_path)?;
+                    Ok(true)
+                }
+                Ok(actual) => {
+                    self.discard_linked_temp(&temp)?;
+                    warn_skipping_prestage(
+                        &format!("{label} {declared} hashed to {actual}"),
+                        relative,
+                    );
+                    Ok(false)
+                }
+                Err(err) => {
+                    self.discard_linked_temp(&temp)?;
+                    warn_skipping_prestage(
+                        &format!("{label} {declared} failed verification ({err})"),
+                        relative,
+                    );
+                    Ok(false)
+                }
+            },
+        }
+    }
+
     /// A cached object for `id`, verified, when one is already installed.
     fn cached_slice(&self, id: PayloadId, length: u64) -> Result<Option<PayloadObject>> {
         let Some(object) = self.payload(id)? else {
@@ -1819,19 +2114,27 @@ impl Root {
     pub fn stage(&self, model: &str, entry: &str) -> Result<Staging> {
         validate_name(model, "model key")?;
         validate_name(entry, "entry id")?;
-        let transaction = Transaction::begin(self)?;
-        let directory = transaction.staging_file("trees")?;
-        fs::create_dir_all(&directory).map_err(failure)?;
-        Ok(Staging {
-            root: self.clone(),
-            _transaction: transaction,
-            model: model.to_owned(),
-            entry: entry.to_owned(),
-            directory,
-            copied: false,
-            published: false,
-            reservation: None,
-        })
+        for _ in 0..64 {
+            let transaction = Transaction::begin(self)?;
+            let directory = transaction.staging_file("trees")?;
+            match fs::create_dir(&directory) {
+                Ok(()) => {
+                    return Ok(Staging {
+                        root: self.clone(),
+                        _transaction: transaction,
+                        model: model.to_owned(),
+                        entry: entry.to_owned(),
+                        directory,
+                        copied: false,
+                        published: false,
+                        reservation: None,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(failure(err)),
+            }
+        }
+        Err("could not allocate a unique staging directory".into())
     }
 
     /// Merge payload identities authenticated by the selected deployments only.
@@ -2373,6 +2676,77 @@ impl Root {
         self.resolve_source_ref_record(selector).map(|selected| {
             selected.map(|(reference, entry)| (reference.revision().to_owned(), entry))
         })
+    }
+
+    /// Return leased published entries under `model_key` whose primary `model.safetensors`
+    /// carries the signed envelope digest `expected_envelope`, ordered with the model's selected
+    /// default first.
+    ///
+    /// Each candidate acquires a non-blocking shared entry lease via `try_entry` before reading
+    /// its header so concurrent eviction, collection, and uncommitted staging reservations cannot
+    /// race or deadlock the scan. Unreadable entries and mismatched envelopes are skipped cleanly.
+    pub fn entries_matching_envelope(
+        &self,
+        model_key: &str,
+        expected_envelope: [u8; 32],
+    ) -> Result<Vec<Entry>> {
+        validate_name(model_key, "model key")?;
+        if expected_envelope == [0u8; 32] {
+            return Ok(Vec::new());
+        }
+        let directory = self.root.join("models").join(model_key);
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(failure(error)),
+        };
+        let mut versions = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(failure)?.path();
+            if let Some(name) = path.file_name().and_then(|name| name.to_str())
+                && validate_name(name, "entry id").is_ok()
+            {
+                versions.push(name.to_owned());
+            }
+        }
+        versions.sort();
+        if versions.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(default) = self.ref_entry(model_key).ok().flatten()
+            && let Some(pos) = versions.iter().position(|v| v == &default)
+            && pos > 0
+        {
+            let selected = versions.remove(pos);
+            versions.insert(0, selected);
+        }
+        let mut matched = Vec::new();
+        for version in versions {
+            let Some(entry) = self.try_entry(model_key, &version)? else {
+                continue;
+            };
+            let primary = entry.directory().join("model.safetensors");
+            if !fs::symlink_metadata(&primary).is_ok_and(|m| m.file_type().is_file()) {
+                continue;
+            }
+            let envelope_matches = match reader::declared_format(&primary) {
+                Ok(Some(format)) if format == PAYLOAD_FORMAT => {
+                    reader::Metadata::open(&primary)
+                        .ok()
+                        .is_some_and(|meta| protection::sha256(&meta.envelope) == expected_envelope)
+                }
+                Ok(Some(format)) if format == "flare" || format == "flare-snapshot" => {
+                    crate::runtime_core::legacy_envelope_digest(&primary)
+                        .ok()
+                        .is_some_and(|digest| digest == expected_envelope)
+                }
+                _ => false,
+            };
+            if envelope_matches {
+                matched.push(entry);
+            }
+        }
+        Ok(matched)
     }
 
     /// Read an entry's manifest summary without authenticating it. Listing reports these facts as
@@ -3585,12 +3959,26 @@ fn write_primary(
     Ok(())
 }
 
+fn unique_nonce(seq: u64) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(seq);
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
+    hasher.finish()
+}
+
 fn token() -> String {
-    format!(
-        "{}-{:x}",
-        std::process::id(),
-        TRANSACTION.fetch_add(1, Ordering::Relaxed)
-    )
+    let seq = TRANSACTION.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{:016x}-{seq:x}", std::process::id(), unique_nonce(seq))
 }
 
 /// One staged entry tree that is not yet published.
@@ -3669,6 +4057,34 @@ impl Staging {
             .map_err(failure)?;
         io::Write::write_all(&mut file, bytes).map_err(failure)?;
         file.sync_all().map_err(failure)
+    }
+
+    /// Stage one file into this uncommitted tree using a unique temporary file and an atomic
+    /// rename coordinated with [`Root::collect`].
+    ///
+    /// `write` receives a unique temporary path inside the target parent directory and writes and
+    /// syncs its contents without holding the cache publication lock. On success the temporary
+    /// file is atomically renamed to `relative` under the shared publication lock so concurrent
+    /// collection cannot observe a disappearing temporary file and no partial write becomes
+    /// visible at `relative`. On failure the temporary file is removed under the shared
+    /// publication lock.
+    pub fn write_atomic(
+        &self,
+        relative: &str,
+        write: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
+        validate_relative_path(relative)?;
+        let destination = self.directory.join(relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(failure)?;
+        }
+        let temp = staged_temp_path(&destination, "stage")?;
+        if let Err(err) = write(&temp) {
+            let _ = self.root.discard_linked_temp(&temp);
+            return Err(err);
+        }
+        self.root.publish_linked_temp(&temp, &destination)?;
+        Ok(destination)
     }
 
     /// Publish this complete tree as a cache entry and return its lease.
@@ -3755,14 +4171,18 @@ impl Staging {
 
     /// Discard the staged tree.
     pub fn abort(mut self) {
-        let _ = remove_tree(&self.directory);
+        if let Ok(_publication) = Lock::shared(self.root.publication_lock()) {
+            let _ = remove_tree(&self.directory);
+        }
         self.published = true;
     }
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        if !self.published {
+        if !self.published
+            && let Ok(_publication) = Lock::shared(self.root.publication_lock())
+        {
             let _ = remove_tree(&self.directory);
         }
     }
@@ -3863,15 +4283,52 @@ pub struct EntrySummary {
 /// evidence to [`Root::deduplicate_staged_payloads_verified`] lets cold adoption skip a redundant
 /// second SHA-256 pass only when the linked inode remains read-only, single-link before `linkat`,
 /// and unchanged in `(dev, ino, mtime, mtime_nsec, length, header)`.
+#[derive(Clone, Copy)]
+enum PrestageBlobKind {
+    Payload,
+    Legacy,
+}
+
+/// Result of pre-staging verified companions from the shared blob store into a [`Staging`] tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrestagedCompanions {
+    /// Entry-relative companion paths hardlinked and verified into the staging tree.
+    pub files: BTreeSet<String>,
+    /// Crate-sealed inode evidence for immutable pre-staged companions in this transaction.
+    pub verified: VerifiedStagedPayloads,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VerifiedStagedPayloads {
     #[cfg(unix)]
-    verified: BTreeMap<(PayloadId, (u64, u64), u64, u64), (i64, i64, i64, i64)>,
+    verified: BTreeMap<(PayloadId, (u64, u64), u64, u64), (u64, i64, i64, i64, i64)>,
 }
 
 impl VerifiedStagedPayloads {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.verified.is_empty()
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.verified.len()
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
     }
 
     #[cfg(unix)]
@@ -3883,6 +4340,7 @@ impl VerifiedStagedPayloads {
         ino: u64,
         offset: u64,
         len: u64,
+        file_len: u64,
         mtime_sec: i64,
         mtime_nsec: i64,
         ctime_sec: i64,
@@ -3890,7 +4348,7 @@ impl VerifiedStagedPayloads {
     ) {
         self.verified.insert(
             (id, (dev, ino), offset, len),
-            (mtime_sec, mtime_nsec, ctime_sec, ctime_nsec),
+            (file_len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec),
         );
     }
 
@@ -3903,7 +4361,7 @@ impl VerifiedStagedPayloads {
         len: u64,
     ) -> Option<PreverifiedInode> {
         self.verified.get(&(id, inode, offset, len)).map(
-            |&(mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)| PreverifiedInode {
+            |&(_file_len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)| PreverifiedInode {
                 dev: inode.0,
                 ino: inode.1,
                 mtime_sec,
@@ -3919,6 +4377,54 @@ impl VerifiedStagedPayloads {
         &self,
         _id: PayloadId,
         _inode: (u64, u64),
+        _offset: u64,
+        _len: u64,
+    ) -> Option<PreverifiedInode> {
+        None
+    }
+
+    /// Return the matching [`PreverifiedInode`] when `file` is still a read-only regular file
+    /// whose `(dev, ino, file_len, mtime, mtime_nsec, ctime, ctime_nsec)` matches previously
+    /// recorded same-transaction verification evidence for `(id, offset, len)`.
+    #[cfg(unix)]
+    pub(crate) fn matches_immutable_file(
+        &self,
+        id: PayloadId,
+        file: &File,
+        offset: u64,
+        len: u64,
+    ) -> Option<PreverifiedInode> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || (meta.mode() & 0o222) != 0 {
+            return None;
+        }
+        let inode = (meta.dev(), meta.ino());
+        let &(file_len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec) =
+            self.verified.get(&(id, inode, offset, len))?;
+        if meta.len() != file_len
+            || meta.mtime() != mtime_sec
+            || meta.mtime_nsec() != mtime_nsec
+            || meta.ctime() != ctime_sec
+            || meta.ctime_nsec() != ctime_nsec
+        {
+            return None;
+        }
+        Some(PreverifiedInode {
+            dev: inode.0,
+            ino: inode.1,
+            mtime_sec,
+            mtime_nsec,
+            ctime_sec,
+            ctime_nsec,
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn matches_immutable_file(
+        &self,
+        _id: PayloadId,
+        _file: &File,
         _offset: u64,
         _len: u64,
     ) -> Option<PreverifiedInode> {
@@ -4219,6 +4725,30 @@ fn warn_keeping_staged(reason: &str, relative: &str) {
     eprintln!("warning: {reason}; keeping verified staged copy for {relative}");
 }
 
+fn warn_skipping_prestage(reason: &str, relative: &str) {
+    eprintln!("warning: {reason}; fetching clean copy for {relative}");
+}
+
+fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+fn is_symlink_loop(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    let _ = error;
+    false
+}
+
 /// True when `error` indicates the filesystem refused hardlink creation (cross-device, unsupported
 /// filesystem, link-count limit, or permission denial on a link-incapable mount).
 fn is_hardlink_refusal(error: &io::Error) -> bool {
@@ -4271,7 +4801,20 @@ fn canonical_companion_slice(container: &Container) -> Result<(Slice, u64)> {
     Ok((slice, length))
 }
 
+#[cfg(unix)]
+type LinkedTempSnapshot = Option<(u64, u64, u64, u64, u64, i64, i64)>;
+#[cfg(not(unix))]
+type LinkedTempSnapshot = Option<()>;
+
 fn verify_linked_temp(temp: &Path, declared: PayloadId, length: u64) -> Result<()> {
+    verify_linked_temp_with_evidence(temp, declared, length).map(|_| ())
+}
+
+fn verify_linked_temp_with_evidence(
+    temp: &Path,
+    declared: PayloadId,
+    length: u64,
+) -> Result<LinkedTempSnapshot> {
     let container = Container::open(temp)?;
     let (temp_slice, temp_len) = canonical_companion_slice(&container)?;
     if temp_len != length {
@@ -4280,13 +4823,60 @@ fn verify_linked_temp(temp: &Path, declared: PayloadId, length: u64) -> Result<(
         )
         .into());
     }
+    #[cfg(unix)]
+    let pre = {
+        use std::os::unix::fs::MetadataExt;
+        temp_slice.file().metadata().ok().and_then(|meta| {
+            (meta.is_file() && (meta.mode() & 0o222) == 0).then_some((
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            ))
+        })
+    };
     let result = verify_slice(&temp_slice, declared, None);
     crate::os::release_page_cache_range(
         temp_slice.file(),
         temp_slice.offset(),
         temp_slice.len(),
     );
-    result
+    result?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let snap = pre.and_then(|pre| {
+            let post = temp_slice.file().metadata().ok()?;
+            (post.is_file()
+                && (post.mode() & 0o222) == 0
+                && (
+                    post.dev(),
+                    post.ino(),
+                    post.len(),
+                    post.mtime(),
+                    post.mtime_nsec(),
+                    post.ctime(),
+                    post.ctime_nsec(),
+                ) == pre)
+                .then_some((
+                    post.dev(),
+                    post.ino(),
+                    temp_slice.offset(),
+                    temp_slice.len(),
+                    post.len(),
+                    post.mtime(),
+                    post.mtime_nsec(),
+                ))
+        });
+        Ok(snap)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(None)
+    }
 }
 
 /// Hash a supplied source and compare it with an installed object's identity.
@@ -4415,7 +5005,7 @@ fn unique_staged_companions(metadata: &reader::Metadata) -> Vec<(&str, &[u8])> {
     out
 }
 
-fn staged_dedup_temp_path(staged_path: &Path) -> Result<PathBuf> {
+fn staged_temp_path(staged_path: &Path, tag: &str) -> Result<PathBuf> {
     let parent = staged_path
         .parent()
         .ok_or_else(|| "staged companion has no parent directory".to_string())?;
@@ -4425,8 +5015,9 @@ fn staged_dedup_temp_path(staged_path: &Path) -> Result<PathBuf> {
         .ok_or_else(|| "staged companion has invalid filename".to_string())?;
     let seq = TRANSACTION.fetch_add(1, Ordering::Relaxed);
     Ok(parent.join(format!(
-        ".{file_name}.dedup.{}.{seq}.tmp",
-        std::process::id()
+        ".{file_name}.{tag}.{}.{:016x}.{seq}.tmp",
+        std::process::id(),
+        unique_nonce(seq),
     )))
 }
 
@@ -8427,6 +9018,637 @@ mod tests {
                 .join("weights/tp1/rank-0.safetensors")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn prestage_cached_companions_reuses_blobs_survives_corruption_and_handles_concurrent_collect() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        use std::sync::atomic::AtomicBool;
+
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let core_a = temporary.0.join("core-a");
+        let (weight_id, _) = publish_dedup_fixture(
+            &temporary.0,
+            &core_a,
+            &DedupFixtureSpec {
+                key_seed: 41,
+                core_id_byte: 0x71,
+                model_id: "owner/prestage-test",
+                identity: "prestage-sm120",
+                weight_rel: "weights/tp1/rank-0.safetensors",
+                weight_byte: 0x3C,
+                weight_len: 8192,
+            },
+        );
+        // Core B has a distinct signed envelope (different core_id) but identical weight payload.
+        let core_b = temporary.0.join("core-b");
+        let (weight_id_b, _) = publish_dedup_fixture(
+            &temporary.0,
+            &core_b,
+            &DedupFixtureSpec {
+                key_seed: 41,
+                core_id_byte: 0x72,
+                model_id: "owner/prestage-test",
+                identity: "prestage-sm120",
+                weight_rel: "weights/tp1/rank-0.safetensors",
+                weight_byte: 0x3C,
+                weight_len: 8192,
+            },
+        );
+        assert_eq!(weight_id, weight_id_b);
+
+        // Seed blobs/ by publishing core A.
+        let seed_staging = root
+            .stage_named("owner_2Fprestage-test", "seed-a")
+            .unwrap();
+        copy_tree(&core_a, seed_staging.directory()).unwrap();
+        assert!(root.deduplicate_staged_payloads(&seed_staging).unwrap() >= 1);
+        let seed_entry = seed_staging.commit().unwrap();
+        let blob_path = root.path().join("blobs").join(weight_id.file_name());
+        let blob_meta = fs::metadata(&blob_path).unwrap();
+        let weight_size = blob_meta.len();
+        let eligible = BTreeMap::from([(
+            "weights/tp1/rank-0.safetensors".to_owned(),
+            weight_size,
+        )]);
+
+        // 1. Pre-stage core B's primary only: prestage_cached_companions must hardlink the weight
+        // blob directly from blobs/ with zero copy and matching (dev, ino).
+        let staging_b = root.stage_named("owner_2Fprestage-test", "v-b").unwrap();
+        staging_b
+            .write_atomic("model.safetensors", |tmp| {
+                fs::copy(core_b.join("model.safetensors"), tmp).map_err(failure)?;
+                Ok(())
+            })
+            .unwrap();
+        let prestaged = root
+            .prestage_cached_companions(&staging_b, &eligible)
+            .unwrap();
+        assert!(prestaged.files.contains("weights/tp1/rank-0.safetensors"));
+        let staged_weight = staging_b.directory().join("weights/tp1/rank-0.safetensors");
+        let staged_meta = fs::metadata(&staged_weight).unwrap();
+        assert_eq!(staged_meta.len(), blob_meta.len());
+        #[cfg(unix)]
+        {
+            assert!(!prestaged.verified.is_empty());
+            assert_eq!(
+                (staged_meta.dev(), staged_meta.ino()),
+                (blob_meta.dev(), blob_meta.ino())
+            );
+            assert!(staged_meta.nlink() >= 3);
+        }
+        let entry_b = staging_b.commit().unwrap();
+
+        // 2. entries_matching_envelope resolves core A and core B strictly by envelope digest,
+        // placing the selected default first.
+        let meta_a =
+            reader::Metadata::open(&seed_entry.directory().join("model.safetensors")).unwrap();
+        let env_a = protection::sha256(&meta_a.envelope);
+        let meta_b =
+            reader::Metadata::open(&entry_b.directory().join("model.safetensors")).unwrap();
+        let env_b = protection::sha256(&meta_b.envelope);
+        assert_ne!(env_a, env_b);
+        let matched_a = root
+            .entries_matching_envelope("owner_2Fprestage-test", env_a)
+            .unwrap();
+        assert_eq!(matched_a.len(), 1);
+        assert_eq!(matched_a[0].id(), seed_entry.id());
+        let matched_b = root
+            .entries_matching_envelope("owner_2Fprestage-test", env_b)
+            .unwrap();
+        assert_eq!(matched_b.len(), 1);
+        assert_eq!(matched_b[0].id(), entry_b.id());
+        drop(matched_a);
+        drop(matched_b);
+        drop(entry_b);
+        drop(seed_entry);
+
+        // 3. Hardlink refusal falls back cleanly without error or leftover temp files.
+        #[cfg(unix)]
+        for (idx, raw_err) in [
+            libc::EXDEV,
+            libc::EPERM,
+            libc::EACCES,
+            libc::EMLINK,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::ENOSPC,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let staging_fb = root
+                .stage_named("owner_2Fprestage-test", &format!("fb-{idx}"))
+                .unwrap();
+            staging_fb
+                .write_atomic("model.safetensors", |tmp| {
+                    fs::copy(core_b.join("model.safetensors"), tmp).map_err(failure)?;
+                    Ok(())
+                })
+                .unwrap();
+            let got = with_hardlink_hook(
+                move |_, _| Err(io::Error::from_raw_os_error(raw_err)),
+                || root.prestage_cached_companions(&staging_fb, &eligible),
+            )
+            .unwrap();
+            assert!(got.files.is_empty());
+            assert!(
+                !staging_fb
+                    .directory()
+                    .join("weights/tp1/rank-0.safetensors")
+                    .exists()
+            );
+            staging_fb.abort();
+        }
+
+        // 4. Corrupt same-length blob in blobs/ is rejected and skipped cleanly (no temp leaked).
+        let orig_blob = fs::read(&blob_path).unwrap();
+        let mut corrupt_blob = orig_blob.clone();
+        let last = corrupt_blob.len() - 1;
+        corrupt_blob[last] ^= 0xFF;
+        remove_file(&blob_path).unwrap();
+        fs::write(&blob_path, &corrupt_blob).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let staging_corrupt = root
+            .stage_named("owner_2Fprestage-test", "v-corrupt")
+            .unwrap();
+        staging_corrupt
+            .write_atomic("model.safetensors", |tmp| {
+                fs::copy(core_b.join("model.safetensors"), tmp).map_err(failure)?;
+                Ok(())
+            })
+            .unwrap();
+        let got_corrupt = root
+            .prestage_cached_companions(&staging_corrupt, &eligible)
+            .unwrap();
+        assert!(
+            got_corrupt.files.is_empty(),
+            "corrupt blob must never be prestaged"
+        );
+        let weights_dir = staging_corrupt.directory().join("weights/tp1");
+        if weights_dir.is_dir() {
+            assert_eq!(
+                fs::read_dir(&weights_dir).unwrap().count(),
+                0,
+                "rejected prestage temp file must be removed"
+            );
+        }
+        staging_corrupt.abort();
+
+        // 5. Partial / truncated blob in blobs/ is skipped cleanly.
+        remove_file(&blob_path).unwrap();
+        fs::write(&blob_path, &orig_blob[..orig_blob.len() / 2]).unwrap();
+        let staging_partial = root
+            .stage_named("owner_2Fprestage-test", "v-partial")
+            .unwrap();
+        staging_partial
+            .write_atomic("model.safetensors", |tmp| {
+                fs::copy(core_b.join("model.safetensors"), tmp).map_err(failure)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            root.prestage_cached_companions(&staging_partial, &eligible)
+                .unwrap()
+                .files
+                .is_empty(),
+            "partial blob must be skipped cleanly"
+        );
+        staging_partial.abort();
+
+        // 6. Symlink in blobs/ is rejected cleanly (never followed).
+        #[cfg(unix)]
+        {
+            let outside = temporary.0.join("outside-blob.safetensors");
+            fs::write(&outside, &orig_blob).unwrap();
+            remove_file(&blob_path).unwrap();
+            symlink(&outside, &blob_path).unwrap();
+            let staging_sym = root
+                .stage_named("owner_2Fprestage-test", "v-symlink")
+                .unwrap();
+            staging_sym
+                .write_atomic("model.safetensors", |tmp| {
+                    fs::copy(core_b.join("model.safetensors"), tmp).map_err(failure)?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                root.prestage_cached_companions(&staging_sym, &eligible)
+                    .unwrap()
+                    .files
+                    .is_empty(),
+                "symlink in blobs/ must never be followed or prestaged"
+            );
+            staging_sym.abort();
+        }
+
+        // Restore valid blob and publish a live entry referencing its inode so Root::collect()
+        // considers the blob reachable, then verify lock-error propagation.
+        remove_file(&blob_path).unwrap();
+        let live_seed = root
+            .stage_named("owner_2Fprestage-test", "live-seed")
+            .unwrap();
+        copy_tree(&core_a, live_seed.directory()).unwrap();
+        assert!(root.deduplicate_staged_payloads(&live_seed).unwrap() >= 1);
+        let _live_seed_entry = live_seed.commit().unwrap();
+
+        let lock_path = root.lock_path("blobs", &weight_id.to_hex());
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir_all(&lock_path).unwrap();
+        let staging_lock_err = root
+            .stage_named("owner_2Fprestage-test", "v-lock-err")
+            .unwrap();
+        staging_lock_err
+            .write_atomic("model.safetensors", |tmp| {
+                fs::copy(core_b.join("model.safetensors"), tmp).map_err(failure)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            root.prestage_cached_companions(&staging_lock_err, &eligible)
+                .is_err(),
+            "blob lock I/O error must propagate directly"
+        );
+        staging_lock_err.abort();
+        fs::remove_dir(&lock_path).unwrap();
+
+        // 7. Concurrent prestage + write_atomic + abort + Root::collect() must never fail with
+        // NotFound or lose live blobs.
+        let stop = Arc::new(AtomicBool::new(false));
+        let gc_stop = Arc::clone(&stop);
+        let gc_path = root.path().to_path_buf();
+        let gc_thread = std::thread::spawn(move || {
+            let gc_root = Root::open(&gc_path).unwrap();
+            let mut runs = 0usize;
+            while !gc_stop.load(Ordering::Acquire) {
+                gc_root
+                    .collect()
+                    .expect("concurrent collect must never fail during prestage/write_atomic");
+                runs += 1;
+            }
+            runs
+        });
+        for i in 0..20usize {
+            let staging = root
+                .stage_named("owner_2Fprestage-test", &format!("conc-{i}"))
+                .unwrap();
+            staging
+                .write_atomic("model.safetensors", |tmp| {
+                    fs::copy(core_b.join("model.safetensors"), tmp).map_err(failure)?;
+                    Ok(())
+                })
+                .unwrap();
+            let got = root
+                .prestage_cached_companions(&staging, &eligible)
+                .unwrap();
+            assert!(got.files.contains("weights/tp1/rank-0.safetensors"));
+            if i % 3 == 0 {
+                // Exercise write_atomic error cleanup + staging.abort under concurrent GC.
+                let err = staging.write_atomic("weights/fail.safetensors", |tmp| {
+                    fs::write(tmp, b"partial-uncommitted").map_err(failure)?;
+                    Err("injected write failure".into())
+                });
+                assert!(err.is_err());
+                assert!(!staging.directory().join("weights/fail.safetensors").exists());
+                staging.abort();
+            } else {
+                let _committed = staging.commit().unwrap();
+            }
+        }
+        stop.store(true, Ordering::Release);
+        assert!(gc_thread.join().unwrap() > 0);
+    }
+
+    #[test]
+    fn prestage_cached_companions_handles_legacy_digest_blobs_and_rejects_corrupt_legacy_blob() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let legacy_bytes = b"legacy container bytes for prestage check".repeat(128);
+        let legacy_id = PayloadId::of(&legacy_bytes);
+        let blob_name = legacy_id.file_name();
+        let legacy_blob_path = root.path().join("blobs/legacy").join(&blob_name);
+        fs::write(&legacy_blob_path, &legacy_bytes).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&legacy_blob_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let staging = root.stage_named("legacy-model", "v1").unwrap();
+        staging
+            .write_atomic("model.safetensors", |tmp| {
+                // Non-payload primary triggers the legacy digest-named prestage path.
+                fs::write(tmp, b"legacy-primary").map_err(failure)?;
+                Ok(())
+            })
+            .unwrap();
+        let eligible = BTreeMap::from([(blob_name.clone(), legacy_bytes.len() as u64)]);
+        let prestaged = root
+            .prestage_cached_companions(&staging, &eligible)
+            .unwrap();
+        assert!(prestaged.files.contains(&blob_name));
+        let staged_meta = fs::metadata(staging.directory().join(&blob_name)).unwrap();
+        let blob_meta = fs::metadata(&legacy_blob_path).unwrap();
+        assert_eq!(staged_meta.len(), blob_meta.len());
+        #[cfg(unix)]
+        assert_eq!(
+            (staged_meta.dev(), staged_meta.ino()),
+            (blob_meta.dev(), blob_meta.ino())
+        );
+        staging.abort();
+
+        // Corrupt legacy blob in blobs/legacy/ must be rejected and skipped cleanly.
+        let mut corrupt = legacy_bytes.clone();
+        corrupt[0] ^= 0xFF;
+        remove_file(&legacy_blob_path).unwrap();
+        fs::write(&legacy_blob_path, &corrupt).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&legacy_blob_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let staging_bad = root.stage_named("legacy-model", "v2").unwrap();
+        staging_bad
+            .write_atomic("model.safetensors", |tmp| {
+                fs::write(tmp, b"legacy-primary").map_err(failure)?;
+                Ok(())
+            })
+            .unwrap();
+        let got = root
+            .prestage_cached_companions(&staging_bad, &eligible)
+            .unwrap();
+        assert!(
+            got.files.is_empty(),
+            "corrupt legacy blob must not be prestaged"
+        );
+        assert!(!staging_bad.directory().join(&blob_name).exists());
+        staging_bad.abort();
+    }
+
+    #[test]
+    fn entries_matching_envelope_handles_legacy_zero_and_default_ordering() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-custom");
+        let expected_envelope =
+            crate::runtime_core::legacy_envelope_digest(&fixture.join("model.safetensors"))
+                .unwrap();
+        assert_ne!(expected_envelope, [0u8; 32]);
+
+        // Import two legacy entries with no sources/ records at all.
+        let entry1 = root
+            .import_legacy(&fixture.join("model.safetensors"), "legacy-env-model", "v1")
+            .unwrap();
+        let entry2 = root
+            .import_legacy(&fixture.join("model.safetensors"), "legacy-env-model", "v2")
+            .unwrap();
+
+        // Corrupt unrelated record in sources/ must NOT break entries_matching_envelope.
+        let corrupt_source = root
+            .path()
+            .join("sources")
+            .join(PayloadId::of(b"unrelated-corrupt-selector").to_string());
+        fs::write(&corrupt_source, b"{not-valid-json").unwrap();
+
+        // Zero-envelope guard returns empty cleanly.
+        assert!(
+            root.entries_matching_envelope("legacy-env-model", [0u8; 32])
+                .unwrap()
+                .is_empty()
+        );
+        // Mismatched envelope returns empty cleanly.
+        let mut wrong_env = expected_envelope;
+        wrong_env[0] ^= 0xFF;
+        assert!(
+            root.entries_matching_envelope("legacy-env-model", wrong_env)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Select v2 as default and verify default-first ordering across both legacy entries.
+        root.publish_entry(&entry2).unwrap();
+        let matched = root
+            .entries_matching_envelope("legacy-env-model", expected_envelope)
+            .unwrap();
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].id(), entry2.id());
+        assert_eq!(matched[1].id(), entry1.id());
+        drop(matched);
+
+        // Malformed sibling directory under models/<model-key>/ and corrupt refs/<model-key>
+        // must be skipped cleanly without failing entries_matching_envelope.
+        fs::create_dir_all(root.path().join("models/legacy-env-model/.malformed sibling")).unwrap();
+        fs::write(root.path().join("refs/legacy-env-model"), b"").unwrap();
+        let resilient = root
+            .entries_matching_envelope("legacy-env-model", expected_envelope)
+            .unwrap();
+        assert_eq!(resilient.len(), 2);
+        drop(resilient);
+        drop(entry2);
+        drop(entry1);
+    }
+
+    #[test]
+    fn prestage_single_pass_evidence_carries_forward_and_fails_closed_on_tamper() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let core_a = temporary.0.join("sp-core-a");
+        let (weight_id, pub_key) = publish_dedup_fixture(
+            &temporary.0,
+            &core_a,
+            &DedupFixtureSpec {
+                key_seed: 47,
+                core_id_byte: 0x81,
+                model_id: "owner/single-pass-test",
+                identity: "single-pass-sm120",
+                weight_rel: "weights/tp1/rank-0.safetensors",
+                weight_byte: 0x5A,
+                weight_len: 8192,
+            },
+        );
+        let core_b = temporary.0.join("sp-core-b");
+        let (weight_id_b, _) = publish_dedup_fixture(
+            &temporary.0,
+            &core_b,
+            &DedupFixtureSpec {
+                key_seed: 47,
+                core_id_byte: 0x82,
+                model_id: "owner/single-pass-test",
+                identity: "single-pass-sm120",
+                weight_rel: "weights/tp1/rank-0.safetensors",
+                weight_byte: 0x5A,
+                weight_len: 8192,
+            },
+        );
+        assert_eq!(weight_id, weight_id_b);
+        let publisher = crate::runtime_core::Publisher {
+            name: "single-pass".into(),
+            namespace: "local-development".into(),
+            public_key: pub_key,
+            development: true,
+        };
+
+        // Seed blobs/ by publishing core A.
+        let seed_staging = root
+            .stage_named("owner_2Fsingle-pass-test", "seed")
+            .unwrap();
+        copy_tree(&core_a, seed_staging.directory()).unwrap();
+        assert!(root.deduplicate_staged_payloads(&seed_staging).unwrap() >= 1);
+        let _seed_entry = seed_staging.commit().unwrap();
+        let blob_path = root.path().join("blobs").join(weight_id.file_name());
+        let weight_size = fs::metadata(&blob_path).unwrap().len();
+        let eligible = BTreeMap::from([(
+            "weights/tp1/rank-0.safetensors".to_owned(),
+            weight_size,
+        )]);
+
+        // Stage core B primary and pre-stage companion from blobs/.
+        let staging_b = root.stage_named("owner_2Fsingle-pass-test", "v-b").unwrap();
+        staging_b
+            .write_atomic("model.safetensors", |tmp| {
+                fs::copy(core_b.join("model.safetensors"), tmp).map_err(failure)?;
+                Ok(())
+            })
+            .unwrap();
+        let prestaged = root
+            .prestage_cached_companions(&staging_b, &eligible)
+            .unwrap();
+        assert!(prestaged.files.contains("weights/tp1/rank-0.safetensors"));
+
+        // Materialize any remaining non-prestaged companions (e.g., executables) just like
+        // receive_rank_into_staging transfers uncached companions after pre-staging.
+        for entry in fs::read_dir(&core_b).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == "model.safetensors" || name == "weights" {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = staging_b.directory().join(&name);
+            if src_path.is_dir() {
+                copy_tree(&src_path, &dst_path).unwrap();
+            } else if src_path.is_file() {
+                fs::copy(&src_path, &dst_path).unwrap();
+            }
+        }
+
+        let verified = crate::runtime_core::VerifiedCore::open_tensor_parallel(
+            &staging_b.directory().join("model.safetensors"),
+            std::slice::from_ref(&publisher),
+            1,
+            Some(0),
+        )
+        .unwrap();
+
+        let staged_weight = staging_b.directory().join("weights/tp1/rank-0.safetensors");
+        let file = File::open(&staged_weight).unwrap();
+        let container = Container::open(&staged_weight).unwrap();
+        let (slice, length) = canonical_companion_slice(&container).unwrap();
+
+        // Without preverified evidence, nlink >= 2 pre-staged companions emit no evidence
+        // (even though newly staged nlink == 1 companions like executables do).
+        let without_pre = verified.verify_stored_data_with_evidence(None).unwrap();
+        assert!(
+            without_pre
+                .matches_immutable_file(weight_id, &file, slice.offset(), length)
+                .is_none(),
+            "without prestage evidence, nlink >= 2 companion must not have evidence"
+        );
+
+        // With preverified evidence from prestage_cached_companions, Pass 2 skips re-hashing
+        // and carries immutable evidence forward to Pass 3 deduplication.
+        let with_pre = verified
+            .verify_stored_data_with_preverified(None, &prestaged.verified)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            assert!(
+                !prestaged.verified.is_empty(),
+                "prestage must emit immutable inode evidence on Unix"
+            );
+            assert_eq!(
+                with_pre.len(),
+                without_pre.len() + prestaged.verified.len(),
+                "verify_stored_data_with_preverified must carry immutable prestage evidence forward alongside nlink == 1 companions"
+            );
+            // Making the companion writable invalidates immutable evidence so it is never trusted.
+            use std::os::unix::fs::PermissionsExt;
+            assert!(
+                with_pre
+                    .matches_immutable_file(weight_id, &file, slice.offset(), length)
+                    .is_some()
+            );
+            fs::set_permissions(&staged_weight, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                with_pre
+                    .matches_immutable_file(weight_id, &file, slice.offset(), length)
+                    .is_none(),
+                "writable inode must never match immutable preverified evidence"
+            );
+            // Even if a record had the exact writable inode's ctime, writable mode bits must be rejected.
+            let mut writable_rec = VerifiedStagedPayloads::new();
+            let wmeta = file.metadata().unwrap();
+            use std::os::unix::fs::MetadataExt;
+            writable_rec.record(
+                weight_id,
+                wmeta.dev(),
+                wmeta.ino(),
+                slice.offset(),
+                length,
+                wmeta.len(),
+                wmeta.mtime(),
+                wmeta.mtime_nsec(),
+                wmeta.ctime(),
+                wmeta.ctime_nsec(),
+            );
+            assert!(
+                writable_rec
+                    .matches_immutable_file(weight_id, &file, slice.offset(), length)
+                    .is_none(),
+                "matches_immutable_file must reject writable files even when timestamps match"
+            );
+            // Restore read-only before deduplication; ctime changed so matches_immutable_file
+            // stays None (fail-closed) and dedup still succeeds by hashing the valid bytes.
+            fs::set_permissions(&staged_weight, fs::Permissions::from_mode(0o444)).unwrap();
+            assert!(
+                with_pre
+                    .matches_immutable_file(weight_id, &file, slice.offset(), length)
+                    .is_none(),
+                "chmod ctime bump must invalidate stale immutable evidence"
+            );
+        }
+        assert!(
+            root.deduplicate_staged_payloads_verified(&staging_b, &with_pre)
+                .unwrap()
+                >= 1
+        );
+        let _entry_b = staging_b.commit().unwrap();
+    }
+
+    #[test]
+    fn stage_allocates_unique_non_reused_directories_and_tokens() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+
+        let t1 = token();
+        let t2 = token();
+        assert_ne!(t1, t2);
+        // Non-PID entropy segment (16 hex chars) is included between pid and seq.
+        assert_eq!(t1.split('-').count(), 3, "unexpected token format: {t1}");
+
+        let s1 = root.stage_named("unique-model", "v1").unwrap();
+        let s2 = root.stage_named("unique-model", "v2").unwrap();
+        assert_ne!(s1.directory(), s2.directory());
+        assert_eq!(fs::read_dir(s1.directory()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(s2.directory()).unwrap().count(), 0);
+
+        let p1 = staged_temp_path(&s1.directory().join("model.safetensors"), "stage").unwrap();
+        let p2 = staged_temp_path(&s1.directory().join("model.safetensors"), "stage").unwrap();
+        assert_ne!(p1, p2);
+        s1.abort();
+        s2.abort();
     }
 }
 

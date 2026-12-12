@@ -530,6 +530,7 @@ impl Archive {
             .map_or(header.payload_length, |l| l.files[""].iter().map(|p| p.0).sum());
         Ok((file, header.data_start, logical_payload, bytes, layout))
     }
+
     pub fn open(
         path: &Path,
         publishers: &[Publisher],
@@ -1153,4 +1154,10 @@ impl super::payload::Files for Archive {
     ) -> Result<Box<dyn std::io::Read + 'a>> {
         Ok(Box::new(self.reader(core, key)?))
     }
+}
+
+/// SHA-256 digest of a legacy Flare archive's signed envelope read directly from `path` in O(1).
+pub(crate) fn legacy_envelope_digest(path: &Path) -> Result<[u8; 32]> {
+    let (_file, _start, _len, envelope, _layout) = Archive::envelope(path)?;
+    Ok(crate::core::protection::sha256(&envelope))
 }

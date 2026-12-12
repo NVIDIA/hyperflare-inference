@@ -387,13 +387,15 @@ payloads fail acquisition planning before modifying cache state.
 ## One Rust-owned model cache
 
 `paths.core_cache` (default `~/.cache/flare/cores`) is owned by one Rust
-implementation (`helios/src/core/cache.rs`) used by Ignition export and Flare
-acquisition; Hugging Face's checkpoint cache is never mutated into a core
-store, and export staging is temporary workspace rather than a persistent
-store. (Orbit agents store received rank files in a separate per-rank range
-store in `flare-cli/src/core_cache.rs`; consolidating Orbit rank files into the
-shared cache is designed, not implemented.) Python implements no second serializer,
-signer, resharder, or cache manager.
+implementation (`helios/src/core/cache.rs`) used by Ignition export, Flare
+acquisition, Orbit agents, and peer serving receivers; Hugging Face's
+checkpoint cache is never mutated into a core store, and export or Orbit
+in-flight transfer staging (`staging/orbit/` via `flare-cli/src/core_cache.rs`) is temporary workspace rather
+than a persistent store. Published Orbit and peer rank entries share `blobs/`
+via verified hardlinks, and peer serving receivers reuse matching published
+entries and verified `blobs/` companions directly before transferring missing
+files over CX7. Python implements no second serializer, signer, resharder, or
+cache manager.
 
 ```text
 ~/.cache/flare/cores/

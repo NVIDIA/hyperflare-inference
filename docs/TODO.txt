@@ -151,10 +151,11 @@
     prepared b12x kernel loads that path. See runtime-core-design.md.
 
 [x] Deduplicate received CX7 peer rank companions into the shared model cache
-    blob store (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`).
-    Remaining Orbit pre-staging unification: allow peer serving receivers to
-    read rank data staged by `flare orbit push` through `helios/src/core/cache.rs`
-    instead of `flare-cli/src/core_cache.rs`. See core-format-design.md and orbit.md.
+    blob store and unify Orbit pre-staging reuse so peer serving receivers read
+    Orbit-staged entries and verified `blobs/` companions through
+    `helios/src/core/cache.rs` instead of `flare-cli/src/core_cache.rs`
+    (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`). See
+    core-format-design.md and orbit.md.
 
 [ ] Implement the recipe importer that validates a prepared-weight catalog and
     the core rebuild command designed in runtime-core-design.md.
