@@ -304,6 +304,24 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
         selected = dict(inputs[kind])
         if kind == "speculative" and "speculative_prefix_limits" in signature.inputs:
             selected["speculative_prefix_limits"] = binding("speculative_prefix_limits", p.SPECULATIVE_PREFIX_LIMIT)
+        if kind in ("prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed", "resume"):
+            if "sampling_grammar_stay_mask" in signature.inputs:
+                selected["sampling_grammar_stay_mask"] = binding(
+                    "sampling_grammar_stay_mask", p.GRAMMAR_STAY_MASK, p.REQUEST_ROW
+                )
+            if "sampling_grammar_stay_active" in signature.inputs:
+                selected["sampling_grammar_stay_active"] = binding(
+                    "sampling_grammar_stay_active", p.GRAMMAR_STAY_ACTIVE
+                )
+        if kind in ("init", "restore"):
+            if "admission_grammar_stay_mask" in signature.inputs:
+                selected["admission_grammar_stay_mask"] = binding(
+                    "admission_grammar_stay_mask", p.GRAMMAR_STAY_MASK, p.ACTIVE_ROW
+                )
+            if "admission_grammar_stay_active" in signature.inputs:
+                selected["admission_grammar_stay_active"] = binding(
+                    "admission_grammar_stay_active", p.GRAMMAR_STAY_ACTIVE, p.ACTIVE_ROW
+                )
         values = [selected[field] for field in signature.inputs if field in selected]
         states = (
             []

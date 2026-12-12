@@ -50,6 +50,7 @@ Completion consumes the oldest submission.
 | `PauseForPark` | `RequestScheduler::pause_for_park` |
 | `FinishForPark` | `RequestScheduler::finish_for_park` |
 | `ToggleGrammar` | `RequestScheduler::set_grammar_constrained` |
+| `SetGrammarStay` | `RequestScheduler::set_grammar_stay_active` |
 | `UnconfirmedDrain`, `ConfirmedDrain` | `RequestScheduler::release_after_shutdown` |
 
 The invariants require ordered completion, retained ownership and generation
@@ -66,6 +67,11 @@ whenever any selected slot has `grammar[s] = 1`. Submission and generation bound
 further allocation; identities never wrap. Failed drain is a permitted stutter.
 Confirmed drain clears ownership and grammar flags but does not prohibit later
 admission through the scheduler API.
+`SetGrammarStay` changes a slot's self-loop flag only when the slot has no queued
+submission. Enabling it requires a constrained grammar; disabling grammar clears
+it. The feedback barrier still applies while stay is enabled. The model abstracts
+finishing and terminal snapshot phases into live slots; their update guards and
+speculative token counts are checked separately in Rust.
 
 The Rust test `scheduler::lifecycle_tests::scheduler_matches_lifecycle_model`
 warms two real requests through initialization, prefill, and prompt snapshots.
@@ -82,10 +88,10 @@ TLC steps `state` across each observed `before` and `after` projection and check
 every edge with `AllowedEdge`, which checks exact projection round-trip,
 `ObservedSafe` (type and safety invariants) on both endpoints, and the same
 transition definitions as `Next` in the exhaustive model. Model and Rust state
-are connected through an 18-integer
+are connected through a 20-integer
 projection containing submitted/completed fences, slot phases, generations,
 last-use fences, queue fences, participant masks, feedback barriers,
-per-slot grammar-constrained flags, and per-queue prefill flags.
+per-slot grammar-constrained and stay flags, and per-queue prefill flags.
 Queued generations are checked directly against the real submission lanes in
 Rust; the projection reconstructs them from the retained slot generations.
 
@@ -470,7 +476,7 @@ Harnesses live behind `#[cfg(kani)]` beside the production code they prove (enum
 - `helios/src/core/schema.rs` (`core::schema::kani_proofs`, 9 harnesses, requires `--features runtime-core`): `align_up_product`, `validate_strided_source`, `checked_strided_span`, 2D/3D `validate_strided_field`, and periodic cluster collapse (`collapse_periodic_cluster`) disjointness/containment/interleaving proofs against `u128` oracles.
 - `helios/src/execution/transport/kani_proofs.rs`: completion-vector safety and reachability (lengths 0–16) plus 65-token / 63–64-draft signed copy-mask boundary.
 - `helios/src/model/kani_proofs.rs`: `model::validate_completion` soundness and completeness (lengths 0–16, `u32` vocab/cursor lag) against an `i128` oracle.
-- `helios/src/model/contract/kani_proofs.rs`: `StateView::contains`, `StateView::fits_storage` (all dtypes, empty/nonempty geometry via `u128` oracle; excludes manifest lookup covered by the `cargo test` above), and `core_parameter` validation/canonicalization.
+- `helios/src/model/contract/kani_proofs.rs`: `StateView::contains`, `StateView::fits_storage` (all dtypes, empty/nonempty geometry via `u128` oracle; excludes manifest lookup covered by the `cargo test` above), `core_parameter` validation/canonicalization, and unique grammar-stay pairing for all three-input sequences of mask, active, and unrelated sources.
 - `helios/src/output/tagged/kani_proofs.rs`: `partial_marker` ASCII oracle and UTF-8 char boundaries, `TaggedTools::eos_decision` (uses `mem::forget` on empty `Arc` fixture to isolate the borrowed method), and `select_candidate` up to the 1 MiB parser bound.
 
 Automatic safety, overflow, and unwinding checks remain enabled. Vector geometries above 16 (except the 65-token mask harness), cursor lags above `u32::MAX`, manifest lookup, allocation failures, resource destruction, concurrency, and GPU state are outside these proofs.

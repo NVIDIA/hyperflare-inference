@@ -107,6 +107,29 @@ buffer capacity (bounded per lane in multi-lane prefill by chunk length and
 remaining budget); lanes with no following chunk and non-prefill mixed lanes get
 zero.
 
+The core ABI reserves two optional, paired grammar self-loop inputs:
+`GRAMMAR_STAY_MASK` (`ValueSource` 48, rank-2 `Int32`
+`[rows, ceil(vocabulary / 32)]`, `REQUEST_ROW` or `ACTIVE_ROW`, zero offset and
+padding) and `GRAMMAR_STAY_ACTIVE` (`ValueSource` 49, rank-1 `Int32[rows]`,
+`SUBMISSION_ROW`, `REQUEST_ROW`, or `ACTIVE_ROW`, zero offset and padding).
+Both inputs cover the prepared request capacity, with at most one pair per graph.
+A core with at least one `SPECULATIVE` graph and the pair on every `SPECULATIVE`
+and `MIXED` graph permits multi-token proposals when the host proves a self-loop
+`stay` subset (`stay` subset of `allow`); the device graph must stop accepting
+additional tokens in the round after the first non-stay token, and the host
+rejects any completion burst that continues past a non-stay token.
+Only unwrapped JSON with unconstrained primitive values, homogeneous arrays,
+or closed objects with keys containing only ASCII letters and underscores is eligible.
+Open objects (including `response_format: {"type":"json_object"}`), references,
+annotations, other constraints, and composed control grammars use canonical mask
+refresh. In an eligible string body, ordinary tokens containing `<` or `>` are
+treated as text. Declared delimiter and special token IDs are excluded from the
+stay subset. Cores without the full binding set do not construct host stay masks.
+The host may skip a repeated zero stay-mask upload only while the same byte
+range remains a read-only stay-mask input. A failed pack does not establish
+resident bytes, and a graph that uses the buffer for another purpose invalidates
+the cached range.
+
 `GraphContract.tuned_bindings` references startup tuning graphs whose outputs
 execute before serving and cannot overlap inputs, writable state, or caches
 ([startup tuning bindings](manifest.md#startup-tuning-bindings)). Packing

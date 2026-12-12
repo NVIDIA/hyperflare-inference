@@ -258,7 +258,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 SamplingParameters => 6,
                 EosTokenIds | LiveStateRows => 8,
                 PromptHistogram => config.contract.vocabulary,
-                GrammarMask => config.contract.vocabulary.div_ceil(32),
+                GrammarMask | GrammarStayMask => config.contract.vocabulary.div_ceil(32),
                 PageTable => config.prepared_sequence_tokens / config.contract.cache.page_tokens,
                 CopyTokenIds => config.speculative_widths.iter().copied().max().unwrap_or(8).saturating_sub(1).max(1),
                 CopyGrammarMask => config.speculative_widths.iter().copied().max().unwrap_or(8) * config.contract.vocabulary.div_ceil(32),
@@ -290,7 +290,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 CopyTokenCount | CopyGrammarMask | CopyGrammarCount | QueryLength
                 | PromptLookaheadLength | LiveRows
                 | SampleEnabled | SamplingTopK | EosCount | PromptHistogram | GrammarMask
-                | GrammarEnabled | ImageFeatureIndex | ImageFeatureSlot | PageTable => Dtype::Int32,
+                | GrammarEnabled | GrammarStayMask | GrammarStayActive | ImageFeatureIndex | ImageFeatureSlot | PageTable => Dtype::Int32,
                 Constant
                     if matches!(
                         b.buffer.as_str(),

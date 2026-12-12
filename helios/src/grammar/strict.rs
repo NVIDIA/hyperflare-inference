@@ -3321,7 +3321,7 @@ impl GrammarCompiler {
             grammars,
             max_tokens: None,
         };
-        self.compile(top)
+        self.compile(top, false)
     }
 }
 

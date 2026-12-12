@@ -277,6 +277,7 @@ pub struct LiveRequest {
     pub generated_tokens: u32,
     pub prompt_tokens: usize,
     pub grammar_constrained: bool,
+    pub grammar_stay_active: bool,
     pub preserve_message_anchor: bool,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
@@ -430,6 +431,14 @@ impl LiveRequest {
         self.boundary_capture
             .map_or(self.consumed_tokens, |c| c.consumed_tokens)
     }
+    /// True when the request has no pending GPU work and is not finishing or
+    /// capturing a terminal snapshot, so `set_grammar_stay_active` is valid.
+    pub fn can_update_grammar_stay(&self) -> bool {
+        self.pending == 0
+            && self.phase != RequestPhase::Finishing
+            && !(self.phase == RequestPhase::Snapshot && self.boundary_capture.is_none())
+    }
+
     pub fn last_use(&self) -> Fence {
         self.last_use
     }
@@ -2702,6 +2711,7 @@ impl RequestScheduler {
             generated_tokens: 0,
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
+            grammar_stay_active: false,
             preserve_message_anchor: spec.preserve_message_anchor,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
@@ -3547,7 +3557,11 @@ impl RequestScheduler {
         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
-        let proposal = if request.grammar_constrained { 1 } else { width };
+        let proposal = if request.grammar_constrained && !request.grammar_stay_active {
+            1
+        } else {
+            width
+        };
         width.min(context).min(output).min(proposal)
     }
 
@@ -4398,7 +4412,31 @@ impl RequestScheduler {
                 "grammar constraint mode requires a live request with no pending GPU work".into(),
             );
         }
-        self.request_mut(handle)?.grammar_constrained = constrained;
+        let request = self.request_mut(handle)?;
+        request.grammar_constrained = constrained;
+        if !constrained {
+            request.grammar_stay_active = false;
+        }
+        Ok(())
+    }
+
+    /// Updates whether the current grammar state of `handle` has a verified self-loop
+    /// `stay` subset mask, allowing multi-token speculative proposals for the next step.
+    pub fn set_grammar_stay_active(
+        &mut self,
+        handle: RequestHandle,
+        active: bool,
+    ) -> Result<()> {
+        let request = self.request(handle)?;
+        if !request.can_update_grammar_stay() {
+            return Err(
+                "grammar stay mode requires a live request with no pending GPU work".into(),
+            );
+        }
+        if active && !request.grammar_constrained {
+            return Err("grammar stay mode requires grammar_constrained = true".into());
+        }
+        self.request_mut(handle)?.grammar_stay_active = active;
         Ok(())
     }
 
