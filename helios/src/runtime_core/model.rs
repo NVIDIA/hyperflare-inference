@@ -27,6 +27,7 @@ pub struct NativeModel {
     pub(super) offload: flare_selene::offload::Startup,
     copy_gate: Option<std::sync::Arc<crate::offload::CopyEngineGate>>,
     gpu_codec_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+    gpu_codecs: crate::offload::GpuCodecSleepHandle,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
     #[cfg(feature = "server")]
@@ -1152,6 +1153,7 @@ impl NativeModel {
             offload: Default::default(),
             copy_gate: None,
             gpu_codec_cubins,
+            gpu_codecs: crate::offload::GpuCodecSleepHandle::default(),
             cluster: cluster.clone(),
             roce: roce.clone(),
             #[cfg(feature = "server")]
@@ -2481,8 +2483,9 @@ impl NativeModel {
     }
 
     fn attach_offload(&mut self, prepared: crate::offload::Preparation) -> Result<String> {
-        let copiers = crate::offload::transfer::Copiers::with_gate(
+        let copiers = crate::offload::transfer::Copiers::with_shared_gpu_codecs(
             self.gpu_codec_cubins.clone(),
+            self.gpu_codecs.shared(),
             self.copy_gate.clone(),
         );
         Ok(self.offload.attach(prepared, &copiers)?)
@@ -2542,6 +2545,7 @@ impl NativeModel {
                         b,
                         self.gpu_codec_cubins.clone(),
                         self.copy_gate.clone(),
+                        self.gpu_codecs.clone(),
                     )
                 });
                 if let Some((shared, delivery_rank)) = self.engram.get(index) {
@@ -2584,6 +2588,11 @@ impl NativeModel {
     /// Embedded per-rank GPU KV codec cubins loaded when `--lossless-kv-compression gpu` is active.
     pub fn gpu_codec_cubins(&self) -> &[std::sync::Arc<Vec<u8>>] {
         &self.gpu_codec_cubins
+    }
+
+    /// Weak handle tracking this process's live GPU KV codec workspaces across VMM sleep/wake.
+    pub fn gpu_codecs(&self) -> crate::offload::GpuCodecSleepHandle {
+        self.gpu_codecs.clone()
     }
 
     /// Build per-rank VMM sleep state and retain direct-I/O level-2 reload metadata.
@@ -2710,7 +2719,10 @@ impl NativeModel {
             .iter()
             .filter_map(|rank| rank.vmm_sleep.as_ref().map(std::sync::Arc::downgrade))
             .collect();
-        super::sleep::ModelSleepController::new(ranks)
+        super::sleep::ModelSleepController::new_with_codecs(
+            ranks,
+            Some(std::sync::Arc::new(self.gpu_codecs.clone())),
+        )
     }
 
     /// The RoCE transport local rank `rank` launches, if any.
@@ -3132,6 +3144,7 @@ mod tests {
             cluster: None,
             roce: Vec::new(),
             gpu_codec_cubins: Vec::new(),
+            gpu_codecs: crate::offload::GpuCodecSleepHandle::default(),
             #[cfg(feature = "server")]
             preloaded_frontend: None,
         };

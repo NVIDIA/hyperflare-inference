@@ -1413,8 +1413,8 @@ impl DeviceBuffer {
     }
 
     #[cfg(test)]
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        if self.ptr == 0 { 0 } else { self.bytes }
     }
 
     fn with_context<T>(&self, f: impl FnOnce(&Driver) -> Result<T>) -> Result<T> {
@@ -2112,6 +2112,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "runtime-core")]
     #[test]
     #[ignore = "requires CUDA device 0"]
     fn write_then_wait_value_round_trips_on_gpu() {

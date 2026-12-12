@@ -483,11 +483,16 @@ impl Bootstrap {
             .get("sleep_on_idle_seconds")
             .filter(|value| !value.is_null())
             .map(|value| {
+                reject_for_diffusion(model.contract.is_diffusion_only(), "sleep_on_idle_seconds")?;
                 value
                     .as_u64()
                     .filter(|&secs| secs > 0)
                     .map(std::time::Duration::from_secs)
-                    .ok_or("server configuration sleep_on_idle_seconds must be a positive integer")
+                    .ok_or_else(|| {
+                        crate::Error::from(
+                            "server configuration sleep_on_idle_seconds must be a positive integer",
+                        )
+                    })
             })
             .transpose()?;
         let sleep_on_idle_level = match object.get("sleep_on_idle_level").filter(|v| !v.is_null()) {
@@ -507,7 +512,12 @@ impl Bootstrap {
         };
         let wake_on_request = match object.get("wake_on_request").filter(|v| !v.is_null()) {
             None => false,
-            Some(Value::Bool(b)) => *b,
+            Some(Value::Bool(b)) => {
+                if *b {
+                    reject_for_diffusion(model.contract.is_diffusion_only(), "wake_on_request")?;
+                }
+                *b
+            }
             Some(_) => return Err("server configuration wake_on_request must be a boolean".into()),
         };
         let server = ServerConfig {

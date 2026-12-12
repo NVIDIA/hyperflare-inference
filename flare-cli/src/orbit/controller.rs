@@ -614,6 +614,15 @@ impl Controller {
     pub fn status(&self, cluster: Option<&str>) -> Result<(), Failure> {
         let (name, nodes) = self.cluster(cluster)?;
         let results = parallel(&nodes, |_, node| self.query_status(node, None));
+        // Propagate rank zero's observed sleep state to peer ranks of the same multi-host group
+        // because only rank zero serves `/metrics?format=json` and `/v1/sleep`.
+        let rank_zero_sleep: BTreeMap<String, Option<u8>> = results
+            .iter()
+            .filter_map(|r| r.as_ref().ok())
+            .flat_map(|s| s.groups.iter())
+            .filter(|g| g.rank == 0 && g.running && g.sleeping)
+            .map(|g| (g.id.clone(), g.sleep_level))
+            .collect();
         let width = nodes.iter().map(|n| n.name.len()).max().unwrap_or(0).max(4);
         println!("cluster {name}");
         println!(
@@ -626,8 +635,15 @@ impl Controller {
                     let running: Vec<String> = status
                         .running()
                         .map(|g| {
-                            if g.sleeping {
-                                match g.sleep_level {
+                            let (sleeping, sleep_level) = if g.sleeping {
+                                (true, g.sleep_level)
+                            } else if let Some(&level) = rank_zero_sleep.get(&g.id) {
+                                (true, level)
+                            } else {
+                                (false, None)
+                            };
+                            if sleeping {
+                                match sleep_level {
                                     Some(level) => {
                                         format!("{} rank {} (sleeping L{level})", g.name, g.rank)
                                     }
@@ -652,13 +668,20 @@ impl Controller {
                     );
                     for gpu in &status.gpus {
                         let mut suffix = String::new();
+                        let mut sleeping_groups = gpu.sleeping_groups.clone();
                         if let Some(holder) = gpu.group.as_deref() {
-                            suffix.push_str(&format!(", held by {holder}"));
+                            if rank_zero_sleep.contains_key(holder) {
+                                if !sleeping_groups.iter().any(|id| id == holder) {
+                                    sleeping_groups.push(holder.to_owned());
+                                }
+                            } else {
+                                suffix.push_str(&format!(", held by {holder}"));
+                            }
                         }
-                        if !gpu.sleeping_groups.is_empty() {
+                        if !sleeping_groups.is_empty() {
                             suffix.push_str(&format!(
                                 ", sleeping: {}",
-                                gpu.sleeping_groups.join(",")
+                                sleeping_groups.join(",")
                             ));
                         }
                         println!(
@@ -699,6 +722,13 @@ impl Controller {
     pub fn ls(&self, cluster: Option<&str>) -> Result<(), Failure> {
         let (name, nodes) = self.cluster(cluster)?;
         let results = parallel(&nodes, |_, node| self.query_status(node, None));
+        let rank_zero_sleep: BTreeMap<String, Option<u8>> = results
+            .iter()
+            .filter_map(|r| r.as_ref().ok())
+            .flat_map(|s| s.groups.iter())
+            .filter(|g| g.rank == 0 && g.running && g.sleeping)
+            .map(|g| (g.id.clone(), g.sleep_level))
+            .collect();
         println!("cluster {name}");
         for spec in &self.orbit.group {
             if !spec.nodes.is_empty() && !nodes.iter().any(|node| spec.nodes.contains(&node.name)) {
@@ -726,6 +756,16 @@ impl Controller {
                                     .map_or_else(|| uuid.clone(), |gpu| gpu.index.to_string())
                             })
                             .collect();
+                        let (sleeping, sleep_level) = if g.running && g.sleeping {
+                            (true, g.sleep_level)
+                        } else if g.running {
+                            match rank_zero_sleep.get(&g.id) {
+                                Some(&level) => (true, level),
+                                None => (false, None),
+                            }
+                        } else {
+                            (false, None)
+                        };
                         println!(
                             "{:<16}  {:<36}  {:<10}  {:>4}  {:<24}  {}",
                             g.name,
@@ -737,8 +777,8 @@ impl Controller {
                             } else {
                                 gpus.join(",")
                             },
-                            if g.running && g.sleeping {
-                                match g.sleep_level {
+                            if g.running && sleeping {
+                                match sleep_level {
                                     Some(level) => {
                                         format!("sleeping (L{level}) {}", uptime(g.uptime_seconds))
                                     }

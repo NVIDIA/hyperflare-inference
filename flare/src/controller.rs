@@ -2927,10 +2927,12 @@ impl Worker {
             config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
         }
         if let Some(idle) = self.settings.sleep_on_idle {
-            config["sleep_on_idle_seconds"] = idle.as_secs().max(1).into();
+            config["sleep_on_idle_seconds"] = idle.as_secs().into();
+            config["sleep_on_idle_level"] = self.settings.sleep_on_idle_level.to_string().into();
         }
-        config["sleep_on_idle_level"] = self.settings.sleep_on_idle_level.to_string().into();
-        config["wake_on_request"] = self.settings.wake_on_request.into();
+        if self.settings.wake_on_request {
+            config["wake_on_request"] = true.into();
+        }
         let mut loaded = match LoadedSession::new(owner, config) {
             Ok(loaded) => loaded,
             Err(error) => {

@@ -678,7 +678,9 @@ impl Server {
                             sampler.sample_generated();
                         }
                     });
-                    if let Some(idle_timeout) = state.sleep_on_idle {
+                    if let Some(idle_timeout) = state.sleep_on_idle
+                        && !matches!(state.runtime, ServingRuntime::Diffusion(_))
+                    {
                         let idle_state = state.clone();
                         tokio::spawn(async move {
                             idle_sleep_loop(idle_state, idle_timeout).await;
@@ -1268,6 +1270,9 @@ async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duration) {
             if state.log_to_stderr {
                 eprintln!("warning: idle sleep (level {}) skipped: {err}", level.as_u8());
             }
+            if matches!(err, Error::Admission(AdmissionError::Feature(_))) {
+                return;
+            }
             state.touch_activity();
             continue;
         }
@@ -1296,6 +1301,9 @@ async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duration) {
                 }
                 if state.log_to_stderr {
                     eprintln!("warning: idle sleep (level {}) failed: {err}", level.as_u8());
+                }
+                if matches!(err, Error::Admission(AdmissionError::Feature(_))) {
+                    return;
                 }
                 state.touch_activity();
             }
@@ -1631,30 +1639,35 @@ fn admit_generation(
     }
 }
 
-async fn admit_http(
-    State(state): State<Arc<HttpState>>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    let protocol = protocol::Protocol::from_path(request.uri().path());
-    let ingress = match admit_generation(&state) {
+async fn admit_generation_with_wake(
+    state: &Arc<HttpState>,
+) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
+    let permit = match admit_generation(state) {
         Ok(permit) => permit,
         Err((StatusCode::SERVICE_UNAVAILABLE, _))
             if state.wake_on_request
                 && state.sleep_paused_admission.load(Ordering::Acquire)
                 && state.runtime.healthy() =>
         {
-            if let Err((status, message)) = wake_for_request(&state).await {
-                return http::error(protocol, status, message);
-            }
-            match admit_generation(&state) {
-                Ok(permit) => permit,
-                Err((status, message)) => return http::error(protocol, status, message),
-            }
+            wake_for_request(state).await?;
+            admit_generation(state)?
         }
-        Err((status, message)) => return http::error(protocol, status, message),
+        Err(err) => return Err(err),
     };
     state.touch_activity();
+    Ok(permit)
+}
+
+async fn admit_http(
+    State(state): State<Arc<HttpState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let protocol = protocol::Protocol::from_path(request.uri().path());
+    let ingress = match admit_generation_with_wake(&state).await {
+        Ok(permit) => permit,
+        Err((status, message)) => return http::error(protocol, status, message),
+    };
     request.extensions_mut().insert(ingress);
     request.extensions_mut().insert(AdmittedAt(Instant::now()));
     let response = next.run(request).await;

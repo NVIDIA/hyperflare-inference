@@ -133,6 +133,31 @@ impl std::str::FromStr for IdleSleepLevel {
     }
 }
 
+/// Parse `off` or a positive whole-second idle-sleep duration (`s`, `m`, `h`, or bare seconds).
+pub fn parse_sleep_on_idle(text: &str) -> std::result::Result<std::time::Duration, String> {
+    let text = text.trim();
+    if text == "off" {
+        return Ok(std::time::Duration::ZERO);
+    }
+    let err = || {
+        "sleep_on_idle must be off or a positive whole-second duration of at least 1s (such as 5m or 300s)".to_owned()
+    };
+    let (number, scale) = [("s", 1.0), ("m", 60.0), ("h", 3600.0)]
+        .into_iter()
+        .find_map(|(suffix, scale)| text.strip_suffix(suffix).map(|n| (n, scale)))
+        .unwrap_or((text, 1.0));
+    let raw = number.parse::<f64>().map_err(|_| err())?;
+    let seconds = raw * scale;
+    if !(seconds.is_finite()
+        && seconds >= 1.0
+        && seconds < (1u64 << 63) as f64
+        && seconds.fract() == 0.0)
+    {
+        return Err(err());
+    }
+    Ok(std::time::Duration::from_secs(seconds as u64))
+}
+
 /// Controls zero-recapture VMM physical memory release and re-backing across fixed virtual addresses.
 pub trait SleepController: Send + Sync {
     /// Validate that every rank can enter `level` without mutating any allocation or worker state.
@@ -158,5 +183,44 @@ pub trait SleepController: Send + Sync {
     /// Callers must treat teardown as undrained and retain GPU and host resources until process exit.
     fn has_undrained_work(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn parse_sleep_on_idle_accepts_off_and_whole_seconds_and_rejects_subsecond() {
+        assert_eq!(parse_sleep_on_idle("off").unwrap(), Duration::ZERO);
+        assert_eq!(parse_sleep_on_idle(" off ").unwrap(), Duration::ZERO);
+        assert_eq!(parse_sleep_on_idle("1s").unwrap(), Duration::from_secs(1));
+        assert_eq!(parse_sleep_on_idle("60").unwrap(), Duration::from_secs(60));
+        assert_eq!(parse_sleep_on_idle("5m").unwrap(), Duration::from_secs(300));
+        assert_eq!(parse_sleep_on_idle("1.5m").unwrap(), Duration::from_secs(90));
+        assert_eq!(parse_sleep_on_idle("2h").unwrap(), Duration::from_secs(7200));
+
+        for bad in [
+            "0",
+            "0s",
+            "-5s",
+            "500ms",
+            "1000ms",
+            "0.5s",
+            "1.5s",
+            "9223372036854775808s",
+            "1e20s",
+            "on",
+            "NaN",
+            "inf",
+            "",
+        ] {
+            let err = parse_sleep_on_idle(bad).unwrap_err();
+            assert!(
+                err.contains("sleep_on_idle"),
+                "expected sleep-specific error for {bad:?}, got {err:?}"
+            );
+        }
     }
 }

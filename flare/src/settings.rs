@@ -235,24 +235,10 @@ impl Settings {
         };
         let thinking_token_budget = configuration.thinking_token_budget();
         let sleep_on_idle = configuration
-            .server
-            .sleep_on_idle
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(flare_helios::offload::parse_max_age)
-            .transpose()?
+            .sleep_on_idle()?
             .filter(|d| !d.is_zero());
-        let sleep_on_idle_level = configuration
-            .server
-            .sleep_on_idle_level
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(|v| v.parse::<flare_helios::execution::IdleSleepLevel>())
-            .transpose()?
-            .unwrap_or_default();
-        let wake_on_request = configuration.server.wake_on_request.unwrap_or(false);
+        let sleep_on_idle_level = configuration.sleep_on_idle_level()?.unwrap_or_default();
+        let wake_on_request = configuration.wake_on_request();
         let model_concurrency = configuration
             .models
             .into_iter()

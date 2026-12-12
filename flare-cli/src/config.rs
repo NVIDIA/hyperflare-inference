@@ -74,21 +74,12 @@ impl Configuration {
                     run.scheduler_checkpoint_extra_work_fraction = self.server.scheduler_checkpoint_extra_work_fraction;
                 }
                 if run.sleep_on_idle.is_none() {
-                    run.sleep_on_idle = nonempty(self.server.sleep_on_idle.as_deref())
-                        .map(parse_max_age)
-                        .transpose()
-                        .map_err(|error| format!("server.sleep_on_idle: {error}"))?;
+                    run.sleep_on_idle = self.sleep_on_idle()?;
                 }
                 if run.sleep_on_idle_level.is_none() {
-                    run.sleep_on_idle_level = nonempty(self.server.sleep_on_idle_level.as_deref())
-                        .map(|value| {
-                            value
-                                .parse::<flare_helios::execution::IdleSleepLevel>()
-                                .map_err(|error| format!("server.sleep_on_idle_level: {error}"))
-                        })
-                        .transpose()?;
+                    run.sleep_on_idle_level = self.sleep_on_idle_level()?;
                 }
-                if !run.wake_on_request && self.server.wake_on_request == Some(true) {
+                if !run.wake_on_request && !run.no_wake_on_request && self.wake_on_request() {
                     run.wake_on_request = true;
                 }
                 let serving = &mut run.serving;
@@ -301,6 +292,7 @@ mod tests {
             "off",
             "--sleep-on-idle-level",
             "1",
+            "--no-wake-on-request",
         ];
         let (_, overridden) = configured(text, &override_args, &[]);
         assert_eq!(overridden.sleep_on_idle, Some(std::time::Duration::ZERO));
@@ -308,10 +300,48 @@ mod tests {
             overridden.sleep_on_idle_level,
             Some(flare_helios::execution::IdleSleepLevel::Level1)
         );
-        assert!(overridden.wake_on_request);
+        assert!(!overridden.wake_on_request);
+        assert!(overridden.no_wake_on_request);
+
+        let orbit_no_wake = <cli::Cli as clap::Parser>::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--sleep-on-idle",
+            "2m",
+            "--no-wake-on-request",
+        ])
+        .unwrap();
+        let cli::Command::Orbit(cli::OrbitArgs {
+            command: cli::OrbitCommand::Run(orbit_run),
+            ..
+        }) = orbit_no_wake.command
+        else {
+            panic!("expected orbit run");
+        };
+        let rank_zero = orbit_run.rank_zero_options();
+        assert!(rank_zero.windows(2).any(|w| w == ["--sleep-on-idle", "120s"]));
+        assert!(rank_zero.iter().any(|arg| arg == "--no-wake-on-request"));
 
         assert!(Configuration::parse("[server]\nsleep_on_idle_level = '3'\n").is_err());
-        assert!(Configuration::parse("[server]\nsleep_on_idle = '0s'\n").is_err());
+        for bad in ["0s", "500ms", "1.5s"] {
+            let err = Configuration::parse(&format!("[server]\nsleep_on_idle = '{bad}'\n"))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("sleep_on_idle"), "{bad}: {err}");
+        }
+        assert!(
+            <cli::Cli as clap::Parser>::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--sleep-on-idle",
+                "500ms",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

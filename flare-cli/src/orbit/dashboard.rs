@@ -194,8 +194,8 @@ impl OrbitView {
                     .or_insert_with(|| (name.clone(), Vec::new(), false, false, None));
                 entry.1.push((node, *rank, gpus.clone()));
                 entry.2 |= *running;
-                entry.3 |= *sleeping;
-                if entry.4.is_none() {
+                if *rank == 0 {
+                    entry.3 = *sleeping;
                     entry.4 = *sleep_level;
                 }
             }

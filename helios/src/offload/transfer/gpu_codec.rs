@@ -271,52 +271,68 @@ mod imp {
             })
         }
 
+        #[cfg(test)]
+        fn device_buffers(&self) -> [&DeviceBuffer; 7] {
+            [
+                &self.d_mat_offs,
+                &self.d_chunk_offs,
+                &self.d_chunk_sizes,
+                &self.d_coal_trans,
+                &self.d_coal_ans,
+                &self.d_coal_len,
+                &self.d_transforms,
+            ]
+        }
+
+        fn device_buffers_with_host_mut(&mut self) -> [(&mut DeviceBuffer, &[u8]); 7] {
+            [
+                (&mut self.d_mat_offs, &self.h_mat_offs),
+                (&mut self.d_chunk_offs, &self.h_chunk_offs),
+                (&mut self.d_chunk_sizes, &self.h_chunk_sizes),
+                (&mut self.d_coal_trans, &self.h_coal_trans),
+                (&mut self.d_coal_ans, &self.h_coal_ans),
+                (&mut self.d_coal_len, &self.h_coal_len),
+                (&mut self.d_transforms, &self.h_transforms),
+            ]
+        }
+
         fn release(&mut self) -> crate::Result<u64> {
             let mut freed = 0u64;
-            freed = freed.saturating_add(self.d_mat_offs.release()?);
-            freed = freed.saturating_add(self.d_chunk_offs.release()?);
-            freed = freed.saturating_add(self.d_chunk_sizes.release()?);
-            freed = freed.saturating_add(self.d_coal_trans.release()?);
-            freed = freed.saturating_add(self.d_coal_ans.release()?);
-            freed = freed.saturating_add(self.d_coal_len.release()?);
-            freed = freed.saturating_add(self.d_transforms.release()?);
+            for (buf, _) in self.device_buffers_with_host_mut() {
+                freed = freed.saturating_add(buf.release()?);
+            }
             Ok(freed)
         }
 
         fn reallocate(&mut self) -> crate::Result<u64> {
             let mut allocated = 0u64;
             let result = (|| -> crate::Result<u64> {
-                allocated = allocated.saturating_add(self.d_mat_offs.reallocate()?);
-                allocated = allocated.saturating_add(self.d_chunk_offs.reallocate()?);
-                allocated = allocated.saturating_add(self.d_chunk_sizes.reallocate()?);
-                allocated = allocated.saturating_add(self.d_coal_trans.reallocate()?);
-                allocated = allocated.saturating_add(self.d_coal_ans.reallocate()?);
-                allocated = allocated.saturating_add(self.d_coal_len.reallocate()?);
-                allocated = allocated.saturating_add(self.d_transforms.reallocate()?);
-                self.d_mat_offs.upload_from_host(&self.h_mat_offs)?;
-                self.d_chunk_offs.upload_from_host(&self.h_chunk_offs)?;
-                self.d_chunk_sizes.upload_from_host(&self.h_chunk_sizes)?;
-                self.d_coal_trans.upload_from_host(&self.h_coal_trans)?;
-                self.d_coal_ans.upload_from_host(&self.h_coal_ans)?;
-                self.d_coal_len.upload_from_host(&self.h_coal_len)?;
-                self.d_transforms.upload_from_host(&self.h_transforms)?;
+                for (buf, host) in self.device_buffers_with_host_mut() {
+                    allocated = allocated.saturating_add(buf.reallocate()?);
+                    buf.upload_from_host(host)?;
+                }
                 Ok(allocated)
             })();
-            if result.is_err() {
-                let _ = self.release();
+            if let Err(err) = result {
+                if let Err(rollback_err) = self.release() {
+                    return Err(crate::Error::execution(
+                        crate::ExecutionError::Worker,
+                        format!(
+                            "failed to roll back GPU codec plan buffers after {err}: {rollback_err}"
+                        ),
+                    ));
+                }
+                return Err(err);
             }
             result
         }
 
         #[cfg(test)]
         fn allocated_bytes(&self) -> usize {
-            self.d_mat_offs.bytes()
-                + self.d_chunk_offs.bytes()
-                + self.d_chunk_sizes.bytes()
-                + self.d_coal_trans.bytes()
-                + self.d_coal_ans.bytes()
-                + self.d_coal_len.bytes()
-                + self.d_transforms.bytes()
+            self.device_buffers()
+                .into_iter()
+                .map(DeviceBuffer::allocated_bytes)
+                .sum()
         }
     }
 
@@ -531,11 +547,28 @@ mod imp {
             self.page_batch_cap
         }
 
-        /// Free all non-VMM device workspace and plan buffers during GPU sleep while keeping
-        /// the loaded cubin module, kernel handles, and host-side plan tables intact.
-        pub(crate) fn release_device_buffers(&mut self) -> crate::Result<u64> {
-            let mut freed = 0u64;
-            for buf in [
+        #[cfg(test)]
+        fn workspace_buffers(&self) -> [&DeviceBuffer; 14] {
+            [
+                &self.buf_a,
+                &self.buf_b,
+                &self.buf_c,
+                &self.d_chunk_words,
+                &self.d_chunk_pkt_offs,
+                &self.d_lane_u32s,
+                &self.d_lane_offs,
+                &self.d_copy_dst,
+                &self.d_copy_src,
+                &self.d_copy_len,
+                &self.d_crc_partials,
+                &self.d_crc_part_lens,
+                &self.d_scalars,
+                &self.d_batch_meta,
+            ]
+        }
+
+        fn workspace_buffers_mut(&mut self) -> [&mut DeviceBuffer; 14] {
+            [
                 &mut self.buf_a,
                 &mut self.buf_b,
                 &mut self.buf_c,
@@ -550,7 +583,14 @@ mod imp {
                 &mut self.d_crc_part_lens,
                 &mut self.d_scalars,
                 &mut self.d_batch_meta,
-            ] {
+            ]
+        }
+
+        /// Free all non-VMM device workspace and plan buffers during GPU sleep while keeping
+        /// the loaded cubin module, kernel handles, and host-side plan tables intact.
+        pub(crate) fn release_device_buffers(&mut self) -> crate::Result<u64> {
+            let mut freed = 0u64;
+            for buf in self.workspace_buffers_mut() {
                 freed = freed.saturating_add(buf.release()?);
             }
             for plan in &mut self.dev_plans {
@@ -564,22 +604,7 @@ mod imp {
         pub(crate) fn reallocate_device_buffers(&mut self) -> crate::Result<u64> {
             let mut allocated = 0u64;
             let result = (|| -> crate::Result<u64> {
-                for buf in [
-                    &mut self.buf_a,
-                    &mut self.buf_b,
-                    &mut self.buf_c,
-                    &mut self.d_chunk_words,
-                    &mut self.d_chunk_pkt_offs,
-                    &mut self.d_lane_u32s,
-                    &mut self.d_lane_offs,
-                    &mut self.d_copy_dst,
-                    &mut self.d_copy_src,
-                    &mut self.d_copy_len,
-                    &mut self.d_crc_partials,
-                    &mut self.d_crc_part_lens,
-                    &mut self.d_scalars,
-                    &mut self.d_batch_meta,
-                ] {
+                for buf in self.workspace_buffers_mut() {
                     allocated = allocated.saturating_add(buf.reallocate()?);
                 }
                 for plan in &mut self.dev_plans {
@@ -587,30 +612,29 @@ mod imp {
                 }
                 Ok(allocated)
             })();
-            if result.is_err() {
-                let _ = self.release_device_buffers();
+            if let Err(err) = result {
+                if let Err(rollback_err) = self.release_device_buffers() {
+                    return Err(crate::Error::execution(
+                        crate::ExecutionError::Worker,
+                        format!(
+                            "failed to roll back GPU codec device buffers after {err}: {rollback_err}"
+                        ),
+                    ));
+                }
+                return Err(err);
             }
             result
         }
 
         #[cfg(test)]
-        fn allocated_device_bytes(&self) -> u64 {
+        pub(crate) fn allocated_device_bytes(&self) -> u64 {
+            let workspace_bytes: usize = self
+                .workspace_buffers()
+                .into_iter()
+                .map(DeviceBuffer::allocated_bytes)
+                .sum();
             let plans_bytes: usize = self.dev_plans.iter().map(DevicePlan::allocated_bytes).sum();
-            (self.buf_a.bytes()
-                + self.buf_b.bytes()
-                + self.buf_c.bytes()
-                + self.d_chunk_words.bytes()
-                + self.d_chunk_pkt_offs.bytes()
-                + self.d_lane_u32s.bytes()
-                + self.d_lane_offs.bytes()
-                + self.d_copy_dst.bytes()
-                + self.d_copy_src.bytes()
-                + self.d_copy_len.bytes()
-                + self.d_crc_partials.bytes()
-                + self.d_crc_part_lens.bytes()
-                + self.d_scalars.bytes()
-                + self.d_batch_meta.bytes()
-                + plans_bytes) as u64
+            (workspace_bytes + plans_bytes) as u64
         }
 
         fn device_plan_index(&self, plan: &GpuPlan) -> Result<usize> {
@@ -2914,6 +2938,341 @@ mod imp {
                 )
                 .unwrap();
             assert_eq!(cpu_out, src);
+        }
+
+        #[test]
+        fn live_cuda_gpu_codec_sleep_release_and_wake_reallocate_round_trips_bit_exact() {
+            if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+            {
+                return;
+            }
+            use std::collections::HashMap;
+            use std::sync::{Arc, Mutex};
+
+            let driver = Driver::load().expect("load CUDA driver");
+            let mut device = 0i32;
+            let mut ctx = std::ptr::null_mut();
+            let mut major = 0i32;
+            let mut minor = 0i32;
+            unsafe {
+                driver.check("cuInit", (driver.init)(0)).unwrap();
+                driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+                driver
+                    .check(
+                        "cuDeviceGetAttribute(MAJOR)",
+                        (driver.device_attribute)(&mut major, 75, device),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuDeviceGetAttribute(MINOR)",
+                        (driver.device_attribute)(&mut minor, 76, device),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuCtxCreate_v2",
+                        (driver.context_create)(&mut ctx, 0, device),
+                    )
+                    .unwrap();
+            }
+            struct CtxGuard<'a>(&'a Driver, crate::runtime_core::driver::Handle);
+            impl Drop for CtxGuard<'_> {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = (self.0.context_destroy)(self.1);
+                    }
+                }
+            }
+            let _ctx_guard = CtxGuard(&driver, ctx);
+
+            let nvcc = ["/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc"]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).exists())
+                .unwrap_or("nvcc");
+            let arch = if (major, minor) == (10, 3) {
+                format!("-arch=sm_{major}{minor}a")
+            } else {
+                format!("-arch=sm_{major}{minor}")
+            };
+            let unique = format!(
+                "flare-codec-sleep-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )
+            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+            let codec_cu = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../ignition/preparation/kv_codec_gpu.cu");
+            let cubin_path = std::env::temp_dir().join(format!("{unique}.cubin"));
+            let out = std::process::Command::new(nvcc)
+                .args([
+                    "-cubin",
+                    "-O3",
+                    &arch,
+                    codec_cu.to_str().unwrap(),
+                    "-o",
+                    cubin_path.to_str().unwrap(),
+                ])
+                .output()
+                .expect("execute nvcc for kv_codec_gpu.cu");
+            assert!(
+                out.status.success(),
+                "nvcc failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let cubin = std::fs::read(&cubin_path).unwrap();
+            let _ = std::fs::remove_file(&cubin_path);
+
+            let stream = Stream::open_lowest_priority(ctx as usize, 0).unwrap();
+            let event = stream.blocking_event().unwrap();
+
+            // Distinct page_plan and row_plan so both DevicePlan tables and all 14 workspace
+            // buffers are released and re-uploaded across sleep/wake.
+            let page_fields = [
+                Field {
+                    offset: 0,
+                    length: 32_768,
+                    encoding: Encoding::Fp8Page512,
+                },
+                Field {
+                    offset: 32_768,
+                    length: 4096,
+                    encoding: Encoding::Bfloat16,
+                },
+                Field {
+                    offset: 36_864,
+                    length: 512,
+                    encoding: Encoding::Bytes,
+                },
+            ];
+            let page_total = 37_376usize.next_multiple_of(4096);
+            let page_plan = Plan::new(page_total, &page_fields).unwrap();
+            let page_gplan = GpuPlan::from_plan(&page_plan).unwrap();
+
+            let row_fields = [
+                Field {
+                    offset: 0,
+                    length: 65_536,
+                    encoding: Encoding::Float32Matrix128,
+                },
+                Field {
+                    offset: 65_536,
+                    length: 20 * 64,
+                    encoding: Encoding::Convolution20,
+                },
+            ];
+            let row_total = (65_536 + 20 * 64usize).next_multiple_of(4096);
+            let row_plan = Plan::new(row_total, &row_fields).unwrap();
+            let row_gplan = GpuPlan::from_plan(&row_plan).unwrap();
+            assert_ne!(page_gplan.id(), row_gplan.id());
+
+            let codec = Arc::new(Mutex::new(
+                GpuRankCodec::new(&page_gplan, &row_gplan, 4, &cubin, &stream, &event).unwrap(),
+            ));
+            let expected_bytes = codec.lock().unwrap().allocated_device_bytes();
+            assert!(expected_bytes > 0);
+
+            let shared: crate::offload::transfer::SharedGpuCodecs =
+                Arc::new(Mutex::new(HashMap::new()));
+            shared
+                .lock()
+                .unwrap()
+                .insert((ctx as usize, 0), Arc::downgrade(&codec));
+            let handle = crate::offload::GpuCodecSleepHandle::from_shared(shared);
+
+            let mut page_src = stream.mapped_host_buffer(page_total * 2).unwrap();
+            let mut page_dst = stream.mapped_host_buffer(page_total * 2).unwrap();
+            for (i, b) in page_src.bytes_mut().iter_mut().enumerate() {
+                *b = (((i * 7) / 13) % 29) as u8;
+            }
+            let page_src_addr = stream.mapped_address(&page_src).unwrap() as u64;
+            let page_dst_addr = stream.mapped_address(&page_dst).unwrap() as u64;
+            let page_src_spans = [
+                vec![DeviceSpan {
+                    device: page_src_addr,
+                    offset: 0,
+                    length: page_total,
+                }],
+                vec![DeviceSpan {
+                    device: page_src_addr + page_total as u64,
+                    offset: 0,
+                    length: page_total,
+                }],
+            ];
+            let page_dst_spans = [
+                vec![DeviceSpan {
+                    device: page_dst_addr,
+                    offset: 0,
+                    length: page_total,
+                }],
+                vec![DeviceSpan {
+                    device: page_dst_addr + page_total as u64,
+                    offset: 0,
+                    length: page_total,
+                }],
+            ];
+
+            let mut row_src = stream.mapped_host_buffer(row_total).unwrap();
+            let mut row_dst = stream.mapped_host_buffer(row_total).unwrap();
+            for c in 0..128 {
+                for r in 0..128 {
+                    let v = ((r as f32 * 0.019).sin() * (c as f32 * 0.011).cos()).to_bits();
+                    let idx = (c * 128 + r) * 4;
+                    row_src.bytes_mut()[idx..idx + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            for (i, b) in row_src.bytes_mut()[65_536..].iter_mut().enumerate() {
+                *b = ((i / 9) % 17) as u8;
+            }
+            let row_src_addr = stream.mapped_address(&row_src).unwrap() as u64;
+            let row_dst_addr = stream.mapped_address(&row_dst).unwrap() as u64;
+            let row_src_spans = [DeviceSpan {
+                device: row_src_addr,
+                offset: 0,
+                length: row_total,
+            }];
+            let row_dst_spans = [DeviceSpan {
+                device: row_dst_addr,
+                offset: 0,
+                length: row_total,
+            }];
+            let profile = [0x33u8; 32];
+            let units = [
+                PackedUnit {
+                    logical_index: 0,
+                    ..Default::default()
+                },
+                PackedUnit {
+                    logical_index: 1,
+                    ..Default::default()
+                },
+            ];
+
+            // 1. Pre-sleep batched page + row encode/decode round-trip.
+            let mut before_pages = Vec::new();
+            codec
+                .lock()
+                .unwrap()
+                .encode_pages_batch_with(
+                    &page_gplan,
+                    &units,
+                    &profile,
+                    &page_src_spans,
+                    &stream,
+                    &event,
+                    |u, b| before_pages.push((u, b.to_vec())),
+                )
+                .unwrap();
+            let (before_row_u, before_row_pkt) = codec
+                .lock()
+                .unwrap()
+                .encode_from_device_with(
+                    &row_gplan,
+                    PackedUnit::default(),
+                    &profile,
+                    &row_src_spans,
+                    &stream,
+                    &event,
+                    |u, b| (u, b.to_vec()),
+                )
+                .unwrap();
+            assert_eq!(before_pages.len(), 2);
+            assert_eq!(before_row_u.representation, Representation::Packet as i32);
+
+            // 2. Sleep release frees every workspace and plan buffer and stays idempotent.
+            let freed = handle.release_device_buffers().unwrap();
+            assert_eq!(freed, expected_bytes);
+            assert_eq!(codec.lock().unwrap().allocated_device_bytes(), 0);
+            assert_eq!(handle.release_device_buffers().unwrap(), 0);
+
+            // 3. Wake reallocation restores every workspace and plan table and stays idempotent.
+            let restored = handle.reallocate_device_buffers().unwrap();
+            assert_eq!(restored, expected_bytes);
+            assert_eq!(codec.lock().unwrap().allocated_device_bytes(), expected_bytes);
+            assert_eq!(handle.reallocate_device_buffers().unwrap(), 0);
+
+            // 4. Post-wake encode/decode matches pre-sleep bit-exact across both plans.
+            let mut after_pages = Vec::new();
+            codec
+                .lock()
+                .unwrap()
+                .encode_pages_batch_with(
+                    &page_gplan,
+                    &units,
+                    &profile,
+                    &page_src_spans,
+                    &stream,
+                    &event,
+                    |u, b| after_pages.push((u, b.to_vec())),
+                )
+                .unwrap();
+            assert_eq!(after_pages.len(), 2);
+            for i in 0..2 {
+                assert_eq!(after_pages[i].0.stored_crc, before_pages[i].0.stored_crc);
+                assert_eq!(after_pages[i].0.original_crc, before_pages[i].0.original_crc);
+                assert_eq!(after_pages[i].1, before_pages[i].1);
+            }
+            page_dst.bytes_mut().fill(0xA5);
+            let p0 = [after_pages[0].1.as_slice()];
+            let p1 = [after_pages[1].1.as_slice()];
+            let packets = [
+                (
+                    p0.as_slice(),
+                    after_pages[0].0.stored_crc,
+                    after_pages[0].0.original_crc,
+                ),
+                (
+                    p1.as_slice(),
+                    after_pages[1].0.stored_crc,
+                    after_pages[1].0.original_crc,
+                ),
+            ];
+            codec
+                .lock()
+                .unwrap()
+                .decode_pages_batch_to_device(&page_gplan, &packets, &page_dst_spans, &stream, &event)
+                .unwrap();
+            assert_eq!(page_dst.bytes(), page_src.bytes());
+
+            let (after_row_u, after_row_pkt) = codec
+                .lock()
+                .unwrap()
+                .encode_from_device_with(
+                    &row_gplan,
+                    PackedUnit::default(),
+                    &profile,
+                    &row_src_spans,
+                    &stream,
+                    &event,
+                    |u, b| (u, b.to_vec()),
+                )
+                .unwrap();
+            assert_eq!(after_row_u.stored_crc, before_row_u.stored_crc);
+            assert_eq!(after_row_u.original_crc, before_row_u.original_crc);
+            assert_eq!(after_row_pkt, before_row_pkt);
+            row_dst.bytes_mut().fill(0x5A);
+            codec
+                .lock()
+                .unwrap()
+                .decode_to_device(
+                    &row_gplan,
+                    &[&after_row_pkt],
+                    &row_dst_spans,
+                    after_row_u.stored_crc,
+                    after_row_u.original_crc,
+                    &stream,
+                    &event,
+                )
+                .unwrap();
+            assert_eq!(row_dst.bytes(), row_src.bytes());
+
+            // 5. Dropping the strong Arc prunes weak entries so GpuCodecSleepHandle does not extend
+            // codec lifetime past store teardown.
+            drop(codec);
+            assert_eq!(handle.release_device_buffers().unwrap(), 0);
+            assert_eq!(handle.reallocate_device_buffers().unwrap(), 0);
         }
     }
 }

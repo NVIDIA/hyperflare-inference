@@ -158,9 +158,13 @@ state only:
   404 `not_found_error` (`helios/src/server.rs`).
 - `GET /metrics`: Prometheus text 0.0.4 by default, or JSON via `?format=json`
   or `Accept` ranking `application/json` ahead of `text/plain` (`?format=prometheus`
-  forces text; invalid `format` returns HTTP 400). `flare_helios::server::Snapshot`
-  deserializes JSON (including `first_response`, input/image metrics, and
-  optional `persistent_worker`); `flare_helios::server::view` keeps rate history.
+  forces text; invalid `format` returns HTTP 400). JSON responses include the
+  fields deserialized by `flare_helios::server::Snapshot` alongside
+  `first_response`, input/image metrics, optional `persistent_worker`, and
+  `sleep: {"is_sleeping": bool, "level": 1 | 2 | null}`;
+  `flare_helios::server::view` keeps rate history. Prometheus text includes the
+  `flare_sleeping` gauge (`1` while VMM physical backing is released for sleep,
+  `0` while awake).
 
 See `helios/src/server/metrics.rs` and
 [tiered prefix cache offload](prefix-cache-offload.md) for full counter, gauge,
@@ -229,7 +233,12 @@ paused or sleeping server (`helios/src/server.rs`,
   without resolvable referenced `Execution.tuning_graphs`, and multi-host
   distributed clusters serving `Execution.async_transfers` cores reject sleep
   with HTTP 400 (`unsupported_feature`). While sleeping, generation routes
-  return HTTP 503 (`server is sleeping`).
+  (including `GET /v1/responses` WebSocket `response.create` frames) return
+  HTTP 503 (`server is sleeping`) unless `--wake-on-request` (`[server]
+  wake_on_request`) is enabled; when enabled, concurrent arriving requests
+  coalesce onto one serialized wake before admission without overriding an
+  explicit `Server::pause_admission()`. Automatic idle sleep can be configured
+  with `--sleep-on-idle` and `--sleep-on-idle-level` ([CLI design](cli-design.md)).
 - `POST /v1/wake_up`: recreates VMM physical handles across the retained fixed
   virtual addresses (preserving multi-VA physical aliasing in shared KV/state
   pools and cross-GPU P2P access grants), restores weights (host RAM for level

@@ -1358,16 +1358,17 @@ impl ModelRuntime {
                 // persistent worker graph: GPU codec initialization calls
                 // cuModuleLoadData, which can deadlock in the CUDA driver while
                 // a persistent worker kernel is resident.
-                let (store, gpu_codecs) = match manifest
+                let store = manifest
                     .offload
                     .as_ref()
                     .and_then(|binding| {
                         let copy_gate = binding.copy_gate();
+                        let gpu_codecs = binding.gpu_codecs();
                         binding
                             .take()
-                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate))
+                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate, gpu_codecs))
                     })
-                    .map(|(prepared, gpu_cubins, copy_gate)| {
+                    .map(|(prepared, gpu_cubins, copy_gate, gpu_codecs)| {
                         if let Some(rank) = prepared.geometry.first() {
                             worker_metrics.codec_placement(rank.placement);
                         }
@@ -1376,13 +1377,14 @@ impl ModelRuntime {
                                 eprintln!("warning: {warning}");
                             }
                         }
-                        crate::offload::open_with_gpu_codecs(prepared, gpu_cubins, copy_gate)
+                        crate::offload::open_with_shared_gpu_codecs(
+                            prepared,
+                            gpu_cubins,
+                            copy_gate,
+                            gpu_codecs,
+                        )
                     })
-                    .transpose()?
-                {
-                    Some((store, codecs)) => (Some(store), Some(codecs)),
-                    None => (None, None),
-                };
+                    .transpose()?;
                 // SAFETY: start's caller retains all prepared resources through
                 // confirmed drain. This thread exclusively owns the executor;
                 // construction binds both streams to the manifest's context.
@@ -1397,7 +1399,7 @@ impl ModelRuntime {
                         return Err(error);
                     }
                 };
-                Ok((executor, store, gpu_codecs))
+                Ok((executor, store))
             },
         )
     }
@@ -1430,7 +1432,7 @@ impl ModelRuntime {
             Vec::new(),
             None,
             None,
-            move |manifest, _| Ok((make_executor(manifest)?, None, None)),
+            move |manifest, _| Ok((make_executor(manifest)?, None)),
         )
     }
 
@@ -1454,11 +1456,7 @@ impl ModelRuntime {
         F: FnOnce(
                 ExecutionManifest,
                 &super::metrics::Metrics,
-            ) -> Result<(
-                E,
-                Option<Box<dyn flare_selene::HostStore>>,
-                Option<crate::offload::GpuCodecSleepHandle>,
-            )>
+            ) -> Result<(E, Option<Box<dyn flare_selene::HostStore>>)>
             + Send
             + 'static,
     {
@@ -1518,8 +1516,8 @@ impl ModelRuntime {
         let thread = thread::Builder::new()
             .name("flare-model".into())
             .spawn(move || {
-                let (mut executor, store, gpu_codecs) = match make_executor(manifest, &worker_metrics) {
-                    Ok(triple) => triple,
+                let (mut executor, store) = match make_executor(manifest, &worker_metrics) {
+                    Ok(pair) => pair,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.clone()));
                         return Shutdown {
@@ -1667,7 +1665,6 @@ impl ModelRuntime {
                 );
                 worker.omni = omni_diffusion;
                 worker.attach_store(store);
-                worker.gpu_codecs = gpu_codecs;
                 worker.attach_health(&worker_health);
                 worker.attach_sleep_transitioning(&worker_sleep_transitioning);
                 if worker.config.contract.vision.enabled() {
@@ -2279,7 +2276,6 @@ struct Worker<'a> {
     inputs: Option<crate::model::Inputs>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
-    gpu_codecs: Option<crate::offload::GpuCodecSleepHandle>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     queue_retry_seq: HashMap<crate::cache::CheckpointId, u64>,
     next_queue_retry_seq: u64,
@@ -2357,7 +2353,6 @@ impl<'a> Worker<'a> {
             draining_for_sleep: false,
             queue_capacity,
             store: None,
-            gpu_codecs: None,
             deferred_stores: Vec::new(),
             queue_retry_seq: HashMap::new(),
             next_queue_retry_seq: 0,
@@ -2833,24 +2828,8 @@ impl<'a> Worker<'a> {
         }
         self.scheduler.assert_idle()?;
         executor.synchronize_idle()?;
-        let codec_freed_bytes = if let Some(codecs) = &self.gpu_codecs {
-            codecs.release_device_buffers()?
-        } else {
-            0
-        };
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
-        let peer = match executor.sleep_peers(level, timeout) {
-            Ok(peer) => peer,
-            Err(err) => {
-                if codec_freed_bytes > 0
-                    && matches!(err, Error::Admission(_))
-                    && let Some(codecs) = &self.gpu_codecs
-                {
-                    let _ = codecs.reallocate_device_buffers();
-                }
-                return Err(err);
-            }
-        };
+        let peer = executor.sleep_peers(level, timeout)?;
         let local = match controller.sleep(level) {
             Ok(local) => local,
             Err(err) => {
@@ -2868,19 +2847,12 @@ impl<'a> Worker<'a> {
                         ),
                     ));
                 }
-                if codec_freed_bytes > 0
-                    && matches!(err, Error::Admission(_))
-                    && let Some(codecs) = &self.gpu_codecs
-                {
-                    let _ = codecs.reallocate_device_buffers();
-                }
                 return Err(err);
             }
         };
         let reclaimed_bytes = local
             .reclaimed_bytes
-            .saturating_add(peer.map_or(0, |p| p.reclaimed_bytes))
-            .saturating_add(codec_freed_bytes);
+            .saturating_add(peer.map_or(0, |p| p.reclaimed_bytes));
         let kept_mapped_bytes = local
             .kept_mapped_bytes
             .saturating_add(peer.map_or(0, |p| p.kept_mapped_bytes));
@@ -2942,43 +2914,9 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
-        let codec_restored_bytes = if let Some(codecs) = &self.gpu_codecs {
-            match codecs.reallocate_device_buffers() {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    if matches!(err, Error::Admission(_)) {
-                        // Roll back local VMM and any woken peers to sleeping so the runtime
-                        // stays consistently sleeping and retryable after GPU OOM.
-                        if let Err(resleep_err) = controller.sleep(current_level) {
-                            return Err(Error::execution(
-                                ExecutionError::Worker,
-                                format!(
-                                    "wake rollback failed to re-sleep local VMM after GPU codec reallocation rejected ({err}): {resleep_err}"
-                                ),
-                            ));
-                        }
-                        if peer.is_some()
-                            && let Err(resleep_err) =
-                                executor.sleep_peers(current_level, wake_timeout)
-                        {
-                            return Err(Error::execution(
-                                ExecutionError::Worker,
-                                format!(
-                                    "wake rollback failed to re-sleep peers after GPU codec reallocation rejected ({err}): {resleep_err}"
-                                ),
-                            ));
-                        }
-                    }
-                    return Err(err);
-                }
-            }
-        } else {
-            0
-        };
         let restored_bytes = local
             .restored_bytes
-            .saturating_add(peer.map_or(0, |p| p.restored_bytes))
-            .saturating_add(codec_restored_bytes);
+            .saturating_add(peer.map_or(0, |p| p.restored_bytes));
         self.draining_for_sleep = false;
         self.set_sleep_status(crate::execution::SleepStatus::default());
         Ok(WakeReport { restored_bytes })
@@ -7835,8 +7773,12 @@ mod tests {
         )
         .unwrap();
         let mem_shared = mem_prep.into_shared().unwrap();
-        let mem_binding =
-            crate::offload::Binding::new(SeleneBinding::new(mem_shared, 0), Vec::new(), None);
+        let mem_binding = crate::offload::Binding::new(
+            SeleneBinding::new(mem_shared, 0),
+            Vec::new(),
+            None,
+            crate::offload::GpuCodecSleepHandle::default(),
+        );
         assert!(validate_rank_process_offload(None, Some(&mem_binding)).is_ok());
         let err = validate_rank_process_offload(Some(&peers_one), Some(&mem_binding))
             .unwrap_err()
@@ -7972,8 +7914,12 @@ mod tests {
         )
         .unwrap();
         startup.attach(prep, &NoCopies).unwrap();
-        let pool_binding =
-            crate::offload::Binding::new(startup.binding(0).unwrap(), Vec::new(), None);
+        let pool_binding = crate::offload::Binding::new(
+            startup.binding(0).unwrap(),
+            Vec::new(),
+            None,
+            crate::offload::GpuCodecSleepHandle::default(),
+        );
 
         // Before join_rank_zero: rejected with the single-process error.
         let pre_join_err = validate_rank_process_offload(Some(&peers_one), Some(&pool_binding))
