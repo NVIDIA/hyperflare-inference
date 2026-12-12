@@ -29,7 +29,14 @@ mod engram;
 #[cfg(test)]
 mod event_tests;
 mod format;
-pub use format::{CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, kernel_cluster_size_from_bytes};
+pub use format::{
+    CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, CU_STREAM_MEM_OP_BARRIER,
+    CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES, CU_STREAM_MEM_OP_WAIT_VALUE_32,
+    CU_STREAM_MEM_OP_WAIT_VALUE_64, CU_STREAM_MEM_OP_WRITE_VALUE_32,
+    CU_STREAM_MEM_OP_WRITE_VALUE_64, CU_STREAM_WAIT_VALUE_FLUSH, ValidatedBatchMemOp,
+    kernel_cluster_size_from_bytes, validate_batch_mem_op_alignment, validate_batch_mem_op_entry,
+    validate_batch_mem_op_header,
+};
 pub mod host;
 mod limits;
 mod metadata;
@@ -93,7 +100,7 @@ pub use model::{
 pub use selection::LoadOptions;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CString, c_uint};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
@@ -102,12 +109,13 @@ use crate::{
     startup::{Phase, StartupProgress},
 };
 use driver::{
-    AllocationProperties, CopyEndpoint, CopyParams, Driver, Handle, KernelParams, Location,
-    MemsetParams, TensorMap,
+    AllocationProperties, BatchMemOpNodeParams, BatchMemOpParam, CopyEndpoint, CopyParams, Driver,
+    Handle, KernelParams, Location, MemsetParams, StreamMemOpBarrierParams, StreamMemOpValueParams,
+    TensorMap,
 };
 use format::{
-    Blob, CU_LAUNCH_ATTRIBUTE_COOPERATIVE, CooperativeGridPolicy, Core, Memory, Node, Reference,
-    Relocation, RelocationKind, invalid,
+    BatchMemOpKind, Blob, CU_LAUNCH_ATTRIBUTE_COOPERATIVE, CooperativeGridPolicy, Core, Memory,
+    Node, Reference, Relocation, RelocationKind, invalid,
 };
 
 /// `CU_LIMIT_PERSISTING_L2_CACHE_SIZE`.
@@ -210,8 +218,8 @@ pub struct NativeResources {
     names: Vec<String>,
     /// Graphs containing at least one Copy Engine `Node::Copy` with a `Memory::Peer` endpoint.
     peer_copy_graphs: Vec<bool>,
-    /// Graphs referencing `Memory::Peer` through any copy, memset, kernel argument/attribute,
-    /// indirect peer-pointer table allocation, or module global.
+    /// Graphs referencing `Memory::Peer` through any copy, memset, batch mem op, kernel
+    /// argument/attribute, indirect peer-pointer table allocation, or module global.
     peer_access_graphs: Vec<bool>,
     /// True on single-host PCIe multi-rank deployments where all peer-access graphs must
     /// serialize against host prefix-cache Copy Engine batches.
@@ -376,8 +384,9 @@ fn collect_peer_referencing_allocations(
 ///
 /// `has_peer_copy_node` is true strictly for `Node::Copy` with a `Memory::Peer` endpoint.
 /// `has_peer_access` is true whenever the node references `Memory::Peer` through a copy,
-/// memset, kernel argument or attribute relocation, inline fixed address into a peer or
-/// peer-pointer-table allocation, or a module whose globals reference `Memory::Peer`.
+/// memset, batch memory operation, kernel argument or attribute relocation, inline fixed
+/// address into a peer or peer-pointer-table allocation, or a module whose globals
+/// reference `Memory::Peer`.
 fn node_peer_usage(
     node: &Node,
     function_modules: &HashMap<usize, &str>,
@@ -426,6 +435,13 @@ fn node_peer_usage(
             (false, module_peer || arg_peer)
         }
         Node::Empty | Node::EventWait { .. } => (false, false),
+        Node::BatchMemOp { ops, .. } => (
+            false,
+            ops.iter().any(|op| {
+                op.address()
+                    .is_some_and(|target| peer_refs.contains(&target.allocation))
+            }),
+        ),
     }
 }
 
@@ -2320,6 +2336,108 @@ impl NativeResources {
                                 ),
                             )?;
                         }
+                        Node::BatchMemOp { ops, flags } => {
+                            let mut params_vec: Vec<BatchMemOpParam> = ops
+                                .iter()
+                                .map(|op| {
+                                    let mut raw = BatchMemOpParam { pad: [0; 6] };
+                                    match op {
+                                        BatchMemOpKind::Wait32 {
+                                            address,
+                                            value,
+                                            flags,
+                                        } => {
+                                            raw.value_op = StreamMemOpValueParams {
+                                                operation: CU_STREAM_MEM_OP_WAIT_VALUE_32 as i32,
+                                                _pad0: 0,
+                                                address: self.address(address),
+                                                value: u64::from(*value),
+                                                flags: *flags,
+                                                _pad1: 0,
+                                                alias: 0,
+                                            };
+                                        }
+                                        BatchMemOpKind::Write32 {
+                                            address,
+                                            value,
+                                            flags,
+                                        } => {
+                                            raw.value_op = StreamMemOpValueParams {
+                                                operation: CU_STREAM_MEM_OP_WRITE_VALUE_32 as i32,
+                                                _pad0: 0,
+                                                address: self.address(address),
+                                                value: u64::from(*value),
+                                                flags: *flags,
+                                                _pad1: 0,
+                                                alias: 0,
+                                            };
+                                        }
+                                        BatchMemOpKind::FlushRemoteWrites { flags } => {
+                                            raw.barrier = StreamMemOpBarrierParams {
+                                                operation: CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES
+                                                    as i32,
+                                                flags: *flags,
+                                            };
+                                        }
+                                        BatchMemOpKind::Wait64 {
+                                            address,
+                                            value,
+                                            flags,
+                                        } => {
+                                            raw.value_op = StreamMemOpValueParams {
+                                                operation: CU_STREAM_MEM_OP_WAIT_VALUE_64 as i32,
+                                                _pad0: 0,
+                                                address: self.address(address),
+                                                value: *value,
+                                                flags: *flags,
+                                                _pad1: 0,
+                                                alias: 0,
+                                            };
+                                        }
+                                        BatchMemOpKind::Write64 {
+                                            address,
+                                            value,
+                                            flags,
+                                        } => {
+                                            raw.value_op = StreamMemOpValueParams {
+                                                operation: CU_STREAM_MEM_OP_WRITE_VALUE_64 as i32,
+                                                _pad0: 0,
+                                                address: self.address(address),
+                                                value: *value,
+                                                flags: *flags,
+                                                _pad1: 0,
+                                                alias: 0,
+                                            };
+                                        }
+                                        BatchMemOpKind::Barrier { flags } => {
+                                            raw.barrier = StreamMemOpBarrierParams {
+                                                operation: CU_STREAM_MEM_OP_BARRIER as i32,
+                                                flags: *flags,
+                                            };
+                                        }
+                                    }
+                                    raw
+                                })
+                                .collect();
+                            let count = c_uint::try_from(params_vec.len())
+                                .map_err(|_| invalid("batch mem op count overflows u32"))?;
+                            let node_params = BatchMemOpNodeParams {
+                                ctx: graph_context,
+                                count,
+                                param_array: params_vec.as_mut_ptr(),
+                                flags: *flags,
+                            };
+                            driver.check(
+                                "cuGraphAddBatchMemOpNode",
+                                (driver.graph_batch_mem_op)(
+                                    &mut result,
+                                    handle,
+                                    null(),
+                                    0,
+                                    &node_params,
+                                ),
+                            )?;
+                        }
                         Node::Copy {
                             source,
                             destination,
@@ -2535,8 +2653,8 @@ impl NativeResources {
         self.peer_copy_graphs.iter().any(|&has_peer| has_peer)
     }
 
-    /// True when at least one graph touches `Memory::Peer` via copy, memset, kernel arguments,
-    /// indirect pointer tables, or module globals.
+    /// True when at least one graph touches `Memory::Peer` via copy, memset, batch memory
+    /// operation, kernel arguments, indirect pointer tables, or module globals.
     pub(super) fn has_any_peer_access_graphs(&self) -> bool {
         self.peer_access_graphs.iter().any(|&has_peer| has_peer)
     }
@@ -4485,6 +4603,78 @@ mod peer_usage_tests {
             ),
             (false, false)
         );
+
+        // 8. BatchMemOp: peer allocation and peer-pointer-table targets set has_peer_access only;
+        // local-only and barrier-only BatchMemOp nodes set neither flag.
+        for (batch_node, expected) in [
+            (
+                Node::BatchMemOp {
+                    ops: vec![
+                        BatchMemOpKind::Wait32 {
+                            address: Reference {
+                                allocation: "peer_slab".into(),
+                                offset: 0,
+                            },
+                            value: 1,
+                            flags: 1,
+                        },
+                        BatchMemOpKind::Barrier { flags: 0 },
+                    ],
+                    flags: 0,
+                },
+                (false, true),
+            ),
+            (
+                Node::BatchMemOp {
+                    ops: vec![BatchMemOpKind::Write64 {
+                        address: Reference {
+                            allocation: "rank_data".into(),
+                            offset: 0,
+                        },
+                        value: 1,
+                        flags: 0,
+                    }],
+                    flags: 0,
+                },
+                (false, true),
+            ),
+            (
+                Node::BatchMemOp {
+                    ops: vec![BatchMemOpKind::Write32 {
+                        address: Reference {
+                            allocation: "local_buf".into(),
+                            offset: 0,
+                        },
+                        value: 1,
+                        flags: 0,
+                    }],
+                    flags: 0,
+                },
+                (false, false),
+            ),
+            (
+                Node::BatchMemOp {
+                    ops: vec![
+                        BatchMemOpKind::FlushRemoteWrites { flags: 0 },
+                        BatchMemOpKind::Barrier { flags: 0 },
+                    ],
+                    flags: 0,
+                },
+                (false, false),
+            ),
+        ] {
+            assert_eq!(
+                node_peer_usage(
+                    &batch_node,
+                    &function_modules,
+                    &allocations,
+                    &peer_refs,
+                    &peer_ref_intervals,
+                    &peer_modules,
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

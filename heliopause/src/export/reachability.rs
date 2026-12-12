@@ -448,6 +448,25 @@ impl Reachability {
                         .allocation,
                 )?,
                 Operation::Empty(_) | Operation::EventWait(_) => {}
+                Operation::BatchMemOp(batch) => {
+                    helios_core::runtime_core::validate_batch_mem_op_header(
+                        batch.ops.len(),
+                        batch.flags,
+                    )
+                    .map_err(|error| invalid(error.to_string()))?;
+                    for op in &batch.ops {
+                        let validated = helios_core::runtime_core::validate_batch_mem_op_entry(
+                            op.operation,
+                            op.address.as_ref(),
+                            op.value,
+                            op.flags,
+                        )
+                        .map_err(|error| invalid(error.to_string()))?;
+                        if let Some(target) = validated.address() {
+                            self.reference(&target.allocation)?;
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1529,5 +1548,162 @@ mod tests {
         broken.graphs[1].output_bindings[0].buffer_name = "missing_buffer".into();
         let mut bad_reach = Reachability::new(&[rgb_alloc, audio_alloc], &numeric, &[], &[]).unwrap();
         assert!(bad_reach.execution(&broken).is_err());
+    }
+
+    #[test]
+    fn batch_mem_op_retains_value_targets_and_rejects_malformed_entries() {
+        let flag32 = allocation("flag32", 0x1000_0000);
+        let flag64 = allocation("flag64", 0x2000_0000);
+        let unused = allocation("unused", 0x3000_0000);
+        let allocs = vec![flag32, flag64, unused];
+
+        let valid_node = wire::Node {
+            operation: Some(wire::node::Operation::BatchMemOp(wire::BatchMemOp {
+                ops: vec![
+                    wire::BatchMemOpEntry {
+                        operation: 1,
+                        address: Some(wire::Reference {
+                            allocation: "flag32".into(),
+                            offset: 0,
+                        }),
+                        value: 7,
+                        flags: 1 | (1 << 30),
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: 2,
+                        address: Some(wire::Reference {
+                            allocation: "flag32".into(),
+                            offset: 4,
+                        }),
+                        value: u64::from(u32::MAX),
+                        flags: 1,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: 3,
+                        address: None,
+                        value: 0,
+                        flags: 0,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: 4,
+                        address: Some(wire::Reference {
+                            allocation: "flag64".into(),
+                            offset: 8,
+                        }),
+                        value: 0x1_0000_0000,
+                        flags: 0,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: 5,
+                        address: Some(wire::Reference {
+                            allocation: "flag64".into(),
+                            offset: 16,
+                        }),
+                        value: 0xDEAD_BEEF_CAFE_BABE,
+                        flags: 0,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: 6,
+                        address: None,
+                        value: 0,
+                        flags: 1,
+                    },
+                ],
+                flags: 0,
+            })),
+        };
+        let mut reach = Reachability::new(&allocs, &[], &[], &[]).unwrap();
+        reach.graph("g", &[valid_node], &[]).unwrap();
+        assert!(reach.reached.contains("flag32"));
+        assert!(reach.reached.contains("flag64"));
+        assert!(!reach.reached.contains("unused"));
+
+        let bad_cases = [
+            // Empty ops list
+            wire::BatchMemOp { ops: vec![], flags: 0 },
+            // Nonzero node flags
+            wire::BatchMemOp {
+                ops: vec![wire::BatchMemOpEntry {
+                    operation: 6,
+                    address: None,
+                    value: 0,
+                    flags: 0,
+                }],
+                flags: 1,
+            },
+            // Missing address on value op
+            wire::BatchMemOp {
+                ops: vec![wire::BatchMemOpEntry {
+                    operation: 2,
+                    address: None,
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            },
+            // 32-bit value overflow
+            wire::BatchMemOp {
+                ops: vec![wire::BatchMemOpEntry {
+                    operation: 1,
+                    address: Some(wire::Reference {
+                        allocation: "flag32".into(),
+                        offset: 0,
+                    }),
+                    value: u64::from(u32::MAX) + 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            },
+            // Address on barrier op
+            wire::BatchMemOp {
+                ops: vec![wire::BatchMemOpEntry {
+                    operation: 6,
+                    address: Some(wire::Reference {
+                        allocation: "flag32".into(),
+                        offset: 0,
+                    }),
+                    value: 0,
+                    flags: 0,
+                }],
+                flags: 0,
+            },
+            // Value on flush op
+            wire::BatchMemOp {
+                ops: vec![wire::BatchMemOpEntry {
+                    operation: 3,
+                    address: None,
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            },
+            // Invalid per-op flags
+            wire::BatchMemOp {
+                ops: vec![wire::BatchMemOpEntry {
+                    operation: 6,
+                    address: None,
+                    value: 0,
+                    flags: 2,
+                }],
+                flags: 0,
+            },
+            // Unknown opcode
+            wire::BatchMemOp {
+                ops: vec![wire::BatchMemOpEntry {
+                    operation: 8,
+                    address: None,
+                    value: 0,
+                    flags: 0,
+                }],
+                flags: 0,
+            },
+        ];
+        for batch in bad_cases {
+            let mut reach = Reachability::new(&allocs, &[], &[], &[]).unwrap();
+            let node = wire::Node {
+                operation: Some(wire::node::Operation::BatchMemOp(batch)),
+            };
+            assert!(reach.graph("g", &[node], &[]).is_err());
+        }
     }
 }

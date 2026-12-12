@@ -516,7 +516,8 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   on an offload event. When a loaded model contains CUDA graphs with in-graph
   peer-to-peer Copy Engine nodes (`Node::Copy` with `Memory::Peer`), or runs on
   a single-host PCIe multi-rank topology (lacking all-pairs NVLink) whose
-  kernels, memsets, globals, or pointer tables access `Memory::Peer`, a
+  kernels, memsets, batch memory operations, globals, or pointer tables access
+  `Memory::Peer`, a
   per-model `CopyEngineGate` serializes offload Copy Engine batches against
   gated peer-access graphs (120 s drain bound); models without gated graphs stay
   ungated. `CopyEngineGate` separates latency-critical inbound H2D restores

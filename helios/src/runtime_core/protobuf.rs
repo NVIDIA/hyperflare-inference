@@ -322,6 +322,18 @@ pub(super) fn node(value: wire::Node) -> Result<Node> {
         },
         Operation::Empty(_) => Node::Empty,
         Operation::EventWait(value) => Node::EventWait { event: value.event },
+        Operation::BatchMemOp(value) => Node::BatchMemOp {
+            ops: convert(value.ops, |entry| {
+                let address = entry.address.map(reference).transpose()?;
+                super::format::validate_batch_mem_op_entry(
+                    entry.operation,
+                    address,
+                    entry.value,
+                    entry.flags,
+                )
+            })?,
+            flags: value.flags,
+        },
     })
 }
 
