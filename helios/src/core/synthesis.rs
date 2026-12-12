@@ -458,7 +458,8 @@ fn index_donor_entry(
     let Ok(envelope) = protection::envelope(&metadata.envelope) else {
         return false;
     };
-    let Ok(core) = wire::CoreBody::decode(envelope.core_body.as_slice()) else {
+    let bodies = metadata.body_store();
+    let Ok(core) = protection::decode_core_body(&envelope, Some(bodies.as_ref())) else {
         return false;
     };
     if require_identity_match
@@ -466,7 +467,6 @@ fn index_donor_entry(
     {
         return false;
     }
-    let bodies = metadata.body_store();
     let mut added_any = false;
     let mut deployment_lengths: HashMap<PayloadId, u64> = HashMap::new();
     for desc in &core.payloads {

@@ -534,8 +534,8 @@ impl Verified {
         let wanted = |index: usize| selected.is_none_or(|values| values.contains(&index));
         let metadata = Metadata::open(source)?;
         let envelope = protection::envelope(&metadata.envelope)?;
-        let core = wire::CoreBody::decode(envelope.core_body.as_slice())
-            .map_err(|e| invalid(format!("invalid core body: {e}")))?;
+        let body_store = metadata.body_store();
+        let core = protection::decode_core_body(&envelope, Some(body_store.as_ref()))?;
         let mut catalog = schema::validate_core(&core)?;
 
         if let Some(values) = selected {
@@ -545,7 +545,6 @@ impl Verified {
                 }
             }
         }
-        let body_store = metadata.body_store();
         let mut scope = Catalog::new();
         scope.insert_all(&core.payloads)?;
         let mut deployments: BTreeMap<u32, wire::DeploymentBody> = BTreeMap::new();
@@ -2217,8 +2216,7 @@ fn inject_dependency_descriptors_with_limit(
     let metadata = Metadata::open(staging)?;
     let envelope = protection::envelope(&metadata.envelope)?;
     let body_store = metadata.body_store();
-    let mut core = wire::CoreBody::decode(envelope.core_body.as_slice())
-        .map_err(|e| invalid(format!("invalid core body: {e}")))?;
+    let mut core = protection::decode_core_body(&envelope, Some(body_store.as_ref()))?;
     let mut catalog = schema::validate_core(&core)?;
     // Source descriptors may live in any deployment or rank body. Decode and
     // index every body once (resolving externalized bodies via `body_store`) so
@@ -11216,7 +11214,7 @@ mod tests {
             None,
             false,
         );
-        // First rewrite with a 1-byte inline limit to externalize both deployment
+        // First rewrite with a 1-byte inline limit to externalize shared, deployment,
         // and rank bodies into `flare.body.<sha256>` tensors, then run a second
         // pass whose input envelope already has empty inline bodies.
         let metadata = Metadata::open(&source).unwrap();
@@ -11228,6 +11226,8 @@ mod tests {
             .unwrap();
         let spilled = Metadata::open(&source).unwrap();
         let spilled_env = protect::envelope(&spilled.envelope).unwrap();
+        assert!(spilled_env.core_body.is_empty());
+        assert!(spilled_env.external_core_body.is_some());
         assert!(spilled_env.deployments[0].body.is_empty());
         assert!(spilled_env.deployments[0].external_body.is_some());
         assert!(spilled_env.ranks[0].body.is_empty());

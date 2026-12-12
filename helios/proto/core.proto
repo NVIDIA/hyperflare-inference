@@ -449,9 +449,10 @@ message ProtectedCore {
   bytes core_signature = 5;
   repeated SignedDeployment deployments = 6;
   repeated SignedRank ranks = 7;
+  ExternalBody external_core_body = 8;
 }
 
-// A single zstd frame storing one serialized DeploymentBody or RankBody outside
+// A single zstd frame storing one serialized CoreBody, DeploymentBody, or RankBody outside
 // `flare.manifest`. Stored as a U8 tensor in the primary container named
 // `flare.body.<lowercase hex of sha256>`. The digest authenticates the
 // compressed frame bytes before decompression; the parent commitment and
