@@ -21,7 +21,7 @@ use super::{
     NativeResources,
     cache_memory::{ChunkTier, SharedCachePlan},
     driver::{
-        AllocationProperties, CU_STREAM_NON_BLOCKING, CUDA_ERROR_NOT_READY, Driver, Handle,
+        Access, AllocationProperties, CU_STREAM_NON_BLOCKING, CUDA_ERROR_NOT_READY, Driver, Handle,
         Location, TensorMap,
     },
     format::{Memory, RelocationKind, invalid},
@@ -35,7 +35,11 @@ use crate::{
     async_transfer::{
         AsyncTransferRuntime, validate_channel_health, validate_channel_health_paused,
     },
-    execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome},
+    execution::{
+        ProgressivePromotionStatus, PromotionStepOutcome, SleepController, SleepLevel,
+        SleepOutcome, SleepStatus, WakeMode, WakeOutcome, validate_host_vmm_sleep_request,
+        validate_progressive_chunk_bytes,
+    },
 };
 
 /// Aggregate maximum time wake-time startup tuning graphs on one rank may run (covers large NVMe
@@ -44,6 +48,245 @@ const WAKE_TUNING_TIMEOUT: Duration = Duration::from_secs(540);
 /// Bounded drain grace period after a failed or timed-out wake tuning graph before leaking handles.
 const WAKE_TUNING_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WAKE_TUNING_POLL_INTERVAL: Duration = Duration::from_micros(50);
+
+/// Current physical backing residency of one progressive VMM chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkResidency {
+    HostVmm,
+    Device,
+}
+
+/// Planned granule-aligned chunk slice of a preserved `FixedVmmAllocation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProgressiveChunkSpec {
+    allocation_name: String,
+    address: u64,
+    nbytes: usize,
+}
+
+/// One granule-aligned chunk backed by a retained host CUDA VMM physical allocation handle.
+#[derive(Clone, Debug)]
+struct HostVmmBackupChunk {
+    allocation_name: String,
+    address: u64,
+    nbytes: usize,
+    host_handle: u64,
+    /// True during pre-unmap sleep staging when `host_handle` is still owned by
+    /// `RankVmmState::progressive_chunks` until `unmap_vmm` commits.
+    reused_from_progressive: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TrackedProgressiveChunk {
+    allocation_name: String,
+    address: u64,
+    nbytes: usize,
+    host_handle: Option<u64>,
+    residency: ChunkResidency,
+}
+
+/// Per-rank state machine tracking progressive Host-VMM -> Device-VMM chunk promotion.
+#[derive(Default, Debug)]
+struct ProgressiveChunkTracker {
+    chunks: Vec<TrackedProgressiveChunk>,
+}
+
+impl ProgressiveChunkTracker {
+    fn from_host_chunks(chunks: Vec<HostVmmBackupChunk>) -> Self {
+        Self {
+            chunks: chunks
+                .into_iter()
+                .map(|c| TrackedProgressiveChunk {
+                    allocation_name: c.allocation_name,
+                    address: c.address,
+                    nbytes: c.nbytes,
+                    host_handle: Some(c.host_handle),
+                    residency: ChunkResidency::HostVmm,
+                })
+                .collect(),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.chunks
+            .iter()
+            .any(|c| c.residency == ChunkResidency::HostVmm)
+    }
+
+    fn status(&self) -> ProgressivePromotionStatus {
+        let mut device_chunks = 0usize;
+        let mut host_chunks = 0usize;
+        let mut device_bytes = 0u64;
+        let mut host_bytes = 0u64;
+        for chunk in &self.chunks {
+            match chunk.residency {
+                ChunkResidency::Device => {
+                    device_chunks += 1;
+                    device_bytes = device_bytes.saturating_add(chunk.nbytes as u64);
+                }
+                ChunkResidency::HostVmm => {
+                    host_chunks += 1;
+                    host_bytes = host_bytes.saturating_add(chunk.nbytes as u64);
+                }
+            }
+        }
+        ProgressivePromotionStatus {
+            active: host_chunks > 0,
+            total_chunks: self.chunks.len(),
+            device_chunks,
+            host_chunks,
+            total_bytes: device_bytes.saturating_add(host_bytes),
+            device_bytes,
+            host_bytes,
+        }
+    }
+
+    fn host_bytes(&self) -> u64 {
+        self.chunks
+            .iter()
+            .filter(|c| c.residency == ChunkResidency::HostVmm)
+            .fold(0u64, |acc, c| acc.saturating_add(c.nbytes as u64))
+    }
+
+    /// Select the next pending `HostVmm` chunk indices fitting within `budget_bytes`.
+    /// When `budget_bytes > 0` and at least one `HostVmm` chunk remains, always selects at least
+    /// one chunk so callers using a small budget never livelock.
+    fn select_next_batch(&self, budget_bytes: usize) -> Vec<usize> {
+        if budget_bytes == 0 {
+            return Vec::new();
+        }
+        let mut selected = Vec::new();
+        let mut acc = 0usize;
+        for (idx, chunk) in self.chunks.iter().enumerate() {
+            if chunk.residency != ChunkResidency::HostVmm {
+                continue;
+            }
+            if !selected.is_empty() && acc.saturating_add(chunk.nbytes) > budget_bytes {
+                continue;
+            }
+            selected.push(idx);
+            acc = acc.saturating_add(chunk.nbytes);
+            if acc >= budget_bytes {
+                break;
+            }
+        }
+        selected
+    }
+
+    fn mark_promoted(&mut self, index: usize) -> Option<u64> {
+        let chunk = self.chunks.get_mut(index)?;
+        chunk.residency = ChunkResidency::Device;
+        chunk.host_handle.take()
+    }
+
+    fn take_all_host_handles(&mut self) -> Vec<u64> {
+        let mut handles = Vec::new();
+        for chunk in &mut self.chunks {
+            if let Some(handle) = chunk.host_handle.take() {
+                handles.push(handle);
+            }
+        }
+        self.chunks.clear();
+        handles
+    }
+}
+
+struct StagedWake {
+    names: Vec<String>,
+    mappings: Vec<(usize, u64, usize)>,
+    created_host_vmm: Vec<HostVmmBackupChunk>,
+    used_existing_host_vmm: bool,
+}
+
+impl StagedWake {
+    fn empty() -> Self {
+        Self {
+            names: Vec::new(),
+            mappings: Vec::new(),
+            created_host_vmm: Vec::new(),
+            used_existing_host_vmm: false,
+        }
+    }
+
+    fn push_mapping(&mut self, name: &str, address: u64, nbytes: usize) {
+        let idx = if self.names.last().map(String::as_str) == Some(name) {
+            self.names.len() - 1
+        } else if let Some(pos) = self.names.iter().position(|n| n == name) {
+            pos
+        } else {
+            let pos = self.names.len();
+            self.names.push(name.to_owned());
+            pos
+        };
+        self.mappings.push((idx, address, nbytes));
+    }
+}
+
+struct RankPromotionOutcome {
+    promoted_chunks: usize,
+    promoted_bytes: u64,
+    remaining_chunks: usize,
+    remaining_bytes: u64,
+}
+
+/// Scoped owner for a newly created CUDA VMM physical allocation handle (`cuMemCreate`).
+/// Releases the handle automatically on early return unless explicitly defused on ownership transfer.
+enum StagingWorkError {
+    NotSubmitted(Error),
+    UnconfirmedDrain(Error),
+}
+
+struct PhysicalHandleGuard {
+    driver: Arc<Driver>,
+    handle: Option<u64>,
+}
+
+impl PhysicalHandleGuard {
+    fn new(driver: Arc<Driver>, handle: u64) -> Self {
+        Self {
+            driver,
+            handle: Some(handle),
+        }
+    }
+
+    fn handle(&self) -> u64 {
+        self.handle.expect("PhysicalHandleGuard already defused")
+    }
+
+    fn defuse(mut self) -> u64 {
+        self.handle.take().expect("PhysicalHandleGuard already defused")
+    }
+}
+
+impl Drop for PhysicalHandleGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: Caller created `handle` and never transferred ownership.
+            unsafe {
+                let _ = (self.driver.physical_release)(handle);
+            }
+        }
+    }
+}
+
+/// Reserved rank-private VA window used for staging Host-VMM <-> Device-VMM copies.
+/// Tracks active mapped extent so a failed `cuMemUnmap` can never be mistaken for an empty VA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PromotionStaging {
+    va: u64,
+    reserved_bytes: usize,
+    mapped_bytes: Option<usize>,
+}
+
+impl PromotionStaging {
+    fn is_mapped(&self) -> bool {
+        self.mapped_bytes.is_some()
+    }
+
+    fn can_reuse(&self, needed_bytes: usize) -> bool {
+        self.mapped_bytes.is_none() && self.reserved_bytes >= needed_bytes
+    }
+}
 
 /// Retained startup tuning graph executable and status buffer for post-wake pool re-initialization.
 #[derive(Clone, Debug)]
@@ -91,6 +334,61 @@ pub(super) struct FixedVmmAllocation {
     pub(super) zero_on_level2_wake: bool,
 }
 
+/// Active backing storage kind while a rank is sleeping at level 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level1Backing {
+    HostRam,
+    HostVmm,
+}
+
+fn validate_host_vmm_sleep_preconditions(
+    any_multi_host: bool,
+    all_sleeping_requested_level: bool,
+    any_mismatched_l1_backing: bool,
+    level: SleepLevel,
+    host_vmm_requested: bool,
+) -> Result<()> {
+    if host_vmm_requested && any_multi_host {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "Host-VMM progressive sleep is unsupported on multi-host distributed clusters",
+        ));
+    }
+    if all_sleeping_requested_level && level == SleepLevel::Level1 && any_mismatched_l1_backing {
+        return Err(Error::admission(
+            AdmissionError::Conflict,
+            "server is already sleeping at level 1 with a different backing; wake before changing level-1 backing",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_progressive_wake_preconditions(
+    any_multi_host: bool,
+    all_sleeping_level1: bool,
+    all_host_vmm_supported: bool,
+) -> Result<()> {
+    if any_multi_host {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "progressive Host-VMM wake is unsupported on multi-host distributed clusters",
+        ));
+    }
+    if !all_sleeping_level1 {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "mode=progressive wake is only supported when sleeping at level 1",
+        ));
+    }
+    if !all_host_vmm_supported {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "mode=progressive wake requires CUDA Host-VMM support on all ranks",
+        ));
+    }
+    Ok(())
+}
+
 /// Per-rank CUDA VMM backing state shared between `NativeResources` teardown and `SleepController`.
 pub(super) struct RankVmmState {
     driver: Arc<Driver>,
@@ -112,13 +410,25 @@ pub(super) struct RankVmmState {
     /// Authoritative set of currently mapped VMM `(address, nbytes)` ranges per allocation name.
     active_mappings: HashMap<String, Vec<(u64, usize)>>,
     sleeping_level: Option<SleepLevel>,
+    sleeping_level1_backing: Option<Level1Backing>,
     poisoned: bool,
     undrained_wake_work: bool,
     reclaimed_bytes: u64,
     kept_mapped_bytes: u64,
     host_backup_bytes: u64,
     host_backups: Vec<(u64, Vec<u8>)>,
+    host_vmm_backups: Vec<HostVmmBackupChunk>,
+    host_vmm_location: Option<Location>,
+    host_vmm_alignment: usize,
+    progressive_chunks: ProgressiveChunkTracker,
+    promotion_staging: Option<PromotionStaging>,
     tuning_backups: Vec<(u64, Vec<u8>)>,
+}
+
+impl Drop for RankVmmState {
+    fn drop(&mut self) {
+        self.release_host_vmm_resources();
+    }
 }
 
 // SAFETY: Every CUDA operation binds `self.context` or `self.execution_context`, and all state
@@ -190,12 +500,18 @@ impl RankVmmState {
             reload_plan,
             active_mappings,
             sleeping_level: None,
+            sleeping_level1_backing: None,
             poisoned: false,
             undrained_wake_work: false,
             reclaimed_bytes: 0,
             kept_mapped_bytes: 0,
             host_backup_bytes: 0,
             host_backups: Vec::new(),
+            host_vmm_backups: Vec::new(),
+            host_vmm_location: None,
+            host_vmm_alignment: 0,
+            progressive_chunks: ProgressiveChunkTracker::default(),
+            promotion_staging: None,
             tuning_backups: Vec::new(),
         }
     }
@@ -211,11 +527,396 @@ impl RankVmmState {
         self.wake_tuning_graphs.clear();
         self.host_backups.clear();
         self.tuning_backups.clear();
+        self.release_host_vmm_resources();
         let mut remaining = Vec::new();
         for (_, mappings) in self.active_mappings.drain() {
             remaining.extend(mappings);
         }
         remaining
+    }
+
+    fn device_vmm_properties(&self) -> AllocationProperties {
+        AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location {
+                kind: 1,
+                device: self.device,
+            },
+            windows: null_mut(),
+            flags: [0; 8],
+        }
+    }
+
+    fn probe_host_vmm_support(&mut self) -> Result<Option<(Location, usize)>> {
+        if let Some(location) = self.host_vmm_location
+            && self.host_vmm_alignment > 0
+        {
+            return Ok(Some((location, self.host_vmm_alignment)));
+        }
+        if self.integrated {
+            return Ok(None);
+        }
+        // SAFETY: `self.context` and `self.device` stay valid for `NativeResources` lifetime.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            let dev_props = self.device_vmm_properties();
+            let mut dev_gran = 0usize;
+            self.driver.check(
+                "cuMemGetAllocationGranularity(device)",
+                (self.driver.granularity)(&mut dev_gran, &dev_props, 0),
+            )?;
+            let Some((host_props, host_gran)) =
+                super::host::host_vmm_properties(&self.driver, self.device)?
+            else {
+                return Ok(None);
+            };
+            let alignment = checked_lcm(dev_gran, host_gran).ok_or_else(|| {
+                invalid(format!(
+                    "invalid VMM alignment lcm(dev={dev_gran:#x}, host={host_gran:#x})"
+                ))
+            })?;
+            self.host_vmm_location = Some(host_props.location);
+            self.host_vmm_alignment = alignment;
+            Ok(Some((host_props.location, alignment)))
+        }
+    }
+
+    fn ensure_promotion_staging(&mut self, min_bytes: usize) -> Result<u64> {
+        let alignment = self.host_vmm_alignment;
+        if alignment == 0 {
+            return Err(invalid("promotion staging requires probed host VMM alignment"));
+        }
+        if let Some(staging) = self.promotion_staging
+            && staging.is_mapped()
+        {
+            self.poisoned = true;
+            return Err(invalid(
+                "promotion staging VA is still mapped after a prior unmap failure",
+            ));
+        }
+        let needed = round_up_alignment(min_bytes.max(alignment), alignment)
+            .ok_or_else(|| invalid("promotion staging size overflow"))?;
+        if let Some(staging) = self.promotion_staging
+            && staging.can_reuse(needed)
+        {
+            return Ok(staging.va);
+        }
+        if self.promotion_staging.is_some() {
+            self.free_promotion_staging()?;
+        }
+        let mut va = 0u64;
+        // SAFETY: `self.context` is valid; staging VA is tracked by `self.promotion_staging`.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            self.driver.check(
+                "cuMemAddressReserve(promotion_staging)",
+                (self.driver.reserve)(&mut va, needed, alignment, 0, 0),
+            )?;
+        }
+        self.promotion_staging = Some(PromotionStaging {
+            va,
+            reserved_bytes: needed,
+            mapped_bytes: None,
+        });
+        Ok(va)
+    }
+
+    fn free_promotion_staging(&mut self) -> Result<()> {
+        let Some(staging) = self.promotion_staging else {
+            return Ok(());
+        };
+        if staging.is_mapped() {
+            self.poisoned = true;
+            return Err(invalid(
+                "cannot free promotion staging VA while a mapping is still active",
+            ));
+        }
+        if self.context.is_null() {
+            self.promotion_staging = None;
+            return Ok(());
+        }
+        // SAFETY: `staging.mapped_bytes` is `None`; VA is unmapped.
+        let free_res = unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            self.driver.check(
+                "cuMemAddressFree(promotion_staging)",
+                (self.driver.release_address)(staging.va, staging.reserved_bytes),
+            )
+        };
+        if free_res.is_ok() {
+            self.promotion_staging = None;
+        }
+        free_res
+    }
+
+    fn release_host_vmm_resources(&mut self) {
+        let mut owned_handles: Vec<u64> = self
+            .host_vmm_backups
+            .drain(..)
+            .filter(|chunk| !chunk.reused_from_progressive)
+            .map(|chunk| chunk.host_handle)
+            .collect();
+        owned_handles.extend(self.progressive_chunks.take_all_host_handles());
+        let staging = self.promotion_staging.take();
+        if self.undrained_wake_work
+            || (owned_handles.is_empty() && staging.is_none())
+            || self.context.is_null()
+        {
+            // When unconfirmed GPU work may still be accessing staging/Host-VMM allocations,
+            // retain handles and staging VA until process exit rather than freeing live DMA targets.
+            return;
+        }
+        // SAFETY: Releasing retained physical handles while VAs remain mapped is legal in CUDA
+        // VMM (mappings keep an internal reference until unmapped during teardown). Fail closed
+        // without releasing if the dropping thread's context cannot be saved or `self.context`
+        // cannot be bound.
+        unsafe {
+            let mut previous = null_mut();
+            if (self.driver.context_get)(&mut previous) != 0 {
+                return;
+            }
+            if (self.driver.context_set)(self.context) != 0 {
+                return;
+            }
+            for handle in owned_handles {
+                let _ = (self.driver.physical_release)(handle);
+            }
+            if let Some(staging) = staging {
+                let unmap_ok = match staging.mapped_bytes {
+                    Some(mapped_len) => (self.driver.unmap)(staging.va, mapped_len) == 0,
+                    None => true,
+                };
+                if unmap_ok {
+                    let _ = (self.driver.release_address)(staging.va, staging.reserved_bytes);
+                }
+            }
+            if previous != self.context {
+                let _ = (self.driver.context_set)(previous);
+            }
+        }
+    }
+
+    fn release_physical_handles(&self, handles: impl IntoIterator<Item = u64>) {
+        let handles: Vec<u64> = handles.into_iter().collect();
+        if handles.is_empty() || self.context.is_null() {
+            return;
+        }
+        // SAFETY: `self.context` is a live CUDA context for this rank; bind it only when the
+        // caller context can be saved and restored cleanly.
+        unsafe {
+            let mut previous = null_mut();
+            if (self.driver.context_get)(&mut previous) != 0 {
+                return;
+            }
+            if (self.driver.context_set)(self.context) != 0 {
+                return;
+            }
+            for handle in handles {
+                let _ = (self.driver.physical_release)(handle);
+            }
+            if previous != self.context {
+                let _ = (self.driver.context_set)(previous);
+            }
+        }
+    }
+
+    fn release_created_host_vmm_handles(&self, chunks: &mut Vec<HostVmmBackupChunk>) {
+        self.release_physical_handles(chunks.drain(..).map(|c| c.host_handle));
+    }
+
+    /// Preflight free VRAM for the first pending chunk before pausing background workers so
+    /// persistent VRAM shortfalls avoid tearing down and respawning worker threads.
+    fn preflight_promotion_vram_for_budget(&self, budget_bytes: usize) -> Result<()> {
+        if self.context.is_null() || budget_bytes == 0 {
+            return Ok(());
+        }
+        let batch = self.progressive_chunks.select_next_batch(budget_bytes);
+        let Some(&first_idx) = batch.first() else {
+            return Ok(());
+        };
+        let required_bytes = self.progressive_chunks.chunks[first_idx].nbytes;
+        if required_bytes == 0 {
+            return Ok(());
+        }
+        let mut free_bytes = 0usize;
+        let mut total_bytes = 0usize;
+        // SAFETY: `self.context` is a live CUDA context for this rank; save/restore previous.
+        let query_ok = unsafe {
+            let mut previous = null_mut();
+            let saved = (self.driver.context_get)(&mut previous) == 0;
+            if (self.driver.context_set)(self.context) != 0 {
+                return Ok(());
+            }
+            let rc = (self.driver.memory_info)(&mut free_bytes, &mut total_bytes);
+            if saved && previous != self.context {
+                let _ = (self.driver.context_set)(previous);
+            }
+            rc == 0
+        };
+        if query_ok {
+            check_promotion_vram_headroom(free_bytes, required_bytes, self.rank)?;
+        }
+        Ok(())
+    }
+
+    fn grant_local_access(&self, address: u64, nbytes: usize) -> Result<()> {
+        let access = Access {
+            location: Location {
+                kind: 1,
+                device: self.device,
+            },
+            flags: 3,
+        };
+        // SAFETY: `address..address+nbytes` is currently mapped in `self.context`.
+        unsafe {
+            self.driver.check(
+                "cuMemSetAccess(promotion_staging)",
+                (self.driver.access)(address, nbytes, &access, 1),
+            )
+        }
+    }
+
+    /// Map `handle` onto the rank-private staging VA for `nbytes`, grant local access, run `op`,
+    /// and unmap ONLY when no unconfirmed GPU copy remains in flight. If async GPU work was
+    /// submitted and `cuCtxSynchronize` failed (`StagingWorkError::UnconfirmedDrain`), retains
+    /// `mapped_bytes`, marks both `poisoned` and `undrained_wake_work`, and fails closed so neither
+    /// the staging VA nor the underlying physical handle is unmapped or freed while DMA may run.
+    fn with_staging_mapped(
+        &mut self,
+        label: &str,
+        handle: u64,
+        nbytes: usize,
+        op: impl FnOnce(&Driver, u64) -> std::result::Result<(), StagingWorkError>,
+    ) -> Result<()> {
+        let staging_va = self.ensure_promotion_staging(nbytes)?;
+        // SAFETY: `staging_va` is private to this rank and tracked in `self.promotion_staging`.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            self.driver.check(
+                &format!("cuMemMap({label})"),
+                (self.driver.map)(staging_va, nbytes, 0, handle, 0),
+            )?;
+        }
+        if let Some(staging) = self.promotion_staging.as_mut() {
+            staging.mapped_bytes = Some(nbytes);
+        }
+        let op_res = match self.grant_local_access(staging_va, nbytes) {
+            Ok(()) => op(&self.driver, staging_va),
+            Err(err) => Err(StagingWorkError::NotSubmitted(err)),
+        };
+        if let Err(StagingWorkError::UnconfirmedDrain(drain_err)) = op_res {
+            self.poisoned = true;
+            self.undrained_wake_work = true;
+            return Err(invalid(format!(
+                "{label} failed to confirm GPU copy drain (retaining staging mapping): {drain_err}"
+            )));
+        }
+        let op_res = match op_res {
+            Ok(()) => Ok(()),
+            Err(StagingWorkError::NotSubmitted(err)) => Err(err),
+            Err(StagingWorkError::UnconfirmedDrain(_)) => unreachable!(),
+        };
+        let unmap_res = unsafe {
+            self.driver.check(
+                &format!("cuMemUnmap({label})"),
+                (self.driver.unmap)(staging_va, nbytes),
+            )
+        };
+        match unmap_res {
+            Ok(()) => {
+                if let Some(staging) = self.promotion_staging.as_mut() {
+                    staging.mapped_bytes = None;
+                }
+                op_res
+            }
+            Err(unmap_err) => {
+                // Keep `mapped_bytes = Some(nbytes)` and poison the rank even if `op_res` also
+                // failed so cleanup errors are never masked and occupied staging is never reused.
+                self.poisoned = true;
+                match op_res {
+                    Ok(()) => Err(unmap_err),
+                    Err(op_err) => Err(invalid(format!(
+                        "{label} failed ({op_err}) and staging unmap failed: {unmap_err}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn copy_via_staging_from_device_to_handle(
+        &mut self,
+        src_device_va: u64,
+        dst_handle: u64,
+        nbytes: usize,
+    ) -> Result<()> {
+        self.with_staging_mapped("staging_backup", dst_handle, nbytes, |driver, staging_va| {
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyDtoD_v2(staging_backup)",
+                        (driver.copy_dto_d)(staging_va, src_device_va, nbytes),
+                    )
+                    .map_err(StagingWorkError::NotSubmitted)?;
+                driver
+                    .check("cuCtxSynchronize(staging_backup)", (driver.context_sync)())
+                    .map_err(StagingWorkError::UnconfirmedDrain)
+            }
+        })
+    }
+
+    fn copy_via_staging_from_handle_to_device(
+        &mut self,
+        dst_device_va: u64,
+        src_handle: u64,
+        nbytes: usize,
+    ) -> Result<()> {
+        self.with_staging_mapped("staging_restore", src_handle, nbytes, |driver, staging_va| {
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyDtoD_v2(staging_restore)",
+                        (driver.copy_dto_d)(dst_device_va, staging_va, nbytes),
+                    )
+                    .map_err(StagingWorkError::NotSubmitted)?;
+                driver
+                    .check("cuCtxSynchronize(staging_restore)", (driver.context_sync)())
+                    .map_err(StagingWorkError::UnconfirmedDrain)
+            }
+        })
+    }
+
+    fn download_from_handle_via_staging(
+        &mut self,
+        src_handle: u64,
+        chunk_nbytes: usize,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        self.with_staging_mapped(
+            "staging_download",
+            src_handle,
+            chunk_nbytes,
+            |driver, staging_va| unsafe {
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(staging_download)",
+                        (driver.download)(
+                            dst.as_mut_ptr().cast(),
+                            staging_va + offset as u64,
+                            dst.len(),
+                        ),
+                    )
+                    .map_err(StagingWorkError::NotSubmitted)?;
+                driver
+                    .check("cuCtxSynchronize(staging_download)", (driver.context_sync)())
+                    .map_err(StagingWorkError::UnconfirmedDrain)
+            },
+        )
     }
 
     fn validate_sleepable(&self, level: SleepLevel) -> Result<()> {
@@ -532,61 +1233,348 @@ impl RankVmmState {
         Ok(())
     }
 
+    /// Back up level-1 preserved allocations into granule-aligned host CUDA VMM physical handles
+    /// so a subsequent `WakeMode::ProgressiveHostVmm` wake can map them directly with zero copy.
+    /// Any allocation already mid-promotion reuses its live `HostVmm` chunk handles without copying.
+    fn backup_before_unmap_host_vmm(&mut self, chunk_bytes: usize) -> Result<()> {
+        let Some((host_location, alignment)) = self.probe_host_vmm_support()? else {
+            return Err(invalid(
+                "host-backed CUDA VMM is unavailable on this device for progressive sleep backup",
+            ));
+        };
+        let host_props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: host_location,
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        let mut staged_chunks: Vec<HostVmmBackupChunk> = Vec::new();
+        let mut fallback_backups: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut tuning: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut total_backup_bytes = 0u64;
+
+        let build_res = (|| -> Result<()> {
+            // SAFETY: Context is synchronized and current; every live range is mapped.
+            unsafe {
+                self.driver
+                    .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            }
+            if self.progressive_chunks.is_active() {
+                let chunk_count = self.progressive_chunks.chunks.len();
+                let mut covered_allocs: HashSet<String> = HashSet::new();
+                for idx in 0..chunk_count {
+                    let (address, nbytes, residency, host_handle) = {
+                        let c = &self.progressive_chunks.chunks[idx];
+                        if !covered_allocs.contains(&c.allocation_name) {
+                            covered_allocs.insert(c.allocation_name.clone());
+                        }
+                        (c.address, c.nbytes, c.residency, c.host_handle)
+                    };
+                    match residency {
+                        ChunkResidency::HostVmm => {
+                            let handle = host_handle.ok_or_else(|| {
+                                invalid("progressive HostVmm chunk missing physical handle")
+                            })?;
+                            let name = self.progressive_chunks.chunks[idx].allocation_name.clone();
+                            staged_chunks.push(HostVmmBackupChunk {
+                                allocation_name: name,
+                                address,
+                                nbytes,
+                                host_handle: handle,
+                                reused_from_progressive: true,
+                            });
+                            total_backup_bytes = total_backup_bytes.saturating_add(nbytes as u64);
+                        }
+                        ChunkResidency::Device => {
+                            let mut handle = 0u64;
+                            let create_res = unsafe {
+                                self.driver.check(
+                                    "cuMemCreate(sleep_host_vmm)",
+                                    (self.driver.physical_create)(
+                                        &mut handle,
+                                        nbytes,
+                                        &host_props,
+                                        0,
+                                    ),
+                                )
+                            };
+                            if let Err(err) = create_res {
+                                return Err(map_non_poisoned_oom(
+                                    err,
+                                    self.poisoned,
+                                    "insufficient host VMM memory for level-1 sleep backup",
+                                    self.rank,
+                                ));
+                            }
+                            let handle_guard =
+                                PhysicalHandleGuard::new(Arc::clone(&self.driver), handle);
+                            if let Err(err) =
+                                self.copy_via_staging_from_device_to_handle(address, handle, nbytes)
+                            {
+                                if self.undrained_wake_work {
+                                    let _ = handle_guard.defuse();
+                                } else {
+                                    drop(handle_guard);
+                                }
+                                return Err(map_non_poisoned_oom(
+                                    err,
+                                    self.poisoned,
+                                    "insufficient memory staging level-1 sleep backup",
+                                    self.rank,
+                                ));
+                            }
+                            let handle = handle_guard.defuse();
+                            let name = self.progressive_chunks.chunks[idx].allocation_name.clone();
+                            staged_chunks.push(HostVmmBackupChunk {
+                                allocation_name: name,
+                                address,
+                                nbytes,
+                                host_handle: handle,
+                                reused_from_progressive: false,
+                            });
+                            total_backup_bytes = total_backup_bytes.saturating_add(nbytes as u64);
+                        }
+                    }
+                }
+                for alloc in &self.fixed_allocations {
+                    if alloc.pinned
+                        || !alloc.preserve_in_level1
+                        || alloc.nbytes == 0
+                        || covered_allocs.contains(&alloc.name)
+                    {
+                        continue;
+                    }
+                    let mut bytes = allocate_host_backup(alloc.nbytes)?;
+                    unsafe {
+                        self.driver.check(
+                            "cuMemcpyDtoH_v2(sleep_backup_fallback)",
+                            (self.driver.download)(
+                                bytes.as_mut_ptr().cast(),
+                                alloc.address,
+                                alloc.nbytes,
+                            ),
+                        )?;
+                    }
+                    total_backup_bytes = total_backup_bytes.saturating_add(alloc.nbytes as u64);
+                    fallback_backups.push((alloc.address, bytes));
+                }
+            } else {
+                let (specs, fallback_names) =
+                    plan_progressive_chunks(&self.fixed_allocations, alignment, chunk_bytes)?;
+                let fallback_set: HashSet<&str> =
+                    fallback_names.iter().map(String::as_str).collect();
+                for spec in specs {
+                    let mut handle = 0u64;
+                    let create_res = unsafe {
+                        self.driver.check(
+                            "cuMemCreate(sleep_host_vmm)",
+                            (self.driver.physical_create)(&mut handle, spec.nbytes, &host_props, 0),
+                        )
+                    };
+                    if let Err(err) = create_res {
+                        return Err(map_non_poisoned_oom(
+                            err,
+                            self.poisoned,
+                            "insufficient host VMM memory for level-1 sleep backup",
+                            self.rank,
+                        ));
+                    }
+                    let handle_guard =
+                        PhysicalHandleGuard::new(Arc::clone(&self.driver), handle);
+                    if let Err(err) = self.copy_via_staging_from_device_to_handle(
+                        spec.address,
+                        handle,
+                        spec.nbytes,
+                    ) {
+                        if self.undrained_wake_work {
+                            let _ = handle_guard.defuse();
+                        } else {
+                            drop(handle_guard);
+                        }
+                        return Err(map_non_poisoned_oom(
+                            err,
+                            self.poisoned,
+                            "insufficient memory staging level-1 sleep backup",
+                            self.rank,
+                        ));
+                    }
+                    let handle = handle_guard.defuse();
+                    staged_chunks.push(HostVmmBackupChunk {
+                        allocation_name: spec.allocation_name,
+                        address: spec.address,
+                        nbytes: spec.nbytes,
+                        host_handle: handle,
+                        reused_from_progressive: false,
+                    });
+                    total_backup_bytes = total_backup_bytes.saturating_add(spec.nbytes as u64);
+                }
+                for alloc in &self.fixed_allocations {
+                    if !fallback_set.contains(alloc.name.as_str()) {
+                        continue;
+                    }
+                    let mut bytes = allocate_host_backup(alloc.nbytes)?;
+                    unsafe {
+                        self.driver.check(
+                            "cuMemcpyDtoH_v2(sleep_backup_fallback)",
+                            (self.driver.download)(
+                                bytes.as_mut_ptr().cast(),
+                                alloc.address,
+                                alloc.nbytes,
+                            ),
+                        )?;
+                    }
+                    total_backup_bytes = total_backup_bytes.saturating_add(alloc.nbytes as u64);
+                    fallback_backups.push((alloc.address, bytes));
+                }
+            }
+
+            if let Some(reload) = self.reload_plan.as_ref() {
+                let chunk_index = SortedChunkIndex::from_iter(
+                    staged_chunks.iter().map(|c| (c.address, c.nbytes)),
+                );
+                for &(address, nbytes) in &reload.tuning_output_spans {
+                    if nbytes == 0
+                        || span_covered_by(&fallback_backups, address, nbytes)
+                        || chunk_index.slice_range(address, nbytes).is_some()
+                    {
+                        continue;
+                    }
+                    let mut bytes = allocate_host_backup(nbytes)?;
+                    unsafe {
+                        self.driver.check(
+                            "cuMemcpyDtoH_v2(tuning_backup)",
+                            (self.driver.download)(bytes.as_mut_ptr().cast(), address, nbytes),
+                        )?;
+                    }
+                    tuning.push((address, bytes));
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = build_res {
+            self.release_physical_handles(
+                staged_chunks
+                    .into_iter()
+                    .filter(|chunk| !chunk.reused_from_progressive)
+                    .map(|chunk| chunk.host_handle),
+            );
+            return Err(err);
+        }
+
+        self.host_vmm_backups = staged_chunks;
+        self.host_backups = fallback_backups;
+        self.tuning_backups = tuning;
+        self.host_backup_bytes = total_backup_bytes;
+        Ok(())
+    }
+
     fn discard_pre_unmap_backups(&mut self) {
+        if self.undrained_wake_work {
+            return;
+        }
+        let owned: Vec<u64> = self
+            .host_vmm_backups
+            .drain(..)
+            .filter(|chunk| !chunk.reused_from_progressive)
+            .map(|chunk| chunk.host_handle)
+            .collect();
+        self.release_physical_handles(owned);
         self.host_backups.clear();
         self.tuning_backups.clear();
         self.host_backup_bytes = 0;
     }
 
-    fn unmap_vmm(&mut self, level: SleepLevel) -> Result<SleepOutcome> {
+    fn unmap_vmm(
+        &mut self,
+        level: SleepLevel,
+        level1_backing: Option<Level1Backing>,
+    ) -> Result<SleepOutcome> {
         let mut reclaimed_bytes = 0u64;
         let mut kept_mapped_bytes = 0u64;
         let mut unmapped_any = false;
+        let host_vmm_ranges: HashSet<(u64, usize)> = self
+            .progressive_chunks
+            .chunks
+            .iter()
+            .filter(|c| c.residency == ChunkResidency::HostVmm)
+            .map(|c| (c.address, c.nbytes))
+            .collect();
         // SAFETY: All streams and workers on every rank have synchronized; VAs stay reserved.
-        let unmap_result = unsafe {
-            self.driver
-                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
-            for alloc in &self.fixed_allocations {
-                if alloc.pinned {
-                    kept_mapped_bytes = kept_mapped_bytes.saturating_add(alloc.nbytes as u64);
-                    continue;
-                }
-                if let Some(mappings) = self.active_mappings.get_mut(&alloc.name) {
-                    while let Some((address, nbytes)) = mappings.pop() {
-                        self.driver.check(
-                            "cuMemUnmap(sleep)",
-                            (self.driver.unmap)(address, nbytes),
-                        )?;
-                        unmapped_any = true;
-                        reclaimed_bytes = reclaimed_bytes.saturating_add(nbytes as u64);
+        let unmap_result = (|| -> Result<()> {
+            unsafe {
+                self.driver
+                    .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+                for alloc in &self.fixed_allocations {
+                    if alloc.pinned {
+                        kept_mapped_bytes = kept_mapped_bytes.saturating_add(alloc.nbytes as u64);
+                        continue;
                     }
-                }
-            }
-            if let Some(shared) = self.shared_cache.as_ref() {
-                for name in &shared.allocation_names {
-                    if let Some(mappings) = self.active_mappings.get_mut(name) {
-                        while let Some((address, nbytes)) = mappings.pop() {
+                    if let Some(mappings) = self.active_mappings.get_mut(&alloc.name) {
+                        while let Some(&(address, nbytes)) = mappings.last() {
                             self.driver.check(
-                                "cuMemUnmap(sleep_cache)",
+                                "cuMemUnmap(sleep)",
                                 (self.driver.unmap)(address, nbytes),
                             )?;
+                            mappings.pop();
                             unmapped_any = true;
+                            reclaimed_bytes = reclaimed_bytes.saturating_add(
+                                reclaimed_device_bytes_for_mapping(
+                                    address,
+                                    nbytes,
+                                    &host_vmm_ranges,
+                                ),
+                            );
                         }
                     }
                 }
-                for chunk in &shared.chunks {
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(chunk.bytes);
+                if let Some(shared) = self.shared_cache.as_ref() {
+                    for name in &shared.allocation_names {
+                        if let Some(mappings) = self.active_mappings.get_mut(name) {
+                            while let Some(&(address, nbytes)) = mappings.last() {
+                                self.driver.check(
+                                    "cuMemUnmap(sleep_cache)",
+                                    (self.driver.unmap)(address, nbytes),
+                                )?;
+                                mappings.pop();
+                                unmapped_any = true;
+                            }
+                        }
+                    }
+                    for chunk in &shared.chunks {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(chunk.bytes);
+                    }
                 }
             }
-            Ok::<(), Error>(())
-        };
+            Ok(())
+        })();
         if let Err(err) = unmap_result {
             if unmapped_any {
                 self.poisoned = true;
             }
             return Err(err);
         }
+        if !self.host_vmm_backups.is_empty() {
+            // Reused handles from `progressive_chunks` now belong exclusively to
+            // `host_vmm_backups`; drop the live tracker without releasing those handles.
+            self.progressive_chunks.chunks.clear();
+            for chunk in &mut self.host_vmm_backups {
+                chunk.reused_from_progressive = false;
+            }
+        } else {
+            // Classic sleep (L1 Vec<u8> or L2) while mid-promotion: release retained HostVmm
+            // handles now that all VAs are unmapped, and release staging VA.
+            let old_handles = self.progressive_chunks.take_all_host_handles();
+            self.release_physical_handles(old_handles);
+            let _ = self.free_promotion_staging();
+        }
         self.sleeping_level = Some(level);
+        self.sleeping_level1_backing = if level == SleepLevel::Level1 {
+            level1_backing
+        } else {
+            None
+        };
         self.reclaimed_bytes = reclaimed_bytes;
         self.kept_mapped_bytes = kept_mapped_bytes;
         Ok(SleepOutcome {
@@ -597,22 +1585,81 @@ impl RankVmmState {
         })
     }
 
-    fn prepare_downgrade_to_level2(&self) -> Result<Vec<(u64, Vec<u8>)>> {
+    fn prepare_downgrade_to_level2(&mut self) -> Result<Vec<(u64, Vec<u8>)>> {
         self.validate_sleepable(SleepLevel::Level2)?;
-        // Extract any tuning output spans that lived inside `host_backups` into fresh buffers
-        // without mutating `self`, so a host OOM on any rank leaves every rank untouched at L1.
-        let spans = self
-            .reload_plan
-            .as_ref()
-            .map_or(&[][..], |reload| reload.tuning_output_spans.as_slice());
-        prepare_downgrade_tuning_spans(spans, &self.tuning_backups, &self.host_backups)
+        // Extract any tuning output spans that lived inside `host_backups` or `host_vmm_backups`
+        // into fresh buffers without mutating backup state, so a host OOM on any rank leaves every
+        // rank untouched at L1.
+        let mut extracted = match self.reload_plan.as_ref() {
+            Some(reload) => prepare_downgrade_tuning_spans(
+                &reload.tuning_output_spans,
+                &self.tuning_backups,
+                &self.host_backups,
+            )?,
+            None => return Ok(Vec::new()),
+        };
+        if !self.host_vmm_backups.is_empty() {
+            let span_count = self
+                .reload_plan
+                .as_ref()
+                .map_or(0, |r| r.tuning_output_spans.len());
+            if span_count > 0 {
+                let chunk_index = SortedChunkIndex::from_iter(
+                    self.host_vmm_backups.iter().map(|c| (c.address, c.nbytes)),
+                );
+                for span_idx in 0..span_count {
+                    let (address, nbytes) =
+                        self.reload_plan.as_ref().unwrap().tuning_output_spans[span_idx];
+                    if nbytes == 0
+                        || self
+                            .tuning_backups
+                            .iter()
+                            .any(|(addr, b)| *addr == address && b.len() == nbytes)
+                        || extracted
+                            .iter()
+                            .any(|(addr, b)| *addr == address && b.len() == nbytes)
+                    {
+                        continue;
+                    }
+                    if let Some(slices) = chunk_index.slice_range(address, nbytes) {
+                        let mut copy = allocate_host_backup(nbytes)?;
+                        let mut cursor = 0usize;
+                        for (chunk_idx, chunk_offset, len) in slices {
+                            let (handle, chunk_nbytes) = {
+                                let c = &self.host_vmm_backups[chunk_idx];
+                                (c.host_handle, c.nbytes)
+                            };
+                            self.download_from_handle_via_staging(
+                                handle,
+                                chunk_nbytes,
+                                chunk_offset,
+                                &mut copy[cursor..cursor + len],
+                            )?;
+                            cursor += len;
+                        }
+                        extracted.push((address, copy));
+                    }
+                }
+            }
+        }
+        Ok(extracted)
     }
 
     fn commit_downgrade_to_level2(&mut self, extracted_tuning: Vec<(u64, Vec<u8>)>) -> SleepOutcome {
         self.tuning_backups.extend(extracted_tuning);
         self.host_backups.clear();
+        let handles: Vec<u64> = self
+            .host_vmm_backups
+            .drain(..)
+            .map(|c| c.host_handle)
+            .collect();
+        if !self.undrained_wake_work {
+            self.release_physical_handles(handles);
+            let _ = self.free_promotion_staging();
+        }
         self.host_backup_bytes = 0;
         self.sleeping_level = Some(SleepLevel::Level2);
+        self.sleeping_level1_backing = None;
         SleepOutcome {
             level: SleepLevel::Level2.as_u8(),
             reclaimed_bytes: self.reclaimed_bytes,
@@ -647,97 +1694,301 @@ impl RankVmmState {
         )
     }
 
-    /// Unmap every range recorded in `staged` and remove it from `active_mappings`, returning
-    /// `Ok(())` when the rank cleanly returned to its sleeping state (or poisoning if unmap fails).
-    fn unmap_staged(&mut self, staged: &[(String, u64, usize)]) -> Result<()> {
-        if staged.is_empty() {
+    fn grant_access_for_range(&self, name: &str, address: u64, nbytes: usize) -> Result<()> {
+        let Some(&base) = self.allocation_bases.get(name) else {
+            return Ok(());
+        };
+        let local = [(self.rank, self.device)];
+        let readers = self
+            .peer_readers
+            .get(&base)
+            .map_or(local.as_slice(), Vec::as_slice);
+        grant_mappings(
+            self.rank,
+            name,
+            &[(address, nbytes)],
+            readers,
+            |operation, addr, len, access| unsafe {
+                self.driver.check(
+                    operation,
+                    (self.driver.access)(addr, len, access.as_ptr(), access.len()),
+                )
+            },
+        )
+    }
+
+    /// Unmap every range recorded in `staged` and remove successfully unmapped entries from
+    /// `active_mappings`, unconditionally releasing every temporary `created_host_vmm` handle
+    /// while keeping pre-existing sleep backups intact. Poisons the rank on any cleanup failure.
+    fn unmap_staged(&mut self, staged: &mut StagedWake) -> Result<()> {
+        if staged.mappings.is_empty() && staged.created_host_vmm.is_empty() {
             return Ok(());
         }
-        let result = unsafe {
-            self.driver
-                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
-            for (name, address, nbytes) in staged.iter().rev() {
-                self.driver.check(
-                    "cuMemUnmap(wake_rollback)",
-                    (self.driver.unmap)(*address, *nbytes),
-                )?;
-                if let Some(mappings) = self.active_mappings.get_mut(name)
-                    && let Some(pos) = mappings
-                        .iter()
-                        .rposition(|&(a, len)| a == *address && len == *nbytes)
-                {
-                    mappings.remove(pos);
+        let mut first_err: Option<Error> = None;
+        unsafe {
+            if let Err(err) = self
+                .driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))
+            {
+                first_err = Some(err);
+            } else {
+                for &(name_idx, address, nbytes) in staged.mappings.iter().rev() {
+                    let name = &staged.names[name_idx];
+                    match self.driver.check(
+                        "cuMemUnmap(wake_rollback)",
+                        (self.driver.unmap)(address, nbytes),
+                    ) {
+                        Ok(()) => {
+                            if let Some(mappings) = self.active_mappings.get_mut(name)
+                                && let Some(pos) = mappings
+                                    .iter()
+                                    .rposition(|&(a, len)| a == address && len == nbytes)
+                            {
+                                mappings.remove(pos);
+                            }
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
                 }
             }
-            Ok::<(), Error>(())
-        };
-        if result.is_err() {
-            self.poisoned = true;
+            // Always release newly created temporary host-VMM handles even if an unmap failed;
+            // CUDA VMM keeps a separate internal reference for any still-mapped range.
+            for chunk in staged.created_host_vmm.drain(..) {
+                if let Err(err) = self.driver.check(
+                    "cuMemRelease(wake_rollback)",
+                    (self.driver.physical_release)(chunk.host_handle),
+                ) && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
         }
-        result
+        if let Some(err) = first_err {
+            self.poisoned = true;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Stage VMM remap and weight restoration without clearing host/tuning backups or
     /// `sleeping_level`. On failure, rolls back every newly mapped VA on this rank so
-    /// a subsequent `POST /v1/wake_up` can retry cleanly (especially after CUDA OOM).
-    fn wake_remap_and_restore_staged(&mut self) -> Result<(WakeOutcome, Vec<(String, u64, usize)>)> {
+    /// a subsequent wake can retry cleanly (especially after CUDA OOM).
+    fn wake_remap_and_restore_staged_with_mode(
+        &mut self,
+        mode: WakeMode,
+    ) -> Result<(WakeOutcome, StagedWake)> {
         if self.poisoned {
             return Err(invalid(
                 "VMM sleep state is poisoned after an incomplete unmap or wake rollback",
             ));
         }
         let Some(level) = self.sleeping_level else {
-            return Ok((WakeOutcome { restored_bytes: 0 }, Vec::new()));
+            return Ok((WakeOutcome { restored_bytes: 0 }, StagedWake::empty()));
         };
+        let progressive_setup = match mode {
+            WakeMode::Blocking => None,
+            WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes,
+            } => {
+                if level != SleepLevel::Level1 {
+                    return Err(crate::error::Error::Admission(
+                        crate::error::AdmissionError::Feature(crate::error::Failure::new(
+                            "progressive Host-VMM wake requires level-1 sleep",
+                        )),
+                    ));
+                }
+                let Some((host_location, alignment)) = self.probe_host_vmm_support()? else {
+                    return Err(crate::error::Error::Admission(
+                        crate::error::AdmissionError::Feature(crate::error::Failure::new(
+                            "progressive Host-VMM wake is unsupported on this CUDA device",
+                        )),
+                    ));
+                };
+                Some((upgrade_chunk_bytes, host_location, alignment))
+            }
+        };
+
         let mut restored_bytes = 0u64;
-        let mut staged: Vec<(String, u64, usize)> = Vec::new();
-        let properties = AllocationProperties {
-            kind: 1,
-            handles: 0,
-            location: Location {
-                kind: 1,
-                device: self.device,
-            },
-            windows: null_mut(),
-            flags: [0; 8],
-        };
-        // SAFETY: Reserved VAs remain valid in `self.context`; we map new physical handles,
-        // release the handle immediately after `cuMemMap`, re-grant P2P permissions, and restore
-        // contents before synchronizing. Any failure rolls back all newly mapped ranges.
+        let mut staged = StagedWake::empty();
+        let properties = self.device_vmm_properties();
+        // SAFETY: Reserved VAs remain valid in `self.context`; we map physical handles, grant P2P
+        // permissions, and restore contents before synchronizing. Any failure rolls back all newly
+        // mapped ranges without losing pre-existing backups.
         let result = (|| -> Result<()> {
             unsafe {
                 self.driver
                     .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
-                let fixed = self.fixed_allocations.clone();
-                for alloc in &fixed {
-                    if alloc.pinned || alloc.nbytes == 0 {
-                        continue;
+                let mut progressive_alloc_names: HashSet<String> = HashSet::new();
+
+                if let Some((chunk_bytes, host_location, alignment)) = progressive_setup {
+                    if !self.host_vmm_backups.is_empty() {
+                        // Instant zero-copy wake: map pre-backed Host-VMM physical handles directly
+                        // onto fixed VAs without cloning the backup vector or per-chunk strings.
+                        let chunk_count = self.host_vmm_backups.len();
+                        for idx in 0..chunk_count {
+                            let (address, nbytes, host_handle) = {
+                                let chunk = &self.host_vmm_backups[idx];
+                                (chunk.address, chunk.nbytes, chunk.host_handle)
+                            };
+                            self.driver.check(
+                                "cuMemMap(wake_progressive_host_vmm)",
+                                (self.driver.map)(address, nbytes, 0, host_handle, 0),
+                            )?;
+                            let name = self.host_vmm_backups[idx].allocation_name.as_str();
+                            if let Some(mappings) = self.active_mappings.get_mut(name) {
+                                mappings.push((address, nbytes));
+                            } else {
+                                self.active_mappings
+                                    .insert(name.to_owned(), vec![(address, nbytes)]);
+                            }
+                            staged.push_mapping(name, address, nbytes);
+                            self.grant_access_for_range(name, address, nbytes)?;
+                            if !progressive_alloc_names.contains(name) {
+                                progressive_alloc_names.insert(name.to_owned());
+                            }
+                            restored_bytes = restored_bytes.saturating_add(nbytes as u64);
+                        }
+                        staged.used_existing_host_vmm = true;
+                    } else {
+                        // Upgrade-on-wake from classic `Vec<u8>` level-1 backups into Host-VMM.
+                        let host_props = AllocationProperties {
+                            kind: 1,
+                            handles: 0,
+                            location: host_location,
+                            windows: null_mut(),
+                            flags: [0; 8],
+                        };
+                        let (specs, _) = plan_progressive_chunks(
+                            &self.fixed_allocations,
+                            alignment,
+                            chunk_bytes,
+                        )?;
+                        for spec in specs {
+                            let Some(slice) =
+                                slice_from_backups(&self.host_backups, spec.address, spec.nbytes)
+                            else {
+                                continue;
+                            };
+                            let mut raw_host_handle = 0u64;
+                            self.driver.check(
+                                "cuMemCreate(wake_progressive_host_vmm)",
+                                (self.driver.physical_create)(
+                                    &mut raw_host_handle,
+                                    spec.nbytes,
+                                    &host_props,
+                                    0,
+                                ),
+                            )?;
+                            // Guard immediately after cuMemCreate so any early map/access/upload
+                            // failure releases the creation reference cleanly without leaking.
+                            let host_guard = PhysicalHandleGuard::new(
+                                Arc::clone(&self.driver),
+                                raw_host_handle,
+                            );
+                            let host_handle = host_guard.handle();
+                            self.driver.check(
+                                "cuMemMap(wake_progressive_host_vmm)",
+                                (self.driver.map)(spec.address, spec.nbytes, 0, host_handle, 0),
+                            )?;
+                            if let Some(mappings) =
+                                self.active_mappings.get_mut(&spec.allocation_name)
+                            {
+                                mappings.push((spec.address, spec.nbytes));
+                            } else {
+                                self.active_mappings.insert(
+                                    spec.allocation_name.clone(),
+                                    vec![(spec.address, spec.nbytes)],
+                                );
+                            }
+                            staged.push_mapping(&spec.allocation_name, spec.address, spec.nbytes);
+                            self.grant_access_for_range(
+                                &spec.allocation_name,
+                                spec.address,
+                                spec.nbytes,
+                            )?;
+                            self.driver.check(
+                                "cuMemcpyHtoD_v2(wake_progressive_host_vmm)",
+                                (self.driver.upload)(
+                                    spec.address,
+                                    slice.as_ptr().cast(),
+                                    slice.len(),
+                                ),
+                            )?;
+                            if !progressive_alloc_names.contains(&spec.allocation_name) {
+                                progressive_alloc_names.insert(spec.allocation_name.clone());
+                            }
+                            restored_bytes = restored_bytes.saturating_add(spec.nbytes as u64);
+                            staged.created_host_vmm.push(HostVmmBackupChunk {
+                                allocation_name: spec.allocation_name,
+                                address: spec.address,
+                                nbytes: spec.nbytes,
+                                host_handle: host_guard.defuse(),
+                                reused_from_progressive: false,
+                            });
+                        }
                     }
+                }
+
+                let progressive_covered_bases: HashSet<u64> = if progressive_alloc_names.is_empty()
+                {
+                    HashSet::new()
+                } else {
+                    self.fixed_allocations
+                        .iter()
+                        .filter(|alloc| progressive_alloc_names.contains(&alloc.name))
+                        .map(|alloc| alloc.address)
+                        .collect()
+                };
+
+                let fixed_count = self.fixed_allocations.len();
+                for idx in 0..fixed_count {
+                    let (nbytes, address, preserve_in_level1, zero_on_level2_wake) = {
+                        let alloc = &self.fixed_allocations[idx];
+                        if alloc.pinned
+                            || alloc.nbytes == 0
+                            || progressive_alloc_names.contains(&alloc.name)
+                        {
+                            continue;
+                        }
+                        (
+                            alloc.nbytes,
+                            alloc.address,
+                            alloc.preserve_in_level1,
+                            alloc.zero_on_level2_wake,
+                        )
+                    };
                     let mut physical = 0;
                     self.driver.check(
                         "cuMemCreate(wake)",
-                        (self.driver.physical_create)(&mut physical, alloc.nbytes, &properties, 0),
+                        (self.driver.physical_create)(&mut physical, nbytes, &properties, 0),
                     )?;
-                    let mapped = (self.driver.map)(alloc.address, alloc.nbytes, 0, physical, 0);
+                    let mapped = (self.driver.map)(address, nbytes, 0, physical, 0);
                     (self.driver.physical_release)(physical);
                     self.driver.check("cuMemMap(wake)", mapped)?;
-                    self.active_mappings
-                        .entry(alloc.name.clone())
-                        .or_default()
-                        .push((alloc.address, alloc.nbytes));
-                    staged.push((alloc.name.clone(), alloc.address, alloc.nbytes));
-                    self.grant_access_for(&alloc.name)?;
+                    let name = self.fixed_allocations[idx].name.as_str();
+                    if let Some(mappings) = self.active_mappings.get_mut(name) {
+                        mappings.push((address, nbytes));
+                    } else {
+                        self.active_mappings
+                            .insert(name.to_owned(), vec![(address, nbytes)]);
+                    }
+                    staged.push_mapping(name, address, nbytes);
+                    self.grant_access_for(name)?;
                     let should_zero = match level {
-                        SleepLevel::Level1 => !alloc.preserve_in_level1,
-                        SleepLevel::Level2 => alloc.zero_on_level2_wake,
+                        SleepLevel::Level1 => !preserve_in_level1,
+                        SleepLevel::Level2 => zero_on_level2_wake,
                     };
                     if should_zero {
                         self.driver.check(
                             "cuMemsetD8_v2(wake)",
-                            (self.driver.zero)(alloc.address, 0, alloc.nbytes),
+                            (self.driver.zero)(address, 0, nbytes),
                         )?;
                     }
-                    restored_bytes = restored_bytes.saturating_add(alloc.nbytes as u64);
+                    restored_bytes = restored_bytes.saturating_add(nbytes as u64);
                 }
 
                 if let Some(shared) = self.shared_cache.clone() {
@@ -773,7 +2024,7 @@ impl RankVmmState {
                                     .entry(name.clone())
                                     .or_default()
                                     .push((*address, *length as usize));
-                                staged.push((name.clone(), *address, *length as usize));
+                                staged.push_mapping(name, *address, *length as usize);
                             }
                             Ok(())
                         })();
@@ -795,10 +2046,27 @@ impl RankVmmState {
                 match level {
                     SleepLevel::Level1 => {
                         for (address, bytes) in &self.host_backups {
+                            if progressive_covered_bases.contains(address) {
+                                continue;
+                            }
                             self.driver.check(
                                 "cuMemcpyHtoD_v2(wake_restore)",
                                 (self.driver.upload)(*address, bytes.as_ptr().cast(), bytes.len()),
                             )?;
+                        }
+                        if progressive_setup.is_none() && !self.host_vmm_backups.is_empty() {
+                            // Cross-mode blocking wake from Host-VMM sleep backups: copy directly
+                            // from each Host-VMM handle into newly mapped Device VRAM.
+                            let restore_chunks: Vec<(u64, u64, usize)> = self
+                                .host_vmm_backups
+                                .iter()
+                                .map(|c| (c.address, c.host_handle, c.nbytes))
+                                .collect();
+                            for (address, handle, nbytes) in restore_chunks {
+                                self.copy_via_staging_from_handle_to_device(
+                                    address, handle, nbytes,
+                                )?;
+                            }
                         }
                         for (address, bytes) in &self.tuning_backups {
                             self.driver.check(
@@ -843,14 +2111,33 @@ impl RankVmmState {
                         )?;
                     }
                 }
-                self.driver
-                    .check("cuCtxSynchronize(wake)", (self.driver.context_sync)())?;
+                if let Err(err) = self
+                    .driver
+                    .check("cuCtxSynchronize(wake)", (self.driver.context_sync)())
+                {
+                    self.undrained_wake_work = true;
+                    self.poisoned = true;
+                    return Err(err);
+                }
             }
             Ok(())
         })();
         if let Err(err) = result {
-            let rollback = self.unmap_staged(&staged);
-            if rollback.is_ok() && is_cuda_oom(&err) {
+            if self.undrained_wake_work {
+                // An async GPU copy drain could not be confirmed; retain both source staging and
+                // newly mapped destination VAs and handles until process exit rather than unmapping
+                // an active DMA endpoint.
+                self.poisoned = true;
+                return Err(err);
+            }
+            if let Err(rollback_err) = self.unmap_staged(&mut staged) {
+                self.poisoned = true;
+                return Err(invalid(format!(
+                    "wake failed on rank {} ({err}) and local rollback failed: {rollback_err}",
+                    self.rank
+                )));
+            }
+            if !self.poisoned && is_cuda_oom(&err) {
                 return Err(Error::admission(
                     AdmissionError::Capacity,
                     format!("insufficient GPU memory to wake rank {}: {err}", self.rank),
@@ -861,13 +2148,261 @@ impl RankVmmState {
         Ok((WakeOutcome { restored_bytes }, staged))
     }
 
-    fn commit_wake(&mut self) {
+    fn commit_wake_with_staged(&mut self, staged: StagedWake) {
+        if staged.used_existing_host_vmm {
+            let chunks = std::mem::take(&mut self.host_vmm_backups);
+            self.progressive_chunks = ProgressiveChunkTracker::from_host_chunks(chunks);
+        } else if !staged.created_host_vmm.is_empty() {
+            self.progressive_chunks =
+                ProgressiveChunkTracker::from_host_chunks(staged.created_host_vmm);
+        } else {
+            let handles: Vec<u64> = self
+                .host_vmm_backups
+                .drain(..)
+                .map(|c| c.host_handle)
+                .collect();
+            self.release_physical_handles(handles);
+            self.progressive_chunks.chunks.clear();
+            let _ = self.free_promotion_staging();
+        }
         self.host_backups.clear();
         self.tuning_backups.clear();
         self.host_backup_bytes = 0;
         self.sleeping_level = None;
+        self.sleeping_level1_backing = None;
         self.reclaimed_bytes = 0;
         self.kept_mapped_bytes = 0;
+    }
+
+    fn remove_active_mapping(&mut self, name: &str, address: u64, nbytes: usize) {
+        if let Some(mappings) = self.active_mappings.get_mut(name)
+            && let Some(pos) = mappings
+                .iter()
+                .rposition(|&(a, len)| a == address && len == nbytes)
+        {
+            mappings.remove(pos);
+        }
+    }
+
+    /// Promote up to `budget_bytes` of pending `HostVmm` chunks back to local `Device` VRAM on
+    /// this rank while external graph launches are quiesced, background workers are paused, and
+    /// `self.context` is synchronized.
+    ///
+    /// Chunks commit incrementally in order. Device OOM on any chunk leaves that chunk live on
+    /// `HostVmm` without poisoning the rank; callers inspect `progressive_status()` after an error
+    /// to observe any earlier chunks committed before the failure.
+    fn promote_budget_bytes(&mut self, budget_bytes: usize) -> Result<RankPromotionOutcome> {
+        if self.poisoned {
+            return Err(invalid(
+                "VMM sleep state is poisoned after an incomplete unmap or wake rollback",
+            ));
+        }
+        if self.sleeping_level.is_some() {
+            return Err(invalid(
+                "cannot promote progressive VMM chunks while rank is sleeping",
+            ));
+        }
+        let batch = self.progressive_chunks.select_next_batch(budget_bytes);
+        if batch.is_empty() {
+            let status = self.progressive_chunks.status();
+            return Ok(RankPromotionOutcome {
+                promoted_chunks: 0,
+                promoted_bytes: 0,
+                remaining_chunks: status.host_chunks,
+                remaining_bytes: status.host_bytes,
+            });
+        }
+        let dev_props = self.device_vmm_properties();
+        let mut promoted_chunks = 0usize;
+        let mut promoted_bytes = 0u64;
+
+        for idx in batch {
+            let (name, address, nbytes, host_handle) = {
+                let chunk = &self.progressive_chunks.chunks[idx];
+                let Some(handle) = chunk.host_handle else {
+                    continue;
+                };
+                (chunk.allocation_name.clone(), chunk.address, chunk.nbytes, handle)
+            };
+
+            let mut raw_dev_handle = 0u64;
+            // SAFETY: Context is synchronized, workers are paused, and launches are quiesced.
+            let create_res = unsafe {
+                self.driver
+                    .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+                self.driver.check(
+                    "cuMemCreate(promote_device)",
+                    (self.driver.physical_create)(&mut raw_dev_handle, nbytes, &dev_props, 0),
+                )
+            };
+            if let Err(err) = create_res {
+                if is_cuda_oom(&err) {
+                    return Err(Error::admission(
+                        AdmissionError::Capacity,
+                        format!(
+                            "insufficient GPU memory to promote progressive chunk on rank {}: {err}",
+                            self.rank
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
+            // RAII owner ensures `dev_handle` can NEVER leak on any staging/copy/sync/unmap error.
+            let dev_guard = PhysicalHandleGuard::new(Arc::clone(&self.driver), raw_dev_handle);
+            let dev_handle = dev_guard.handle();
+
+            // Copy live bytes from `address` (currently Host-VMM) into `dev_handle` via staging.
+            if let Err(err) = self.with_staging_mapped(
+                "promote_staging",
+                dev_handle,
+                nbytes,
+                |driver, staging_va| unsafe {
+                    driver
+                        .check(
+                            "cuMemcpyDtoD_v2(promote_staging)",
+                            (driver.copy_dto_d)(staging_va, address, nbytes),
+                        )
+                        .map_err(StagingWorkError::NotSubmitted)?;
+                    driver
+                        .check("cuCtxSynchronize(promote_staging)", (driver.context_sync)())
+                        .map_err(StagingWorkError::UnconfirmedDrain)
+                },
+            ) {
+                if self.undrained_wake_work {
+                    let _ = dev_guard.defuse();
+                } else {
+                    drop(dev_guard);
+                }
+                return Err(map_non_poisoned_oom(
+                    err,
+                    self.poisoned,
+                    "insufficient GPU memory during progressive chunk copy",
+                    self.rank,
+                ));
+            }
+
+            // Atomic fixed-VA swap between idle-stream boundaries: unmap Host-VMM, map Device,
+            // restore P2P access grants, and sync. On post-unmap error, roll back to `host_handle`.
+            unsafe {
+                if let Err(err) = self
+                    .driver
+                    .check("cuMemUnmap(promote_swap)", (self.driver.unmap)(address, nbytes))
+                {
+                    drop(dev_guard);
+                    self.poisoned = true;
+                    return Err(err);
+                }
+                let map_code = (self.driver.map)(address, nbytes, 0, dev_guard.defuse(), 0);
+                // Once `cuMemMap` runs, release our creation reference regardless of outcome
+                // (on success the live mapping holds an internal reference).
+                let _ = (self.driver.physical_release)(dev_handle);
+                if let Err(err) = self.driver.check("cuMemMap(promote_swap)", map_code) {
+                    let rollback_map = self.driver.check(
+                        "cuMemMap(promote_rollback)",
+                        (self.driver.map)(address, nbytes, 0, host_handle, 0),
+                    );
+                    if let Err(rb_err) = rollback_map {
+                        // Range is now physically unmapped; remove from active_mappings before poison.
+                        self.remove_active_mapping(&name, address, nbytes);
+                        self.poisoned = true;
+                        return Err(invalid(format!(
+                            "progressive chunk promotion map failed ({err}) and Host-VMM rollback map failed: {rb_err}"
+                        )));
+                    }
+                    let rollback_finish = (|| -> Result<()> {
+                        self.grant_access_for_range(&name, address, nbytes)?;
+                        self.driver.check(
+                            "cuCtxSynchronize(promote_rollback)",
+                            (self.driver.context_sync)(),
+                        )
+                    })();
+                    if let Err(rb_err) = rollback_finish {
+                        self.poisoned = true;
+                        return Err(invalid(format!(
+                            "progressive chunk promotion map failed ({err}) and Host-VMM rollback access/sync failed: {rb_err}"
+                        )));
+                    }
+                    if is_cuda_oom(&err) {
+                        return Err(Error::admission(
+                            AdmissionError::Capacity,
+                            format!(
+                                "insufficient GPU memory to map promoted chunk on rank {}: {err}",
+                                self.rank
+                            ),
+                        ));
+                    }
+                    return Err(err);
+                }
+                let finalize_res = (|| -> Result<()> {
+                    self.grant_access_for_range(&name, address, nbytes)?;
+                    self.driver.check(
+                        "cuCtxSynchronize(promote_swap)",
+                        (self.driver.context_sync)(),
+                    )
+                })();
+                if let Err(err) = finalize_res {
+                    let rb_unmap = self.driver.check(
+                        "cuMemUnmap(promote_rollback)",
+                        (self.driver.unmap)(address, nbytes),
+                    );
+                    if let Err(rb_err) = rb_unmap {
+                        self.poisoned = true;
+                        return Err(invalid(format!(
+                            "progressive chunk promotion access grant failed ({err}) and rollback unmap failed: {rb_err}"
+                        )));
+                    }
+                    let rb_map = self.driver.check(
+                        "cuMemMap(promote_rollback)",
+                        (self.driver.map)(address, nbytes, 0, host_handle, 0),
+                    );
+                    if let Err(rb_err) = rb_map {
+                        self.remove_active_mapping(&name, address, nbytes);
+                        self.poisoned = true;
+                        return Err(invalid(format!(
+                            "progressive chunk promotion access grant failed ({err}) and Host-VMM rollback map failed: {rb_err}"
+                        )));
+                    }
+                    let rb_finish = (|| -> Result<()> {
+                        self.grant_access_for_range(&name, address, nbytes)?;
+                        self.driver.check(
+                            "cuCtxSynchronize(promote_rollback)",
+                            (self.driver.context_sync)(),
+                        )
+                    })();
+                    if let Err(rb_err) = rb_finish {
+                        self.poisoned = true;
+                        return Err(invalid(format!(
+                            "progressive chunk promotion access grant failed ({err}) and Host-VMM rollback access/sync failed: {rb_err}"
+                        )));
+                    }
+                    return Err(map_non_poisoned_oom(
+                        err,
+                        self.poisoned,
+                        "insufficient device VRAM during progressive chunk access/sync",
+                        self.rank,
+                    ));
+                }
+            }
+
+            if let Some(old_host_handle) = self.progressive_chunks.mark_promoted(idx) {
+                unsafe {
+                    let _ = (self.driver.physical_release)(old_host_handle);
+                }
+            }
+            promoted_chunks += 1;
+            promoted_bytes = promoted_bytes.saturating_add(nbytes as u64);
+        }
+
+        if !self.progressive_chunks.is_active() {
+            let _ = self.free_promotion_staging();
+        }
+        let status = self.progressive_chunks.status();
+        Ok(RankPromotionOutcome {
+            promoted_chunks,
+            promoted_bytes,
+            remaining_chunks: status.host_chunks,
+            remaining_bytes: status.host_bytes,
+        })
     }
 }
 
@@ -889,6 +2424,205 @@ fn shared_cache_chunk_properties(
         windows: null_mut(),
         flags: device_properties.flags,
     })
+}
+
+fn checked_gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn checked_lcm(a: usize, b: usize) -> Option<usize> {
+    if a == 0 || b == 0 {
+        return None;
+    }
+    let g = checked_gcd(a, b);
+    (a / g).checked_mul(b)
+}
+
+fn round_up_alignment(value: usize, alignment: usize) -> Option<usize> {
+    if alignment == 0 {
+        return None;
+    }
+    let rem = value % alignment;
+    if rem == 0 {
+        Some(value)
+    } else {
+        value.checked_add(alignment - rem)
+    }
+}
+
+/// Partition aligned level-1 preserved allocations into granule-aligned progressive chunks.
+/// Unaligned allocations are returned by name so callers fall back cleanly to classic host buffers.
+fn plan_progressive_chunks(
+    allocations: &[FixedVmmAllocation],
+    alignment: usize,
+    requested_chunk_bytes: usize,
+) -> Result<(Vec<ProgressiveChunkSpec>, Vec<String>)> {
+    if alignment == 0 {
+        return Err(invalid("progressive VMM alignment must be non-zero"));
+    }
+    if requested_chunk_bytes == 0 {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "progressive VMM chunk_bytes must be non-zero",
+        ));
+    }
+    let requested = requested_chunk_bytes;
+    let chunk_size = round_up_alignment(requested, alignment).ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Invalid,
+            format!("progressive VMM chunk_bytes ({requested}) overflows alignment ({alignment})"),
+        )
+    })?;
+    let align_u64 = alignment as u64;
+    let mut chunks = Vec::new();
+    let mut fallbacks = Vec::new();
+    for alloc in allocations {
+        if alloc.pinned || !alloc.preserve_in_level1 || alloc.nbytes == 0 {
+            continue;
+        }
+        if alloc.address % align_u64 != 0 || alloc.nbytes % alignment != 0 {
+            fallbacks.push(alloc.name.clone());
+            continue;
+        }
+        let mut offset = 0usize;
+        while offset < alloc.nbytes {
+            let len = (alloc.nbytes - offset).min(chunk_size);
+            let address = alloc
+                .address
+                .checked_add(offset as u64)
+                .ok_or_else(|| invalid("progressive VMM chunk address overflow"))?;
+            chunks.push(ProgressiveChunkSpec {
+                allocation_name: alloc.name.clone(),
+                address,
+                nbytes: len,
+            });
+            offset += len;
+        }
+    }
+    Ok((chunks, fallbacks))
+}
+
+/// Resolve a byte span `[address, address + nbytes)` across one or more contiguous chunks in
+/// `O(log C + k)` time via binary search (`partition_point`).
+/// Returns `Some(vec![(chunk_index, offset_in_chunk, slice_len), ...])` if completely covered.
+/// Pre-sorted chunk address index enabling O(log C + k) span slicing across a batch of spans.
+struct SortedChunkIndex {
+    entries: Vec<(u64, usize, usize)>,
+}
+
+impl SortedChunkIndex {
+    fn from_iter(chunks: impl IntoIterator<Item = (u64, usize)>) -> Self {
+        let mut entries: Vec<(u64, usize, usize)> = chunks
+            .into_iter()
+            .enumerate()
+            .map(|(orig_idx, (base, len))| (base, len, orig_idx))
+            .collect();
+        entries.sort_unstable_by_key(|&(base, _, _)| base);
+        Self { entries }
+    }
+
+    fn slice_range(&self, address: u64, nbytes: usize) -> Option<Vec<(usize, usize, usize)>> {
+        if nbytes == 0 {
+            return Some(Vec::new());
+        }
+        let end = address.checked_add(nbytes as u64)?;
+        if self.entries.is_empty() {
+            return None;
+        }
+        let mut cursor = address;
+        let mut slices = Vec::new();
+        let mut idx = self.entries.partition_point(|&(base, _, _)| base <= cursor);
+        if idx == 0 {
+            return None;
+        }
+        idx -= 1;
+        while cursor < end {
+            if idx >= self.entries.len() {
+                return None;
+            }
+            let (base, len, orig_idx) = self.entries[idx];
+            let chunk_end = base.checked_add(len as u64)?;
+            if cursor < base || cursor >= chunk_end {
+                return None;
+            }
+            let offset = (cursor - base) as usize;
+            let take = (chunk_end.min(end) - cursor) as usize;
+            if take == 0 {
+                return None;
+            }
+            slices.push((orig_idx, offset, take));
+            cursor += take as u64;
+            idx += 1;
+        }
+        Some(slices)
+    }
+}
+
+#[cfg(test)]
+fn slice_ranges_in_chunks(
+    chunks: &[(u64, usize)],
+    address: u64,
+    nbytes: usize,
+) -> Option<Vec<(usize, usize, usize)>> {
+    SortedChunkIndex::from_iter(chunks.iter().copied()).slice_range(address, nbytes)
+}
+
+fn host_vmm_backup_plan_bytes(base_backup_bytes: u64, reusable_host_vmm_bytes: u64) -> u64 {
+    base_backup_bytes.saturating_sub(reusable_host_vmm_bytes)
+}
+
+/// Only count device-backed mappings as reclaimed GPU VRAM during sleep unmapping; unmapping
+/// live `HostVmm` progressive chunks frees zero device VRAM.
+fn reclaimed_device_bytes_for_mapping(
+    address: u64,
+    nbytes: usize,
+    host_vmm_ranges: &HashSet<(u64, usize)>,
+) -> u64 {
+    if host_vmm_ranges.contains(&(address, nbytes)) {
+        0
+    } else {
+        nbytes as u64
+    }
+}
+
+/// Ensure any poisoned multi-rank transition ALWAYS returns a non-retryable fatal error
+/// (`ExecutionError::Invalid`) rather than a retryable `AdmissionError::Capacity` from another rank.
+fn finalize_multi_rank_transition_error(
+    phase: &str,
+    err: Option<Error>,
+    any_poisoned: bool,
+) -> Error {
+    if any_poisoned {
+        match err {
+            Some(cause) => invalid(format!(
+                "VMM {phase} poisoned rank state (non-retryable): {cause}"
+            )),
+            None => invalid(format!("VMM {phase} poisoned rank state (non-retryable)")),
+        }
+    } else {
+        err.unwrap_or_else(|| invalid(format!("VMM {phase} failed")))
+    }
+}
+
+fn aggregate_progressive_status(
+    statuses: impl IntoIterator<Item = ProgressivePromotionStatus>,
+) -> ProgressivePromotionStatus {
+    let mut agg = ProgressivePromotionStatus::default();
+    for s in statuses {
+        agg.total_chunks = agg.total_chunks.saturating_add(s.total_chunks);
+        agg.device_chunks = agg.device_chunks.saturating_add(s.device_chunks);
+        agg.host_chunks = agg.host_chunks.saturating_add(s.host_chunks);
+        agg.total_bytes = agg.total_bytes.saturating_add(s.total_bytes);
+        agg.device_bytes = agg.device_bytes.saturating_add(s.device_bytes);
+        agg.host_bytes = agg.host_bytes.saturating_add(s.host_bytes);
+    }
+    agg.active = agg.host_chunks > 0;
+    agg
 }
 
 fn remaining_wake_tuning_budget(deadline: Instant, now: Instant) -> Option<Duration> {
@@ -1237,52 +2971,178 @@ impl ModelSleepController {
             })
             .collect()
     }
-}
 
-impl SleepController for ModelSleepController {
-    fn validate(&self, level: SleepLevel) -> Result<()> {
-        let _guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
-        let ranks = self.upgrade_ranks()?;
-        let mut states = Vec::with_capacity(ranks.len());
-        for rank in &ranks {
-            states.push(rank.lock().unwrap_or_else(|e| e.into_inner()));
-        }
-        for state in &states {
-            state.validate_sleepable(level)?;
-        }
-        validate_host_headroom_for_ranks(&states, level)?;
-        Ok(())
-    }
-
-    fn status(&self) -> SleepStatus {
+    /// Snapshot aggregate progressive Host-VMM -> Device-VMM promotion status across all ranks
+    /// while holding all rank locks in `0..N` order so cross-rank snapshots are never torn.
+    fn progressive_status_impl(&self) -> ProgressivePromotionStatus {
         let Ok(ranks) = self.upgrade_ranks() else {
-            return SleepStatus::default();
+            return ProgressivePromotionStatus::default();
         };
-        aggregate_rank_sleep_status(ranks.iter().map(|rank| {
-            let state = rank.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                state.sleeping_level,
-                state.reclaimed_bytes,
-                state.kept_mapped_bytes,
-                state.host_backup_bytes,
-            )
-        }))
+        let mut states = Vec::with_capacity(ranks.len());
+        for rank in &ranks {
+            states.push(rank.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        aggregate_progressive_status(states.iter().map(|state| state.progressive_chunks.status()))
     }
 
-    fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+    /// Promote up to `budget_bytes_per_rank` of pending `HostVmm` chunks per rank in parallel
+    /// between idle-stream boundaries. Always promotes at least one chunk per rank with pending
+    /// work when `budget_bytes_per_rank > 0`.
+    ///
+    /// Precondition: just like `SleepController::sleep` and `wake`, the caller must quiesce new
+    /// graph submissions across all ranks before invoking promotion; this method pauses internal
+    /// background workers and synchronizes every rank context before swapping any VA mapping.
+    ///
+    /// Chunks commit incrementally in order. On non-poisoning device OOM (`AdmissionError::Capacity`),
+    /// earlier chunks remain promoted on device VRAM, the OOM chunk stays live on Host-VMM, and
+    /// callers should inspect `progressive_status()` to observe remaining work.
+    fn promote_budget_bytes_impl(
+        &self,
+        budget_bytes_per_rank: usize,
+    ) -> Result<PromotionStepOutcome> {
         let _guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
         let ranks = self.upgrade_ranks()?;
         let mut states = Vec::with_capacity(ranks.len());
         for rank in &ranks {
             states.push(rank.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        // Phase 0: Validate every rank and host-RAM headroom before pausing any worker or mutating
-        // any mapping.
+        if states.iter().any(|s| s.poisoned) {
+            return Err(invalid(
+                "VMM sleep state is poisoned after an incomplete unmap or wake rollback",
+            ));
+        }
+        if states.iter().any(|s| s.sleeping_level.is_some()) {
+            return Err(invalid(
+                "cannot promote progressive VMM chunks while model is sleeping",
+            ));
+        }
+        let initial = aggregate_progressive_status(
+            states.iter().map(|s| s.progressive_chunks.status()),
+        );
+        if budget_bytes_per_rank == 0 || !initial.active {
+            return Ok(PromotionStepOutcome {
+                promoted_chunks: 0,
+                promoted_bytes: 0,
+                remaining_chunks: initial.host_chunks,
+                remaining_bytes: initial.host_bytes,
+                complete: initial.host_chunks == 0,
+            });
+        }
+
+        // Preflight free VRAM on all ranks before pausing workers so persistent OOM never
+        // tears down and respawns background transfer threads unnecessarily.
+        run_across_ranks(&mut states, |state| {
+            state.preflight_promotion_vram_for_budget(budget_bytes_per_rank)
+        })?;
+
+        // Fence barrier: pause workers and sync every rank before unmapping/remapping any fixed VA.
+        if let Err(err) = run_across_ranks(&mut states, |state| {
+            state.pause_workers()?;
+            state.sync_context()
+        }) {
+            let resume_res = run_across_ranks(&mut states, |state| state.resume_workers());
+            if resume_res.is_err() {
+                for state in &mut states {
+                    state.poisoned = true;
+                }
+            }
+            return Err(err);
+        }
+
+        let promote_res = run_across_ranks_collect(&mut states, |state| {
+            state.promote_budget_bytes(budget_bytes_per_rank)
+        });
+        let any_poisoned = states.iter().any(|s| s.poisoned);
+        if any_poisoned {
+            for state in &mut states {
+                state.poisoned = true;
+            }
+            return Err(finalize_multi_rank_transition_error(
+                "progressive promotion",
+                promote_res.err(),
+                true,
+            ));
+        }
+
+        let resume_res = run_across_ranks(&mut states, |state| state.resume_workers());
+        match (promote_res, resume_res) {
+            (Ok(outcomes), Ok(())) => {
+                let mut promoted_chunks = 0usize;
+                let mut promoted_bytes = 0u64;
+                let mut remaining_chunks = 0usize;
+                let mut remaining_bytes = 0u64;
+                for o in outcomes {
+                    promoted_chunks = promoted_chunks.saturating_add(o.promoted_chunks);
+                    promoted_bytes = promoted_bytes.saturating_add(o.promoted_bytes);
+                    remaining_chunks = remaining_chunks.saturating_add(o.remaining_chunks);
+                    remaining_bytes = remaining_bytes.saturating_add(o.remaining_bytes);
+                }
+                if remaining_chunks == 0 {
+                    for state in &mut states {
+                        state.progressive_chunks.chunks.clear();
+                    }
+                }
+                Ok(PromotionStepOutcome {
+                    promoted_chunks,
+                    promoted_bytes,
+                    remaining_chunks,
+                    remaining_bytes,
+                    complete: remaining_chunks == 0,
+                })
+            }
+            (Ok(_), Err(resume_err)) => {
+                for state in &mut states {
+                    state.poisoned = true;
+                }
+                Err(invalid(format!(
+                    "progressive VMM promotion succeeded but worker resume failed: {resume_err}"
+                )))
+            }
+            (Err(err), resume_result) => {
+                let (final_err, poison) =
+                    finalize_backup_rollback("progressive promotion", err, resume_result);
+                if poison {
+                    for state in &mut states {
+                        state.poisoned = true;
+                    }
+                }
+                Err(final_err)
+            }
+        }
+    }
+
+    fn sleep_impl(
+        &self,
+        level: SleepLevel,
+        host_vmm_chunk_bytes: Option<usize>,
+    ) -> Result<SleepOutcome> {
+        let _guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        let ranks = self.upgrade_ranks()?;
+        let mut states = Vec::with_capacity(ranks.len());
+        for rank in &ranks {
+            states.push(rank.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        // Phase 0: Validate every rank before pausing any worker or mutating any mapping.
+        let requested_backing = if host_vmm_chunk_bytes.is_some() {
+            Level1Backing::HostVmm
+        } else {
+            Level1Backing::HostRam
+        };
+        let all_sleeping_level = states.iter().all(|s| s.sleeping_level == Some(level));
+        let any_mismatched_l1_backing = states
+            .iter()
+            .any(|s| s.sleeping_level1_backing != Some(requested_backing));
+        validate_host_vmm_sleep_preconditions(
+            states.iter().any(|s| s.multi_host),
+            all_sleeping_level,
+            any_mismatched_l1_backing,
+            level,
+            host_vmm_chunk_bytes.is_some(),
+        )?;
         for state in &states {
             state.validate_sleepable(level)?;
         }
-        validate_host_headroom_for_ranks(&states, level)?;
-        if states.iter().all(|s| s.sleeping_level == Some(level)) {
+        if all_sleeping_level {
             let reclaimed_bytes = states
                 .iter()
                 .fold(0u64, |acc, s| acc.saturating_add(s.reclaimed_bytes));
@@ -1299,21 +3159,95 @@ impl SleepController for ModelSleepController {
                 host_backup_bytes,
             });
         }
-        // Level-1 -> Level-2 downgrade while already sleeping: prepare tuning backups across
-        // every rank before committing any rank so a host OOM leaves all ranks intact at level 1.
+        // Fail closed when Host-VMM backing was explicitly requested but any rank lacks support.
+        let use_host_vmm_chunk_bytes = if let Some(chunk_bytes) = host_vmm_chunk_bytes
+            && level == SleepLevel::Level1
+        {
+            probe_all_ranks_host_vmm(&mut states)?;
+            Some(chunk_bytes)
+        } else {
+            None
+        };
+        if use_host_vmm_chunk_bytes.is_some() {
+            validate_ranks_host_headroom(
+                states.iter().map(|s| {
+                    (
+                        s.sleeping_level,
+                        host_vmm_backup_plan_bytes(
+                            s.level1_backup_bytes(),
+                            s.progressive_chunks.host_bytes(),
+                        ),
+                    )
+                }),
+                level,
+                super::memory::host_ram_bytes(),
+            )?;
+        } else {
+            validate_host_headroom_for_ranks(&states, level)?;
+        }
+        // Level-1 -> Level-2 downgrade while already sleeping: run preparation and commit on scoped
+        // rank threads so the caller thread-local CUDA context is never clobbered in same-process TP,
+        // and prepare across every rank before committing any rank so a host OOM leaves L1 intact.
         if level == SleepLevel::Level2
             && states
                 .iter()
                 .all(|s| s.sleeping_level == Some(SleepLevel::Level1))
         {
-            let prepared: Vec<Vec<(u64, Vec<u8>)>> = states
-                .iter()
-                .map(|state| state.prepare_downgrade_to_level2())
-                .collect::<Result<_>>()?;
+            let prep_res =
+                run_across_ranks_collect(&mut states, |state| state.prepare_downgrade_to_level2());
+            if states.iter().any(|s| s.poisoned) {
+                for state in &mut states {
+                    state.poisoned = true;
+                }
+                return Err(finalize_multi_rank_transition_error(
+                    "level-1 -> level-2 downgrade preparation",
+                    prep_res.err(),
+                    true,
+                ));
+            }
+            let prepared = prep_res?;
+            let commit_results: Vec<Result<SleepOutcome>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = states
+                    .iter_mut()
+                    .zip(prepared)
+                    .map(|(guard, extracted)| {
+                        let state: &mut RankVmmState = &mut **guard;
+                        scope.spawn(move || state.commit_downgrade_to_level2(extracted))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().map_err(|_| {
+                            Error::execution(
+                                ExecutionError::Worker,
+                                "VMM level-1 -> level-2 downgrade commit thread panicked",
+                            )
+                        })
+                    })
+                    .collect()
+            });
+            let mut outcomes = Vec::with_capacity(commit_results.len());
+            let mut first_panic = None;
+            for res in commit_results {
+                match res {
+                    Ok(outcome) => outcomes.push(outcome),
+                    Err(err) => {
+                        if first_panic.is_none() {
+                            first_panic = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_panic {
+                for state in &mut states {
+                    state.poisoned = true;
+                }
+                return Err(err);
+            }
             let mut reclaimed_bytes = 0u64;
             let mut kept_mapped_bytes = 0u64;
-            for (state, extracted) in states.iter_mut().zip(prepared) {
-                let outcome = state.commit_downgrade_to_level2(extracted);
+            for outcome in outcomes {
                 reclaimed_bytes = reclaimed_bytes.saturating_add(outcome.reclaimed_bytes);
                 kept_mapped_bytes = kept_mapped_bytes.saturating_add(outcome.kept_mapped_bytes);
             }
@@ -1324,8 +3258,6 @@ impl SleepController for ModelSleepController {
                 host_backup_bytes: 0,
             });
         }
-        // Guard against falling through into fresh-sleep DtoH backup / unmap if any rank is
-        // already sleeping (for example, inconsistent per-rank levels).
         if states.iter().any(|s| s.sleeping_level.is_some()) {
             for state in &mut states {
                 state.poisoned = true;
@@ -1334,9 +3266,6 @@ impl SleepController for ModelSleepController {
                 "VMM sleep ranks have inconsistent sleep states before entering sleep",
             ));
         }
-        // Run all CUDA context transitions on scoped worker threads so the caller's thread-local
-        // CUDA context (e.g., rank 0's execution context in same-process TP) is never clobbered,
-        // while also parallelizing multi-GPU synchronization, backup, and unmapping across ranks.
         // Phase 1 barrier: pause background workers and synchronize every rank BEFORE any unmap.
         if let Err(err) = run_across_ranks(&mut states, |state| {
             state.pause_workers()?;
@@ -1353,7 +3282,10 @@ impl SleepController for ModelSleepController {
                 .iter_mut()
                 .map(|guard| {
                     let state: &mut RankVmmState = &mut **guard;
-                    scope.spawn(move || state.backup_before_unmap(level))
+                    scope.spawn(move || match use_host_vmm_chunk_bytes {
+                        Some(chunk_bytes) => state.backup_before_unmap_host_vmm(chunk_bytes),
+                        None => state.backup_before_unmap(level),
+                    })
                 })
                 .collect();
             handles
@@ -1368,12 +3300,29 @@ impl SleepController for ModelSleepController {
                 })
                 .collect()
         });
-        if let Some(err) = backup_results.into_iter().find_map(Result::err) {
-            for state in &mut states {
+        let backup_err = backup_results
+            .into_iter()
+            .filter_map(Result::err)
+            .fold(None, select_cross_rank_error);
+        if let Some(err) = backup_err {
+            let _ = run_across_ranks(&mut states, |state| {
                 state.discard_pre_unmap_backups();
+                Ok(())
+            });
+            let any_poisoned = states.iter().any(|s| s.poisoned);
+            if any_poisoned {
+                for state in &mut states {
+                    state.poisoned = true;
+                }
+                return Err(finalize_multi_rank_transition_error(
+                    "sleep backup",
+                    Some(err),
+                    true,
+                ));
             }
             let resume_result = run_across_ranks(&mut states, |state| state.resume_workers());
-            let (final_err, poison) = finalize_backup_rollback(err, resume_result);
+            let (final_err, poison) =
+                finalize_backup_rollback("sleep backup", err, resume_result);
             if poison {
                 for state in &mut states {
                     state.poisoned = true;
@@ -1382,8 +3331,16 @@ impl SleepController for ModelSleepController {
             return Err(final_err);
         }
         // Phase 3: unmap unpinned VMM physical backing across all ranks.
-        // Any partial failure across ranks marks every rank poisoned so the caller fails closed.
-        let outcomes = match run_across_ranks_collect(&mut states, |state| state.unmap_vmm(level)) {
+        let level1_backing = (level == SleepLevel::Level1).then_some(
+            if use_host_vmm_chunk_bytes.is_some() {
+                Level1Backing::HostVmm
+            } else {
+                Level1Backing::HostRam
+            },
+        );
+        let outcomes = match run_across_ranks_collect(&mut states, |state| {
+            state.unmap_vmm(level, level1_backing)
+        }) {
             Ok(outcomes) => outcomes,
             Err(err) => {
                 for state in &mut states {
@@ -1408,7 +3365,7 @@ impl SleepController for ModelSleepController {
         })
     }
 
-    fn wake(&self) -> Result<WakeOutcome> {
+    fn wake_impl(&self, mode: WakeMode) -> Result<WakeOutcome> {
         let _guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
         let ranks = self.upgrade_ranks()?;
         let mut states = Vec::with_capacity(ranks.len());
@@ -1423,34 +3380,82 @@ impl SleepController for ModelSleepController {
         if states.iter().all(|s| s.sleeping_level.is_none()) {
             return Ok(WakeOutcome { restored_bytes: 0 });
         }
+        // Progressive Host-VMM wake requires single-host level-1 sleep and CUDA Host-VMM support.
+        let effective_mode = if let WakeMode::ProgressiveHostVmm {
+            upgrade_chunk_bytes,
+        } = mode
+        {
+            let any_multi_host = states.iter().any(|s| s.multi_host);
+            let all_sleeping_l1 = states
+                .iter()
+                .all(|s| s.sleeping_level == Some(SleepLevel::Level1));
+            validate_progressive_wake_preconditions(any_multi_host, all_sleeping_l1, true)?;
+            let probes =
+                run_across_ranks_collect(&mut states, |state| state.probe_host_vmm_support())?;
+            validate_progressive_wake_preconditions(
+                any_multi_host,
+                all_sleeping_l1,
+                probes.iter().all(Option::is_some),
+            )?;
+            // Classic-to-progressive upgrade allocates Host-VMM chunks only for aligned
+            // classic backups while retaining the original Vec<u8> backups until commit;
+            // preflight the exact incremental Host-VMM peak across ranks.
+            let mut upgrade_bytes = 0u64;
+            for (s, probe) in states.iter().zip(probes.iter()) {
+                if s.host_vmm_backups.is_empty() && !s.host_backups.is_empty() {
+                    let (_, alignment) = probe.expect("checked all probes are Some");
+                    let (specs, _) = plan_progressive_chunks(
+                        &s.fixed_allocations,
+                        alignment,
+                        upgrade_chunk_bytes,
+                    )?;
+                    for spec in specs {
+                        if slice_from_backups(&s.host_backups, spec.address, spec.nbytes)
+                            .is_some()
+                        {
+                            upgrade_bytes = upgrade_bytes.saturating_add(spec.nbytes as u64);
+                        }
+                    }
+                }
+            }
+            if upgrade_bytes > 0 {
+                validate_ranks_host_headroom(
+                    [(None, upgrade_bytes)],
+                    SleepLevel::Level1,
+                    super::memory::host_ram_bytes(),
+                )?;
+            }
+            mode
+        } else {
+            WakeMode::Blocking
+        };
+
         // Phase 1: stage VMM physical backing, multi-VA aliases, P2P grants, and weight restore
         // across every rank on scoped threads. Keep backups and `sleeping_level` intact until
         // every rank succeeds so a CUDA OOM on any rank rolls back cleanly and remains retryable.
-        let staged_results: Vec<Result<(WakeOutcome, Vec<(String, u64, usize)>)>> =
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = states
-                    .iter_mut()
-                    .map(|guard| {
-                        let state: &mut RankVmmState = &mut **guard;
-                        scope.spawn(move || state.wake_remap_and_restore_staged())
+        let staged_results: Vec<Result<(WakeOutcome, StagedWake)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = states
+                .iter_mut()
+                .map(|guard| {
+                    let state: &mut RankVmmState = &mut **guard;
+                    scope.spawn(move || state.wake_remap_and_restore_staged_with_mode(effective_mode))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(Error::execution(
+                            ExecutionError::Worker,
+                            "VMM wake rank worker thread panicked",
+                        ))
                     })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(Error::execution(
-                                ExecutionError::Worker,
-                                "VMM wake rank worker thread panicked",
-                            ))
-                        })
-                    })
-                    .collect()
-            });
+                })
+                .collect()
+        });
         let mut first_err: Option<Error> = None;
         let mut restored_bytes = 0u64;
-        let mut staged_per_rank: Vec<Option<Vec<(String, u64, usize)>>> =
-            Vec::with_capacity(states.len());
+        let mut staged_per_rank: Vec<Option<StagedWake>> = Vec::with_capacity(states.len());
         for res in staged_results {
             match res {
                 Ok((outcome, staged)) => {
@@ -1459,30 +3464,30 @@ impl SleepController for ModelSleepController {
                 }
                 Err(err) => {
                     staged_per_rank.push(None);
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
+                    first_err = select_cross_rank_error(first_err, err);
                 }
             }
         }
         if let Some(err) = first_err {
-            // Roll back any rank that succeeded in Phase 1 so the entire model remains cleanly
-            // sleeping with all host/tuning backups preserved for a retry.
             let rollback_ok = std::thread::scope(|scope| {
                 let handles: Vec<_> = states
                     .iter_mut()
-                    .zip(staged_per_rank.iter())
+                    .zip(staged_per_rank.iter_mut())
                     .filter_map(|(guard, staged)| {
-                        let staged = staged.as_deref()?;
+                        let staged = staged.as_mut()?;
                         let state: &mut RankVmmState = &mut **guard;
                         Some(scope.spawn(move || state.unmap_staged(staged)))
                     })
                     .collect();
-                handles
-                    .into_iter()
-                    .all(|h| h.join().ok().is_some_and(|r| r.is_ok()))
+                let mut all_ok = true;
+                for handle in handles {
+                    if !handle.join().ok().is_some_and(|r| r.is_ok()) {
+                        all_ok = false;
+                    }
+                }
+                all_ok
             });
-            if !rollback_ok {
+            if !rollback_ok || states.iter().any(|s| s.poisoned) {
                 for state in &mut states {
                     state.poisoned = true;
                 }
@@ -1493,9 +3498,30 @@ impl SleepController for ModelSleepController {
             return Err(err);
         }
         // Phase 2: reset and restart async-transfer workers, replay startup tuning graphs to
-        // rebuild pool directories, and start persistent workers once every rank's mappings and
+        // rebuild pool directories, and start persistent workers once every rank mappings and
         // peer grants are live.
         if let Err(err) = run_across_ranks(&mut states, |state| state.wake_workers_and_tuning()) {
+            // Release any newly created temporary host-VMM creation handles on scoped rank threads
+            // without unmapping live VAs that workers/tuning graphs may still be touching.
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = states
+                    .iter_mut()
+                    .zip(staged_per_rank.iter_mut())
+                    .filter_map(|(guard, staged)| {
+                        let staged = staged.as_mut()?;
+                        if staged.created_host_vmm.is_empty() {
+                            return None;
+                        }
+                        let state: &mut RankVmmState = &mut **guard;
+                        Some(scope.spawn(move || {
+                            state.release_created_host_vmm_handles(&mut staged.created_host_vmm);
+                        }))
+                    })
+                    .collect();
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
             let any_undrained = states.iter().any(|s| s.undrained_wake_work);
             if any_undrained {
                 self.undrained_work.store(true, Ordering::Release);
@@ -1508,11 +3534,145 @@ impl SleepController for ModelSleepController {
             }
             return Err(err);
         }
-        // Commit wake: all ranks are remapped, restored, and workers are running.
-        for state in &mut states {
-            state.commit_wake();
+        // Phase 3: commit wake across all ranks on scoped threads so caller-thread CUDA context
+        // is never clobbered when releasing blocking-wake Host-VMM handles or staging VA.
+        let commit_ok = std::thread::scope(|scope| {
+            let handles: Vec<_> = states
+                .iter_mut()
+                .zip(staged_per_rank)
+                .map(|(guard, staged)| {
+                    let state: &mut RankVmmState = &mut **guard;
+                    let staged = staged.unwrap_or_else(StagedWake::empty);
+                    scope.spawn(move || state.commit_wake_with_staged(staged))
+                })
+                .collect();
+            let mut all_ok = true;
+            for handle in handles {
+                if handle.join().is_err() {
+                    all_ok = false;
+                }
+            }
+            all_ok
+        });
+        if !commit_ok {
+            for state in &mut states {
+                state.poisoned = true;
+            }
+            return Err(Error::execution(
+                ExecutionError::Worker,
+                "VMM wake commit rank worker thread panicked",
+            ));
         }
         Ok(WakeOutcome { restored_bytes })
+    }
+}
+
+impl SleepController for ModelSleepController {
+    fn validate(&self, level: SleepLevel) -> Result<()> {
+        self.validate_with_backing(level, None)
+    }
+
+    fn validate_with_backing(
+        &self,
+        level: SleepLevel,
+        host_vmm_chunk_bytes: Option<usize>,
+    ) -> Result<()> {
+        if let Some(chunk_bytes) = host_vmm_chunk_bytes {
+            validate_host_vmm_sleep_request(level, chunk_bytes)?;
+        }
+        let _guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        let ranks = self.upgrade_ranks()?;
+        let mut states = Vec::with_capacity(ranks.len());
+        for rank in &ranks {
+            states.push(rank.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        let requested_backing = if host_vmm_chunk_bytes.is_some() {
+            Level1Backing::HostVmm
+        } else {
+            Level1Backing::HostRam
+        };
+        let all_sleeping_level = states.iter().all(|s| s.sleeping_level == Some(level));
+        let any_mismatched_l1_backing = states
+            .iter()
+            .any(|s| s.sleeping_level1_backing != Some(requested_backing));
+        validate_host_vmm_sleep_preconditions(
+            states.iter().any(|s| s.multi_host),
+            all_sleeping_level,
+            any_mismatched_l1_backing,
+            level,
+            host_vmm_chunk_bytes.is_some(),
+        )?;
+        for state in &states {
+            state.validate_sleepable(level)?;
+        }
+        if host_vmm_chunk_bytes.is_some() && level == SleepLevel::Level1 {
+            if !all_sleeping_level {
+                probe_all_ranks_host_vmm(&mut states)?;
+            }
+            validate_ranks_host_headroom(
+                states.iter().map(|s| {
+                    (
+                        s.sleeping_level,
+                        host_vmm_backup_plan_bytes(
+                            s.level1_backup_bytes(),
+                            s.progressive_chunks.host_bytes(),
+                        ),
+                    )
+                }),
+                level,
+                super::memory::host_ram_bytes(),
+            )?;
+        } else {
+            validate_host_headroom_for_ranks(&states, level)?;
+        }
+        Ok(())
+    }
+
+    fn status(&self) -> SleepStatus {
+        let Ok(ranks) = self.upgrade_ranks() else {
+            return SleepStatus::default();
+        };
+        aggregate_rank_sleep_status(ranks.iter().map(|rank| {
+            let state = rank.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                state.sleeping_level,
+                state.reclaimed_bytes,
+                state.kept_mapped_bytes,
+                state.host_backup_bytes,
+            )
+        }))
+    }
+
+    fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+        self.sleep_impl(level, None)
+    }
+
+    fn wake(&self) -> Result<WakeOutcome> {
+        self.wake_impl(WakeMode::Blocking)
+    }
+
+    fn sleep_with_host_vmm(
+        &self,
+        level: SleepLevel,
+        chunk_bytes: usize,
+    ) -> Result<SleepOutcome> {
+        validate_host_vmm_sleep_request(level, chunk_bytes)?;
+        self.sleep_impl(level, Some(chunk_bytes))
+    }
+
+    fn wake_with_mode(&self, mode: WakeMode) -> Result<WakeOutcome> {
+        if let WakeMode::ProgressiveHostVmm { upgrade_chunk_bytes } = mode {
+            validate_progressive_chunk_bytes("upgrade_chunk_bytes", upgrade_chunk_bytes)?;
+        }
+        self.wake_impl(mode)
+    }
+
+    fn progressive_status(&self) -> ProgressivePromotionStatus {
+        self.progressive_status_impl()
+    }
+
+    fn promote_budget_bytes(&self, budget_bytes_per_rank: usize) -> Result<PromotionStepOutcome> {
+        self.promote_budget_bytes_impl(budget_bytes_per_rank)
     }
 
     fn has_undrained_work(&self) -> bool {
@@ -1552,7 +3712,7 @@ fn run_across_ranks_collect<T: Send>(
             })
             .collect();
         let mut results = Vec::with_capacity(handles.len());
-        let mut first_err = None;
+        let mut chosen_err: Option<Error> = None;
         for handle in handles {
             let outcome = handle.join().unwrap_or_else(|_| {
                 Err(Error::execution(
@@ -1563,25 +3723,91 @@ fn run_across_ranks_collect<T: Send>(
             match outcome {
                 Ok(value) => results.push(value),
                 Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
+                    chosen_err = select_cross_rank_error(chosen_err, err);
                 }
             }
         }
-        if let Some(err) = first_err {
+        if let Some(err) = chosen_err {
             return Err(err);
         }
         Ok(results)
     })
 }
 
-fn finalize_backup_rollback(backup_err: Error, resume_result: Result<()>) -> (Error, bool) {
+fn check_promotion_vram_headroom(
+    free_bytes: usize,
+    required_bytes: usize,
+    rank: usize,
+) -> Result<()> {
+    if free_bytes < required_bytes {
+        return Err(Error::admission(
+            AdmissionError::Capacity,
+            format!(
+                "insufficient free GPU VRAM ({free_bytes} B free < {required_bytes} B needed) to promote progressive chunk on rank {rank}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn probe_all_ranks_host_vmm(
+    states: &mut [std::sync::MutexGuard<'_, RankVmmState>],
+) -> Result<Vec<(Location, usize)>> {
+    let probes = run_across_ranks_collect(states, |state| state.probe_host_vmm_support())?;
+    if !probes.iter().all(Option::is_some) {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "backing=host_vmm sleep requires CUDA Host-VMM support on all ranks",
+        ));
+    }
+    Ok(probes.into_iter().map(Option::unwrap).collect())
+}
+
+fn cross_rank_error_severity(err: &Error) -> u8 {
+    match err {
+        Error::Execution(_) => 3,
+        Error::Admission(AdmissionError::Capacity(_)) => 1,
+        Error::Admission(_) => 2,
+        _ => 3,
+    }
+}
+
+/// Give fatal execution errors highest precedence, followed by non-retryable admission errors
+/// (`Feature`/`Invalid`/`Conflict`/`Unavailable`) over retryable `Capacity` errors across ranks.
+fn select_cross_rank_error(current: Option<Error>, next: Error) -> Option<Error> {
+    match current {
+        None => Some(next),
+        Some(prev) => {
+            if cross_rank_error_severity(&next) > cross_rank_error_severity(&prev) {
+                Some(next)
+            } else {
+                Some(prev)
+            }
+        }
+    }
+}
+
+fn map_non_poisoned_oom(err: Error, poisoned: bool, context: &str, rank: usize) -> Error {
+    if !poisoned && is_cuda_oom(&err) {
+        Error::admission(
+            AdmissionError::Capacity,
+            format!("{context} on rank {rank}: {err}"),
+        )
+    } else {
+        err
+    }
+}
+
+fn finalize_backup_rollback(
+    phase: &str,
+    phase_err: Error,
+    resume_result: Result<()>,
+) -> (Error, bool) {
     match resume_result {
-        Ok(()) => (backup_err, false),
+        Ok(()) => (phase_err, false),
         Err(resume_err) => (
             invalid(format!(
-                "sleep backup failed ({backup_err}) and worker resume rollback failed: {resume_err}"
+                "{phase} failed ({phase_err}) and worker resume rollback failed: {resume_err}"
             )),
             true,
         ),
@@ -1601,6 +3827,7 @@ pub(super) fn range_overlaps(start: u64, nbytes: u64, other_start: u64, other_nb
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execution::DEFAULT_PROGRESSIVE_CHUNK_BYTES;
 
     #[test]
     fn range_overlap_identifies_roce_counter_allocations() {
@@ -2098,15 +4325,39 @@ mod tests {
     #[test]
     fn backup_rollback_poisons_and_fails_closed_when_worker_resume_fails() {
         let oom = Error::admission(AdmissionError::Capacity, "host backup OOM");
-        let (err, poison) = finalize_backup_rollback(oom.clone(), Ok(()));
+        let (err, poison) = finalize_backup_rollback("sleep backup", oom.clone(), Ok(()));
         assert!(!poison);
         assert!(matches!(err, Error::Admission(AdmissionError::Capacity(_))));
 
         let resume_err = invalid("cuGraphLaunch(persistent_worker) failed");
-        let (err, poison) = finalize_backup_rollback(oom, Err(resume_err));
+        let (err, poison) =
+            finalize_backup_rollback("sleep backup", oom.clone(), Err(resume_err.clone()));
         assert!(poison);
         assert!(matches!(err, Error::Execution(_)));
+        assert!(err.to_string().contains("sleep backup failed"));
         assert!(err.to_string().contains("worker resume rollback failed"));
+
+        let (promo_err, promo_poison) =
+            finalize_backup_rollback("progressive promotion", oom, Err(resume_err));
+        assert!(promo_poison);
+        assert!(promo_err.to_string().contains("progressive promotion failed"));
+        assert!(!promo_err.to_string().contains("sleep backup failed"));
+
+        // Non-poisoned CUDA OOM maps to retryable Capacity; poisoned OOM stays fatal.
+        let cuda_oom = Error::Execution(ExecutionError::Driver(crate::error::CudaError {
+            operation: "cuMemSetAccess".to_owned(),
+            code: crate::runtime_core::driver::CUDA_ERROR_OUT_OF_MEMORY,
+            name: "CUDA_ERROR_OUT_OF_MEMORY".to_owned(),
+            description: "out of memory".to_owned(),
+        }));
+        assert!(matches!(
+            map_non_poisoned_oom(cuda_oom.clone(), false, "staging backup", 0),
+            Error::Admission(AdmissionError::Capacity(_))
+        ));
+        assert!(matches!(
+            map_non_poisoned_oom(cuda_oom, true, "staging backup", 0),
+            Error::Execution(ExecutionError::Driver(_))
+        ));
     }
 
     #[test]
@@ -2493,12 +4744,18 @@ mod tests {
             reload_plan: None,
             active_mappings,
             sleeping_level: None,
+            sleeping_level1_backing: None,
             poisoned: false,
             undrained_wake_work: false,
             reclaimed_bytes: 0,
             kept_mapped_bytes: 0,
             host_backup_bytes: 0,
             host_backups: Vec::new(),
+            host_vmm_backups: Vec::new(),
+            host_vmm_location: None,
+            host_vmm_alignment: 0,
+            progressive_chunks: ProgressiveChunkTracker::default(),
+            promotion_staging: None,
             tuning_backups: Vec::new(),
         }));
         let controller = ModelSleepController::new(vec![Arc::downgrade(&vmm)]);
@@ -2716,5 +4973,925 @@ mod tests {
             let _ = (driver.context_destroy)(context);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_progressive_chunks_partitions_aligned_and_falls_back_on_unaligned() {
+        let gran = 2usize << 20;
+        let allocs = vec![
+            FixedVmmAllocation {
+                name: "pinned_roce".into(),
+                address: 0x1000_0000,
+                nbytes: 4 << 20,
+                pinned: true,
+                preserve_in_level1: true,
+                zero_on_level2_wake: false,
+            },
+            FixedVmmAllocation {
+                name: "scratch".into(),
+                address: 0x2000_0000,
+                nbytes: 8 << 20,
+                pinned: false,
+                preserve_in_level1: false,
+                zero_on_level2_wake: true,
+            },
+            FixedVmmAllocation {
+                name: "weights_aligned".into(),
+                address: 0x4000_0000,
+                nbytes: 40 << 20,
+                pinned: false,
+                preserve_in_level1: true,
+                zero_on_level2_wake: false,
+            },
+            FixedVmmAllocation {
+                name: "weights_unaligned_size".into(),
+                address: 0x8000_0000,
+                nbytes: (2 << 20) + 4096,
+                pinned: false,
+                preserve_in_level1: true,
+                zero_on_level2_wake: false,
+            },
+            FixedVmmAllocation {
+                name: "weights_unaligned_addr".into(),
+                address: 0x9000_1000,
+                nbytes: 4 << 20,
+                pinned: false,
+                preserve_in_level1: true,
+                zero_on_level2_wake: false,
+            },
+        ];
+
+        // Request 15 MiB -> rounds up to 16 MiB (multiple of 2 MiB alignment); 40 MiB splits into 16 + 16 + 8 MiB.
+        let (chunks, fallbacks) = plan_progressive_chunks(&allocs, gran, 15 << 20).unwrap();
+        assert_eq!(fallbacks, vec!["weights_unaligned_size", "weights_unaligned_addr"]);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(
+            chunks[0],
+            ProgressiveChunkSpec {
+                allocation_name: "weights_aligned".into(),
+                address: 0x4000_0000,
+                nbytes: 16 << 20,
+            }
+        );
+        assert_eq!(
+            chunks[1],
+            ProgressiveChunkSpec {
+                allocation_name: "weights_aligned".into(),
+                address: 0x4000_0000 + (16u64 << 20),
+                nbytes: 16 << 20,
+            }
+        );
+        assert_eq!(
+            chunks[2],
+            ProgressiveChunkSpec {
+                allocation_name: "weights_aligned".into(),
+                address: 0x4000_0000 + (32u64 << 20),
+                nbytes: 8 << 20,
+            }
+        );
+        assert!(plan_progressive_chunks(&allocs, 0, 16 << 20).is_err());
+        assert!(matches!(
+            plan_progressive_chunks(&allocs, gran, 0),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+        assert_eq!(checked_lcm(2 << 20, 4 << 20), Some(4 << 20));
+        assert_eq!(checked_lcm(0, 2 << 20), None);
+    }
+
+    #[test]
+    fn progressive_chunk_tracker_budget_selection_conservation_and_anti_livelock() {
+        let chunks = vec![
+            HostVmmBackupChunk {
+                allocation_name: "w".into(),
+                address: 0x1000_0000,
+                nbytes: 16 << 20,
+                host_handle: 101,
+                reused_from_progressive: false,
+            },
+            HostVmmBackupChunk {
+                allocation_name: "w".into(),
+                address: 0x1100_0000,
+                nbytes: 16 << 20,
+                host_handle: 102,
+                reused_from_progressive: false,
+            },
+            HostVmmBackupChunk {
+                allocation_name: "w".into(),
+                address: 0x1200_0000,
+                nbytes: 8 << 20,
+                host_handle: 103,
+                reused_from_progressive: false,
+            },
+        ];
+        let mut tracker = ProgressiveChunkTracker::from_host_chunks(chunks);
+        let s0 = tracker.status();
+        assert!(s0.active);
+        assert_eq!(s0.total_chunks, 3);
+        assert_eq!(s0.host_chunks, 3);
+        assert_eq!(s0.device_chunks, 0);
+        assert_eq!(s0.host_bytes, 40 << 20);
+        assert_eq!(s0.device_bytes + s0.host_bytes, s0.total_bytes);
+
+        // Zero budget selects nothing.
+        assert!(tracker.select_next_batch(0).is_empty());
+
+        // Tiny budget (1 byte < 16 MiB chunk) still selects 1 chunk to prevent livelock.
+        assert_eq!(tracker.select_next_batch(1), vec![0]);
+        assert_eq!(tracker.mark_promoted(0), Some(101));
+        let s1 = tracker.status();
+        assert!(s1.active);
+        assert_eq!(s1.device_chunks, 1);
+        assert_eq!(s1.host_chunks, 2);
+        assert_eq!(s1.device_bytes, 16 << 20);
+        assert_eq!(s1.host_bytes, 24 << 20);
+        assert_eq!(s1.device_bytes + s1.host_bytes, s1.total_bytes);
+
+        // 24 MiB budget packs remaining 16 MiB + 8 MiB exactly.
+        assert_eq!(tracker.select_next_batch(24 << 20), vec![1, 2]);
+
+        // Smaller tail chunk packs into leftover fence budget when middle chunk exceeds remainder.
+        let tail_tracker = ProgressiveChunkTracker::from_host_chunks(vec![
+            HostVmmBackupChunk {
+                allocation_name: "w".into(),
+                address: 0x2000_0000,
+                nbytes: 40 << 20,
+                host_handle: 201,
+                reused_from_progressive: false,
+            },
+            HostVmmBackupChunk {
+                allocation_name: "w".into(),
+                address: 0x2280_0000,
+                nbytes: 40 << 20,
+                host_handle: 202,
+                reused_from_progressive: false,
+            },
+            HostVmmBackupChunk {
+                allocation_name: "w".into(),
+                address: 0x2500_0000,
+                nbytes: 20 << 20,
+                host_handle: 203,
+                reused_from_progressive: false,
+            },
+        ]);
+        assert_eq!(tail_tracker.select_next_batch(64 << 20), vec![0, 2]);
+
+        // VRAM headroom preflight rejects shortfalls as retryable Capacity before worker pause.
+        assert!(check_promotion_vram_headroom(64 << 20, 64 << 20, 0).is_ok());
+        assert!(matches!(
+            check_promotion_vram_headroom((16 << 20) - 1, 16 << 20, 0),
+            Err(Error::Admission(AdmissionError::Capacity(_)))
+        ));
+        assert_eq!(tracker.mark_promoted(1), Some(102));
+        assert_eq!(tracker.mark_promoted(2), Some(103));
+        let s2 = tracker.status();
+        assert!(!s2.active);
+        assert_eq!(s2.device_chunks, 3);
+        assert_eq!(s2.host_chunks, 0);
+        assert_eq!(s2.device_bytes, 40 << 20);
+        assert_eq!(s2.host_bytes, 0);
+        assert!(tracker.select_next_batch(64 << 20).is_empty());
+    }
+
+    #[test]
+    fn progressive_chunk_tracker_preserves_handles_on_partial_promotion_and_teardown() {
+        let chunks = vec![
+            HostVmmBackupChunk {
+                allocation_name: "w".into(),
+                address: 0x2000_0000,
+                nbytes: 16 << 20,
+                host_handle: 201,
+                reused_from_progressive: false,
+            },
+            HostVmmBackupChunk {
+                allocation_name: "w".into(),
+                address: 0x2100_0000,
+                nbytes: 16 << 20,
+                host_handle: 202,
+                reused_from_progressive: false,
+            },
+            HostVmmBackupChunk {
+                allocation_name: "w".into(),
+                address: 0x2200_0000,
+                nbytes: 16 << 20,
+                host_handle: 203,
+                reused_from_progressive: false,
+            },
+        ];
+        let mut tracker = ProgressiveChunkTracker::from_host_chunks(chunks);
+        // Simulate chunk 0 promoted, chunk 1 hits OOM (so chunk 1 and 2 remain HostVmm).
+        assert_eq!(tracker.mark_promoted(0), Some(201));
+        assert_eq!(tracker.select_next_batch(16 << 20), vec![1]);
+        assert_eq!(tracker.host_bytes(), 32 << 20);
+
+        // Teardown drains only the still-owned HostVmm handles (202, 203), never double-releasing 201.
+        let drained = tracker.take_all_host_handles();
+        assert_eq!(drained, vec![202, 203]);
+        assert!(!tracker.is_active());
+        assert!(tracker.take_all_host_handles().is_empty());
+    }
+
+    #[test]
+    fn slice_ranges_in_chunks_handles_single_straddling_and_gapped_spans() {
+        let chunks = vec![
+            (0x1000_0000u64, 16usize << 20),
+            (0x1100_0000u64, 16usize << 20),
+            (0x1300_0000u64, 16usize << 20), // intentional 16 MiB gap before chunk 2
+        ];
+        // Single-chunk interior span
+        assert_eq!(
+            slice_ranges_in_chunks(&chunks, 0x1000_1000, 4096),
+            Some(vec![(0, 0x1000, 4096)])
+        );
+        // Span straddling boundary between chunk 0 and chunk 1
+        let boundary = 0x1100_0000u64;
+        assert_eq!(
+            slice_ranges_in_chunks(&chunks, boundary - 2048, 4096),
+            Some(vec![(0, (16 << 20) - 2048, 2048), (1, 0, 2048)])
+        );
+        // Span crossing the gap into chunk 2 fails closed
+        assert_eq!(
+            slice_ranges_in_chunks(&chunks, 0x11FF_F000, 0x100_2000),
+            None
+        );
+        // Zero-length span succeeds vacuously
+        assert_eq!(slice_ranges_in_chunks(&chunks, 0, 0), Some(Vec::new()));
+
+        // Unsorted chunks preserve original indices via O(log C + k) path
+        let unsorted = vec![
+            (0x1200_0000, 16 << 20),
+            (0x1000_0000, 16 << 20),
+            (0x1100_0000, 16 << 20),
+        ];
+        assert_eq!(
+            slice_ranges_in_chunks(&unsorted, 0x10FF_F000, 0x2000),
+            Some(vec![(1, (16 << 20) - 0x1000, 0x1000), (2, 0, 0x1000)])
+        );
+
+        // Large 4096-chunk allocation slices cleanly in O(log C + k)
+        let many: Vec<(u64, usize)> = (0..4096u64)
+            .map(|i| (0x4000_0000 + i * (16 << 20), 16 << 20))
+            .collect();
+        let all = slice_ranges_in_chunks(&many, 0x4000_0000, 4096 * (16 << 20)).unwrap();
+        assert_eq!(all.len(), 4096);
+        assert_eq!(all[0], (0, 0, 16 << 20));
+        assert_eq!(all[4095], (4095, 0, 16 << 20));
+    }
+
+    #[test]
+    fn progressive_wake_headroom_discount_and_aggregation() {
+        // Mid-promotion re-sleep headroom discounts already-held Host-VMM chunks.
+        assert_eq!(host_vmm_backup_plan_bytes(64 << 20, 32 << 20), 32 << 20);
+        assert_eq!(host_vmm_backup_plan_bytes(64 << 20, 96 << 20), 0);
+
+        let agg = aggregate_progressive_status([
+            ProgressivePromotionStatus {
+                active: true,
+                total_chunks: 4,
+                device_chunks: 1,
+                host_chunks: 3,
+                total_bytes: 64 << 20,
+                device_bytes: 16 << 20,
+                host_bytes: 48 << 20,
+            },
+            ProgressivePromotionStatus {
+                active: false,
+                total_chunks: 4,
+                device_chunks: 4,
+                host_chunks: 0,
+                total_bytes: 64 << 20,
+                device_bytes: 64 << 20,
+                host_bytes: 0,
+            },
+        ]);
+        assert!(agg.active);
+        assert_eq!(agg.total_chunks, 8);
+        assert_eq!(agg.device_chunks, 5);
+        assert_eq!(agg.host_chunks, 3);
+        assert_eq!(agg.total_bytes, 128 << 20);
+        assert_eq!(agg.device_bytes, 80 << 20);
+        assert_eq!(agg.host_bytes, 48 << 20);
+    }
+
+    #[test]
+    fn reclaimed_device_bytes_excludes_host_vmm_chunks_and_staging_blocks_mapped_reuse() {
+        let mut host_vmm_ranges = HashSet::new();
+        host_vmm_ranges.insert((0x1000_0000, 16 << 20));
+        host_vmm_ranges.insert((0x1100_0000, 16 << 20));
+        // Host-VMM chunks free 0 GPU VRAM bytes on re-sleep; Device chunks report their full size.
+        assert_eq!(
+            reclaimed_device_bytes_for_mapping(0x1000_0000, 16 << 20, &host_vmm_ranges),
+            0
+        );
+        assert_eq!(
+            reclaimed_device_bytes_for_mapping(0x1200_0000, 16 << 20, &host_vmm_ranges),
+            16 << 20
+        );
+
+        let unmapped = PromotionStaging {
+            va: 0x5000_0000,
+            reserved_bytes: 16 << 20,
+            mapped_bytes: None,
+        };
+        assert!(!unmapped.is_mapped());
+        assert!(unmapped.can_reuse(16 << 20));
+        assert!(!unmapped.can_reuse(32 << 20));
+
+        let stuck_mapped = PromotionStaging {
+            va: 0x5000_0000,
+            reserved_bytes: 16 << 20,
+            mapped_bytes: Some(16 << 20),
+        };
+        assert!(stuck_mapped.is_mapped());
+        assert!(!stuck_mapped.can_reuse(16 << 20));
+
+        // Poisoned rank MUST override another rank retryable AdmissionError::Capacity OOM.
+        let oom = Error::admission(AdmissionError::Capacity, "rank 0 OOM");
+        let poisoned_err =
+            finalize_multi_rank_transition_error("progressive promotion", Some(oom), true);
+        assert!(!matches!(poisoned_err, Error::Admission(AdmissionError::Capacity(_))));
+        assert!(poisoned_err.to_string().contains("non-retryable"));
+        assert!(poisoned_err.to_string().contains("rank 0 OOM"));
+
+        // Non-poisoned OOM preserves AdmissionError::Capacity so callers can retry.
+        let retryable = finalize_multi_rank_transition_error(
+            "progressive promotion",
+            Some(Error::admission(AdmissionError::Capacity, "rank 0 OOM")),
+            false,
+        );
+        assert!(matches!(retryable, Error::Admission(AdmissionError::Capacity(_))));
+    }
+
+    #[test]
+    fn empty_rank_controller_rejects_progressive_sleep_wake_and_promote() {
+        let controller = ModelSleepController::new(Vec::new());
+        assert!(matches!(
+            controller.sleep_with_host_vmm(SleepLevel::Level1, 0),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+        assert!(matches!(
+            controller.sleep_with_host_vmm(SleepLevel::Level2, DEFAULT_PROGRESSIVE_CHUNK_BYTES),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+        // Overflowing chunk_bytes must return AdmissionError::Invalid (HTTP 400), never fatal ExecutionError.
+        assert!(matches!(
+            plan_progressive_chunks(&[], 2 * 1024 * 1024, usize::MAX),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+        // Fatal ExecutionError must always take precedence over retryable AdmissionError across ranks.
+        let cap = Error::admission(AdmissionError::Capacity, "rank 0 oom");
+        let exec = Error::execution(ExecutionError::Worker, "rank 1 fatal");
+        let chosen = select_cross_rank_error(select_cross_rank_error(None, cap.clone()), exec.clone());
+        assert!(matches!(chosen, Some(Error::Execution(_))));
+        let chosen_rev = select_cross_rank_error(select_cross_rank_error(None, exec), cap);
+        assert!(matches!(chosen_rev, Some(Error::Execution(_))));
+        assert!(matches!(
+            controller.wake_with_mode(WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes: 0,
+            }),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+        assert!(matches!(
+            controller.sleep_with_host_vmm(SleepLevel::Level1, DEFAULT_PROGRESSIVE_CHUNK_BYTES),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            controller.wake_with_mode(WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+            }),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            controller.promote_budget_bytes(1),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+        assert_eq!(
+            controller.progressive_status(),
+            ProgressivePromotionStatus::default()
+        );
+        // Non-retryable admission errors take precedence over retryable Capacity across ranks.
+        let cap2 = Error::admission(AdmissionError::Capacity, "rank 0 oom");
+        let feat = Error::admission(AdmissionError::Feature, "rank 1 unsupported");
+        let picked = select_cross_rank_error(select_cross_rank_error(None, cap2.clone()), feat.clone());
+        assert!(matches!(picked, Some(Error::Admission(AdmissionError::Feature(_)))));
+        let picked_rev = select_cross_rank_error(select_cross_rank_error(None, feat), cap2);
+        assert!(matches!(picked_rev, Some(Error::Admission(AdmissionError::Feature(_)))));
+    }
+
+    #[test]
+    fn sleep_controller_default_trait_methods_fail_closed_for_host_vmm_and_progressive() {
+        struct ClassicOnlyController;
+        impl SleepController for ClassicOnlyController {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> SleepStatus {
+                SleepStatus::default()
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 0,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 0,
+                })
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                Ok(WakeOutcome { restored_bytes: 0 })
+            }
+        }
+        let ctrl = ClassicOnlyController;
+        assert!(ctrl.validate_with_backing(SleepLevel::Level1, None).is_ok());
+        assert!(matches!(
+            ctrl.validate_with_backing(SleepLevel::Level1, Some(DEFAULT_PROGRESSIVE_CHUNK_BYTES)),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            ctrl.validate_with_backing(SleepLevel::Level2, Some(DEFAULT_PROGRESSIVE_CHUNK_BYTES)),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+        assert!(matches!(
+            ctrl.sleep_with_host_vmm(SleepLevel::Level1, DEFAULT_PROGRESSIVE_CHUNK_BYTES),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+        assert!(ctrl.wake_with_mode(WakeMode::Blocking).is_ok());
+        assert!(matches!(
+            ctrl.wake_with_mode(WakeMode::ProgressiveHostVmm {
+                upgrade_chunk_bytes: DEFAULT_PROGRESSIVE_CHUNK_BYTES,
+            }),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+    }
+
+    #[test]
+    fn multi_host_mismatched_backing_and_unsupported_host_vmm_preconditions_fail_closed() {
+        // SF1: multi-host rejects Host-VMM sleep and progressive wake before any state transition.
+        assert!(matches!(
+            validate_host_vmm_sleep_preconditions(true, false, false, SleepLevel::Level1, true),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+        assert!(validate_host_vmm_sleep_preconditions(true, false, false, SleepLevel::Level1, false).is_ok());
+        assert!(matches!(
+            validate_progressive_wake_preconditions(true, true, true),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+
+        // SF2: mismatched L1 backing re-sleep returns Conflict; matching L1 re-sleep stays Ok.
+        assert!(matches!(
+            validate_host_vmm_sleep_preconditions(false, true, true, SleepLevel::Level1, true),
+            Err(Error::Admission(AdmissionError::Conflict(_)))
+        ));
+        assert!(matches!(
+            validate_host_vmm_sleep_preconditions(false, true, true, SleepLevel::Level1, false),
+            Err(Error::Admission(AdmissionError::Conflict(_)))
+        ));
+        assert!(validate_host_vmm_sleep_preconditions(false, true, false, SleepLevel::Level1, true).is_ok());
+        assert!(validate_host_vmm_sleep_preconditions(false, true, false, SleepLevel::Level1, false).is_ok());
+
+        // SF3: progressive wake fails closed on non-L1 or unsupported Host-VMM (never silently downgrades).
+        assert!(matches!(
+            validate_progressive_wake_preconditions(false, false, true),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+        assert!(matches!(
+            validate_progressive_wake_preconditions(false, true, false),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+        assert!(validate_progressive_wake_preconditions(false, true, true).is_ok());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_cuda_vmm_morph_progressive_wake_replay_and_promote() {
+        use std::ptr::null;
+
+        use crate::runtime_core::driver::{
+            CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_MEMORYTYPE_DEVICE, CopyEndpoint, CopyParams,
+        };
+
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        let driver = Arc::new(Driver::load().expect("load CUDA driver"));
+        let mut device = 0i32;
+        let mut context = null_mut();
+        let mut integrated_attr = 0i32;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(INTEGRATED)",
+                    (driver.device_attribute)(
+                        &mut integrated_attr,
+                        CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                        device,
+                    ),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxCreate_v2", (driver.context_create)(&mut context, 0, device))
+                .unwrap();
+        }
+        let integrated = integrated_attr != 0;
+        if integrated {
+            unsafe {
+                let _ = (driver.context_destroy)(context);
+            }
+            return;
+        }
+
+        let dev_props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location { kind: 1, device },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        let mut dev_gran = 0usize;
+        unsafe {
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity(dev)",
+                    (driver.granularity)(&mut dev_gran, &dev_props, 0),
+                )
+                .unwrap();
+        }
+        let host_probe = unsafe { super::super::host::host_vmm_properties(&driver, device) }
+            .expect("probe host_vmm_properties");
+        let Some((_, host_gran)) = host_probe else {
+            unsafe {
+                let _ = (driver.context_destroy)(context);
+            }
+            return;
+        };
+        let alignment = checked_lcm(dev_gran, host_gran).unwrap();
+        let chunk_bytes = round_up_alignment(16 << 20, alignment).unwrap();
+        let weights_bytes = chunk_bytes * 4; // 64 MiB (4 chunks of 16 MiB)
+        let output_bytes = weights_bytes;
+        let total_va = weights_bytes + output_bytes;
+        let mut base_va = 0u64;
+        unsafe {
+            driver
+                .check(
+                    "cuMemAddressReserve",
+                    (driver.reserve)(&mut base_va, total_va, alignment, 0, 0),
+                )
+                .unwrap();
+        }
+        let weights_va = base_va;
+        let output_va = base_va + weights_bytes as u64;
+
+        let map_device_slab = |va: u64, nbytes: usize| unsafe {
+            let mut physical = 0u64;
+            driver
+                .check(
+                    "cuMemCreate(morph_test)",
+                    (driver.physical_create)(&mut physical, nbytes, &dev_props, 0),
+                )
+                .unwrap();
+            let rc = (driver.map)(va, nbytes, 0, physical, 0);
+            let _ = (driver.physical_release)(physical);
+            driver.check("cuMemMap(morph_test)", rc).unwrap();
+            let access = Access {
+                location: Location { kind: 1, device },
+                flags: 3,
+            };
+            driver
+                .check("cuMemSetAccess(morph_test)", (driver.access)(va, nbytes, &access, 1))
+                .unwrap();
+        };
+        map_device_slab(weights_va, weights_bytes);
+        map_device_slab(output_va, output_bytes);
+
+        // Fill `weights` with deterministic pattern covering every chunk and boundary.
+        let expected: Vec<u8> = (0..weights_bytes)
+            .map(|i| (((i.wrapping_mul(131)) ^ (i >> 11) ^ 0xA7) & 0xFF) as u8)
+            .collect();
+        unsafe {
+            driver
+                .check(
+                    "cuMemcpyHtoD_v2(weights)",
+                    (driver.upload)(weights_va, expected.as_ptr().cast(), expected.len()),
+                )
+                .unwrap();
+            driver.check("cuCtxSynchronize", (driver.context_sync)()).unwrap();
+        }
+
+        // Build a single pre-captured CUDA graph copying `weights_va -> output_va` (zero recapture).
+        let mut stream = null_mut();
+        let mut graph = null_mut();
+        let mut graph_exec = null_mut();
+        unsafe {
+            driver
+                .check("cuStreamCreate", (driver.stream_create)(&mut stream, 0))
+                .unwrap();
+            driver
+                .check("cuGraphCreate", (driver.graph_create)(&mut graph, 0))
+                .unwrap();
+            let mut node = null_mut();
+            let params = CopyParams {
+                source: CopyEndpoint {
+                    memory_type: CU_MEMORYTYPE_DEVICE as i32,
+                    device: weights_va,
+                    pitch: weights_bytes,
+                    height: 1,
+                    ..CopyEndpoint::default()
+                },
+                destination: CopyEndpoint {
+                    memory_type: CU_MEMORYTYPE_DEVICE as i32,
+                    device: output_va,
+                    pitch: output_bytes,
+                    height: 1,
+                    ..CopyEndpoint::default()
+                },
+                width: weights_bytes,
+                height: 1,
+                depth: 1,
+            };
+            driver
+                .check(
+                    "cuGraphAddMemcpyNode",
+                    (driver.graph_copy)(&mut node, graph, null(), 0, &params, context),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (driver.graph_instantiate)(&mut graph_exec, graph, 0),
+                )
+                .unwrap();
+            driver
+                .check("cuGraphUpload", (driver.graph_upload)(graph_exec, stream))
+                .unwrap();
+            driver.check("cuStreamSynchronize", (driver.stream_sync)(stream)).unwrap();
+            let _ = (driver.graph_destroy)(graph);
+        }
+
+        let replay_and_verify = |label: &str| {
+            let mut actual = vec![0u8; weights_bytes];
+            unsafe {
+                driver
+                    .check("cuCtxSetCurrent", (driver.context_set)(context))
+                    .unwrap();
+                driver
+                    .check("cuMemsetD8_v2(clear_out)", (driver.zero)(output_va, 0, output_bytes))
+                    .unwrap();
+                driver
+                    .check("cuCtxSynchronize(clear)", (driver.context_sync)())
+                    .unwrap();
+                driver
+                    .check("cuGraphLaunch", (driver.graph_launch)(graph_exec, stream))
+                    .unwrap();
+                driver
+                    .check("cuStreamSynchronize", (driver.stream_sync)(stream))
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(verify)",
+                        (driver.download)(actual.as_mut_ptr().cast(), output_va, actual.len()),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuCtxSynchronize(verify)", (driver.context_sync)())
+                    .unwrap();
+            }
+            assert_eq!(actual, expected, "bit-exact graph replay mismatch at {label}");
+        };
+
+        // Include a tuning span that straddles chunk 0 / chunk 1 boundary to test L1->L2 downgrade.
+        let straddle_va = weights_va + chunk_bytes as u64 - 2048;
+        let straddle_len = 4096usize;
+        let expected_straddle = expected[(chunk_bytes - 2048)..(chunk_bytes + 2048)].to_vec();
+
+        let mut allocation_bases = HashMap::new();
+        allocation_bases.insert("weights".into(), weights_va);
+        allocation_bases.insert("output".into(), output_va);
+        let mut active_mappings = HashMap::new();
+        active_mappings.insert("weights".into(), vec![(weights_va, weights_bytes)]);
+        active_mappings.insert("output".into(), vec![(output_va, output_bytes)]);
+        let vmm = Arc::new(Mutex::new(RankVmmState {
+            driver: Arc::clone(&driver),
+            context,
+            execution_context: context,
+            device,
+            rank: 0,
+            integrated,
+            multi_host: false,
+            peer_readers: HashMap::new(),
+            persistent_worker: None,
+            async_transfers: Vec::new(),
+            wake_tuning_graphs: Vec::new(),
+            has_non_vmm_device_allocations: false,
+            fixed_allocations: vec![
+                FixedVmmAllocation {
+                    name: "weights".into(),
+                    address: weights_va,
+                    nbytes: weights_bytes,
+                    pinned: false,
+                    preserve_in_level1: true,
+                    zero_on_level2_wake: false,
+                },
+                FixedVmmAllocation {
+                    name: "output".into(),
+                    address: output_va,
+                    nbytes: output_bytes,
+                    pinned: false,
+                    preserve_in_level1: false,
+                    zero_on_level2_wake: true,
+                },
+            ],
+            shared_cache: None,
+            allocation_bases,
+            reload_plan: None,
+            active_mappings,
+            sleeping_level: None,
+            sleeping_level1_backing: None,
+            poisoned: false,
+            undrained_wake_work: false,
+            reclaimed_bytes: 0,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+            host_backups: Vec::new(),
+            host_vmm_backups: Vec::new(),
+            host_vmm_location: None,
+            host_vmm_alignment: 0,
+            progressive_chunks: ProgressiveChunkTracker::default(),
+            promotion_staging: None,
+            tuning_backups: Vec::new(),
+        }));
+        let controller = ModelSleepController::new(vec![Arc::downgrade(&vmm)]);
+
+        // 0. Baseline replay parity.
+        replay_and_verify("baseline");
+
+        // 1. Measure baseline blocking Level-1 wake latency.
+        controller.sleep(SleepLevel::Level1).unwrap();
+        let t_block = Instant::now();
+        controller.wake().unwrap();
+        let blocking_wake_ms = t_block.elapsed().as_secs_f64() * 1000.0;
+        replay_and_verify("after_blocking_wake");
+
+        // 2. MORPH-VMM: sleep into Host-VMM handles and wake instantaneously.
+        let sleep_out = controller
+            .sleep_with_host_vmm(SleepLevel::Level1, chunk_bytes)
+            .unwrap();
+        assert_eq!(sleep_out.host_backup_bytes, weights_bytes as u64);
+
+        let t_morph = Instant::now();
+        controller
+            .wake_with_mode(WakeMode::ProgressiveHostVmm { upgrade_chunk_bytes: chunk_bytes })
+            .unwrap();
+        let morph_wake_ms = t_morph.elapsed().as_secs_f64() * 1000.0;
+
+        let st0 = controller.progressive_status();
+        assert!(st0.active);
+        assert_eq!(st0.total_chunks, 4);
+        assert_eq!(st0.host_chunks, 4);
+        assert_eq!(st0.device_chunks, 0);
+        assert_eq!(st0.host_bytes, weights_bytes as u64);
+
+        // Immediate pre-captured graph replay while 100% Host-VMM backed (zero recapture!).
+        let t_replay = Instant::now();
+        replay_and_verify("morph_100pct_host_vmm");
+        let first_replay_ms = t_replay.elapsed().as_secs_f64() * 1000.0;
+
+        // 3. Promote 2 chunks (50% Device GDDR7 / 50% Host-VMM) and verify mixed-residency replay.
+        let t_prom = Instant::now();
+        let step1 = controller.promote_budget_bytes(1).unwrap();
+        let promote_one_chunk_ms = t_prom.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(step1.promoted_chunks, 1);
+        assert_eq!(step1.remaining_chunks, 3);
+        assert!(!step1.complete);
+
+        let step2 = controller.promote_budget_bytes(1).unwrap();
+        assert_eq!(step2.promoted_chunks, 1);
+        assert_eq!(step2.remaining_chunks, 2);
+        let st_mid = controller.progressive_status();
+        assert_eq!(st_mid.device_chunks, 2);
+        assert_eq!(st_mid.host_chunks, 2);
+        replay_and_verify("morph_50pct_mixed_residency");
+
+        // 4. Mid-promotion re-sleep (reuses the 2 live Host-VMM chunks zero-copy) -> instant wake.
+        //    Verify `reclaimed_bytes` counts ONLY Device VRAM freed (2 promoted weight chunks +
+        //    output slab), NOT the 2 chunks still resident in Host-VMM!
+        let mid_sleep = controller
+            .sleep_with_host_vmm(SleepLevel::Level1, chunk_bytes)
+            .unwrap();
+        assert_eq!(mid_sleep.host_backup_bytes, weights_bytes as u64);
+        assert_eq!(
+            mid_sleep.reclaimed_bytes,
+            (chunk_bytes * 2 + output_bytes) as u64
+        );
+        controller
+            .wake_with_mode(WakeMode::ProgressiveHostVmm { upgrade_chunk_bytes: chunk_bytes })
+            .unwrap();
+        assert_eq!(controller.progressive_status().host_chunks, 4);
+        replay_and_verify("morph_after_mid_promotion_resleep");
+
+        // 5. Promote remaining 64 MiB in 32 MiB budgets until 100% Device GDDR7.
+        let b1 = controller.promote_budget_bytes(chunk_bytes * 2).unwrap();
+        assert_eq!(b1.promoted_chunks, 2);
+        assert_eq!(b1.remaining_chunks, 2);
+        let b2 = controller.promote_budget_bytes(chunk_bytes * 2).unwrap();
+        assert_eq!(b2.promoted_chunks, 2);
+        assert_eq!(b2.remaining_chunks, 0);
+        assert!(b2.complete);
+        assert!(!controller.progressive_status().active);
+        replay_and_verify("morph_100pct_device_promoted");
+
+        // 6a. Cross-mode: Host-VMM sleep -> Blocking wake -> replay parity. Unbind the caller
+        //     thread context (null) before invoking the controller so any accidental caller-thread
+        //     `cuCtxSetCurrent(rank_ctx)` would be caught immediately.
+        unsafe {
+            driver
+                .check("cuCtxSetCurrent(unbind_caller)", (driver.context_set)(null_mut()))
+                .unwrap();
+        }
+        controller
+            .sleep_with_host_vmm(SleepLevel::Level1, chunk_bytes)
+            .unwrap();
+        controller.wake().unwrap();
+        let mut caller_ctx_after = context;
+        unsafe {
+            driver
+                .check("cuCtxGetCurrent(after)", (driver.context_get)(&mut caller_ctx_after))
+                .unwrap();
+        }
+        assert!(
+            caller_ctx_after.is_null(),
+            "controller transition must not bind rank context onto caller thread"
+        );
+        unsafe {
+            driver
+                .check("cuCtxSetCurrent(rebind_test)", (driver.context_set)(context))
+                .unwrap();
+        }
+        assert!(!controller.progressive_status().active);
+        replay_and_verify("cross_mode_blocking_wake_from_host_vmm");
+
+        // 6b. Cross-mode upgrade-on-wake: classic Vec<u8> L1 sleep -> ProgressiveHostVmm wake ->
+        //     replay -> promote 1 chunk -> classic L1 sleep mid-promotion -> blocking wake.
+        controller.sleep(SleepLevel::Level1).unwrap();
+        controller
+            .wake_with_mode(WakeMode::ProgressiveHostVmm { upgrade_chunk_bytes: chunk_bytes })
+            .unwrap();
+        assert_eq!(controller.progressive_status().host_chunks, 4);
+        replay_and_verify("cross_mode_classic_l1_to_progressive_wake");
+        controller.promote_budget_bytes(1).unwrap();
+        let classic_mid = controller.sleep(SleepLevel::Level1).unwrap();
+        assert_eq!(
+            classic_mid.reclaimed_bytes,
+            (chunk_bytes + output_bytes) as u64
+        );
+        controller.wake().unwrap();
+        assert!(!controller.progressive_status().active);
+        replay_and_verify("cross_mode_classic_sleep_mid_promotion");
+
+        // 7. L1 -> L2 downgrade via ModelSleepController::sleep(SleepLevel::Level2) exercises the
+        //    scoped-thread path, extracts the boundary-straddling tuning span from Host-VMM backups,
+        //    and releases all Host-VMM physical handles cleanly.
+        controller
+            .sleep_with_host_vmm(SleepLevel::Level1, chunk_bytes)
+            .unwrap();
+        {
+            let mut guard = vmm.lock().unwrap();
+            guard.reload_plan = Some(DeviceReloadPlan {
+                source_path: PathBuf::new(),
+                device_plan: DeviceLoadPlan::default(),
+                relocations: Vec::new(),
+                capacity_target: None,
+                tuning_output_spans: vec![(straddle_va, straddle_len)],
+            });
+        }
+        let l2 = controller.sleep(SleepLevel::Level2).unwrap();
+        assert_eq!(l2.level, 2);
+        assert_eq!(l2.host_backup_bytes, 0);
+        {
+            let guard = vmm.lock().unwrap();
+            assert!(guard.host_vmm_backups.is_empty());
+            assert_eq!(guard.tuning_backups.len(), 1);
+            assert_eq!(guard.tuning_backups[0].0, straddle_va);
+            assert_eq!(guard.tuning_backups[0].1, expected_straddle);
+        }
+
+        eprintln!(
+            "MORPH-VMM 64 MiB SM120 proof: blocking_wake={blocking_wake_ms:.3} ms,              morph_wake={morph_wake_ms:.3} ms ({:.1}x faster wake),              first_replay={first_replay_ms:.3} ms, promote_16mib_chunk={promote_one_chunk_ms:.3} ms",
+            blocking_wake_ms / morph_wake_ms.max(1e-6),
+        );
+
+        // Clean teardown.
+        let remaining = vmm.lock().unwrap().take_teardown_mappings();
+        unsafe {
+            driver
+                .check("cuCtxSetCurrent", (driver.context_set)(context))
+                .unwrap();
+            for (addr, len) in remaining {
+                let _ = (driver.unmap)(addr, len);
+            }
+            let _ = (driver.executable_destroy)(graph_exec);
+            let _ = (driver.stream_destroy)(stream);
+            let _ = (driver.release_address)(base_va, total_va);
+            let _ = (driver.context_destroy)(context);
+        }
     }
 }

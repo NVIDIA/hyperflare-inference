@@ -201,9 +201,22 @@ configured and bypass generation admission limits so operators can manage a
 paused or sleeping server (`helios/src/server.rs`,
 `helios/src/runtime_core/sleep.rs`):
 
-- `GET /v1/sleep`: returns `{"is_sleeping", "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes"}` (HTTP 503 if the runtime is unavailable).
-- `POST /v1/sleep`: accepts optional `level` (`1` or `2`, default `1`) and
-  `timeout_seconds` (`1..=3600`, default `30`) in query parameters or JSON body.
+- `GET /v1/sleep`: returns `{"is_sleeping", "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes"}` (HTTP 503 if the runtime is unavailable). When progressive Host-VMM -> Device-VMM background promotion is active or has halted with chunks still resident in Host-VMM (`host_chunks > 0`), also includes `"progressive": {"active", "total_chunks", "device_chunks", "host_chunks", "total_bytes", "device_bytes", "host_bytes"}` (`"active": false` when halted, omitted once promotion completes with `host_chunks == 0`).
+- `POST /v1/sleep`: accepts optional `level` (`1` or `2`, default `1`),
+  `timeout_seconds` (`1..=3600`, default `30`), `backing` (`"host_ram"` default
+  or `"host_vmm"` for single-host level 1), and `chunk_bytes` (positive byte
+  granularity up to `isize::MAX` when `backing="host_vmm"`, default `16777216`,
+  rounded up to `lcm(device_granularity, host_granularity)` when partitioning
+  chunks, which determines `total_chunks`) in query parameters or JSON body.
+  `backing="host_vmm"` stores level-1 weight backups in granule-aligned
+  `CU_MEM_LOCATION_TYPE_HOST` VMM handles, probing Host-VMM support during
+  pre-validation and failing closed with HTTP 400 (`unsupported_feature`) before
+  pausing admission or evicting prefix-cache checkpoints if any rank lacks CUDA
+  Host-VMM support or on multi-host clusters or diffusion runtimes (and HTTP 400
+  for `level=2`).
+  Re-sleeping at level 1 with a different `backing` while already sleeping at
+  level 1 returns HTTP 409 Conflict; re-sleeping with the matching `backing`
+  remains idempotent.
   Pauses HTTP admission, waits up to `timeout_seconds` for in-flight requests and
   any attached Selene offload transfers to drain (returning HTTP 409 Conflict
   and resuming admission on drain timeout or pinned-checkpoint conflict), evicts
@@ -230,7 +243,36 @@ paused or sleeping server (`helios/src/server.rs`,
   distributed clusters serving `Execution.async_transfers` cores reject sleep
   with HTTP 400 (`unsupported_feature`). While sleeping, generation routes
   return HTTP 503 (`server is sleeping`).
-- `POST /v1/wake_up`: recreates VMM physical handles across the retained fixed
+- `POST /v1/wake_up`: accepts optional `mode` (`"blocking"` default or
+  `"progressive"` for single-host level-1 wakes; empty body or `{}` remains
+  valid, unknown query or JSON fields return HTTP 400) and `upgrade_chunk_bytes`
+  (positive byte granularity up to `isize::MAX` when `mode="progressive"`,
+  default `16777216`, rounded up to `lcm(device_granularity, host_granularity)`
+  when partitioning chunks, which determines `total_chunks`) in query parameters
+  or JSON body. `mode="progressive"` is
+  rejected with HTTP 400 when sleeping at level 2 and fails closed with HTTP 400
+  (`unsupported_feature`) if any rank lacks CUDA Host-VMM support or on
+  multi-host clusters or diffusion runtimes. With `mode="progressive"` on
+  level-1 sleep, weights backed by Host-VMM (or upgraded from host RAM backups
+  after host-memory headroom preflight) are mapped zero-copy across their
+  retained fixed device virtual addresses so serving resumes immediately, while
+  the worker incrementally promotes `max(64 MiB, aligned_chunk_bytes)` per rank
+  (`DEFAULT_IDLE_PROMOTION_BUDGET_BYTES = 64 MiB`, always promoting at least one
+  chunk per fence so larger aligned chunks make forward progress) per quiesced
+  idle pause/sync fence back into local Device VRAM. Before pausing workers,
+  each rank preflights `cuMemGetInfo_v2` free VRAM for its next chunk so obvious
+  VRAM shortfalls skip worker teardown/respawn; each committed fence executes
+  `pause_workers`, `cuCtxSynchronize`, and `resume_workers` across ranks,
+  exposing `"progressive"` progress in the wake response and `GET /v1/sleep`
+  until complete. On consecutive no-progress VRAM OOM failures, the worker
+  applies capped exponential backoff (1s, 2s, 4s, 8s, 16s), logs a warning, and
+  halts background promotion retries on the 6th consecutive no-progress failure
+  (reporting `"progressive": {"active": false, ...}` with the remaining
+  `host_chunks`/`host_bytes` on `GET /v1/sleep` while continuing to serve safely
+  from remaining Host-VMM chunks). Re-sleeping with `backing="host_vmm"` while promotion is still
+  active reuses already-resident Host-VMM chunks on ranks with pending
+  promotion (preserving their active chunk geometry) while any rank whose
+  promotion already finished partitions freshly using `chunk_bytes`. Recreates VMM physical handles across the retained fixed
   virtual addresses (preserving multi-VA physical aliasing in shared KV/state
   pools and cross-GPU P2P access grants), restores weights (host RAM for level
   `1`, direct-I/O core reload plus relocations and saved non-`DEVICE_POOL`
