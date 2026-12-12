@@ -243,7 +243,7 @@ fn named_calls_strip_answer_text_and_validate_before_emitting_other_tools() {
             assert!(enc.outputs[0].blocks.iter().any(|b| matches!(b, Block::Reasoning(s) if s == "考え")));
             assert!(enc.outputs[0].blocks.iter().any(|b| matches!(b,
                 Block::Tool { name, arguments, .. } if name == "lookup" && arguments == "{\"query\":\"café\"}")));
-            for value in frames.iter().map(|f| &f.data).chain(std::iter::once(&enc.response())) {
+            for value in frames.iter().map(|f| &*f.data).chain(std::iter::once(&enc.response())) {
                 let text = value.to_string();
                 assert!(!text.contains("Answer ✓") && !text.contains("Done"));
             }

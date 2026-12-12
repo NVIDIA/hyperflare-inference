@@ -55,6 +55,20 @@ struct Call {
     ended: bool,
 }
 
+pub(crate) enum ChatDelta<'a> {
+    Content(&'a str),
+    Reasoning(&'a str),
+    ToolBegin {
+        index: usize,
+        id: &'a str,
+        name: &'a str,
+    },
+    ToolArguments {
+        index: usize,
+        arguments: &'a str,
+    },
+}
+
 pub(crate) struct Accumulator {
     id: String,
     content: String,
@@ -74,52 +88,101 @@ impl Accumulator {
     pub(crate) fn has_tools(&self) -> bool {
         !self.calls.is_empty()
     }
+    /// Borrowed, zero-DOM equivalent of single-event `apply` for streaming Chat chunks.
+    pub(crate) fn apply_one<'a>(&'a mut self, event: &'a Event) -> Result<Option<ChatDelta<'a>>> {
+        match event {
+            Event::TokenLogprobs(_) | Event::ContentLogprobs(_) => Ok(None),
+            Event::Content(text) => {
+                if text.is_empty() {
+                    Ok(None)
+                } else {
+                    self.content.push_str(text);
+                    Ok(Some(ChatDelta::Content(text.as_str())))
+                }
+            }
+            Event::Reasoning(text) => {
+                if text.is_empty() {
+                    Ok(None)
+                } else {
+                    self.reasoning.push_str(text);
+                    Ok(Some(ChatDelta::Reasoning(text.as_str())))
+                }
+            }
+            Event::ToolBegin { index, name, id } => {
+                if *index != self.calls.len() || name.is_empty() {
+                    return Err(
+                        "tool call must begin once with a sequential index and nonempty name"
+                            .into(),
+                    );
+                }
+                let id = id
+                    .clone()
+                    .unwrap_or_else(|| synthesize_tool_call_id(&self.id, *index));
+                if id.is_empty() || self.calls.iter().any(|call| call.id == id) {
+                    return Err("tool call IDs must be nonempty and unique".into());
+                }
+                self.calls.push(Call {
+                    id,
+                    name: name.clone(),
+                    arguments: String::new(),
+                    ended: false,
+                });
+                let call = self.calls.last().unwrap();
+                Ok(Some(ChatDelta::ToolBegin {
+                    index: *index,
+                    id: call.id.as_str(),
+                    name: call.name.as_str(),
+                }))
+            }
+            Event::ToolArguments { index, text } => {
+                let call = self
+                    .calls
+                    .get_mut(*index)
+                    .filter(|call| !call.ended)
+                    .ok_or("tool arguments require an open call")?;
+                if call.arguments.len().saturating_add(text.len()) > 8 * 1024 * 1024 {
+                    return Err("tool arguments exceed the 8 MiB response bound".into());
+                }
+                call.arguments.push_str(text);
+                Ok(Some(ChatDelta::ToolArguments {
+                    index: *index,
+                    arguments: text.as_str(),
+                }))
+            }
+            Event::ToolEnd { index } => {
+                let call = self
+                    .calls
+                    .get_mut(*index)
+                    .filter(|call| !call.ended)
+                    .ok_or("tool end requires an open call")?;
+                let value: Value = serde_json::from_str(&call.arguments).map_err(|error| {
+                    crate::ExecutionError::State(crate::Failure::caused_by(
+                        format!("tool arguments are not valid JSON: {error}"),
+                        error,
+                    ))
+                })?;
+                if !value.is_object() {
+                    return Err("tool arguments must encode a JSON object".into());
+                }
+                call.ended = true;
+                Ok(None)
+            }
+        }
+    }
+    #[cfg(test)]
     pub(crate) fn apply(&mut self, events: Vec<Event>) -> Result<Vec<Value>> {
         let mut deltas: Vec<Value> = Vec::new();
         for event in events {
-            match event {
-                Event::TokenLogprobs(_) | Event::ContentLogprobs(_) => {},
-                Event::Content(text) => {
-                    if !text.is_empty() {
-                        self.content.push_str(&text);
-                        deltas.push(json!({"content":text}));
-                    }
+            match self.apply_one(&event)? {
+                None => {}
+                Some(ChatDelta::Content(text)) => deltas.push(json!({"content": text})),
+                Some(ChatDelta::Reasoning(text)) => {
+                    deltas.push(json!({"reasoning_content": text}));
                 }
-                Event::Reasoning(text) => {
-                    if !text.is_empty() {
-                        self.reasoning.push_str(&text);
-                        deltas.push(json!({"reasoning_content":text}));
-                    }
-                }
-                Event::ToolBegin { index, name, id } => {
-                    if index != self.calls.len() || name.is_empty() {
-                        return Err(
-                            "tool call must begin once with a sequential index and nonempty name"
-                                .into(),
-                        );
-                    }
-                    let id = id.unwrap_or_else(|| synthesize_tool_call_id(&self.id, index));
-                    if id.is_empty() || self.calls.iter().any(|call| call.id == id) {
-                        return Err("tool call IDs must be nonempty and unique".into());
-                    }
-                    self.calls.push(Call {
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments: String::new(),
-                        ended: false,
-                    });
+                Some(ChatDelta::ToolBegin { index, id, name }) => {
                     deltas.push(json!({"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":""}}]}));
                 }
-                Event::ToolArguments { index, text } => {
-                    let call = self
-                        .calls
-                        .get_mut(index)
-                        .filter(|call| !call.ended)
-                        .ok_or("tool arguments require an open call")?;
-                    if call.arguments.len().saturating_add(text.len()) > 8 * 1024 * 1024 {
-                        return Err("tool arguments exceed the 8 MiB response bound".into());
-                    }
-                    call.arguments.push_str(&text);
+                Some(ChatDelta::ToolArguments { index, arguments }) => {
                     if let Some(previous) = deltas
                         .last_mut()
                         .and_then(|v| v.get_mut("tool_calls"))
@@ -131,30 +194,13 @@ impl Accumulator {
                             .as_str()
                             .unwrap_or("")
                             .to_owned()
-                            + &text;
+                            + arguments;
                         previous["function"]["arguments"] = Value::String(args);
                     } else {
                         deltas.push(
-                            json!({"tool_calls":[{"index":index,"function":{"arguments":text}}]}),
+                            json!({"tool_calls":[{"index":index,"function":{"arguments":arguments}}]}),
                         );
                     }
-                }
-                Event::ToolEnd { index } => {
-                    let call = self
-                        .calls
-                        .get_mut(index)
-                        .filter(|call| !call.ended)
-                        .ok_or("tool end requires an open call")?;
-                    let value: Value = serde_json::from_str(&call.arguments).map_err(|error| {
-                        crate::ExecutionError::State(crate::Failure::caused_by(
-                            format!("tool arguments are not valid JSON: {error}"),
-                            error,
-                        ))
-                    })?;
-                    if !value.is_object() {
-                        return Err("tool arguments must encode a JSON object".into());
-                    }
-                    call.ended = true;
                 }
             }
         }

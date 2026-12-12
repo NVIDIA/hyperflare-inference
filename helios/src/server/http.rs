@@ -664,7 +664,7 @@ pub(super) async fn start_generation(
         }
         for mut frame in encoder.start() {
             if let Some(ids) = &prompt_ids {
-                frame.data["prompt_token_ids"] = json!(ids);
+                frame.data_mut()["prompt_token_ids"] = json!(ids);
             }
             yield Delivery::Frame(frame);
         }
@@ -793,11 +793,7 @@ pub(super) async fn start_generation(
                         if continuous_usage {
                             data["usage"] = encoder.usage_value();
                         }
-                        yield Delivery::Frame(Frame {
-                            event: None,
-                            data,
-                            done: false,
-                        });
+                        yield Delivery::Frame(Frame::json(data));
                     }
                     Ok(vec![])
                 }
@@ -824,13 +820,13 @@ pub(super) async fn start_generation(
                                 reused_prompt_tokens,
                                 stop_sequence,
                             )?;
-                            if protocol == Protocol::Chat {
+                            if protocol == Protocol::Chat && observation.writes_finish() {
                                 for frame in &mut final_frames {
                                     if !frame.done
                                         && frame.data["choices"][0]["finish_reason"].is_string()
                                     {
                                         observation.finish(
-                                            &mut frame.data,
+                                            frame.data_mut(),
                                             &encoder.usage_value(),
                                             reused_prompt_tokens,
                                             (ingress_ns, enqueue_ns),
@@ -1010,7 +1006,7 @@ pub(super) async fn generate(
         let events = delivery.filter_map(move |event| {
             let event = match event {
                 Delivery::Frame(frame) => {
-                    if super::latency::stream_text(&frame.data) { first_response.output(); }
+                    if frame.has_stream_text() { first_response.output(); }
                     Some(Ok::<_, Infallible>(frame.sse()))
                 }
                 Delivery::Failed(error, frame) => {

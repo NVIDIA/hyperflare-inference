@@ -10,10 +10,12 @@ use crate::{
     output::{Event, Termination},
     server::{
         inference::{Tool, ToolChoice},
-        output::{Accumulator, Block, Change, ResponseOutput, drops_unfinished_call},
+        output::{Accumulator, Block, Change, ChatDelta, ResponseOutput, drops_unfinished_call},
     },
 };
+use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
+use std::sync::OnceLock;
 use sha2::{Digest, Sha256};
 
 pub(super) fn thinking_signature(text: &str) -> String {
@@ -75,38 +77,440 @@ fn build_responses_tools(tools: &[Tool]) -> Value {
     }
     Value::Array(out)
 }
+/// Lazy JSON frame payload: hot streaming frames store their directly serialized
+/// JSON string and only materialize a `serde_json::Value` DOM if a caller inspects
+/// or mutates `frame.data`.
+#[derive(Clone, Debug)]
+pub(crate) struct FrameData {
+    serialized: Option<String>,
+    parsed: OnceLock<Value>,
+}
+
+impl FrameData {
+    fn from_serialized(json: String) -> Self {
+        Self {
+            serialized: Some(json),
+            parsed: OnceLock::new(),
+        }
+    }
+
+    fn from_value(value: Value) -> Self {
+        let parsed = OnceLock::new();
+        let _ = parsed.set(value);
+        Self {
+            serialized: None,
+            parsed,
+        }
+    }
+
+    fn into_json_string(mut self) -> String {
+        if let Some(json) = self.serialized.take() {
+            json
+        } else {
+            self.parsed.get().unwrap_or(&Value::Null).to_string()
+        }
+    }
+
+    fn as_value(&self) -> &Value {
+        self.parsed.get_or_init(|| {
+            self.serialized
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or(Value::Null)
+        })
+    }
+
+    fn as_value_mut(&mut self) -> &mut Value {
+        if self.parsed.get().is_none() {
+            let value = self
+                .serialized
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or(Value::Null);
+            let _ = self.parsed.set(value);
+        }
+        self.serialized = None;
+        self.parsed
+            .get_mut()
+            .expect("FrameData parsed value initialized")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_serialized_only(&self) -> bool {
+        self.serialized.is_some() && self.parsed.get().is_none()
+    }
+}
+
+impl std::ops::Deref for FrameData {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        self.as_value()
+    }
+}
+
+impl<I: serde_json::value::Index> std::ops::Index<I> for FrameData {
+    type Output = Value;
+
+    fn index(&self, index: I) -> &Value {
+        &self.as_value()[index]
+    }
+}
+
+impl PartialEq<Value> for FrameData {
+    fn eq(&self, other: &Value) -> bool {
+        self.as_value() == other
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
-    pub event: Option<String>,
-    pub data: Value,
+    pub event: Option<&'static str>,
+    pub data: FrameData,
     pub done: bool,
+    has_stream_text: bool,
+    sequence_number: Option<u64>,
 }
+
 impl Frame {
-    fn json(data: Value) -> Self {
+    pub(crate) fn json(data: Value) -> Self {
         Self {
             event: None,
-            data,
+            data: FrameData::from_value(data),
             done: false,
+            has_stream_text: false,
+            sequence_number: None,
         }
     }
-    fn named(name: &str, data: Value) -> Self {
+
+    fn named(name: &'static str, data: Value) -> Self {
         Self {
-            event: Some(name.into()),
-            data,
+            event: Some(name),
+            data: FrameData::from_value(data),
             done: false,
+            has_stream_text: false,
+            sequence_number: None,
         }
     }
+
+    fn serialized<T: Serialize>(
+        event: Option<&'static str>,
+        payload: &T,
+        capacity_hint: usize,
+        has_stream_text: bool,
+        sequence_number: Option<u64>,
+    ) -> Self {
+        let mut buf = Vec::with_capacity(capacity_hint);
+        serde_json::to_writer(&mut buf, payload)
+            .expect("infallible serialization of streaming frame view");
+        let json = String::from_utf8(buf).expect("serde_json emits valid UTF-8");
+        Self {
+            event,
+            data: FrameData::from_serialized(json),
+            done: false,
+            has_stream_text,
+            sequence_number,
+        }
+    }
+
+    fn done_frame() -> Self {
+        Self {
+            event: None,
+            data: FrameData::from_value(Value::Null),
+            done: true,
+            has_stream_text: false,
+            sequence_number: None,
+        }
+    }
+
+    pub(crate) fn has_stream_text(&self) -> bool {
+        if self.data.serialized.is_some() {
+            self.has_stream_text
+        } else {
+            crate::server::latency::stream_text(self.data.as_value())
+        }
+    }
+
+    pub(crate) fn sequence_number(&self) -> Option<u64> {
+        if self.data.serialized.is_some() {
+            self.sequence_number
+        } else {
+            self.data
+                .as_value()
+                .get("sequence_number")
+                .and_then(Value::as_u64)
+        }
+    }
+
+    pub(crate) fn is_responses_terminal(&self) -> bool {
+        if self.data.serialized.is_some() {
+            matches!(
+                self.event,
+                Some("response.completed" | "response.incomplete")
+            )
+        } else {
+            matches!(
+                self.data
+                    .as_value()
+                    .get("type")
+                    .and_then(Value::as_str),
+                Some("response.completed" | "response.incomplete")
+            )
+        }
+    }
+
+    pub(crate) fn data_mut(&mut self) -> &mut Value {
+        self.data.as_value_mut()
+    }
+
+    pub(crate) fn into_json_text(self) -> String {
+        self.data.into_json_string()
+    }
+
     pub fn sse(self) -> axum::response::sse::Event {
         let mut event = axum::response::sse::Event::default();
         if let Some(name) = self.event {
             event = event.event(name);
         }
         event.data(if self.done {
-            "[DONE]".into()
+            "[DONE]".to_owned()
         } else {
-            self.data.to_string()
+            self.data.into_json_string()
         })
     }
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct MultimodalTokensView {
+    image: usize,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct PromptTokensDetailsView {
+    cached_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    multimodal_tokens: Option<MultimodalTokensView>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct CompletionTokensDetailsView {
+    reasoning_tokens: u64,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct ChatCompletionsUsageView {
+    prompt_tokens: usize,
+    completion_tokens: u64,
+    total_tokens: u64,
+    prompt_tokens_details: PromptTokensDetailsView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completion_tokens_details: Option<CompletionTokensDetailsView>,
+}
+
+#[derive(Clone, Copy)]
+enum OptionalUsageView {
+    Omit,
+    Null,
+    Present(ChatCompletionsUsageView),
+}
+
+impl OptionalUsageView {
+    fn is_omit(&self) -> bool {
+        matches!(self, Self::Omit)
+    }
+}
+
+impl Serialize for OptionalUsageView {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Omit | Self::Null => serializer.serialize_none(),
+            Self::Present(usage) => usage.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct EmptyObjectView {}
+
+#[derive(Serialize)]
+struct ChatRoleDeltaView {
+    role: &'static str,
+    content: &'static str,
+}
+
+#[derive(Serialize)]
+struct ChatContentDeltaView<'a> {
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatReasoningDeltaView<'a> {
+    reasoning_content: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatToolBeginFnView<'a> {
+    name: &'a str,
+    arguments: &'static str,
+}
+
+#[derive(Serialize)]
+struct ChatToolBeginItemView<'a> {
+    index: usize,
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: ChatToolBeginFnView<'a>,
+}
+
+#[derive(Serialize)]
+struct ChatToolBeginDeltaView<'a> {
+    tool_calls: [ChatToolBeginItemView<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct ChatToolArgsFnView<'a> {
+    arguments: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatToolArgsItemView<'a> {
+    index: usize,
+    function: ChatToolArgsFnView<'a>,
+}
+
+#[derive(Serialize)]
+struct ChatToolArgsDeltaView<'a> {
+    tool_calls: [ChatToolArgsItemView<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct ChatChoiceView<'a, D: Serialize> {
+    index: usize,
+    delta: D,
+    finish_reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<&'a Value>,
+}
+
+#[derive(Serialize)]
+struct ChatChunkView<'a, D: Serialize> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [ChatChoiceView<'a, D>; 1],
+    #[serde(skip_serializing_if = "OptionalUsageView::is_omit")]
+    usage: OptionalUsageView,
+}
+
+#[derive(Serialize)]
+struct CompletionsChoiceView<'a> {
+    index: usize,
+    text: &'a str,
+    logprobs: Option<&'a Value>,
+    finish_reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct CompletionsChunkView<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [CompletionsChoiceView<'a>; 1],
+    #[serde(skip_serializing_if = "OptionalUsageView::is_omit")]
+    usage: OptionalUsageView,
+}
+
+#[derive(Serialize)]
+struct UsageOnlyChunkView<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [EmptyObjectView; 0],
+    usage: ChatCompletionsUsageView,
+}
+
+#[derive(Serialize)]
+struct MessagesTextDeltaView<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct MessagesThinkingDeltaView<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    thinking: &'a str,
+}
+
+#[derive(Serialize)]
+struct MessagesJsonDeltaView<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    partial_json: &'a str,
+}
+
+#[derive(Serialize)]
+struct MessagesSignatureDeltaView<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    signature: &'a str,
+}
+
+#[derive(Serialize)]
+struct MessagesBlockDeltaFrameView<D: Serialize> {
+    index: usize,
+    delta: D,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct MessagesBlockStopFrameView {
+    index: usize,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct MessagesStopFrameView {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+struct ResponsesItemId<'a>(&'a str, usize);
+
+impl Serialize for ResponsesItemId<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("item_{}_{}", self.0, self.1))
+    }
+}
+
+#[derive(Serialize)]
+struct ResponsesTextDeltaFrameView<'a> {
+    item_id: ResponsesItemId<'a>,
+    output_index: usize,
+    delta: &'a str,
+    content_index: usize,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sequence_number: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<&'a [Value]>,
+}
+
+#[derive(Serialize)]
+struct ResponsesToolArgsDeltaFrameView<'a> {
+    item_id: ResponsesItemId<'a>,
+    output_index: usize,
+    delta: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sequence_number: u64,
 }
 #[derive(Clone, Default)]
 struct Usage {
@@ -310,8 +714,7 @@ impl Encoder {
             if self.echo_logprobs { crate::server::logprobs::append_legacy(&mut self.prompt_legacy[index], legacy); }
             return Ok(vec![]);
         }
-        let mut frame = self.chunk(index, json!(""), Value::Null);
-        frame.data["choices"][0]["logprobs"] = legacy;
+        let frame = self.completions_chunk_frame(index, "", Some(&legacy), None);
         Ok(vec![frame])
     }
 
@@ -334,7 +737,7 @@ impl Encoder {
     pub fn report_reasoning_tokens(&mut self, index: usize, tokens: u32) {
         self.usage[index].reasoning = tokens;
     }
-    fn named(&mut self, name: &str, mut data: Value) -> Frame {
+    fn named(&mut self, name: &'static str, mut data: Value) -> Frame {
         data["type"] = json!(name);
         if self.protocol == Protocol::Responses {
             data["sequence_number"] = json!(self.sequence);
@@ -342,20 +745,230 @@ impl Encoder {
         }
         Frame::named(name, data)
     }
-    fn chunk(&self, index: usize, delta: Value, finish: Value) -> Frame {
-        let mut data = if self.protocol == Protocol::Completions {
-            json!({"id":self.id,"object":"text_completion","created":self.created,"model":self.model,"choices":[{"index":index,"text":delta.as_str().unwrap_or(""),"logprobs":null,"finish_reason":finish}]})
-        } else {
-            json!({"id":self.id,"object":"chat.completion.chunk","created":self.created,"model":self.model,"choices":[{"index":index,"delta":delta,"finish_reason":finish}]})
-        };
-        if self.include_usage {
-            data["usage"] = if self.continuous_usage { self.usage_value() } else { Value::Null };
-        }
-        Frame::json(data)
+
+    fn next_responses_sequence(&mut self) -> u64 {
+        let seq = self.sequence;
+        self.sequence += 1;
+        seq
     }
+
+    fn chat_completions_usage_view(&self) -> ChatCompletionsUsageView {
+        let prompt_tokens: usize = self.prompts.iter().map(|p| p.tokens).sum();
+        let image_tokens: usize = self.prompts.iter().map(|p| p.image_tokens).sum();
+        let generated: u64 = self.usage.iter().map(|u| u.generated as u64).sum();
+        let reasoning: u64 = self.usage.iter().map(|u| u.reasoning as u64).sum();
+        let cached: u64 = self
+            .usage
+            .iter()
+            .step_by(self.choices_per_prompt)
+            .map(|u| u.cached)
+            .sum();
+        ChatCompletionsUsageView {
+            prompt_tokens,
+            completion_tokens: generated,
+            total_tokens: prompt_tokens as u64 + generated,
+            prompt_tokens_details: PromptTokensDetailsView {
+                cached_tokens: cached,
+                multimodal_tokens: (image_tokens > 0)
+                    .then_some(MultimodalTokensView { image: image_tokens }),
+            },
+            completion_tokens_details: (self.protocol == Protocol::Chat)
+                .then_some(CompletionTokensDetailsView {
+                    reasoning_tokens: reasoning,
+                }),
+        }
+    }
+
+    fn optional_usage_view(&self) -> OptionalUsageView {
+        if !self.include_usage {
+            OptionalUsageView::Omit
+        } else if self.continuous_usage {
+            OptionalUsageView::Present(self.chat_completions_usage_view())
+        } else {
+            OptionalUsageView::Null
+        }
+    }
+
+    fn chat_chunk_frame<D: Serialize>(
+        &self,
+        index: usize,
+        delta: D,
+        finish_reason: Option<&str>,
+        logprobs: Option<&Value>,
+        has_stream_text: bool,
+        text_len_hint: usize,
+    ) -> Frame {
+        let usage = self.optional_usage_view();
+        Self::serialize_chat_chunk(
+            &self.id,
+            self.created,
+            &self.model,
+            index,
+            delta,
+            finish_reason,
+            logprobs,
+            usage,
+            has_stream_text,
+            text_len_hint,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn serialize_chat_chunk<D: Serialize>(
+        id: &str,
+        created: u64,
+        model: &str,
+        index: usize,
+        delta: D,
+        finish_reason: Option<&str>,
+        logprobs: Option<&Value>,
+        usage: OptionalUsageView,
+        has_stream_text: bool,
+        text_len_hint: usize,
+    ) -> Frame {
+        let view = ChatChunkView {
+            id,
+            object: "chat.completion.chunk",
+            created,
+            model,
+            choices: [ChatChoiceView {
+                index,
+                delta,
+                finish_reason,
+                logprobs,
+            }],
+            usage,
+        };
+        let cap = 144 + id.len() + model.len() + text_len_hint;
+        Frame::serialized(None, &view, cap, has_stream_text, None)
+    }
+
+    fn completions_chunk_frame(
+        &self,
+        index: usize,
+        text: &str,
+        logprobs: Option<&Value>,
+        finish_reason: Option<&str>,
+    ) -> Frame {
+        let view = CompletionsChunkView {
+            id: &self.id,
+            object: "text_completion",
+            created: self.created,
+            model: &self.model,
+            choices: [CompletionsChoiceView {
+                index,
+                text,
+                logprobs,
+                finish_reason,
+            }],
+            usage: self.optional_usage_view(),
+        };
+        let cap = 144 + self.id.len() + self.model.len() + text.len();
+        Frame::serialized(None, &view, cap, !text.is_empty(), None)
+    }
+
+    fn usage_only_frame(&self) -> Frame {
+        let object = if self.protocol == Protocol::Completions {
+            "text_completion"
+        } else {
+            "chat.completion.chunk"
+        };
+        let view = UsageOnlyChunkView {
+            id: &self.id,
+            object,
+            created: self.created,
+            model: &self.model,
+            choices: [],
+            usage: self.chat_completions_usage_view(),
+        };
+        let cap = 224 + self.id.len() + self.model.len();
+        Frame::serialized(None, &view, cap, false, None)
+    }
+
+    fn responses_delta_frame(
+        &mut self,
+        index: usize,
+        text: &str,
+        logprobs: Option<&[Value]>,
+    ) -> Option<Frame> {
+        match &self.outputs[0].blocks[index] {
+            Block::Text(_) => {
+                let seq = self.next_responses_sequence();
+                let view = ResponsesTextDeltaFrameView {
+                    item_id: ResponsesItemId(&self.id, index),
+                    output_index: index,
+                    delta: text,
+                    content_index: 0,
+                    kind: "response.output_text.delta",
+                    sequence_number: seq,
+                    logprobs,
+                };
+                let cap = 160 + self.id.len() + text.len();
+                Some(Frame::serialized(
+                    Some("response.output_text.delta"),
+                    &view,
+                    cap,
+                    !text.is_empty(),
+                    Some(seq),
+                ))
+            }
+            Block::Reasoning(_) => {
+                let seq = self.next_responses_sequence();
+                let view = ResponsesTextDeltaFrameView {
+                    item_id: ResponsesItemId(&self.id, index),
+                    output_index: index,
+                    delta: text,
+                    content_index: 0,
+                    kind: "response.reasoning_text.delta",
+                    sequence_number: seq,
+                    logprobs: None,
+                };
+                let cap = 160 + self.id.len() + text.len();
+                Some(Frame::serialized(
+                    Some("response.reasoning_text.delta"),
+                    &view,
+                    cap,
+                    !text.is_empty(),
+                    Some(seq),
+                ))
+            }
+            Block::Tool { name, .. } => {
+                if self.tool(name).is_some_and(|t| t.custom) {
+                    return None;
+                }
+                let seq = self.next_responses_sequence();
+                let view = ResponsesToolArgsDeltaFrameView {
+                    item_id: ResponsesItemId(&self.id, index),
+                    output_index: index,
+                    delta: text,
+                    kind: "response.function_call_arguments.delta",
+                    sequence_number: seq,
+                };
+                let cap = 160 + self.id.len() + text.len();
+                Some(Frame::serialized(
+                    Some("response.function_call_arguments.delta"),
+                    &view,
+                    cap,
+                    false,
+                    Some(seq),
+                ))
+            }
+        }
+    }
+
     pub fn start(&mut self) -> Vec<Frame> {
         match self.protocol {
-            Protocol::Chat => vec![self.chunk(0, json!({"role":"assistant","content":""}), Value::Null)],
+            Protocol::Chat => vec![self.chat_chunk_frame(
+                0,
+                ChatRoleDeltaView {
+                    role: "assistant",
+                    content: "",
+                },
+                None,
+                None,
+                false,
+                32,
+            )],
             Protocol::Completions => vec![],
             Protocol::Messages => {
                 let mut message = self.response();
@@ -457,18 +1070,86 @@ impl Encoder {
                 ));
             }
             (Protocol::Messages, Change::Delta(i, text)) => {
-                let delta = match &self.outputs[0].blocks[i] {
-                    Block::Text(_) => json!({"type":"text_delta","text":text}),
-                    Block::Reasoning(_) => json!({"type":"thinking_delta","thinking":text}),
-                    Block::Tool { .. } => json!({"type":"input_json_delta","partial_json":text}),
+                let cap = 96 + text.len();
+                let frame = match &self.outputs[0].blocks[i] {
+                    Block::Text(_) => {
+                        let view = MessagesBlockDeltaFrameView {
+                            index: i,
+                            delta: MessagesTextDeltaView {
+                                kind: "text_delta",
+                                text: &text,
+                            },
+                            kind: "content_block_delta",
+                        };
+                        Frame::serialized(
+                            Some("content_block_delta"),
+                            &view,
+                            cap,
+                            !text.is_empty(),
+                            None,
+                        )
+                    }
+                    Block::Reasoning(_) => {
+                        let view = MessagesBlockDeltaFrameView {
+                            index: i,
+                            delta: MessagesThinkingDeltaView {
+                                kind: "thinking_delta",
+                                thinking: &text,
+                            },
+                            kind: "content_block_delta",
+                        };
+                        Frame::serialized(
+                            Some("content_block_delta"),
+                            &view,
+                            cap,
+                            !text.is_empty(),
+                            None,
+                        )
+                    }
+                    Block::Tool { .. } => {
+                        let view = MessagesBlockDeltaFrameView {
+                            index: i,
+                            delta: MessagesJsonDeltaView {
+                                kind: "input_json_delta",
+                                partial_json: &text,
+                            },
+                            kind: "content_block_delta",
+                        };
+                        Frame::serialized(Some("content_block_delta"), &view, cap, false, None)
+                    }
                 };
-                frames.push(self.named("content_block_delta", json!({"index":i,"delta":delta})));
+                frames.push(frame);
             }
             (Protocol::Messages, Change::End(i)) => {
                 if let Block::Reasoning(text) = &self.outputs[0].blocks[i] {
-                    frames.push(self.named("content_block_delta",json!({"index":i,"delta":{"type":"signature_delta","signature":thinking_signature(text)}})));
+                    let sig = thinking_signature(text);
+                    let view = MessagesBlockDeltaFrameView {
+                        index: i,
+                        delta: MessagesSignatureDeltaView {
+                            kind: "signature_delta",
+                            signature: &sig,
+                        },
+                        kind: "content_block_delta",
+                    };
+                    frames.push(Frame::serialized(
+                        Some("content_block_delta"),
+                        &view,
+                        128 + sig.len(),
+                        false,
+                        None,
+                    ));
                 }
-                frames.push(self.named("content_block_stop", json!({"index":i})));
+                let stop_view = MessagesBlockStopFrameView {
+                    index: i,
+                    kind: "content_block_stop",
+                };
+                frames.push(Frame::serialized(
+                    Some("content_block_stop"),
+                    &stop_view,
+                    64,
+                    false,
+                    None,
+                ));
             }
             (Protocol::Responses, Change::Start(i)) => {
                 frames.push(self.named(
@@ -494,21 +1175,9 @@ impl Encoder {
                 }
             }
             (Protocol::Responses, Change::Delta(i, text)) => {
-                let name = match &self.outputs[0].blocks[i] {
-                    Block::Text(_) => "response.output_text.delta",
-                    Block::Reasoning(_) => "response.reasoning_text.delta",
-                    Block::Tool { name, .. } => {
-                        if self.tool(name).is_some_and(|t| t.custom) {
-                            return Ok(frames);
-                        }
-                        "response.function_call_arguments.delta"
-                    }
-                };
-                let mut data = json!({"item_id":self.item_id(i),"output_index":i,"delta":text});
-                if !matches!(&self.outputs[0].blocks[i], Block::Tool { .. }) {
-                    data["content_index"] = json!(0);
+                if let Some(frame) = self.responses_delta_frame(i, &text, None) {
+                    frames.push(frame);
                 }
-                frames.push(self.named(name, data));
             }
             (Protocol::Responses, Change::End(i)) => {
                 let abandoned = self.outputs[0].is_abandoned(i);
@@ -592,10 +1261,20 @@ impl Encoder {
                         }).collect::<Result<Vec<_>>>()?;
                         if !self.streaming { self.logprob_entries[index].extend(entries.iter().cloned()); }
                         if self.streaming && !entries.is_empty() {
-                            let mut frame = self.chunk(index, if self.protocol == Protocol::Completions { json!("") } else { json!({}) }, Value::Null);
-                            frame.data["choices"][0]["logprobs"] = if self.protocol == Protocol::Completions {
-                                crate::server::logprobs::legacy(&entries)
-                            } else { crate::server::logprobs::chat(&entries) };
+                            let frame = if self.protocol == Protocol::Completions {
+                                let lp = crate::server::logprobs::legacy(&entries);
+                                self.completions_chunk_frame(index, "", Some(&lp), None)
+                            } else {
+                                let lp = crate::server::logprobs::chat(&entries);
+                                self.chat_chunk_frame(
+                                    index,
+                                    EmptyObjectView {},
+                                    None,
+                                    Some(&lp),
+                                    false,
+                                    128,
+                                )
+                            };
                             frames.push(frame);
                         }
                     }
@@ -674,31 +1353,107 @@ impl Encoder {
             };
             for event in single.into_iter().chain(group.into_iter().flatten()) {
                 if self.protocol == Protocol::Chat {
-                    for delta in self.chats[index].apply(vec![event.clone()])? {
-                        frames.push(self.chunk(index, delta, Value::Null));
+                    let usage = self.optional_usage_view();
+                    if let Some(delta) = self.chats[index].apply_one(&event)? {
+                        let frame = match delta {
+                            ChatDelta::Content(text) => Self::serialize_chat_chunk(
+                                &self.id,
+                                self.created,
+                                &self.model,
+                                index,
+                                ChatContentDeltaView { content: text },
+                                None,
+                                None,
+                                usage,
+                                !text.is_empty(),
+                                text.len(),
+                            ),
+                            ChatDelta::Reasoning(text) => Self::serialize_chat_chunk(
+                                &self.id,
+                                self.created,
+                                &self.model,
+                                index,
+                                ChatReasoningDeltaView {
+                                    reasoning_content: text,
+                                },
+                                None,
+                                None,
+                                usage,
+                                !text.is_empty(),
+                                text.len() + 16,
+                            ),
+                            ChatDelta::ToolBegin {
+                                index: call_idx,
+                                id: call_id,
+                                name,
+                            } => Self::serialize_chat_chunk(
+                                &self.id,
+                                self.created,
+                                &self.model,
+                                index,
+                                ChatToolBeginDeltaView {
+                                    tool_calls: [ChatToolBeginItemView {
+                                        index: call_idx,
+                                        id: call_id,
+                                        kind: "function",
+                                        function: ChatToolBeginFnView {
+                                            name,
+                                            arguments: "",
+                                        },
+                                    }],
+                                },
+                                None,
+                                None,
+                                usage,
+                                false,
+                                96 + call_id.len() + name.len(),
+                            ),
+                            ChatDelta::ToolArguments {
+                                index: call_idx,
+                                arguments,
+                            } => Self::serialize_chat_chunk(
+                                &self.id,
+                                self.created,
+                                &self.model,
+                                index,
+                                ChatToolArgsDeltaView {
+                                    tool_calls: [ChatToolArgsItemView {
+                                        index: call_idx,
+                                        function: ChatToolArgsFnView { arguments },
+                                    }],
+                                },
+                                None,
+                                None,
+                                usage,
+                                false,
+                                64 + arguments.len(),
+                            ),
+                        };
+                        frames.push(frame);
                     }
                 } else if self.protocol == Protocol::Completions {
                     if let Event::Content(text) = &event {
-                        frames.push(self.chunk(index, json!(text), Value::Null));
+                        frames.push(self.completions_chunk_frame(index, text, None, None));
                     }
                 }
                 for change in self.outputs[index].apply(event, &self.id)? {
-                if let Change::Delta(part, _) = &change {
-                    if self.protocol == Protocol::Responses && self.logprob_format.is_some()
-                        && matches!(self.outputs[index].blocks[*part], Block::Text(_)) {
-                        self.part_logprobs.resize_with(self.outputs[index].blocks.len(), Vec::new);
-                        self.part_logprobs[*part].extend(content_logprobs.iter().cloned());
-                        let mut deltas = self.change(change)?;
-                        for frame in &mut deltas {
-                            if frame.data["type"] == "response.output_text.delta" {
-                                frame.data["logprobs"] = json!(content_logprobs);
+                    if let Change::Delta(part, text) = &change {
+                        if self.protocol == Protocol::Responses
+                            && self.logprob_format.is_some()
+                            && matches!(self.outputs[index].blocks[*part], Block::Text(_))
+                        {
+                            self.part_logprobs
+                                .resize_with(self.outputs[index].blocks.len(), Vec::new);
+                            self.part_logprobs[*part].extend(content_logprobs.iter().cloned());
+                            if let Some(frame) =
+                                self.responses_delta_frame(*part, text, Some(&content_logprobs))
+                            {
+                                frames.push(frame);
                             }
+                            content_logprobs.clear();
+                            continue;
                         }
-                        content_logprobs.clear();
-                        frames.extend(deltas);
-                        continue;
                     }
-                }
                     frames.extend(self.change(change)?);
                 }
             }
@@ -773,36 +1528,38 @@ impl Encoder {
             reasoning: self.usage[index].reasoning,
         };
         self.stop = stop;
-        if matches!(self.protocol, Protocol::Chat | Protocol::Completions) {
-            frames.push(self.chunk(
+        if self.protocol == Protocol::Chat {
+            frames.push(self.chat_chunk_frame(
                 index,
-                if self.protocol == Protocol::Chat {
-                    json!({})
-                } else {
-                    json!("")
-                },
-                json!(reason),
+                EmptyObjectView {},
+                Some(reason),
+                None,
+                false,
+                16,
             ));
+        } else if self.protocol == Protocol::Completions {
+            frames.push(self.completions_chunk_frame(index, "", None, Some(reason)));
         }
         if self.reasons.iter().all(Option::is_some) {
             match self.protocol {
                 Protocol::Chat | Protocol::Completions => {
                     if self.include_usage {
-                        let mut frame = self.chunk(0, Value::Null, Value::Null);
-                        frame.data["choices"] = json!([]);
-                        frame.data["usage"] = self.usage_value();
-                        frames.push(frame);
+                        frames.push(self.usage_only_frame());
                     }
-                    frames.push(Frame {
-                        event: None,
-                        data: Value::Null,
-                        done: true,
-                    });
+                    frames.push(Frame::done_frame());
                 }
                 Protocol::Messages => {
                     let response = self.response();
                     frames.push(self.named("message_delta",json!({"delta":{"stop_reason":response["stop_reason"],"stop_sequence":response["stop_sequence"]},"usage":self.usage_value()})));
-                    frames.push(self.named("message_stop", json!({})));
+                    frames.push(Frame::serialized(
+                        Some("message_stop"),
+                        &MessagesStopFrameView {
+                            kind: "message_stop",
+                        },
+                        32,
+                        false,
+                        None,
+                    ));
                 }
                 Protocol::Responses => {
                     let response = self.response();
@@ -914,5 +1671,500 @@ impl Encoder {
             }
             _ => Frame::json(body),
         }
+    }
+}
+
+#[cfg(test)]
+mod zero_dom_tests {
+    use super::*;
+    use crate::server::latency;
+
+    fn make_encoder(
+        protocol: Protocol,
+        include_usage: bool,
+        continuous_usage: bool,
+        image_tokens: usize,
+    ) -> Encoder {
+        let tools = vec![Tool {
+            name: "lookup".into(),
+            description: "look up a value".into(),
+            parameters: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            raw_parameters: None,
+            declared_parameters: true,
+            strict: false,
+            custom: false,
+            grammar: None,
+            namespace: None,
+            namespace_description: None,
+        }];
+        let mut enc = Encoder::new(
+            protocol,
+            "req_test_42".into(),
+            "flare-test-model".into(),
+            1_700_000_000,
+            1,
+            vec![PromptUsage {
+                tokens: 17,
+                image_tokens,
+            }],
+            tools,
+            ToolChoice::Auto,
+            true,
+            include_usage,
+            json!({}),
+        );
+        enc.set_continuous_usage(continuous_usage);
+        enc.report_cached_tokens(0, 8);
+        enc
+    }
+
+    fn assert_frame_parity(frame: &Frame, expected_event: Option<&str>, expected_json: &Value) {
+        assert_eq!(frame.event, expected_event);
+        assert_eq!(
+            frame.has_stream_text(),
+            latency::stream_text(expected_json),
+            "has_stream_text mismatch for {expected_json}"
+        );
+        assert_eq!(
+            frame.sequence_number(),
+            expected_json.get("sequence_number").and_then(Value::as_u64),
+            "sequence_number mismatch for {expected_json}"
+        );
+        assert_eq!(
+            frame.is_responses_terminal(),
+            matches!(
+                expected_json.get("type").and_then(Value::as_str),
+                Some("response.completed" | "response.incomplete")
+            ),
+            "terminal mismatch for {expected_json}"
+        );
+        let wire = frame.clone().into_json_text();
+        assert_eq!(
+            wire,
+            expected_json.to_string(),
+            "byte-for-byte JSON mismatch"
+        );
+        assert_eq!(*frame.data, *expected_json);
+    }
+
+    #[test]
+    fn chat_zero_dom_frames_match_legacy_bytes_and_latency_classification() {
+        for (include_usage, continuous_usage, image_tokens) in [
+            (false, false, 0),
+            (true, false, 0),
+            (true, true, 0),
+            (true, true, 4),
+        ] {
+            let mut enc = make_encoder(Protocol::Chat, include_usage, continuous_usage, image_tokens);
+            let start = enc.start();
+            assert_eq!(start.len(), 1);
+            assert!(start[0].data.is_serialized_only());
+            let mut expected_start = json!({
+                "id": "req_test_42",
+                "object": "chat.completion.chunk",
+                "created": 1_700_000_000u64,
+                "model": "flare-test-model",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
+            });
+            if include_usage {
+                expected_start["usage"] = if continuous_usage { enc.usage_value() } else { Value::Null };
+            }
+            assert_frame_parity(&start[0], None, &expected_start);
+
+            enc.observe_generated_token(0);
+            enc.report_reasoning_tokens(0, 1);
+            let tricky = "hi\n\"quote\"\\\u{0000}\u{000b}\t世界🔥";
+            let events = vec![
+                Event::Reasoning("think\t1".into()),
+                Event::Content(tricky.into()),
+                Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: Some("call_abc".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: "{\"q\":\"x\"}".into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ];
+            let frames = enc.apply(0, events).unwrap();
+            assert_eq!(frames.len(), 4);
+            for f in &frames {
+                assert!(f.data.is_serialized_only(), "hot chat frame must stay DOM-free");
+            }
+            let expected_deltas = [
+                json!({"reasoning_content": "think\t1"}),
+                json!({"content": tricky}),
+                json!({"tool_calls": [{"index": 0, "id": "call_abc", "type": "function", "function": {"name": "lookup", "arguments": ""}}]}),
+                json!({"tool_calls": [{"index": 0, "function": {"arguments": "{\"q\":\"x\"}"}}]}),
+            ];
+            for (frame, delta) in frames.iter().zip(expected_deltas) {
+                let mut expected = json!({
+                    "id": "req_test_42",
+                    "object": "chat.completion.chunk",
+                    "created": 1_700_000_000u64,
+                    "model": "flare-test-model",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                });
+                if include_usage {
+                    expected["usage"] = if continuous_usage { enc.usage_value() } else { Value::Null };
+                }
+                assert_frame_parity(frame, None, &expected);
+            }
+
+            let terminal = enc.finish(0, Termination::Eos, 2, 8, None).unwrap();
+            let mut expected_fin = json!({
+                "id": "req_test_42",
+                "object": "chat.completion.chunk",
+                "created": 1_700_000_000u64,
+                "model": "flare-test-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+            });
+            if include_usage {
+                expected_fin["usage"] = if continuous_usage { enc.usage_value() } else { Value::Null };
+            }
+            assert!(terminal[0].data.is_serialized_only());
+            assert_frame_parity(&terminal[0], None, &expected_fin);
+            if include_usage {
+                assert_eq!(terminal.len(), 3);
+                assert!(terminal[1].data.is_serialized_only());
+                let expected_usage_frame = json!({
+                    "id": "req_test_42",
+                    "object": "chat.completion.chunk",
+                    "created": 1_700_000_000u64,
+                    "model": "flare-test-model",
+                    "choices": [],
+                    "usage": enc.usage_value()
+                });
+                assert_frame_parity(&terminal[1], None, &expected_usage_frame);
+                assert!(terminal[2].done);
+            } else {
+                assert_eq!(terminal.len(), 2);
+                assert!(terminal[1].done);
+            }
+        }
+    }
+
+    #[test]
+    fn completions_messages_and_responses_zero_dom_frames_match_legacy_bytes() {
+        // Completions
+        let mut comp = make_encoder(Protocol::Completions, true, true, 0);
+        comp.observe_generated_token(0);
+        let comp_frames = comp
+            .apply(0, vec![Event::Content("hello\nworld".into())])
+            .unwrap();
+        assert_eq!(comp_frames.len(), 1);
+        assert!(comp_frames[0].data.is_serialized_only());
+        let expected_comp = json!({
+            "id": "req_test_42",
+            "object": "text_completion",
+            "created": 1_700_000_000u64,
+            "model": "flare-test-model",
+            "choices": [{"index": 0, "text": "hello\nworld", "logprobs": null, "finish_reason": null}],
+            "usage": comp.usage_value()
+        });
+        assert_frame_parity(&comp_frames[0], None, &expected_comp);
+
+        // Anthropic Messages
+        let mut msg = make_encoder(Protocol::Messages, false, false, 0);
+        let _ = msg.start();
+        let msg_frames = msg
+            .apply(
+                0,
+                vec![
+                    Event::Reasoning("plan".into()),
+                    Event::Content("answer".into()),
+                    Event::ToolBegin {
+                        index: 0,
+                        name: "lookup".into(),
+                        id: Some("call_1".into()),
+                    },
+                    Event::ToolArguments {
+                        index: 0,
+                        text: "{\"q\":\"a\"}".into(),
+                    },
+                    Event::ToolEnd { index: 0 },
+                ],
+            )
+            .unwrap();
+        // Verify every hot content_block_delta & content_block_stop frame stayed DOM-free
+        // and matches exact legacy JSON & latency::stream_text.
+        let mut saw_deltas = 0usize;
+        for f in &msg_frames {
+            if f.event == Some("content_block_delta") || f.event == Some("content_block_stop") {
+                assert!(f.data.is_serialized_only());
+                saw_deltas += 1;
+            }
+            let dom = f.data.clone();
+            assert_eq!(f.has_stream_text(), latency::stream_text(&dom));
+        }
+        assert!(saw_deltas >= 4);
+        assert_frame_parity(
+            &msg_frames[1],
+            Some("content_block_delta"),
+            &json!({"index": 0, "delta": {"type": "thinking_delta", "thinking": "plan"}, "type": "content_block_delta"}),
+        );
+        let fin_msg = msg.finish(0, Termination::Eos, 4, 8, None).unwrap();
+        let stop_frame = fin_msg.last().unwrap();
+        assert!(stop_frame.data.is_serialized_only());
+        assert_frame_parity(stop_frame, Some("message_stop"), &json!({"type": "message_stop"}));
+
+        // OpenAI Responses
+        let mut resp = make_encoder(Protocol::Responses, false, false, 0);
+        let start_resp = resp.start();
+        assert_eq!(start_resp[0].sequence_number(), Some(0));
+        assert_eq!(start_resp[1].sequence_number(), Some(1));
+        let resp_frames = resp
+            .apply(
+                0,
+                vec![
+                    Event::Reasoning("r1".into()),
+                    Event::Content("c1".into()),
+                    Event::ToolBegin {
+                        index: 0,
+                        name: "lookup".into(),
+                        id: Some("call_r".into()),
+                    },
+                    Event::ToolArguments {
+                        index: 0,
+                        text: "{\"q\":\"b\"}".into(),
+                    },
+                    Event::ToolEnd { index: 0 },
+                ],
+            )
+            .unwrap();
+        let mut saw_resp_deltas = 0usize;
+        for f in &resp_frames {
+            if matches!(
+                f.event,
+                Some(
+                    "response.output_text.delta"
+                        | "response.reasoning_text.delta"
+                        | "response.function_call_arguments.delta"
+                )
+            ) {
+                assert!(f.data.is_serialized_only());
+                saw_resp_deltas += 1;
+            }
+            let dom = f.data.clone();
+            assert_eq!(f.has_stream_text(), latency::stream_text(&dom));
+            assert_eq!(f.sequence_number(), dom.get("sequence_number").and_then(Value::as_u64));
+        }
+        assert_eq!(saw_resp_deltas, 3);
+        let text_delta = resp_frames
+            .iter()
+            .find(|f| f.event == Some("response.output_text.delta"))
+            .unwrap();
+        assert_frame_parity(
+            text_delta,
+            Some("response.output_text.delta"),
+            &json!({
+                "item_id": "item_req_test_42_1",
+                "output_index": 1,
+                "delta": "c1",
+                "content_index": 0,
+                "type": "response.output_text.delta",
+                "sequence_number": text_delta.sequence_number().unwrap()
+            }),
+        );
+        let fin_resp = resp.finish(0, Termination::Eos, 3, 8, None).unwrap();
+        assert!(fin_resp.last().unwrap().is_responses_terminal());
+
+        // Cross-frame Responses item_id correlation: every delta frame must carry the exact
+        // "item_..." identifier announced by response.output_item.added / done for its output_index.
+        let mut announced: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        for f in resp_frames.iter().chain(&fin_resp) {
+            if f.event == Some("response.output_item.added") {
+                let idx = f.data["output_index"].as_u64().unwrap();
+                let id = f.data["item"]["id"].as_str().unwrap().to_owned();
+                assert!(id.starts_with("item_"), "announced item id must carry item_ prefix: {id}");
+                announced.insert(idx, id);
+            }
+        }
+        assert_eq!(announced.len(), 3, "expected reasoning, message, and function_call items");
+        let mut checked_delta_events = std::collections::HashSet::new();
+        let mut checked_done_indices = std::collections::HashSet::new();
+        for f in resp_frames.iter().chain(&fin_resp) {
+            match f.event {
+                Some(
+                    ev @ ("response.output_text.delta"
+                        | "response.reasoning_text.delta"
+                        | "response.function_call_arguments.delta"),
+                ) => {
+                    let idx = f.data["output_index"].as_u64().unwrap();
+                    let delta_item_id = f.data["item_id"].as_str().unwrap();
+                    assert_eq!(
+                        Some(delta_item_id),
+                        announced.get(&idx).map(String::as_str),
+                        "delta item_id must match output_item.added for output_index {idx}"
+                    );
+                    checked_delta_events.insert(ev);
+                }
+                Some("response.output_item.done") => {
+                    let idx = f.data["output_index"].as_u64().unwrap();
+                    let done_id = f.data["item"]["id"].as_str().unwrap();
+                    assert_eq!(Some(done_id), announced.get(&idx).map(String::as_str));
+                    checked_done_indices.insert(idx);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(checked_delta_events.len(), 3);
+        assert_eq!(checked_done_indices.len(), 3);
+    }
+
+    #[test]
+    fn frame_data_mut_invalidates_cached_serialization_and_derived_metadata() {
+        let mut enc = make_encoder(Protocol::Chat, false, false, 0);
+        let mut frame = enc.start().pop().unwrap();
+        assert!(frame.data.is_serialized_only());
+        assert!(!frame.has_stream_text());
+        frame.data_mut()["prompt_token_ids"] = json!([1, 2, 3]);
+        assert!(!frame.data.is_serialized_only());
+        // Mutating content into a formerly empty role chunk must update has_stream_text().
+        frame.data_mut()["choices"][0]["delta"]["content"] = json!("hello");
+        assert!(frame.has_stream_text());
+        assert_eq!(frame.has_stream_text(), latency::stream_text(&frame.data));
+        let wire: Value = serde_json::from_str(&frame.into_json_text()).unwrap();
+        assert_eq!(wire["prompt_token_ids"], json!([1, 2, 3]));
+        assert_eq!(wire["choices"][0]["delta"]["content"], "hello");
+
+        // Mutating sequence_number and type on a Responses/DOM frame must update accessors.
+        let mut seq_frame = Frame::json(json!({"type": "response.in_progress", "sequence_number": 7}));
+        assert_eq!(seq_frame.sequence_number(), Some(7));
+        assert!(!seq_frame.is_responses_terminal());
+        seq_frame.data_mut()["sequence_number"] = json!(8);
+        seq_frame.data_mut()["type"] = json!("response.completed");
+        assert_eq!(seq_frame.sequence_number(), Some(8));
+        assert!(seq_frame.is_responses_terminal());
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark; run with --release -- --ignored --nocapture"]
+    fn bench_sse_encode_legacy_dom_vs_zero_dom() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let n = 50_000usize;
+        let deltas = ["The ", "quick ", "brown ", "fox ", "jumps ", "over\n", "\"lazy\" ", "世界🔥 "];
+
+        // Legacy DOM path helper matching pre-change Encoder::chunk + Accumulator::apply + latency::stream_text + Frame::sse
+        let run_legacy_chat = |include_usage: bool, continuous: bool| -> f64 {
+            let mut acc = Accumulator::new("req_bench_42".into());
+            let mut enc = make_encoder(Protocol::Chat, include_usage, continuous, 0);
+            let t0 = Instant::now();
+            for i in 0..n {
+                enc.observe_generated_token(0);
+                let ev = Event::Content(deltas[i % deltas.len()].to_owned());
+                for delta in acc.apply(vec![ev]).unwrap() {
+                    let mut data = json!({
+                        "id": "req_bench_42",
+                        "object": "chat.completion.chunk",
+                        "created": 1_700_000_000u64,
+                        "model": "flare-test-model",
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                    });
+                    if include_usage {
+                        data["usage"] = if continuous { enc.usage_value() } else { Value::Null };
+                    }
+                    black_box(latency::stream_text(&data));
+                    black_box(data.to_string());
+                }
+            }
+            t0.elapsed().as_nanos() as f64 / n as f64
+        };
+
+        let run_fast_chat = |include_usage: bool, continuous: bool| -> f64 {
+            let mut enc = make_encoder(Protocol::Chat, include_usage, continuous, 0);
+            let t0 = Instant::now();
+            for i in 0..n {
+                enc.observe_generated_token(0);
+                let frames = enc
+                    .apply(0, vec![Event::Content(deltas[i % deltas.len()].to_owned())])
+                    .unwrap();
+                for frame in frames {
+                    black_box(frame.has_stream_text());
+                    black_box(frame.into_json_text());
+                }
+            }
+            t0.elapsed().as_nanos() as f64 / n as f64
+        };
+
+        let leg_chat = run_legacy_chat(false, false);
+        let fast_chat = run_fast_chat(false, false);
+        println!(
+            "SSE_CHAT_PLAIN: legacy_dom={leg_chat:.1} ns/tok zero_dom={fast_chat:.1} ns/tok speedup={:.2}x",
+            leg_chat / fast_chat.max(0.1)
+        );
+
+        let leg_chat_u = run_legacy_chat(true, true);
+        let fast_chat_u = run_fast_chat(true, true);
+        println!(
+            "SSE_CHAT_CONT_USAGE: legacy_dom={leg_chat_u:.1} ns/tok zero_dom={fast_chat_u:.1} ns/tok speedup={:.2}x",
+            leg_chat_u / fast_chat_u.max(0.1)
+        );
+
+        // Anthropic Messages
+        let t0 = Instant::now();
+        for i in 0..n {
+            let text = deltas[i % deltas.len()];
+            let mut data = json!({"index": 0, "delta": {"type": "text_delta", "text": text}});
+            data["type"] = json!("content_block_delta");
+            black_box(latency::stream_text(&data));
+            black_box(data.to_string());
+        }
+        let leg_msg = t0.elapsed().as_nanos() as f64 / n as f64;
+
+        let mut enc_msg = make_encoder(Protocol::Messages, false, false, 0);
+        let _ = enc_msg.start();
+        let t0 = Instant::now();
+        for i in 0..n {
+            let frames = enc_msg
+                .apply(0, vec![Event::Content(deltas[i % deltas.len()].to_owned())])
+                .unwrap();
+            for frame in frames {
+                black_box(frame.has_stream_text());
+                black_box(frame.into_json_text());
+            }
+        }
+        let fast_msg = t0.elapsed().as_nanos() as f64 / n as f64;
+        println!(
+            "SSE_MESSAGES_TEXT: legacy_dom={leg_msg:.1} ns/tok zero_dom={fast_msg:.1} ns/tok speedup={:.2}x",
+            leg_msg / fast_msg.max(0.1)
+        );
+
+        // OpenAI Responses
+        let t0 = Instant::now();
+        for i in 0..n {
+            let text = deltas[i % deltas.len()];
+            let mut data = json!({"item_id": format!("item_{}_{}", "req_test_42", 0), "output_index": 0, "delta": text});
+            data["content_index"] = json!(0);
+            data["type"] = json!("response.output_text.delta");
+            data["sequence_number"] = json!(i as u64 + 2);
+            black_box(latency::stream_text(&data));
+            black_box(data.get("sequence_number").and_then(Value::as_u64));
+            black_box(data.to_string());
+        }
+        let leg_resp = t0.elapsed().as_nanos() as f64 / n as f64;
+
+        let mut enc_resp = make_encoder(Protocol::Responses, false, false, 0);
+        let _ = enc_resp.start();
+        let t0 = Instant::now();
+        for i in 0..n {
+            let frames = enc_resp
+                .apply(0, vec![Event::Content(deltas[i % deltas.len()].to_owned())])
+                .unwrap();
+            for frame in frames {
+                black_box(frame.has_stream_text());
+                black_box(frame.sequence_number());
+                black_box(frame.into_json_text());
+            }
+        }
+        let fast_resp = t0.elapsed().as_nanos() as f64 / n as f64;
+        println!(
+            "SSE_RESPONSES_TEXT: legacy_dom={leg_resp:.1} ns/tok zero_dom={fast_resp:.1} ns/tok speedup={:.2}x",
+            leg_resp / fast_resp.max(0.1)
+        );
     }
 }
