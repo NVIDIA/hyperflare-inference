@@ -16501,3 +16501,164 @@ fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping(
     assert_eq!(worker.sleeping_level(), None);
     assert!(health.load(Ordering::Acquire));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
+    use super::super::{HttpState, ServingRuntime, admit_generation_with_wake};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Semaphore;
+
+    struct GateValidateSleep {
+        entered_tx: Mutex<mpsc::Sender<()>>,
+        release_rx: Mutex<mpsc::Receiver<()>>,
+        sleep_calls: AtomicUsize,
+    }
+    impl crate::execution::SleepController for GateValidateSleep {
+        fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+            let _ = self.entered_tx.lock().unwrap().send(());
+            let _ = self.release_rx.lock().unwrap().recv();
+            Ok(())
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            crate::execution::SleepStatus::default()
+        }
+        fn sleep(
+            &self,
+            _level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            self.sleep_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(crate::execution::SleepOutcome::default())
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            Ok(crate::execution::WakeOutcome::default())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, _rx) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mock = Arc::new(GateValidateSleep {
+        entered_tx: Mutex::new(entered_tx),
+        release_rx: Mutex::new(release_rx),
+        sleep_calls: AtomicUsize::new(0),
+    });
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
+        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config.clone()),
+        diffusion_catalog: None,
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(
+            &fixture.config.contract,
+            &crate::model::testing::manifest(&fixture.config),
+        )
+        .unwrap(),
+    );
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let idle_timeout = Duration::from_millis(400);
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: ServingRuntime::Text {
+            model,
+            grammar: Arc::new(grammar),
+        },
+        capabilities,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        frontend_slots: Arc::new(Semaphore::new(4)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        max_body_bytes: 65536,
+        frontend_capacity: 4,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: None,
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: Instant::now() - Duration::from_secs(5),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: Some(idle_timeout),
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
+        wake_on_request: true,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx: shutdown_tx.clone(),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+    });
+
+    let loop_task = tokio::spawn(super::super::idle_sleep_loop(state.clone(), idle_timeout));
+
+    // 1. A request arriving during `validate_sleep` and still holding an ingress permit must
+    //    prevent admission pause and idle sleep.
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("idle_sleep_loop must enter validate_sleep");
+    let permit = admit_generation_with_wake(&state)
+        .await
+        .expect("request arriving during validate_sleep must be admitted");
+    release_tx.send(()).unwrap();
+    let admin = tokio::time::timeout(Duration::from_secs(1), state.admin_lock.lock())
+        .await
+        .expect("idle_sleep_loop must release admin_lock without draining active request");
+    assert!(*state.accepting.lock().unwrap());
+    assert!(!state.sleep_paused_admission.load(Ordering::Acquire));
+    assert!(matches!(admin_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert_eq!(mock.sleep_calls.load(Ordering::Acquire), 0);
+    drop(permit);
+    // Reset activity timestamp so the next poll immediately enters `validate_sleep` for case 2.
+    state.last_activity_ms.store(0, Ordering::Release);
+    drop(admin);
+
+    // 2. A request arriving and completing during `validate_sleep` (leaving permits full but
+    //    refreshing `last_activity_ms`) must also prevent admission pause and idle sleep.
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("idle_sleep_loop must enter validate_sleep a second time");
+    let completed_permit = admit_generation_with_wake(&state)
+        .await
+        .expect("second request arriving during validate_sleep must be admitted");
+    drop(completed_permit);
+    release_tx.send(()).unwrap();
+    let admin = tokio::time::timeout(Duration::from_secs(1), state.admin_lock.lock())
+        .await
+        .expect("idle_sleep_loop must release admin_lock without sleeping after fresh activity");
+    assert!(*state.accepting.lock().unwrap());
+    assert!(!state.sleep_paused_admission.load(Ordering::Acquire));
+    assert!(matches!(admin_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert_eq!(mock.sleep_calls.load(Ordering::Acquire), 0);
+    drop(admin);
+
+    let _ = shutdown_tx.send(true);
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .expect("idle_sleep_loop must exit on shutdown")
+        .unwrap();
+}

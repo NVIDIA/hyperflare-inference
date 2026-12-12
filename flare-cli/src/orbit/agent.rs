@@ -1829,7 +1829,11 @@ impl Agent {
                 .map(|gpu| {
                     let holder = groups
                         .iter()
-                        .find(|g| g.running() && !g.is_sleeping() && g.gpus.contains(&gpu.uuid))
+                        .find(|g| {
+                            g.running()
+                                && !g.can_share_standby_gpus()
+                                && g.gpus.contains(&gpu.uuid)
+                        })
                         .map(|g| g.id.clone());
                     let sleeping_groups: Vec<String> = groups
                         .iter()
@@ -4908,7 +4912,11 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
                 .map(|gpu| {
                     let holder = groups
                         .iter()
-                        .find(|g| g.running() && !g.is_sleeping() && g.gpus.contains(&gpu.uuid))
+                        .find(|g| {
+                            g.running()
+                                && !g.can_share_standby_gpus()
+                                && g.gpus.contains(&gpu.uuid)
+                        })
                         .map(|g| g.id.clone());
                     let sleeping_groups: Vec<String> = groups
                         .iter()
@@ -8454,6 +8462,73 @@ exit 0
         };
         assert!(multihost.is_sleeping());
         assert!(!multihost.can_share_standby_gpus());
+    }
+
+    #[test]
+    fn status_and_metrics_keep_multihost_sleeping_group_as_gpu_holder() {
+        let harness = harness(101);
+        let gpus = fake_gpus();
+        let make_sleeping = |id: &str, single_host: bool, gpu_uuid: &str| {
+            Arc::new(Group {
+                id: id.into(),
+                name: id.into(),
+                rank: 0,
+                single_host,
+                core: "model.safetensors".into(),
+                gpus: vec![gpu_uuid.into()],
+                pid: 0,
+                reap: Mutex::new(()),
+                exited: AtomicBool::new(false),
+                metrics_url: None,
+                api_url: None,
+                api_key_file: None,
+                config_file: None,
+                started: Instant::now(),
+                log: Mutex::new(Log {
+                    lines: VecDeque::new(),
+                    bytes: 0,
+                    exit: None,
+                    subscribers: Vec::new(),
+                    pins: None,
+                    core_lease: None,
+                    staging_lease: None,
+                }),
+                metrics: Mutex::new(None),
+                sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
+            })
+        };
+        {
+            let mut groups = harness.agent.groups.lock().unwrap();
+            groups.push(make_sleeping("grp-multihost", false, &gpus[0].uuid));
+            groups.push(make_sleeping("grp-single", true, &gpus[1].uuid));
+        }
+        *harness.agent.sampled_gpus.lock().unwrap() = Some((1, gpus.clone()));
+
+        let status_reply: Value =
+            serde_json::from_slice(&status(&harness.agent, &json!({})).unwrap()).unwrap();
+        let metrics_reply = harness.agent.metrics();
+        for (label, reply) in [("STATUS", &status_reply), ("METRICS", &metrics_reply)] {
+            let reported = reply["gpus"].as_array().unwrap();
+            assert_eq!(reported.len(), 2, "{label}");
+            assert_eq!(
+                reported[0]["group"], "grp-multihost",
+                "{label}: sleeping multi-host group must remain GPU holder so placement skips it"
+            );
+            assert_eq!(
+                reported[0]["sleeping_groups"],
+                json!(["grp-multihost"]),
+                "{label}"
+            );
+            assert!(
+                reported[1]["group"].is_null(),
+                "{label}: sleeping single-host standby must clear gpu.group for standby sharing"
+            );
+            assert_eq!(
+                reported[1]["sleeping_groups"],
+                json!(["grp-single"]),
+                "{label}"
+            );
+        }
     }
 
     #[test]

@@ -1282,6 +1282,13 @@ async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duration) {
                 // Respect explicit operator admission pause instead of overriding it.
                 continue;
             }
+            if state.ingress_slots.available_permits() < state.ingress_capacity {
+                state.touch_activity();
+                continue;
+            }
+            if state.idle_elapsed() < idle_timeout {
+                continue;
+            }
             *accepting = false;
             state.sleep_paused_admission.store(true, Ordering::Release);
         }
