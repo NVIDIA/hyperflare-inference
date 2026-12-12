@@ -387,8 +387,9 @@ device capability and host-RAM probing inside a short-lived hidden
 `flare device-capabilities` subprocess so neither NVML background threads nor
 early `cuInit(0)` driver state enter the launcher before `CUDA_VISIBLE_DEVICES`
 is finalized. Flare sets `CUDA_FORCE_PRELOAD_LIBRARIES=0` and
-`CUDA_DISABLE_JIT=1`; missing native cubins fail loading instead of
-JIT-compiling PTX.
+`CUDA_DISABLE_JIT=1` (missing native cubins fail loading instead of
+JIT-compiling PTX), and defaults `CUDA_DEVICE_MAX_CONNECTIONS=32` when
+selecting more than one local GPU unless already set to a non-empty value.
 
 **Deployment selection and async pool sizing.** When a payload core offers
 multiple deployments for one TP size, callers may pin one directly with

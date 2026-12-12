@@ -63,7 +63,7 @@ Minimizing Helios's contract surface (Principle 1) is what keeps permanent backw
 
 ## 7. Explicit configuration and property-matched verification
 
-Behavior is configured through recipe declarations, configuration files, or CLI flags—never environment-variable feature switches or tuning overrides (outside documented device-selection, toolkit, credential, terminal, and temporary-directory policies in [cli-design.md](cli-design.md)).
+Behavior is configured through recipe declarations, configuration files, or CLI flags—never environment-variable feature switches or tuning overrides (outside documented CUDA, credential, terminal, and temporary-directory policies in [cli-design.md](cli-design.md)).
 
 Verification matches the property at risk ([verification.md](verification.md)): CPU unit/contract tests for observable behavior, `scripts/scheduling_sim/` for scheduling policy and timing rules, TLA+ models with Rust trace conformance and Kani proofs in [verification/helios-lifecycle/README.md](../verification/helios-lifecycle/README.md) for lifecycle ordering and sequential safety invariants, mutation testing for guard sensitivity, and real single- or multi-GPU execution for CUDA ordering, collectives, and performance.
 
