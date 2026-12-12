@@ -711,14 +711,14 @@ fn encode_deepseek_segment(
         ));
     }
     let encoded = frontend.encode_spans(&ordinary_spans)?;
-    let total = special_ids.len() + encoded.iter().map(|(ids, _)| ids.len()).sum::<usize>();
+    let total = special_ids.len() + encoded.total_tokens();
     let mut token_ids = Vec::with_capacity(total);
     let mut offsets = Vec::with_capacity(total);
     let mut span_idx = 0usize;
     let mut pos = prefix.start_byte;
     for (range, (id, is_image)) in special_ranges.iter().zip(special_ids) {
         if pos < range.start {
-            let (ref part_ids, ref part_offsets) = encoded[span_idx];
+            let (part_ids, part_offsets) = encoded.get(span_idx);
             token_ids.extend_from_slice(part_ids);
             offsets.extend(
                 part_offsets
@@ -740,7 +740,7 @@ fn encode_deepseek_segment(
         pos = range.end;
     }
     if pos < prompt.len() {
-        let (ref part_ids, ref part_offsets) = encoded[span_idx];
+        let (part_ids, part_offsets) = encoded.get(span_idx);
         token_ids.extend_from_slice(part_ids);
         offsets.extend(
             part_offsets

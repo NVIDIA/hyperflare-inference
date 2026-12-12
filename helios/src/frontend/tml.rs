@@ -617,14 +617,13 @@ pub(super) fn render_with_prefix(
         .iter()
         .filter(|part| matches!(part, Part::Control(_)))
         .count();
-    let encoded_tokens: usize = encoded.iter().map(|(ids, _)| ids.len()).sum();
-    prompt.token_ids.reserve(controls + encoded_tokens);
+    prompt.token_ids.reserve(controls + encoded.total_tokens());
     let mut span_idx = 0usize;
     for part in &prompt.parts {
         match part {
             Part::Control(id) => prompt.token_ids.push(*id),
             Part::Ordinary(_) => {
-                prompt.token_ids.extend_from_slice(&encoded[span_idx].0);
+                prompt.token_ids.extend_from_slice(encoded.get(span_idx).0);
                 span_idx += 1;
             }
             Part::Boundary => prompt.boundaries.push(prompt.token_ids.len()),

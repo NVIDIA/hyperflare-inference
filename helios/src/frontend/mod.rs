@@ -474,13 +474,7 @@ impl EncodeThreadBudget {
     }
 }
 
-fn floor_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
+use crate::floor_char_boundary;
 
 fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index = index.min(text.len());
@@ -1116,6 +1110,22 @@ pub struct Frontend {
     inline_system_messages: std::sync::OnceLock<bool>,
     defaults: Map<String, Json>,
     encode_threads: EncodeThreadBudget,
+}
+
+pub(super) struct EncodedSpans {
+    unique: Vec<(Vec<u32>, Vec<(usize, usize)>)>,
+    index: Vec<usize>,
+}
+
+impl EncodedSpans {
+    pub(super) fn get(&self, span_idx: usize) -> (&[u32], &[(usize, usize)]) {
+        let (ids, offsets) = &self.unique[self.index[span_idx]];
+        (ids, offsets)
+    }
+
+    pub(super) fn total_tokens(&self) -> usize {
+        self.index.iter().map(|&u| self.unique[u].0.len()).sum()
+    }
 }
 
 impl Frontend {
@@ -1855,14 +1865,13 @@ impl Frontend {
         if segmented {
             let inputs: Vec<_> = active.iter().map(|&(_, s, allow)| (s, allow)).collect();
             let encoded = self.encode_spans(&inputs)?;
-            let total: usize = encoded.iter().map(|(ids, _)| ids.len()).sum();
+            let total = encoded.total_tokens();
             token_ids.reserve(total);
             offsets.reserve(total);
-            for ((start, seg_text, allow_special), (seg_ids, seg_offsets)) in
-                active.into_iter().zip(encoded)
-            {
-                token_ids.extend_from_slice(&seg_ids);
-                offsets.extend(seg_offsets.into_iter().map(|(a, b)| (start + a, start + b)));
+            for (span_idx, (start, seg_text, allow_special)) in active.into_iter().enumerate() {
+                let (seg_ids, seg_offsets) = encoded.get(span_idx);
+                token_ids.extend_from_slice(seg_ids);
+                offsets.extend(seg_offsets.iter().map(|&(a, b)| (start + a, start + b)));
                 if build_prefix {
                     seg_meta.push((start + seg_text.len(), token_ids.len(), allow_special));
                 }
@@ -2126,7 +2135,7 @@ impl Frontend {
             .map(|segment| (segment.text.as_str(), segment.allow_special))
             .collect();
         let encoded_suffix = self.encode_spans(&suffix_inputs)?;
-        let suffix_total: usize = encoded_suffix.iter().map(|(ids, _)| ids.len()).sum();
+        let suffix_total = encoded_suffix.total_tokens();
         let mut suffix_ids = Vec::with_capacity(suffix_total);
         let mut suffix_offsets = Vec::with_capacity(suffix_total);
         let mut suffix_byte_start = 0usize;
@@ -2135,12 +2144,13 @@ impl Frontend {
         } else {
             Vec::new()
         };
-        for (segment, (seg_ids, seg_offsets)) in segments[matched..].iter().zip(encoded_suffix) {
-            suffix_ids.extend_from_slice(&seg_ids);
+        for (span_idx, segment) in segments[matched..].iter().enumerate() {
+            let (seg_ids, seg_offsets) = encoded_suffix.get(span_idx);
+            suffix_ids.extend_from_slice(seg_ids);
             suffix_offsets.extend(
                 seg_offsets
-                    .into_iter()
-                    .map(|(a, b)| (suffix_byte_start + a, suffix_byte_start + b)),
+                    .iter()
+                    .map(|&(a, b)| (suffix_byte_start + a, suffix_byte_start + b)),
             );
             suffix_byte_start += segment.text.len();
             if build_prefix {
@@ -2467,36 +2477,43 @@ impl Frontend {
     /// Statelessly batch-encodes independent prompt spans `(text, allow_special)`,
     /// deduplicating identical spans within the call and partitioning work by byte weight
     /// across `encode_threads` without retaining cross-request cache state.
-    pub(super) fn encode_spans(
-        &self,
-        spans: &[(&str, bool)],
-    ) -> Result<Vec<(Vec<u32>, Vec<(usize, usize)>)>> {
+    pub(super) fn encode_spans(&self, spans: &[(&str, bool)]) -> Result<EncodedSpans> {
         if spans.is_empty() {
-            return Ok(Vec::new());
+            return Ok(EncodedSpans {
+                unique: Vec::new(),
+                index: Vec::new(),
+            });
         }
-        let mut results: Vec<Option<(Vec<u32>, Vec<(usize, usize)>)>> =
-            Vec::with_capacity(spans.len());
-        let mut unique = Vec::new();
-        let mut dups = Vec::new();
+        let mut unique: Vec<(Vec<u32>, Vec<(usize, usize)>)> = Vec::new();
+        let mut index = Vec::with_capacity(spans.len());
+        let mut to_encode = Vec::new();
+        let mut empty_slot: Option<usize> = None;
         let mut seen: std::collections::HashMap<(&str, bool), usize> = Default::default();
-        for (idx, &(text, allow_special)) in spans.iter().enumerate() {
+        for (span_idx, &(text, allow_special)) in spans.iter().enumerate() {
             if text.is_empty() {
-                results.push(Some((Vec::new(), Vec::new())));
+                let slot = *empty_slot.get_or_insert_with(|| {
+                    let s = unique.len();
+                    unique.push((Vec::new(), Vec::new()));
+                    s
+                });
+                index.push(slot);
                 continue;
             }
-            results.push(None);
-            if let Some(&first) = seen.get(&(text, allow_special)) {
-                dups.push((idx, first));
+            if let Some(&slot) = seen.get(&(text, allow_special)) {
+                index.push(slot);
                 continue;
             }
-            seen.insert((text, allow_special), idx);
-            unique.push((idx, text.len()));
+            let slot = unique.len();
+            unique.push((Vec::new(), Vec::new()));
+            seen.insert((text, allow_special), slot);
+            index.push(slot);
+            to_encode.push((slot, span_idx, text.len()));
         }
-        if unique.is_empty() {
-            return Ok(results.into_iter().map(Option::unwrap).collect());
+        if to_encode.is_empty() {
+            return Ok(EncodedSpans { unique, index });
         }
-        let encode_one = |idx: usize, parallel_single: bool| -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
-            let (text, allow_special) = spans[idx];
+        let encode_one = |span_idx: usize, parallel_single: bool| -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+            let (text, allow_special) = spans[span_idx];
             let tok = if allow_special {
                 &self.tokenizer
             } else {
@@ -2509,24 +2526,22 @@ impl Frontend {
                 Ok((enc.get_ids().to_vec(), enc.get_offsets().to_vec()))
             }
         };
-        let total_bytes: usize = unique.iter().map(|&(_, len)| len).sum();
+        let total_bytes: usize = to_encode.iter().map(|&(_, _, len)| len).sum();
         let max_threads = self.encode_threads.max_threads();
         let large_cut = (total_bytes / max_threads.max(1)).max(PARALLEL_ENCODE_MIN_BYTES);
-        let mut encoded = Vec::with_capacity(unique.len());
         let mut small = Vec::new();
         let mut small_bytes = 0usize;
-        for (idx, len) in unique {
-            let tok = if spans[idx].1 {
+        for (slot, span_idx, len) in to_encode {
+            let tok = if spans[span_idx].1 {
                 &self.tokenizer
             } else {
                 &self.ordinary_tokenizer
             };
             if max_threads >= 2 && len > large_cut && tokenizer_is_parallel_eligible(tok, false) {
-                let (ids, offs) = encode_one(idx, true)?;
-                encoded.push((idx, ids, offs));
+                unique[slot] = encode_one(span_idx, true)?;
             } else {
                 small_bytes += len;
-                small.push((idx, len));
+                small.push((slot, span_idx, len));
             }
         }
         if small.len() >= 2 && small_bytes >= PARALLEL_ENCODE_MIN_BYTES && max_threads >= 2 {
@@ -2534,20 +2549,22 @@ impl Frontend {
             let mut permit = self.encode_threads.acquire(desired);
             let threads = permit.threads().min(small.len());
             if threads >= 2 {
-                small.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-                let mut buckets: Vec<(usize, Vec<usize>)> =
+                small.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+                let mut buckets: Vec<(usize, Vec<(usize, usize)>)> =
                     (0..threads).map(|_| (0, Vec::new())).collect();
-                for (idx, len) in small {
-                    let slot = buckets.iter_mut().min_by_key(|(w, _)| *w).unwrap();
-                    slot.0 += len;
-                    slot.1.push(idx);
+                for (slot, span_idx, len) in small {
+                    let bucket = buckets.iter_mut().min_by_key(|(w, _)| *w).unwrap();
+                    bucket.0 += len;
+                    bucket.1.push((slot, span_idx));
                 }
                 buckets.retain(|(_, items)| !items.is_empty());
                 permit.shrink_to(buckets.len());
-                let run = |items: &[usize]| {
+                let run = |items: &[(usize, usize)]| {
                     items
                         .iter()
-                        .map(|&i| encode_one(i, false).map(|(ids, o)| (i, ids, o)))
+                        .map(|&(slot, span_idx)| {
+                            encode_one(span_idx, false).map(|(ids, o)| (slot, ids, o))
+                        })
                         .collect::<Result<Vec<_>>>()
                 };
                 let parts = std::thread::scope(|scope| {
@@ -2567,27 +2584,21 @@ impl Frontend {
                     out
                 });
                 for part in parts {
-                    encoded.extend(part?);
+                    for (slot, ids, offs) in part? {
+                        unique[slot] = (ids, offs);
+                    }
                 }
             } else {
-                for (idx, _) in small {
-                    let (ids, offs) = encode_one(idx, false)?;
-                    encoded.push((idx, ids, offs));
+                for (slot, span_idx, _) in small {
+                    unique[slot] = encode_one(span_idx, false)?;
                 }
             }
         } else {
-            for (idx, _) in small {
-                let (ids, offs) = encode_one(idx, true)?;
-                encoded.push((idx, ids, offs));
+            for (slot, span_idx, _) in small {
+                unique[slot] = encode_one(span_idx, true)?;
             }
         }
-        for (idx, ids, offs) in encoded {
-            results[idx] = Some((ids, offs));
-        }
-        for (dup, first) in dups {
-            results[dup] = results[first].clone();
-        }
-        Ok(results.into_iter().map(Option::unwrap).collect())
+        Ok(EncodedSpans { unique, index })
     }
 
     /// Appends the encoding of `text[range]` without the added vocabulary, with byte spans

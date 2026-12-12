@@ -265,10 +265,10 @@ fn advance_json_string(bytes: &[u8], in_string: &mut bool, escaped: &mut bool) {
 }
 
 fn miss_search_cursor(buffer: &str, search_from: usize, max_close: usize) -> usize {
-    let mut idx = buffer.len().saturating_sub(max_close.saturating_sub(1));
-    while idx > 0 && !buffer.is_char_boundary(idx) {
-        idx -= 1;
-    }
+    let idx = crate::floor_char_boundary(
+        buffer,
+        buffer.len().saturating_sub(max_close.saturating_sub(1)),
+    );
     search_from.max(idx)
 }
 

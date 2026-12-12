@@ -126,6 +126,550 @@ fn cheaper(work: usize, nanos: u64, best: Option<(usize, u64)>) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+enum TailCacheHint {
+    Auto,
+    ForwardBand,
+    SuffixLimit,
+}
+
+#[derive(Default)]
+struct SuffixTailEntry {
+    generation: u32,
+    hits: u8,
+    tail_start: usize,
+    dp: Vec<[u64; 2]>,
+}
+
+/// Reusable interval prefill pricer scoped to one checkpoint selection or split evaluation.
+/// Builds `PrefillCoverCatalog` once and memoizes tail DP tables across message boundaries
+/// so multi-boundary selection avoids per-candidate allocations and O(M * tail_units) solves.
+struct IntervalPrefillPricer<'a> {
+    window_ends: &'a [usize],
+    prefill_spans: &'a [std::ops::Range<usize>],
+    catalog: &'a [PrefillCatalogCost],
+    terminal_window: usize,
+    has_terminal_catalog: bool,
+    uniform: bool,
+    max_catalog_cap: usize,
+    max_terminal_cap: usize,
+    constant_stride: Option<(usize, u64, bool)>,
+    all_affine: bool,
+    all_catalog_measured: bool,
+    cover_catalog: Option<policy::PrefillCoverCatalog>,
+    cover_tail_tokens: usize,
+    dp_scratch: Vec<[u64; 2]>,
+    const_tail_dp: Option<Vec<[u64; 2]>>,
+    rem_tail_entries: Vec<SuffixTailEntry>,
+    suffix_limit: usize,
+    suffix_gen: u32,
+    suffix_entries: Vec<SuffixTailEntry>,
+    fwd_band_start: Option<usize>,
+    fwd_band: Vec<u64>,
+    cross_scratch: Vec<u64>,
+}
+
+impl<'a> IntervalPrefillPricer<'a> {
+    fn new(
+        window_ends: &'a [usize],
+        prefill_spans: &'a [std::ops::Range<usize>],
+        catalog: &'a [PrefillCatalogCost],
+        terminal_window: usize,
+    ) -> Self {
+        let has_terminal_catalog = catalog.iter().any(|entry| entry.has_terminal);
+        let uniform = terminal_window == 0 && !has_terminal_catalog;
+        let cover_catalog = prefill_spans
+            .is_empty()
+            .then(|| policy::PrefillCoverCatalog::from_catalog_costs(catalog, terminal_window))
+            .flatten();
+        let cover_tail_tokens = cover_catalog
+            .as_ref()
+            .map_or(0, policy::PrefillCoverCatalog::tail_tokens);
+        let max_catalog_cap = catalog.last().map_or(0, |entry| entry.capacity);
+        // With every non-terminal cost known and full-chunk affine in `start_position`,
+        // a full chunk of the per-token cheapest capacity dominates every partial fill
+        // (since `theta_0 >= 0`), so consecutive full chunks before the next window end,
+        // span start, terminal window, or capacity crossover collapse to O(1) arithmetic.
+        let constant_stride = catalog
+            .iter()
+            .try_fold(None, |best, entry| {
+                let nanos = entry.non_terminal?.full_chunk_affine().exact_constant_ns?;
+                Some(if cheaper(entry.capacity, nanos, best.map(|(w, n, _)| (w, n))) {
+                    Some((entry.capacity, nanos, entry.has_terminal))
+                } else {
+                    best
+                })
+            })
+            .flatten();
+        let all_affine = constant_stride.is_none()
+            && !catalog.is_empty()
+            && catalog.iter().all(|entry| entry.non_terminal.is_some());
+        let all_catalog_measured = !catalog.is_empty()
+            && catalog.iter().all(|entry| {
+                entry.non_terminal.is_some() && (!entry.has_terminal || entry.terminal.is_some())
+            });
+        let max_terminal_cap = catalog
+            .iter()
+            .filter(|entry| entry.has_terminal)
+            .map(|entry| entry.capacity)
+            .max()
+            .unwrap_or(0);
+        Self {
+            window_ends,
+            prefill_spans,
+            catalog,
+            terminal_window,
+            has_terminal_catalog,
+            uniform,
+            max_catalog_cap,
+            max_terminal_cap,
+            constant_stride,
+            all_affine,
+            all_catalog_measured,
+            cover_catalog,
+            cover_tail_tokens,
+            dp_scratch: Vec::new(),
+            const_tail_dp: None,
+            rem_tail_entries: Vec::new(),
+            suffix_limit: 0,
+            suffix_gen: 0,
+            suffix_entries: Vec::new(),
+            fwd_band_start: None,
+            fwd_band: Vec::new(),
+            cross_scratch: Vec::new(),
+        }
+    }
+
+    fn for_request(
+        request: &'a LiveRequest,
+        catalog: &'a [PrefillCatalogCost],
+        terminal_window: usize,
+    ) -> Self {
+        Self::new(
+            &request.checkpoints.window_ends,
+            &request.prefill_spans,
+            catalog,
+            terminal_window,
+        )
+    }
+
+    fn solve_tail_ns(
+        &mut self,
+        start: usize,
+        limit: usize,
+        cur_deferred: bool,
+        hint: TailCacheHint,
+    ) -> u64 {
+        let cover = self.cover_catalog.as_ref().unwrap();
+        let def_idx = usize::from(self.has_terminal_catalog && cur_deferred);
+        let unit = cover.unit();
+        let rem = limit - start;
+        if cover.all_fill_constant() && cover.terminal_window() == 0 {
+            let tail_units = cover.tail_units();
+            let dp = self.const_tail_dp.get_or_insert_with(|| {
+                let mut table = Vec::new();
+                let units = cover.solve_dp_into(0, self.cover_tail_tokens, 0.0, &mut table);
+                #[cfg(test)]
+                {
+                    tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
+                    tests::COVER_DP_UNITS.set(tests::COVER_DP_UNITS.get() + units);
+                }
+                let _ = units;
+                table
+            });
+            return dp[tail_units - rem.div_ceil(unit)][def_idx];
+        }
+        if cover.all_constant() {
+            let r = rem % unit;
+            if self.rem_tail_entries.is_empty() {
+                self.rem_tail_entries = (0..unit).map(|_| SuffixTailEntry::default()).collect();
+            }
+            let entry = &mut self.rem_tail_entries[r];
+            if entry.hits == 0 {
+                entry.hits = 1;
+                let units = cover.solve_dp_into(0, rem, 0.0, &mut self.dp_scratch);
+                #[cfg(test)]
+                {
+                    tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
+                    tests::COVER_DP_UNITS.set(tests::COVER_DP_UNITS.get() + units);
+                }
+                let _ = units;
+                return self.dp_scratch[0][def_idx];
+            }
+            if entry.hits == 1 {
+                entry.hits = 2;
+                let end_r = if r == 0 {
+                    self.cover_tail_tokens
+                } else {
+                    self.cover_tail_tokens - unit + r
+                };
+                entry.tail_start = end_r;
+                let units = cover.solve_dp_into(0, end_r, 0.0, &mut entry.dp);
+                #[cfg(test)]
+                {
+                    tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
+                    tests::COVER_DP_UNITS.set(tests::COVER_DP_UNITS.get() + units);
+                }
+                let _ = units;
+            }
+            let end_r = entry.tail_start;
+            return entry.dp[(end_r - rem) / unit][def_idx];
+        }
+        match hint {
+            TailCacheHint::ForwardBand if cover.supports_forward_band() => {
+                if let Some(needed_u) = cover.forward_band_needed_u(start, limit) {
+                    if self.fwd_band_start != Some(start) {
+                        self.fwd_band_start = Some(start);
+                        self.fwd_band.clear();
+                        #[cfg(test)]
+                        tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
+                    }
+                    let added = cover.extend_forward_dp(start, needed_u, &mut self.fwd_band);
+                    #[cfg(test)]
+                    tests::COVER_DP_UNITS.set(tests::COVER_DP_UNITS.get() + added);
+                    let _ = added;
+                }
+                cover.query_forward_band(start, limit, &self.fwd_band, &mut self.cross_scratch)
+            }
+            TailCacheHint::SuffixLimit => {
+                let r = rem % unit;
+                if self.suffix_entries.is_empty() {
+                    self.suffix_entries = (0..unit).map(|_| SuffixTailEntry::default()).collect();
+                }
+                if self.suffix_limit != limit || self.suffix_gen == 0 {
+                    self.suffix_limit = limit;
+                    self.suffix_gen = self.suffix_gen.wrapping_add(1);
+                    if self.suffix_gen == 0 {
+                        for entry in &mut self.suffix_entries {
+                            entry.generation = 0;
+                        }
+                        self.suffix_gen = 1;
+                    }
+                }
+                let entry = &mut self.suffix_entries[r];
+                if entry.generation != self.suffix_gen {
+                    entry.generation = self.suffix_gen;
+                    entry.hits = 1;
+                    let units = cover.solve_dp_into(start, limit, 0.0, &mut self.dp_scratch);
+                    #[cfg(test)]
+                    {
+                        tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
+                        tests::COVER_DP_UNITS.set(tests::COVER_DP_UNITS.get() + units);
+                    }
+                    let _ = units;
+                    return self.dp_scratch[0][def_idx];
+                }
+                if entry.hits == 1 {
+                    entry.hits = 2;
+                    let max_len = limit.min(self.cover_tail_tokens);
+                    let max_k = max_len.saturating_sub(r) / unit;
+                    let tail_start = limit - (max_k * unit + r);
+                    entry.tail_start = tail_start;
+                    let units = cover.solve_dp_into(tail_start, limit, 0.0, &mut entry.dp);
+                    #[cfg(test)]
+                    {
+                        tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
+                        tests::COVER_DP_UNITS.set(tests::COVER_DP_UNITS.get() + units);
+                    }
+                    let _ = units;
+                }
+                entry.dp[(start - entry.tail_start) / unit][def_idx]
+            }
+            _ => {
+                let units = cover.solve_dp_into(start, limit, 0.0, &mut self.dp_scratch);
+                #[cfg(test)]
+                {
+                    tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
+                    tests::COVER_DP_UNITS.set(tests::COVER_DP_UNITS.get() + units);
+                }
+                let _ = units;
+                self.dp_scratch[0][def_idx]
+            }
+        }
+    }
+
+    fn interval_prefill_ns(&mut self, start: usize, end: usize) -> Option<u64> {
+        self.interval_prefill_ns_with_hint(start, end, TailCacheHint::Auto)
+    }
+
+    fn interval_prefill_ns_with_hint(
+        &mut self,
+        mut start: usize,
+        end: usize,
+        hint: TailCacheHint,
+    ) -> Option<u64> {
+        let mut total = 0u64;
+        let mut cur_deferred = false;
+        while start < end {
+            let limit = self
+                .window_ends
+                .iter()
+                .copied()
+                .filter(|&limit| start < limit)
+                .min()
+                .unwrap_or(end)
+                .min(end);
+            let step_remaining = limit.saturating_sub(start);
+            let pricing_capacity = self
+                .catalog
+                .iter()
+                .map(|entry| entry.capacity)
+                .find(|&capacity| capacity >= step_remaining)
+                .or_else(|| self.catalog.last().map(|entry| entry.capacity));
+            let cover_ready = self.cover_catalog.is_some()
+                && (self.all_catalog_measured
+                    || pricing_capacity.is_some_and(|cap| {
+                        self.catalog
+                            .iter()
+                            .filter(|entry| entry.capacity <= cap)
+                            .all(|entry| {
+                                entry.non_terminal.is_some()
+                                    && (!entry.has_terminal || entry.terminal.is_some())
+                            })
+                    }));
+            if cover_ready && step_remaining <= self.cover_tail_tokens {
+                let tail_hint = if limit == end { hint } else { TailCacheHint::Auto };
+                let cover_ns = self.solve_tail_ns(start, limit, cur_deferred, tail_hint);
+                if cover_ns == u64::MAX {
+                    return None;
+                }
+                total = total.checked_add(cover_ns)?;
+                start = limit;
+                cur_deferred = false;
+                continue;
+            }
+            let cap_reaches_limit = |cap: usize| {
+                let mut through = start.saturating_add(cap).min(limit);
+                if let Some(span) = self
+                    .prefill_spans
+                    .iter()
+                    .find(|span| span.start < through && through < span.end)
+                {
+                    through = span.start;
+                }
+                through >= limit && step_remaining <= cap
+            };
+            let terminal_only = self.has_terminal_catalog
+                && if cur_deferred {
+                    self.max_terminal_cap > 0 && cap_reaches_limit(self.max_terminal_cap)
+                } else {
+                    self.max_catalog_cap > 0
+                        && cap_reaches_limit(self.max_catalog_cap)
+                        && self
+                            .catalog
+                            .iter()
+                            .find(|entry| entry.capacity >= step_remaining)
+                            .is_some_and(|entry| entry.has_terminal)
+                };
+            if !terminal_only
+                && (self.constant_stride.is_some() || self.all_affine)
+                && !self
+                    .prefill_spans
+                    .iter()
+                    .any(|span| span.start <= start && start < span.end)
+            {
+                let mut bound = self
+                    .prefill_spans
+                    .iter()
+                    .map(|span| span.start)
+                    .filter(|&span_start| start < span_start)
+                    .fold(limit, usize::min);
+                if cover_ready {
+                    bound = bound.min(
+                        limit.saturating_sub(
+                            self.cover_tail_tokens.saturating_sub(self.max_catalog_cap),
+                        ),
+                    );
+                }
+                if self.has_terminal_catalog {
+                    bound = bound.min(limit.saturating_sub(self.max_terminal_cap));
+                }
+                if !self.uniform {
+                    // Stop before the window's terminal chunk and any penultimate chunk inside the
+                    // SWA tail protection window so those chunks price with `terminal_ns`.
+                    bound = bound.min(limit.saturating_sub(self.terminal_window + 1));
+                }
+                if let Some((capacity, nanos, stride_in_terminal)) = self.constant_stride {
+                    if !self.has_terminal_catalog || !cur_deferred || stride_in_terminal {
+                        let chunks = bound.saturating_sub(start) / capacity;
+                        if chunks > 0 {
+                            #[cfg(test)]
+                            tests::STRIDE_RUNS.set(tests::STRIDE_RUNS.get() + 1);
+                            total = total.checked_add(nanos.checked_mul(chunks as u64)?)?;
+                            start += chunks * capacity;
+                            if self.has_terminal_catalog && stride_in_terminal {
+                                cur_deferred = true;
+                            }
+                            continue;
+                        }
+                    }
+                } else if self.all_affine && start < bound {
+                    let mut best: Option<(usize, u64, cost::FullChunkAffine, bool)> = None;
+                    for entry in self.catalog {
+                        if self.has_terminal_catalog && cur_deferred && !entry.has_terminal {
+                            continue;
+                        }
+                        let pred = entry.non_terminal.unwrap();
+                        let aff = pred.full_chunk_affine();
+                        let nanos = pred.predict(entry.capacity, start as u64);
+                        if cheaper(entry.capacity, nanos, best.map(|(w, n, _, _)| (w, n))) {
+                            best = Some((entry.capacity, nanos, aff, entry.has_terminal));
+                        }
+                    }
+                    if let Some((win_cap, _, win_aff, win_in_terminal)) = best {
+                        let win_inv_cap = 1.0 / win_cap as f64;
+                        let win_intercept = win_aff.intercept_ns * win_inv_cap;
+                        let win_slope = win_aff.slope_per_pos_ns * win_inv_cap;
+                        let mut limit_pos = bound;
+                        for entry in self.catalog {
+                            if entry.capacity == win_cap
+                                || (self.has_terminal_catalog
+                                    && cur_deferred
+                                    && !entry.has_terminal)
+                            {
+                                continue;
+                            }
+                            let other = entry.non_terminal.unwrap().full_chunk_affine();
+                            let other_inv_cap = 1.0 / entry.capacity as f64;
+                            let other_slope = other.slope_per_pos_ns * other_inv_cap;
+                            if other_slope < win_slope {
+                                let diff_intercept =
+                                    other.intercept_ns * other_inv_cap - win_intercept;
+                                let diff_slope = win_slope - other_slope;
+                                if diff_intercept <= 0.0 {
+                                    limit_pos = start;
+                                    break;
+                                }
+                                let cross = (diff_intercept / diff_slope).floor();
+                                if cross < limit_pos as f64 {
+                                    limit_pos = cross.max(start as f64) as usize;
+                                }
+                            }
+                        }
+                        let chunks = limit_pos.saturating_sub(start) / win_cap;
+                        if chunks > 0 {
+                            #[cfg(test)]
+                            tests::STRIDE_RUNS.set(tests::STRIDE_RUNS.get() + 1);
+                            let step_ns = if let Some(nanos) = win_aff.exact_constant_ns {
+                                nanos.checked_mul(chunks as u64)?
+                            } else {
+                                let m = chunks as f64;
+                                let sum = m * win_aff.intercept_ns
+                                    + win_aff.slope_per_pos_ns
+                                        * (m * start as f64
+                                            + win_cap as f64 * (m * (m - 1.0) * 0.5));
+                                if !sum.is_finite() || sum >= u64::MAX as f64 {
+                                    return None;
+                                }
+                                sum.floor().max(m) as u64
+                            };
+                            total = total.checked_add(step_ns)?;
+                            start += chunks * win_cap;
+                            if self.has_terminal_catalog && win_in_terminal {
+                                cur_deferred = true;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            let eligible_pricing_capacity = if self.has_terminal_catalog && cur_deferred {
+                self.catalog
+                    .iter()
+                    .filter(|entry| entry.has_terminal)
+                    .map(|entry| entry.capacity)
+                    .find(|&capacity| capacity >= step_remaining)
+                    .or((self.max_terminal_cap > 0).then_some(self.max_terminal_cap))
+            } else {
+                pricing_capacity
+            };
+            let mut best: Option<(usize, u64, bool)> = None;
+            let mut max_work = 0usize;
+            for entry in self.catalog {
+                if self.has_terminal_catalog && cur_deferred && !entry.has_terminal {
+                    continue;
+                }
+                let mut through = start.saturating_add(entry.capacity).min(limit);
+                if let Some(span) = self
+                    .prefill_spans
+                    .iter()
+                    .find(|span| span.start < through && through < span.end)
+                {
+                    through = span.start;
+                }
+                let work = through.saturating_sub(start);
+                if work == 0 {
+                    continue;
+                }
+                let is_terminal = entry.has_terminal
+                    && (through >= limit
+                        || (self.terminal_window > 0
+                            && limit.saturating_sub(through) <= self.terminal_window));
+                if terminal_only && !is_terminal {
+                    continue;
+                }
+                let adds_work = work > max_work;
+                max_work = max_work.max(work);
+                let predictor = if is_terminal {
+                    entry.terminal
+                } else {
+                    entry.non_terminal
+                };
+                // Only an unmeasured pricing capacity that adds work makes the price
+                // unknown: the pricing capacity covers at least as much work, so the
+                // skip loses no capacity that could cover more.
+                let Some(predictor) = predictor else {
+                    if !adds_work || Some(entry.capacity) != eligible_pricing_capacity {
+                        continue;
+                    }
+                    return None;
+                };
+                let nanos = predictor.predict(work, start as u64);
+                let next_deferred = if !self.has_terminal_catalog || is_terminal {
+                    false
+                } else if entry.has_terminal {
+                    true
+                } else {
+                    cur_deferred
+                };
+                if cheaper(work, nanos, best.map(|(w, n, _)| (w, n))) {
+                    best = Some((work, nanos, next_deferred));
+                }
+            }
+            let (work, nanos, next_deferred) = best?;
+            start += work;
+            if start >= limit {
+                cur_deferred = false;
+            } else {
+                cur_deferred = next_deferred;
+            }
+            total = total.checked_add(nanos)?;
+        }
+        Some(total)
+    }
+
+    fn split_overhead_ns(
+        &mut self,
+        left: usize,
+        whole: u64,
+        endpoint: usize,
+        right: usize,
+    ) -> Option<u64> {
+        let before =
+            self.interval_prefill_ns_with_hint(left, endpoint, TailCacheHint::ForwardBand)?;
+        let after =
+            self.interval_prefill_ns_with_hint(endpoint, right, TailCacheHint::SuffixLimit)?;
+        Some(before.saturating_add(after).saturating_sub(whole))
+    }
+
+    fn anchor_split_ns(&mut self, start: usize, end: usize, anchor: usize) -> Option<(u64, u64)> {
+        let whole = self.interval_prefill_ns(start, end)?;
+        let before = self.interval_prefill_ns(start, anchor)?;
+        let after = self.interval_prefill_ns(anchor, end)?;
+        Some((whole, before.saturating_add(after).saturating_sub(whole)))
+    }
+}
+
 impl LiveRequest {
     pub(super) fn checkpoint_anchor(&self) -> usize {
         self.message_boundaries
@@ -230,6 +774,7 @@ impl RequestScheduler {
         self.prefill_catalog_costs_for(request.prompt_logprobs)
     }
 
+    #[cfg(test)]
     fn interval_prefill_ns(
         request: &LiveRequest,
         catalog: &[PrefillCatalogCost],
@@ -252,299 +797,11 @@ impl RequestScheduler {
         prefill_spans: &[std::ops::Range<usize>],
         catalog: &[PrefillCatalogCost],
         terminal_window: usize,
-        mut start: usize,
+        start: usize,
         end: usize,
     ) -> Option<u64> {
-        let has_terminal_catalog = catalog.iter().any(|entry| entry.has_terminal);
-        let uniform = terminal_window == 0 && !has_terminal_catalog;
-        let cover_catalog = prefill_spans
-            .is_empty()
-            .then(|| policy::PrefillCoverCatalog::from_catalog_costs(catalog, terminal_window))
-            .flatten();
-        let cover_tail_tokens = cover_catalog
-            .as_ref()
-            .map_or(0, |c| c.tail_units() * policy::PREFILL_COVER_UNIT);
-        let max_catalog_cap = catalog.last().map_or(0, |entry| entry.capacity);
-        // With every non-terminal cost known and full-chunk affine in `start_position`,
-        // a full chunk of the per-token cheapest capacity dominates every partial fill
-        // (since `theta_0 >= 0`), so consecutive full chunks before the next window end,
-        // span start, terminal window, or capacity crossover collapse to O(1) arithmetic.
-        let constant_stride = catalog
-            .iter()
-            .try_fold(None, |best, entry| {
-                let nanos = entry.non_terminal?.full_chunk_affine().exact_constant_ns?;
-                Some(if cheaper(entry.capacity, nanos, best.map(|(w, n, _)| (w, n))) {
-                    Some((entry.capacity, nanos, entry.has_terminal))
-                } else {
-                    best
-                })
-            })
-            .flatten();
-        let all_affine = constant_stride.is_none()
-            && !catalog.is_empty()
-            && catalog.iter().all(|entry| entry.non_terminal.is_some());
-        let max_terminal_cap = catalog
-            .iter()
-            .filter(|entry| entry.has_terminal)
-            .map(|entry| entry.capacity)
-            .max()
-            .unwrap_or(0);
-        let mut total = 0u64;
-        let mut cur_deferred = false;
-        #[cfg(test)]
-        let mut did_stride = false;
-        while start < end {
-            let limit = window_ends
-                .iter()
-                .copied()
-                .filter(|&limit| start < limit)
-                .min()
-                .unwrap_or(end)
-                .min(end);
-            let step_remaining = limit.saturating_sub(start);
-            let pricing_capacity = catalog
-                .iter()
-                .map(|entry| entry.capacity)
-                .find(|&capacity| capacity >= step_remaining)
-                .or_else(|| catalog.last().map(|entry| entry.capacity));
-            let cover_ready = cover_catalog.is_some()
-                && pricing_capacity.is_some_and(|cap| {
-                    catalog
-                        .iter()
-                        .filter(|entry| entry.capacity <= cap)
-                        .all(|entry| {
-                            entry.non_terminal.is_some()
-                                && (!entry.has_terminal || entry.terminal.is_some())
-                        })
-                });
-            if cover_ready && step_remaining <= cover_tail_tokens {
-                #[cfg(test)]
-                if !did_stride {
-                    tests::STRIDE_RUNS.set(tests::STRIDE_RUNS.get() + 1);
-                }
-                let dp = cover_catalog.as_ref().unwrap().solve_dp(start, limit, 0.0);
-                let cover_ns = dp[0][usize::from(has_terminal_catalog && cur_deferred)];
-                if cover_ns == u64::MAX {
-                    return None;
-                }
-                total = total.checked_add(cover_ns)?;
-                start = limit;
-                cur_deferred = false;
-                #[cfg(test)]
-                {
-                    did_stride = false;
-                }
-                continue;
-            }
-            let cap_reaches_limit = |cap: usize| {
-                let mut through = start.saturating_add(cap).min(limit);
-                if let Some(span) = prefill_spans
-                    .iter()
-                    .find(|span| span.start < through && through < span.end)
-                {
-                    through = span.start;
-                }
-                through >= limit && step_remaining <= cap
-            };
-            let terminal_only = has_terminal_catalog
-                && if cur_deferred {
-                    max_terminal_cap > 0 && cap_reaches_limit(max_terminal_cap)
-                } else {
-                    max_catalog_cap > 0
-                        && cap_reaches_limit(max_catalog_cap)
-                        && catalog
-                            .iter()
-                            .find(|entry| entry.capacity >= step_remaining)
-                            .is_some_and(|entry| entry.has_terminal)
-                };
-            if !terminal_only
-                && (constant_stride.is_some() || all_affine)
-                && !prefill_spans
-                    .iter()
-                    .any(|span| span.start <= start && start < span.end)
-            {
-                let mut bound = prefill_spans
-                    .iter()
-                    .map(|span| span.start)
-                    .filter(|&span_start| start < span_start)
-                    .fold(limit, usize::min);
-                if cover_ready {
-                    bound = bound.min(
-                        limit.saturating_sub(cover_tail_tokens.saturating_sub(max_catalog_cap)),
-                    );
-                }
-                if has_terminal_catalog {
-                    bound = bound.min(limit.saturating_sub(max_terminal_cap));
-                }
-                if !uniform {
-                    // Stop before the window's terminal chunk and any penultimate chunk inside the
-                    // SWA tail protection window so those chunks price with `terminal_ns`.
-                    bound = bound.min(limit.saturating_sub(terminal_window + 1));
-                }
-                if let Some((capacity, nanos, stride_in_terminal)) = constant_stride {
-                    if !has_terminal_catalog || !cur_deferred || stride_in_terminal {
-                        let chunks = bound.saturating_sub(start) / capacity;
-                        if chunks > 0 {
-                            #[cfg(test)]
-                            {
-                                tests::STRIDE_RUNS.set(tests::STRIDE_RUNS.get() + 1);
-                                did_stride = true;
-                            }
-                            total = total.checked_add(nanos.checked_mul(chunks as u64)?)?;
-                            start += chunks * capacity;
-                            if has_terminal_catalog && stride_in_terminal {
-                                cur_deferred = true;
-                            }
-                            continue;
-                        }
-                    }
-                } else if all_affine && start < bound {
-                    let mut best: Option<(usize, u64, cost::FullChunkAffine, bool)> = None;
-                    for entry in catalog {
-                        if has_terminal_catalog && cur_deferred && !entry.has_terminal {
-                            continue;
-                        }
-                        let pred = entry.non_terminal.unwrap();
-                        let aff = pred.full_chunk_affine();
-                        let nanos = pred.predict(entry.capacity, start as u64);
-                        if cheaper(entry.capacity, nanos, best.map(|(w, n, _, _)| (w, n))) {
-                            best = Some((entry.capacity, nanos, aff, entry.has_terminal));
-                        }
-                    }
-                    if let Some((win_cap, _, win_aff, win_in_terminal)) = best {
-                        let win_inv_cap = 1.0 / win_cap as f64;
-                        let win_intercept = win_aff.intercept_ns * win_inv_cap;
-                        let win_slope = win_aff.slope_per_pos_ns * win_inv_cap;
-                        let mut limit_pos = bound;
-                        for entry in catalog {
-                            if entry.capacity == win_cap
-                                || (has_terminal_catalog && cur_deferred && !entry.has_terminal)
-                            {
-                                continue;
-                            }
-                            let other = entry.non_terminal.unwrap().full_chunk_affine();
-                            let other_inv_cap = 1.0 / entry.capacity as f64;
-                            let other_slope = other.slope_per_pos_ns * other_inv_cap;
-                            if other_slope < win_slope {
-                                let diff_intercept =
-                                    other.intercept_ns * other_inv_cap - win_intercept;
-                                let diff_slope = win_slope - other_slope;
-                                if diff_intercept <= 0.0 {
-                                    limit_pos = start;
-                                    break;
-                                }
-                                let cross = (diff_intercept / diff_slope).floor();
-                                if cross < limit_pos as f64 {
-                                    limit_pos = cross.max(start as f64) as usize;
-                                }
-                            }
-                        }
-                        let chunks = limit_pos.saturating_sub(start) / win_cap;
-                        if chunks > 0 {
-                            #[cfg(test)]
-                            {
-                                tests::STRIDE_RUNS.set(tests::STRIDE_RUNS.get() + 1);
-                                did_stride = true;
-                            }
-                            let step_ns = if let Some(nanos) = win_aff.exact_constant_ns {
-                                nanos.checked_mul(chunks as u64)?
-                            } else {
-                                let m = chunks as f64;
-                                let sum = m * win_aff.intercept_ns
-                                    + win_aff.slope_per_pos_ns
-                                        * (m * start as f64
-                                            + win_cap as f64 * (m * (m - 1.0) * 0.5));
-                                if !sum.is_finite() || sum >= u64::MAX as f64 {
-                                    return None;
-                                }
-                                sum.floor().max(m) as u64
-                            };
-                            total = total.checked_add(step_ns)?;
-                            start += chunks * win_cap;
-                            if has_terminal_catalog && win_in_terminal {
-                                cur_deferred = true;
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-            let eligible_pricing_capacity = if has_terminal_catalog && cur_deferred {
-                catalog
-                    .iter()
-                    .filter(|entry| entry.has_terminal)
-                    .map(|entry| entry.capacity)
-                    .find(|&capacity| capacity >= step_remaining)
-                    .or((max_terminal_cap > 0).then_some(max_terminal_cap))
-            } else {
-                pricing_capacity
-            };
-            let mut best: Option<(usize, u64, bool)> = None;
-            let mut max_work = 0usize;
-            for entry in catalog {
-                if has_terminal_catalog && cur_deferred && !entry.has_terminal {
-                    continue;
-                }
-                let mut through = start.saturating_add(entry.capacity).min(limit);
-                if let Some(span) = prefill_spans
-                    .iter()
-                    .find(|span| span.start < through && through < span.end)
-                {
-                    through = span.start;
-                }
-                let work = through.saturating_sub(start);
-                if work == 0 {
-                    continue;
-                }
-                let is_terminal = entry.has_terminal
-                    && (through >= limit
-                        || (terminal_window > 0
-                            && limit.saturating_sub(through) <= terminal_window));
-                if terminal_only && !is_terminal {
-                    continue;
-                }
-                let adds_work = work > max_work;
-                max_work = max_work.max(work);
-                let predictor = if is_terminal {
-                    entry.terminal
-                } else {
-                    entry.non_terminal
-                };
-                // Only an unmeasured pricing capacity that adds work makes the price
-                // unknown: the pricing capacity covers at least as much work, so the
-                // skip loses no capacity that could cover more.
-                let Some(predictor) = predictor else {
-                    if !adds_work || Some(entry.capacity) != eligible_pricing_capacity {
-                        continue;
-                    }
-                    return None;
-                };
-                let nanos = predictor.predict(work, start as u64);
-                let next_deferred = if !has_terminal_catalog || is_terminal {
-                    false
-                } else if entry.has_terminal {
-                    true
-                } else {
-                    cur_deferred
-                };
-                if cheaper(work, nanos, best.map(|(w, n, _)| (w, n))) {
-                    best = Some((work, nanos, next_deferred));
-                }
-            }
-            let (work, nanos, next_deferred) = best?;
-            start += work;
-            if start >= limit {
-                cur_deferred = false;
-                #[cfg(test)]
-                {
-                    did_stride = false;
-                }
-            } else {
-                cur_deferred = next_deferred;
-            }
-            total = total.checked_add(nanos)?;
-        }
-        Some(total)
+        IntervalPrefillPricer::new(window_ends, prefill_spans, catalog, terminal_window)
+            .interval_prefill_ns(start, end)
     }
 
     /// Read-only estimate of GPU prefill nanoseconds saved by starting prefill at
@@ -580,35 +837,45 @@ impl RequestScheduler {
         } else {
             self.terminal_prefill_window()
         };
-        let resident_windows = if conditioned_inputs.is_empty() {
-            Vec::new()
-        } else {
-            self.conditioned_window_ends(prompt_tokens, resident_start, conditioned_inputs)
-        };
-        let from_resident = Self::interval_prefill_ns_for(
-            &resident_windows,
-            prefill_spans,
-            &catalog,
-            terminal_window,
-            resident_start,
-            prompt_tokens,
-        )?;
-        let from_candidate = if candidate_start == prompt_tokens {
-            0
-        } else {
-            let candidate_windows = if conditioned_inputs.is_empty() {
-                Vec::new()
+        let (from_resident, from_candidate) = if conditioned_inputs.is_empty() {
+            let mut pricer =
+                IntervalPrefillPricer::new(&[], prefill_spans, &catalog, terminal_window);
+            let from_resident = pricer.interval_prefill_ns(resident_start, prompt_tokens)?;
+            let from_candidate = if candidate_start == prompt_tokens {
+                0
             } else {
-                self.conditioned_window_ends(prompt_tokens, candidate_start, conditioned_inputs)
+                pricer.interval_prefill_ns(candidate_start, prompt_tokens)?
             };
-            Self::interval_prefill_ns_for(
-                &candidate_windows,
+            (from_resident, from_candidate)
+        } else {
+            let resident_windows =
+                self.conditioned_window_ends(prompt_tokens, resident_start, conditioned_inputs);
+            let from_resident = Self::interval_prefill_ns_for(
+                &resident_windows,
                 prefill_spans,
                 &catalog,
                 terminal_window,
-                candidate_start,
+                resident_start,
                 prompt_tokens,
-            )?
+            )?;
+            let from_candidate = if candidate_start == prompt_tokens {
+                0
+            } else {
+                let candidate_windows = self.conditioned_window_ends(
+                    prompt_tokens,
+                    candidate_start,
+                    conditioned_inputs,
+                );
+                Self::interval_prefill_ns_for(
+                    &candidate_windows,
+                    prefill_spans,
+                    &catalog,
+                    terminal_window,
+                    candidate_start,
+                    prompt_tokens,
+                )?
+            };
+            (from_resident, from_candidate)
         };
         Some(from_resident.saturating_sub(from_candidate))
     }
@@ -699,20 +966,6 @@ impl RequestScheduler {
         selection
     }
 
-    fn split_overhead_ns(
-        request: &LiveRequest,
-        catalog: &[PrefillCatalogCost],
-        terminal_window: usize,
-        left: usize,
-        whole: u64,
-        endpoint: usize,
-        right: usize,
-    ) -> Option<u64> {
-        let before = Self::interval_prefill_ns(request, catalog, terminal_window, left, endpoint)?;
-        let after = Self::interval_prefill_ns(request, catalog, terminal_window, endpoint, right)?;
-        Some(before.saturating_add(after).saturating_sub(whole))
-    }
-
     fn anchor_split_ns(
         request: &LiveRequest,
         catalog: &[PrefillCatalogCost],
@@ -721,17 +974,8 @@ impl RequestScheduler {
         end: usize,
         anchor: usize,
     ) -> Option<(u64, u64)> {
-        let whole = Self::interval_prefill_ns(request, catalog, terminal_window, start, end)?;
-        let split_ns = Self::split_overhead_ns(
-            request,
-            catalog,
-            terminal_window,
-            start,
-            whole,
-            anchor,
-            end,
-        )?;
-        Some((whole, split_ns))
+        IntervalPrefillPricer::for_request(request, catalog, terminal_window)
+            .anchor_split_ns(start, end, anchor)
     }
 
     fn budget_interior_anchor(&self, request: &LiveRequest) -> bool {
@@ -865,14 +1109,10 @@ impl RequestScheduler {
         } else {
             self.terminal_prefill_window()
         };
+        let mut pricer = IntervalPrefillPricer::for_request(request, &catalog, terminal_window);
         if accounting.initial_prefill_ns.is_none() {
-            accounting.initial_prefill_ns = Self::interval_prefill_ns(
-                request,
-                &catalog,
-                terminal_window,
-                baseline_start,
-                baseline_end,
-            );
+            accounting.initial_prefill_ns =
+                pricer.interval_prefill_ns(baseline_start, baseline_end);
         }
         let fraction = self.policy.checkpoint_extra_work_fraction;
         // Under a nonzero fraction, requests whose generation prompt opens a
@@ -890,10 +1130,7 @@ impl RequestScheduler {
                 accounting.budgeted_anchor = None;
                 (raw_anchor, 0)
             } else if raw_anchor > start {
-                let (chosen, split_ns) = match Self::anchor_split_ns(
-                    request,
-                    &catalog,
-                    terminal_window,
+                let (chosen, split_ns) = match pricer.anchor_split_ns(
                     start,
                     request.prompt_tokens,
                     raw_anchor,
@@ -989,28 +1226,12 @@ impl RequestScheduler {
                 let whole = match between {
                     Some((interval, nanos)) if interval == (left, right) => nanos,
                     _ => {
-                        let nanos = Self::interval_prefill_ns(
-                            request,
-                            &catalog,
-                            terminal_window,
-                            left,
-                            right,
-                        );
+                        let nanos = pricer.interval_prefill_ns(left, right);
                         between = Some(((left, right), nanos));
                         nanos
                     }
                 };
-                whole.and_then(|whole| {
-                    Self::split_overhead_ns(
-                        request,
-                        &catalog,
-                        terminal_window,
-                        left,
-                        whole,
-                        endpoint,
-                        right,
-                    )
-                })
+                whole.and_then(|whole| pricer.split_overhead_ns(left, whole, endpoint, right))
             };
             let Some(split_ns) = split else {
                 unknown = true;
@@ -1504,8 +1725,12 @@ mod tests {
     thread_local! {
         /// Uncached checkpoint selections on this thread.
         pub(super) static SELECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        /// Runs of whole cheapest chunks the interval walk summed at once.
+        /// Runs of whole cheapest chunks the interval walk summed in O(1).
         pub(super) static STRIDE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Tail cover DP builds executed by `IntervalPrefillPricer` (excluding cache hits).
+        pub(super) static COVER_DP_SOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Total DP grid units filled by `IntervalPrefillPricer`.
+        pub(super) static COVER_DP_UNITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     fn measure(scheduler: &mut RequestScheduler, kind: GraphKind, tokens: usize, nanos: u64) {
@@ -1956,16 +2181,49 @@ mod tests {
         let catalog_len = scheduler.prefill_catalog.len();
         super::super::cost::ENTRY_LOOKUPS.set(0);
         STRIDE_RUNS.set(0);
+        COVER_DP_SOLVES.set(0);
+        COVER_DP_UNITS.set(0);
+        let started = std::time::Instant::now();
         for &handle in &handles {
             let request = scheduler.request(handle).unwrap();
             std::hint::black_box(scheduler.checkpoint_cut(request));
         }
+        let elapsed = started.elapsed();
         let lookups = super::super::cost::ENTRY_LOOKUPS.get();
         let stride_runs = STRIDE_RUNS.get();
+        let dp_solves = COVER_DP_SOLVES.get();
+        let dp_units = COVER_DP_UNITS.get();
+        println!(
+            "NON_CONSTANT_LONG_PROMPT_SELECTION requests=4 boundaries=999 catalog={catalog_len} \
+             lookups={lookups} stride_runs={stride_runs} dp_solves={dp_solves} \
+             dp_units={dp_units} elapsed={:.2} ms",
+            elapsed.as_secs_f64() * 1e3
+        );
         assert!(lookups <= handles.len() * (catalog_len + 4), "{lookups} cost lookups");
         assert!(
             stride_runs >= handles.len() * 100,
             "expected affine O(1) stride fast path to engage across 999 boundaries, got {stride_runs}"
+        );
+        // Memoized forward-band + suffix-limit DP keeps DP unit work bounded independently
+        // of M * tail_units (unmemoized at 64-token grid would exceed 2M DP units across
+        // 4 requests * 2 * 999 calls).
+        assert!(
+            dp_solves <= handles.len() * 400,
+            "expected memoized DP solves per selection well below 2*M, got {dp_solves}"
+        );
+        assert!(
+            dp_units <= handles.len() * 25_000,
+            "expected memoized DP units bounded well below M * tail_units, got {dp_units}"
+        );
+
+        let est_started = std::time::Instant::now();
+        for &handle in &handles {
+            let request = scheduler.request(handle).unwrap();
+            std::hint::black_box(scheduler.estimated_checkpoint_cut(request));
+        }
+        println!(
+            "NON_CONSTANT_LONG_PROMPT_ESTIMATE requests=4 elapsed={:.2} ms",
+            est_started.elapsed().as_secs_f64() * 1e3
         );
 
         // Verify exact chunk-aligned anchor split remains zero-cost under positive context slope.
@@ -4543,6 +4801,7 @@ mod tests {
         // Subsequent Resume and Decode steps must hit the latch in O(1) without calling
         // interval_prefill_ns.
         STRIDE_RUNS.set(0);
+        COVER_DP_SOLVES.set(0);
         let resume = scheduler.plan().unwrap();
         assert_eq!(resume.kind, GraphKind::Resume);
         scheduler.commit(&resume, Fence(2)).unwrap();
@@ -4551,7 +4810,7 @@ mod tests {
         assert_eq!(dec1.kind, GraphKind::Decode);
         scheduler.commit(&dec1, Fence(3)).unwrap();
         assert_eq!(
-            STRIDE_RUNS.get(),
+            STRIDE_RUNS.get() + COVER_DP_SOLVES.get(),
             0,
             "latched full-prompt cache hit must not re-price prefill intervals on Resume/Decode steps"
         );
@@ -4594,11 +4853,12 @@ mod tests {
         let ep_handle = scheduler.admit(ep_spec).unwrap();
         assert_eq!(scheduler.request(ep_handle).unwrap().prefix, Some(endpoint_1024));
         STRIDE_RUNS.set(0);
+        COVER_DP_SOLVES.set(0);
         let ep_restore = scheduler.plan().unwrap();
         assert_eq!(ep_restore.kind, GraphKind::Restore);
         scheduler.commit(&ep_restore, Fence(4)).unwrap();
         assert!(
-            STRIDE_RUNS.get() > 0,
+            STRIDE_RUNS.get() + COVER_DP_SOLVES.get() > 0,
             "first Restore commit on full-prompt Endpoint hit should price once before latching"
         );
         assert_eq!(
@@ -4621,6 +4881,7 @@ mod tests {
         complete_test_step(&mut scheduler, &ep_restore, Fence(4), 10_000);
 
         STRIDE_RUNS.set(0);
+        COVER_DP_SOLVES.set(0);
         let ep_resume = scheduler.plan().unwrap();
         assert_eq!(ep_resume.kind, GraphKind::Resume);
         scheduler.commit(&ep_resume, Fence(5)).unwrap();
@@ -4629,7 +4890,7 @@ mod tests {
         assert_eq!(ep_dec.kind, GraphKind::Decode);
         scheduler.commit(&ep_dec, Fence(6)).unwrap();
         assert_eq!(
-            STRIDE_RUNS.get(),
+            STRIDE_RUNS.get() + COVER_DP_SOLVES.get(),
             0,
             "latched full-prompt Endpoint hit must bypass interval_prefill_ns on Resume/Decode steps"
         );
@@ -4745,11 +5006,12 @@ mod tests {
         );
         complete_test_step(&mut scheduler, &restore, Fence(fence_id), 200_000);
         STRIDE_RUNS.set(0);
+        COVER_DP_SOLVES.set(0);
         let resume = scheduler.plan().unwrap();
         assert_eq!(resume.kind, GraphKind::Resume);
         fence_id += 1;
         scheduler.commit(&resume, Fence(fence_id)).unwrap();
-        assert_eq!(STRIDE_RUNS.get(), 0);
+        assert_eq!(STRIDE_RUNS.get() + COVER_DP_SOLVES.get(), 0);
         scheduler.cancel(turn2).unwrap();
 
         // Case 2: 6,144-token prompt (4096 + 2048 = 135 ms) with aligned shared system prefix at
@@ -6538,5 +6800,147 @@ mod tests {
             4 * 40_000 + 75_000,
             "deferred span fallback must skip non-terminal 128/512 and run terminal 256"
         );
+    }
+
+    #[test]
+    fn interval_prefill_pricer_memoized_regimes_match_uncached_dp() {
+        let caps = [128usize, 256, 512];
+        let endpoints: Vec<usize> = [
+            1, 63, 64, 127, 128, 129, 150, 255, 256, 300, 384, 511, 512, 513, 640, 768, 900, 1024,
+            1025, 1400, 1535, 1536, 1537, 1700, 2048, 2300, 2560, 3071, 3072, 3073, 3500, 4096,
+            4500, 4850,
+        ]
+        .into_iter()
+        .collect();
+        let prompt = 5000usize;
+
+        let check_catalog = |label: &str, catalog: &[PrefillCatalogCost], terminal_window: usize| {
+            let mut pricer = IntervalPrefillPricer::new(&[], &[], catalog, terminal_window);
+            // Reverse endpoint sweep mirrors checkpoint_selection_uncached, alternating
+            // ForwardBand (before) and SuffixLimit (after) queries on the same pricer.
+            for &right in &[prompt, 3500usize, 2048usize] {
+                let whole_cached = pricer.interval_prefill_ns(0, right);
+                let whole_uncached = RequestScheduler::interval_prefill_ns_for(
+                    &[],
+                    &[],
+                    catalog,
+                    terminal_window,
+                    0,
+                    right,
+                );
+                assert_eq!(whole_cached, whole_uncached, "{label} whole 0..{right}");
+                let whole = whole_cached.unwrap();
+                for &ep in endpoints.iter().rev().filter(|&&ep| ep < right) {
+                    let before_cached = pricer
+                        .interval_prefill_ns_with_hint(0, ep, TailCacheHint::ForwardBand)
+                        .unwrap();
+                    let before_uncached = RequestScheduler::interval_prefill_ns_for(
+                        &[],
+                        &[],
+                        catalog,
+                        terminal_window,
+                        0,
+                        ep,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        before_cached, before_uncached,
+                        "{label} before 0..{ep} (right={right})"
+                    );
+                    let after_cached = pricer
+                        .interval_prefill_ns_with_hint(ep, right, TailCacheHint::SuffixLimit)
+                        .unwrap();
+                    let after_uncached = RequestScheduler::interval_prefill_ns_for(
+                        &[],
+                        &[],
+                        catalog,
+                        terminal_window,
+                        ep,
+                        right,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        after_cached, after_uncached,
+                        "{label} after {ep}..{right}"
+                    );
+                    let split = pricer.split_overhead_ns(0, whole, ep, right).unwrap();
+                    assert_eq!(
+                        split,
+                        before_uncached
+                            .saturating_add(after_uncached)
+                            .saturating_sub(whole),
+                        "{label} split 0..{ep}..{right}"
+                    );
+                }
+            }
+        };
+
+        // Regime 1: all_fill_constant, no terminal catalog.
+        let mut s1 = super::super::tests::scheduler(1, 128, 16);
+        s1.prefill_graphs(&caps).unwrap();
+        for (c, ns) in [(128, 120_000), (256, 180_000), (512, 310_000)] {
+            measure(&mut s1, GraphKind::Prefill, c, ns);
+        }
+        check_catalog("all_fill_constant", &s1.prefill_catalog_costs_for(false), 0);
+
+        // Regime 2: all_constant with fill slope (`theta[1] > 0, theta[2] == 0`), both
+        // without and with SWA terminal_window.
+        let mut s2 = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &caps);
+        s2.advance_to(s2.now_ns + s2.policy.estimate_ttl_ns + 1).unwrap();
+        for &c in &caps {
+            observe_prefill(&mut s2, c, c, 0, 50_000 + c as u64 * 1_000);
+            observe_prefill(&mut s2, c, c / 4, 0, 50_000 + (c / 4) as u64 * 1_000);
+            measure(&mut s2, GraphKind::TerminalPrefill, c, 90_000 + c as u64 * 1_100);
+        }
+        let cat2 = s2.prefill_catalog_costs_for(false);
+        check_catalog("all_constant_fill_terminal_win0", &cat2, 0);
+        check_catalog("all_constant_fill_terminal_win256", &cat2, 256);
+
+        // Regime 3a: position-dependent (`theta[2] > 0`), no terminal catalog.
+        let mut s3a = super::super::tests::scheduler(1, 128, 16);
+        s3a.prefill_graphs(&caps).unwrap();
+        for &c in &caps {
+            let full_0 = 2_000_000 + c as u64 * 25_000;
+            let quarter_0 = 2_000_000 + (c / 4) as u64 * 25_000;
+            let full_64k = full_0 + c as u64 * 8_000;
+            observe_prefill(&mut s3a, c, c, 0, full_0);
+            observe_prefill(&mut s3a, c, c / 4, 0, quarter_0);
+            observe_prefill(&mut s3a, c, c, 65_536, full_64k);
+        }
+        check_catalog("pos_dep_no_terminal", &s3a.prefill_catalog_costs_for(false), 0);
+
+        // Regime 3b: position-dependent (`theta[2] > 0`), full terminal catalog
+        // (`all_in_terminal == true`), both terminal_window == 0 and terminal_window == 256.
+        let mut s3b = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &caps);
+        s3b.advance_to(s3b.now_ns + s3b.policy.estimate_ttl_ns + 1).unwrap();
+        for &c in &caps {
+            let full_0 = 2_000_000 + c as u64 * 25_000;
+            let quarter_0 = 2_000_000 + (c / 4) as u64 * 25_000;
+            let full_64k = full_0 + c as u64 * 8_000;
+            observe_prefill(&mut s3b, c, c, 0, full_0);
+            observe_prefill(&mut s3b, c, c / 4, 0, quarter_0);
+            observe_prefill(&mut s3b, c, c, 65_536, full_64k);
+            measure(&mut s3b, GraphKind::TerminalPrefill, c, full_0 + 400_000);
+        }
+        let cat3b = s3b.prefill_catalog_costs_for(false);
+        check_catalog("pos_dep_full_terminal_win0", &cat3b, 0);
+        check_catalog("pos_dep_full_terminal_win256", &cat3b, 256);
+
+        // Regime 3c: position-dependent (`theta[2] > 0`), partial terminal catalog (`[256, 512]`).
+        let mut s3c = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &caps);
+        s3c.terminal_prefill_graphs(&[256, 512]).unwrap();
+        s3c.advance_to(s3c.now_ns + s3c.policy.estimate_ttl_ns + 1).unwrap();
+        for &c in &caps {
+            let full_0 = 2_000_000 + c as u64 * 25_000;
+            let quarter_0 = 2_000_000 + (c / 4) as u64 * 25_000;
+            let full_64k = full_0 + c as u64 * 8_000;
+            observe_prefill(&mut s3c, c, c, 0, full_0);
+            observe_prefill(&mut s3c, c, c / 4, 0, quarter_0);
+            observe_prefill(&mut s3c, c, c, 65_536, full_64k);
+        }
+        for &c in &[256usize, 512] {
+            measure(&mut s3c, GraphKind::TerminalPrefill, c, 3_000_000 + c as u64 * 26_000);
+        }
+        check_catalog("pos_dep_partial_terminal", &s3c.prefill_catalog_costs_for(false), 0);
     }
 }
