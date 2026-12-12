@@ -174,7 +174,7 @@ pub(super) struct PrefillCoverCatalog {
     shapes: Vec<PrefillCoverShape>,
     unit: usize,
     has_terminal_catalog: bool,
-    all_in_terminal: bool,
+    supports_forward_band: bool,
     terminal_window: usize,
     max_capacity: usize,
     max_terminal_capacity: usize,
@@ -201,7 +201,6 @@ impl PrefillCoverCatalog {
         let mut shapes = Vec::with_capacity(entries.len());
         let mut unit = 0usize;
         let mut has_terminal_catalog = false;
-        let mut all_in_terminal = true;
         let mut max_capacity = 0usize;
         let mut max_terminal_capacity = 0usize;
         let mut largest_measured_cap = 0usize;
@@ -220,8 +219,6 @@ impl PrefillCoverCatalog {
             if in_terminal {
                 has_terminal_catalog = true;
                 max_terminal_capacity = max_terminal_capacity.max(capacity);
-            } else {
-                all_in_terminal = false;
             }
             let prefill = prefill.filter(|p| p.has_positive_fill());
             let terminal = if in_terminal {
@@ -253,16 +250,23 @@ impl PrefillCoverCatalog {
             shape.units = shape.capacity / unit;
         }
         let largest_units = largest_measured_cap / unit;
+        let terminal_window = if has_terminal_catalog {
+            terminal_window
+        } else {
+            0
+        };
+        let supports_forward_band = !has_terminal_catalog
+            || (max_terminal_capacity == max_capacity
+                && terminal_window < max_capacity
+                && shapes
+                    .iter()
+                    .all(|shape| shape.capacity <= terminal_window || shape.in_terminal));
         Some(Self {
             shapes,
             unit,
             has_terminal_catalog,
-            all_in_terminal: has_terminal_catalog && all_in_terminal,
-            terminal_window: if has_terminal_catalog {
-                terminal_window
-            } else {
-                0
-            },
+            supports_forward_band,
+            terminal_window,
             max_capacity,
             max_terminal_capacity,
             largest_units,
@@ -343,7 +347,7 @@ impl PrefillCoverCatalog {
     }
 
     pub(super) fn supports_forward_band(&self) -> bool {
-        !self.has_terminal_catalog || (self.all_in_terminal && self.terminal_window == 0)
+        self.supports_forward_band
     }
 
     pub(super) fn forward_band_needed_u(&self, start: usize, end: usize) -> Option<usize> {
@@ -445,16 +449,23 @@ impl PrefillCoverCatalog {
         dp
     }
 
-    /// Extends a full-chunk non-terminal forward DP anchored at `start` (`fwd[0] = 0`)
-    /// through unit index `needed_u`, returning the number of newly computed units.
+    /// Extends a 2-column full-chunk non-terminal forward DP anchored at
+    /// `(start, start_deferred)` through unit index `needed_u`, returning the number of newly
+    /// computed units.
     pub(super) fn extend_forward_dp(
         &self,
         start: usize,
+        start_deferred: bool,
         needed_u: usize,
-        fwd: &mut Vec<u64>,
+        fwd: &mut Vec<[u64; 2]>,
     ) -> usize {
         if fwd.is_empty() {
-            fwd.push(0);
+            let init = if self.has_terminal_catalog && start_deferred {
+                [u64::MAX, 0]
+            } else {
+                [0, u64::MAX]
+            };
+            fwd.push(init);
         }
         let old_len = fwd.len();
         if old_len > needed_u {
@@ -462,20 +473,25 @@ impl PrefillCoverCatalog {
         }
         fwd.reserve(needed_u + 1 - old_len);
         for u in old_len..=needed_u {
-            let mut best = u64::MAX;
+            let mut best = [u64::MAX; 2];
             for shape in &self.shapes {
                 if shape.units <= u {
                     let prev_u = u - shape.units;
-                    let prev = fwd[prev_u];
-                    if prev != u64::MAX
-                        && let Some(pred) = shape.prefill
-                    {
+                    let Some(pred) = shape.prefill else {
+                        continue;
+                    };
+                    let (prev, next_def) = if !self.has_terminal_catalog || !shape.in_terminal {
+                        (fwd[prev_u][0], 0)
+                    } else {
+                        (fwd[prev_u][0].min(fwd[prev_u][1]), 1)
+                    };
+                    if prev != u64::MAX {
                         let pos = start + prev_u * self.unit;
                         let ns = pred.predict(shape.capacity, pos as u64);
                         if ns != 0
                             && let Some(sum) = prev.checked_add(ns)
                         {
-                            best = best.min(sum);
+                            best[next_def] = best[next_def].min(sum);
                         }
                     }
                 }
@@ -486,14 +502,17 @@ impl PrefillCoverCatalog {
     }
 
     /// Answers `solve_dp(start, end, 0.0)[0][def_idx]` from an extended forward full-chunk
-    /// table anchored at `start`. Requires `self.supports_forward_band()` and `start < end`.
+    /// table anchored at `(start, start_deferred)`. Requires `self.supports_forward_band()`
+    /// and `start < end`. Returns `(best_ns, window_dp_units)`.
     pub(super) fn query_forward_band(
         &self,
         start: usize,
         end: usize,
-        fwd: &[u64],
+        start_deferred: bool,
+        fwd: &[[u64; 2]],
         cross: &mut Vec<u64>,
-    ) -> u64 {
+        window_dp: &mut Vec<[u64; 2]>,
+    ) -> (u64, usize) {
         debug_assert!(self.supports_forward_band());
         let rem = end - start;
         if !self.has_terminal_catalog {
@@ -506,7 +525,7 @@ impl PrefillCoverCatalog {
                 let min_pos = end.saturating_sub(shape.capacity);
                 let min_u = min_pos.saturating_sub(start).div_ceil(self.unit);
                 for u in min_u..=last_u {
-                    let prev = fwd[u];
+                    let prev = fwd[u][0];
                     if prev == u64::MAX {
                         continue;
                     }
@@ -520,82 +539,150 @@ impl PrefillCoverCatalog {
                     }
                 }
             }
-            return best;
+            return (best, 0);
         }
+        let units = rem.div_ceil(self.unit);
+        let window_start_u = rem.saturating_sub(self.terminal_window).div_ceil(self.unit);
+        let window_units = if window_start_u < units {
+            self.solve_dp_into(start + window_start_u * self.unit, end, 0.0, window_dp)
+        } else {
+            0
+        };
         if rem <= self.max_capacity {
+            if window_start_u == 0 {
+                return (window_dp[0][usize::from(start_deferred)], window_units);
+            }
             let mut best = u64::MAX;
             for shape in &self.shapes {
-                if shape.capacity < rem {
+                if !shape.in_terminal || rem > shape.capacity.saturating_add(self.terminal_window)
+                {
                     continue;
                 }
                 let Some(pred) = shape.terminal else {
                     continue;
                 };
-                let ns = pred.predict(rem, start as u64);
-                if ns != 0 {
-                    best = best.min(ns);
+                let (w, tail) = if rem <= shape.capacity {
+                    (rem, 0)
+                } else {
+                    (shape.capacity, window_dp[shape.units - window_start_u][0])
+                };
+                if tail == u64::MAX {
+                    continue;
+                }
+                let ns = pred.predict(w, start as u64);
+                if ns != 0
+                    && let Some(sum) = ns.checked_add(tail)
+                {
+                    best = best.min(sum);
                 }
             }
-            return best;
+            return (best, window_units);
         }
-        // With every shape in the terminal catalog and `terminal_window == 0`,
-        // `terminal_only` holds iff `end - pos <= max_capacity`. Every legal cover
-        // crosses `threshold = end - max_capacity` in one full non-terminal launch
-        // from `< threshold` into `[threshold, end)`, then finishes with one terminal launch.
+        // With `max_terminal_capacity == max_capacity`, `terminal_window < max_capacity`,
+        // and every shape above `terminal_window` in the terminal catalog:
+        // - For `pos < end - max_capacity` (`u <= max_prev_u`), neither `terminal_only` nor
+        //   `needs_terminal` triggers on internal edges, so `fwd` stays independent of `end`.
+        // - For `end - max_capacity <= pos < end - terminal_window`
+        //   (`first_last_u..window_start_u`), `terminal_only` holds for both deferred states,
+        //   so every legal launch is a terminal launch finishing directly at `end` or landing
+        //   inside `window_dp` (`def_idx = 0`).
+        // - For `pos >= end - terminal_window` (`window_start_u..units`), `window_dp` holds
+        //   the exact suffix DP.
         let threshold = end - self.max_capacity;
         let max_prev_u = (threshold - 1 - start) / self.unit;
         let first_last_u = max_prev_u + 1;
-        let last_u = (rem - 1) / self.unit;
-        let span_len = last_u - first_last_u + 1;
+        let mid_len = window_start_u - first_last_u;
         cross.clear();
-        cross.resize(span_len, u64::MAX);
+        cross.resize(mid_len, u64::MAX);
+        let mut best = u64::MAX;
         for shape in &self.shapes {
-            let Some(pred) = shape.prefill else {
-                continue;
-            };
             let start_prev_u = first_last_u.saturating_sub(shape.units);
             for prev_u in start_prev_u..=max_prev_u {
-                let prev = fwd[prev_u];
+                let prev = if shape.in_terminal {
+                    fwd[prev_u][0].min(fwd[prev_u][1])
+                } else {
+                    fwd[prev_u][0]
+                };
                 if prev == u64::MAX {
                     continue;
                 }
                 let dest_u = prev_u + shape.units;
                 let pos = start + prev_u * self.unit;
-                let ns = pred.predict(shape.capacity, pos as u64);
-                if ns != 0
-                    && let Some(sum) = prev.checked_add(ns)
-                {
-                    let slot = &mut cross[dest_u - first_last_u];
-                    *slot = (*slot).min(sum);
+                if dest_u < window_start_u {
+                    let Some(pred) = shape.prefill else {
+                        continue;
+                    };
+                    let ns = pred.predict(shape.capacity, pos as u64);
+                    if ns != 0
+                        && let Some(sum) = prev.checked_add(ns)
+                    {
+                        let slot = &mut cross[dest_u - first_last_u];
+                        *slot = (*slot).min(sum);
+                    }
+                } else {
+                    let tail = window_dp[dest_u - window_start_u][0];
+                    if tail == u64::MAX {
+                        continue;
+                    }
+                    let pred = if shape.in_terminal {
+                        shape.terminal
+                    } else {
+                        shape.prefill
+                    };
+                    let Some(pred) = pred else {
+                        continue;
+                    };
+                    let ns = pred.predict(shape.capacity, pos as u64);
+                    if ns != 0
+                        && let Some(sum) = prev.checked_add(ns).and_then(|s| s.checked_add(tail))
+                    {
+                        best = best.min(sum);
+                    }
                 }
             }
         }
-        let mut best = u64::MAX;
-        for shape in &self.shapes {
-            let Some(pred) = shape.terminal else {
-                continue;
-            };
-            let min_pos = end.saturating_sub(shape.capacity);
-            let min_u = min_pos
-                .saturating_sub(start)
-                .div_ceil(self.unit)
-                .max(first_last_u);
-            for dest_u in min_u..=last_u {
-                let prev = cross[dest_u - first_last_u];
-                if prev == u64::MAX {
+        if mid_len > 0 {
+            for shape in &self.shapes {
+                if !shape.in_terminal {
                     continue;
                 }
-                let pos = start + dest_u * self.unit;
-                let w = end - pos;
-                let ns = pred.predict(w, pos as u64);
-                if ns != 0
-                    && let Some(sum) = prev.checked_add(ns)
-                {
-                    best = best.min(sum);
+                let Some(pred) = shape.terminal else {
+                    continue;
+                };
+                let min_pos =
+                    end.saturating_sub(shape.capacity.saturating_add(self.terminal_window));
+                let min_u = min_pos
+                    .saturating_sub(start)
+                    .div_ceil(self.unit)
+                    .max(first_last_u);
+                for dest_u in min_u..window_start_u {
+                    let prev = cross[dest_u - first_last_u];
+                    if prev == u64::MAX {
+                        continue;
+                    }
+                    let pos = start + dest_u * self.unit;
+                    let pos_rem = end - pos;
+                    let (w, tail) = if pos_rem <= shape.capacity {
+                        (pos_rem, 0)
+                    } else {
+                        (
+                            shape.capacity,
+                            window_dp[dest_u + shape.units - window_start_u][0],
+                        )
+                    };
+                    if tail == u64::MAX {
+                        continue;
+                    }
+                    let ns = pred.predict(w, pos as u64);
+                    if ns != 0
+                        && let Some(sum) = prev.checked_add(ns).and_then(|s| s.checked_add(tail))
+                    {
+                        best = best.min(sum);
+                    }
                 }
             }
         }
-        best
+        (best, window_units)
     }
 
     fn bulk_cover_with_tail_ns(
@@ -2608,10 +2695,7 @@ impl RequestScheduler {
         value: LaneValue,
         age_price: f64,
     ) -> Option<ValueRate> {
-        if duration_ns == 0
-            || !r.prefill_spans.is_empty()
-            || !work.is_multiple_of(PREFILL_COVER_UNIT)
-        {
+        if duration_ns == 0 || !r.prefill_spans.is_empty() {
             return None;
         }
         let segment = self.prefill_work_through(r, usize::MAX, cut);

@@ -126,6 +126,9 @@ fn cheaper(work: usize, nanos: u64, best: Option<(usize, u64)>) -> bool {
     })
 }
 
+const MAX_RESIDUE_TABLE_UNIT: usize = 512;
+const MIN_RESIDUE_TABLE_TAIL_UNITS: usize = 5;
+
 #[derive(Clone, Copy)]
 enum TailCacheHint {
     Auto,
@@ -164,8 +167,8 @@ struct IntervalPrefillPricer<'a> {
     suffix_limit: usize,
     suffix_gen: u32,
     suffix_entries: Vec<SuffixTailEntry>,
-    fwd_band_start: Option<usize>,
-    fwd_band: Vec<u64>,
+    fwd_band_key: Option<(usize, bool)>,
+    fwd_band: Vec<[u64; 2]>,
     cross_scratch: Vec<u64>,
 }
 
@@ -234,7 +237,7 @@ impl<'a> IntervalPrefillPricer<'a> {
             suffix_limit: 0,
             suffix_gen: 0,
             suffix_entries: Vec::new(),
-            fwd_band_start: None,
+            fwd_band_key: None,
             fwd_band: Vec::new(),
             cross_scratch: Vec::new(),
         }
@@ -279,7 +282,9 @@ impl<'a> IntervalPrefillPricer<'a> {
             });
             return dp[tail_units - rem.div_ceil(unit)][def_idx];
         }
-        if cover.all_constant() {
+        let use_residue_table =
+            unit <= MAX_RESIDUE_TABLE_UNIT && cover.tail_units() >= MIN_RESIDUE_TABLE_TAIL_UNITS;
+        if cover.all_constant() && use_residue_table {
             let r = rem % unit;
             if self.rem_tail_entries.is_empty() {
                 self.rem_tail_entries = (0..unit).map(|_| SuffixTailEntry::default()).collect();
@@ -317,21 +322,39 @@ impl<'a> IntervalPrefillPricer<'a> {
         }
         match hint {
             TailCacheHint::ForwardBand if cover.supports_forward_band() => {
+                let fwd_deferred = self.has_terminal_catalog && cur_deferred;
                 if let Some(needed_u) = cover.forward_band_needed_u(start, limit) {
-                    if self.fwd_band_start != Some(start) {
-                        self.fwd_band_start = Some(start);
+                    let key = (start, fwd_deferred);
+                    if self.fwd_band_key != Some(key) {
+                        self.fwd_band_key = Some(key);
                         self.fwd_band.clear();
                         #[cfg(test)]
                         tests::COVER_DP_SOLVES.set(tests::COVER_DP_SOLVES.get() + 1);
                     }
-                    let added = cover.extend_forward_dp(start, needed_u, &mut self.fwd_band);
+                    let added = cover.extend_forward_dp(
+                        start,
+                        fwd_deferred,
+                        needed_u,
+                        &mut self.fwd_band,
+                    );
                     #[cfg(test)]
                     tests::COVER_DP_UNITS.set(tests::COVER_DP_UNITS.get() + added);
                     let _ = added;
                 }
-                cover.query_forward_band(start, limit, &self.fwd_band, &mut self.cross_scratch)
+                let (best, window_units) = cover.query_forward_band(
+                    start,
+                    limit,
+                    fwd_deferred,
+                    &self.fwd_band,
+                    &mut self.cross_scratch,
+                    &mut self.dp_scratch,
+                );
+                #[cfg(test)]
+                tests::COVER_DP_UNITS.set(tests::COVER_DP_UNITS.get() + window_units);
+                let _ = window_units;
+                best
             }
-            TailCacheHint::SuffixLimit => {
+            TailCacheHint::SuffixLimit if use_residue_table => {
                 let r = rem % unit;
                 if self.suffix_entries.is_empty() {
                     self.suffix_entries = (0..unit).map(|_| SuffixTailEntry::default()).collect();
@@ -1749,8 +1772,9 @@ mod tests {
         );
     }
 
-    fn observe_prefill(
+    fn observe_prefill_kind(
         scheduler: &mut RequestScheduler,
+        kind: GraphKind,
         cap: usize,
         work: usize,
         pos: u64,
@@ -1761,7 +1785,7 @@ mod tests {
         scheduler.observe_execution(
             &ScheduledStep {
                 draft_tokens: 0,
-                kind: GraphKind::Prefill,
+                kind,
                 batch_capacity: 1,
                 token_capacity: cap,
                 packed_token_capacity: 0,
@@ -1783,6 +1807,16 @@ mod tests {
                 readiness: None,
             },
         );
+    }
+
+    fn observe_prefill(
+        scheduler: &mut RequestScheduler,
+        cap: usize,
+        work: usize,
+        pos: u64,
+        ns: u64,
+    ) {
+        observe_prefill_kind(scheduler, GraphKind::Prefill, cap, work, pos, ns);
     }
 
     fn scheduler_with_prefill_variant(kind: GraphKind, caps: &[usize]) -> RequestScheduler {
@@ -2234,6 +2268,150 @@ mod tests {
             RequestScheduler::anchor_split_ns(request, &catalog, 0, 0, max_cap * 10, max_cap * 4)
                 .map(|(_, split)| split),
             Some(0)
+        );
+
+        // Partial terminal catalog omitting the smallest prefill capacity (so
+        // `terminal_window == partial_caps[0]`) with non-constant `Prefill` and
+        // `TerminalPrefill` predictors must retain the ForwardBand + SuffixLimit bounds.
+        let mut partial_scheduler = RequestScheduler::new(
+            [12; 32],
+            SchedulerLimits {
+                max_sequence_tokens: 262_144,
+                prefill_chunk_size: 8192,
+                pages: 16_384,
+                ..template.limits
+            },
+            template.capabilities.clone(),
+        )
+        .unwrap();
+        let mut partial_graphs = super::super::tests::duration_graphs(4);
+        partial_graphs.extend(extra_graphs());
+        partial_scheduler
+            .measured_graph_durations(&partial_graphs)
+            .unwrap();
+        let partial_caps: Vec<usize> = partial_scheduler.prefill_catalog.clone();
+        assert!(partial_caps.len() >= 2);
+        let term_caps: Vec<usize> = partial_caps[1..].to_vec();
+        partial_scheduler
+            .terminal_prefill_graphs(&term_caps)
+            .unwrap();
+        assert_eq!(partial_scheduler.terminal_prefill_window(), partial_caps[0]);
+        for &cap in &partial_caps {
+            let full_0 = 2_000_000 + cap as u64 * 25_000;
+            let quarter_0 = 2_000_000 + (cap / 4).max(1) as u64 * 25_000;
+            let full_64k = full_0 + cap as u64 * 8_000;
+            observe_prefill(&mut partial_scheduler, cap, cap, 0, full_0);
+            observe_prefill(
+                &mut partial_scheduler,
+                cap,
+                (cap / 4).max(1),
+                0,
+                quarter_0,
+            );
+            observe_prefill(&mut partial_scheduler, cap, cap, 65_536, full_64k);
+        }
+        for &cap in &term_caps {
+            let full_0 = 2_400_000 + cap as u64 * 26_000;
+            let quarter_0 = 2_400_000 + (cap / 4).max(1) as u64 * 26_000;
+            let full_64k = full_0 + cap as u64 * 8_500;
+            observe_prefill_kind(
+                &mut partial_scheduler,
+                GraphKind::TerminalPrefill,
+                cap,
+                cap,
+                0,
+                full_0,
+            );
+            observe_prefill_kind(
+                &mut partial_scheduler,
+                GraphKind::TerminalPrefill,
+                cap,
+                (cap / 4).max(1),
+                0,
+                quarter_0,
+            );
+            observe_prefill_kind(
+                &mut partial_scheduler,
+                GraphKind::TerminalPrefill,
+                cap,
+                cap,
+                65_536,
+                full_64k,
+            );
+        }
+        partial_scheduler.observe_execution(
+            &ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::Snapshot,
+                batch_capacity: 1,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: true,
+            },
+            crate::execution::ExecutionTiming {
+                gpu_ns: snap_gpu,
+                wall_ns: 1_000_000,
+                queued: false,
+                readiness: None,
+            },
+        );
+        partial_scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.05,
+                ..Default::default()
+            })
+            .unwrap();
+        let partial_cover = policy::PrefillCoverCatalog::from_catalog_costs(
+            &partial_scheduler.prefill_catalog_costs_for(false),
+            partial_scheduler.terminal_prefill_window(),
+        )
+        .unwrap();
+        assert!(partial_cover.supports_forward_band());
+        let mut partial_handles = Vec::new();
+        for _ in 0..4 {
+            let mut spec = super::super::tests::spec(150_000, 1);
+            spec.message_boundaries = (150..150_000).step_by(150).collect();
+            partial_handles.push(partial_scheduler.admit(spec).unwrap());
+        }
+        super::super::cost::ENTRY_LOOKUPS.set(0);
+        STRIDE_RUNS.set(0);
+        COVER_DP_SOLVES.set(0);
+        COVER_DP_UNITS.set(0);
+        let started = std::time::Instant::now();
+        for &handle in &partial_handles {
+            let request = partial_scheduler.request(handle).unwrap();
+            std::hint::black_box(partial_scheduler.checkpoint_cut(request));
+        }
+        let elapsed = started.elapsed();
+        let partial_lookups = super::super::cost::ENTRY_LOOKUPS.get();
+        let partial_strides = STRIDE_RUNS.get();
+        let partial_dp_solves = COVER_DP_SOLVES.get();
+        let partial_dp_units = COVER_DP_UNITS.get();
+        println!(
+            "NON_CONSTANT_PARTIAL_TERMINAL_SELECTION requests=4 boundaries=999 catalog={} \
+             terminal_window={} lookups={partial_lookups} stride_runs={partial_strides} \
+             dp_solves={partial_dp_solves} dp_units={partial_dp_units} elapsed={:.2} ms",
+            partial_caps.len(),
+            partial_scheduler.terminal_prefill_window(),
+            elapsed.as_secs_f64() * 1e3
+        );
+        assert!(
+            partial_lookups <= partial_handles.len() * (partial_caps.len() + term_caps.len() + 4),
+            "{partial_lookups} cost lookups"
+        );
+        assert!(
+            partial_strides >= partial_handles.len() * 100,
+            "expected affine O(1) stride fast path on partial terminal catalog, got {partial_strides}"
+        );
+        assert!(
+            partial_dp_solves <= partial_handles.len() * 400,
+            "expected memoized DP solves on partial terminal catalog well below 2*M, got {partial_dp_solves}"
+        );
+        assert!(
+            partial_dp_units <= partial_handles.len() * 25_000,
+            "expected memoized DP units on partial terminal catalog bounded well below M * tail_units, got {partial_dp_units}"
         );
     }
 
@@ -6910,7 +7088,8 @@ mod tests {
         check_catalog("pos_dep_no_terminal", &s3a.prefill_catalog_costs_for(false), 0);
 
         // Regime 3b: position-dependent (`theta[2] > 0`), full terminal catalog
-        // (`all_in_terminal == true`), both terminal_window == 0 and terminal_window == 256.
+        // (`all_in_terminal == true`), with terminal_window == 0, 256 (ForwardBand), and
+        // 512 (equal to max_capacity, unmemoized fallback).
         let mut s3b = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &caps);
         s3b.advance_to(s3b.now_ns + s3b.policy.estimate_ttl_ns + 1).unwrap();
         for &c in &caps {
@@ -6920,15 +7099,56 @@ mod tests {
             observe_prefill(&mut s3b, c, c, 0, full_0);
             observe_prefill(&mut s3b, c, c / 4, 0, quarter_0);
             observe_prefill(&mut s3b, c, c, 65_536, full_64k);
-            measure(&mut s3b, GraphKind::TerminalPrefill, c, full_0 + 400_000);
+            observe_prefill_kind(
+                &mut s3b,
+                GraphKind::TerminalPrefill,
+                c,
+                c,
+                0,
+                full_0 + 400_000,
+            );
+            observe_prefill_kind(
+                &mut s3b,
+                GraphKind::TerminalPrefill,
+                c,
+                c / 4,
+                0,
+                quarter_0 + 400_000,
+            );
+            observe_prefill_kind(
+                &mut s3b,
+                GraphKind::TerminalPrefill,
+                c,
+                c,
+                65_536,
+                full_64k + 450_000,
+            );
         }
         let cat3b = s3b.prefill_catalog_costs_for(false);
+        assert!(
+            policy::PrefillCoverCatalog::from_catalog_costs(&cat3b, 0)
+                .unwrap()
+                .supports_forward_band()
+        );
+        assert!(
+            policy::PrefillCoverCatalog::from_catalog_costs(&cat3b, 256)
+                .unwrap()
+                .supports_forward_band()
+        );
+        assert!(
+            !policy::PrefillCoverCatalog::from_catalog_costs(&cat3b, 512)
+                .unwrap()
+                .supports_forward_band()
+        );
         check_catalog("pos_dep_full_terminal_win0", &cat3b, 0);
         check_catalog("pos_dep_full_terminal_win256", &cat3b, 256);
+        check_catalog("pos_dep_full_terminal_win512", &cat3b, 512);
 
-        // Regime 3c: position-dependent (`theta[2] > 0`), partial terminal catalog (`[256, 512]`).
+        // Regime 3c: position-dependent (`theta[2] > 0`), partial terminal catalog (`[256, 512]`),
+        // testing ForwardBand (`terminal_window = 128` and `256`) and unmemoized fallback (`0`).
         let mut s3c = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &caps);
         s3c.terminal_prefill_graphs(&[256, 512]).unwrap();
+        assert_eq!(s3c.terminal_prefill_window(), 128);
         s3c.advance_to(s3c.now_ns + s3c.policy.estimate_ttl_ns + 1).unwrap();
         for &c in &caps {
             let full_0 = 2_000_000 + c as u64 * 25_000;
@@ -6939,8 +7159,147 @@ mod tests {
             observe_prefill(&mut s3c, c, c, 65_536, full_64k);
         }
         for &c in &[256usize, 512] {
-            measure(&mut s3c, GraphKind::TerminalPrefill, c, 3_000_000 + c as u64 * 26_000);
+            let full_0 = 2_600_000 + c as u64 * 26_000;
+            let quarter_0 = 2_600_000 + (c / 4) as u64 * 26_000;
+            let full_64k = full_0 + c as u64 * 9_000;
+            observe_prefill_kind(&mut s3c, GraphKind::TerminalPrefill, c, c, 0, full_0);
+            observe_prefill_kind(
+                &mut s3c,
+                GraphKind::TerminalPrefill,
+                c,
+                c / 4,
+                0,
+                quarter_0,
+            );
+            observe_prefill_kind(&mut s3c, GraphKind::TerminalPrefill, c, c, 65_536, full_64k);
         }
-        check_catalog("pos_dep_partial_terminal", &s3c.prefill_catalog_costs_for(false), 0);
+        let cat3c = s3c.prefill_catalog_costs_for(false);
+        assert!(
+            policy::PrefillCoverCatalog::from_catalog_costs(&cat3c, 128)
+                .unwrap()
+                .supports_forward_band()
+        );
+        assert!(
+            policy::PrefillCoverCatalog::from_catalog_costs(&cat3c, 256)
+                .unwrap()
+                .supports_forward_band()
+        );
+        assert!(
+            !policy::PrefillCoverCatalog::from_catalog_costs(&cat3c, 0)
+                .unwrap()
+                .supports_forward_band()
+        );
+        check_catalog("pos_dep_partial_terminal_win128", &cat3c, 128);
+        check_catalog("pos_dep_partial_terminal_win256", &cat3c, 256);
+        check_catalog("pos_dep_partial_terminal_win0", &cat3c, 0);
+
+        // Regime 3d: partial terminal catalog with multiple non-terminal shapes (`[128, 256, 384]`
+        // non-terminal, `[512]` terminal, `terminal_window = 384`) so non-terminal launches cross
+        // directly from `pos < end - max_capacity` into `window_dp`.
+        let caps4 = [128usize, 256, 384, 512];
+        let mut s3d = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &caps4);
+        s3d.terminal_prefill_graphs(&[512]).unwrap();
+        assert_eq!(s3d.terminal_prefill_window(), 384);
+        s3d.advance_to(s3d.now_ns + s3d.policy.estimate_ttl_ns + 1).unwrap();
+        for &c in &caps4 {
+            let full_0 = 2_000_000 + c as u64 * 25_000;
+            let quarter_0 = 2_000_000 + (c / 4) as u64 * 25_000;
+            let full_64k = full_0 + c as u64 * 8_000;
+            observe_prefill(&mut s3d, c, c, 0, full_0);
+            observe_prefill(&mut s3d, c, c / 4, 0, quarter_0);
+            observe_prefill(&mut s3d, c, c, 65_536, full_64k);
+        }
+        observe_prefill_kind(&mut s3d, GraphKind::TerminalPrefill, 512, 512, 0, 15_500_000);
+        observe_prefill_kind(&mut s3d, GraphKind::TerminalPrefill, 512, 128, 0, 5_800_000);
+        observe_prefill_kind(
+            &mut s3d,
+            GraphKind::TerminalPrefill,
+            512,
+            512,
+            65_536,
+            20_000_000,
+        );
+        let cat3d = s3d.prefill_catalog_costs_for(false);
+        let cover3d = policy::PrefillCoverCatalog::from_catalog_costs(&cat3d, 384).unwrap();
+        assert!(cover3d.supports_forward_band());
+        check_catalog("pos_dep_partial_terminal_win384", &cat3d, 384);
+
+        // Direct ForwardBand vs solve_dp parity across both `start_deferred` states and every
+        // region boundary (including missing predictors on a subset of shapes).
+        let mut cat3c_missing = cat3c.clone();
+        cat3c_missing[1].non_terminal = None;
+        for (label, cat, win) in [
+            ("direct_full_win256", &cat3b, 256usize),
+            ("direct_partial_win128", &cat3c, 128),
+            ("direct_partial_win256", &cat3c, 256),
+            ("direct_partial_win384", &cat3d, 384),
+            ("direct_partial_missing_pred", &cat3c_missing, 128),
+        ] {
+            let cover = policy::PrefillCoverCatalog::from_catalog_costs(cat, win).unwrap();
+            assert!(cover.supports_forward_band(), "{label}");
+            for start in [0usize, 150, 1024] {
+                for start_deferred in [false, true] {
+                    let mut fwd = Vec::new();
+                    let mut cross = Vec::new();
+                    let mut win_dp = Vec::new();
+                    for rem in [
+                        1usize, 63, 64, 127, 128, 129, 255, 256, 257, 383, 384, 385, 511, 512,
+                        513, 639, 640, 641, 768, 895, 896, 897, 1024, 1153, 1536, 1791, 2048,
+                    ] {
+                        let end = start + rem;
+                        if let Some(needed_u) = cover.forward_band_needed_u(start, end) {
+                            cover.extend_forward_dp(start, start_deferred, needed_u, &mut fwd);
+                        }
+                        let (got, _) = cover.query_forward_band(
+                            start,
+                            end,
+                            start_deferred,
+                            &fwd,
+                            &mut cross,
+                            &mut win_dp,
+                        );
+                        let expected = cover.solve_dp(start, end, 0.0)[0]
+                            [usize::from(start_deferred)];
+                        assert_eq!(
+                            got, expected,
+                            "{label} start={start} end={end} start_deferred={start_deferred}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Regime 4: large-`unit` single-capacity catalog (`[16384]`, `unit = 16384`,
+        // `tail_units = 3`) skips residue-table allocation while preserving exact parity.
+        let mut s4 = RequestScheduler::new(
+            [13; 32],
+            SchedulerLimits {
+                max_sequence_tokens: 65_536,
+                prefill_chunk_size: 16_384,
+                pages: 4_096,
+                ..super::super::tests::scheduler(1, 128, 16).limits
+            },
+            super::super::tests::scheduler(1, 128, 16).capabilities,
+        )
+        .unwrap();
+        s4.prefill_graphs(&[16_384]).unwrap();
+        observe_prefill(&mut s4, 16_384, 16_384, 0, 50_000_000);
+        observe_prefill(&mut s4, 16_384, 4_096, 0, 20_000_000);
+        let cat4 = s4.prefill_catalog_costs_for(false);
+        let mut pricer4 = IntervalPrefillPricer::new(&[], &[], &cat4, 0);
+        for &ep in &[1usize, 150, 16_383, 16_384, 16_385, 32_768, 49_000] {
+            assert_eq!(
+                pricer4.interval_prefill_ns_with_hint(0, ep, TailCacheHint::ForwardBand),
+                RequestScheduler::interval_prefill_ns_for(&[], &[], &cat4, 0, 0, ep),
+                "large_unit before 0..{ep}"
+            );
+            assert_eq!(
+                pricer4.interval_prefill_ns_with_hint(ep, 49_152, TailCacheHint::SuffixLimit),
+                RequestScheduler::interval_prefill_ns_for(&[], &[], &cat4, 0, ep, 49_152),
+                "large_unit after {ep}..49152"
+            );
+        }
+        assert!(pricer4.rem_tail_entries.is_empty());
+        assert!(pricer4.suffix_entries.is_empty());
     }
 }
