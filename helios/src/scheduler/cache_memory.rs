@@ -1266,7 +1266,54 @@ impl RequestScheduler {
                 if *count == 0 {
                     self.stats.snapshot_backing_pages -= 1;
                     assert!(self.insert_free_page(PageId(page)));
+                    self.page_holds_row_bytes[page as usize] = true;
                 }
+            }
+        }
+    }
+
+    /// Drain KV page IDs whose last aliased snapshot reference dropped to zero.
+    ///
+    /// Test-only helper verifying reclaimed-page accounting; production paths zero reused
+    /// pages either zero-sync via `commit()`'s `cleared_pages` or via `dirty_reclaimed_pages`
+    /// + `clear_dirty_reclaimed_pages` around host-store restores.
+    #[cfg(test)]
+    fn take_reclaimed_snapshot_pages(&mut self) -> Vec<u32> {
+        self.page_holds_row_bytes
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(page, dirty)| std::mem::take(dirty).then_some(page as u32))
+            .collect()
+    }
+
+    /// Return the deduplicated subset of `pages` currently holding unzeroed aliased-snapshot
+    /// row bytes without clearing their dirty bits.
+    ///
+    /// Callers must call [`Self::clear_dirty_reclaimed_pages`] only after GPU zeroing succeeds
+    /// so a failed zeroing attempt leaves scheduler dirty state intact.
+    pub fn dirty_reclaimed_pages(&self, pages: &[PageId]) -> Vec<u32> {
+        let mut dirty = Vec::new();
+        for &page in pages {
+            if self
+                .page_holds_row_bytes
+                .get(page.0 as usize)
+                .copied()
+                .unwrap_or(false)
+            {
+                dirty.push(page.0);
+            }
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        dirty
+    }
+
+    /// Clear dirty bits for `pages` after GPU zeroing succeeds, leaving unrelated reclaimed pages
+    /// dirty for zero-sync in-stream `cleared_pages` zeroing on `commit()`.
+    pub fn clear_dirty_reclaimed_pages(&mut self, pages: &[u32]) {
+        for &page in pages {
+            if let Some(flag) = self.page_holds_row_bytes.get_mut(page as usize) {
+                *flag = false;
             }
         }
     }
@@ -1277,6 +1324,91 @@ mod tests {
 
     fn capture_rank() -> crate::cache::RetentionRank {
         crate::cache::RetentionRank { use_epoch: 2, role: crate::cache::RetentionRole::Message, consumed_tokens: 2 }
+    }
+
+    #[test]
+    fn release_snapshot_records_only_reclaimed_pages_and_drains() {
+        let mut s = super::super::tests::scheduler(1, 4, 3);
+        s.share_snapshot_pages(&[0..3, 2..4, 0..0]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        s.reserve_snapshot_id(SnapshotId(2));
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+
+        s.release_snapshot(SnapshotId(2));
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+
+        s.release_snapshot(SnapshotId(0));
+        assert_eq!(s.take_reclaimed_snapshot_pages(), vec![0, 1]);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+
+        s.release_snapshot(SnapshotId(1));
+        assert_eq!(s.take_reclaimed_snapshot_pages(), vec![2, 3]);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.release_snapshot(SnapshotId(0));
+        assert_eq!(s.take_reclaimed_snapshot_pages(), vec![0, 1, 2]);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+    }
+
+    #[test]
+    fn commit_removes_reused_snapshot_pages_from_take_reclaimed_snapshot_pages() {
+        let mut s = super::super::tests::scheduler(1, 2, 1);
+        s.share_snapshot_pages(&[0..2]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.release_snapshot(SnapshotId(0));
+
+        let handle = s.admit(super::super::tests::spec(1, 1)).unwrap();
+        super::super::tests::init(&mut s, 1);
+        let plan = s.plan().unwrap();
+        s.commit(&plan, Fence(2)).unwrap();
+        let cleared = s.cleared_pages(Fence(2)).unwrap();
+        assert_eq!(cleared.len(), 1);
+        let reused = cleared[0].0;
+        assert!(reused == 0 || reused == 1);
+
+        let remaining = s.take_reclaimed_snapshot_pages();
+        assert!(
+            !remaining.contains(&reused),
+            "commit() must remove reused page {reused} from reclaimed_snapshot_pages"
+        );
+        assert_eq!(remaining.len(), 1);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+        let _ = handle;
+    }
+
+    #[test]
+    fn release_snapshot_deduplicates_reclaimed_pages_and_dirty_peek_clear_preserves_rollback() {
+        let mut s = super::super::tests::scheduler(1, 4, 2);
+        s.share_snapshot_pages(&[0..2, 2..4]).unwrap();
+
+        // Releasing snapshot 0 twice across reserve/release cycles without draining keeps
+        // dirty-page tracking idempotent and deduplicated.
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.release_snapshot(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.release_snapshot(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        s.release_snapshot(SnapshotId(1));
+        assert_eq!(s.page_holds_row_bytes.iter().filter(|&&dirty| dirty).count(), 4);
+        assert_eq!(
+            s.dirty_reclaimed_pages(&[PageId(0), PageId(1), PageId(2), PageId(3)]),
+            vec![0, 1, 2, 3]
+        );
+
+        // Peeking dirty pages (including duplicate IDs) does not mutate dirty state so a failed
+        // GPU zeroing call preserves clean rollback semantics.
+        let dirty = s.dirty_reclaimed_pages(&[PageId(3), PageId(2), PageId(3)]);
+        assert_eq!(dirty, vec![2, 3]);
+        assert_eq!(s.dirty_reclaimed_pages(&[PageId(2), PageId(3)]), vec![2, 3]);
+
+        // Clearing only after zeroing succeeds clears pages [2, 3] and leaves pages [0, 1] dirty
+        // for zero-sync `cleared_pages` on `commit()`.
+        s.clear_dirty_reclaimed_pages(&dirty);
+        assert!(s.dirty_reclaimed_pages(&[PageId(2), PageId(3)]).is_empty());
+        assert_eq!(s.take_reclaimed_snapshot_pages(), vec![0, 1]);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
     }
 
     #[test]

@@ -15,7 +15,10 @@ use super::{
 };
 #[cfg(test)]
 use super::watchdog::WedgeReason;
-use crate::{Error, ExecutionError, Result, Shutdown, cache::Fence};
+use crate::{
+    Error, ExecutionError, Result, Shutdown,
+    cache::{Fence, PageId},
+};
 use std::{
     cell::UnsafeCell,
     collections::VecDeque,
@@ -115,6 +118,7 @@ struct StepSlot {
     names: String,
     payload: Vec<u8>,
     uploads: Vec<SlotUpload>,
+    cleared_pages: Vec<PageId>,
 }
 
 impl StepSlot {
@@ -127,6 +131,7 @@ impl StepSlot {
             names: String::with_capacity(upload_count.saturating_mul(24)),
             payload: Vec::with_capacity(payload_bytes),
             uploads: Vec::with_capacity(upload_count),
+            cleared_pages: Vec::with_capacity(64),
         }
     }
 
@@ -137,6 +142,7 @@ impl StepSlot {
         requires_empty_queue: bool,
         blocks_following: bool,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
     ) {
         self.fence = fence;
         self.graph = graph;
@@ -145,6 +151,8 @@ impl StepSlot {
         self.names.clear();
         self.payload.clear();
         self.uploads.clear();
+        self.cleared_pages.clear();
+        self.cleared_pages.extend_from_slice(cleared_pages);
         for upload in uploads {
             let name_start = self.names.len();
             self.names.push_str(upload.buffer);
@@ -297,9 +305,10 @@ impl DispatchRing {
         grammar: bool,
         uploads: &[Upload<'_>],
     ) {
-        unsafe { self.prepare_step(epoch, fence, graph, grammar, grammar, uploads) }
+        unsafe { self.prepare_step(epoch, fence, graph, grammar, grammar, uploads, &[]) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn prepare_step(
         &self,
         epoch: u64,
@@ -308,11 +317,19 @@ impl DispatchRing {
         requires_empty_queue: bool,
         grammar: bool,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
     ) {
         let slot = (epoch as usize) & 1;
         // SAFETY: Exclusive write access to this parity slot is guaranteed by the caller.
         unsafe {
-            (*self.slots[slot].0.get()).write(fence, graph, requires_empty_queue, grammar, uploads)
+            (*self.slots[slot].0.get()).write(
+                fence,
+                graph,
+                requires_empty_queue,
+                grammar,
+                uploads,
+                cleared_pages,
+            )
         };
         self.prepare_epoch.0.store(epoch, Ordering::SeqCst);
         if self.parked.0.load(Ordering::SeqCst) != 0 {
@@ -569,6 +586,7 @@ where
             grammar,
             grammar,
             uploads,
+            &[],
             timeout,
             on_peer_exit,
             local,
@@ -593,6 +611,7 @@ unsafe fn coordinate_step_with_barrier<L, V, S>(
     requires_empty_queue: bool,
     grammar: bool,
     uploads: &[Upload<'_>],
+    cleared_pages: &[PageId],
     timeout: Duration,
     on_peer_exit: impl FnOnce() -> Error,
     local: &mut L,
@@ -606,7 +625,15 @@ where
     let epoch = *next_epoch;
     // SAFETY: Caller guarantees exclusive write access to `slots[epoch & 1]`.
     unsafe {
-        ring.prepare_step(epoch, fence, graph, requires_empty_queue, grammar, uploads);
+        ring.prepare_step(
+            epoch,
+            fence,
+            graph,
+            requires_empty_queue,
+            grammar,
+            uploads,
+            cleared_pages,
+        );
     }
     match ring.wait_peer_acks(peer_count, epoch << 1, timeout) {
         Ok(()) => {}
@@ -792,31 +819,45 @@ trait ThreadedRankEngine {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>>;
     fn validate_submission_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
-        self.validate_submission(graph, uploads, requires_empty_queue || blocks_following)
+        self.validate_submission(
+            graph,
+            uploads,
+            cleared_pages,
+            requires_empty_queue || blocks_following,
+        )
     }
     fn submit(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>>;
     fn submit_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
-        self.submit(graph, uploads, requires_empty_queue || blocks_following)
+        self.submit(
+            graph,
+            uploads,
+            cleared_pages,
+            requires_empty_queue || blocks_following,
+        )
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn run_tuning_graph(&mut self, index: usize) -> Result<()>;
@@ -856,14 +897,16 @@ impl ThreadedRankEngine for GraphExecutor {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        GraphExecutor::validate_submission(self, graph, uploads, grammar)
+        GraphExecutor::validate_submission(self, graph, uploads, cleared_pages, grammar)
     }
     fn validate_submission_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
@@ -871,6 +914,7 @@ impl ThreadedRankEngine for GraphExecutor {
             self,
             graph,
             uploads,
+            cleared_pages,
             requires_empty_queue,
             blocks_following,
         )
@@ -879,14 +923,16 @@ impl ThreadedRankEngine for GraphExecutor {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        GraphExecutor::submit(self, graph, uploads, grammar)
+        GraphExecutor::submit(self, graph, uploads, cleared_pages, grammar)
     }
     fn submit_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
@@ -894,6 +940,7 @@ impl ThreadedRankEngine for GraphExecutor {
             self,
             graph,
             uploads,
+            cleared_pages,
             requires_empty_queue,
             blocks_following,
         )
@@ -923,6 +970,7 @@ impl ThreadedRankEngine for GraphExecutor {
 
 struct ThreadedCoordinator<E: ThreadedRankEngine> {
     local: E,
+    peer_zeros: Vec<(flare_selene::CacheGeometry, crate::cuda::Stream)>,
     peers: Vec<Peer>,
     ring: Arc<DispatchRing>,
     watchdog_state: Arc<WatchdogState>,
@@ -973,10 +1021,19 @@ impl ThreadedExecutor {
             .unwrap_or(0)
             .max(16);
         let ring = Arc::new(DispatchRing::new(manifest.input_frame_bytes, max_uploads));
+        // Open peer zero streams before rank zero's executor so rank zero's context
+        // remains bound on the coordinator thread once construction completes.
+        let mut peer_zeros = Vec::new();
+        for rank in &ranks {
+            if let Some(cache) = rank.cache.clone() {
+                peer_zeros.push((cache, crate::cuda::Stream::open(rank.context, rank.device)?));
+            }
+        }
         let local = unsafe { GraphExecutor::new_unstarted(manifest)? };
         let watchdog_state = Arc::new(WatchdogState::new());
         let mut result = ThreadedCoordinator {
             local,
+            peer_zeros,
             peers: Vec::new(),
             ring,
             watchdog_state,
@@ -1156,9 +1213,10 @@ impl ThreadedExecutor {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        self.0.submit(graph, uploads, grammar)
+        self.0.submit(graph, uploads, cleared_pages, grammar)
     }
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     #[inline]
@@ -1166,11 +1224,17 @@ impl ThreadedExecutor {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
-        self.0
-            .submit_step(graph, uploads, requires_empty_queue, blocks_following)
+        self.0.submit_step(
+            graph,
+            uploads,
+            cleared_pages,
+            requires_empty_queue,
+            blocks_following,
+        )
     }
     #[inline]
     pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -1184,6 +1248,11 @@ impl ThreadedExecutor {
     ) -> Result<()> {
         self.0.migrate_kv_pages(pairs)
     }
+    #[cfg(any(feature = "server", test))]
+    #[inline]
+    pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        self.0.zero_kv_pages(pages)
+    }
     #[inline]
     pub(crate) fn is_poisoned(&self) -> bool {
         self.0.is_poisoned()
@@ -1195,7 +1264,13 @@ impl ThreadedExecutor {
                 "cannot synchronize threaded executor while frames are outstanding",
             ));
         }
-        self.0.local.synchronize_idle()
+        self.0.local.synchronize_idle()?;
+        for (_, stream) in &self.0.peer_zeros {
+            stream
+                .with_context(|| stream.synchronize())
+                .map_err(Error::drain)?;
+        }
+        Ok(())
     }
     #[inline]
     pub fn close(&mut self) -> Shutdown {
@@ -1323,6 +1398,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
         let requires_empty_queue = grammar
@@ -1332,12 +1408,13 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 .graphs
                 .get(graph)
                 .is_some_and(super::GraphDescriptor::can_pipeline);
-        self.submit_step(graph, uploads, requires_empty_queue, grammar)
+        self.submit_step(graph, uploads, cleared_pages, requires_empty_queue, grammar)
     }
     fn submit_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
@@ -1368,6 +1445,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         let Some(fence) = self.local.validate_submission_step(
             graph,
             uploads,
+            cleared_pages,
             requires_empty_queue,
             blocks_following,
         )?
@@ -1393,6 +1471,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 requires_empty_queue,
                 blocks_following,
                 uploads,
+                cleared_pages,
                 self.timeout,
                 || Self::surface_peer_error(peers),
                 local,
@@ -1400,11 +1479,20 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                     exec.validate_submission_step(
                         graph,
                         uploads,
+                        cleared_pages,
                         requires_empty_queue,
                         blocks_following,
                     )
                 },
-                |exec| exec.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+                |exec| {
+                    exec.submit_step(
+                        graph,
+                        uploads,
+                        cleared_pages,
+                        requires_empty_queue,
+                        blocks_following,
+                    )
+                },
             )
         };
         match coordinated {
@@ -1516,6 +1604,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             if let Some(error) = &self.poison {
                 return Err(error.clone());
             }
+            for (_, stream) in &self.peer_zeros {
+                stream.with_context(|| stream.synchronize())?;
+            }
             close_peers(
                 &self.ring,
                 &mut self.peers,
@@ -1538,12 +1629,89 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         }
         self.watchdog_state.record_progress();
         let shutdown = match result {
-            Ok(()) => self.local.close(),
-            Err(error) => self.local.abandon(error),
+            Ok(()) => {
+                self.peer_zeros.clear();
+                self.local.close()
+            }
+            Err(error) => {
+                // Retain undrained peer zero streams rather than calling cuStreamDestroy_v2
+                // on a potentially wedged CUDA context.
+                std::mem::forget(std::mem::take(&mut self.peer_zeros));
+                self.local.abandon(error)
+            }
         };
         drop(self.watchdog.take());
         self.shutdown = Some(shutdown.clone());
         shutdown
+    }
+}
+
+#[cfg(any(feature = "server", test))]
+fn zero_local_and_peer_caches<L, P>(
+    local: &mut L,
+    pages: &[u32],
+    peers: &[(&flare_selene::CacheGeometry, P)],
+    mut enqueue_local: impl FnMut(&mut L, &[u32]) -> Result<()>,
+    mut enqueue_peer: impl FnMut(&mut L, &flare_selene::CacheGeometry, &P, &[(u64, u64)]) -> Result<()>,
+    mut sync_local: impl FnMut(&mut L) -> Result<()>,
+    mut sync_peer: impl FnMut(&mut L, &flare_selene::CacheGeometry, &P) -> Result<()>,
+) -> Result<()> {
+    let peer_runs = peers
+        .iter()
+        .map(|(cache, _)| super::transport::coalesce_page_runs(pages, cache.page_capacity))
+        .collect::<Result<Vec<_>>>()?;
+    enqueue_local(local, pages)?;
+    for ((cache, peer), runs) in peers.iter().zip(&peer_runs) {
+        enqueue_peer(local, cache, peer, runs)?;
+    }
+    sync_local(local)?;
+    for (cache, peer) in peers {
+        if !cache.planes.is_empty() {
+            sync_peer(local, cache, peer)?;
+        }
+    }
+    Ok(())
+}
+
+impl ThreadedCoordinator<GraphExecutor> {
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
+        let peers: Vec<_> = self
+            .peer_zeros
+            .iter()
+            .map(|(cache, stream)| (cache, stream))
+            .collect();
+        let result = zero_local_and_peer_caches(
+            &mut self.local,
+            pages,
+            &peers,
+            |local, pages| local.enqueue_zero_kv_pages(pages),
+            |_local, cache, stream, runs| {
+                super::transport::enqueue_zero_cache_pages(cache, stream, runs)
+            },
+            |local| local.sync_zero_kv_pages(),
+            |_local, _cache, stream| stream.with_context(|| stream.synchronize()),
+        );
+        match result {
+            Ok(()) => {
+                self.watchdog_state.record_progress();
+                Ok(())
+            }
+            Err(error) => {
+                self.poison = Some(error.clone());
+                Err(error)
+            }
+        }
     }
 }
 impl<E: ThreadedRankEngine> Drop for ThreadedCoordinator<E> {
@@ -1873,6 +2041,7 @@ fn rank_loop<E: ThreadedRankEngine>(
                         executor.validate_submission_step(
                             graph,
                             uploads,
+                            &slot.cleared_pages,
                             requires_empty_queue,
                             blocks_following,
                         )
@@ -1913,6 +2082,7 @@ fn rank_loop<E: ThreadedRankEngine>(
                                 executor.submit_step(
                                     graph,
                                     uploads,
+                                    &slot.cleared_pages,
                                     requires_empty_queue,
                                     blocks_following,
                                 )

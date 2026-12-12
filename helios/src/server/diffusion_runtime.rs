@@ -1352,7 +1352,14 @@ impl DiffusionExecutor for RankExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
-        RankExecutor::submit_step(self, graph, uploads, requires_empty_queue, blocks_following)
+        RankExecutor::submit_step(
+            self,
+            graph,
+            uploads,
+            &[],
+            requires_empty_queue,
+            blocks_following,
+        )
     }
 
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {

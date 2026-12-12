@@ -10,7 +10,11 @@ use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, SleepLevel, SleepOutcome,
     TensorParallelExecutor, Upload, WakeOutcome,
 };
-use crate::{Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
+use crate::{
+    Result, Shutdown,
+    cache::{Fence, PageId},
+    offload::PeerGraphLeases,
+};
 
 pub enum RankPeers {
     Processes(Vec<RankStream>),
@@ -29,22 +33,34 @@ impl RankExecutorInner {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
         match self {
-            Self::Local(executor) => {
-                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
-            }
+            Self::Local(executor) => executor.submit_step(
+                graph,
+                uploads,
+                cleared_pages,
+                requires_empty_queue,
+                blocks_following,
+            ),
             // Multi-process / cross-node socket ranks (`RankPeers::Processes`) retain the
             // single-flag wire protocol and conservatively drain the queue before any
             // `blocks_following` step.
-            Self::Parallel(executor) => {
-                executor.submit(graph, uploads, requires_empty_queue || blocks_following)
-            }
-            Self::Threaded(executor) => {
-                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
-            }
+            Self::Parallel(executor) => executor.submit(
+                graph,
+                uploads,
+                cleared_pages,
+                requires_empty_queue || blocks_following,
+            ),
+            Self::Threaded(executor) => executor.submit_step(
+                graph,
+                uploads,
+                cleared_pages,
+                requires_empty_queue,
+                blocks_following,
+            ),
         }
     }
 
@@ -53,12 +69,13 @@ impl RankExecutorInner {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
         match self {
-            Self::Local(executor) => executor.submit(graph, uploads, grammar),
-            Self::Parallel(executor) => executor.submit(graph, uploads, grammar),
-            Self::Threaded(executor) => executor.submit(graph, uploads, grammar),
+            Self::Local(executor) => executor.submit(graph, uploads, cleared_pages, grammar),
+            Self::Parallel(executor) => executor.submit(graph, uploads, cleared_pages, grammar),
+            Self::Threaded(executor) => executor.submit(graph, uploads, cleared_pages, grammar),
         }
     }
 
@@ -174,6 +191,15 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
+    fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        match self {
+            Self::Local(executor) => executor.zero_kv_pages(pages),
+            Self::Parallel(executor) => executor.zero_kv_pages(pages),
+            Self::Threaded(executor) => executor.zero_kv_pages(pages),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -236,6 +262,7 @@ impl RankExecutor {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
@@ -243,7 +270,15 @@ impl RankExecutor {
         self.leases.with_submit_lease(
             graph,
             inner,
-            |inner| inner.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+            |inner| {
+                inner.submit_step(
+                    graph,
+                    uploads,
+                    cleared_pages,
+                    requires_empty_queue,
+                    blocks_following,
+                )
+            },
             |inner| inner.is_poisoned(),
         )
     }
@@ -253,13 +288,14 @@ impl RankExecutor {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
         let inner = &mut self.inner;
         self.leases.with_submit_lease(
             graph,
             inner,
-            |inner| inner.submit(graph, uploads, grammar),
+            |inner| inner.submit(graph, uploads, cleared_pages, grammar),
             |inner| inner.is_poisoned(),
         )
     }
@@ -380,6 +416,11 @@ impl RankExecutor {
             RankExecutorInner::Threaded(executor) => executor.migrate_kv_pages(pairs),
             RankExecutorInner::Parallel(executor) => executor.migrate_kv_pages(pairs),
         }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        self.inner.zero_kv_pages(pages)
     }
 
     pub(crate) fn close(&mut self) -> Shutdown {

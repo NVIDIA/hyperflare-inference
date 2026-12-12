@@ -1269,6 +1269,11 @@ impl Stream {
         })
     }
 
+    pub(crate) fn with_context<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        // SAFETY: `self.context` is the CUDA context bound when this stream was opened and outlives it.
+        unsafe { self.driver.with_context(self.context, operation) }
+    }
+
     pub(crate) fn synchronize(&self) -> Result<()> {
         self.driver.check("cuStreamSynchronize", unsafe {
             (self.driver.stream_synchronize)(self.handle as Handle)
@@ -2060,6 +2065,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "runtime-core")]
     #[ignore = "requires CUDA device 0"]
     fn write_then_wait_value_round_trips_on_gpu() {
         use crate::runtime_core::driver::Driver as Loader;

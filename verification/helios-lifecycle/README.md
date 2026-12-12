@@ -167,9 +167,15 @@ The Rust tests call the private helpers in
 `helios/src/execution/threaded/protocol.rs` shared by
 `TensorParallelExecutor` (`helios/src/execution/parallel.rs`) and
 `ThreadedExecutor` (`helios/src/execution/threaded.rs`).
-The 15-integer projection contains submission/removal counts and each pending
+The 18-integer projection contains submission/removal counts, each pending
 frame's fence, graph, barrier, readiness mask, commitment marker, and completion
-mask. TLC checks observed helper transitions against `RankProtocol.AllowedEdge`.
+mask, plus the out-of-band `ZERO_KV_PAGES`/`ZEROED_KV_PAGES` barrier state
+(`zeroPhase`, pending peer ack bitmask `zeroPending`, and poisoned `drained` flag).
+Invariants also require every peer's `ZEROED_KV_PAGES` ack before returning from
+`zero_kv_pages` (`ZeroIdleHasNoPending`) and discarding all stray `ZEROED_KV_PAGES`
+replies before completing poisoned drain (`PoisonedDrainConsumesStrayZero`) while
+allowing interleaved peer `READY`/`COMPLETE` updates for in-flight frames.
+TLC checks observed helper transitions against `RankProtocol.AllowedEdge`.
 
 `DispatchRing.tla` checks `ThreadedExecutor`'s two-slot lock-free `DispatchRing`
 across three ranks (rank zero plus two peers) and three epochs, covering
@@ -487,6 +493,10 @@ Automatic safety, overflow, and unwinding checks remain enabled. Vector geometri
 | `PinReader`, `UseReader`, `UnpinReader`, `Complete` | `PrefixCheckpointCache::pin`, `mark_used`, `unpin`, `advance_completed` |
 
 The invariants require exact physical page conservation and disjointness across checkpoint ownership, `free_pages`, reserved migration destinations, and unconfirmed-abort quarantined pages (`PagePartition`), checkpoint pin retention and tier direction during migration (`MigrationHoldsPinAndTier`), GPU quiescence before migration (`MigrationRequiresQuiescence`), and exclusion of snapshot-aliased pages (`AliasedPageNeverMigrated`). `scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model` explores reachable scheduler transitions, asserts transactional rejection of pinned/non-quiescent `remap_tail_pages` and snapshot-aliased destinations, and emits 10-integer observed edges checked against `KvMigration.tla`.
+
+## Reclaimed snapshot-aliased KV page zeroing
+
+`ReclaimedPageZeroing.tla` checks single-owner dirty-page accounting across three physical pages (device VRAM `{0, 1}` and host VMM `{2}`, with snapshot 0 aliased to page 1 and snapshot 1 aliased to page 2) across `release_snapshot`, `reserve_snapshot_id`, normal GPU reuse (`RequestScheduler::commit()` emitting `cleared_pages`), host prefix restore (`dirty_reclaimed_pages` / `zero_kv_pages` / `clear_dirty_reclaimed_pages` including error rollback), and two-tier KV demotion/promotion commit and abort. Invariants prove disjoint single ownership (`PagePartition`), that no checkpoint, active request, or in-progress `HostStore::fetch` ever reads an unzeroed reclaimed page (`NoUnzeroedActiveUse`), and that `commit()` clears dirty bits atomically into `cleared_pages` (`LastClearedMatchesCleanOwner`). `scheduler::reclaimed_zeroing_lifecycle_tests::reclaimed_page_zeroing_matches_model` replays reachable scheduler paths and emits 10-integer observed edges checked against `ReclaimedPageZeroing.tla`.
 
 ## Mutation coverage with cargo-mutants
 

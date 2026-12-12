@@ -109,6 +109,9 @@ struct State {
     submitted: usize,
     completed: usize,
     pending: VecDeque<Pending>,
+    zero_phase: usize,
+    zero_pending: usize,
+    drained: bool,
 }
 
 impl State {
@@ -136,11 +139,14 @@ impl State {
                         .collect(),
                 })
                 .collect(),
+            zero_phase: self.zero_phase,
+            zero_pending: self.zero_pending,
+            drained: self.drained,
         }
     }
 
-    fn projection(&self) -> [usize; 15] {
-        let mut result = [0; 15];
+    fn projection(&self) -> [usize; 18] {
+        let mut result = [0; 18];
         result[..3].copy_from_slice(&[self.submitted, self.completed, self.pending.len()]);
         for (index, pending) in self.pending.iter().enumerate() {
             let start = 3 + index * 6;
@@ -167,6 +173,9 @@ impl State {
                 done,
             ]);
         }
+        result[15] = self.zero_phase;
+        result[16] = self.zero_pending;
+        result[17] = usize::from(self.drained);
         result
     }
 }
@@ -178,6 +187,9 @@ fn rank_coordinator_matches_model_edges() {
         submitted: 0,
         completed: 0,
         pending: VecDeque::new(),
+        zero_phase: 0,
+        zero_pending: 0,
+        drained: false,
     }];
     let mut states = HashSet::new();
     let mut edges = BTreeSet::new();
@@ -190,7 +202,12 @@ fn rank_coordinator_matches_model_edges() {
             edges.insert((before, action, after.projection()));
             work.push(after);
         };
-        if state.pending.len() == 1
+        if state.drained {
+            assert_eq!(state.zero_phase, 2);
+            assert_eq!(state.zero_pending, 0);
+            continue;
+        }
+        if state.zero_phase == 0 && state.pending.len() == 1
             && state.pending[0].committed
             && !state.pending[0].blocks_following
         {
@@ -240,104 +257,159 @@ fn rank_coordinator_matches_model_edges() {
                 _ => {}
             }
         }
-        for graph in 0..5 {
-            for (requires_empty_queue, blocks_following) in
-                [(false, false), (false, true), (true, true)]
-            {
-                if state.submitted < 2
-                    && can_submit_pending_step(
-                        &state.pending,
-                        graph,
-                        requires_empty_queue,
-                        blocks_following,
-                        &manifest,
-                    )
+        if state.zero_phase == 0 {
+            for graph in 0..5 {
+                for (requires_empty_queue, blocks_following) in
+                    [(false, false), (false, true), (true, true)]
                 {
-                    let barrier = blocks_following || !manifest.graphs[graph].can_pipeline();
-                    let mut after = state.fork();
-                    after.submitted += 1;
-                    after
-                        .pending
-                        .push_back(frame(after.submitted as u64, graph, barrier));
-                    edge(after, [1, graph, usize::from(barrier)]);
-                }
-            }
-        }
-        for (index, pending) in state.pending.iter().enumerate() {
-            let fence = pending.fence;
-            for peer in 0..2 {
-                let mut after = state.fork();
-                match record_ready(&mut after.pending, peer, fence, pending.graph) {
-                    Ok(()) => edge(after, [2, fence.0 as usize, peer]),
-                    Err(_) => {
-                        assert_eq!(after.projection(), before);
-                        edge(after, [6, 0, 0]);
+                    if state.submitted < 2
+                        && can_submit_pending_step(
+                            &state.pending,
+                            graph,
+                            requires_empty_queue,
+                            blocks_following,
+                            &manifest,
+                        )
+                    {
+                        let barrier = blocks_following || !manifest.graphs[graph].can_pipeline();
+                        let mut after = state.fork();
+                        after.submitted += 1;
+                        after
+                            .pending
+                            .push_back(frame(after.submitted as u64, graph, barrier));
+                        edge(after, [1, graph, usize::from(barrier)]);
                     }
                 }
             }
-            if !pending.committed {
-                let all_ready = pending.ready.iter().all(|ready| *ready);
-                assert_eq!(
-                    ready_to_commit(pending),
-                    all_ready,
-                    "commit must wait for every peer readiness"
-                );
-                if ready_to_commit(pending) {
+            // Begin ZERO_KV_PAGES broadcast (allowed both idle and with in-flight frames).
+            let mut begin_zero = state.fork();
+            begin_zero.zero_phase = 1;
+            begin_zero.zero_pending = 0b11;
+            edge(begin_zero, [7, 0, 0]);
+        }
+        if state.zero_phase <= 1 {
+            for (index, pending) in state.pending.iter().enumerate() {
+                let fence = pending.fence;
+                for peer in 0..2 {
                     let mut after = state.fork();
-                    // The marker follows successful peer dispatch and local submission in poll_ranks.
-                    after.pending[index].committed = true;
-                    edge(after, [3, fence.0 as usize, 0]);
-                }
-            }
-            if pending.committed {
-                for rank in 0..3 {
-                    let mut after = state.fork();
-                    let value = completion(fence.0, pending.graph);
-                    let result = if rank == 0 {
-                        record_local_completion(&mut after.pending, value)
-                    } else {
-                        record_peer_completion(&mut after.pending, rank - 1, value)
-                    };
-                    match result {
-                        Ok(()) => edge(after, [4, fence.0 as usize, rank]),
+                    match record_ready(&mut after.pending, peer, fence, pending.graph) {
+                        Ok(()) => edge(after, [2, fence.0 as usize, peer]),
                         Err(_) => {
                             assert_eq!(after.projection(), before);
                             edge(after, [6, 0, 0]);
                         }
                     }
                 }
+                if state.zero_phase == 0 && !pending.committed {
+                    let all_ready = pending.ready.iter().all(|ready| *ready);
+                    assert_eq!(
+                        ready_to_commit(pending),
+                        all_ready,
+                        "commit must wait for every peer readiness"
+                    );
+                    if ready_to_commit(pending) {
+                        let mut after = state.fork();
+                        // The marker follows successful peer dispatch and local submission in poll_ranks.
+                        after.pending[index].committed = true;
+                        edge(after, [3, fence.0 as usize, 0]);
+                    }
+                }
+                if pending.committed {
+                    let rank_start = if state.zero_phase == 1 { 1 } else { 0 };
+                    for rank in rank_start..3 {
+                        let mut after = state.fork();
+                        let value = completion(fence.0, pending.graph);
+                        let result = if rank == 0 {
+                            record_local_completion(&mut after.pending, value)
+                        } else {
+                            record_peer_completion(&mut after.pending, rank - 1, value)
+                        };
+                        match result {
+                            Ok(()) => edge(after, [4, fence.0 as usize, rank]),
+                            Err(_) => {
+                                assert_eq!(after.projection(), before);
+                                edge(after, [6, 0, 0]);
+                            }
+                        }
+                    }
+                }
+                let mut rejected = state.fork();
+                assert!(
+                    record_ready(&mut rejected.pending, 0, fence, (pending.graph + 1) % 5).is_err()
+                );
+                assert_eq!(rejected.projection(), before);
+                edge(rejected, [6, 0, 0]);
             }
             let mut rejected = state.fork();
-            assert!(
-                record_ready(&mut rejected.pending, 0, fence, (pending.graph + 1) % 5).is_err()
-            );
+            assert!(record_ready(&mut rejected.pending, 0, Fence(3), 0).is_err());
             assert_eq!(rejected.projection(), before);
             edge(rejected, [6, 0, 0]);
         }
-        let mut rejected = state.fork();
-        assert!(record_ready(&mut rejected.pending, 0, Fence(3), 0).is_err());
-        assert_eq!(rejected.projection(), before);
-        edge(rejected, [6, 0, 0]);
-        let mut after = state.fork();
-        let complete = state
-            .pending
-            .front()
-            .is_some_and(|pending| pending.completions.iter().all(Option::is_some));
-        let popped = pop_completed_front(&mut after.pending);
-        assert_eq!(
-            popped.is_some(),
-            complete,
-            "publish must wait for every rank completion at the queue front"
-        );
-        if popped.is_some() {
-            after.completed += 1;
-            edge(after, [5, 0, 0]);
-        } else {
-            assert_eq!(after.projection(), before);
-            edge(after, [6, 0, 0]);
+        if state.zero_phase == 0 {
+            let mut after = state.fork();
+            let complete = state
+                .pending
+                .front()
+                .is_some_and(|pending| pending.completions.iter().all(Option::is_some));
+            let popped = pop_completed_front(&mut after.pending);
+            assert_eq!(
+                popped.is_some(),
+                complete,
+                "publish must wait for every rank completion at the queue front"
+            );
+            if popped.is_some() {
+                after.completed += 1;
+                edge(after, [5, 0, 0]);
+            } else {
+                assert_eq!(after.projection(), before);
+                edge(after, [6, 0, 0]);
+            }
+        } else if state.zero_phase == 1 {
+            for peer in 0..2 {
+                if (state.zero_pending & (1 << peer)) != 0 {
+                    let mut ack = state.fork();
+                    ack.zero_pending &= !(1 << peer);
+                    edge(ack, [8, peer, 0]);
+                }
+            }
+            if state.zero_pending == 0 {
+                let mut finish = state.fork();
+                finish.zero_phase = 0;
+                edge(finish, [9, 0, 0]);
+            }
+            // Local CUDA error after broadcasting ZERO_KV_PAGES poisons coordinator, leaving
+            // unconsumed peer ZEROED_KV_PAGES replies for drain_peers_on_close.
+            let mut fail = state.fork();
+            fail.zero_phase = 2;
+            edge(fail, [10, 0, 0]);
+        } else if state.zero_phase == 2 {
+            for peer in 0..2 {
+                if (state.zero_pending & (1 << peer)) != 0 {
+                    let mut drain_reply = state.fork();
+                    drain_reply.zero_pending &= !(1 << peer);
+                    edge(drain_reply, [11, peer, 0]);
+                }
+            }
+            if state.zero_pending == 0 {
+                let mut finish_drain = state.fork();
+                finish_drain.drained = true;
+                edge(finish_drain, [12, 0, 0]);
+            }
         }
     }
-    assert!(states.iter().any(|state| state[0] == 2 && state[1] == 2));
+    assert!(states.iter().any(|state| state[0] == 2 && state[1] == 2 && state[15] == 0));
+    assert!(
+        states
+            .iter()
+            .any(|state| state[2] >= 1 && state[15] == 1 && state[16] != 0),
+        "model exploration must cover ZERO_KV_PAGES interleaved with in-flight frames"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|state| state[15] == 2 && state[16] == 0 && state[17] == 1),
+        "model exploration must cover poisoned drain consuming stray ZEROED_KV_PAGES replies"
+    );
     assert!(
         states
             .iter()
