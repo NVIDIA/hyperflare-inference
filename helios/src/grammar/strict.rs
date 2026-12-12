@@ -1740,17 +1740,17 @@ fn embed_subschema_with_defs(root_schema: &Value, subschema: &Value) -> Value {
 }
 
 /// Rebase `#` references onto `#/$defs/__strict_root__` so a strict schema can be
-/// embedded inside TMLv0's `{"name": ..., "args": ...}` wrapper without breaking `$ref: "#"`.
-fn embed_schema_in_tml_wrapper(tool_name: &str, schema: &Value) -> Value {
+/// embedded inside a `{"name": ..., "<args_key>": ...}` JSON wrapper without breaking `$ref: "#"`.
+fn embed_schema_in_json_wrapper(tool_name: &str, args_key: &str, schema: &Value) -> Value {
     let defs = collect_rebased_defs(schema);
     let clean_root = defs.get("__strict_root__").cloned().unwrap();
+    let mut properties = Map::new();
+    properties.insert("name".into(), serde_json::json!({ "const": tool_name }));
+    properties.insert(args_key.into(), clean_root);
     let mut wrapper = serde_json::json!({
         "type": "object",
-        "properties": {
-            "name": { "const": tool_name },
-            "args": clean_root,
-        },
-        "required": ["name", "args"],
+        "properties": Value::Object(properties),
+        "required": ["name", args_key],
         "additionalProperties": false,
     });
     if !defs.is_empty() {
@@ -1760,6 +1760,10 @@ fn embed_schema_in_tml_wrapper(tool_name: &str, schema: &Value) -> Value {
             .insert("$defs".into(), Value::Object(defs));
     }
     wrapper
+}
+
+fn embed_schema_in_tml_wrapper(tool_name: &str, schema: &Value) -> Value {
+    embed_schema_in_json_wrapper(tool_name, "args", schema)
 }
 
 fn rewrite_refs(value: &Value) -> Value {
@@ -2286,7 +2290,7 @@ impl GrammarCompiler {
                 continue;
             };
             budget.value(schema)?;
-            if kind == ToolParserKind::TmlJson {
+            if matches!(kind, ToolParserKind::TmlJson | ToolParserKind::TaggedJson) {
                 // The wrapper can only rename references, not unfold them.
                 let mut structural = ExpansionBudget(MAX_GRAMMAR_BYTES);
                 for field in [
@@ -2321,7 +2325,7 @@ impl GrammarCompiler {
             let before = budget.0;
             budget.value(schema)?;
             let source_bytes = before - budget.0;
-            if kind == ToolParserKind::TmlJson {
+            if matches!(kind, ToolParserKind::TmlJson | ToolParserKind::TaggedJson) {
                 budget.charge(source_bytes)?;
             } else if let Some(props) = schema.get("properties").and_then(Value::as_object) {
                 for prop in props.values() {
@@ -2335,6 +2339,9 @@ impl GrammarCompiler {
         match kind {
             ToolParserKind::TmlJson => {
                 self.compile_strict_tml(answer_constraint, envelope, plan, &mut budget)
+            }
+            ToolParserKind::TaggedJson => {
+                self.compile_strict_tagged_json(answer_constraint, envelope, plan, &mut budget)
             }
             ToolParserKind::Dsml => {
                 self.compile_strict_dsml(answer_constraint, envelope, plan, sep == " ")
@@ -2502,6 +2509,213 @@ impl GrammarCompiler {
                     "strict tool grammar cannot continue an already-opened TMLv0 tool body",
                 ));
             }
+        }
+        self.finish_composed(rules, subgrammars)
+    }
+
+    fn compile_strict_tagged_json(
+        &self,
+        answer_constraint: Option<AnswerConstraint<'_>>,
+        envelope: &OutputEnvelope,
+        plan: &ToolGrammarPlan,
+        budget: &mut ExpansionBudget,
+    ) -> Result<RequestGrammar> {
+        let Some((open, close)) = envelope.tool.as_ref() else {
+            return Err(grammar_err("missing tagged JSON tool envelope"));
+        };
+        if open.is_empty() || close.is_empty() {
+            return Err(grammar_err(
+                "tagged JSON strict tool grammar requires nonempty tool delimiters",
+            ));
+        }
+        let open_marker = self.marker(open);
+        let close_marker = self.marker(close);
+        let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
+        let mut subgrammars = Vec::new();
+        let has_structured_answer =
+            self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
+        if !has_structured_answer && !plan.require_call {
+            let excluded: Vec<u32> = self.token_id(open).into_iter().collect();
+            push_plain_answer_subgrammar(self, &mut subgrammars, &[open.as_ref()], &excluded);
+        }
+
+        let mut payload_alts = Vec::new();
+        let mut declared_names = Vec::new();
+        for (index, tool) in plan.tools.iter().enumerate() {
+            declared_names.push(tool.name.clone());
+            let wrapper = match &tool.strict_schema {
+                Some(schema) => embed_schema_in_json_wrapper(&tool.name, "arguments", schema),
+                None => serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "const": tool.name },
+                        "arguments": {
+                            "anyOf": [
+                                { "type": "object" },
+                                { "type": "null" }
+                            ]
+                        }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false,
+                }),
+            };
+            budget.value(&wrapper)?;
+            let mut payload = TopLevelGrammar::from_json_schema(wrapper)
+                .grammars
+                .remove(0);
+            payload.name = Some(format!("payload_{index}"));
+            subgrammars.push(payload);
+            payload_alts.push(format!("@payload_{index}"));
+        }
+
+        if plan.allow_undeclared {
+            let mut free_args = TopLevelGrammar::from_json_schema(serde_json::json!({
+                "anyOf": [
+                    { "type": "object" },
+                    { "type": "null" }
+                ]
+            }))
+            .grammars
+            .remove(0);
+            free_args.name = Some("tagged_free_args".into());
+            subgrammars.push(free_args);
+
+            let other_name_lark = if declared_names.is_empty() {
+                "OTHER: /\"[^\"\\\\\\s\\x00-\\x1f]+\"/\nstart: OTHER\n".to_owned()
+            } else {
+                let excl = declared_names
+                    .iter()
+                    .map(|n| serde_json::to_string(&serde_json::to_string(n.trim()).unwrap()).unwrap())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                format!(
+                    "OTHER: (/\"[^\"\\\\\\s\\x00-\\x1f]+\"/ & ~({excl}))\nstart: OTHER\n"
+                )
+            };
+            let mut og = GrammarWithLexer::from_lark(other_name_lark);
+            og.name = Some("tagged_other_name".into());
+            subgrammars.push(og);
+            rules.push_str(
+                "tagged_undeclared: \"{\" ws \"\\\"name\\\"\" ws \":\" ws @tagged_other_name (ws \",\" ws \"\\\"arguments\\\"\" ws \":\" ws @tagged_free_args)? ws \"}\"\n",
+            );
+            payload_alts.push("tagged_undeclared".into());
+        }
+
+        if payload_alts.is_empty() {
+            return Err(grammar_err(
+                "strict tool grammar requires at least one active tool",
+            ));
+        }
+
+        // TaggedOutput matches `tool_open` as plain UTF-8 text even when `open` is a
+        // special/delimiter token, so forbid literal `open` text in prose/reasoning regions too.
+        let delimited_forbidding_open = |name: &str, close: &str, ends: &[&str]| -> String {
+            let mut literals: Vec<String> = ends
+                .iter()
+                .filter(|end| self.token_id(end).is_none())
+                .map(|end| serde_json::to_string(end).unwrap())
+                .collect();
+            let open_lit = serde_json::to_string(open.as_ref()).unwrap();
+            if !literals.contains(&open_lit) {
+                literals.push(open_lit);
+            }
+            let text = format!(
+                "(/(?s:.*)/ & ~(/(?s:.*)/ ({}) /(?s:.*)/))",
+                literals.join(" | ")
+            );
+            let excluded: Vec<_> = ends.iter().filter_map(|end| self.token_id(end)).collect();
+            let specials: Vec<_> = self
+                .special_tokens
+                .iter()
+                .filter(|(id, spelling)| {
+                    !excluded.contains(id)
+                        && !self.eos_ids.contains(id)
+                        && !spelling.contains(open.as_ref())
+                })
+                .map(|(id, _)| id.to_string())
+                .collect();
+            let terminal = format!("{}_TEXT", name.to_uppercase());
+            let ending = if let Some(id) = self.token_id(close) {
+                format!("{name}_end: {terminal} <[{id}]>\n")
+            } else {
+                format!(
+                    "{name}_end[suffix={}]: {terminal}\n",
+                    serde_json::to_string(close).unwrap()
+                )
+            };
+            let prefix = if specials.is_empty() {
+                String::new()
+            } else {
+                format!("({terminal} <[{}]>)* ", specials.join(","))
+            };
+            format!("{terminal}: {text}\n{ending}{name}: {prefix}{name}_end\n")
+        };
+
+        rules.push_str(&format!(
+            "tool_after_open: ws ({}) ws {close_marker}\n\
+             tool: {open_marker} tool_after_open\n",
+            payload_alts.join(" | ")
+        ));
+        let tail_tools = if plan.single_call { "" } else { " (ws tool)*" };
+        if has_structured_answer {
+            rules.push_str(&format!("tools_entry: tool{tail_tools}\n"));
+        } else {
+            let mut pg = GrammarWithLexer::from_lark(format!(
+                "{}start: pre_tool\n",
+                delimited_forbidding_open("pre_tool", open, &[open])
+            ));
+            pg.name = Some("tagged_pre_tool".into());
+            subgrammars.push(pg);
+            rules.push_str(&format!(
+                "tools_entry: @tagged_pre_tool tool_after_open{tail_tools}\n"
+            ));
+        }
+
+        let body_branches = if plan.require_call {
+            "tools_entry".to_owned()
+        } else if has_structured_answer {
+            "(@answer | tools_entry)".to_owned()
+        } else {
+            "(@plain_answer | tools_entry)".to_owned()
+        };
+        let ending = envelope.message_close.map_or_else(
+            || "ws".to_owned(),
+            |close| format!("ws ({})?", self.compound_marker(close)),
+        );
+
+        if envelope.tool_body_start {
+            rules.push_str(&format!("start: tool_after_open{tail_tools} {ending}\n"));
+        } else if let Some(end) = envelope.reasoning_end.as_deref() {
+            if envelope.tool_ends_reasoning {
+                let mut rd = GrammarWithLexer::from_lark(format!(
+                    "{}start: reasoning_done\n",
+                    delimited_forbidding_open("reasoning_done", end, &[end, open])
+                ));
+                rd.name = Some("tagged_rdone".into());
+                subgrammars.push(rd);
+                let mut rt = GrammarWithLexer::from_lark(format!(
+                    "{}start: reasoning_tool\n",
+                    delimited_forbidding_open("reasoning_tool", open, &[end, open])
+                ));
+                rt.name = Some("tagged_rtool".into());
+                subgrammars.push(rt);
+                rules.push_str(&format!(
+                    "start: (@tagged_rdone ws {body_branches} | @tagged_rtool tool_after_open{tail_tools}) {ending}\n"
+                ));
+            } else {
+                let mut rg = GrammarWithLexer::from_lark(format!(
+                    "{}start: reasoning\n",
+                    self.region("reasoning", end)
+                ));
+                rg.name = Some("tagged_reasoning".into());
+                subgrammars.push(rg);
+                rules.push_str(&format!(
+                    "start: @tagged_reasoning ws {body_branches} {ending}\n"
+                ));
+            }
+        } else {
+            rules.push_str(&format!("start: ws {body_branches} {ending}\n"));
         }
         self.finish_composed(rules, subgrammars)
     }
@@ -3825,7 +4039,6 @@ mod tests {
             ToolParserKind::MiniMaxXml,
             ToolParserKind::GemmaCall,
             ToolParserKind::Atem,
-            ToolParserKind::TaggedJson,
         ] {
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
@@ -6029,5 +6242,207 @@ mod tests {
             &"r".repeat(385),
             false,
         );
+    }
+
+    #[test]
+    fn tagged_json_strict_tools_enforce_nested_schema_and_ergo_delimiters() {
+        let bash_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["command", "name", "ready"],
+            "properties": {
+                "command": { "type": "string" },
+                "name": { "type": "string" },
+                "ready": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["port", "timeout"],
+                    "properties": {
+                        "port": { "type": "integer" },
+                        "timeout": { "type": "integer" }
+                    }
+                }
+            }
+        });
+
+        // 1. Plain-text delimiters with mixed strict/non-strict + allow_undeclared
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let env = OutputEnvelope {
+            recipient: None,
+            reasoning_end: None,
+            tool: Some(("<tool>".into(), "</tool>".into())),
+            function: None,
+            tool_ends_reasoning: false,
+            response: None,
+            message_close: None,
+            tool_body_start: false,
+        };
+        let plan = ToolGrammarPlan {
+            tools: vec![
+                StrictToolSpec {
+                    name: "bash".into(),
+                    strict_schema: Some(&bash_schema),
+                },
+                StrictToolSpec {
+                    name: "ping".into(),
+                    strict_schema: None,
+                },
+            ],
+            syntax: Some((ToolParserKind::TaggedJson, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: true,
+            require_call: false,
+            single_call: false,
+        };
+        let accepts = |plan: &ToolGrammarPlan, text: &str| {
+            let mut g = compiler
+                .compile_with_strict_tools(None, Some(&env), plan)
+                .unwrap();
+            text.bytes().all(|b| g.advance(b.into()).is_ok()) && g.advance(256).is_ok()
+        };
+
+        let valid_bash = r#"<tool>{"name":"bash","arguments":{"command":"npm run dev -- --port 5173","name":"smb-dev","ready":{"port":5173,"timeout":30}}}</tool>"#;
+        let missing_brace = r#"<tool>{"name":"bash","arguments":{"command":"npm run dev -- --port 5173","name":"smb-dev","ready":{"port":5173,"timeout":30}}</tool>"#;
+        let extra_brace = r#"<tool>{"name":"bash","arguments":{"command":"npm run dev -- --port 5173","name":"smb-dev","ready":{"port":5173,"timeout":30}}}}</tool>"#;
+        let extra_field = r#"<tool>{"name":"bash","arguments":{"command":"npm run dev","name":"smb-dev","ready":{"port":5173,"timeout":30},"extra":1}}</tool>"#;
+        let wrong_type = r#"<tool>{"name":"bash","arguments":{"command":"npm run dev","name":"smb-dev","ready":{"port":"5173","timeout":30}}}</tool>"#;
+        let non_strict_ping = r#"<tool>{"name":"ping","arguments":{"any":"value"}}</tool>"#;
+        let undeclared_other = r#"<tool>{"name":"other","arguments":{"x":1}}</tool>"#;
+
+        assert!(accepts(&plan, valid_bash));
+        assert!(accepts(&plan, &format!("Starting server.\n{valid_bash}")));
+        assert!(accepts(&plan, &format!("{valid_bash}\n{non_strict_ping}")));
+        assert!(accepts(&plan, "Plain text answer without tools."));
+        assert!(accepts(&plan, non_strict_ping));
+        assert!(accepts(&plan, undeclared_other));
+        assert!(!accepts(&plan, missing_brace));
+        assert!(!accepts(&plan, extra_brace));
+        assert!(!accepts(&plan, extra_field));
+        assert!(!accepts(&plan, wrong_type));
+        // Whitespace-padded, escaped, and whitespace-only names cannot bypass strict tools via allow_undeclared
+        assert!(!accepts(
+            &plan,
+            r#"<tool>{"name":" bash","arguments":{"bad":1}}</tool>"#
+        ));
+        assert!(!accepts(
+            &plan,
+            r#"<tool>{"name":"\u0062ash","arguments":{"bad":1}}</tool>"#
+        ));
+        assert!(!accepts(
+            &plan,
+            r#"<tool>{"name":"   ","arguments":{}}</tool>"#
+        ));
+
+        let required_single = ToolGrammarPlan {
+            require_call: true,
+            single_call: true,
+            allow_undeclared: false,
+            ..plan
+        };
+        assert!(accepts(&required_single, valid_bash));
+        assert!(!accepts(&required_single, "Plain text answer."));
+        assert!(!accepts(&required_single, undeclared_other));
+        assert!(!accepts(
+            &required_single,
+            &format!("{valid_bash}\n{valid_bash}")
+        ));
+
+        // 2. Special-token Ergo delimiters (<ctrl1>, <ctrl2>, <ctrl3>, <ctrl4>) with tool_ends_reasoning
+        let tok = super::tests::byte_tokenizer_with(&["<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>"]);
+        let delimiters = vec![
+            (258, "<ctrl1>".into()),
+            (259, "<ctrl2>".into()),
+            (260, "<ctrl3>".into()),
+            (261, "<ctrl4>".into()),
+        ];
+        let ergo_compiler = GrammarCompiler::new(&tok, 320, &[256, 257], &delimiters).unwrap();
+        let ergo_env = OutputEnvelope {
+            recipient: None,
+            reasoning_end: Some("<ctrl2>".into()),
+            tool: Some(("<ctrl3>".into(), "<ctrl4>".into())),
+            function: None,
+            tool_ends_reasoning: true,
+            response: None,
+            message_close: None,
+            tool_body_start: false,
+        };
+        let ergo_plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: "bash".into(),
+                strict_schema: Some(&bash_schema),
+            }],
+            syntax: Some((ToolParserKind::TaggedJson, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: false,
+            single_call: false,
+        };
+        let accepts_ergo = |tokens: &[u32]| {
+            let mut g = ergo_compiler
+                .compile_with_strict_tools(None, Some(&ergo_env), &ergo_plan)
+                .unwrap();
+            tokens.iter().all(|&t| g.advance(t).is_ok()) && g.advance(256).is_ok()
+        };
+        let encode = |s: &str| tok.encode(s, false).unwrap().get_ids().to_vec();
+
+        // thinking <ctrl2> <ctrl3> valid_json <ctrl4>
+        let mut seq = encode("Let me start Vite.");
+        seq.push(259); // <ctrl2>
+        seq.push(260); // <ctrl3>
+        seq.extend(encode(
+            r#"{"name":"bash","arguments":{"command":"npm run dev -- --port 5173","name":"smb-dev","ready":{"port":5173,"timeout":30}}}"#,
+        ));
+        seq.push(261); // <ctrl4>
+        assert!(accepts_ergo(&seq));
+
+        // thinking <ctrl3> valid_json <ctrl4> (direct tool_ends_reasoning)
+        let mut direct = encode("Starting directly.");
+        direct.push(260); // <ctrl3>
+        direct.extend(encode(
+            r#"{"name":"bash","arguments":{"command":"npm run dev -- --port 5173","name":"smb-dev","ready":{"port":5173,"timeout":30}}}"#,
+        ));
+        direct.push(261); // <ctrl4>
+        assert!(accepts_ergo(&direct));
+
+        // thinking <ctrl2> plain answer
+        let mut plain = encode("No tool needed.");
+        plain.push(259); // <ctrl2>
+        plain.extend(encode("All done."));
+        assert!(accepts_ergo(&plain));
+
+        // thinking <ctrl2> <ctrl3> extra-brace invalid_json <ctrl4> -> rejected!
+        let mut bad = encode("Let me start Vite.");
+        bad.push(259); // <ctrl2>
+        bad.push(260); // <ctrl3>
+        bad.extend(encode(
+            r#"{"name":"bash","arguments":{"command":"npm run dev -- --port 5173","name":"smb-dev","ready":{"port":5173,"timeout":30}}}}"#,
+        ));
+        bad.push(261); // <ctrl4>
+        assert!(!accepts_ergo(&bad));
+
+        // Ordinary byte tokens spelling `<ctrl3>...` in reasoning or pre-tool text must be rejected
+        // even though `<ctrl3>` is registered as a special/delimiter token.
+        let mut byte_spelled_in_reasoning: Vec<u32> =
+            r#"<ctrl3>{"name":"bash","arguments":{"bad":1}}<ctrl4>"#
+                .bytes()
+                .map(u32::from)
+                .collect();
+        byte_spelled_in_reasoning.push(259); // <ctrl2>
+        byte_spelled_in_reasoning.extend(encode("All done."));
+        assert!(!accepts_ergo(&byte_spelled_in_reasoning));
+
+        let mut byte_spelled_pre_tool = encode("Done thinking.");
+        byte_spelled_pre_tool.push(259); // <ctrl2>
+        byte_spelled_pre_tool.extend(
+            r#"<ctrl3>{"name":"bash","arguments":{"bad":1}}<ctrl4>"#
+                .bytes()
+                .map(u32::from),
+        );
+        byte_spelled_pre_tool.push(260); // <ctrl3>
+        byte_spelled_pre_tool.extend(encode(
+            r#"{"name":"bash","arguments":{"command":"npm run dev -- --port 5173","name":"smb-dev","ready":{"port":5173,"timeout":30}}}"#,
+        ));
+        byte_spelled_pre_tool.push(261); // <ctrl4>
+        assert!(!accepts_ergo(&byte_spelled_pre_tool));
     }
 }
