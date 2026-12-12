@@ -531,7 +531,24 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   `drop_thinking`, continuation, `add_generation_prompt=false`). Chat assistant
   messages accept prior reasoning via `reasoning_content`, `thinking`, or
   `reasoning` (in precedence order) and nested `reasoning.effort` when top-level
-  `reasoning_effort` is absent/null.
+  `reasoning_effort` is absent/null. Chat deliberately tightens validation on
+  `thinking` (`bool` or `{"type": "disabled"|"enabled"|"adaptive"}`, rejecting
+  Anthropic `budget_tokens` and malformed shapes with HTTP 400) and
+  `reasoning.enabled` (`bool`), rejecting conflicting values with HTTP 400. When
+  no explicit non-null `reasoning_effort` (top-level named/numeric, nested
+  `reasoning.effort`, or `chat_template_kwargs.reasoning_effort`) or
+  `enable_thinking` override is set, Chat normalizes both falsey forms
+  (`thinking: false`, `thinking: {"type": "disabled"}`, `reasoning: {"enabled":
+  false}`) to `enable_thinking: false` and truthy forms (`thinking: true`,
+  `thinking: {"type": "enabled"|"adaptive"}`, `reasoning: {"enabled": true}`) to
+  `enable_thinking: true`. Explicit `reasoning_effort` (including nested
+  `reasoning.effort`) and explicit `enable_thinking` always take precedence over
+  `thinking` and `reasoning.enabled`. **Template scope limitation:** because
+  there is no universal chat-template variable for thinking control, normalized
+  `enable_thinking` is effective only on templates or frontends that read
+  `enable_thinking` (e.g. Qwen, Nemotron, Gemma, MiMo, DeepSeek/Inkling bridges)
+  and is a no-op on templates that use a different or no thinking knob (e.g.
+  MiniMax M3 `thinking_mode`, Kimi K3, Step-5, Muse Spark, or stock GLM 5.3).
 - **Usage.** Counts native prompt and generated tokens including controls:
   Chat/Completions include `prompt_tokens_details.cached_tokens` (plus
   `multimodal_tokens.image`), Chat adds `completion_tokens_details.reasoning_tokens`,
