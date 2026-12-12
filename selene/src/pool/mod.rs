@@ -41,6 +41,8 @@ mod types;
 
 pub use budget::Budget;
 pub use builder::{PoolBuilder, PreparedPool};
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use conn::backed_shm_bytes;
 pub use options::{PoolOptions, pad_pool_rank, parse_pool_address};
 use options::{pool_address, pool_scope};
 pub use records::DeferredRecords;

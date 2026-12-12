@@ -24,8 +24,13 @@ fn peer_registration_budget_fails_startup() {
 
     let mut manager = Manager::new();
     manager.run();
+    let host_bytes = flare_selene::testing::unbacked_shm_host_bytes(&manager.shm_directory());
     for rejection in 0..3 {
-        let reject = rejection != 2;
+        let reject = match rejection {
+            0 => host_bytes > 1,
+            1 => true,
+            _ => false,
+        };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer_stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let zero_stream = listener.accept().unwrap().0;
