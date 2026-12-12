@@ -190,7 +190,8 @@ exclusively while awake. Before launching onto GPUs with a single-host sleeping 
 forwarding `WAKE`, the agent refreshes overlapping sleeping groups' `/metrics?format=json`
 state (failing closed to awake on scrape failure), rejects waking a group whose GPUs overlap
 another awake or waking running group, and reserves exclusivity while `/v1/wake_up` is in
-flight. Orbit's `WAKE` conflict guard covers Orbit-mediated wakes only; `--wake-on-request`
+flight. Orbit rejects concurrent `WAKE` or `SLEEP` frames targeting a group whose `/v1/wake_up`
+is already in flight. Orbit's `WAKE` conflict guard covers Orbit-mediated wakes only; `--wake-on-request`
 wakes directly inside Helios without consulting Orbit, so operators sharing a GPU across Orbit
 standbys should coordinate wakes externally (for example, through a router calling `/v1/sleep`
 and `/v1/wake_up` or `flare orbit wake`). Single-host TP grants set `single_host: true` (one
