@@ -15926,7 +15926,8 @@ fn gdsf_host_restore_hint_uses_active_inbound_rate_under_contention() {
         .stored
         .pop()
         .expect("expected checkpoint to publish for copy-out");
-    // 100 MiB checkpoint: at 10 GB/s active -> ~12 ms hint (2 ms + 10 ms); at 1 MB/s wall -> ~100 s!
+    // 100_000_000-byte checkpoint: at 10e9 B/s active -> ~12 ms hint (2 ms + 10 ms);
+    // at 1e6 B/s wall -> ~100 s.
     fake_store(&mut worker)
         .events
         .push_back(flare_selene::StoreEvent::Stored {
@@ -15946,5 +15947,29 @@ fn gdsf_host_restore_hint_uses_active_inbound_rate_under_contention() {
     assert!(
         hint_ns < 50_000_000,
         "GDSF host_restore_ns hint ({hint_ns} ns) should use active_inbound_rate (~12 ms), not contended wall rate (~100 s)"
+    );
+
+    // If active_inbound_rate is unset (0.0), estimate_restore_ns falls back directly to
+    // INITIAL_STAGED_DISK_RATE (3e9 B/s -> ~35.3 ms) rather than wall-clock inbound_rate (~100 s).
+    fake_store(&mut worker).active_inbound_rate = 0.0;
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Stored {
+            checkpoint: stored.id,
+            key: stored.key,
+            result: Ok(100_000_000),
+        });
+    worker.service_store().unwrap();
+
+    let fallback_hint_ns = worker
+        .scheduler
+        .cache()
+        .checkpoint(stored.id)
+        .unwrap()
+        .host_restore_ns()
+        .expect("stored checkpoint should retain host_restore_ns hint on active-rate fallback");
+    assert!(
+        fallback_hint_ns > 20_000_000 && fallback_hint_ns < 60_000_000,
+        "unset active_inbound_rate should fall back to INITIAL_STAGED_DISK_RATE (~35 ms), not wall inbound_rate (~100 s), got {fallback_hint_ns} ns"
     );
 }

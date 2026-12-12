@@ -9056,7 +9056,7 @@ mod tests {
         let raw_bytes = PAGE_RECORD + ROW_RECORD;
         assert_eq!(store.standalone_nvme_bytes(&cp.key, true), raw_bytes);
         let disk_rate = store.disk_inbound_rate.get().max(1.0);
-        let memory_rate = store.memory.stats().inbound_rate.max(1.0);
+        let memory_rate = store.memory.active_inbound_rate().max(1.0);
         let write_gate_seconds = raw_bytes as f64 / disk_rate + raw_bytes as f64 / memory_rate;
 
         // When skipped as unprofitable, skipped NVMe write volume still credits packed stored bytes.

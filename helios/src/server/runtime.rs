@@ -5195,8 +5195,6 @@ impl<'a> Worker<'a> {
                 && poll_stats.active_inbound_rate > 0.0
             {
                 poll_stats.active_inbound_rate
-            } else if poll_stats.inbound_rate.is_finite() && poll_stats.inbound_rate > 0.0 {
-                poll_stats.inbound_rate
             } else if poll_stats.slots_total > poll_stats.intake_slots {
                 flare_selene::INITIAL_MEMORY_RATE
             } else {

@@ -273,8 +273,10 @@ pub struct StoreStats {
     /// wait, execution-gate wait, and host poll delay; matches the service-time
     /// basis of [`HostHit::estimated_seconds`]).
     pub active_inbound_rate: f64,
-    /// Pool restore rate estimates used for source ranking by source level:
-    /// `[NeighbourGpu, HostDram, HostNvme, RemoteNvme]`. `None` for non-pooled stores.
+    /// Wall-clock end-to-end pool restore rate estimates in bytes per second by
+    /// source level: `[NeighbourGpu, HostDram, HostNvme, RemoteNvme]` (exposed
+    /// to metrics; pool-vs-local degradation ranking uses active transfer rates).
+    /// `None` for non-pooled stores.
     pub pool_inbound_rates: Option<[f64; 4]>,
     /// Spill writes skipped because standalone restore latency exceeds the profitability
     /// threshold, by destination tier `[local_nvme, pool]`.

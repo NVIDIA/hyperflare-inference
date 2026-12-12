@@ -150,7 +150,10 @@ measured) and any aliased snapshot-backing page count
 (`snapshot_backing_pages`). Once host offload confirms a checkpoint is stored
 (`StoreEvent::Stored`), fetched (`StoreEvent::Fetched`), or already present
 (`StoreOutcome::Present`), its miss cost drops to `min(prefill_ns,
-host_restore_ns)` without advancing its recency clock, so already-offloaded
+host_restore_ns)` (with `host_restore_ns` priced from
+`StoreStats::active_inbound_rate` on the active service-time basis documented
+in [prefix-cache-offload.md](prefix-cache-offload.md)) without advancing its
+recency clock, so already-offloaded
 idle sessions yield VRAM ahead of un-offloaded work; host eviction or expiry
 clears cached restore hints so VRAM eviction never relies on stale host
 residency. For a candidate checkpoint, freed VRAM size is `tail_pages +
