@@ -348,10 +348,30 @@ automatically sizing `CU_LIMIT_STACK_SIZE` from static ELF64 stack/call-graph
 analysis (`helios/src/runtime_core/stack_limit.rs`) across all serving kernels
 and any embedded `kv_codec_gpu` cubin when GPU KV compression is enabled
 (because CUDA Green Contexts share `CU_LIMIT_STACK_SIZE` with the primary
-context, failing closed to the recorded limit if any serving or codec kernel
-cannot be statically bounded or if a codec partition is requested without
-supplying the codec cubin, and applying the verified bound uniformly across
-the primary, worker, compute, and codec contexts); load modules and
+context, Helios derives `CU_LIMIT_STACK_SIZE` automatically as
+`align_up(max(32, max_verified), 32)` whenever the core records a stack limit
+and skips ELF analysis when no stack limit is recorded: cycle detection and
+`CG_ICALL` / `CG_ICALL_EDGE` indirect-call attribution are scoped per symbol
+(so unreachable cyclic or indirect-calling siblings in unpruned cubins never
+poison bounded registered kernels, and `SHT_CUDA_PROTOTYPE` / `CG_PROTO`
+sections emitted by `nvlink` are accepted whenever `.nv.callgraph` includes the
+`CG_ICALL` subsection attributing indirect callers); lowering below the
+recorded limit reclaims per-thread local-memory reservation, while verified
+requirements above the recorded limit automatically raise `CU_LIMIT_STACK_SIZE`
+subject to both a `1 MiB` per-thread ceiling and a device-scaled aggregate
+resident-thread budget (`min(available_vram / 8, 2 GiB)` across
+`CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT × CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR`);
+any unbounded registered or codec kernel, unattributable module metadata
+(malformed ELF, unrecognized non-empty callgraph subsection, or prototype
+metadata without `CG_ICALL`), missing codec cubin when a codec partition is
+reserved, budget/ceiling excess, or `cuCtxSetLimit` driver failure fails closed
+with a diagnostic naming the rank and offending kernel, target bytes, or module
+reason; `CU_LIMIT_STACK_SIZE` is applied uniformly across the primary, worker,
+compute, and codec contexts on initial loads and via
+`apply_stack_limit_to_contexts` on progressive batch-catalog passes, where the
+sibling Green-Context loop is defensive future-proofing because every current
+production progressive pass runs with `primary_context == false` and
+`green_partition == None`); load modules and
 resolve functions (verifying parameter sizes); set function attributes; build
 graph nodes, attributes, and edges; instantiate and upload graphs; and rebase
 and validate the execution manifest.

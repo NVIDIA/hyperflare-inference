@@ -4933,7 +4933,15 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
         }
         let err = unsafe {
             oversized_owner
-                .prepare_kernels(&files, &oversized, &phase_err, None, true)
+                .prepare_kernels_with_codec(
+                    &files,
+                    &oversized,
+                    &phase_err,
+                    None,
+                    true,
+                    Some(&codec_cubin),
+                    None,
+                )
                 .expect_err("min_compute_sms == total_sms must fail 2-way codec split")
         }
         .to_string();
@@ -4952,8 +4960,25 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
             owner.reserve(&core).unwrap();
             owner.allocate(&core, &phase).unwrap();
             owner.load_payload(&files, &core, &phase, 1).unwrap();
-            owner
+            // Requesting a codec Green Context partition without supplying its cubin fails closed.
+            let missing_codec_err = owner
                 .prepare_kernels(&files, &core, &phase, None, true)
+                .expect_err("codec partition without codec cubin must fail closed")
+                .to_string();
+            assert!(
+                missing_codec_err.contains("codec cubin"),
+                "unexpected missing codec cubin rejection: {missing_codec_err}"
+            );
+            owner
+                .prepare_kernels_with_codec(
+                    &files,
+                    &core,
+                    &phase,
+                    None,
+                    true,
+                    Some(&codec_cubin),
+                    None,
+                )
                 .unwrap();
             owner.prepare_graphs(&files, &core, &phase).unwrap();
         }
@@ -4969,15 +4994,20 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
         assert_eq!(owner.execution_context(), partition.compute_context);
         assert_ne!(owner.offload_context(), owner.execution_context());
         assert_ne!(owner.offload_context(), owner.context);
-        // Codec partition requested without passing codec_cubin fails closed to the recorded limit.
-        assert!(owner.applied_stack_limit.is_none());
+        // Bounded serving + codec cubins automatically lower CU_LIMIT_STACK_SIZE uniformly.
+        let applied = owner
+            .applied_stack_limit
+            .as_ref()
+            .expect("2-way partition with bounded compute/codec cubins must lower stack");
+        assert_eq!(applied.recorded, 4096);
+        assert_eq!(applied.target, 32);
         assert_eq!(
             unsafe { query_context_limit(&driver, partition.compute_context, 0) },
-            4096
+            32
         );
         assert_eq!(
             unsafe { query_context_limit(&driver, partition.codec_context, 0) },
-            4096
+            32
         );
 
         let row_bytes = 16 * 65_536 + 65_536;
@@ -5636,5 +5666,144 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
         assert_eq!(slot1, 16, "fixed cooperative kernel must retain exact captured grid");
         assert!(worker.close().drained);
         drop(mixed_owner);
+    }
+
+    #[test]
+    #[ignore = "requires an assigned CUDA_VISIBLE_DEVICES GPU and nvcc"]
+    fn cuda_automatic_stack_limit_raises_above_recorded_within_vram_budget() {
+        use super::super::{
+            NativeResources,
+            format::{Context, Core, Function, Module},
+        };
+        use std::collections::HashMap;
+
+        let driver = Driver::load().unwrap();
+        let (major, minor) = unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            let attr = |code: i32| {
+                let mut val = 0;
+                driver
+                    .check(
+                        "cuDeviceGetAttribute",
+                        (driver.device_attribute)(&mut val, code, device),
+                    )
+                    .unwrap();
+                val
+            };
+            (attr(75), attr(76))
+        };
+        let nvcc = [
+            "/usr/local/cuda-13.2/bin/nvcc",
+            "/usr/local/cuda/bin/nvcc",
+            "/opt/cuda/bin/nvcc",
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .unwrap_or("nvcc");
+        let arch = if (major, minor) == (10, 3) {
+            format!("-arch=sm_{major}{minor}a")
+        } else {
+            format!("-arch=sm_{major}{minor}")
+        };
+        let unique = format!(
+            "flare-stack-raise-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let cu_path = std::env::temp_dir().join(format!("{unique}.cu"));
+        let cubin_path = std::env::temp_dir().join(format!("{unique}.cubin"));
+        std::fs::write(
+            &cu_path,
+            r#"
+extern "C" __global__ void stack_256(int* out, int i) {
+    volatile int buf[64];
+    buf[i & 63] = i;
+    *out = buf[(i + 1) & 63];
+}
+"#,
+        )
+        .unwrap();
+        let compiled = std::process::Command::new(nvcc)
+            .args([
+                "-cubin",
+                "-O3",
+                &arch,
+                cu_path.to_str().unwrap(),
+                "-o",
+                cubin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to execute nvcc");
+        assert!(
+            compiled.status.success(),
+            "nvcc failed ({}): {}",
+            compiled.status,
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let cubin_bytes = std::fs::read(&cubin_path).unwrap();
+        let _ = std::fs::remove_file(&cu_path);
+        let _ = std::fs::remove_file(&cubin_path);
+
+        let mut blobs = HashMap::new();
+        blobs.insert("raise.cubin".to_string(), cubin_bytes);
+        let files = TestFiles(blobs);
+        let core = Core {
+            resources: HashMap::new(),
+            architecture: [major, minor],
+            strided_initializers: vec![],
+            allocations: vec![],
+            modules: vec![Module {
+                name: "raise_mod".into(),
+                file: "raise.cubin".into(),
+                globals: vec![],
+            }],
+            functions: vec![Function {
+                id: 0,
+                module: "raise_mod".into(),
+                symbol: "stack_256".into(),
+                parameter_sizes: vec![8, 4],
+                attributes: vec![],
+            }],
+            events: vec![],
+            graphs: vec![],
+            context: Context {
+                flags: 0x08,
+                cache: 0,
+                limits: vec![[0, 64]],
+            },
+            reservations: vec![],
+            execution: None,
+            external_extents: vec![],
+        };
+
+        let phase = crate::startup::StartupProgress::silent().phase("Raise stack test", None);
+        let mut owner =
+            unsafe { NativeResources::initialize_with_options(&core, 0, false).unwrap() };
+        unsafe {
+            owner.reserve(&core).unwrap();
+            owner.allocate(&core, &phase).unwrap();
+            owner.load_payload(&files, &core, &phase, 1).unwrap();
+            owner
+                .prepare_kernels_with_codec(&files, &core, &phase, None, false, None, None)
+                .unwrap();
+        }
+        let applied = owner
+            .applied_stack_limit
+            .as_ref()
+            .expect("verified stack >= 256 B should automatically raise recorded 64 B limit");
+        assert_eq!(applied.recorded, 64);
+        assert!(
+            applied.target >= 256 && applied.target % 32 == 0,
+            "unexpected raised target: {applied:?}"
+        );
+        assert_eq!(
+            unsafe { query_context_limit(&driver, owner.context, 0) },
+            applied.target
+        );
+        drop(owner);
     }
 }
