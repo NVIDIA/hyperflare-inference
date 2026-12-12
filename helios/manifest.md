@@ -371,9 +371,12 @@ already-armed checkpoint capture, completion-input, probe, or stale-cost barrier
 is active (multi-process `TensorParallelExecutor` conservatively drains the
 window before replay). `scored_prefill`, `mixed`, `resume`, `vision`,
 `diffusion_encode`, `diffusion_decode`, any graph with non-empty
-`output_bindings`, and state operations drain the window before replay. Among stop constraints, only device
-grammar enforcement requires an empty window; host string and token-sequence
-stops do not force single-frame serialization. Scheduler dependencies also serialize host-fed
+`output_bindings`, and state operations drain the window before replay. Among
+stop constraints, active device grammar enforcement limits each constrained
+request to at most one in-flight frame (`pending <= 1`) without forcing a
+batch-wide empty-queue barrier on unconstrained peers; host string and
+token-sequence stops do not force single-frame serialization. Scheduler
+dependencies also serialize host-fed
 pending tokens, committed cursors, history inputs, unknown or stale costs,
 probes, and phase transitions.
 

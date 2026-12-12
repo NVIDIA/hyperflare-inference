@@ -809,6 +809,9 @@ impl RequestScheduler {
             now_ns: 0,
             policy: PolicyConfig::default(),
             candidates: policy::scratch(),
+            drain_plan_none_until_ns: std::cell::Cell::new(None),
+            #[cfg(test)]
+            drain_plan_evaluations: std::cell::Cell::new(0),
             checkpoint_selections: Default::default(),
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
@@ -880,6 +883,7 @@ impl RequestScheduler {
     }
 
     pub fn admit_diffusion(&mut self, spec: DiffusionRequestSpec) -> Result<RequestHandle> {
+        self.invalidate_drain_plan_cache();
         let has_vision = !spec.vision_patches.is_empty();
         let (encode_graph_index, encode_cost_key, denoise_profile, decode_graph_index, decode_cost_key) = {
             let diff = self.diffusion_state()?;
@@ -1068,6 +1072,7 @@ impl RequestScheduler {
     /// partial image) produced by `fence`, crediting delivery service price and
     /// resetting inter-step waiting age.
     pub fn published_diffusion_output(&mut self, handle: RequestHandle, fence: Fence) -> Result<()> {
+        self.invalidate_drain_plan_cache();
         let _ = self.diffusion_state()?;
         let adaptation_ms = self.service_adaptation_ms();
         if fence != self.completed {
@@ -1424,6 +1429,7 @@ impl RequestScheduler {
     }
 
     pub fn commit_diffusion(&mut self, plan: &DiffusionPlan, fence: Fence) -> Result<()> {
+        self.invalidate_drain_plan_cache();
         if !Arc::ptr_eq(&plan.owner, &self.plan_owner) {
             return Err("diffusion execution plan belongs to another scheduler".into());
         }
@@ -1947,10 +1953,12 @@ impl RequestScheduler {
             self.refill_reservations()?;
         }
 
+        self.invalidate_drain_plan_cache();
         Ok(events)
     }
 
     pub fn cancel_diffusion(&mut self, handle: RequestHandle) -> bool {
+        self.invalidate_drain_plan_cache();
         let rgb_owner_matches = self
             .diffusion
             .as_ref()

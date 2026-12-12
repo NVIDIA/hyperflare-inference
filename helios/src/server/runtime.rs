@@ -6463,6 +6463,9 @@ fn validate_sampling_admissions(
     Ok(())
 }
 
+/// Records a committed submission. A grammar-constrained lane reports both total outstanding
+/// executor frames and how many submitted frames now reference that constrained request
+/// (`request.pending()`, which the scheduler bounds to one).
 fn observe_submission(
     metrics: &super::metrics::Metrics,
     scheduler: &RequestScheduler,
@@ -6470,17 +6473,19 @@ fn observe_submission(
     outstanding: usize,
 ) -> Result<()> {
     metrics.launched(step.kind);
-    let (mut constrained, mut unconstrained) = (false, false);
+    let (mut constrained_inflight, mut unconstrained) = (None, false);
     for lane in &step.lanes {
-        if scheduler.request(lane.request)?.grammar_constrained {
-            constrained = true;
+        let request = scheduler.request(lane.request)?;
+        if request.grammar_constrained {
+            constrained_inflight = constrained_inflight.max(Some(request.pending()));
         } else {
             unconstrained = true;
         }
     }
-    if constrained {
+    if let Some(request_inflight) = constrained_inflight {
         metrics.constrained_submission(
             outstanding,
+            request_inflight,
             matches!(step.kind, GraphKind::Decode | GraphKind::Speculative) && unconstrained,
         );
     }
@@ -6587,8 +6592,8 @@ mod tests {
             scheduler: &mut RequestScheduler,
             metrics: &super::super::metrics::Metrics,
             sequence: u64,
-            outstanding: usize,
             kind: GraphKind,
+            outstanding: usize,
         ) -> ScheduledPlan {
             let step = scheduler.phase_plan(kind, None);
             let fence = Fence(sequence * 2);
@@ -6683,38 +6688,37 @@ mod tests {
         };
         let constrained = scheduler.admit(spec(7, true)).unwrap();
         assert_eq!(
-            submit(&mut scheduler, &metrics, 1, 1, GraphKind::Init).kind,
+            submit(&mut scheduler, &metrics, 1, GraphKind::Init, 1).kind,
             GraphKind::Init
         );
         assert_eq!(
-            submit(&mut scheduler, &metrics, 2, 1, GraphKind::Prefill).kind,
+            submit(&mut scheduler, &metrics, 2, GraphKind::Prefill, 1).kind,
             GraphKind::Prefill
         );
-        let only_constrained = submit(&mut scheduler, &metrics, 3, 1, GraphKind::Decode);
+        let only_constrained = submit(&mut scheduler, &metrics, 3, GraphKind::Decode, 1);
         assert_eq!(only_constrained.kind, GraphKind::Decode);
         assert_eq!(only_constrained.lanes.len(), 1);
-        assert!(
-            metrics
-                .render()
-                .contains("flare_mixed_grammar_decode_steps_total 0\n")
-        );
+        let solo_text = metrics.render();
+        assert!(solo_text.contains("flare_mixed_grammar_decode_steps_total 0\n"));
+        assert!(solo_text.contains("flare_constrained_max_inflight 1\n"));
+        assert!(solo_text.contains("flare_constrained_request_max_inflight 1\n"));
 
         for token in [8, 9] {
             scheduler.admit(spec(token, false)).unwrap();
         }
         assert_eq!(
-            submit(&mut scheduler, &metrics, 4, 1, GraphKind::Init).kind,
+            submit(&mut scheduler, &metrics, 4, GraphKind::Init, 1).kind,
             GraphKind::Init
         );
         assert_eq!(
-            submit(&mut scheduler, &metrics, 5, 1, GraphKind::Prefill).kind,
+            submit(&mut scheduler, &metrics, 5, GraphKind::Prefill, 1).kind,
             GraphKind::Prefill
         );
         assert_eq!(
-            submit(&mut scheduler, &metrics, 6, 1, GraphKind::Prefill).kind,
+            submit(&mut scheduler, &metrics, 6, GraphKind::Prefill, 1).kind,
             GraphKind::Prefill
         );
-        let mixed = submit(&mut scheduler, &metrics, 7, 1, GraphKind::Decode);
+        let mixed = submit(&mut scheduler, &metrics, 7, GraphKind::Decode, 2);
         assert_eq!(mixed.kind, GraphKind::Decode);
         assert_eq!(mixed.lanes.len(), 3);
         assert!(
@@ -6723,13 +6727,14 @@ mod tests {
                 .contains("flare_mixed_grammar_decode_steps_total 1\n")
         );
         scheduler.cancel(constrained).unwrap();
-        let unconstrained = submit(&mut scheduler, &metrics, 8, 2, GraphKind::Decode);
+        let unconstrained = submit(&mut scheduler, &metrics, 8, GraphKind::Decode, 2);
         assert_eq!(unconstrained.kind, GraphKind::Decode);
         assert_eq!(unconstrained.lanes.len(), 2);
         assert!(!unconstrained.requires_feedback);
         let text = metrics.render();
         assert!(text.contains("flare_mixed_grammar_decode_steps_total 1\n"));
-        assert!(text.contains("flare_constrained_max_inflight 1\n"));
+        assert!(text.contains("flare_constrained_max_inflight 2\n"));
+        assert!(text.contains("flare_constrained_request_max_inflight 1\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"decode\"} 3\n"));
     }
 

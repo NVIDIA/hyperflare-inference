@@ -442,15 +442,15 @@ def main():
                 ("Lifecycle", "!.phase[slot] = IF waiting THEN Retiring ELSE Free",
                  "!.phase[slot] = Free", "QueuedReferencesRetainOwnership"),
                 ("Lifecycle",
-                 "       /\\ (\\E s \\in selected : before.grammar[s] = 1) => barrier = 1\n",
-                 "", "GrammarRequiresFeedbackBarrier"),
+                 "       /\\ \\A s \\in selected : before.grammar[s] = 1 => ~Queued(before, s)\n",
+                 "", "ConstrainedFrameIsExclusive"),
                 ("Lifecycle",
                  "ToggleGrammar(before, after, slot) ==\n"
                  "    /\\ before.phase[slot] = Live\n"
-                 "    /\\ ~\\E i \\in 1..Len(before.queue) : slot \\in before.queue[i].members",
+                 "    /\\ ~Queued(before, slot)",
                  "ToggleGrammar(before, after, slot) ==\n"
                  "    /\\ before.phase[slot] = Live",
-                 "GrammarRequiresFeedbackBarrier"),
+                 "ConstrainedFrameIsExclusive"),
                 ("Lifecycle",
                  "       /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
                  "          \\/ (prefill = 1 /\\ \\A i \\in 1..Len(before.queue) :\n"
@@ -718,6 +718,10 @@ def main():
                  ".is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)",
                  ".is_some_and(|_step| !sub.blocks_following)",
                  "prefill tail must require empty queue behind in-flight Decode"),
+                ("grammar-constrained request queued behind its own work",
+                 "        request.grammar_constrained && request.pending > 0",
+                 "        false",
+                 "grammar-constrained request was offered behind its own pending work"),
             ])
             check_mutations(cargo, ROOT / "helios/src/scheduler/policy.rs", TEST, [
                 ("paused_for_park scheduling bypass",

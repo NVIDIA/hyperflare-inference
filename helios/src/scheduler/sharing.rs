@@ -44,6 +44,9 @@ impl RequestScheduler {
     }
 
     pub(super) fn record_evictions(&mut self, report: &EvictionReport) {
+        if !report.retired.is_empty() {
+            self.invalidate_drain_plan_cache();
+        }
         let mut retired_heir = HashMap::new();
         let mut offered = Vec::with_capacity(report.retired.len());
         for retired in &report.retired {
