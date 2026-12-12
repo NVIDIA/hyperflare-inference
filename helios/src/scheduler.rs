@@ -28,6 +28,7 @@ pub use policy::{PolicyConfig, RequestAccounting};
 type PlanOrigin = refresh::PlanOrigin<cost::Key>;
 pub use sharing::{EvictedCheckpoint, NextAdmission};
 pub mod speculation;
+pub use speculation::ForcedSpanMetrics;
 mod rounds;
 #[cfg(test)]
 mod valuation;
@@ -268,6 +269,8 @@ pub struct LiveRequest {
     window_restore: bool,
     epoch: u64,
     acceptance: speculation::AcceptanceProfile,
+    forced_span: speculation::ForcedSpanTracker,
+    pending_forced_span_round: Option<(Fence, usize)>,
     accounting: RequestAccounting,
     pub handle: RequestHandle,
     pub state_slot: StateSlotId,
@@ -367,6 +370,10 @@ impl LiveRequest {
 
     pub fn acceptance(&self) -> &speculation::AcceptanceProfile {
         &self.acceptance
+    }
+
+    pub fn forced_span_width(&self) -> usize {
+        self.forced_span.armed_width()
     }
 
     pub fn prefix(&self) -> Option<CheckpointId> {
@@ -656,6 +663,7 @@ struct TextSubmission {
     origin: PlanOrigin,
     timing: SubmittedTiming,
     cold_seed_prefill: bool,
+    forced_span_lanes: [bool; REQUEST_LANES],
 }
 
 enum SubmissionPayload {
@@ -838,6 +846,7 @@ pub struct RequestScheduler {
     candidates: std::cell::RefCell<Vec<policy::Candidate>>,
     checkpoint_selections: std::cell::RefCell<Option<checkpoints::SelectionCache>>,
     stats: SchedulerStats,
+    forced_span_metrics: speculation::ForcedSpanMetrics,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
     speculative_catalog: Vec<(usize, Vec<usize>)>,
@@ -946,6 +955,7 @@ impl RequestScheduler {
             candidates: policy::scratch(),
             checkpoint_selections: Default::default(),
             stats: SchedulerStats::default(),
+            forced_span_metrics: speculation::ForcedSpanMetrics::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
             speculative_catalog: Default::default(),
@@ -1563,6 +1573,10 @@ impl RequestScheduler {
     pub fn cache(&self) -> &PrefixCheckpointCache {
         &self.cache
     }
+    pub fn forced_span_metrics(&self) -> speculation::ForcedSpanMetrics {
+        self.forced_span_metrics
+    }
+
     pub fn stats(&self) -> SchedulerStats {
         let cache = self.cache.stats();
         let free_device_pages = self.free_device_page_count();
@@ -2693,6 +2707,8 @@ impl RequestScheduler {
                 speculation::AcceptanceProfile::seeded(
                     self.capabilities.completion_token_capacity, &self.forecasts.population)
             },
+            forced_span: speculation::ForcedSpanTracker::new(),
+            pending_forced_span_round: None,
             accounting: self.accounting(),
             handle,
             state_slot: StateSlotId((1 + slot * execution_rows) as u32),
@@ -3547,7 +3563,11 @@ impl RequestScheduler {
         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
-        let proposal = if request.grammar_constrained { 1 } else { width };
+        let proposal = request.forced_span.effective_width(
+            width,
+            request.grammar_constrained,
+            request.generated_tokens,
+        );
         width.min(context).min(output).min(proposal)
     }
 
@@ -3596,9 +3616,30 @@ impl RequestScheduler {
         if !self.submission_window_available(plan.estimated_duration_ns) {
             return Err("in-flight execution requires completion feedback".into());
         }
-        for (lane, epoch) in step.lanes.iter().zip(&plan.epochs) {
-            if self.request(lane.request)?.epoch != *epoch {
+        let mut forced_span_lanes = [false; REQUEST_LANES];
+        for (row, (lane, epoch)) in step.lanes.iter().zip(&plan.epochs).enumerate() {
+            let request = self.request(lane.request)?;
+            if request.epoch != *epoch {
                 return Err("execution plan has stale request state".into());
+            }
+            if step.lane_kind(row) == GraphKind::Speculative {
+                // Mixed steps carry `draft_tokens == 0` while encoding speculative decode width
+                // directly in `token_capacity`; apply `draft_tokens + 1` only to `Speculative`.
+                let max_width = if step.kind == GraphKind::Speculative {
+                    step.token_capacity.min(step.draft_tokens + 1)
+                } else {
+                    step.token_capacity
+                };
+                let ceiling = self.speculative_tokens(request, max_width);
+                if lane.tokens > ceiling {
+                    return Err("speculative lane exceeds current request width ceiling".into());
+                }
+                if lane.tokens > 1
+                    && request.grammar_constrained
+                    && request.forced_span.armed_width() > 1
+                {
+                    forced_span_lanes[row] = true;
+                }
             }
         }
         if step.lanes.len() > step.batch_capacity {
@@ -3678,6 +3719,12 @@ impl RequestScheduler {
                 self.cache.mark_used(prefix, fence)?;
             }
         }
+        for &is_forced in &forced_span_lanes[..step.lanes.len()] {
+            if is_forced {
+                self.forced_span_metrics.rounds_scheduled =
+                    self.forced_span_metrics.rounds_scheduled.saturating_add(1);
+            }
+        }
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
         self.costs.record_attempt(key);
@@ -3698,6 +3745,7 @@ impl RequestScheduler {
                     origin,
                     timing: submitted_timing,
                     cold_seed_prefill,
+                    forced_span_lanes,
                 }),
                 expected_finish_ns,
                 estimated_duration_ns: plan.estimated_duration_ns,
@@ -3946,6 +3994,7 @@ impl RequestScheduler {
         {
             self.costs.arm_cold_seed_backoff(submission.step.kind);
         }
+        let forced_span_lanes = submission.forced_span_lanes;
         let step = submission.step;
         let now_ns = self.now_ns;
         // One population update per round: this path for host estimates, `observe_packed_forecasts` for GPU confidence.
@@ -3953,6 +4002,7 @@ impl RequestScheduler {
         let host_population = !gpu_confidence;
         let collect_calibration = confidence.is_some() && gpu_confidence;
         let mut population = Vec::new();
+        let mut total_forced_span_offered = 0u64;
         let mut calibration = Vec::new();
         let mut useful_tokens = [0u64; REQUEST_LANES];
         let mut generated = Vec::new();
@@ -4031,43 +4081,54 @@ impl RequestScheduler {
                     }
                     Err(_) => continue,
                 };
+            let was_forced_span = forced_span_lanes[row];
             let request = self.request_mut(lane.request).unwrap();
             request.pending -= 1;
-            if matches!(kind, GraphKind::Speculative)
-                && record.status != 3
-            {
-                let vector = record.vector.as_ref().unwrap();
-                let offered = vector.offered_drafts as usize;
-                let survival = survival.map(|rows| rows[lane.request.slot as usize].as_slice());
-                request.acceptance.observe(
-                    record.generated_tokens as u32,
-                    offered,
-                    vector.accepted_drafts as usize,
-                    vector.emitted_count > vector.accepted_drafts,
-                    survival,
-                );
-                // The population and GPU confidence calibration learn from the exact
-                // offered, determined prefix outcomes that update the request's profile.
-                if host_population || collect_calibration {
-                    let mut row_population = Vec::new();
-                    for (depth, realized) in speculation::observed_prefixes(
-                        offered,
-                        vector.accepted_drafts as usize,
-                        vector.emitted_count > vector.accepted_drafts,
-                        survival,
-                    ) {
-                        if host_population {
-                            row_population.push((depth, realized));
+            if matches!(kind, GraphKind::Speculative) {
+                // Speculative completion consumes any armed forced-span width without counting
+                // it as an external disarm; non-speculative steps leave armed width intact.
+                request.forced_span.disarm();
+                if record.status != 3 {
+                    let vector = record.vector.as_ref().unwrap();
+                    let offered = vector.offered_drafts as usize;
+                    if was_forced_span {
+                        total_forced_span_offered = total_forced_span_offered.saturating_add(offered as u64);
+                        request.pending_forced_span_round = Some((fence, offered));
+                    } else {
+                        let survival =
+                            survival.map(|rows| rows[lane.request.slot as usize].as_slice());
+                        request.acceptance.observe(
+                            record.generated_tokens as u32,
+                            offered,
+                            vector.accepted_drafts as usize,
+                            vector.emitted_count > vector.accepted_drafts,
+                            survival,
+                        );
+                        // The population and GPU confidence calibration learn from the exact
+                        // offered, determined prefix outcomes that update the request's profile.
+                        if host_population || collect_calibration {
+                            let mut row_population = Vec::new();
+                            for (depth, realized) in speculation::observed_prefixes(
+                                offered,
+                                vector.accepted_drafts as usize,
+                                vector.emitted_count > vector.accepted_drafts,
+                                survival,
+                            ) {
+                                if host_population {
+                                    row_population.push((depth, realized));
+                                }
+                                if collect_calibration {
+                                    calibration.push((row, depth, realized));
+                                }
+                            }
+                            if !row_population.is_empty() {
+                                population.push(row_population);
+                            }
                         }
-                        if collect_calibration {
-                            calibration.push((row, depth, realized));
-                        }
-                    }
-                    if !row_population.is_empty() {
-                        population.push(row_population);
                     }
                 }
             }
+
             if record.status == 3 {
                 request.error_code = Some(record.error_code);
             }
@@ -4153,11 +4214,17 @@ impl RequestScheduler {
                 request.scheduled_consumed = request.consumed_tokens;
             }
         }
+        if total_forced_span_offered > 0 {
+            self.forced_span_metrics.tokens_offered = self
+                .forced_span_metrics
+                .tokens_offered
+                .saturating_add(total_forced_span_offered);
+        }
         for row_population in population {
             self.forecasts.observe_population_row(&row_population);
         }
         if let Some(confidence) = confidence {
-            self.observe_packed_forecasts(&step, records, confidence, &calibration);
+            self.observe_packed_forecasts_filtered(&step, records, confidence, &calibration, &forced_span_lanes);
         }
         for lane in &step.lanes {
             let pending = self.pending_token_ceiling(lane.request) as u64;
@@ -4398,7 +4465,118 @@ impl RequestScheduler {
                 "grammar constraint mode requires a live request with no pending GPU work".into(),
             );
         }
-        self.request_mut(handle)?.grammar_constrained = constrained;
+        let disarmed = {
+            let request = self.request_mut(handle)?;
+            let changed = request.grammar_constrained != constrained
+                || request.forced_span.armed_width() > 1;
+            request.grammar_constrained = constrained;
+            request.pending_forced_span_round = None;
+            let disarmed = request.forced_span.disarm();
+            if changed {
+                request.epoch = request.epoch.wrapping_add(1);
+            }
+            disarmed
+        };
+        if disarmed {
+            self.forced_span_metrics.disarms = self.forced_span_metrics.disarms.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Arms a one-shot deterministic forced-span speculative verify width for a
+    /// grammar-constrained request with no pending GPU work. Passing `0` or `1` disarms.
+    ///
+    /// Runtime callers MUST pair armed forced-span rounds with unmasked device execution
+    /// (`AdmissionGrammar::Disabled`, avoiding sticky position-0 mask reuse across positions)
+    /// and exact-prefix rollback (`finish_for_park` / park-and-readmit) whenever grammar
+    /// verification reports divergence.
+    pub(crate) fn set_grammar_forced_span(
+        &mut self,
+        handle: RequestHandle,
+        exact_verify_width: usize,
+    ) -> Result<()> {
+        let request = self.request(handle)?;
+        if request.pending != 0
+            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())
+        {
+            return Err(
+                "grammar forced-span mode requires a live request with no pending GPU work".into(),
+            );
+        }
+        if !request.grammar_constrained && exact_verify_width > 1 {
+            return Err(
+                "grammar forced-span mode requires a grammar-constrained request".into(),
+            );
+        }
+        let prev_width = request.forced_span.armed_width();
+        let was_armed = prev_width > 1;
+        let request = self.request_mut(handle)?;
+        request.pending_forced_span_round = None;
+        let armed = request.forced_span.arm(exact_verify_width);
+        if request.forced_span.armed_width() != prev_width {
+            request.epoch = request.epoch.wrapping_add(1);
+        }
+        if armed {
+            self.forced_span_metrics.proposals_armed =
+                self.forced_span_metrics.proposals_armed.saturating_add(1);
+        } else if was_armed {
+            self.forced_span_metrics.disarms = self.forced_span_metrics.disarms.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Clears any armed forced-span speculative width for a live request, invalidating any
+    /// pre-planned speculative step built with the previous width.
+    pub(crate) fn clear_grammar_forced_span(&mut self, handle: RequestHandle) -> Result<()> {
+        let disarmed = {
+            let request = self.request_mut(handle)?;
+            request.pending_forced_span_round = None;
+            let disarmed = request.forced_span.disarm();
+            if disarmed {
+                request.epoch = request.epoch.wrapping_add(1);
+            }
+            disarmed
+        };
+        if disarmed {
+            self.forced_span_metrics.disarms = self.forced_span_metrics.disarms.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Records the realized grammar verification outcome for a completed forced-span round
+    /// identified by `fence`. Consumes the pending round exactly once and rejects stale,
+    /// duplicate, or unsubmitted round observations.
+    pub(crate) fn observe_grammar_forced_span(
+        &mut self,
+        handle: RequestHandle,
+        fence: Fence,
+        accepted: usize,
+        diverged: bool,
+    ) -> Result<()> {
+        let request = self.request(handle)?;
+        let Some((expected_fence, offered)) = request.pending_forced_span_round else {
+            return Err("no completed forced-span round is awaiting grammar observation".into());
+        };
+        if expected_fence != fence {
+            return Err("grammar observation fence does not match completed forced-span round".into());
+        }
+        let generated = request.generated_tokens;
+        let request = self.request_mut(handle)?;
+        request.pending_forced_span_round = None;
+        request
+            .forced_span
+            .observe_outcome(generated, offered, accepted, diverged);
+        self.forced_span_metrics.tokens_accepted = self
+            .forced_span_metrics
+            .tokens_accepted
+            .saturating_add(accepted.min(offered) as u64);
+        if diverged {
+            self.forced_span_metrics.divergence_rollbacks = self
+                .forced_span_metrics
+                .divergence_rollbacks
+                .saturating_add(1);
+        }
         Ok(())
     }
 
@@ -4433,7 +4611,19 @@ impl RequestScheduler {
         let phase = request.phase;
         let has_boundary = request.boundary_capture.is_some();
         let has_terminal = request.terminal_snapshot.is_some();
-        self.request_mut(handle)?.paused_for_park = false;
+        let disarmed = {
+            let request = self.request_mut(handle)?;
+            request.paused_for_park = false;
+            request.pending_forced_span_round = None;
+            let disarmed = request.forced_span.disarm();
+            if disarmed {
+                request.epoch = request.epoch.wrapping_add(1);
+            }
+            disarmed
+        };
+        if disarmed {
+            self.forced_span_metrics.disarms = self.forced_span_metrics.disarms.saturating_add(1);
+        }
         match phase {
             RequestPhase::Finishing => Ok(()),
             RequestPhase::Snapshot if has_boundary => {
@@ -4502,6 +4692,13 @@ impl RequestScheduler {
     }
 
     fn retire(&mut self, handle: RequestHandle, publish: bool) -> Result<Option<CheckpointId>> {
+        if let Ok(request) = self.request_mut(handle) {
+            request.pending_forced_span_round = None;
+            if request.forced_span.disarm() {
+                self.forced_span_metrics.disarms =
+                    self.forced_span_metrics.disarms.saturating_add(1);
+            }
+        }
         if self.snapshot_discovery == Some(handle) {
             self.snapshot_discovery = None;
         }
@@ -4641,5 +4838,7 @@ mod kv_migration_lifecycle_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 
+#[cfg(test)]
+mod forced_span_tests;
 #[cfg(test)]
 mod speculative_lifecycle_tests;

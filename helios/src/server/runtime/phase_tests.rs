@@ -24,6 +24,8 @@ mod capture_pressure_tests;
 mod response_lifecycle_tests;
 #[path = "responses_websocket_tests.rs"]
 mod responses_websocket_tests;
+#[path = "forced_span_runtime_tests.rs"]
+mod forced_span_runtime_tests;
 
 struct Fixture {
     config: ModelConfig,
@@ -270,6 +272,9 @@ impl Fixture {
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
+                forced_span_skip_until_generated: 0,
+                forced_span_divergences: 0,
+                forced_span_rollbacks: 0,
             },
             Generation {
                 events: receiver,
@@ -9425,11 +9430,19 @@ fn speculative_grammar_reasoning_with_grammar_enabled_binding_toggles_in_place()
     assert!(worker.admissions[slot].as_ref().unwrap().grammar.is_enabled());
     assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_some());
 
-    // Next speculative step runs width-1 constrained directly on the live slot.
-    for (seq, &(tok, done)) in [(2u32, false), (3u32, false), (eos, true)].iter().enumerate() {
+    // Next speculative steps stay grammar-constrained and feedback-serialized on the live slot,
+    // arming width-2 forced-span lookahead on the deterministic `"cd"` span before width-1 tail.
+    for (seq, &(tok, expected_width, done)) in [
+        (2u32, 2usize, false),
+        (3u32, 1usize, false),
+        (eos, 1usize, true),
+    ]
+    .iter()
+    .enumerate()
+    {
         let s = 5 + seq as u64;
         let next = planned(&mut worker, GraphKind::Speculative, s);
-        assert_eq!(next.lanes[0].tokens, 1);
+        assert_eq!(next.lanes[0].tokens, expected_width);
         assert!(next.requires_feedback);
         let live = worker.scheduler.request(handle).unwrap();
         let f = speculative_burst_frame(

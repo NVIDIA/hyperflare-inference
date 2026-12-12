@@ -811,6 +811,7 @@ impl RequestScheduler {
             candidates: policy::scratch(),
             checkpoint_selections: Default::default(),
             stats: SchedulerStats::default(),
+            forced_span_metrics: Default::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
             speculative_catalog: Default::default(),

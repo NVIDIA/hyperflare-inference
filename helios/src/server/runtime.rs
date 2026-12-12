@@ -362,6 +362,14 @@ struct Incoming {
     /// multi-token header/protocol violation. Consumed on the next generated token
     /// so the request immediately returns to unconstrained pipelined decoding.
     one_shot_mask: Option<Vec<i32>>,
+    /// Total generated count (carried + current admission) below which forced-span
+    /// lookahead stays disarmed so a diverged position always falls back to masked `W = 1`.
+    forced_span_skip_until_generated: u32,
+    /// Consecutive diverged forced-span rounds across readmissions for cooldown gating.
+    forced_span_divergences: u32,
+    /// Cumulative forced-span divergence rollbacks mixed into continuation seeds so
+    /// masked fallback draws remain conditionally independent even at the same position.
+    forced_span_rollbacks: u32,
 }
 
 /// Reason an [`Incoming`] request is parked until admission can make progress.
@@ -781,6 +789,12 @@ fn sampling_graphs_bind_grammar_enabled(config: &ModelConfig) -> bool {
     saw_sampling
 }
 
+struct InFlightForcedSpan {
+    fence: crate::cache::Fence,
+    sampling: crate::grammar::SamplingInvariance,
+    checkpoint: crate::grammar::GrammarCheckpoint,
+}
+
 struct Active<'a> {
     request: RequestHandle,
     incoming: Incoming,
@@ -796,6 +810,9 @@ struct Active<'a> {
     // The client decoder runs on another thread; the worker needs reasoning state at the cut.
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
     pending_grammar_park: Option<GrammarPark>,
+    in_flight_forced_span: Option<InFlightForcedSpan>,
+    /// Total generated count at which `arm_grammar_forced_spans` last evaluated this grammar state.
+    forced_span_probed_generated: Option<u32>,
 }
 
 /// Output accounting retained across admissions.
@@ -2073,6 +2090,9 @@ impl ModelRuntime {
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
+                forced_span_skip_until_generated: 0,
+                forced_span_divergences: 0,
+                forced_span_rollbacks: 0,
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -3586,6 +3606,8 @@ impl<'a> Worker<'a> {
                 held_logprobs: parked.held_logprobs,
                 reasoning: parked.reasoning,
                 pending_grammar_park: None,
+                in_flight_forced_span: None,
+                forced_span_probed_generated: None,
             });
             return Ok((true, true));
         }
@@ -3907,6 +3929,128 @@ impl<'a> Worker<'a> {
         let mut transitions: Vec<(usize, RequestHandle, GrammarPark)> = Vec::new();
         let mut checkpoint_parks: Vec<(usize, RequestHandle, GrammarPark, bool)> = Vec::new();
         let mut guard_transitions: Vec<GuardTransition> = Vec::new();
+        struct ForcedSpanVerified {
+            handle: RequestHandle,
+            accepted: usize,
+            committed: usize,
+            already_advanced: usize,
+            diverged: bool,
+            stopped_before_tail: bool,
+            tokens: Vec<u32>,
+            checkpoint: Option<crate::grammar::GrammarCheckpoint>,
+        }
+        let mut forced_span_verified: [Option<ForcedSpanVerified>; crate::execution::REQUEST_LANES] =
+            std::array::from_fn(|_| None);
+        for lane in &measured_step.lanes {
+            let slot = lane.request.slot as usize;
+            let matches_fence = self.active[slot].as_ref().is_some_and(|active| {
+                active.request == lane.request
+                    && active
+                        .in_flight_forced_span
+                        .as_ref()
+                        .is_some_and(|fs| fs.fence == completion.fence)
+            });
+            if !matches_fence {
+                continue;
+            }
+            let fs = self.active[slot]
+                .as_mut()
+                .unwrap()
+                .in_flight_forced_span
+                .take()
+                .unwrap();
+            self.active[slot]
+                .as_mut()
+                .unwrap()
+                .forced_span_probed_generated = None;
+            let record = &completion.records[slot];
+            if record.status == 3 {
+                if let (Some(grammar), Some(admission)) = (
+                    self.active[slot]
+                        .as_ref()
+                        .and_then(|a| a.incoming.prompt.grammar.as_ref()),
+                    self.admissions[slot].as_mut(),
+                ) {
+                    admission.set_grammar(crate::model::AdmissionGrammar::Masked(
+                        grammar.mask().to_vec(),
+                    ));
+                }
+                continue;
+            }
+            let slot_tokens: Vec<u32> = generated
+                .iter()
+                .filter(|t| t.request == lane.request)
+                .map(|t| t.token)
+                .collect();
+            let verify_result = self.active[slot]
+                .as_mut()
+                .unwrap()
+                .incoming
+                .prompt
+                .grammar
+                .as_mut()
+                .expect("forced-span lane requires an active request grammar")
+                .verify_autoregressive_burst(&slot_tokens, fs.sampling);
+            match verify_result {
+                Ok(outcome) => {
+                    let accepted = outcome.accepted_count();
+                    let diverged = outcome.is_diverged();
+                    let stopped_before_tail = matches!(
+                        outcome,
+                        crate::grammar::ForcedSpanOutcome::Diverged {
+                            reason: crate::grammar::DivergenceReason::StoppedBeforeTail,
+                            ..
+                        }
+                    );
+                    if let (Some(grammar), Some(admission)) = (
+                        self.active[slot]
+                            .as_ref()
+                            .and_then(|a| a.incoming.prompt.grammar.as_ref()),
+                        self.admissions[slot].as_mut(),
+                    ) {
+                        admission.set_grammar(crate::model::AdmissionGrammar::Masked(
+                            grammar.mask().to_vec(),
+                        ));
+                    }
+                    forced_span_verified[slot] = Some(ForcedSpanVerified {
+                        handle: lane.request,
+                        accepted,
+                        committed: 0,
+                        already_advanced: accepted,
+                        diverged,
+                        stopped_before_tail,
+                        tokens: slot_tokens,
+                        checkpoint: Some(fs.checkpoint),
+                    });
+                }
+                Err(error) => {
+                    if let (Some(grammar), Some(admission)) = (
+                        self.active[slot]
+                            .as_ref()
+                            .and_then(|a| a.incoming.prompt.grammar.as_ref()),
+                        self.admissions[slot].as_mut(),
+                    ) {
+                        admission.set_grammar(crate::model::AdmissionGrammar::Masked(
+                            grammar.mask().to_vec(),
+                        ));
+                    }
+                    let _ = self.scheduler.observe_grammar_forced_span(
+                        lane.request,
+                        completion.fence,
+                        0,
+                        true,
+                    );
+                    self.active[slot].as_ref().unwrap().incoming.fail(
+                        ExecutionError::Completion(Failure::caused_by(
+                            format!("grammar forced-span verification failed: {error}"),
+                            error,
+                        ))
+                        .into(),
+                    );
+                    stopped.push(lane.request);
+                }
+            }
+        }
         let speculative = !self.config.speculative_widths.is_empty();
         let can_toggle_in_place = self.can_toggle_grammar_in_place;
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
@@ -3926,6 +4070,12 @@ impl<'a> Worker<'a> {
                 .filter(|a| a.request == token.request)
             {
                 if request.pending_grammar_park.is_some() {
+                    continue;
+                }
+                if forced_span_verified[slot]
+                    .as_ref()
+                    .is_some_and(|v| v.handle == token.request && position >= v.accepted)
+                {
                     continue;
                 }
                 let was_one_shot_mask = request.incoming.one_shot_mask.take().is_some();
@@ -4193,7 +4343,11 @@ impl<'a> Worker<'a> {
                     .reasoning
                     .as_ref()
                     .is_some_and(|reasoning| reasoning.reasoning_open());
+                let already_advanced = forced_span_verified[slot]
+                    .as_ref()
+                    .is_some_and(|v| v.handle == token.request && position < v.already_advanced);
                 if !speculative_grammar
+                    && !already_advanced
                     && let Some(grammar) = &mut request.incoming.prompt.grammar
                 {
                     if let Err(error) = grammar.advance(token.token) {
@@ -4207,6 +4361,7 @@ impl<'a> Worker<'a> {
                         stopped.push(token.request);
                         continue;
                     }
+                    request.forced_span_probed_generated = None;
                     self.admissions[slot]
                         .as_mut()
                         .unwrap()
@@ -4239,6 +4394,12 @@ impl<'a> Worker<'a> {
                         continue;
                     }
                 };
+                if let Some(verified) = forced_span_verified[slot]
+                    .as_mut()
+                    .filter(|v| v.handle == token.request)
+                {
+                    verified.committed = verified.committed.saturating_add(1);
+                }
                 if request.incoming.publications.get() != before {
                     self.scheduler
                         .advance_to(super::observation::monotonic_ns())?;
@@ -4392,6 +4553,7 @@ impl<'a> Worker<'a> {
                                     if drop_reasoning {
                                         request.reasoning = None;
                                     }
+                                    request.forced_span_probed_generated = None;
                                     self.admissions[slot]
                                         .as_mut()
                                         .unwrap()
@@ -4432,6 +4594,38 @@ impl<'a> Worker<'a> {
                     && !was_open
                     && is_open
                 {
+                    if let Some(verified) = forced_span_verified[slot]
+                        .as_mut()
+                        .filter(|v| v.handle == token.request && positions[slot] < v.already_advanced)
+                        && let Some(checkpoint) = verified.checkpoint.take()
+                        && let Some(grammar) = &mut request.incoming.prompt.grammar
+                    {
+                        let mut replay_err = grammar.restore(checkpoint);
+                        if replay_err.is_ok() {
+                            for &tok in &verified.tokens[..positions[slot]] {
+                                if let Err(err) = grammar.advance(tok) {
+                                    replay_err = Err(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Err(error) = replay_err {
+                            request.incoming.fail(
+                                ExecutionError::Completion(Failure::caused_by(
+                                    format!("grammar advancement failed: {error}"),
+                                    error,
+                                ))
+                                .into(),
+                            );
+                            stopped.push(token.request);
+                            continue;
+                        }
+                        verified.already_advanced = positions[slot];
+                        self.admissions[slot]
+                            .as_mut()
+                            .unwrap()
+                            .grammar_updated(grammar.mask());
+                    }
                     let grammar_ready = request
                         .incoming
                         .prompt
@@ -4493,6 +4687,107 @@ impl<'a> Worker<'a> {
                         }
                     }
                 }
+            }
+        }
+        for slot in 0..forced_span_verified.len() {
+            let Some(verified) = forced_span_verified[slot].take() else {
+                continue;
+            };
+            let settled_accepted = verified.committed.min(verified.accepted);
+            self.scheduler.observe_grammar_forced_span(
+                verified.handle,
+                completion.fence,
+                settled_accepted.saturating_sub(1),
+                verified.diverged,
+            )?;
+            let Some(request) = self.active[slot]
+                .as_mut()
+                .filter(|a| a.request == verified.handle)
+            else {
+                continue;
+            };
+            let live = self.scheduler.request(verified.handle)?;
+            let (_, emitted, remaining, exact_len) = burst_geometry(
+                live,
+                slot,
+                settled_accepted,
+                request.incoming.prompt.max_new_tokens,
+            );
+            if verified.diverged {
+                let emitted_total = request.carried.generated_tokens.saturating_add(emitted);
+                request.incoming.forced_span_divergences =
+                    request.incoming.forced_span_divergences.saturating_add(1);
+                let cooldown_tokens = 1u32
+                    << request
+                        .incoming
+                        .forced_span_divergences
+                        .saturating_sub(1)
+                        .min(4);
+                request.incoming.forced_span_skip_until_generated =
+                    emitted_total.saturating_add(cooldown_tokens);
+            } else {
+                request.incoming.forced_span_divergences = 0;
+                request.incoming.forced_span_skip_until_generated = 0;
+            }
+            if stopped.contains(&verified.handle)
+                || transitions.iter().any(|(_, h, _)| *h == verified.handle)
+                || checkpoint_parks.iter().any(|(_, h, _, _)| *h == verified.handle)
+                || guard_transitions.iter().any(|t| t.handle == verified.handle)
+            {
+                continue;
+            }
+            let (prompt_tokens, reused) = (live.prompt_tokens, live.reused_prompt_tokens());
+            let grammar_stopped = verified.stopped_before_tail
+                || request
+                    .incoming
+                    .prompt
+                    .grammar
+                    .as_ref()
+                    .is_some_and(|g| g.is_stopped());
+            if grammar_stopped {
+                // Finish immediately when the burst dropped tail tokens after EOS or the device
+                // left the lane non-terminal (for example `ignore_eos = true`), so a stopped
+                // grammar is never scheduled again with an all-zero mask.
+                if verified.diverged || live.phase != RequestPhase::Finishing {
+                    finish_guard(
+                        request,
+                        prompt_tokens,
+                        emitted,
+                        reused,
+                        "stop",
+                        crate::output::Termination::Eos,
+                    );
+                    stopped.push(verified.handle);
+                }
+                continue;
+            }
+            if !verified.diverged {
+                continue;
+            }
+            if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
+                request.incoming.forced_span_rollbacks =
+                    request.incoming.forced_span_rollbacks.saturating_add(1);
+                transitions.push((
+                    slot,
+                    verified.handle,
+                    GrammarPark {
+                        exact_len,
+                        emitted,
+                        remaining,
+                        speculative_reasoning: false,
+                        drop_reasoning: false,
+                    },
+                ));
+            } else {
+                finish_guard(
+                    request,
+                    prompt_tokens,
+                    emitted,
+                    reused,
+                    "length",
+                    crate::output::Termination::OutputLimit,
+                );
+                stopped.push(verified.handle);
             }
         }
         self.retire(&stopped)?;
@@ -4932,7 +5227,14 @@ impl<'a> Worker<'a> {
         self.begin_pool_lookups(std::slice::from_mut(&mut incoming));
         let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
         let generated_tokens = active.carried.generated_tokens + generated;
-        incoming.prompt.sampling.seed = continuation_seed(seed, generated_tokens);
+        let base_seed = continuation_seed(seed, generated_tokens);
+        incoming.prompt.sampling.seed = if incoming.forced_span_rollbacks == 0 {
+            base_seed
+        } else {
+            // Domain-separated second SplitMix64 round over `(generated_tokens, rollbacks)`
+            // so distinct rollback episodes never alias an earlier continuation stream.
+            continuation_seed(base_seed ^ 0xD1B5_4A32_D192_ED03, incoming.forced_span_rollbacks)
+        };
         let parked = Parked {
             checkpoint_accounting,
             last_token: active.last_token,
@@ -4962,6 +5264,110 @@ impl<'a> Worker<'a> {
         )
     }
 
+    fn arm_grammar_forced_spans(&mut self) -> Result<()> {
+        // Speculative device kernels gate multi-token verification on `state.grammar_enabled == 0`
+        // unless 3D per-position grammar masks are bound; only cores that bind
+        // `ValueSource::GrammarEnabled` on sampling graphs can toggle the device gate per round.
+        if !self.can_toggle_grammar_in_place {
+            return Ok(());
+        }
+        let Some(&max_spec_width) = self.config.speculative_widths.iter().max() else {
+            return Ok(());
+        };
+        let max_verify_width = self
+            .config
+            .speculative_fixed_width
+            .map_or(max_spec_width, |fixed| max_spec_width.min(fixed));
+        if max_verify_width <= 1 {
+            return Ok(());
+        }
+        for slot in 0..self.active.len() {
+            let Some(active) = self.active[slot].as_mut() else {
+                continue;
+            };
+            let handle = active.request;
+            let live = self.scheduler.request(handle)?;
+            if live.pending() != 0 {
+                continue;
+            }
+            let current_width = live.forced_span_width();
+            let emitted_total = active
+                .carried
+                .generated_tokens
+                .saturating_add(live.generated_tokens);
+            let eligible = live.grammar_constrained
+                && live.phase == RequestPhase::Decode
+                && live.error_code.is_none()
+                && !live.preempted()
+                && !live.paused_for_park()
+                && active.pending_grammar_park.is_none()
+                && active.in_flight_forced_span.is_none()
+                && active.incoming.one_shot_mask.is_none()
+                && active.incoming.prompt.tml_guard.is_none()
+                && active.incoming.prompt.reasoning_cut.is_none()
+                && !active.incoming.speculative_grammar_reasoning()
+                && !active
+                    .reasoning
+                    .as_ref()
+                    .is_some_and(|reasoning| reasoning.reasoning_open())
+                && self.admissions[slot]
+                    .as_ref()
+                    .is_some_and(|admission| matches!(admission.grammar, crate::model::AdmissionGrammar::Masked(_)));
+            if !eligible {
+                if current_width > 1 {
+                    self.scheduler.clear_grammar_forced_span(handle)?;
+                }
+                active.forced_span_probed_generated = None;
+                continue;
+            }
+            if active.forced_span_probed_generated == Some(emitted_total) {
+                continue;
+            }
+            let remaining = active
+                .incoming
+                .prompt
+                .max_new_tokens
+                .saturating_sub(live.generated_tokens) as usize;
+            let context_remaining = self
+                .config
+                .limits
+                .max_sequence_tokens
+                .saturating_sub(live.consumed_tokens as usize);
+            let probe_budget = max_verify_width.min(remaining).min(context_remaining);
+            let target_width = if probe_budget <= 1
+                || emitted_total < active.incoming.forced_span_skip_until_generated
+            {
+                0
+            } else if let Some(grammar) = active.incoming.prompt.grammar.as_ref() {
+                if grammar.is_stopped() {
+                    0
+                } else {
+                    let sampling = crate::grammar::SamplingInvariance::from_parameters(
+                        &active.incoming.prompt.sampling,
+                    );
+                    match grammar.forced_span_proposal(probe_budget, sampling) {
+                        Ok(Some(proposal)) => {
+                            let width = proposal.exact_verify_width.min(probe_budget);
+                            if width > 1 { width } else { 0 }
+                        }
+                        Ok(None) | Err(_) => 0,
+                    }
+                }
+            } else {
+                0
+            };
+            if target_width != current_width {
+                if target_width > 1 {
+                    self.scheduler.set_grammar_forced_span(handle, target_width)?;
+                } else {
+                    self.scheduler.clear_grammar_forced_span(handle)?;
+                }
+            }
+            active.forced_span_probed_generated = Some(emitted_total);
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn plan(&mut self) -> Result<(Option<ScheduledPlan>, bool)> {
         if self.retry_late_pool_answers()? {
@@ -4969,6 +5375,7 @@ impl<'a> Worker<'a> {
         }
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
+        self.arm_grammar_forced_spans()?;
         Ok((self.scheduler.plan(), false))
     }
 
@@ -4978,6 +5385,7 @@ impl<'a> Worker<'a> {
         }
         let now_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(now_ns)?;
+        self.arm_grammar_forced_spans()?;
         Ok((self.scheduler.plan_unified(), false))
     }
 
@@ -5020,12 +5428,53 @@ impl<'a> Worker<'a> {
     }
 
     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
+        let mut forced_span_slots = Vec::new();
+        for (row, lane) in step.lanes.iter().enumerate() {
+            if step.lane_kind(row) != GraphKind::Speculative || lane.tokens <= 1 {
+                continue;
+            }
+            let Ok(live) = self.scheduler.request(lane.request) else {
+                continue;
+            };
+            if !live.grammar_constrained || live.forced_span_width() <= 1 {
+                continue;
+            }
+            let slot = lane.request.slot as usize;
+            let Some(active) = self.active[slot].as_ref().filter(|a| a.request == lane.request)
+            else {
+                continue;
+            };
+            let Some(grammar) = active.incoming.prompt.grammar.as_ref() else {
+                continue;
+            };
+            if self.can_toggle_grammar_in_place
+                && self.admissions[slot]
+                    .as_ref()
+                    .is_some_and(|a| matches!(a.grammar, crate::model::AdmissionGrammar::Masked(_)))
+            {
+                let sampling = crate::grammar::SamplingInvariance::from_parameters(
+                    &active.incoming.prompt.sampling,
+                );
+                let checkpoint = grammar.checkpoint();
+                forced_span_slots.push((slot, sampling, checkpoint));
+            }
+        }
         self.scheduler.commit(step, fence)?;
+        let mut saved_grammars = Vec::with_capacity(forced_span_slots.len());
+        for &(slot, _, _) in &forced_span_slots {
+            if let Some(admission) = self.admissions[slot].as_mut() {
+                let prev = std::mem::replace(
+                    &mut admission.grammar,
+                    crate::model::AdmissionGrammar::Disabled,
+                );
+                saved_grammars.push((slot, prev));
+            }
+        }
         let inputs = self
             .inputs
             .as_mut()
             .expect("worker inputs initialized before submission");
-        if step.kind == GraphKind::Vision {
+        let pack_result = if step.kind == GraphKind::Vision {
             let request = self.active[step.lanes[0].request.slot as usize]
                 .as_mut()
                 .ok_or("missing active vision request")?;
@@ -5057,6 +5506,7 @@ impl<'a> Worker<'a> {
             self.preparing_image = None;
             self.scheduler
                 .conditioned_inputs_ready(request.request, false)?;
+            Ok(())
         } else {
             crate::model::pack_inputs(
                 inputs,
@@ -5064,7 +5514,25 @@ impl<'a> Worker<'a> {
                 &self.scheduler,
                 step,
                 &self.admissions,
-            )?;
+            )
+        };
+        if let Err(error) = pack_result {
+            for (slot, prev) in saved_grammars {
+                if let Some(admission) = self.admissions[slot].as_mut() {
+                    admission.set_grammar(prev);
+                }
+            }
+            return Err(error);
+        }
+        for (slot, sampling, checkpoint) in forced_span_slots {
+            if let Some(active) = self.active[slot].as_mut() {
+                active.in_flight_forced_span = Some(InFlightForcedSpan {
+                    fence,
+                    sampling,
+                    checkpoint,
+                });
+                active.forced_span_probed_generated = None;
+            }
         }
         Ok(())
     }
@@ -5152,14 +5620,33 @@ impl<'a> Worker<'a> {
                 });
             }
         }
-        if executor.submit_step(
-            graph,
-            &uploads,
-            empty_queue,
-            feedback,
-        )? != Some(fence)
-        {
-            return Err("executor refused a reserved scheduler submission".into());
+        let submitted = executor.submit_step(graph, &uploads, empty_queue, feedback);
+        if !matches!(submitted, Ok(Some(submitted_fence)) if submitted_fence == fence) {
+            for lane in &step.lanes {
+                let slot = lane.request.slot as usize;
+                if let Some(active) = self.active[slot]
+                    .as_mut()
+                    .filter(|a| a.request == lane.request)
+                    && active
+                        .in_flight_forced_span
+                        .as_ref()
+                        .is_some_and(|fs| fs.fence == fence)
+                {
+                    active.in_flight_forced_span = None;
+                    if let (Some(grammar), Some(admission)) = (
+                        active.incoming.prompt.grammar.as_ref(),
+                        self.admissions[slot].as_mut(),
+                    ) {
+                        admission.set_grammar(crate::model::AdmissionGrammar::Masked(
+                            grammar.mask().to_vec(),
+                        ));
+                    }
+                }
+            }
+            return match submitted {
+                Ok(_) => Err("executor refused a reserved scheduler submission".into()),
+                Err(error) => Err(error),
+            };
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         self.metrics
@@ -6791,6 +7278,9 @@ mod tests {
             restore_wait: RestoreWait::default(),
             grammar_reasoning_mode: None,
             one_shot_mask: None,
+            forced_span_skip_until_generated: 0,
+            forced_span_divergences: 0,
+            forced_span_rollbacks: 0,
         };
         (
             incoming,
@@ -7080,6 +7570,8 @@ mod tests {
             checkpoint_accounting: Default::default(),
             reasoning: None,
             pending_grammar_park: None,
+            in_flight_forced_span: None,
+            forced_span_probed_generated: None,
         };
         let mut active: [Option<Active<'_>>; 4] = std::array::from_fn(|_| None);
         active[failed.slot as usize] = Some(make_active(failed, incoming));
@@ -7276,6 +7768,8 @@ mod tests {
             checkpoint_accounting: Default::default(),
             reasoning: None,
             pending_grammar_park: None,
+            in_flight_forced_span: None,
+            forced_span_probed_generated: None,
         };
         request.incoming.observe_token(0, 0);
         assert!(!request.emit_output(0, &[248046], None).unwrap());
