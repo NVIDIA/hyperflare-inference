@@ -556,7 +556,8 @@ impl CompositeStore {
             if reserved.is_some() {
                 return Ok(reserved);
             }
-            if self.disk.preserve_committed
+            if self.disk.preserves_all_committed()
+                || (self.disk.drain_eviction.is_some() && self.disk.pending_bytes() > 0)
                 || self.disk.has_pending_reclaim(key)
                 || self.disk.has_held_spills()
                 || self
@@ -1513,6 +1514,20 @@ impl CompositeStore {
                 None
             }
         }
+    }
+
+    fn spill_for_drain(&mut self, key: PrefixKey, cutoff_accessed: u64) -> Option<PrefixKey> {
+        if let Some(drain) = self.disk.drain_eviction.as_mut() {
+            drain.cutoff_accessed = cutoff_accessed;
+        }
+        let started = self.spill(key);
+        if let Some(drain) = self.disk.drain_eviction.as_mut() {
+            drain.cutoff_accessed = 0;
+            if let Some(written) = started {
+                drain.protected.insert(written);
+            }
+        }
+        started
     }
 
     fn waiting_spills(&self) -> Vec<PrefixKey> {
@@ -2554,6 +2569,8 @@ impl crate::store::TierStore for CompositeStore {
             pages as u64 * layout.page_record_bytes + records as u64 * layout.row_record_bytes;
         eprintln!("prefix cache shutdown drain: records={records} bytes={bytes}");
         let before = self.stats;
+        let before_disk_evicted = self.disk.stats().dropped[3];
+        let before_disk_thinned = self.disk.stats().rows_thinned[1];
         let (mut skipped, mut failed) = (0, 0);
         let mut events = Vec::new();
         let mut mru: BinaryHeap<(Option<u64>, PrefixKey)> = BinaryHeap::with_capacity(records);
@@ -2565,6 +2582,14 @@ impl crate::store::TierStore for CompositeStore {
                 unparked.push(key);
             }
         }
+        let mut drain_eviction = crate::disk_store::DrainEviction::default();
+        for (&key, parked) in &self.parked {
+            if parked.writing {
+                drain_eviction.protected.insert(key);
+            }
+        }
+        drain_eviction.protected.extend(self.disk.outbound_keys());
+        self.disk.drain_eviction = Some(drain_eviction);
         let mut next_progress = started + crate::store::DRAIN_PROGRESS_INTERVAL;
         while started.elapsed() < timeout {
             if self.poll(&mut events).is_err() {
@@ -2581,12 +2606,12 @@ impl crate::store::TierStore for CompositeStore {
                 );
                 next_progress = now + crate::store::DRAIN_PROGRESS_INTERVAL;
             }
-            if self.stats().outbound_in_flight != 0 {
+            if self.stats().outbound_in_flight != 0 || self.disk.pending_bytes() != 0 {
                 let Some(wait) = timeout.checked_sub(started.elapsed()) else {
                     break;
                 };
                 let waited = self.memory.stats().outbound_in_flight == 0
-                    && !self.jobs.is_empty()
+                    && (!self.jobs.is_empty() || self.disk.pending_bytes() != 0)
                     && self
                         .disk
                         .wait_disk_reply(wait.min(crate::store::DRAIN_WAIT_CAP));
@@ -2633,33 +2658,56 @@ impl crate::store::TierStore for CompositeStore {
             if started.elapsed() >= timeout {
                 break;
             }
+            let cutoff = self
+                .disk
+                .index()
+                .node(&key)
+                .map(|n| n.accessed())
+                .into_iter()
+                .chain(self.disk.index().node(&candidate).map(|n| n.accessed()))
+                .max()
+                .unwrap_or(0);
             if self.unwritten_ancestor(&key).is_some() {
                 // A started ancestor is waited on by the in-flight branch above;
                 // if it cannot start, neither can this record.
-                if self.spill(key).is_none() {
-                    remaining.remove(&key);
-                    skipped += 1;
+                if self.spill_for_drain(key, cutoff).is_none() {
+                    if self.disk.pending_bytes() > 0 {
+                        if key == candidate {
+                            mru.push((accessed, candidate));
+                        }
+                    } else {
+                        remaining.remove(&key);
+                        skipped += 1;
+                    }
                 } else if key == candidate {
                     mru.push((accessed, candidate));
                 }
                 continue;
             }
+            if self.spill_for_drain(key, cutoff).is_none() && self.disk.pending_bytes() > 0 {
+                if key == candidate {
+                    mru.push((accessed, candidate));
+                }
+                continue;
+            }
             remaining.remove(&key);
-            self.spill(key);
             if let Some(p) = self.parked.get(&key).filter(|p| !p.writing) {
                 let space = !p.reserved || self.retry_after.is_some();
                 skipped += usize::from(space);
                 failed += usize::from(!space);
             }
         }
+        self.disk.drain_eviction = None;
         if self.retry_after.is_some() {
             skipped = self.parked.len();
         }
         let drained = self.stats.stored - before.stored;
+        let evicted = self.disk.stats().dropped[3] - before_disk_evicted;
+        let rows_thinned = self.disk.stats().rows_thinned[1] - before_disk_thinned;
         failed += (self.stats.store_failed - before.store_failed) as usize
             + self.parked.values().filter(|p| p.failures > 0).count();
         eprintln!(
-            "prefix cache shutdown drain: drained={drained} skipped_for_space={skipped} failed={failed} elapsed={:?} limited={}",
+            "prefix cache shutdown drain: drained={drained} skipped_for_space={skipped} failed={failed} evicted={evicted} rows_thinned={rows_thinned} elapsed={:?} limited={}",
             started.elapsed(),
             started.elapsed() >= timeout
         );
@@ -5856,14 +5904,14 @@ mod tests {
         };
         let mut store = composite(&directory, 80, 8, 1 << 30);
         let mut ids = Ids::new();
-        let mut cold = PrefixHistory::new(IDENTITY);
-        cold.append(&[17; 192], &[]).unwrap();
-        let cold_keys = [64, 128, 192].map(|tokens| cold.key_at(tokens).unwrap());
-        for (i, key) in cold_keys.iter().enumerate() {
-            let parent = i.checked_sub(1).map(|p| cold_keys[p]);
+        let mut warm = PrefixHistory::new(IDENTITY);
+        warm.append(&[17; 192], &[]).unwrap();
+        let warm_keys = [64, 128, 192].map(|tokens| warm.key_at(tokens).unwrap());
+        for (i, key) in warm_keys.iter().enumerate() {
+            let parent = i.checked_sub(1).map(|p| warm_keys[p]);
             let node = checkpoint(
                 &mut ids,
-                &cold,
+                &warm,
                 key.consumed_tokens,
                 parent.map(|p| p.consumed_tokens),
                 pages(0..i as u32 + 1),
@@ -5872,23 +5920,25 @@ mod tests {
             );
             written(&mut store, &node, parent, i as u64 + 1);
         }
-        let before = cold_keys.map(|key| {
+        let before = warm_keys.map(|key| {
             fs::read(directory.join(record::file_name(&key))).unwrap()
         });
         store.disk.set_limit(store.disk.used());
         // Prevent normal admission from reclaiming the chain before shutdown.
-        for key in cold_keys {
+        for key in warm_keys {
             store.disk.index_mut().pin(&key).unwrap();
         }
         let parked = parked_root(&mut store, &mut ids, 2, 640);
-        for key in cold_keys {
+        for key in warm_keys {
             store.disk.index_mut().unpin(&key).unwrap();
+            // Refresh every committed node after `parked` so none is strictly colder.
+            store.disk.index_mut().touch(&key);
         }
         assert!(!store.parked[&parked.key].reserved);
         store.drain_on_shutdown = Duration::MAX;
         store.drain_on_shutdown();
         assert!(!directory.join(record::file_name(&parked.key)).exists());
-        for (key, original) in cold_keys.iter().zip(before) {
+        for (key, original) in warm_keys.iter().zip(before) {
             assert_eq!(
                 fs::read(directory.join(record::file_name(key))).unwrap(),
                 original,
@@ -5896,8 +5946,403 @@ mod tests {
                 key.consumed_tokens
             );
         }
+        assert!(store.disk.preserves_all_committed());
         store.close().unwrap();
         drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drain_evicts_colder_committed_records_for_warmer_mru_dram() {
+        let Some(directory) = test_directory("composite", "shutdown-evict-cold") else {
+            return;
+        };
+        let mut store = composite(&directory, 160, 16, 1 << 30);
+        let mut ids = Ids::new();
+        let cold_a = parked_root(&mut store, &mut ids, 1, 640);
+        let cold_b = parked_root(&mut store, &mut ids, 2, 640);
+        store.spill(cold_a.key);
+        store.spill(cold_b.key);
+        poll_until(&mut store, &mut Vec::new(), |s| s.outbound.is_empty());
+        // Lock disk budget to exactly the two committed cold records.
+        store.disk.set_limit(store.disk.used());
+        store.disk.index_mut().pin(&cold_a.key).unwrap();
+        store.disk.index_mut().pin(&cold_b.key).unwrap();
+        let warm_a = parked_root(&mut store, &mut ids, 3, 640);
+        let warm_b = parked_root(&mut store, &mut ids, 4, 640);
+        store.disk.index_mut().unpin(&cold_a.key).unwrap();
+        store.disk.index_mut().unpin(&cold_b.key).unwrap();
+        assert!(!store.parked[&warm_a.key].reserved);
+        assert!(!store.parked[&warm_b.key].reserved);
+
+        store.drain_on_shutdown = Duration::MAX;
+        store.drain_on_shutdown();
+        assert!(store.disk.preserves_all_committed());
+        store.close().unwrap();
+        drop(store);
+
+        assert!(directory.join(record::file_name(&warm_a.key)).exists());
+        assert!(directory.join(record::file_name(&warm_b.key)).exists());
+        assert!(!directory.join(record::file_name(&cold_a.key)).exists());
+        assert!(!directory.join(record::file_name(&cold_b.key)).exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drain_does_not_evict_cold_records_when_space_is_still_insufficient() {
+        let Some(directory) = test_directory("composite", "shutdown-no-partial-evict") else {
+            return;
+        };
+        let mut store = composite(&directory, 160, 16, 1 << 30);
+        let mut ids = Ids::new();
+        // One small cold committed record (128 tokens) and one large warm committed record (640 tokens).
+        let cold = parked_root(&mut store, &mut ids, 1, 128);
+        let warm = parked_root(&mut store, &mut ids, 2, 640);
+        store.spill(cold.key);
+        store.spill(warm.key);
+        poll_until(&mut store, &mut Vec::new(), |s| s.outbound.is_empty());
+        let cold_before = fs::read(directory.join(record::file_name(&cold.key))).unwrap();
+        let warm_before = fs::read(directory.join(record::file_name(&warm.key))).unwrap();
+        store.disk.set_limit(store.disk.used());
+        store.disk.index_mut().pin(&cold.key).unwrap();
+        store.disk.index_mut().pin(&warm.key).unwrap();
+        // Incoming 640-token record fits in `limit`, but evicting only `cold` (128 tokens) is not enough.
+        let parked = parked_root(&mut store, &mut ids, 3, 640);
+        store.disk.index_mut().unpin(&cold.key).unwrap();
+        store.disk.index_mut().unpin(&warm.key).unwrap();
+        store.disk.index_mut().touch(&warm.key);
+        assert!(!store.parked[&parked.key].reserved);
+
+        store.drain_on_shutdown = Duration::MAX;
+        store.drain_on_shutdown();
+        store.close().unwrap();
+        drop(store);
+
+        assert!(!directory.join(record::file_name(&parked.key)).exists());
+        assert_eq!(
+            fs::read(directory.join(record::file_name(&cold.key))).unwrap(),
+            cold_before
+        );
+        assert_eq!(
+            fs::read(directory.join(record::file_name(&warm.key))).unwrap(),
+            warm_before
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drain_protects_drain_generation_writes_from_later_drain_records() {
+        let Some(directory) = test_directory("composite", "shutdown-drain-gen-protect") else {
+            return;
+        };
+        let mut store = composite(&directory, 240, 24, 1 << 30);
+        let mut ids = Ids::new();
+        let cold_a = parked_root(&mut store, &mut ids, 1, 640);
+        let cold_b = parked_root(&mut store, &mut ids, 2, 640);
+        store.spill(cold_a.key);
+        store.spill(cold_b.key);
+        poll_until(&mut store, &mut Vec::new(), |s| s.outbound.is_empty());
+        // Disk fits exactly two 640-token records.
+        store.disk.set_limit(store.disk.used());
+        store.disk.index_mut().pin(&cold_a.key).unwrap();
+        store.disk.index_mut().pin(&cold_b.key).unwrap();
+        let dram_1 = parked_root(&mut store, &mut ids, 3, 640);
+        let dram_2 = parked_root(&mut store, &mut ids, 4, 640);
+        let dram_3 = parked_root(&mut store, &mut ids, 5, 640);
+        store.disk.index_mut().unpin(&cold_a.key).unwrap();
+        store.disk.index_mut().unpin(&cold_b.key).unwrap();
+
+        store.drain_on_shutdown = Duration::MAX;
+        store.drain_on_shutdown();
+        store.close().unwrap();
+        drop(store);
+
+        // The two hottest DRAM records (`dram_3`, `dram_2`) persist; `dram_1` is skipped
+        // without evicting either drain-generation write.
+        assert!(directory.join(record::file_name(&dram_3.key)).exists());
+        assert!(directory.join(record::file_name(&dram_2.key)).exists());
+        assert!(!directory.join(record::file_name(&dram_1.key)).exists());
+        assert!(!directory.join(record::file_name(&cold_a.key)).exists());
+        assert!(!directory.join(record::file_name(&cold_b.key)).exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drain_uses_endpoint_recency_for_unwritten_ancestor() {
+        let Some(directory) = test_directory("composite", "shutdown-ancestor-recency") else {
+            return;
+        };
+        let mut store = composite(&directory, 160, 16, 1 << 30);
+        let mut ids = Ids::new();
+        let full = history(1280);
+        let parent = checkpoint(&mut ids, &full, 640, None, pages(0..10), 10, StateSlotId(1));
+        let child = checkpoint(
+            &mut ids,
+            &full,
+            1280,
+            Some(640),
+            pages(0..20),
+            10,
+            StateSlotId(2),
+        );
+        // Commit two cold records and lock the disk budget to exactly their size.
+        let cold = parked_root(&mut store, &mut ids, 99, 640);
+        let cold_2 = parked_root(&mut store, &mut ids, 100, 640);
+        store.spill(cold.key);
+        store.spill(cold_2.key);
+        poll_until(&mut store, &mut Vec::new(), |s| s.outbound.is_empty());
+        store.disk.set_limit(store.disk.used());
+        store.disk.index_mut().pin(&cold.key).unwrap();
+        store.disk.index_mut().pin(&cold_2.key).unwrap();
+
+        // Park `parent` unreserved, then refresh `cold` and `cold_2` so they are warmer than
+        // `parent`, then park `child` unreserved so `child` is warmer than both cold records.
+        let (_, bytes) = copy_landed(&mut store, &parent, None, 1);
+        store.memory.mark_volatile(&parent.key);
+        store.memory_stored(parent.id, parent.key, Ok(bytes), &mut Vec::new());
+        store.disk.index_mut().touch(&cold.key);
+        store.disk.index_mut().touch(&cold_2.key);
+        store.disk.index_mut().pin(&parent.key).unwrap();
+        let (_, child_bytes) = copy_landed(&mut store, &child, Some(parent.key), 1);
+        store.memory.mark_volatile(&child.key);
+        store.memory_stored(child.id, child.key, Ok(child_bytes), &mut Vec::new());
+        store.disk.index_mut().unpin(&parent.key).unwrap();
+        store.disk.index_mut().unpin(&cold.key).unwrap();
+        store.disk.index_mut().unpin(&cold_2.key).unwrap();
+
+        assert!(!store.parked[&parent.key].reserved);
+        assert!(!store.parked[&child.key].reserved);
+        assert!(
+            store.disk.index().node(&parent.key).unwrap().accessed()
+                < store.disk.index().node(&cold.key).unwrap().accessed()
+        );
+        assert!(
+            store.disk.index().node(&cold_2.key).unwrap().accessed()
+                < store.disk.index().node(&child.key).unwrap().accessed()
+        );
+
+        store.drain_on_shutdown = Duration::MAX;
+        store.drain_on_shutdown();
+        store.close().unwrap();
+        drop(store);
+
+        assert!(directory.join(record::file_name(&parent.key)).exists());
+        assert!(directory.join(record::file_name(&child.key)).exists());
+        assert!(!directory.join(record::file_name(&cold.key)).exists());
+        assert!(!directory.join(record::file_name(&cold_2.key)).exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drain_thins_cold_redundant_parent_row_to_fit_warmer_dram() {
+        let Some(directory) = test_directory("composite", "shutdown-thin-cold-row") else {
+            return;
+        };
+        let mut store = composite(&directory, 160, 16, 1 << 30);
+        let mut ids = Ids::new();
+        let mut chain = PrefixHistory::new(IDENTITY);
+        chain.append(&[23; 192], &[]).unwrap();
+        let chain_keys = [64, 128, 192].map(|tokens| chain.key_at(tokens).unwrap());
+        for (i, key) in chain_keys.iter().enumerate() {
+            let parent = i.checked_sub(1).map(|p| chain_keys[p]);
+            let node = checkpoint(
+                &mut ids,
+                &chain,
+                key.consumed_tokens,
+                parent.map(|p| p.consumed_tokens),
+                pages(0..i as u32 + 1),
+                1,
+                StateSlotId(1),
+            );
+            written(&mut store, &node, parent, i as u64 + 1);
+        }
+        // Leave room for one 64-token record (header + 1 page + 1 row) ONLY after thinning
+        // the middle 128-token parent's redundant row.
+        let incoming_bytes = store.disk.index().node(&chain_keys[0]).unwrap().location.bytes;
+        let middle = store.disk.index().node(&chain_keys[1]).unwrap();
+        let thin_freed = middle
+            .location
+            .bytes
+            .saturating_sub(middle.location.header.row_segment);
+        let extra = incoming_bytes.saturating_sub(thin_freed);
+        store.disk.set_limit(store.disk.used() + extra);
+        for key in chain_keys {
+            store.disk.index_mut().pin(&key).unwrap();
+        }
+        let parked = parked_root(&mut store, &mut ids, 5, 64);
+        for key in chain_keys {
+            store.disk.index_mut().unpin(&key).unwrap();
+        }
+        // Keep the 192-token leaf warmer than `parked`, so the chain cannot be evicted,
+        // while the 128-token middle node remains strictly colder and eligible for row thinning.
+        store.disk.index_mut().touch(&chain_keys[2]);
+        assert!(!store.parked[&parked.key].reserved);
+        assert!(store.disk.index().node(&chain_keys[1]).unwrap().row);
+
+        store.drain_on_shutdown = Duration::MAX;
+        store.drain_on_shutdown();
+        assert!(!store.disk.index().node(&chain_keys[1]).unwrap().row);
+        store.close().unwrap();
+        drop(store);
+
+        assert!(directory.join(record::file_name(&parked.key)).exists());
+        for key in chain_keys {
+            assert!(directory.join(record::file_name(&key)).exists());
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drain_evicts_colder_committed_records_under_shared_disk_budget() {
+        let Some(directory) = test_directory("composite", "shutdown-shared-budget-cold") else {
+            return;
+        };
+        let mut store = composite(&directory, 160, 16, 1 << 30);
+        let mut ids = Ids::new();
+        let cold_a = parked_root(&mut store, &mut ids, 1, 640);
+        let cold_b = parked_root(&mut store, &mut ids, 2, 640);
+        store.spill(cold_a.key);
+        store.spill(cold_b.key);
+        poll_until(&mut store, &mut Vec::new(), |s| s.outbound.is_empty());
+        // Match `selene::offload::open()`, which attaches a shared `DiskBudget`.
+        let limit = store.disk.used();
+        store.disk.set_limit(limit);
+        store
+            .disk
+            .share_budget(crate::input::DiskBudget::new(limit, limit));
+        store.disk.index_mut().pin(&cold_a.key).unwrap();
+        store.disk.index_mut().pin(&cold_b.key).unwrap();
+        let warm_a = parked_root(&mut store, &mut ids, 3, 640);
+        let warm_b = parked_root(&mut store, &mut ids, 4, 640);
+        store.disk.index_mut().unpin(&cold_a.key).unwrap();
+        store.disk.index_mut().unpin(&cold_b.key).unwrap();
+        assert!(!store.parked[&warm_a.key].reserved);
+        assert!(!store.parked[&warm_b.key].reserved);
+
+        store.drain_on_shutdown = Duration::MAX;
+        store.drain_on_shutdown();
+        assert_eq!(store.disk.pending_bytes(), 0);
+        assert!(store.disk.preserves_all_committed());
+        store.close().unwrap();
+        drop(store);
+
+        assert!(directory.join(record::file_name(&warm_a.key)).exists());
+        assert!(directory.join(record::file_name(&warm_b.key)).exists());
+        assert!(!directory.join(record::file_name(&cold_a.key)).exists());
+        assert!(!directory.join(record::file_name(&cold_b.key)).exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drain_does_not_evict_when_over_limit_deficit_exceeds_cold_bytes() {
+        let Some(directory) = test_directory("composite", "shutdown-over-limit-deficit") else {
+            return;
+        };
+        let mut store = composite(&directory, 160, 16, 1 << 30);
+        let mut ids = Ids::new();
+        let cold = parked_root(&mut store, &mut ids, 1, 128);
+        let warm = parked_root(&mut store, &mut ids, 2, 640);
+        store.spill(cold.key);
+        store.spill(warm.key);
+        poll_until(&mut store, &mut Vec::new(), |s| s.outbound.is_empty());
+        let cold_before = fs::read(directory.join(record::file_name(&cold.key))).unwrap();
+        let warm_before = fs::read(directory.join(record::file_name(&warm.key))).unwrap();
+        // Lower the limit below `used` so evicting `cold` alone only clears the deficit
+        // and still cannot fit an incoming 128-token record.
+        let warm_bytes = store.disk.index().node(&warm.key).unwrap().location.bytes;
+        let used = store.disk.used();
+        assert!(used > warm_bytes);
+        store.disk.set_limit(warm_bytes);
+        store
+            .disk
+            .share_budget(crate::input::DiskBudget::new(warm_bytes, used));
+        store.disk.index_mut().pin(&cold.key).unwrap();
+        store.disk.index_mut().pin(&warm.key).unwrap();
+        let incoming = parked_root(&mut store, &mut ids, 3, 128);
+        store.disk.index_mut().unpin(&cold.key).unwrap();
+        store.disk.index_mut().unpin(&warm.key).unwrap();
+        store.disk.index_mut().touch(&warm.key);
+        assert!(!store.parked[&incoming.key].reserved);
+
+        store.drain_on_shutdown = Duration::MAX;
+        store.drain_on_shutdown();
+        store.close().unwrap();
+        drop(store);
+
+        assert!(!directory.join(record::file_name(&incoming.key)).exists());
+        assert_eq!(
+            fs::read(directory.join(record::file_name(&cold.key))).unwrap(),
+            cold_before
+        );
+        assert_eq!(
+            fs::read(directory.join(record::file_name(&warm.key))).unwrap(),
+            warm_before
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drain_preserves_dram_only_shadows_under_warm_roots() {
+        let Some(directory) = test_directory("composite", "shutdown-warm-dram-only") else {
+            return;
+        };
+        let mut store = composite(&directory, 64, 16, 1 << 30);
+        let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
+        store.memory = MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
+        let mut ids = Ids::new();
+        let mut events = Vec::new();
+
+        let ha = history(4 * PAGE_TOKENS);
+        let mut a = checkpoint(
+            &mut ids,
+            &ha,
+            2 * PAGE_TOKENS,
+            None,
+            pages(0..2),
+            2,
+            StateSlotId(1),
+        );
+        a.prefill_saved_ns = 1_000_000_000;
+        assert_eq!(store.store(&a).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.parked.contains_key(&a.key));
+        store.spill(a.key);
+        poll_until(&mut store, &mut events, |s| {
+            !s.outbound.contains_key(&a.key) && s.disk.index().node(&a.key).is_some_and(|n| n.ready)
+        });
+        let root_disk_bytes = store.disk.used();
+        store.disk.set_limit(2 * root_disk_bytes - PAGE_RECORD);
+
+        let mut b = checkpoint(
+            &mut ids,
+            &ha,
+            3 * PAGE_TOKENS,
+            Some(2 * PAGE_TOKENS),
+            pages(0..3),
+            1,
+            StateSlotId(2),
+        );
+        b.prefill_saved_ns = 10_000;
+        assert_eq!(store.store(&b).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.dram_only.contains(&b.key));
+
+        store.disk.index_mut().pin(&a.key).unwrap();
+        let parked = parked_root(&mut store, &mut ids, 9, 2 * PAGE_TOKENS);
+        store.disk.index_mut().unpin(&a.key).unwrap();
+        // Refresh `a` after `parked` so `a` is warmer and non-reclaimable during drain.
+        store.disk.index_mut().touch(&a.key);
+        assert!(!store.parked[&parked.key].reserved);
+
+        store.drain_on_shutdown = Duration::MAX;
+        store.drain_on_shutdown();
+        assert!(
+            store.dram_only.contains(&b.key),
+            "dram_only shadow under a warm committed root must not be torn down during drain"
+        );
+        store.close().unwrap();
+        drop(store);
+
+        assert!(directory.join(record::file_name(&a.key)).exists());
+        assert!(!directory.join(record::file_name(&parked.key)).exists());
         fs::remove_dir_all(directory).unwrap();
     }
 
