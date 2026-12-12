@@ -57,6 +57,7 @@ peers. `flare orbit run` applies serving flags (including `--roce-switch-only`)
 to all ranks and rank-0 flags (`--host`, `--port`, `--served-model-name`,
 `--no-advertise`, `--scheduler-policy`, `--scheduler-terminal-value`,
 `--scheduler-terminal-age-price`, `--scheduler-checkpoint-extra-work-fraction`,
+the prefix coalescing flags described under **Scheduler controls**, and
 `--api-key-file` read on rank 0) to rank 0. `--transfer-streams N` (`1..=64`,
 default `8` or saved group value) sets parallel fabric TCP streams per
 destination file on `orbit push`/`orbit run` (`flare-cli/src/orbit/controller.rs`
@@ -176,6 +177,17 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `balanced`) preserves fairness. `--scheduler-terminal-value` (default `256`
   prompt-token units) and `--scheduler-terminal-age-price` (default `1`
   value/ms²) accept finite `>= 0` (`0` disables).
+  Rank zero accepts these prefix-cache policy overrides on `flare run` and
+  `flare orbit run` (native server configuration uses the same names with
+  underscores instead of hyphens, without the leading `--`):
+  - `--scheduler-prefix-coalesce-max-wait-ms` sets the maximum time to defer a
+    follower for a shared checkpoint. `0` (default) disables waiting, even if
+    a minimum is set. Both wait bounds accept integers from `0` to `15000` ms.
+  - `--scheduler-prefix-coalesce-min-wait-ms` sets the floor (default `0`).
+    It must not exceed a nonzero maximum. Between the bounds, the budget is
+    estimated prefill seconds saved times `--scheduler-prefix-coalesce-wait-fraction`
+    (finite, nonnegative; default `1.5`). A zero multiplier uses only the floor.
+
   `--scheduler-checkpoint-extra-work-fraction` (default `0.05`, finite `[0,1]`,
   overrides `[server] scheduler_checkpoint_extra_work_fraction`) bounds
   optional checkpoint splits/copies relative to productive work: when positive,

@@ -358,6 +358,42 @@ def check_mutations(cargo, source, test, mutations):
         source.write_text(original)
 
 
+def check_prefix_admission_mutations(cargo):
+    worker = ROOT / "helios/src/server/runtime.rs"
+    check_mutations(cargo, worker,
+        "server::runtime::phase_tests::prefix_policy_controls_whether_and_how_long_a_follower_is_deferred", [
+            ("zero-duration prefix deferral", "if !wait.is_zero() {", "if true {",
+             "zero wait must admit the follower immediately"),
+        ])
+    check_mutations(cargo, ROOT / "helios/src/scheduler.rs",
+        "server::runtime::phase_tests::simultaneous_identical_prefix_requests_coalesce_onto_leader_checkpoint_zero_copy", [
+            ("wake prefix followers before checkpoint publication",
+             "if self.cache.ready_by_prefix(&leader.key).is_some() {",
+             "if req.phase == RequestPhase::Snapshot || self.cache.ready_by_prefix(&leader.key).is_some() {",
+             "followers must stay deferred while leader is still executing RequestPhase::Snapshot"),
+        ])
+    check_mutations(cargo, worker,
+        "server::runtime::phase_tests::host_restore_wait_competes_with_a_live_prefix_leader", [
+            ("defer behind a leader despite an equal-depth host checkpoint",
+             "hit.consumed_tokens < minimum_tokens", "hit.consumed_tokens <= minimum_tokens",
+             "host depth 70 must wait for inbound capacity"),
+        ])
+    check_mutations(cargo, worker,
+        "server::runtime::phase_tests::late_pool_answer_competes_with_the_waited_checkpoint_depth", [
+            ("ignore a covering late pool answer", "self.coalesce_wait.finish();", "",
+             "late covering pool hit must release the follower"),
+            ("release a follower on a cost-rejected pool answer",
+             "flare_selene::worth_restore(transfer, saved).then_some(",
+             "(minimum_tokens != 0 || flare_selene::worth_restore(transfer, saved)).then_some(",
+             "shallow or cost-rejected pool hit must preserve the wait"),
+        ])
+    check_mutations(cargo, worker,
+        "server::runtime::phase_tests::fetched_prefix_wakes_follower_before_same_batch_export_and_copyout", [
+            ("retain outbound admission demand across a fetch", "fetched = true;\n                    sampled = None;",
+             "fetched = true;", "fetched prefix must protect the follower before the next export"),
+        ])
+
+
 def check_model_mutation(directory, java, jar, module, needle, replacement, invariant, index):
     mut_dir = directory / f"mut-{index}-{module}"
     mut_dir.mkdir(parents=True, exist_ok=True)
@@ -410,7 +446,7 @@ def main():
             for future in as_completed(futures):
                 future.result()
         cargo = ["cargo", "test", "--locked", "--manifest-path", "helios/Cargo.toml", "--lib",
-                 "--features", "server"]
+                 "--features", "runtime-core,server"]
         if args.target_dir:
             cargo.extend(["--target-dir", str(args.target_dir.resolve())])
         test_bin = build_test_binary(cargo)
@@ -423,6 +459,17 @@ def main():
             "scheduler::cache_memory::tests::retain_snapshot_preserves_in_flight_and_protected_checkpoints_on_early_finish_and_preempt",
             "scheduler::cache_memory::tests::retain_snapshot_skips_in_flight_older_victim_and_evicts_only_reclaimable_row",
             "scheduler::cache_memory::tests::retain_snapshot_preserves_checkpoints_when_aliased_pages_are_held_by_live_kv",
+            "server::runtime::phase_tests::host_restore_wait_competes_with_a_live_prefix_leader",
+            "server::runtime::phase_tests::late_pool_answer_competes_with_the_waited_checkpoint_depth",
+            "server::runtime::phase_tests::fetched_prefix_wakes_follower_before_same_batch_export_and_copyout",
+            "server::runtime::phase_tests::export_headroom_skips_waiting_follower_until_its_deadline",
+            "server::runtime::phase_tests::coalesce_wait_requires_matching_parameters_and_conditioning",
+            "server::runtime::phase_tests::coalesced_follower_wakes_on_leader_cancel_and_deadline_expiry_without_redeferral",
+            "server::runtime::phase_tests::prefix_policy_controls_whether_and_how_long_a_follower_is_deferred",
+            "server::runtime::phase_tests::coalesce_poll_selects_checkpoint_cuts_once_per_leader_per_pass",
+            "server::runtime::phase_tests::simultaneous_identical_prefix_requests_coalesce_onto_leader_checkpoint_zero_copy",
+            "server::runtime::phase_tests::coalesce_waits_for_the_leader_when_an_equal_depth_host_hit_is_too_expensive",
+            "server::runtime::phase_tests::inflight_prefix_leader_skips_uncut_interior_message_boundary_under_zero_extra_work_fraction",
             "execution::threaded::tests::poll_peer_acks_reports_peer_exit_even_when_all_acks_reached_target",
             "execution::threaded::tests::coordinate_step_aborts_before_commit_when_peer_exits_after_acks_or_during_local_validate",
             "server::runtime::phase_tests::unread_responses_finish_and_release_model_resources_but_retain_admission_capacity",
@@ -1401,6 +1448,7 @@ def main():
                      "lane 1 must see lane 0's aliased backing consumption and cp1's retained refs under growth pressure 6"),
                 ],
             )
+            check_prefix_admission_mutations(cargo)
             check_mutations(
                 cargo,
                 ROOT / "helios/src/scheduler/diffusion.rs",

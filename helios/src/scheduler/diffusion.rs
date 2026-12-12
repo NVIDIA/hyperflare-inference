@@ -836,6 +836,7 @@ impl RequestScheduler {
             compacted_ancestors: HashMap::new(),
             pinned_eviction_pressure: false,
             admissions: 0,
+            planning_revision: 0,
         })
     }
 
@@ -1028,6 +1029,7 @@ impl RequestScheduler {
             admission_order,
             service,
         });
+        self.bump_planning_revision();
         Ok(handle)
     }
 
@@ -1682,6 +1684,7 @@ impl RequestScheduler {
                 participants,
             },
         );
+        self.bump_planning_revision();
         Ok(())
     }
 
@@ -1946,6 +1949,7 @@ impl RequestScheduler {
         if self.text_enabled {
             self.refill_reservations()?;
         }
+        self.bump_planning_revision();
 
         Ok(events)
     }
@@ -1994,6 +1998,7 @@ impl RequestScheduler {
         if !image_slot_in_flight && let Some(img_slot) = image_slot {
             self.free_image_slots.insert(img_slot);
         }
+        self.bump_planning_revision();
         true
     }
 

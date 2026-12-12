@@ -539,6 +539,9 @@ concurrent decoders or mutate VRAM for rejected requests:
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates (`> 0`) |
 | `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies |
 | `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
+| `prefix_coalesce_wait_fraction` | 1.5 | Nonnegative multiplier of estimated prefill time saved by waiting for a leader's checkpoint |
+| `prefix_coalesce_min_wait_ms` | 0 | Minimum follower wait budget when enabled |
+| `prefix_coalesce_max_wait_ms` | 0 | Maximum follower wait budget in milliseconds; zero disables waiting; hard limit 15,000 ms |
 
 Coefficients express throughput/cadence preferences, not latency guarantees
 (zero disables a term). `flare run` defaults to `--scheduler-policy balanced`;

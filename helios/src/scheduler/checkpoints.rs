@@ -10,7 +10,7 @@ use super::*;
 
 pub(super) type SelectionCache = HashMap<(RequestHandle, bool), (CheckpointAccounting, bool, bool)>;
 
-pub(super) struct PlanningScope<'a>(&'a std::cell::RefCell<Option<SelectionCache>>);
+pub(crate) struct PlanningScope<'a>(&'a std::cell::RefCell<Option<SelectionCache>>);
 
 impl Drop for PlanningScope<'_> {
     fn drop(&mut self) {
@@ -52,6 +52,14 @@ impl CheckpointAccounting {
 
     pub(super) fn refund_copy(&mut self, cost: u64) {
         self.reserved_ns = self.reserved_ns.saturating_sub(cost);
+    }
+
+    pub(super) fn cut_endpoints(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        self.cuts.iter().map(|cut| cut.endpoint)
+    }
+
+    fn has_cut(&self, endpoint: usize) -> bool {
+        self.cuts.iter().any(|cut| cut.endpoint == endpoint)
     }
 }
 
@@ -147,7 +155,12 @@ impl LiveRequest {
 }
 
 impl RequestScheduler {
-    pub(super) fn checkpoint_planning_scope(&self) -> PlanningScope<'_> {
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn uncached_checkpoint_selections() -> usize {
+        tests::SELECTIONS.get()
+    }
+
+    pub(crate) fn checkpoint_planning_scope(&self) -> PlanningScope<'_> {
         *self.checkpoint_selections.borrow_mut() = Some(HashMap::new());
         PlanningScope(&self.checkpoint_selections)
     }
@@ -577,6 +590,20 @@ impl RequestScheduler {
 
     fn checkpoint_selection(&self, request: &LiveRequest) -> (CheckpointAccounting, bool, bool) {
         self.checkpoint_selection_cached(request, true)
+    }
+
+    pub(super) fn with_planned_checkpoints<T>(
+        &self, request: &LiveRequest, inspect: impl FnOnce(&CheckpointAccounting) -> T,
+    ) -> T {
+        let select = || self.checkpoint_selection_uncached(request, true);
+        if let Some(cache) = self.checkpoint_selections.borrow_mut().as_mut() {
+            return inspect(&cache.entry((request.handle, true)).or_insert_with(select).0);
+        }
+        inspect(&select().0)
+    }
+
+    pub(super) fn plans_checkpoint_cut(&self, request: &LiveRequest, endpoint: usize) -> bool {
+        self.with_planned_checkpoints(request, |accounting| accounting.has_cut(endpoint))
     }
 
     fn checkpoint_selection_cached(

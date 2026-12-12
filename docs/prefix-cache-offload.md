@@ -449,8 +449,11 @@ estimator over prepared graph timings (covering terminal/scored variants,
 sliding-window tails, atomic spans, and partial fills, with a cold per-token
 fallback only before prefill graphs are measured) and fetches when effective
 transfer time is below half the saved prefill time; row-only restores
-(`pages == 0`) track setup/transfer latency separately from bulk bandwidth. If
-a distinct restore key cannot start immediately because the store has reached
+(`pages == 0`) track setup/transfer latency separately from bulk bandwidth.
+When prefix coalescing is enabled, a host hit (including a late pool answer)
+supersedes a matching leader only if it reaches the leader's planned depth
+and passes the same restore cost test. Fetch capacity is checked at admission.
+If a distinct restore key cannot start immediately because the store has reached
 its inbound concurrency limit (`!scheduler.has_inbound_ticket(&hit.key)` and
 `!store.can_fetch(&hit)` while `store.inbound_in_flight() > 0`), or if GPU
 capacity cannot reserve restore buffers while active work, tickets, pins, or

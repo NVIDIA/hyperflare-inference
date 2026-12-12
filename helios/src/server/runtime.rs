@@ -353,6 +353,7 @@ struct Incoming {
     host_lookup_outcome: Option<crate::offload::LookupOutcome>,
     pool_plan: Option<crate::scheduler::AdmissionPlan>,
     restore_wait: RestoreWait,
+    coalesce_wait: PrefixCoalesceWait,
     /// Device grammar-enforcement mode when `prompt.grammar` is present.
     /// `None` derives the initial mode from `prompt.grammar_reasoning`;
     /// `Some(true)` validates reasoning tokens on the host so speculation and
@@ -386,6 +387,66 @@ impl AdmissionBlock {
 enum HostAdmission {
     Admitted(RequestHandle, Option<crate::offload::LookupOutcome>),
     DeferredStoreInbound,
+}
+
+/// Bounded once-per-admission wait for an active in-flight prefill leader sharing
+/// a deep prefix boundary so concurrent followers attach zero-copy instead of
+/// running redundant prefills.
+#[derive(Default)]
+struct PrefixCoalesceWait {
+    leader: Option<crate::scheduler::PrefixLeader>,
+    deadline: Option<std::time::Instant>,
+    verified_stamp: Option<crate::scheduler::PrefixCoalesceStamp>,
+    completed: bool,
+}
+
+impl PrefixCoalesceWait {
+    fn defer(
+        &mut self,
+        leader: crate::scheduler::PrefixLeader,
+        budget: std::time::Duration,
+        stamp: crate::scheduler::PrefixCoalesceStamp,
+    ) {
+        self.leader = Some(leader);
+        self.deadline = Some(std::time::Instant::now() + budget);
+        self.verified_stamp = Some(stamp);
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.leader.is_some()
+    }
+
+    fn finish(&mut self) {
+        self.leader = None;
+        self.deadline = None;
+        self.verified_stamp = None;
+        self.completed = true;
+    }
+
+    fn poll(
+        &mut self,
+        scheduler: &RequestScheduler,
+        now: std::time::Instant,
+        on_recheck: impl FnOnce(),
+    ) -> bool {
+        let Some(leader) = self.leader else {
+            return false;
+        };
+        if self.deadline.is_none_or(|deadline| now >= deadline) {
+            self.finish();
+            return true;
+        }
+        match scheduler.is_prefix_leader_active_cached(leader, self.verified_stamp, on_recheck) {
+            Some(stamp) => {
+                self.verified_stamp = Some(stamp);
+                false
+            }
+            None => {
+                self.finish();
+                true
+            }
+        }
+    }
 }
 
 /// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
@@ -557,14 +618,30 @@ impl Incoming {
         self.pool_plan = None;
     }
 
-    fn poll_pool_lookup(&mut self) {
-        if self.pool_lookup_started.is_some()
-            && self.pool_lookup.as_ref().is_some_and(|ticket| {
-                !matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
-            })
+    fn poll_pool_lookup(
+        &mut self,
+        pricing: &HostRestorePricing<'_>,
+        store: Option<&mut (dyn flare_selene::HostStore + 'static)>,
+    ) {
+        use flare_selene::pool::LookupState;
+        if self.pool_lookup_started.is_none() {
+            return;
+        }
+        let Some(ticket) = self.pool_lookup.as_ref() else { return };
+        let state = ticket.state();
+        if matches!(state, LookupState::Pending) {
+            return;
+        }
+        self.pool_lookup_started = None;
+        self.blocked = None;
+        // A ticket can outlive its grace period and answer during a leader wait.
+        if matches!(state, LookupState::Ready(_))
+            && let Some(leader) = self.coalesce_wait.leader
+            && let (Some(store), Some(plan)) = (store, self.pool_plan.as_mut())
+            && pricing.scheduler.refresh_admission_plan_in_place(plan).is_ok()
+            && pricing.covers_leader(store, Some(ticket), plan, leader, &self.prompt)
         {
-            self.pool_lookup_started = None;
-            self.blocked = None;
+            self.coalesce_wait.finish();
         }
     }
 
@@ -575,6 +652,50 @@ impl Incoming {
         }
     }
 
+    fn poll_coalesce_wait(
+        &mut self,
+        scheduler: &RequestScheduler,
+        now: std::time::Instant,
+        on_recheck: impl FnOnce(),
+    ) {
+        if self.coalesce_wait.poll(scheduler, now, on_recheck) {
+            self.blocked = None;
+        }
+    }
+
+    fn awaits_coalesce(&self) -> bool {
+        self.coalesce_wait.is_waiting()
+    }
+
+    fn prefix_coalesce_budget(
+        &self,
+        scheduler: &RequestScheduler,
+        resident: u64,
+        matched: u64,
+        prefill_rate: f64,
+    ) -> std::time::Duration {
+        let policy = scheduler.policy();
+        if policy.prefix_coalesce_max_wait_ms == 0 {
+            return std::time::Duration::ZERO;
+        }
+        let saved = estimated_prefill_saved_ns(
+            scheduler,
+            self.prompt.tokens.len(),
+            resident,
+            matched,
+            self.prompt_scored < self.prompt_score_end,
+            &self.prompt.data.spans,
+            &conditioned_inputs_from_images(&self.prompt.conditioned_inputs),
+            prefill_rate,
+        ) as f64
+            * 1e-9;
+        let seconds = (policy.prefix_coalesce_wait_fraction * saved).clamp(
+            policy.prefix_coalesce_min_wait_ms as f64 / 1000.0,
+            policy.prefix_coalesce_max_wait_ms as f64 / 1000.0,
+        );
+        std::time::Duration::from_secs_f64(seconds)
+    }
+
     fn awaits_pool(&self, now: std::time::Instant) -> bool {
         self.pool_lookup.as_ref().is_some_and(|ticket| {
             matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
@@ -582,6 +703,11 @@ impl Incoming {
                     .pool_lookup_started
                     .is_some_and(|started| now.saturating_duration_since(started) < ticket.grace())
         })
+    }
+
+    fn admission_eligible(&self, resources: (crate::cache::Fence, usize, usize, usize), now: std::time::Instant) -> bool {
+        !self.blocked.is_some_and(|block| block.is_blocked(resources))
+            && !self.awaits_pool(now) && !self.awaits_coalesce()
     }
 
     fn prompt_score_range(&self, start: usize, tokens: usize) -> std::ops::Range<usize> {
@@ -2071,6 +2197,7 @@ impl ModelRuntime {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
+                coalesce_wait: PrefixCoalesceWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
             };
@@ -2956,7 +3083,7 @@ impl<'a> Worker<'a> {
             return std::time::Duration::from_micros(50);
         }
         let now = std::time::Instant::now();
-        if self
+        let mut wait = if self
             .pending
             .iter()
             .any(|incoming| incoming.awaits_pool(now))
@@ -2968,7 +3095,19 @@ impl<'a> Worker<'a> {
             std::time::Duration::from_micros(100)
         } else {
             std::time::Duration::from_millis(2)
+        };
+        if let Some(earliest_coalesce) = self
+            .pending
+            .iter()
+            .filter_map(|incoming| incoming.coalesce_wait.deadline)
+            .min()
+        {
+            let remaining = earliest_coalesce
+                .saturating_duration_since(now)
+                .max(std::time::Duration::from_micros(50));
+            wait = wait.min(remaining);
         }
+        wait
     }
 
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
@@ -3021,7 +3160,7 @@ impl<'a> Worker<'a> {
             return;
         };
         for incoming in requests {
-            begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
+            begin_pool_lookup(&self.scheduler, store.as_mut(), incoming);
         }
     }
 
@@ -3255,16 +3394,27 @@ impl<'a> Worker<'a> {
         mut executor: Option<&mut E>,
     ) -> Result<(bool, bool)> {
         let mut progress = false;
-        while self.scheduler.has_available_slot() {
+        'admit: while self.scheduler.has_available_slot() {
+            self.scheduler.advance_to(super::observation::monotonic_ns())?;
             let now = std::time::Instant::now();
-            for incoming in self.pending.iter_mut().chain(self.parked.iter_mut().map(|(incoming, _)| incoming)) {
+            let mut selections = None;
+            let pricing = HostRestorePricing {
+                scheduler: &self.scheduler, row_latency: &self.row_restore_latency, prefill_rate: self.prefill_rate,
+            };
+            for incoming in self.pending.iter_mut().chain(self.parked.iter_mut().map(|(r, _)| r)) {
                 if incoming.pool_plan.is_none()
                     && let Some(store) = self.store.as_mut().filter(|store| store.pooled())
                 {
-                    begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
+                    begin_pool_lookup(&self.scheduler, store.as_mut(), incoming);
                 }
-                incoming.poll_pool_lookup();
+                incoming.poll_pool_lookup(&pricing, self.store.as_deref_mut());
                 incoming.poll_restore_wait(now);
+                if incoming.awaits_coalesce() {
+                    let scheduler = &self.scheduler;
+                    incoming.poll_coalesce_wait(scheduler, now, || {
+                        selections.get_or_insert_with(|| scheduler.checkpoint_planning_scope());
+                    });
+                }
             }
             // Full scheduler stats would scan every cached checkpoint on each pass.
             let resources = (
@@ -3273,61 +3423,89 @@ impl<'a> Worker<'a> {
                 self.scheduler.free_snapshot_count(),
                 self.scheduler.free_slot_count(),
             );
-            let now = std::time::Instant::now();
-            let eligible = |incoming: &Incoming| {
-                !incoming
-                    .blocked
-                    .is_some_and(|block| block.is_blocked(resources))
-                    && !incoming.awaits_pool(now)
+            let speculative = !self.config.speculative_widths.is_empty();
+            let can_coalesce = self.scheduler.policy().prefix_coalesce_max_wait_ms > 0
+                && self.scheduler.has_inflight_prefill_leader();
+            // A deferral changes only the queue entry. Scan on with the same GPU
+            // storage quotes; the first admission attempt ends their lifetime.
+            let mut candidates = self.parked.iter_mut().enumerate()
+                .map(|(i, (r, _))| (true, i, r))
+                .chain(self.pending.iter_mut().enumerate().map(|(i, r)| (false, i, r)));
+            let (is_parked, position, spec, preplanned, pool_plan_refreshed) = loop {
+                let Some((is_parked, i, incoming)) = candidates.next() else { break 'admit };
+                if !incoming.admission_eligible(resources, std::time::Instant::now()) {
+                    continue;
+                }
+                if incoming.cancelled.load(Ordering::Acquire) {
+                    if is_parked {
+                        let (request, parked) = self.parked.remove(i).unwrap();
+                        request.finish_cancelled(parked.carried);
+                    } else {
+                        self.pending.remove(i).unwrap().record_cancelled();
+                    }
+                    continue 'admit;
+                }
+                if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
+                    incoming.reject_admission("logprobs are not available in this model core".into());
+                    if is_parked { self.parked.remove(i); } else { self.pending.remove(i); }
+                    continue 'admit;
+                }
+                let mut refreshed = self.store.as_mut().filter(|store| store.pooled())
+                    .is_some_and(|store| begin_pool_lookup(&self.scheduler, store.as_mut(), incoming));
+                if incoming.awaits_pool(std::time::Instant::now()) {
+                    continue;
+                }
+                let prompt_logprobs = incoming.prompt_scored < incoming.prompt_score_end;
+                let mut spec = None;
+                let mut plan = None;
+                if !is_parked && incoming.blocked.is_none() && incoming.restore_wait.started.is_none()
+                    && !prompt_logprobs && !incoming.coalesce_wait.completed
+                    && can_coalesce
+                {
+                    if let Some(existing) = incoming.pool_plan.as_mut() {
+                        if !refreshed {
+                            refreshed = self.scheduler.refresh_admission_plan_in_place(existing).is_ok();
+                        }
+                    } else {
+                        let built = spec.get_or_insert_with(|| incoming.spec(speculative));
+                        plan = self.scheduler.plan_admission_with_core_parameters(built, &incoming.prompt.core_parameters).ok();
+                    }
+                    if let Some(plan_ref) = incoming.pool_plan.as_ref().filter(|_| refreshed).or(plan.as_ref()) {
+                        selections.get_or_insert_with(|| self.scheduler.checkpoint_planning_scope());
+                        if let Some(leader) = self.scheduler.inflight_prefix_leader(plan_ref) {
+                            let host_covers = incoming.host_lookup && self.store.as_mut().is_some_and(|store| {
+                                pricing.covers_leader(store.as_mut(), incoming.pool_lookup.as_ref(), plan_ref, leader, &incoming.prompt)
+                            });
+                            if !host_covers {
+                                let wait = incoming.prefix_coalesce_budget(
+                                    &self.scheduler, plan_ref.resident_tokens(), leader.matched_tokens, self.prefill_rate,
+                                );
+                                if !wait.is_zero() {
+                                    incoming.coalesce_wait.defer(
+                                        leader,
+                                        wait,
+                                        self.scheduler.prefix_coalesce_stamp(),
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                let spec = spec.unwrap_or_else(|| incoming.spec(speculative));
+                break (is_parked, i, spec, plan, refreshed);
             };
-            let parked = self
-                .parked
-                .iter()
-                .position(|(incoming, _)| eligible(incoming));
-            let (mut incoming, parked, position) = match parked {
-                Some(index) => {
-                    let (incoming, parked) = self.parked.remove(index).unwrap();
-                    (incoming, Some(parked), index)
-                }
-                None => {
-                    let Some(index) = self.pending.iter().position(eligible) else {
-                        break;
-                    };
-                    (self.pending.remove(index).unwrap(), None, index)
-                }
-            };
-            if incoming.cancelled.load(Ordering::Acquire) {
-                if let Some(parked) = &parked {
-                    incoming.finish_cancelled(parked.carried);
-                } else {
-                    incoming.record_cancelled();
-                }
-                continue;
-            }
-            if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
-                incoming.reject_admission("logprobs are not available in this model core".into());
-                continue;
-            }
-            let plan_refreshed = if let Some(store) =
-                self.store.as_mut().filter(|store| store.pooled())
-            {
-                begin_pool_lookup(&mut self.scheduler, store.as_mut(), &mut incoming)
+            drop(selections);
+            let (mut incoming, parked) = if is_parked {
+                let (incoming, parked) = self.parked.remove(position).unwrap();
+                (incoming, Some(parked))
             } else {
-                false
+                (self.pending.remove(position).unwrap(), None)
             };
-            if incoming.awaits_pool(std::time::Instant::now()) {
-                match parked {
-                    Some(parked) => self.parked.insert(position, (incoming, parked)),
-                    None => self.pending.insert(position, incoming),
-                }
-                continue;
-            }
             let pending_pool_answer = incoming.pool_lookup.as_ref().is_some_and(|ticket| {
                 matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
             });
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
-            let speculative = !self.config.speculative_widths.is_empty();
-            let spec = incoming.spec(speculative);
             let unmasked_reasoning = incoming.speculative_grammar_reasoning();
             let grammar_mask_active = incoming.prompt.grammar.is_some() && !unmasked_reasoning;
             // Non-speculative cores do not gate verification width on `grammar_enabled`, so
@@ -3335,8 +3513,6 @@ impl<'a> Worker<'a> {
             // mask toggling at `</think>` and reasoning re-entry without re-running `Restore`.
             let device_grammar_enabled =
                 incoming.prompt.grammar.is_some() && (!unmasked_reasoning || !speculative);
-            self.scheduler
-                .advance_to(super::observation::monotonic_ns())?;
             let mut moved_any = false;
             let mut migration_error: Option<Error> = None;
             let moved_ref = &mut moved_any;
@@ -3366,6 +3542,13 @@ impl<'a> Worker<'a> {
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
+                let (queued_plan, plan_is_fresh) = match preplanned {
+                    Some(plan) => (Some(QueuedPlan::Owned(plan)), true),
+                    None => (
+                        incoming.pool_plan.as_ref().map(QueuedPlan::Borrowed),
+                        pool_plan_refreshed,
+                    ),
+                };
                 admit_with_host_store(
                     &mut self.scheduler,
                     store.as_mut(),
@@ -3375,8 +3558,8 @@ impl<'a> Worker<'a> {
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
                         pool_lookup: incoming.pool_lookup.as_ref(),
-                        queued_plan: incoming.pool_plan.as_ref(),
-                        plan_refreshed,
+                        queued_plan,
+                        plan_refreshed: plan_is_fresh,
                         accounting: checkpoint_accounting,
                     },
                     self.prefill_rate,
@@ -3385,6 +3568,16 @@ impl<'a> Worker<'a> {
                     &mut incoming.restore_wait,
                     migrate,
                 )
+            } else if let Some(plan) = preplanned {
+                admit_planned_with_device_tiering(
+                    &mut self.scheduler,
+                    spec,
+                    plan,
+                    None,
+                    checkpoint_accounting,
+                    migrate,
+                )
+                .map(|admitted| HostAdmission::Admitted(admitted.handle, None))
             } else {
                 admit_with_checkpoint_accounting(
                     &mut self.scheduler,
@@ -5202,7 +5395,7 @@ impl<'a> Worker<'a> {
             2_000_000u64.saturating_add(transfer_ns)
         };
         let mut progress = !events.is_empty();
-        let mut requeued = Vec::new();
+        let mut sampled = None;
         let mut released = false;
         let mut fetched = false;
         for event in events {
@@ -5228,17 +5421,21 @@ impl<'a> Worker<'a> {
                         .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
                     self.scheduler.unpin_checkpoint(checkpoint)?;
                     released = true;
+                    sampled = None;
                 }
                 StoreEvent::Deferred { checkpoint, reason } => {
                     self.scheduler.unpin_checkpoint(checkpoint)?;
                     released = true;
+                    sampled = None;
                     if !self.deferred_stores.iter().any(|(id, _)| *id == checkpoint) {
                         self.deferred_stores.push((checkpoint, reason));
                     }
                 }
                 StoreEvent::Fetched { key, result } => {
                     self.row_restore_latency.finish(&key, result.is_ok());
-                    requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
+                    for handle in self.scheduler.finish_inbound(key, result.is_ok())? {
+                        self.requeue(handle, false);
+                    }
                     if let Ok(bytes) = result
                         && let Some(id) = self.scheduler.cache().ready_by_prefix(&key)
                     {
@@ -5249,6 +5446,7 @@ impl<'a> Worker<'a> {
                     // changing free counts. Its completion must still wake admissions.
                     released = true;
                     fetched = true;
+                    sampled = None;
                 }
                 StoreEvent::ExportRequested {
                     export,
@@ -5263,12 +5461,13 @@ impl<'a> Worker<'a> {
                         .unwrap_or_else(|e| e.into_inner())
                         .is_sleeping;
                     if self.draining_for_sleep || is_sleeping {
-                        store.export_refused(export, flare_selene::ExportRefusal::Busy);
+                        self.store.as_mut().unwrap()
+                            .export_refused(export, flare_selene::ExportRefusal::Busy);
                     } else {
-                        let next = next_admission(&self.scheduler, &self.parked, &self.pending);
+                        let next = *sampled.get_or_insert_with(|| self.store_admission(released, fetched));
                         serve_export(
                             &mut self.scheduler,
-                            store.as_mut(),
+                            self.store.as_deref_mut().unwrap(),
                             &mut self.exports,
                             next,
                             export,
@@ -5281,10 +5480,12 @@ impl<'a> Worker<'a> {
                     if let Some(id) = self.exports.remove(&export) {
                         self.scheduler.unpin_checkpoint(id)?;
                         released = true;
+                        sampled = None;
                     }
                 }
             }
         }
+        let store = self.store.as_mut().unwrap();
         // Eviction notices precede the next `store`, so a pool never learns of a
         // replacement before the removal it replaces.
         for evicted in self.scheduler.take_evictions() {
@@ -5295,22 +5496,6 @@ impl<'a> Worker<'a> {
         }
         for key in self.scheduler.take_reused() {
             store.reused(key);
-        }
-        if released || fetched {
-            for incoming in self
-                .pending
-                .iter_mut()
-                .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
-            {
-                let clear = match incoming.blocked {
-                    Some(AdmissionBlock::Capacity(_)) => released,
-                    Some(AdmissionBlock::StoreInbound) => fetched,
-                    None => false,
-                };
-                if clear {
-                    incoming.blocked = None;
-                }
-            }
         }
         struct PendingStore {
             publication: PublishedCheckpoint,
@@ -5393,12 +5578,35 @@ impl<'a> Worker<'a> {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
+        if pending.list.is_empty() && self.deferred_copyouts.is_empty() {
+            if (released || fetched) && sampled.is_none() {
+                let _ = self.store_admission(released, fetched);
+            }
+            self.copyout_resources = None;
+            let mut active_queue_retries = HashSet::new();
+            for &(id, reason) in &waiting {
+                if reason == StoreReason::Queue {
+                    active_queue_retries.insert(id);
+                    self.queue_retry_seq.entry(id).or_insert_with(|| {
+                        self.next_queue_retry_seq = self.next_queue_retry_seq.wrapping_add(1);
+                        self.next_queue_retry_seq
+                    });
+                }
+            }
+            self.queue_retry_seq
+                .retain(|id, _| active_queue_retries.contains(id));
+            self.deferred_stores = waiting;
+            // Store gauges change without events, so they are refreshed every pass.
+            self.metrics.store(self.store.as_ref().unwrap().stats());
+            return Ok(progress);
+        }
+        let next = sampled.unwrap_or_else(|| self.store_admission(released, fetched));
+        let store = self.store.as_mut().unwrap();
         let resources = CopyoutResources {
             completed: self.scheduler.completed(),
             scheduler: self.scheduler.stats(),
             exports: self.exports.len(),
-            next: next_admission(&self.scheduler, &self.parked, &self.pending)
-                .map(|next| (next.prompt_tokens, next.max_new_tokens, next.growable)),
+            next: next.map(|next| (next.prompt_tokens, next.max_new_tokens, next.growable)),
         };
         let retry_copyouts = retry || progress || self.copyout_resources != Some(resources);
         self.copyout_resources = Some(resources);
@@ -5566,7 +5774,6 @@ impl<'a> Worker<'a> {
                 }
                 continue;
             }
-            let next = next_admission(&self.scheduler, &self.parked, &self.pending);
             if !self.scheduler.export_fits(publication.id, next) {
                 blocked_ancestors.insert(publication.key, None);
                 if !prev_deferred_copyouts.contains(&publication.id) {
@@ -5694,9 +5901,6 @@ impl<'a> Worker<'a> {
         self.deferred_stores = waiting;
         // Store gauges change without events, so they are refreshed every pass.
         self.metrics.store(store.stats());
-        for handle in requeued {
-            self.requeue(handle, false);
-        }
         Ok(progress)
     }
 
@@ -5842,33 +6046,124 @@ impl<'a> Worker<'a> {
     }
 }
 
-/// The request admission would take next, as the export headroom check sees it:
-/// the first eligible one, parked before pending, as the admission loop picks.
-fn next_admission(
-    scheduler: &RequestScheduler,
-    parked: &VecDeque<(Incoming, Parked<'_>)>,
-    pending: &VecDeque<Incoming>,
-) -> Option<crate::scheduler::NextAdmission> {
-    let resources = (
-        scheduler.completed(),
-        scheduler.free_page_count(),
-        scheduler.free_snapshot_count(),
-        scheduler.free_slot_count(),
-    );
-    parked
-        .iter()
-        .map(|(incoming, _)| incoming)
-        .chain(pending)
-        .find(|incoming| {
-            !incoming
-                .blocked
-                .is_some_and(|block| block.is_blocked(resources))
-        })
-        .map(|incoming| crate::scheduler::NextAdmission {
-            prompt_tokens: incoming.prompt.tokens.len(),
-            max_new_tokens: incoming.prompt.max_new_tokens,
-            growable: true,
-        })
+impl Worker<'_> {
+    /// Sample queue demand after store completions, before granting outbound pins.
+    /// Consecutive offers share the sample, but each checks live pin headroom.
+    fn store_admission(&mut self, released: bool, fetched: bool) -> Option<crate::scheduler::NextAdmission> {
+        let scheduler = &self.scheduler;
+        let pricing = HostRestorePricing {
+            scheduler, row_latency: &self.row_restore_latency, prefill_rate: self.prefill_rate,
+        };
+        let resources = (
+            scheduler.completed(),
+            scheduler.free_page_count(),
+            scheduler.free_snapshot_count(),
+            scheduler.free_slot_count(),
+        );
+        let now = std::time::Instant::now();
+        let mut cuts = None;
+        let mut next = None;
+        for incoming in self.parked.iter_mut().map(|(r, _)| r).chain(&mut self.pending) {
+            if released && matches!(incoming.blocked, Some(AdmissionBlock::Capacity(_)))
+                || fetched && incoming.blocked == Some(AdmissionBlock::StoreInbound)
+            {
+                incoming.blocked = None;
+            }
+            incoming.poll_pool_lookup(&pricing, self.store.as_deref_mut());
+            incoming.poll_restore_wait(now);
+            if incoming.awaits_coalesce() {
+                incoming.poll_coalesce_wait(scheduler, now, || {
+                    cuts.get_or_insert_with(|| scheduler.checkpoint_planning_scope());
+                });
+            }
+            if next.is_none()
+                && !incoming.cancelled.load(Ordering::Acquire)
+                && incoming.admission_eligible(resources, now)
+            {
+                next = Some(crate::scheduler::NextAdmission {
+                    prompt_tokens: incoming.prompt.tokens.len(),
+                    max_new_tokens: incoming.prompt.max_new_tokens,
+                    growable: true,
+                });
+            }
+        }
+        next
+    }
+}
+
+struct HostRestorePricing<'a> {
+    scheduler: &'a RequestScheduler,
+    row_latency: &'a RowRestoreLatency,
+    prefill_rate: f64,
+}
+
+struct PricedRestore {
+    hit: flare_selene::HostHit,
+    transfer_seconds: f64,
+    prefill_saved_seconds: f64,
+}
+
+impl HostRestorePricing<'_> {
+    fn covers_leader(
+        &self, store: &mut dyn flare_selene::HostStore, ticket: Option<&flare_selene::pool::LookupTicket>,
+        plan: &crate::scheduler::AdmissionPlan, leader: crate::scheduler::PrefixLeader, prompt: &Prompt,
+    ) -> bool {
+        self.select(store, ticket, plan, leader.matched_tokens, &prompt.data.spans, &prompt.conditioned_inputs, |_| {}).is_some()
+    }
+
+    /// Select a profitable restore for an unscored prompt. Hits arrive deepest first;
+    /// a follower need not price any endpoint shallower than its leader's planned cut.
+    #[allow(clippy::too_many_arguments)]
+    fn select(
+        &self,
+        store: &mut dyn flare_selene::HostStore,
+        ticket: Option<&flare_selene::pool::LookupTicket>,
+        plan: &crate::scheduler::AdmissionPlan,
+        minimum_tokens: u64,
+        spans: &[std::ops::Range<usize>],
+        images: &[crate::frontend::images::PreparedImageInput],
+        mut sample: impl FnMut((u64, f64, f64)),
+    ) -> Option<PricedRestore> {
+        let history = plan.history();
+        let resident = plan.resident_tokens();
+        let mut before = u64::MAX;
+        let mut inputs = None;
+        while let Some(hit) = store.lookup_for(ticket, history, resident, before) {
+            if hit.consumed_tokens < minimum_tokens {
+                break;
+            }
+            let depth = hit.consumed_tokens;
+            let saved = estimated_prefill_saved_ns(
+                self.scheduler, history.token_count() as usize, resident, depth, false, spans,
+                inputs.get_or_insert_with(|| conditioned_inputs_from_images(images)), self.prefill_rate,
+            ) as f64 * 1e-9;
+            let mut quote = |hit: flare_selene::HostHit| {
+                let transfer = if hit.pages == 0 {
+                    hit.estimated_seconds.max(self.row_latency.estimate_seconds(row_restore_source(&hit)))
+                } else {
+                    hit.estimated_seconds
+                };
+                sample((depth - resident, transfer, saved));
+                flare_selene::worth_restore(transfer, saved).then_some(PricedRestore {
+                    hit, transfer_seconds: transfer, prefill_saved_seconds: saved,
+                })
+            };
+            let pooled_row = hit.pooled && hit.pages == 0;
+            if let Some(restore) = quote(hit) {
+                return Some(restore);
+            }
+            // A local copy at the same endpoint can beat the pooled row's latency floor.
+            if pooled_row
+                && let Some(local) = store.lookup(history, resident, before)
+                && !local.pooled && local.consumed_tokens == depth
+                && let Some(restore) = quote(local)
+            {
+                return Some(restore);
+            }
+            before = depth;
+        }
+        None
+    }
 }
 
 /// Answers one export request in the iteration it arrived: validate, check
@@ -5923,7 +6218,7 @@ fn issue_pool_lookup(incoming: &mut Incoming, store: &mut dyn flare_selene::Host
 }
 
 fn begin_pool_lookup(
-    scheduler: &mut RequestScheduler,
+    scheduler: &RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
     incoming: &mut Incoming,
 ) -> bool {
@@ -6124,30 +6419,6 @@ fn estimated_prefill_saved_ns(
         })
 }
 
-/// Estimated GPU prefill seconds saved by starting at `candidate_tokens` instead of
-/// `resident_tokens`.
-fn estimated_prefill_saved_seconds(
-    scheduler: &RequestScheduler,
-    spec: &RequestSpec,
-    prefill_spans: &[std::ops::Range<usize>],
-    conditioned_inputs: &[crate::scheduler::ConditionedInput],
-    resident_tokens: u64,
-    candidate_tokens: u64,
-    fallback_prefill_rate: f64,
-) -> f64 {
-    estimated_prefill_saved_ns(
-        scheduler,
-        spec.prompt.len(),
-        resident_tokens,
-        candidate_tokens,
-        spec.prompt_logprobs,
-        prefill_spans,
-        conditioned_inputs,
-        fallback_prefill_rate,
-    ) as f64
-        * 1e-9
-}
-
 fn conditioned_inputs_from_images(
     images: &[crate::frontend::images::PreparedImageInput],
 ) -> Vec<crate::scheduler::ConditionedInput> {
@@ -6157,13 +6428,18 @@ fn conditioned_inputs_from_images(
         .collect()
 }
 
+enum QueuedPlan<'a> {
+    Borrowed(&'a crate::scheduler::AdmissionPlan),
+    Owned(crate::scheduler::AdmissionPlan),
+}
+
 struct HostAdmissionProbe<'a> {
     spec: RequestSpec,
     prefill_spans: &'a [std::ops::Range<usize>],
     conditioned_images: &'a [crate::frontend::images::PreparedImageInput],
     core_parameters: &'a crate::model::CoreParameters,
     pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
-    queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
+    queued_plan: Option<QueuedPlan<'a>>,
     plan_refreshed: bool,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 }
@@ -6192,8 +6468,13 @@ fn admit_with_host_store<'m>(
         accounting,
     } = probe;
     let plan = match (queued_plan, plan_refreshed) {
-        (Some(plan), true) => plan.clone(),
-        (Some(plan), false) => {
+        (Some(QueuedPlan::Owned(plan)), true) => plan,
+        (Some(QueuedPlan::Owned(mut plan)), false) => {
+            scheduler.refresh_admission_plan_in_place(&mut plan)?;
+            plan
+        }
+        (Some(QueuedPlan::Borrowed(plan)), true) => plan.clone(),
+        (Some(QueuedPlan::Borrowed(plan)), false) => {
             let mut plan = plan.clone();
             scheduler.refresh_admission_plan_in_place(&mut plan)?;
             plan
@@ -6219,77 +6500,17 @@ fn admit_with_host_store<'m>(
                 None,
             ));
         }
-        let conditioned_inputs = conditioned_inputs_from_images(conditioned_images);
-        let mut outcome = LookupOutcome::NoMatch;
-        let mut before = u64::MAX;
         let mut cost_samples = Vec::new();
-        let selected = loop {
-            let Some(hit) =
-                store.lookup_for(pool_lookup, plan.history(), plan.resident_tokens(), before)
-            else {
-                break None;
-            };
-            let missing_tokens = hit.consumed_tokens.saturating_sub(plan.resident_tokens());
-            let prefill_saved_seconds = estimated_prefill_saved_seconds(
-                scheduler,
-                &spec,
-                prefill_spans,
-                &conditioned_inputs,
-                plan.resident_tokens(),
-                hit.consumed_tokens,
-                prefill_rate,
-            );
-            let source = row_restore_source(&hit);
-            let transfer_seconds = if hit.pages == 0 {
-                hit.estimated_seconds
-                    .max(row_restore_latency.estimate_seconds(source))
-            } else {
-                hit.estimated_seconds
-            };
-            cost_samples.push((missing_tokens, transfer_seconds, prefill_saved_seconds));
-            if flare_selene::worth_restore(transfer_seconds, prefill_saved_seconds) {
-                break Some((hit, source, transfer_seconds, prefill_saved_seconds));
-            }
-            // A slow pooled row-only source can be ranked ahead of an affordable local copy
-            // at the same endpoint. Check the local store before shrinking `before` past it.
-            if hit.pooled
-                && hit.pages == 0
-                && let Some(local_hit) =
-                    store.lookup(plan.history(), plan.resident_tokens(), before)
-                && !local_hit.pooled
-                && local_hit.consumed_tokens == hit.consumed_tokens
-            {
-                let local_source = row_restore_source(&local_hit);
-                let local_transfer_seconds = if local_hit.pages == 0 {
-                    local_hit
-                        .estimated_seconds
-                        .max(row_restore_latency.estimate_seconds(local_source))
-                } else {
-                    local_hit.estimated_seconds
-                };
-                cost_samples.push((
-                    missing_tokens,
-                    local_transfer_seconds,
-                    prefill_saved_seconds,
-                ));
-                if flare_selene::worth_restore(local_transfer_seconds, prefill_saved_seconds) {
-                    break Some((
-                        local_hit,
-                        local_source,
-                        local_transfer_seconds,
-                        prefill_saved_seconds,
-                    ));
-                }
-            }
-            outcome = LookupOutcome::CostRejected;
-            before = hit.consumed_tokens;
-        };
+        let pricing = HostRestorePricing { scheduler, row_latency: row_restore_latency, prefill_rate };
+        let selected = pricing.select(store, pool_lookup, &plan, 0, prefill_spans, conditioned_images,
+            |sample| cost_samples.push(sample));
         let record_cost_samples = |samples: &[(u64, f64, f64)]| {
             for &(missing, transfer, saved) in samples {
                 metrics.host_lookup_cost(missing, transfer, saved);
             }
         };
-        let Some((hit, source, transfer_seconds, prefill_saved_seconds)) = selected else {
+        let Some(PricedRestore { hit, transfer_seconds, prefill_saved_seconds }) = selected else {
+            let outcome = if cost_samples.is_empty() { LookupOutcome::NoMatch } else { LookupOutcome::CostRejected };
             let handle = admit_planned_with_device_tiering(
                 scheduler,
                 spec,
@@ -6378,7 +6599,7 @@ fn admit_with_host_store<'m>(
         let row_only = hit.pages == 0;
         let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
         if row_only {
-            row_restore_latency.start(key, source);
+            row_restore_latency.start(key, row_restore_source(&hit));
         }
         if store.fetch(hit, ticket).is_err() {
             if row_only {
@@ -6789,6 +7010,7 @@ mod tests {
             host_lookup_outcome: None,
             pool_plan: None,
             restore_wait: RestoreWait::default(),
+            coalesce_wait: PrefixCoalesceWait::default(),
             grammar_reasoning_mode: None,
             one_shot_mask: None,
         };

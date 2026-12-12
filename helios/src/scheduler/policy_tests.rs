@@ -1822,6 +1822,30 @@ fn prerequisite_cohort_accounts_for_ready_batch_mates() {
 }
 
 #[test]
+fn prefix_policy_rejects_invalid_values_without_replacing_the_active_policy() {
+    let mut scheduler = engine(1, false);
+    let accepted = PolicyConfig {
+        prefix_coalesce_max_wait_ms: 10,
+        prefix_coalesce_min_wait_ms: 10,
+        ..Default::default()
+    };
+    scheduler.configure_policy(accepted).unwrap();
+    for invalid in [f64::NEG_INFINITY, -0.01, f64::NAN, f64::INFINITY] {
+        assert!(scheduler.configure_policy(PolicyConfig {
+            prefix_coalesce_wait_fraction: invalid, ..accepted
+        }).is_err());
+    }
+    for (min, max) in [(11, 10), (0, 15001), (0, u64::MAX), (u64::MAX, 0)] {
+        assert!(scheduler.configure_policy(PolicyConfig {
+            prefix_coalesce_min_wait_ms: min, prefix_coalesce_max_wait_ms: max, ..accepted
+        }).is_err());
+    }
+    let policy = scheduler.policy();
+    assert_eq!(policy.prefix_coalesce_wait_fraction, accepted.prefix_coalesce_wait_fraction);
+    assert_eq!((policy.prefix_coalesce_min_wait_ms, policy.prefix_coalesce_max_wait_ms), (10, 10));
+}
+
+#[test]
 fn invalid_utility_configuration_is_rejected_before_admission() {
     for fraction in [-0.1, 1.1, f64::INFINITY, f64::NAN] {
         assert!(engine(1, false).configure_policy(PolicyConfig {
