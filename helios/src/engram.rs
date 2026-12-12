@@ -33,10 +33,23 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatherOutcome {
+    Ram,
+    Cache,
+    Disk,
+    Mixed,
+}
+
 #[derive(Default)]
 pub(crate) struct Stats {
-    gathers: AtomicU64,
-    gather_ns: AtomicU64,
+    gathers_ram: AtomicU64,
+    gathers_cache: AtomicU64,
+    gathers_disk: AtomicU64,
+    gathers_mixed: AtomicU64,
+    gather_ram_ns: AtomicU64,
+    gather_cache_ns: AtomicU64,
+    gather_disk_ns: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -55,6 +68,49 @@ pub(crate) struct Stats {
 }
 
 impl Stats {
+    fn record_gather(
+        &self,
+        count: u64,
+        outcome: GatherOutcome,
+        ram_ns: u64,
+        cache_ns: u64,
+        disk_ns: u64,
+    ) {
+        let outcome_counter = match outcome {
+            GatherOutcome::Ram => &self.gathers_ram,
+            GatherOutcome::Cache => &self.gathers_cache,
+            GatherOutcome::Disk => &self.gathers_disk,
+            GatherOutcome::Mixed => &self.gathers_mixed,
+        };
+        outcome_counter.fetch_add(count, Ordering::Relaxed);
+        if ram_ns != 0 {
+            self.gather_ram_ns.fetch_add(ram_ns, Ordering::Relaxed);
+        }
+        if cache_ns != 0 {
+            self.gather_cache_ns.fetch_add(cache_ns, Ordering::Relaxed);
+        }
+        if disk_ns != 0 {
+            self.gather_disk_ns.fetch_add(disk_ns, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    fn total_gathers(&self) -> u64 {
+        self.gathers_ram
+            .load(Ordering::Relaxed)
+            .saturating_add(self.gathers_cache.load(Ordering::Relaxed))
+            .saturating_add(self.gathers_disk.load(Ordering::Relaxed))
+            .saturating_add(self.gathers_mixed.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    fn total_gather_ns(&self) -> u64 {
+        self.gather_ram_ns
+            .load(Ordering::Relaxed)
+            .saturating_add(self.gather_cache_ns.load(Ordering::Relaxed))
+            .saturating_add(self.gather_disk_ns.load(Ordering::Relaxed))
+    }
+
     #[cfg(all(test, feature = "server"))]
     pub(crate) fn record_for_test(
         &self,
@@ -63,12 +119,27 @@ impl Stats {
         prefetch_rows_loaded: u64,
         prefetch_errors: u64,
     ) {
-        self.gathers.store(gathers, Ordering::Relaxed);
+        self.gathers_ram.store(gathers, Ordering::Relaxed);
+        self.gathers_cache.store(0, Ordering::Relaxed);
+        self.gathers_disk.store(0, Ordering::Relaxed);
+        self.gathers_mixed.store(0, Ordering::Relaxed);
         self.cache_bytes.store(cache_bytes, Ordering::Relaxed);
         self.prefetch_rows_loaded
             .store(prefetch_rows_loaded, Ordering::Relaxed);
         self.prefetch_errors
             .store(prefetch_errors, Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn record_gather_breakdown_for_test(
+        &self,
+        [ram, cache, disk, mixed]: [u64; 4],
+        [ram_ns, cache_ns, disk_ns]: [u64; 3],
+    ) {
+        self.record_gather(ram, GatherOutcome::Ram, ram_ns, 0, 0);
+        self.record_gather(cache, GatherOutcome::Cache, 0, cache_ns, 0);
+        self.record_gather(disk, GatherOutcome::Disk, 0, 0, disk_ns);
+        self.record_gather(mixed, GatherOutcome::Mixed, 0, 0, 0);
     }
 
     #[cfg(all(test, feature = "server"))]
@@ -87,19 +158,35 @@ impl Stats {
     #[cfg(feature = "server")]
     fn render_iter<'a>(stores: impl Iterator<Item = &'a Self> + Clone, text: &mut String) {
         type Field = fn(&Stats) -> &AtomicU64;
+        let (mut ram_gathers, mut cache_gathers, mut disk_gathers, mut mixed_gathers) =
+            (0u64, 0u64, 0u64, 0u64);
+        let (mut ram_ns, mut cache_ns, mut disk_ns) = (0u64, 0u64, 0u64);
+        for stats in stores.clone() {
+            ram_gathers = ram_gathers.saturating_add(stats.gathers_ram.load(Ordering::Relaxed));
+            cache_gathers =
+                cache_gathers.saturating_add(stats.gathers_cache.load(Ordering::Relaxed));
+            disk_gathers = disk_gathers.saturating_add(stats.gathers_disk.load(Ordering::Relaxed));
+            mixed_gathers =
+                mixed_gathers.saturating_add(stats.gathers_mixed.load(Ordering::Relaxed));
+            ram_ns = ram_ns.saturating_add(stats.gather_ram_ns.load(Ordering::Relaxed));
+            cache_ns = cache_ns.saturating_add(stats.gather_cache_ns.load(Ordering::Relaxed));
+            disk_ns = disk_ns.saturating_add(stats.gather_disk_ns.load(Ordering::Relaxed));
+        }
+        let total_gathers = ram_gathers
+            .saturating_add(cache_gathers)
+            .saturating_add(disk_gathers)
+            .saturating_add(mixed_gathers);
+        let total_gather_ns = ram_ns.saturating_add(cache_ns).saturating_add(disk_ns);
+        let _ = writeln!(
+            text,
+            "# HELP flare_engram_gathers_total Embedding row gathers, excluding the wait for GPU-produced IDs.
+# TYPE flare_engram_gathers_total counter
+flare_engram_gathers_total {total_gathers}
+# HELP flare_engram_gather_nanoseconds_total Wall time staging embedding row gathers before signaling readiness, excluding deferred row-cache insertion.
+# TYPE flare_engram_gather_nanoseconds_total counter
+flare_engram_gather_nanoseconds_total {total_gather_ns}"
+        );
         for (name, kind, help, field) in [
-            (
-                "gathers_total",
-                "counter",
-                "Embedding row gathers, excluding the wait for GPU-produced IDs.",
-                (|s: &Self| &s.gathers) as Field,
-            ),
-            (
-                "gather_nanoseconds_total",
-                "counter",
-                "Wall time staging embedding row gathers before signaling readiness, excluding deferred row-cache insertion.",
-                (|s: &Self| &s.gather_ns) as Field,
-            ),
             (
                 "row_cache_hits_total",
                 "counter",
@@ -197,6 +284,31 @@ impl Stats {
             let _ = writeln!(
                 text,
                 "# HELP flare_engram_{name} {help}\n# TYPE flare_engram_{name} {kind}\nflare_engram_{name} {total}"
+            );
+        }
+        let _ = writeln!(
+            text,
+            "# HELP flare_engram_gather_source_nanoseconds_total Wall time staging foreground embedding row gathers before signaling readiness by delivery phase: ram (resident tables and uncached padding-only gathers), cache (row-cache lookup and hit staging), and disk (foreground disk fetches and miss staging, including resident scale copies for disk-fetched rows). Excludes advisory warming and deferred row-cache insertion; sums to flare_engram_gather_nanoseconds_total for tables owned by this process.\n# TYPE flare_engram_gather_source_nanoseconds_total counter"
+        );
+        for (source, total) in [("ram", ram_ns), ("cache", cache_ns), ("disk", disk_ns)] {
+            let _ = writeln!(
+                text,
+                "flare_engram_gather_source_nanoseconds_total{{source=\"{source}\"}} {total}"
+            );
+        }
+        let _ = writeln!(
+            text,
+            "# HELP flare_engram_gather_outcomes_total Foreground embedding row gathers by delivery outcome: ram (resident tables or uncached padding-only gathers), cache (row-cache hits without disk reads, or cached padding-only gathers), disk (disk reads without row-cache hits), and mixed (row-cache hits and disk reads in the same gather or coalesced multi-lane batch). Sums to flare_engram_gathers_total for tables owned by this process.\n# TYPE flare_engram_gather_outcomes_total counter"
+        );
+        for (outcome, total) in [
+            ("ram", ram_gathers),
+            ("cache", cache_gathers),
+            ("disk", disk_gathers),
+            ("mixed", mixed_gathers),
+        ] {
+            let _ = writeln!(
+                text,
+                "flare_engram_gather_outcomes_total{{outcome=\"{outcome}\"}} {total}"
             );
         }
     }
@@ -2673,6 +2785,13 @@ pub(crate) fn consumes(kind: GraphKind) -> bool {
 
 #[cfg(test)]
 mod tests {
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -2967,8 +3086,8 @@ mod tests {
             .gather_into_output(&planes, &ids, &mut output)
             .unwrap();
         assert!(pending);
-        assert_eq!(stats.gathers.load(Ordering::Relaxed), 1);
-        let gather_ns_before_commit = stats.gather_ns.load(Ordering::Relaxed);
+        assert_eq!(stats.total_gathers(), 1);
+        let gather_ns_before_commit = stats.total_gather_ns();
         assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 0);
         let mut ref_output = vec![0x3cu8; ids.len() * 90];
         reference.gather(&planes, &ids, &mut ref_output).unwrap();
@@ -2984,9 +3103,9 @@ mod tests {
         assert_eq!(&output[350..360], &[0u8; 10]);
 
         reader.commit_misses();
-        assert_eq!(stats.gathers.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.total_gathers(), 1);
         assert_eq!(
-            stats.gather_ns.load(Ordering::Relaxed),
+            stats.total_gather_ns(),
             gather_ns_before_commit
         );
         assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 2);
@@ -3330,8 +3449,13 @@ mod tests {
         let stores: Vec<Arc<Stats>> = (1u64..=4)
             .map(|rank| {
                 let s = Arc::new(Stats::default());
-                s.gathers.store(rank * 10, Ordering::Relaxed);
-                s.gather_ns.store(rank * 100, Ordering::Relaxed);
+                s.gathers_ram.store(rank, Ordering::Relaxed);
+                s.gathers_cache.store(rank * 2, Ordering::Relaxed);
+                s.gathers_disk.store(rank * 3, Ordering::Relaxed);
+                s.gathers_mixed.store(rank * 4, Ordering::Relaxed);
+                s.gather_ram_ns.store(rank * 10, Ordering::Relaxed);
+                s.gather_cache_ns.store(rank * 30, Ordering::Relaxed);
+                s.gather_disk_ns.store(rank * 60, Ordering::Relaxed);
                 s.hits.store(rank * 3, Ordering::Relaxed);
                 s.misses.store(rank * 5, Ordering::Relaxed);
                 s.evictions.store(rank * 7, Ordering::Relaxed);
@@ -3382,7 +3506,14 @@ mod tests {
             ("flare_engram_prefetch_rows_loaded_total", "counter", 370),
             ("flare_engram_prefetch_errors_total", "counter", 20),
         ];
-        assert_eq!(aggregated.lines().count(), expected_metrics.len() * 3);
+        let expected_source_ns = [("ram", 100u64), ("cache", 300), ("disk", 600)];
+        let expected_outcomes = [("ram", 10u64), ("cache", 20), ("disk", 30), ("mixed", 40)];
+        assert_eq!(
+            aggregated.lines().count(),
+            expected_metrics.len() * 3
+                + (2 + expected_source_ns.len())
+                + (2 + expected_outcomes.len())
+        );
         let mut prev_pos = 0usize;
         for (metric, kind, expected) in expected_metrics {
             let type_line = format!("# TYPE {metric} {kind}\n");
@@ -3397,27 +3528,61 @@ mod tests {
             );
             prev_pos += val_line.len();
         }
+        let source_type = "# TYPE flare_engram_gather_source_nanoseconds_total counter\n";
+        let pos = aggregated[prev_pos..]
+            .find(source_type)
+            .unwrap_or_else(|| panic!("missing `{source_type}` in order:\n{aggregated}"));
+        prev_pos += pos + source_type.len();
+        for (source, expected) in expected_source_ns {
+            let val_line =
+                format!("flare_engram_gather_source_nanoseconds_total{{source=\"{source}\"}} {expected}\n");
+            assert!(
+                aggregated[prev_pos..].starts_with(&val_line),
+                "expected `{val_line}` in:\n{aggregated}"
+            );
+            prev_pos += val_line.len();
+        }
+        let outcome_type = "# TYPE flare_engram_gather_outcomes_total counter\n";
+        let pos = aggregated[prev_pos..]
+            .find(outcome_type)
+            .unwrap_or_else(|| panic!("missing `{outcome_type}` in order:\n{aggregated}"));
+        prev_pos += pos + outcome_type.len();
+        for (outcome, expected) in expected_outcomes {
+            let val_line =
+                format!("flare_engram_gather_outcomes_total{{outcome=\"{outcome}\"}} {expected}\n");
+            assert!(
+                aggregated[prev_pos..].starts_with(&val_line),
+                "expected `{val_line}` in:\n{aggregated}"
+            );
+            prev_pos += val_line.len();
+        }
 
         // Saturating addition avoids wrapping on extreme counter values.
         let a = Arc::new(Stats::default());
         let b = Arc::new(Stats::default());
         a.disk_bytes.store(u64::MAX - 5, Ordering::Relaxed);
         b.disk_bytes.store(100, Ordering::Relaxed);
+        a.gather_disk_ns.store(u64::MAX - 3, Ordering::Relaxed);
+        b.gather_disk_ns.store(50, Ordering::Relaxed);
+        a.gathers_mixed.store(u64::MAX - 1, Ordering::Relaxed);
+        b.gathers_mixed.store(9, Ordering::Relaxed);
         let mut sat = String::new();
         Stats::render_all(&[a, b], &mut sat);
         assert!(sat.contains(&format!("flare_engram_disk_bytes_total {}\n", u64::MAX)));
+        assert!(sat.contains(&format!(
+            "flare_engram_gather_source_nanoseconds_total{{source=\"disk\"}} {}\n",
+            u64::MAX
+        )));
+        assert!(sat.contains(&format!(
+            "flare_engram_gather_outcomes_total{{outcome=\"mixed\"}} {}\n",
+            u64::MAX
+        )));
     }
 
     #[test]
     fn four_rank_partitioned_workers_warm_advisory_mailboxes_and_aggregate_metrics() {
         use std::io::Write as _;
 
-        struct TempFile(std::path::PathBuf);
-        impl Drop for TempFile {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
 
         // Ensures worker threads wake and exit cleanly even if an assertion panics inside
         // `thread::scope` before the normal shutdown point.
@@ -3627,7 +3792,7 @@ mod tests {
                     &|| buffers[0][1].ready.load(Ordering::Acquire) == 2,
                     &format!("rank {rank} step 2 cached gather"),
                 );
-                assert_eq!(stats.gathers.load(Ordering::Relaxed), 2);
+                assert_eq!(stats.total_gathers(), 2);
                 assert_eq!(stats.misses.load(Ordering::Relaxed), 2);
                 assert_eq!(stats.hits.load(Ordering::Relaxed), 2);
                 assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 4);
@@ -4200,7 +4365,7 @@ mod tests {
             }
             // Coalesced batch deduplicates shared row `2` across both lanes before commit:
             // hits == 0 (would be 1 if run sequentially), misses == 3, gathers == 2 (1 per lane).
-            assert_eq!(stats.gathers.load(Ordering::Relaxed), 2);
+            assert_eq!(stats.total_gathers(), 2);
             assert_eq!(stats.hits.load(Ordering::Relaxed), 0);
             assert_eq!(stats.misses.load(Ordering::Relaxed), 3);
 
@@ -4240,7 +4405,7 @@ mod tests {
         assert!(!stop.load(Ordering::Acquire));
         assert_eq!(all_buffers[0][1].ready.load(Ordering::Acquire), 2);
         assert_eq!(all_buffers[1][1].ready.load(Ordering::Acquire), 2);
-        assert_eq!(stats.gathers.load(Ordering::Relaxed), 4);
+        assert_eq!(stats.total_gathers(), 4);
         assert_eq!(&l0_f0[..w_row], &data[w_row..2 * w_row]);
         assert_eq!(&l1_f0[w_row..2 * w_row], &data[3 * w_row..4 * w_row]);
         assert_eq!(&l0_f1[..w_row], &data[4 * w_row..5 * w_row]);
@@ -4611,5 +4776,471 @@ mod tests {
         });
         assert!(budget.peak_active() >= 1 && budget.peak_active() <= 4);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gather_source_and_outcome_metrics_separate_ram_cache_disk_mixed_and_exclude_warm() {
+
+        let rows = 64usize;
+        let w_bytes = 80usize;
+        let s_bytes = 10usize;
+        let row_bytes = w_bytes + s_bytes;
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-gather-breakdown-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        let bytes: Vec<u8> = (0..rows * row_bytes)
+            .map(|i| ((i * 29 + 7) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = Planes::two(
+            Plane::single(0, 0, rows * w_bytes, w_bytes),
+            Plane::single(0, (rows * w_bytes) as u64, rows * s_bytes, s_bytes),
+        );
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+
+        let assert_sums = |s: &Stats| {
+            let outcome_sum = s.gathers_ram.load(Ordering::Relaxed)
+                + s.gathers_cache.load(Ordering::Relaxed)
+                + s.gathers_disk.load(Ordering::Relaxed)
+                + s.gathers_mixed.load(Ordering::Relaxed);
+            assert_eq!(outcome_sum, s.total_gathers());
+            let ns_sum = s.gather_ram_ns.load(Ordering::Relaxed)
+                + s.gather_cache_ns.load(Ordering::Relaxed)
+                + s.gather_disk_ns.load(Ordering::Relaxed);
+            assert_eq!(ns_sum, s.total_gather_ns());
+        };
+
+        // 1. RAM-resident table: single-lane, direct split mapped-host, and coalesced multi-lane.
+        let ram_stats = Arc::new(Stats::default());
+        let mut ram_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            true,
+            0,
+            16,
+            ram_stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+        let mut out = vec![0u8; 2 * row_bytes];
+        assert!(!ram_reader.gather_into_output(&planes, &[1, 2], &mut out).unwrap());
+        let mut split_w = vec![0u8; 2 * w_bytes];
+        let mut split_s = vec![0u8; 2 * s_bytes];
+        assert!(
+            !ram_reader
+                .gather_resident_split_with_sequence(
+                    &planes,
+                    &[3, 4],
+                    &mut split_w,
+                    Some(&mut split_s),
+                    1,
+                )
+                .unwrap()
+        );
+        let mut l0_w = vec![0u8; w_bytes];
+        let mut l0_s = vec![0u8; s_bytes];
+        let mut l1_w = vec![0u8; w_bytes];
+        let mut l1_s = vec![0u8; s_bytes];
+        let mut lanes = [
+            reader::LaneOutput {
+                weights: &mut l0_w,
+                scales: Some(&mut l0_s),
+            },
+            reader::LaneOutput {
+                weights: &mut l1_w,
+                scales: Some(&mut l1_s),
+            },
+        ];
+        assert!(
+            !ram_reader
+                .gather_batch_into_lanes(&planes, &[&[5], &[6]], &mut lanes, 2)
+                .unwrap()
+        );
+        assert_sums(&ram_stats);
+        assert_eq!(ram_stats.total_gathers(), 4);
+        assert_eq!(ram_stats.gathers_ram.load(Ordering::Relaxed), 4);
+        assert_eq!(ram_stats.gathers_cache.load(Ordering::Relaxed), 0);
+        assert_eq!(ram_stats.gathers_disk.load(Ordering::Relaxed), 0);
+        assert_eq!(ram_stats.gathers_mixed.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            ram_stats.gather_ram_ns.load(Ordering::Relaxed),
+            ram_stats.total_gather_ns()
+        );
+        assert_eq!(ram_stats.gather_cache_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(ram_stats.gather_disk_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(ram_stats.disk_reads.load(Ordering::Relaxed), 0);
+        drop(ram_reader);
+
+        // 2. Disk-backed table with row cache: pure miss, pure hit, mixed, warm exclusion,
+        //    and coalesced multi-lane mixed/hit batches.
+        let cached_stats = Arc::new(Stats::default());
+        let mut cached_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            1 << 20,
+            16,
+            cached_stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        // 2a. Pure miss (zero cache hits, disk fetch).
+        assert!(
+            cached_reader
+                .gather_into_output(&planes, &[1, 2], &mut out)
+                .unwrap()
+        );
+        let gather_ns_pre_commit = cached_stats.total_gather_ns();
+        let cache_ns_pre_commit = cached_stats.gather_cache_ns.load(Ordering::Relaxed);
+        let disk_ns_pre_commit = cached_stats.gather_disk_ns.load(Ordering::Relaxed);
+        cached_reader.commit_misses();
+        // Deferred post-signal cache insertion must not add to pre-signal gather timings.
+        assert_eq!(cached_stats.total_gather_ns(), gather_ns_pre_commit);
+        assert_eq!(
+            cached_stats.gather_cache_ns.load(Ordering::Relaxed),
+            cache_ns_pre_commit
+        );
+        assert_eq!(
+            cached_stats.gather_disk_ns.load(Ordering::Relaxed),
+            disk_ns_pre_commit
+        );
+        assert_sums(&cached_stats);
+        assert_eq!(cached_stats.gathers_disk.load(Ordering::Relaxed), 1);
+        assert_eq!(cached_stats.gathers_cache.load(Ordering::Relaxed), 0);
+        assert_eq!(cached_stats.gathers_mixed.load(Ordering::Relaxed), 0);
+        assert_eq!(cached_stats.gathers_ram.load(Ordering::Relaxed), 0);
+        assert!(cached_stats.gather_disk_ns.load(Ordering::Relaxed) > 0);
+        assert_eq!(cached_stats.gather_ram_ns.load(Ordering::Relaxed), 0);
+
+        // 2b. Pure row-cache hit (zero disk I/O).
+        let disk_ns_after_miss = cached_stats.gather_disk_ns.load(Ordering::Relaxed);
+        let reads_after_miss = cached_stats.disk_reads.load(Ordering::Relaxed);
+        assert!(
+            !cached_reader
+                .gather_into_output(&planes, &[1, 2], &mut out)
+                .unwrap()
+        );
+        assert_sums(&cached_stats);
+        assert_eq!(cached_stats.gathers_cache.load(Ordering::Relaxed), 1);
+        assert_eq!(cached_stats.gathers_disk.load(Ordering::Relaxed), 1);
+        assert_eq!(cached_stats.gathers_mixed.load(Ordering::Relaxed), 0);
+        assert_eq!(cached_stats.gather_disk_ns.load(Ordering::Relaxed), disk_ns_after_miss);
+        assert_eq!(cached_stats.disk_reads.load(Ordering::Relaxed), reads_after_miss);
+
+        // 2c. Mixed gather (row 1 hits cache, row 5 misses to disk).
+        assert!(
+            cached_reader
+                .gather_into_output(&planes, &[1, 5], &mut out)
+                .unwrap()
+        );
+        cached_reader.commit_misses();
+        assert_sums(&cached_stats);
+        assert_eq!(cached_stats.gathers_mixed.load(Ordering::Relaxed), 1);
+        assert_eq!(cached_stats.gathers_cache.load(Ordering::Relaxed), 1);
+        assert_eq!(cached_stats.gathers_disk.load(Ordering::Relaxed), 1);
+        assert!(cached_stats.gather_disk_ns.load(Ordering::Relaxed) > disk_ns_after_miss);
+        assert_eq!(cached_stats.gather_ram_ns.load(Ordering::Relaxed), 0);
+
+        // 2d. Advisory warm performs disk I/O (raising low-level disk_* counters) without
+        //     contaminating foreground gather timings or outcome counts.
+        let gathers_before_warm = cached_stats.total_gathers();
+        let gather_ns_before_warm = cached_stats.total_gather_ns();
+        let cache_ns_before_warm = cached_stats.gather_cache_ns.load(Ordering::Relaxed);
+        let disk_ns_before_warm = cached_stats.gather_disk_ns.load(Ordering::Relaxed);
+        let disk_reads_before_warm = cached_stats.disk_reads.load(Ordering::Relaxed);
+        let low_level_disk_ns_before_warm = cached_stats.disk_plan_ns.load(Ordering::Relaxed)
+            + cached_stats.disk_submit_ns.load(Ordering::Relaxed)
+            + cached_stats.disk_wait_ns.load(Ordering::Relaxed)
+            + cached_stats.disk_complete_ns.load(Ordering::Relaxed);
+        assert_eq!(cached_reader.warm(&planes, &[9, 10, 11, 12]).unwrap(), 4);
+        assert!(cached_stats.disk_reads.load(Ordering::Relaxed) > disk_reads_before_warm);
+        let low_level_disk_ns_after_warm = cached_stats.disk_plan_ns.load(Ordering::Relaxed)
+            + cached_stats.disk_submit_ns.load(Ordering::Relaxed)
+            + cached_stats.disk_wait_ns.load(Ordering::Relaxed)
+            + cached_stats.disk_complete_ns.load(Ordering::Relaxed);
+        assert!(low_level_disk_ns_after_warm > low_level_disk_ns_before_warm);
+        assert_eq!(cached_stats.total_gathers(), gathers_before_warm);
+        assert_eq!(cached_stats.total_gather_ns(), gather_ns_before_warm);
+        assert_eq!(
+            cached_stats.gather_cache_ns.load(Ordering::Relaxed),
+            cache_ns_before_warm
+        );
+        assert_eq!(
+            cached_stats.gather_disk_ns.load(Ordering::Relaxed),
+            disk_ns_before_warm
+        );
+
+        // 2e. Coalesced multi-lane mixed batch (lane 0 hits warmed row 9, lane 1 misses row 15),
+        //     followed by coalesced all-hit batch.
+        let mut bl0_w = vec![0u8; w_bytes];
+        let mut bl0_s = vec![0u8; s_bytes];
+        let mut bl1_w = vec![0u8; w_bytes];
+        let mut bl1_s = vec![0u8; s_bytes];
+        {
+            let mut batch_lanes = [
+                reader::LaneOutput {
+                    weights: &mut bl0_w,
+                    scales: Some(&mut bl0_s),
+                },
+                reader::LaneOutput {
+                    weights: &mut bl1_w,
+                    scales: Some(&mut bl1_s),
+                },
+            ];
+            assert!(
+                cached_reader
+                    .gather_batch_into_lanes(&planes, &[&[9], &[15]], &mut batch_lanes, 3)
+                    .unwrap()
+            );
+        }
+        cached_reader.commit_misses();
+        assert_sums(&cached_stats);
+        assert_eq!(cached_stats.total_gathers(), 5);
+        assert_eq!(cached_stats.gathers_mixed.load(Ordering::Relaxed), 3);
+        let disk_ns_after_batch_mixed = cached_stats.gather_disk_ns.load(Ordering::Relaxed);
+        assert!(disk_ns_after_batch_mixed > disk_ns_before_warm);
+        {
+            let mut batch_lanes = [
+                reader::LaneOutput {
+                    weights: &mut bl0_w,
+                    scales: Some(&mut bl0_s),
+                },
+                reader::LaneOutput {
+                    weights: &mut bl1_w,
+                    scales: Some(&mut bl1_s),
+                },
+            ];
+            assert!(
+                !cached_reader
+                    .gather_batch_into_lanes(&planes, &[&[9], &[15]], &mut batch_lanes, 4)
+                    .unwrap()
+            );
+        }
+        assert_sums(&cached_stats);
+        assert_eq!(cached_stats.total_gathers(), 7);
+        assert_eq!(cached_stats.gathers_cache.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            cached_stats.gather_disk_ns.load(Ordering::Relaxed),
+            disk_ns_after_batch_mixed
+        );
+
+        // Pre-lookup validation failures on Data::Cached must not record bogus cache gathers.
+        let cache_ns_before_invalid = cached_stats.gather_cache_ns.load(Ordering::Relaxed);
+        let mut oversized = vec![0u8; 17 * row_bytes];
+        assert!(
+            cached_reader
+                .gather_into_output(&planes, &[0; 17], &mut oversized)
+                .is_err()
+        );
+        let mut bad_w0 = vec![0u8; 10 * w_bytes];
+        let mut bad_s0 = vec![0u8; 10 * s_bytes];
+        let mut bad_w1 = vec![0u8; 10 * w_bytes];
+        let mut bad_s1 = vec![0u8; 10 * s_bytes];
+        {
+            let mut bad_lanes = [
+                reader::LaneOutput {
+                    weights: &mut bad_w0,
+                    scales: Some(&mut bad_s0),
+                },
+                reader::LaneOutput {
+                    weights: &mut bad_w1,
+                    scales: Some(&mut bad_s1),
+                },
+            ];
+            assert!(
+                cached_reader
+                    .gather_batch_into_lanes(&planes, &[&[0; 10], &[1; 10]], &mut bad_lanes, 99)
+                    .is_err()
+            );
+        }
+        assert_eq!(cached_stats.total_gathers(), 7);
+        assert_eq!(cached_stats.gathers_cache.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            cached_stats.gather_cache_ns.load(Ordering::Relaxed),
+            cache_ns_before_invalid
+        );
+
+        #[cfg(feature = "server")]
+        {
+            let mut rendered = String::new();
+            cached_stats.render(&mut rendered);
+            assert!(rendered.contains(&format!(
+                "flare_engram_gather_source_nanoseconds_total{{source=\"ram\"}} {}\n",
+                cached_stats.gather_ram_ns.load(Ordering::Relaxed)
+            )));
+            assert!(rendered.contains(&format!(
+                "flare_engram_gather_source_nanoseconds_total{{source=\"cache\"}} {}\n",
+                cached_stats.gather_cache_ns.load(Ordering::Relaxed)
+            )));
+            assert!(rendered.contains(&format!(
+                "flare_engram_gather_source_nanoseconds_total{{source=\"disk\"}} {}\n",
+                cached_stats.gather_disk_ns.load(Ordering::Relaxed)
+            )));
+            assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"ram\"} 0\n"));
+            assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"cache\"} 3\n"));
+            assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"disk\"} 1\n"));
+            assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"mixed\"} 3\n"));
+        }
+        drop(cached_reader);
+
+        // 3. Uncached disk table: padding-only (no disk read), real disk fetch, coalesced
+        //    multi-lane disk and padding-only batches, and I/O error accounting.
+        let disk_stats = Arc::new(Stats::default());
+        let mut disk_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            0,
+            16,
+            disk_stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+        let mut pad_out = vec![0xffu8; 2 * row_bytes];
+        assert!(
+            !disk_reader
+                .gather_into_output(&planes, &[-1, -1], &mut pad_out)
+                .unwrap()
+        );
+        assert_sums(&disk_stats);
+        assert_eq!(disk_stats.gathers_ram.load(Ordering::Relaxed), 1);
+        assert_eq!(disk_stats.gathers_disk.load(Ordering::Relaxed), 0);
+        assert_eq!(disk_stats.gather_disk_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(disk_stats.disk_reads.load(Ordering::Relaxed), 0);
+
+        assert!(
+            !disk_reader
+                .gather_into_output(&planes, &[3, 7], &mut out)
+                .unwrap()
+        );
+        assert_sums(&disk_stats);
+        assert_eq!(disk_stats.gathers_ram.load(Ordering::Relaxed), 1);
+        assert_eq!(disk_stats.gathers_disk.load(Ordering::Relaxed), 1);
+        assert!(disk_stats.gather_disk_ns.load(Ordering::Relaxed) > 0);
+        assert!(disk_stats.disk_reads.load(Ordering::Relaxed) > 0);
+
+        {
+            let mut batch_lanes = [
+                reader::LaneOutput {
+                    weights: &mut bl0_w,
+                    scales: Some(&mut bl0_s),
+                },
+                reader::LaneOutput {
+                    weights: &mut bl1_w,
+                    scales: Some(&mut bl1_s),
+                },
+            ];
+            assert!(
+                !disk_reader
+                    .gather_batch_into_lanes(&planes, &[&[3], &[7]], &mut batch_lanes, 5)
+                    .unwrap()
+            );
+            assert!(
+                !disk_reader
+                    .gather_batch_into_lanes(&planes, &[&[-1], &[-1]], &mut batch_lanes, 6)
+                    .unwrap()
+            );
+        }
+        assert_sums(&disk_stats);
+        assert_eq!(disk_stats.gathers_disk.load(Ordering::Relaxed), 3);
+        assert_eq!(disk_stats.gathers_ram.load(Ordering::Relaxed), 3);
+
+        // Truncate backing file to trigger a real disk I/O failure; accounting must stay balanced.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert!(disk_reader.gather_into_output(&planes, &[3, 7], &mut out).is_err());
+        assert_sums(&disk_stats);
+        assert_eq!(disk_stats.gathers_disk.load(Ordering::Relaxed), 4);
+        assert_eq!(disk_stats.gathers_ram.load(Ordering::Relaxed), 3);
+        assert_eq!(disk_stats.gathers_cache.load(Ordering::Relaxed), 0);
+        assert_eq!(disk_stats.gathers_mixed.load(Ordering::Relaxed), 0);
+
+        // Coalesced multi-lane disk I/O failure must record gather count and disk phase time too.
+        let disk_ns_before_batch_err = disk_stats.gather_disk_ns.load(Ordering::Relaxed);
+        let mut err_w0 = vec![0u8; w_bytes];
+        let mut err_s0 = vec![0u8; s_bytes];
+        let mut err_w1 = vec![0u8; w_bytes];
+        let mut err_s1 = vec![0u8; s_bytes];
+        {
+            let mut batch_lanes = [
+                reader::LaneOutput {
+                    weights: &mut err_w0,
+                    scales: Some(&mut err_s0),
+                },
+                reader::LaneOutput {
+                    weights: &mut err_w1,
+                    scales: Some(&mut err_s1),
+                },
+            ];
+            assert!(
+                disk_reader
+                    .gather_batch_into_lanes(&planes, &[&[3], &[7]], &mut batch_lanes, 7)
+                    .is_err()
+            );
+        }
+        assert_sums(&disk_stats);
+        assert_eq!(disk_stats.gathers_disk.load(Ordering::Relaxed), 6);
+        assert_eq!(disk_stats.gathers_ram.load(Ordering::Relaxed), 3);
+        assert_eq!(disk_stats.gathers_cache.load(Ordering::Relaxed), 0);
+        assert_eq!(disk_stats.gathers_mixed.load(Ordering::Relaxed), 0);
+        assert!(disk_stats.gather_disk_ns.load(Ordering::Relaxed) >= disk_ns_before_batch_err);
+    }
+
+    #[test]
+    fn multi_worker_disk_gather_records_wall_time_independently_of_worker_fanout() {
+
+        // 4 workers => lane_depth = 128 / 4 = 32; 48 block-separated reads force multi-lane fanout.
+        const BLOCK_ROWS: usize = 64;
+        const ROW_BYTES: usize = 64; // 64 rows * 64 B = 4096 B per block
+        const BLOCKS: usize = 96;
+        const TOTAL_ROWS: usize = BLOCKS * BLOCK_ROWS;
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-fanout-breakdown-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        let data = vec![0x42u8; TOTAL_ROWS * ROW_BYTES];
+        std::fs::write(&path, &data).unwrap();
+        let planes = Planes::single(Plane::single(0, 0, TOTAL_ROWS * ROW_BYTES, ROW_BYTES));
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let stats = Arc::new(Stats::default());
+        let mut reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            0,
+            64,
+            stats.clone(),
+            4,
+            false,
+        )
+        .unwrap();
+        // Stride by 2 blocks (8 KiB) so reads cannot coalesce across gaps, yielding 48 distinct reads.
+        let ids: Vec<i64> = (0..48).map(|i| (i * 2 * BLOCK_ROWS) as i64).collect();
+        let mut out = vec![0u8; ids.len() * ROW_BYTES];
+        assert!(!reader.gather_into_output(&planes, &ids, &mut out).unwrap());
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 48);
+        assert_eq!(stats.total_gathers(), 1);
+        assert_eq!(stats.gathers_disk.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.gathers_ram.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.gathers_cache.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.gathers_mixed.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            stats.gather_disk_ns.load(Ordering::Relaxed),
+            stats.total_gather_ns()
+        );
+        assert!(stats.gather_disk_ns.load(Ordering::Relaxed) > 0);
+        assert_eq!(stats.gather_ram_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.gather_cache_ns.load(Ordering::Relaxed), 0);
     }
 }
