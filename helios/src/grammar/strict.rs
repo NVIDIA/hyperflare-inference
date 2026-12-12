@@ -2012,6 +2012,12 @@ fn split_top_property(root: &Value, prop_schema: &Value) -> SplitBranches {
 #[derive(Clone, Copy)]
 enum ParameterClose<'a> {
     Text(&'a str),
+    Token {
+        prefix: &'a str,
+        text_close: &'a str,
+        id: u32,
+        qwen_parameter: bool,
+    },
     Dsml(u32, &'a str),
 }
 
@@ -2034,12 +2040,18 @@ fn raw_string_has_forbidden_boundary(
     close_delimiter: ParameterClose<'_>,
     forbidden_substrings: &[&str],
 ) -> bool {
+    let check_qwen = matches!(
+        close_delimiter,
+        ParameterClose::Text(close) if close.ends_with("</parameter>")
+    ) || matches!(
+        close_delimiter,
+        ParameterClose::Token {
+            qwen_parameter: true,
+            ..
+        }
+    );
     forbidden_substrings.iter().any(|bad| text.contains(bad))
-        || matches!(
-            close_delimiter,
-            ParameterClose::Text(close)
-                if close.ends_with("</parameter>") && qwen_parameter_boundary(text)
-        )
+        || (check_qwen && qwen_parameter_boundary(text))
 }
 
 fn build_raw_string_with_close_subgrammar(
@@ -2078,6 +2090,20 @@ fn lower_raw_string_with_close_expr(
     let rname = format!("rstr_{id}");
     let close_lit = match close_delimiter {
         ParameterClose::Text(s) => serde_json::to_string(s).unwrap(),
+        ParameterClose::Token {
+            prefix,
+            text_close,
+            id,
+            ..
+        } => {
+            let text_lit = serde_json::to_string(text_close).unwrap();
+            let tok_expr = if prefix.is_empty() {
+                format!("<[{id}]>")
+            } else {
+                format!("{} <[{id}]>", serde_json::to_string(prefix).unwrap())
+            };
+            format!("({tok_expr} | {text_lit})")
+        }
         ParameterClose::Dsml(id, tag) => {
             format!("\"</\" <[{id}]> {}", serde_json::to_string(tag).unwrap())
         }
@@ -2146,6 +2172,23 @@ fn lower_raw_string_with_close_expr(
         clauses.push(format!(
             "(/(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/))"
         ));
+    } else if let ParameterClose::Token { qwen_parameter, .. } = close_delimiter {
+        let mut forbid_parts = forbidden_substrings
+            .iter()
+            .map(|s| serde_json::to_string(s).unwrap())
+            .collect::<Vec<_>>();
+        if qwen_parameter {
+            forbid_parts.extend([
+                "/<\\s*\\/\\s*parameter\\s*>/".to_owned(),
+                "/<\\s*parameter\\s*=/".to_owned(),
+            ]);
+        }
+        if !forbid_parts.is_empty() {
+            let forbid_expr = forbid_parts.join(" | ");
+            clauses.push(format!(
+                "(/(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/))"
+            ));
+        }
     }
     if min_len.is_some() || max_len.is_some() {
         let lo = min_len.unwrap_or(0);
@@ -2174,6 +2217,30 @@ fn lower_raw_string_with_close_expr(
         ParameterClose::Text(_) => rules.push_str(&format!(
             "{term}: ({body})\n{rname}[suffix={close_lit}]: {term}\n"
         )),
+        ParameterClose::Token {
+            prefix,
+            text_close,
+            id,
+            ..
+        } => {
+            let text_lit = serde_json::to_string(text_close).unwrap();
+            if prefix.is_empty() {
+                rules.push_str(&format!(
+                    "{term}: ({body})\n\
+                     {rname}_text[suffix={text_lit}]: {term}\n\
+                     {rname}: {term} <[{id}]> | {rname}_text\n"
+                ));
+            } else {
+                let prefix_lit = serde_json::to_string(prefix).unwrap();
+                let tok_term = format!("{term}_TOK");
+                rules.push_str(&format!(
+                    "{term}: ({body})\n\
+                     {tok_term}: ({body}) {prefix_lit}\n\
+                     {rname}_text[suffix={text_lit}]: {term}\n\
+                     {rname}: {tok_term} <[{id}]> | {rname}_text\n"
+                ));
+            }
+        }
         ParameterClose::Dsml(id, tag) => rules.push_str(&format!(
             "{term}: ({body}) \"</\"\n{rname}: {term} <[{id}]> {}\n",
             serde_json::to_string(tag).unwrap()
@@ -2236,6 +2303,28 @@ fn push_plain_answer_subgrammar(
 
 // The tagged parsers require a name followed by a parameter or closing tag.
 // The opener alone can be ordinary text, including in quoted examples.
+/// Returns true if inserting `spelling` between two allowed text spans could produce `forbidden`
+/// inside `spelling` itself or across either boundary (`text_before + spelling + text_after`).
+fn special_overlaps_forbidden(spelling: &str, forbidden: &str) -> bool {
+    if spelling.is_empty() || forbidden.is_empty() {
+        return false;
+    }
+    if spelling.contains(forbidden) || forbidden.contains(spelling) {
+        return true;
+    }
+    for (idx, _) in spelling.char_indices() {
+        if forbidden.starts_with(&spelling[idx..]) {
+            return true;
+        }
+    }
+    for (idx, ch) in spelling.char_indices() {
+        if forbidden.ends_with(&spelling[..idx + ch.len_utf8()]) {
+            return true;
+        }
+    }
+    false
+}
+
 fn push_tagged_answer(subgrammars: &mut Vec<GrammarWithLexer>, call_prefix: &str) {
     let mut g = GrammarWithLexer::from_lark(format!(
         "PLAIN: (/(?s:.+)/ & ~(/(?s:.*)/ /{call_prefix}/ /(?s:.*)/))\nstart: PLAIN?\n"
@@ -2769,6 +2858,78 @@ impl GrammarCompiler {
         format!("(?:{})", out.join("|"))
     }
 
+    /// Match a text-scanned tool delimiter either as its checkpoint special token or as ordinary
+    /// text when the tokenizer marks that delimiter special, matching `TaggedOutput` decoding.
+    fn marker_or_text(&self, text: &str) -> String {
+        let lit = serde_json::to_string(text).unwrap();
+        match self.token_id(text) {
+            Some(id) => format!("(<[{id}]> | {lit})"),
+            None => lit,
+        }
+    }
+
+    /// Build a delimited region that always forbids `text_forbids` in ordinary text even when
+    /// a marker is also a special token, and excludes special tokens whose spelling overlaps any
+    /// literal in `text_forbids` (containment or prefix/suffix seam) so adjacent special/text
+    /// tokens cannot form a forbidden delimiter.
+    fn strict_delimited_region(
+        &self,
+        name: &str,
+        close: &str,
+        text_forbids: &[&str],
+        token_ends: &[&str],
+        allow_text_close: bool,
+    ) -> String {
+        let literals: Vec<_> = text_forbids
+            .iter()
+            .map(|end| serde_json::to_string(end).unwrap())
+            .collect();
+        let text = if literals.is_empty() {
+            "/(?s:.*)/".to_owned()
+        } else {
+            format!(
+                "(/(?s:.*)/ & ~(/(?s:.*)/ ({}) /(?s:.*)/))",
+                literals.join(" | ")
+            )
+        };
+        let excluded: Vec<_> = token_ends
+            .iter()
+            .filter_map(|end| self.token_id(end))
+            .collect();
+        let specials: Vec<_> = self
+            .special_tokens
+            .iter()
+            .filter(|(id, spelling)| {
+                !excluded.contains(id)
+                    && !self.eos_ids.contains(id)
+                    && !text_forbids
+                        .iter()
+                        .any(|lit| special_overlaps_forbidden(spelling, lit))
+            })
+            .map(|(id, _)| id.to_string())
+            .collect();
+        let terminal = format!("{}_TEXT", name.to_uppercase());
+        let nonempty_terminal = format!("{}_NONEMPTY_TEXT", name.to_uppercase());
+        let nonempty_text = text.replacen("/(?s:.*)/", "/(?s:.+)/", 1);
+        let close_lit = serde_json::to_string(close).unwrap();
+        let ending = match (self.token_id(close), allow_text_close) {
+            (Some(id), true) => format!(
+                "{name}_end_text[suffix={close_lit}]: {terminal}\n                 {name}_end: {terminal} <[{id}]> | {name}_end_text\n"
+            ),
+            (Some(id), false) => format!("{name}_end: {terminal} <[{id}]>\n"),
+            (None, _) => format!("{name}_end[suffix={close_lit}]: {terminal}\n"),
+        };
+        let (nonempty_def, prefix) = if specials.is_empty() {
+            (String::new(), String::new())
+        } else {
+            (
+                format!("{nonempty_terminal}: {nonempty_text}\n"),
+                format!("({nonempty_terminal}? <[{}]>)* ", specials.join(",")),
+            )
+        };
+        format!("{terminal}: {text}\n{nonempty_def}{ending}{name}: {prefix}{name}_end\n")
+    }
+
     fn compile_strict_qwen(
         &self,
         answer_constraint: Option<AnswerConstraint<'_>>,
@@ -2778,6 +2939,14 @@ impl GrammarCompiler {
         mut presentation: Option<&mut crate::output::tagged::OutputConfig>,
         budget: &mut ExpansionBudget,
     ) -> Result<RequestGrammar> {
+        let tc_open_id = self.token_id("<tool_call>");
+        let tc_close_id = self.token_id("</tool_call>");
+        let param_close_id = self.token_id("</parameter>");
+        let tc_open_sym = self.marker_or_text("<tool_call>");
+        let tc_close_sym = self.marker_or_text("</tool_call>");
+        let fn_close_sym = self.marker_or_text("</function>");
+        let param_close_sym = self.marker_or_text("</parameter>");
+
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
         let q_pre = Self::proper_lt_prefixes(&["<tool_call>", "<function=", "</tool_call>"]);
         let q_non_marker_lt =
@@ -2810,6 +2979,44 @@ impl GrammarCompiler {
              QWEN_PARAMETER_OPEN: /<[ \\t\\r\\n]*parameter[ \\t\\r\\n]*=[ \\t\\r\\n]*/\n\
              QWEN_MARKUP: (/<[^<>]*>/ & ~(/<\\s*parameter\\s*=\\s*[^<>]*>/) & ~(/<\\/function>/) & ~(/<\\/tool_call>/) & ~(/<function=[^<>]*>/) & ~(/<tool_call>/))\n"
         ));
+        if tc_open_id.is_some() || tc_close_id.is_some() {
+            rules.push_str(&format!(
+                "QWEN_FN_PRE_OPT: /{q_fn_pre}{q_pre}*/\n\
+                 QWEN_TC_PRE_OPT: /{q_tc_pre}{q_pre}*/\n"
+            ));
+        }
+        let fn_to_tc_rule = if let Some(id) = tc_open_id {
+            rules.push_str(&format!(
+                "qwen_fn_to_tc: QWEN_FN_TO_TC | <[{id}]> | QWEN_FN_PRE_OPT <[{id}]>\n"
+            ));
+            "qwen_fn_to_tc"
+        } else {
+            "QWEN_FN_TO_TC"
+        };
+        let tc_to_tc_rule = if let Some(id) = tc_open_id {
+            rules.push_str(&format!(
+                "qwen_tc_to_tc: QWEN_TC_TO_TC | <[{id}]> | QWEN_TC_PRE_OPT <[{id}]>\n"
+            ));
+            "qwen_tc_to_tc"
+        } else {
+            "QWEN_TC_TO_TC"
+        };
+        let fn_to_close_rule = if let Some(id) = tc_close_id {
+            rules.push_str(&format!(
+                "qwen_fn_to_close: QWEN_FN_TO_CLOSE | <[{id}]> | QWEN_FN_PRE_OPT <[{id}]>\n"
+            ));
+            "qwen_fn_to_close"
+        } else {
+            "QWEN_FN_TO_CLOSE"
+        };
+        let tc_to_close_rule = if let Some(id) = tc_close_id {
+            rules.push_str(&format!(
+                "qwen_tc_to_close: QWEN_TC_TO_CLOSE | <[{id}]> | QWEN_TC_PRE_OPT <[{id}]>\n"
+            ));
+            "qwen_tc_to_close"
+        } else {
+            "QWEN_TC_TO_CLOSE"
+        };
         let mut subgrammars = Vec::new();
         let has_structured_answer =
             self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
@@ -2863,11 +3070,21 @@ impl GrammarCompiler {
                         } => {
                             set_wire_hint(&mut hints, prop_name, prop_schema, true);
                             let s_sub = format!("qwen_s_{t_idx}_{p_idx}");
+                            let close_delim = if let Some(id) = param_close_id {
+                                ParameterClose::Token {
+                                    prefix: if wrapping_newlines { "\n" } else { "" },
+                                    text_close: close_param_str,
+                                    id,
+                                    qwen_parameter: true,
+                                }
+                            } else {
+                                ParameterClose::Text(close_param_str)
+                            };
                             let g = build_raw_string_with_close_subgrammar(
                                 &tool.name,
                                 s_sub.clone(),
                                 &sb,
-                                ParameterClose::Text(close_param_str),
+                                close_delim,
                                 &["</parameter>", "<parameter=", "</function>", "</tool_call>"],
                             )?;
                             subgrammars.push(g);
@@ -2885,7 +3102,7 @@ impl GrammarCompiler {
                                 &nb,
                             );
                             rules.push_str(&format!(
-                                "{pname}: {open_lit} {wrap} {j_ref} {wrap} \"</parameter>\"\n"
+                                "{pname}: {open_lit} {wrap} {j_ref} {wrap} {param_close_sym}\n"
                             ));
                         }
                         _ => {
@@ -2900,10 +3117,10 @@ impl GrammarCompiler {
                 let fname = format!("qwen_fn_{t_idx}");
                 let fopen = serde_json::to_string(&format!("{}>", tool.name)).unwrap();
                 if param_seq.is_empty() {
-                    rules.push_str(&format!("{fname}: {fopen} ws \"</function>\"\n"));
+                    rules.push_str(&format!("{fname}: {fopen} ws {fn_close_sym}\n"));
                 } else {
                     rules.push_str(&format!(
-                        "{fname}: {fopen} ws {} ws \"</function>\"\n",
+                        "{fname}: {fopen} ws {} ws {fn_close_sym}\n",
                         param_seq.join(" ws ")
                     ));
                 }
@@ -2911,7 +3128,7 @@ impl GrammarCompiler {
             } else {
                 let fopen = serde_json::to_string(&format!("{}>", tool.name)).unwrap();
                 func_alts.push(format!(
-                    "({fopen} ws QWEN_PARAMETER_OPEN @qwen_free_body) | ({fopen} ws \"</function>\")"
+                    "({fopen} ws QWEN_PARAMETER_OPEN @qwen_free_body) | ({fopen} ws {fn_close_sym})"
                 ));
             }
         }
@@ -2919,10 +3136,12 @@ impl GrammarCompiler {
         if plan.tools.iter().any(|t| t.strict_schema.is_none()) || plan.allow_undeclared {
             let mut fb = GrammarWithLexer::from_lark(format!(
                 "{}start: qwen_free_body\n",
-                self.delimited_region(
+                self.strict_delimited_region(
                     "qwen_free_body",
                     "</function>",
-                    &["</function>", "</tool_call>", "<tool_call>", "<function="]
+                    &["</function>", "</tool_call>", "<tool_call>", "<function="],
+                    &["</function>", "</tool_call>", "<tool_call>", "<function="],
+                    true,
                 )
             ));
             fb.name = Some("qwen_free_body".into());
@@ -2944,14 +3163,16 @@ impl GrammarCompiler {
             let mut og = GrammarWithLexer::from_lark(format!("{other}start: OTHER\n"));
             og.name = Some("qwen_other_name".into());
             subgrammars.push(og);
-            func_alts.push("(@qwen_other_name /[ \\t\\r\\n]*/ QWEN_PARAMETER_OPEN @qwen_free_body) | (@qwen_other_name /[ \\t\\r\\n]*/ \"</function>\")".into());
+            func_alts.push(format!(
+                "(@qwen_other_name /[ \\t\\r\\n]*/ QWEN_PARAMETER_OPEN @qwen_free_body) | (@qwen_other_name /[ \\t\\r\\n]*/ {fn_close_sym})"
+            ));
         }
 
         rules.push_str(&format!(
             "qwen_fn_tail: {}\n\
              qwen_invocation: \"<function=\" qwen_fn_tail\n\
-             tool_after_open: ws qwen_invocation ws \"</tool_call>\"\n\
-             tool: \"<tool_call>\" tool_after_open | qwen_invocation\n",
+             tool_after_open: ws qwen_invocation ws {tc_close_sym}\n\
+             tool: {tc_open_sym} tool_after_open | qwen_invocation\n",
             func_alts.join(" | ")
         ));
         let tail_tools = if plan.single_call { "" } else { " (ws tool)*" };
@@ -2960,32 +3181,45 @@ impl GrammarCompiler {
         let tools_entry = if has_structured_answer {
             "tools".to_owned()
         } else {
-            let pre_tc = GrammarWithLexer::from_lark(
-                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n\
-                 start[suffix=\"<tool_call>\"]: PRE\n"
-                    .to_owned(),
-            );
-            let mut g_tc = pre_tc;
+            const QWEN_PRE_DEF: &str = "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n";
+            if let Some(id) = tc_open_id {
+                let mut g_tc_tok = GrammarWithLexer::from_lark(format!(
+                    "{QWEN_PRE_DEF}start: PRE <[{id}]>\n"
+                ));
+                g_tc_tok.name = Some("qwen_pre_tc_tok".into());
+                subgrammars.push(g_tc_tok);
+            }
+            let mut g_tc = GrammarWithLexer::from_lark(format!(
+                "{QWEN_PRE_DEF}start[suffix=\"<tool_call>\"]: PRE\n"
+            ));
             g_tc.name = Some("qwen_pre_tc".into());
             subgrammars.push(g_tc);
-            let pre_fn = GrammarWithLexer::from_lark(
-                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n\
-                 start[suffix=\"<function=\"]: PRE\n"
-                    .to_owned(),
-            );
-            let mut g_fn = pre_fn;
+            let mut g_fn = GrammarWithLexer::from_lark(format!(
+                "{QWEN_PRE_DEF}start[suffix=\"<function=\"]: PRE\n"
+            ));
             g_fn.name = Some("qwen_pre_fn".into());
             subgrammars.push(g_fn);
-            let pre_close = GrammarWithLexer::from_lark(
-                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n\
-                 start[suffix=\"</tool_call>\"]: PRE\n"
-                    .to_owned(),
-            );
-            let mut g_close = pre_close;
-            g_close.name = Some("qwen_pre_close".into());
-            subgrammars.push(g_close);
+            if !plan.require_call {
+                if let Some(id) = tc_close_id {
+                    let mut g_close_tok = GrammarWithLexer::from_lark(format!(
+                        "{QWEN_PRE_DEF}start: PRE <[{id}]>\n"
+                    ));
+                    g_close_tok.name = Some("qwen_pre_close_tok".into());
+                    subgrammars.push(g_close_tok);
+                }
+                let mut g_close = GrammarWithLexer::from_lark(format!(
+                    "{QWEN_PRE_DEF}start[suffix=\"</tool_call>\"]: PRE\n"
+                ));
+                g_close.name = Some("qwen_pre_close".into());
+                subgrammars.push(g_close);
+            }
+            let req_tc_tok = if tc_open_id.is_some() {
+                format!("@qwen_pre_tc_tok tool_after_open{tail_tools} | ")
+            } else {
+                String::new()
+            };
             rules.push_str(&format!(
-                "tools_from_prose: @qwen_pre_tc tool_after_open{tail_tools} | @qwen_pre_fn qwen_fn_tail{tail_tools} | qwen_invocation{tail_tools}\n"
+                "tools_from_prose: {req_tc_tok}@qwen_pre_tc tool_after_open{tail_tools} | @qwen_pre_fn qwen_fn_tail{tail_tools} | qwen_invocation{tail_tools}\n"
             ));
             "tools_from_prose".to_owned()
         };
@@ -2997,31 +3231,55 @@ impl GrammarCompiler {
         } else {
             let tc_prose = |tc_self: &str, fn_self: &str, close_self: &str, tail: &str| {
                 format!(
-                    "ws /[^<\\s]/ {tail} | ws QWEN_NONCALL_TOOL_LT {tail} | ws QWEN_TC_TO_TC {tc_self} | ws QWEN_TC_TO_FN {fn_self} | ws QWEN_TC_TO_CLOSE {close_self}"
+                    "ws /[^<\\s]/ {tail} | ws QWEN_NONCALL_TOOL_LT {tail} | ws {tc_to_tc_rule} {tc_self} | ws QWEN_TC_TO_FN {fn_self} | ws {tc_to_close_rule} {close_self}"
                 )
             };
             let fn_prose = |tc_self: &str, fn_self: &str, close_self: &str, tail: &str| {
                 format!(
-                    "QWEN_MENTION_TEXT {tail} | QWEN_MENTION_HEADER QWEN_MARKUP {tail} | QWEN_MENTION_SPACE QWEN_MARKUP {tail} | QWEN_MENTION_HEADER QWEN_NONCALL_FUNCTION_LT {tail} | QWEN_MENTION_SPACE QWEN_NONCALL_FUNCTION_LT {tail} | QWEN_MENTION_HEADER QWEN_FN_TO_TC {tc_self} | QWEN_MENTION_SPACE QWEN_FN_TO_TC {tc_self} | QWEN_MENTION_HEADER QWEN_FN_TO_FN {fn_self} | QWEN_MENTION_SPACE QWEN_FN_TO_FN {fn_self} | QWEN_MENTION_HEADER QWEN_FN_TO_CLOSE {close_self} | QWEN_MENTION_SPACE QWEN_FN_TO_CLOSE {close_self} | \">\""
+                    "QWEN_MENTION_TEXT {tail} | QWEN_MENTION_HEADER QWEN_MARKUP {tail} | QWEN_MENTION_SPACE QWEN_MARKUP {tail} | QWEN_MENTION_HEADER QWEN_NONCALL_FUNCTION_LT {tail} | QWEN_MENTION_SPACE QWEN_NONCALL_FUNCTION_LT {tail} | QWEN_MENTION_HEADER {fn_to_tc_rule} {tc_self} | QWEN_MENTION_SPACE {fn_to_tc_rule} {tc_self} | QWEN_MENTION_HEADER QWEN_FN_TO_FN {fn_self} | QWEN_MENTION_SPACE QWEN_FN_TO_FN {fn_self} | QWEN_MENTION_HEADER {fn_to_close_rule} {close_self} | QWEN_MENTION_SPACE {fn_to_close_rule} {close_self} | \">\""
                 )
             };
             let close_prose = |tc_self: &str, fn_self: &str, close_self: &str, tail: &str| {
                 format!(
-                    "ws /[^<\\s]/ {tail} | ws QWEN_NONCALL_TOOL_LT {tail} | ws QWEN_TC_TO_TC {tc_self} | ws QWEN_CLOSE_TO_FN {fn_self} | ws QWEN_TC_TO_CLOSE {close_self} | /[ \\t\\r\\n]*/"
+                    "ws /[^<\\s]/ {tail} | ws QWEN_NONCALL_TOOL_LT {tail} | ws {tc_to_tc_rule} {tc_self} | ws QWEN_CLOSE_TO_FN {fn_self} | ws {tc_to_close_rule} {close_self} | /[ \\t\\r\\n]*/"
                 )
             };
             let post_call_tail = if plan.single_call {
-                "ws /[^<\\s]/ qwen_after | ws QWEN_NONCALL_TOOL_LT qwen_after | ws QWEN_TC_TO_TC qwen_after_tc | ws QWEN_CLOSE_TO_FN qwen_after_fn | ws QWEN_TC_TO_CLOSE qwen_after_close"
+                format!(
+                    "ws /[^<\\s]/ qwen_after | ws QWEN_NONCALL_TOOL_LT qwen_after | ws {tc_to_tc_rule} qwen_after_tc | ws QWEN_CLOSE_TO_FN qwen_after_fn | ws {tc_to_close_rule} qwen_after_close"
+                )
             } else {
-                "ws /[^<\\s]/ qwen_body | ws QWEN_NONCALL_TOOL_LT qwen_body | ws QWEN_TC_TO_TC qwen_body_tc | ws QWEN_CLOSE_TO_FN qwen_body_fn | ws QWEN_TC_TO_CLOSE qwen_body_close"
+                format!(
+                    "ws /[^<\\s]/ qwen_body | ws QWEN_NONCALL_TOOL_LT qwen_body | ws {tc_to_tc_rule} qwen_body_tc | ws QWEN_CLOSE_TO_FN qwen_body_fn | ws {tc_to_close_rule} qwen_body_close"
+                )
+            };
+            let body_tc_tok = if tc_open_id.is_some() {
+                " | @qwen_pre_tc_tok qwen_body_tc"
+            } else {
+                ""
+            };
+            let after_tc_tok = if tc_open_id.is_some() {
+                " | @qwen_pre_tc_tok qwen_after_tc"
+            } else {
+                ""
+            };
+            let body_close_tok = if tc_close_id.is_some() {
+                " | @qwen_pre_close_tok qwen_body_close"
+            } else {
+                ""
+            };
+            let after_close_tok = if tc_close_id.is_some() {
+                " | @qwen_pre_close_tok qwen_after_close"
+            } else {
+                ""
             };
             rules.push_str(&format!(
                 "qwen_post_call: {post_call_tail}\n\
-                 qwen_body: @plain_answer | qwen_invocation{tail_tools} | qwen_invocation qwen_post_call | @qwen_pre_tc qwen_body_tc | @qwen_pre_fn qwen_body_fn | @qwen_pre_close qwen_body_close\n\
+                 qwen_body: @plain_answer | qwen_invocation{tail_tools} | qwen_invocation qwen_post_call{body_tc_tok} | @qwen_pre_tc qwen_body_tc | @qwen_pre_fn qwen_body_fn{body_close_tok} | @qwen_pre_close qwen_body_close\n\
                  qwen_body_tc: tool_after_open{tail_tools} | tool_after_open qwen_post_call | {body_tc}\n\
                  qwen_body_fn: qwen_fn_tail{tail_tools} | qwen_fn_tail qwen_post_call | {body_fn}\n\
                  qwen_body_close: {body_close}\n\
-                 qwen_after: @plain_answer | @qwen_pre_tc qwen_after_tc | @qwen_pre_fn qwen_after_fn | @qwen_pre_close qwen_after_close\n\
+                 qwen_after: @plain_answer{after_tc_tok} | @qwen_pre_tc qwen_after_tc | @qwen_pre_fn qwen_after_fn{after_close_tok} | @qwen_pre_close qwen_after_close\n\
                  qwen_after_tc: {after_tc}\n\
                  qwen_after_fn: {after_fn}\n\
                  qwen_after_close: {after_close}\n",
@@ -3039,15 +3297,32 @@ impl GrammarCompiler {
             rules.push_str(&format!("start: tool_after_open{tail_tools} ws\n"));
         } else if let Some(end) = envelope.reasoning_end.as_deref() {
             if envelope.tool_ends_reasoning {
+                let mut reasoning_text_forbids = Vec::with_capacity(2);
+                if self.token_id(end).is_none() {
+                    reasoning_text_forbids.push(end);
+                }
+                reasoning_text_forbids.push("<tool_call>");
                 let mut rd = GrammarWithLexer::from_lark(format!(
                     "{}start: reasoning_done\n",
-                    self.delimited_region("reasoning_done", end, &[end, "<tool_call>"])
+                    self.strict_delimited_region(
+                        "reasoning_done",
+                        end,
+                        &reasoning_text_forbids,
+                        &[end, "<tool_call>"],
+                        false,
+                    )
                 ));
                 rd.name = Some("qwen_rdone".into());
                 subgrammars.push(rd);
                 let mut rt = GrammarWithLexer::from_lark(format!(
                     "{}start: reasoning_tool\n",
-                    self.delimited_region("reasoning_tool", "<tool_call>", &[end, "<tool_call>"])
+                    self.strict_delimited_region(
+                        "reasoning_tool",
+                        "<tool_call>",
+                        &reasoning_text_forbids,
+                        &[end, "<tool_call>"],
+                        true,
+                    )
                 ));
                 rt.name = Some("qwen_rtool".into());
                 subgrammars.push(rt);
@@ -3076,12 +3351,36 @@ impl GrammarCompiler {
         plan: &ToolGrammarPlan,
         mut presentation: Option<&mut crate::output::tagged::OutputConfig>,
     ) -> Result<RequestGrammar> {
+        let tc_open_id = self.token_id("<tool_call>");
+        let tc_close_id = self.token_id("</tool_call>");
+        let arg_key_open_id = self.token_id("<arg_key>");
+        let arg_key_close_id = self.token_id("</arg_key>");
+        let arg_val_open_id = self.token_id("<arg_value>");
+        let arg_val_close_id = self.token_id("</arg_value>");
+        let tc_open_sym = self.marker_or_text("<tool_call>");
+        let tc_close_sym = self.marker_or_text("</tool_call>");
+        let arg_key_open_sym = self.marker_or_text("<arg_key>");
+        let arg_key_close_sym = self.marker_or_text("</arg_key>");
+        let arg_val_open_sym = self.marker_or_text("<arg_value>");
+        let arg_val_close_sym = self.marker_or_text("</arg_value>");
+        let split_arg_open =
+            arg_key_open_id.is_some() || arg_key_close_id.is_some() || arg_val_open_id.is_some();
+
         let mut rules = String::from("GLM_WS1: /\\s+/\nws: GLM_WS1?\n");
         let mut subgrammars = Vec::new();
         let has_structured_answer =
             self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
         if !has_structured_answer {
-            push_tagged_answer(&mut subgrammars, r"<tool_call>");
+            if let Some(id) = tc_close_id {
+                let mut g = GrammarWithLexer::from_lark(format!(
+                    "PLAIN: (/(?s:.+)/ & ~(/(?s:.*)/ /<tool_call>/ /(?s:.*)/))\n\
+                     start: PLAIN? (<[{id}]> PLAIN?)*\n"
+                ));
+                g.name = Some("plain_answer".into());
+                subgrammars.push(g);
+            } else {
+                push_tagged_answer(&mut subgrammars, r"<tool_call>");
+            }
         }
 
         let mut call_alts = Vec::new();
@@ -3099,10 +3398,17 @@ impl GrammarCompiler {
                     wire_hints(presentation.as_deref_mut(), &tool.name, !props.is_empty())?;
                 let mut param_seq = Vec::with_capacity(props.len());
                 for (p_idx, (prop_name, prop_schema)) in props.iter().enumerate() {
-                    let open_lit = serde_json::to_string(&format!(
-                        "<arg_key>{prop_name}</arg_key><arg_value>"
-                    ))
-                    .unwrap();
+                    let open_lit = if split_arg_open {
+                        format!(
+                            "{arg_key_open_sym} {} {arg_key_close_sym} {arg_val_open_sym}",
+                            serde_json::to_string(prop_name).unwrap()
+                        )
+                    } else {
+                        serde_json::to_string(&format!(
+                            "<arg_key>{prop_name}</arg_key><arg_value>"
+                        ))
+                        .unwrap()
+                    };
                     let pname = format!("glm_param_{t_idx}_{p_idx}");
                     match split_top_property(schema, prop_schema) {
                         SplitBranches::Pure {
@@ -3111,11 +3417,21 @@ impl GrammarCompiler {
                         } => {
                             set_wire_hint(&mut hints, prop_name, prop_schema, true);
                             let s_sub = format!("glm_s_{t_idx}_{p_idx}");
+                            let close_delim = if let Some(id) = arg_val_close_id {
+                                ParameterClose::Token {
+                                    prefix: "",
+                                    text_close: "</arg_value>",
+                                    id,
+                                    qwen_parameter: false,
+                                }
+                            } else {
+                                ParameterClose::Text("</arg_value>")
+                            };
                             let g = build_raw_string_with_close_subgrammar(
                                 &tool.name,
                                 s_sub.clone(),
                                 &sb,
-                                ParameterClose::Text("</arg_value>"),
+                                close_delim,
                                 &["</arg_value>", "</tool_call>"],
                             )?;
                             subgrammars.push(g);
@@ -3133,7 +3449,7 @@ impl GrammarCompiler {
                                 &nb,
                             );
                             rules.push_str(&format!(
-                                "{pname}: {open_lit} {j_ref} \"</arg_value>\"\n"
+                                "{pname}: {open_lit} {j_ref} {arg_val_close_sym}\n"
                             ));
                         }
                         _ => {
@@ -3148,10 +3464,10 @@ impl GrammarCompiler {
                 let cname = format!("glm_call_{t_idx}");
                 let nlit = serde_json::to_string(&tool.name).unwrap();
                 if param_seq.is_empty() {
-                    rules.push_str(&format!("{cname}: ws {nlit} ws \"</tool_call>\"\n"));
+                    rules.push_str(&format!("{cname}: ws {nlit} ws {tc_close_sym}\n"));
                 } else {
                     rules.push_str(&format!(
-                        "{cname}: ws {nlit} ws {} ws \"</tool_call>\"\n",
+                        "{cname}: ws {nlit} ws {} ws {tc_close_sym}\n",
                         param_seq.join(" ws ")
                     ));
                 }
@@ -3163,15 +3479,21 @@ impl GrammarCompiler {
         }
 
         if plan.tools.iter().any(|t| t.strict_schema.is_none()) || plan.allow_undeclared {
-            let mut fg = GrammarWithLexer::from_lark(
+            let free_val_rule = if let Some(id) = arg_val_close_id {
+                format!(
+                    "glm_free_val_text[suffix=\"</arg_value>\"]: GLM_FREE_BODY\n                     glm_free_val: GLM_FREE_BODY <[{id}]> | glm_free_val_text"
+                )
+            } else {
+                "glm_free_val[suffix=\"</arg_value>\"]: GLM_FREE_BODY".to_owned()
+            };
+            let mut fg = GrammarWithLexer::from_lark(format!(
                 "ws: /[ \\t\\r\\n]*/\n\
                  GLM_FREE_KEY: (/[^<]+/ & ~(/.*<\\/arg_key>.*/))\n\
                  GLM_FREE_BODY: (/(?s:.*)/ & ~(/(?s:.*)/ (\"</arg_value>\" | \"</tool_call>\") /(?s:.*)/))\n\
-                 glm_free_val[suffix=\"</arg_value>\"]: GLM_FREE_BODY\n\
-                 glm_free_arg: \"<arg_key>\" GLM_FREE_KEY \"</arg_key>\" ws \"<arg_value>\" glm_free_val\n\
-                 start: (ws glm_free_arg)* ws \"</tool_call>\"\n"
-                    .to_owned(),
-            );
+                 {free_val_rule}\n\
+                 glm_free_arg: {arg_key_open_sym} GLM_FREE_KEY {arg_key_close_sym} ws {arg_val_open_sym} glm_free_val\n\
+                 start: (ws glm_free_arg)* ws {tc_close_sym}\n"
+            ));
             fg.name = Some("glm_free_tail".into());
             subgrammars.push(fg);
         }
@@ -3196,7 +3518,7 @@ impl GrammarCompiler {
 
         rules.push_str(&format!(
             "tool_after_open: {}\n\
-             tool: \"<tool_call>\" tool_after_open\n",
+             tool: {tc_open_sym} tool_after_open\n",
             call_alts.join(" | ")
         ));
         let tail_tools = if plan.single_call { "" } else { " (ws tool)*" };
@@ -3225,52 +3547,106 @@ impl GrammarCompiler {
                  GLM_BAD_PRE_TC: /{bad_pre}{immed_pre}*<tool_call>/\n",
                 names = name_alts.join(" | "),
             ));
+            let (glm_tc_open_rule, glm_immed_pre_tc_rule, glm_bad_pre_tc_rule) =
+                if let Some(id) = tc_open_id {
+                    rules.push_str(&format!(
+                        "GLM_IMMED_PRE_OPT: /{immed_pre}+/\n\
+                         GLM_BAD_PRE_OPT: /{bad_pre}{immed_pre}*/\n\
+                         glm_tc_open: <[{id}]> | \"<tool_call>\"\n\
+                         glm_immed_pre_tc: GLM_IMMED_PRE_TC | GLM_IMMED_PRE_OPT <[{id}]>\n\
+                         glm_bad_pre_tc: GLM_BAD_PRE_TC | GLM_BAD_PRE_OPT <[{id}]>\n"
+                    ));
+                    ("glm_tc_open", "glm_immed_pre_tc", "glm_bad_pre_tc")
+                } else {
+                    ("\"<tool_call>\"", "GLM_IMMED_PRE_TC", "GLM_BAD_PRE_TC")
+                };
 
-            let mut pg = GrammarWithLexer::from_lark(
-                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ \"<tool_call>\" /(?s:.*)/))\n\
-                 start[suffix=\"<tool_call>\"]: PRE\n"
-                    .to_owned(),
-            );
+            const GLM_PRE_DEF: &str = "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ \"<tool_call>\" /(?s:.*)/))\n";
+            let pre_close_prefix = tc_close_id
+                .map(|id| format!("(PRE <[{id}]>)* "))
+                .unwrap_or_default();
+            if let Some(id) = tc_open_id {
+                let mut pg_tok = GrammarWithLexer::from_lark(format!(
+                    "{GLM_PRE_DEF}start: {pre_close_prefix}PRE <[{id}]>\n"
+                ));
+                pg_tok.name = Some("glm_pre_tc_tok".into());
+                subgrammars.push(pg_tok);
+            }
+            let mut pg = GrammarWithLexer::from_lark(if pre_close_prefix.is_empty() {
+                format!("{GLM_PRE_DEF}start[suffix=\"<tool_call>\"]: PRE\n")
+            } else {
+                format!(
+                    "{GLM_PRE_DEF}pre_tc_end[suffix=\"<tool_call>\"]: PRE\n\
+                     start: {pre_close_prefix}pre_tc_end\n"
+                )
+            });
             pg.name = Some("glm_pre_tc".into());
             subgrammars.push(pg);
 
+            let immed_tc_close = |rest: &str| {
+                tc_close_id
+                    .map(|id| format!(" | ws <[{id}]> {rest}"))
+                    .unwrap_or_default()
+            };
             let mention_step = |same_tc: &str, rest: &str| {
+                let close_alt = immed_tc_close(rest);
                 format!(
                     "ws \">\" {rest} \
-                     | ws GLM_IMMED_LT {rest} \
-                     | ws GLM_IMMED_PRE_TC {same_tc} \
-                     | ws \"<tool_call>\" {same_tc} \
+                     | ws GLM_IMMED_LT {rest}{close_alt} \
+                     | ws {glm_immed_pre_tc_rule} {same_tc} \
+                     | ws {glm_tc_open_rule} {same_tc} \
                      | ws glm_any_name \">\" {rest} \
                      | ws glm_any_name GLM_BAD_LT {rest} \
-                     | ws glm_any_name GLM_BAD_PRE_TC {same_tc} \
-                     | ws glm_any_name \"<tool_call>\" {same_tc} \
+                     | ws glm_any_name {glm_bad_pre_tc_rule} {same_tc} \
+                     | ws glm_any_name {glm_tc_open_rule} {same_tc} \
                      | ws glm_any_name GLM_WS1 \">\" {rest} \
                      | ws glm_any_name GLM_WS1 GLM_PROSE_CHAR {rest} \
                      | ws glm_any_name GLM_WS1 GLM_BAD_LT {rest} \
-                     | ws glm_any_name GLM_WS1 GLM_BAD_PRE_TC {same_tc} \
-                     | ws glm_any_name GLM_WS1 \"<tool_call>\" {same_tc}"
+                     | ws glm_any_name GLM_WS1 {glm_bad_pre_tc_rule} {same_tc} \
+                     | ws glm_any_name GLM_WS1 {glm_tc_open_rule} {same_tc}"
                 )
             };
+            let after_tc_tok = if tc_open_id.is_some() {
+                " | @glm_pre_tc_tok glm_after_mention"
+            } else {
+                ""
+            };
+            let body_tc_tok = if tc_open_id.is_some() {
+                " | @glm_pre_tc_tok glm_after_tc"
+            } else {
+                ""
+            };
+            let req_tc_tok = if tc_open_id.is_some() {
+                "@glm_pre_tc_tok glm_req_after_tc | "
+            } else {
+                ""
+            };
             rules.push_str(&format!(
-                "glm_after: @plain_answer | @glm_pre_tc glm_after_mention\n\
+                "glm_after: @plain_answer{after_tc_tok} | @glm_pre_tc glm_after_mention\n\
                  glm_after_mention: {}\n",
                 mention_step("glm_after_mention", "glm_after"),
             ));
             let post_call = if plan.single_call {
-                "(ws GLM_PROSE_CHAR glm_after | ws \">\" glm_after | ws GLM_IMMED_LT glm_after | ws GLM_IMMED_PRE_TC glm_after_mention | ws \"<tool_call>\" glm_after_mention)?"
+                let close_alt = immed_tc_close("glm_after");
+                format!(
+                    "(ws GLM_PROSE_CHAR glm_after | ws \">\" glm_after | ws GLM_IMMED_LT glm_after{close_alt} | ws {glm_immed_pre_tc_rule} glm_after_mention | ws {glm_tc_open_rule} glm_after_mention)?"
+                )
             } else {
-                "(ws GLM_PROSE_CHAR glm_body | ws \">\" glm_body | ws GLM_IMMED_LT glm_body | ws GLM_IMMED_PRE_TC glm_after_tc | ws \"<tool_call>\" glm_after_tc)?"
+                let close_alt = immed_tc_close("glm_body");
+                format!(
+                    "(ws GLM_PROSE_CHAR glm_body | ws \">\" glm_body | ws GLM_IMMED_LT glm_body{close_alt} | ws {glm_immed_pre_tc_rule} glm_after_tc | ws {glm_tc_open_rule} glm_after_tc)?"
+                )
             };
             rules.push_str(&format!(
                 "glm_call_seq: tool_after_open {post_call}\n\
-                 glm_body: @plain_answer | @glm_pre_tc glm_after_tc\n\
+                 glm_body: @plain_answer{body_tc_tok} | @glm_pre_tc glm_after_tc\n\
                  glm_after_tc: glm_call_seq | {}\n",
                 mention_step("glm_after_tc", "glm_body"),
             ));
 
             if plan.require_call {
                 rules.push_str(&format!(
-                    "glm_req_body: @glm_pre_tc glm_req_after_tc\n\
+                    "glm_req_body: {req_tc_tok}@glm_pre_tc glm_req_after_tc\n\
                      glm_req_after_tc: glm_call_seq | {}\n",
                     mention_step("glm_req_after_tc", "glm_req_body"),
                 ));
@@ -6030,4 +6406,953 @@ mod tests {
             false,
         );
     }
+
+    fn byte_tokenizer_with_specials(special: &[&str]) -> tokenizers::Tokenizer {
+        let mut vocab = serde_json::Map::new();
+        let mut extra = 256;
+        for byte in 0..=255_u32 {
+            let mapped = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
+                byte
+            } else {
+                extra += 1;
+                extra - 1
+            };
+            vocab.insert(char::from_u32(mapped).unwrap().to_string(), json!(byte));
+        }
+        let mut added_tokens = vec![
+            json!({"id":256,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}),
+            json!({"id":257,"content":"<end>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}),
+        ];
+        for (id, content) in (258..).zip(special) {
+            added_tokens.push(json!({"id":id,"content":content,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}));
+        }
+        let tokenizer = json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": added_tokens,
+            "normalizer": null,
+            "pre_tokenizer": {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "post_processor": null,
+            "decoder": {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "model": {"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"vocab":vocab,"merges":[]}
+        });
+        tokenizers::Tokenizer::from_bytes(tokenizer.to_string()).unwrap()
+    }
+
+    fn encode_with_specials(tokenizer: &tokenizers::Tokenizer, text: &str, eos: u32) -> Vec<u32> {
+        let mut ids = tokenizer.encode(text, false).unwrap().get_ids().to_vec();
+        ids.push(eos);
+        ids
+    }
+
+    fn accepts_tokens(
+        compiler: &GrammarCompiler,
+        answer: Option<AnswerConstraint<'_>>,
+        env: &OutputEnvelope,
+        plan: &ToolGrammarPlan,
+        tokens: &[u32],
+    ) -> bool {
+        let mut g = compiler
+            .compile_presented_strict_tools(answer, Some(env), plan, None)
+            .unwrap();
+        for &tok in tokens {
+            if g.advance(tok).is_err() {
+                return false;
+            }
+        }
+        g.is_stopped()
+    }
+
+    fn mask_allows_token(g: &RequestGrammar, token: u32) -> bool {
+        g.allows(token)
+    }
+
+    #[test]
+    fn qwen_special_tool_call_tokens_unmask_and_constrain_strict_calls() {
+        let tokenizer = byte_tokenizer_with_specials(&["<tool_call>", "</tool_call>", "</think>"]);
+        let tc_open = tokenizer.token_to_id("<tool_call>").unwrap();
+        let tc_close = tokenizer.token_to_id("</tool_call>").unwrap();
+        let think_end = tokenizer.token_to_id("</think>").unwrap();
+        let delimiters = vec![(think_end, "</think>".to_owned())];
+        let compiler =
+            GrammarCompiler::new(&tokenizer, 320, &[256, 257], &delimiters).unwrap();
+
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "minLength": 2},
+                "days": {"type": "integer"}
+            },
+            "required": ["city", "days"],
+            "additionalProperties": false
+        });
+        let answer_schema = json!({
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+            "additionalProperties": false
+        });
+
+        for wrapping in [0usize, 1usize] {
+            let nl = if wrapping > 0 { "\n" } else { "" };
+            let mut syntax = crate::model::testing::metadata().frontend;
+            syntax.reasoning = None;
+            syntax.tools = Some(ToolParser {
+                kind: ToolParserKind::QwenCoder,
+                wrapping_newlines: wrapping as u32,
+                tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
+            });
+            let mut out_cfg = OutputConfig {
+                syntax: syntax.clone(),
+                control_tokens: vec![],
+                content: TaggedConfig {
+                    structured: false,
+                    start: OutputStart::Content,
+                    tools: vec![
+                        json!({"type":"function","function":{"name":"get_weather","strict":true,"parameters":schema}}),
+                        json!({"type":"function","function":{"name":"free"}}),
+                    ],
+                },
+            };
+            let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+
+            let call_text = format!(
+                "<tool_call><function=get_weather><parameter=city>{nl}Tallinn{nl}</parameter><parameter=days>{nl}3{nl}</parameter></function></tool_call>"
+            );
+            let call_tokens = encode_with_specials(&tokenizer, &call_text, 256);
+            assert!(call_tokens.contains(&tc_open));
+            assert!(call_tokens.contains(&tc_close));
+
+            // 1. auto mode (single_call = true)
+            let auto_plan = ToolGrammarPlan {
+                tools: vec![
+                    StrictToolSpec {
+                        name: "get_weather".into(),
+                        strict_schema: Some(&schema),
+                    },
+                    StrictToolSpec {
+                        name: "free".into(),
+                        strict_schema: None,
+                    },
+                ],
+                syntax: Some((ToolParserKind::QwenCoder, wrapping, String::new())),
+                dsml_token: None,
+                allow_undeclared: true,
+                require_call: false,
+                single_call: true,
+            };
+            let g_auto = compiler
+                .compile_presented_strict_tools(
+                    None,
+                    Some(&env),
+                    &auto_plan,
+                    Some(&mut out_cfg.content),
+                )
+                .unwrap();
+            assert!(
+                mask_allows_token(&g_auto, tc_open),
+                "Qwen4 special <tool_call> token must be unmasked at step 0 in auto mode"
+            );
+            assert!(accepts_tokens(&compiler, None, &env, &auto_plan, &call_tokens));
+            // Decode through OutputPipeline using decoded text (as server/output.rs does).
+            assert_eq!(decoded_args(out_cfg.clone(), &call_text)["city"], "Tallinn");
+            assert_eq!(decoded_args(out_cfg.clone(), &call_text)["days"], 3);
+
+            // Prose before special-token tool call
+            let prose_call = encode_with_specials(&tokenizer, &format!("Checking. {call_text}"), 256);
+            assert!(accepts_tokens(&compiler, None, &env, &auto_plan, &prose_call));
+
+            // Plain prose without tools and ordinary-text tag mentions remain valid
+            let plain: Vec<u32> = b"Plain answer.".iter().map(|&b| u32::from(b)).chain([256]).collect();
+            assert!(accepts_tokens(&compiler, None, &env, &auto_plan, &plain));
+            let mention_tc: Vec<u32> = b"Use <tool_call> and </tool_call> tags in prose."
+                .iter()
+                .map(|&b| u32::from(b))
+                .chain([256])
+                .collect();
+            assert!(accepts_tokens(&compiler, None, &env, &auto_plan, &mention_tc));
+            // Function mention followed immediately by special <tool_call>
+            let mut mention_then_call: Vec<u32> = b"Note <function=foo>".iter().map(|&b| u32::from(b)).collect();
+            mention_then_call.extend_from_slice(&call_tokens);
+            assert!(accepts_tokens(&compiler, None, &env, &auto_plan, &mention_then_call));
+
+            // Invalid strict args rejected via BOTH special token and ordinary-text spelling
+            let bad_call_text = call_text.replace(
+                &format!("<parameter=days>{nl}3{nl}"),
+                &format!("<parameter=days>{nl}\"three\"{nl}"),
+            );
+            let bad_special = encode_with_specials(&tokenizer, &bad_call_text, 256);
+            assert!(!accepts_tokens(&compiler, None, &env, &auto_plan, &bad_special));
+            let bad_text_spelled: Vec<u32> = bad_call_text
+                .as_bytes()
+                .iter()
+                .map(|&b| u32::from(b))
+                .chain([256])
+                .collect();
+            assert!(!accepts_tokens(&compiler, None, &env, &auto_plan, &bad_text_spelled));
+
+            // All four opener/closer combinations (special/text x special/text) are accepted for
+            // valid args (matching OutputPipeline decoding) and rejected for invalid args.
+            let valid_body = format!(
+                "<function=get_weather><parameter=city>{nl}Tallinn{nl}</parameter><parameter=days>{nl}3{nl}</parameter></function>"
+            );
+            let invalid_body = format!(
+                "<function=get_weather><parameter=city>{nl}Tallinn{nl}</parameter><parameter=days>{nl}\"three\"{nl}</parameter></function>"
+            );
+            let build_combo = |body: &str, open_special: bool, close_special: bool| {
+                let mut seq = Vec::new();
+                if open_special {
+                    seq.push(tc_open);
+                } else {
+                    seq.extend(b"<tool_call>".iter().map(|&b| u32::from(b)));
+                }
+                seq.extend(body.as_bytes().iter().map(|&b| u32::from(b)));
+                if close_special {
+                    seq.push(tc_close);
+                } else {
+                    seq.extend(b"</tool_call>".iter().map(|&b| u32::from(b)));
+                }
+                seq.push(256);
+                seq
+            };
+            for (open_sp, close_sp) in [(true, true), (true, false), (false, true), (false, false)] {
+                let good = build_combo(&valid_body, open_sp, close_sp);
+                let bad = build_combo(&invalid_body, open_sp, close_sp);
+                assert!(
+                    accepts_tokens(&compiler, None, &env, &auto_plan, &good),
+                    "auto mode must accept valid call for (open_sp={open_sp}, close_sp={close_sp})"
+                );
+                assert!(
+                    !accepts_tokens(&compiler, None, &env, &auto_plan, &bad),
+                    "auto mode must reject invalid call for (open_sp={open_sp}, close_sp={close_sp})"
+                );
+            }
+
+            // Single-call rejects two calls
+            let two_calls = encode_with_specials(&tokenizer, &format!("{call_text}\n{call_text}"), 256);
+            assert!(!accepts_tokens(&compiler, None, &env, &auto_plan, &two_calls));
+
+            // Non-strict tool (qwen_free_body) accepts valid call and rejects boundary crossings
+            let free_ok = encode_with_specials(
+                &tokenizer,
+                "<tool_call><function=free><parameter=x>hello</parameter></function></tool_call>",
+                256,
+            );
+            assert!(accepts_tokens(&compiler, None, &env, &auto_plan, &free_ok));
+            let free_cross_tok = encode_with_specials(
+                &tokenizer,
+                "<tool_call><function=free><parameter=x>hi</tool_call>oops</parameter></function></tool_call>",
+                256,
+            );
+            assert!(!accepts_tokens(&compiler, None, &env, &auto_plan, &free_cross_tok));
+            let mut free_cross_text: Vec<u32> = vec![tc_open];
+            free_cross_text.extend(
+                b"<function=free><parameter=x>hi</tool_call>oops</parameter></function>"
+                    .iter()
+                    .map(|&b| u32::from(b)),
+            );
+            free_cross_text.push(tc_close);
+            free_cross_text.push(256);
+            assert!(!accepts_tokens(&compiler, None, &env, &auto_plan, &free_cross_text));
+
+            // 2. required mode (no structured answer)
+            let req_plan = ToolGrammarPlan {
+                tools: vec![
+                    StrictToolSpec {
+                        name: "get_weather".into(),
+                        strict_schema: Some(&schema),
+                    },
+                    StrictToolSpec {
+                        name: "free".into(),
+                        strict_schema: None,
+                    },
+                ],
+                syntax: Some((ToolParserKind::QwenCoder, wrapping, String::new())),
+                dsml_token: None,
+                allow_undeclared: false,
+                require_call: true,
+                single_call: true,
+            };
+            let g_req = compiler
+                .compile_presented_strict_tools(None, Some(&env), &req_plan, None)
+                .unwrap();
+            assert!(
+                mask_allows_token(&g_req, tc_open),
+                "Qwen4 special <tool_call> token must be unmasked at step 0 in required mode"
+            );
+            assert!(accepts_tokens(&compiler, None, &env, &req_plan, &call_tokens));
+            assert!(!accepts_tokens(&compiler, None, &env, &req_plan, &plain));
+            // All four opener/closer combinations in required mode: valid accepted, invalid rejected.
+            for (open_sp, close_sp) in [(true, true), (true, false), (false, true), (false, false)] {
+                let good = build_combo(&valid_body, open_sp, close_sp);
+                let bad = build_combo(&invalid_body, open_sp, close_sp);
+                assert!(
+                    accepts_tokens(&compiler, None, &env, &req_plan, &good),
+                    "required mode must accept valid call for (open_sp={open_sp}, close_sp={close_sp})"
+                );
+                assert!(
+                    !accepts_tokens(&compiler, None, &env, &req_plan, &bad),
+                    "required mode must reject invalid call for (open_sp={open_sp}, close_sp={close_sp})"
+                );
+            }
+
+            // 3. parallel mode (single_call = false)
+            let par_plan = ToolGrammarPlan {
+                tools: vec![
+                    StrictToolSpec {
+                        name: "get_weather".into(),
+                        strict_schema: Some(&schema),
+                    },
+                    StrictToolSpec {
+                        name: "free".into(),
+                        strict_schema: None,
+                    },
+                ],
+                syntax: Some((ToolParserKind::QwenCoder, wrapping, String::new())),
+                dsml_token: None,
+                allow_undeclared: true,
+                require_call: false,
+                single_call: false,
+            };
+            assert!(accepts_tokens(&compiler, None, &env, &par_plan, &two_calls));
+            let two_with_prose =
+                encode_with_specials(&tokenizer, &format!("{call_text} Next: {call_text}"), 256);
+            assert!(accepts_tokens(&compiler, None, &env, &par_plan, &two_with_prose));
+
+            // 4. structured answer + strict tools (auto and required)
+            let g_struct_auto = compiler
+                .compile_presented_strict_tools(
+                    Some(AnswerConstraint::Json(&answer_schema)),
+                    Some(&env),
+                    &auto_plan,
+                    None,
+                )
+                .unwrap();
+            assert!(mask_allows_token(&g_struct_auto, tc_open));
+            assert!(accepts_tokens(
+                &compiler,
+                Some(AnswerConstraint::Json(&answer_schema)),
+                &env,
+                &auto_plan,
+                &call_tokens,
+            ));
+            let g_struct_req = compiler
+                .compile_presented_strict_tools(
+                    Some(AnswerConstraint::Json(&answer_schema)),
+                    Some(&env),
+                    &req_plan,
+                    None,
+                )
+                .unwrap();
+            assert!(mask_allows_token(&g_struct_req, tc_open));
+            assert!(accepts_tokens(
+                &compiler,
+                Some(AnswerConstraint::Json(&answer_schema)),
+                &env,
+                &req_plan,
+                &call_tokens,
+            ));
+
+            // 5. reasoning + tool_ends_reasoning
+            let mut r_cfg = out_cfg.clone();
+            r_cfg.syntax.reasoning = Some(ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags,
+                open: "<think>".into(),
+                close: "</think>".into(),
+                wrapping_newlines: 0,
+                terminal_markers: vec!["<tool_call>".into()],
+            });
+            r_cfg.content.start = OutputStart::Reasoning;
+            let r_env = OutputPipeline::grammar_envelope(&r_cfg).unwrap();
+            let after_think =
+                encode_with_specials(&tokenizer, &format!("Thinking.</think>\n{call_text}"), 256);
+            assert!(accepts_tokens(&compiler, None, &r_env, &auto_plan, &after_think));
+            let direct_from_think =
+                encode_with_specials(&tokenizer, &format!("Thinking.{call_text}"), 256);
+            assert!(accepts_tokens(&compiler, None, &r_env, &auto_plan, &direct_from_think));
+            // Text-spelled <tool_call> cannot smuggle an invalid call out of reasoning
+            let mut bad_reasoning: Vec<u32> = format!("Thinking.{bad_call_text}")
+                .as_bytes()
+                .iter()
+                .map(|&b| u32::from(b))
+                .collect();
+            bad_reasoning.push(think_end);
+            bad_reasoning.extend(b"ok".iter().map(|&b| u32::from(b)));
+            bad_reasoning.push(256);
+            assert!(!accepts_tokens(&compiler, None, &r_env, &auto_plan, &bad_reasoning));
+        }
+    }
+
+    #[test]
+    fn qwen_non_special_tool_call_tokens_preserve_text_literals() {
+        let tokenizer = byte_tokenizer_with(&["<tool_call>", "</tool_call>"]);
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": false
+        });
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = None;
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let out_cfg = OutputConfig {
+            syntax,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type":"function","function":{"name":"get_weather","strict":true,"parameters":schema}})],
+            },
+        };
+        let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+        let call = "<tool_call><function=get_weather><parameter=city>Tallinn</parameter></function></tool_call>";
+        for require_call in [false, true] {
+            let plan = ToolGrammarPlan {
+                tools: vec![StrictToolSpec {
+                    name: "get_weather".into(),
+                    strict_schema: Some(&schema),
+                }],
+                syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: !require_call,
+                require_call,
+                single_call: true,
+            };
+            // Single ordinary added tokens (Qwen3.8)
+            let tok_seq = encode_with_specials(&tokenizer, call, 256);
+            assert!(accepts_tokens(&compiler, None, &env, &plan, &tok_seq));
+            // Multi-token text bytes
+            assert!(accepts_bytes(&compiler, &env, &plan, call, 256));
+        }
+    }
+
+    #[test]
+    fn glm_special_tool_and_arg_tokens_unmask_and_constrain_strict_calls() {
+        let tokenizer = byte_tokenizer_with_specials(&[
+            "<tool_call>",
+            "</tool_call>",
+            "<arg_key>",
+            "</arg_key>",
+            "<arg_value>",
+            "</arg_value>",
+        ]);
+        let tc_open = tokenizer.token_to_id("<tool_call>").unwrap();
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "minLength": 2},
+                "days": {"type": "integer"}
+            },
+            "required": ["city", "days"],
+            "additionalProperties": false
+        });
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = None;
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::GlmArgumentTags,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let mut out_cfg = OutputConfig {
+            syntax,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![
+                    json!({"type":"function","function":{"name":"get_weather","strict":true,"parameters":schema}}),
+                    json!({"type":"function","function":{"name":"free"}}),
+                ],
+            },
+        };
+        let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+        let auto_plan = ToolGrammarPlan {
+            tools: vec![
+                StrictToolSpec {
+                    name: "get_weather".into(),
+                    strict_schema: Some(&schema),
+                },
+                StrictToolSpec {
+                    name: "free".into(),
+                    strict_schema: None,
+                },
+            ],
+            syntax: Some((ToolParserKind::GlmArgumentTags, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: true,
+            require_call: false,
+            single_call: true,
+        };
+        let g_auto = compiler
+            .compile_presented_strict_tools(
+                None,
+                Some(&env),
+                &auto_plan,
+                Some(&mut out_cfg.content),
+            )
+            .unwrap();
+        assert!(mask_allows_token(&g_auto, tc_open));
+
+        let call_text = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tallinn</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call>";
+        let call_tokens = encode_with_specials(&tokenizer, call_text, 256);
+        assert!(accepts_tokens(&compiler, None, &env, &auto_plan, &call_tokens));
+        assert_eq!(decoded_args(out_cfg.clone(), call_text)["city"], "Tallinn");
+        assert_eq!(decoded_args(out_cfg.clone(), call_text)["days"], 3);
+
+        // Prose mention of text <tool_call> remains valid
+        let mention: Vec<u32> = b"Mention <tool_call> in prose."
+            .iter()
+            .map(|&b| u32::from(b))
+            .chain([256])
+            .collect();
+        assert!(accepts_tokens(&compiler, None, &env, &auto_plan, &mention));
+
+        // Non-strict tool uses special tokens cleanly
+        let free_call = encode_with_specials(
+            &tokenizer,
+            "<tool_call>free<arg_key>q</arg_key><arg_value>hello</arg_value></tool_call>",
+            256,
+        );
+        assert!(accepts_tokens(&compiler, None, &env, &auto_plan, &free_call));
+
+        // Invalid strict arg rejected
+        let bad_call = encode_with_specials(
+            &tokenizer,
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tallinn</arg_value><arg_key>days</arg_key><arg_value>\"three\"</arg_value></tool_call>",
+            256,
+        );
+        assert!(!accepts_tokens(&compiler, None, &env, &auto_plan, &bad_call));
+
+        // Required + parallel modes
+        let req_plan = ToolGrammarPlan {
+            tools: vec![
+                StrictToolSpec {
+                    name: "get_weather".into(),
+                    strict_schema: Some(&schema),
+                },
+                StrictToolSpec {
+                    name: "free".into(),
+                    strict_schema: None,
+                },
+            ],
+            syntax: Some((ToolParserKind::GlmArgumentTags, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call: false,
+        };
+        let g_req = compiler
+            .compile_presented_strict_tools(None, Some(&env), &req_plan, None)
+            .unwrap();
+        assert!(mask_allows_token(&g_req, tc_open));
+        assert!(accepts_tokens(&compiler, None, &env, &req_plan, &call_tokens));
+        let two_calls = encode_with_specials(&tokenizer, &format!("{call_text}\n{call_text}"), 256);
+        assert!(accepts_tokens(&compiler, None, &env, &req_plan, &two_calls));
+        assert!(!accepts_tokens(&compiler, None, &env, &auto_plan, &two_calls));
+        // Structured-answer auto & required modes accept both special-token and text-spelled calls
+        let answer_schema = json!({
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+            "additionalProperties": false
+        });
+        let text_spelled_glm: Vec<u32> = call_text
+            .as_bytes()
+            .iter()
+            .map(|&b| u32::from(b))
+            .chain([256])
+            .collect();
+        for plan in [&auto_plan, &req_plan] {
+            assert!(accepts_tokens(
+                &compiler,
+                Some(AnswerConstraint::Json(&answer_schema)),
+                &env,
+                plan,
+                &call_tokens,
+            ));
+            assert!(accepts_tokens(
+                &compiler,
+                Some(AnswerConstraint::Json(&answer_schema)),
+                &env,
+                plan,
+                &text_spelled_glm,
+            ));
+        }
+
+        // Partial special-token set: only <tool_call> and </tool_call> are special; arg tags are text
+        let partial_tok = byte_tokenizer_with_specials(&["<tool_call>", "</tool_call>"]);
+        let partial_compiler =
+            GrammarCompiler::new(&partial_tok, 320, &[256, 257], &[]).unwrap();
+        let partial_call = encode_with_specials(&partial_tok, call_text, 256);
+        assert!(accepts_tokens(&partial_compiler, None, &env, &auto_plan, &partial_call));
+        assert!(accepts_tokens(&partial_compiler, None, &env, &req_plan, &partial_call));
+    }
+
+    #[test]
+    fn qwen_strict_delimited_region_blocks_special_text_boundary_seams() {
+        let tokenizer = byte_tokenizer_with_specials(&[
+            "<tool_call>",
+            "</tool_call>",
+            "</parameter>",
+            "</think>",
+            "<|im_start|>",
+            "[note]",
+            "<tool",
+            "</tool",
+        ]);
+        let tc_open = tokenizer.token_to_id("<tool_call>").unwrap();
+        let tc_close = tokenizer.token_to_id("</tool_call>").unwrap();
+        let param_close = tokenizer.token_to_id("</parameter>").unwrap();
+        let think_end = tokenizer.token_to_id("</think>").unwrap();
+        let im_start = tokenizer.token_to_id("<|im_start|>").unwrap();
+        let note_tok = tokenizer.token_to_id("[note]").unwrap();
+        let partial_open = tokenizer.token_to_id("<tool").unwrap();
+        let partial_close = tokenizer.token_to_id("</tool").unwrap();
+        let delimiters = vec![(think_end, "</think>".to_owned())];
+        let compiler =
+            GrammarCompiler::new(&tokenizer, 320, &[256, 257], &delimiters).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": false
+        });
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec!["<tool_call>".into()],
+        });
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let out_cfg = OutputConfig {
+            syntax,
+            control_tokens: delimiters.clone(),
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Reasoning,
+                tools: vec![
+                    json!({"type":"function","function":{"name":"free"}}),
+                    json!({"type":"function","function":{"name":"get_weather","strict":true,"parameters":schema}}),
+                ],
+            },
+        };
+        let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+        let plan = ToolGrammarPlan {
+            tools: vec![
+                StrictToolSpec {
+                    name: "free".into(),
+                    strict_schema: None,
+                },
+                StrictToolSpec {
+                    name: "get_weather".into(),
+                    strict_schema: Some(&schema),
+                },
+            ],
+            syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: true,
+            require_call: false,
+            single_call: true,
+        };
+
+        // In reasoning, special `<tool` must be masked so `<tool` + text `_call>` cannot form
+        // a decoded `<tool_call>` seam for ThinkReasoning.
+        let mut g_reasoning = compiler
+            .compile_presented_strict_tools(None, Some(&env), &plan, None)
+            .unwrap();
+        for &b in b"Thinking " {
+            g_reasoning.advance(u32::from(b)).unwrap();
+        }
+        assert!(g_reasoning.advance(partial_open).is_err());
+
+        // In qwen_free_body, special `</tool` must be masked so `</tool` + text `_call>` cannot
+        // prematurely close TaggedTools.
+        let mut g_free = compiler
+            .compile_presented_strict_tools(None, Some(&env), &plan, None)
+            .unwrap();
+        g_free.advance(think_end).unwrap();
+        g_free.advance(tc_open).unwrap();
+        for &b in b"<function=free><parameter=x>hi" {
+            g_free.advance(u32::from(b)).unwrap();
+        }
+        assert!(g_free.advance(partial_close).is_err());
+
+        // Positive: unrelated non-EOS specials (`<|im_start|>`, `[note]`) remain allowed inside
+        // reasoning and `qwen_free_body`, and special `</parameter>` remains allowed inside
+        // `qwen_free_body` (exact boundary-seam filtering does not over-exclude on shared chars).
+        let mut valid_free: Vec<u32> = b"Thinking ".iter().map(|&b| u32::from(b)).collect();
+        valid_free.push(im_start);
+        valid_free.push(note_tok);
+        valid_free.push(think_end);
+        valid_free.push(tc_open);
+        valid_free.extend(b"<function=free><parameter=x>hi ".iter().map(|&b| u32::from(b)));
+        valid_free.push(note_tok);
+        valid_free.push(param_close);
+        valid_free.extend(b"</function>".iter().map(|&b| u32::from(b)));
+        valid_free.push(tc_close);
+        valid_free.push(256);
+        assert!(accepts_tokens(&compiler, None, &env, &plan, &valid_free));
+    }
+
+    #[test]
+    fn strict_glm_auto_mode_allows_special_tool_call_close_in_prose_parity() {
+        let tokenizer = byte_tokenizer_with_specials(&[
+            "<tool_call>",
+            "</tool_call>",
+            "<arg_key>",
+            "</arg_key>",
+            "<arg_value>",
+            "</arg_value>",
+        ]);
+        let tc_open = tokenizer.token_to_id("<tool_call>").unwrap();
+        let tc_close = tokenizer.token_to_id("</tool_call>").unwrap();
+        let ak_open = tokenizer.token_to_id("<arg_key>").unwrap();
+        let ak_close = tokenizer.token_to_id("</arg_key>").unwrap();
+        let av_open = tokenizer.token_to_id("<arg_value>").unwrap();
+        let av_close = tokenizer.token_to_id("</arg_value>").unwrap();
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": false
+        });
+        let env = OutputEnvelope {
+            recipient: None,
+            reasoning_end: None,
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: "get_weather".into(),
+                strict_schema: Some(&schema),
+            }],
+            syntax: Some((ToolParserKind::GlmArgumentTags, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: false,
+            single_call: false,
+        };
+
+        // Stray special `</tool_call>` in plain answer prose.
+        let mut plain: Vec<u32> = b"Note ".iter().map(|&b| u32::from(b)).collect();
+        plain.push(tc_close);
+        plain.extend(b" done.".iter().map(|&b| u32::from(b)));
+        plain.push(256);
+        assert!(accepts_tokens(&compiler, None, &env, &plan, &plain));
+
+        // Stray special `</tool_call>` before a real call and immediately after a completed call.
+        let mut around_call: Vec<u32> = b"Before ".iter().map(|&b| u32::from(b)).collect();
+        around_call.push(tc_close);
+        around_call.push(tc_open);
+        around_call.extend(b"get_weather".iter().map(|&b| u32::from(b)));
+        around_call.push(ak_open);
+        around_call.extend(b"city".iter().map(|&b| u32::from(b)));
+        around_call.push(ak_close);
+        around_call.push(av_open);
+        around_call.extend(b"Paris".iter().map(|&b| u32::from(b)));
+        around_call.push(av_close);
+        around_call.push(tc_close);
+        around_call.push(tc_close);
+        around_call.extend(b" after".iter().map(|&b| u32::from(b)));
+        around_call.push(256);
+        assert!(accepts_tokens(&compiler, None, &env, &plan, &around_call));
+
+        // Immediate `<tool_call></tool_call>` mention with no tool name returns to prose.
+        let mut empty_mention: Vec<u32> = vec![tc_open, tc_close];
+        empty_mention.extend(b" ok".iter().map(|&b| u32::from(b)));
+        empty_mention.push(256);
+        assert!(accepts_tokens(&compiler, None, &env, &plan, &empty_mention));
+
+        // Invalid call `<tool_call>get_weather</tool_call>` (missing required `city`) MUST still
+        // be rejected when `</tool_call>` is a special token.
+        let mut invalid_call: Vec<u32> = vec![tc_open];
+        invalid_call.extend(b"get_weather".iter().map(|&b| u32::from(b)));
+        invalid_call.push(tc_close);
+        invalid_call.push(256);
+        assert!(!accepts_tokens(&compiler, None, &env, &plan, &invalid_call));
+    }
+
+    #[test]
+    fn qwen_wrapping_newlines_special_parameter_close_unmasks_raw_strings() {
+        // Build a byte-level BPE tokenizer that ALSO merges `n` + `\n` into a single ordinary
+        // BPE token (`"n\n"`) alongside special `<tool_call>`, `</tool_call>`, `</function>`,
+        // and `</parameter>`.
+        let mut vocab = serde_json::Map::new();
+        let mut extra = 256u32;
+        let mut byte_char = [0u32; 256];
+        for byte in 0..=255_u32 {
+            let mapped = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
+                byte
+            } else {
+                extra += 1;
+                extra - 1
+            };
+            byte_char[byte as usize] = mapped;
+            vocab.insert(char::from_u32(mapped).unwrap().to_string(), json!(byte));
+        }
+        let nl_ch = char::from_u32(byte_char[b'\n' as usize]).unwrap();
+        let n_nl_piece = format!("n{nl_ch}");
+        let n_nl_id: u32 = 256;
+        vocab.insert(n_nl_piece.clone(), json!(n_nl_id));
+        let mut added_tokens = vec![
+            json!({"id":257,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}),
+            json!({"id":258,"content":"<end>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}),
+        ];
+        for (idx, content) in ["<tool_call>", "</tool_call>", "</function>", "</parameter>"]
+            .iter()
+            .enumerate()
+        {
+            added_tokens.push(json!({
+                "id": 259 + idx,
+                "content": content,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }));
+        }
+        let tokenizer = tokenizers::Tokenizer::from_bytes(
+            json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": added_tokens,
+                "normalizer": null,
+                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+                "post_processor": null,
+                "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+                "model": {
+                    "type": "BPE",
+                    "vocab": vocab,
+                    "merges": [[ "n", nl_ch.to_string() ]]
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(tokenizer.token_to_id(&n_nl_piece), Some(n_nl_id));
+        assert_eq!(tokenizer.decode(&[n_nl_id], false).unwrap(), "n\n");
+        let eos_id = tokenizer.token_to_id("<eos>").unwrap();
+        let end_id = tokenizer.token_to_id("<end>").unwrap();
+        let tc_open = tokenizer.token_to_id("<tool_call>").unwrap();
+        let tc_close = tokenizer.token_to_id("</tool_call>").unwrap();
+        let fn_close = tokenizer.token_to_id("</function>").unwrap();
+        let param_close = tokenizer.token_to_id("</parameter>").unwrap();
+        assert_eq!((eos_id, end_id), (257, 258));
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[eos_id, end_id], &[]).unwrap();
+
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "city": {"type": "string"},
+                "code": {"type": "string", "minLength": 2, "maxLength": 5}
+            },
+            "required": ["city", "code"],
+            "additionalProperties": false
+        });
+        let env = OutputEnvelope {
+            recipient: None,
+            reasoning_end: None,
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: "lookup".into(),
+                strict_schema: Some(&schema),
+            }],
+            syntax: Some((ToolParserKind::QwenCoder, 1, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call: true,
+        };
+
+        let make_call = |city_tokens: &[u32], code_tokens: &[u32], use_text_close: bool| {
+            let mut toks = vec![tc_open];
+            toks.extend(b"\n<function=lookup>\n<parameter=city>\n".iter().map(|&b| u32::from(b)));
+            toks.extend_from_slice(city_tokens);
+            if use_text_close {
+                toks.extend(b"\n</parameter>".iter().map(|&b| u32::from(b)));
+            } else {
+                toks.push(param_close);
+            }
+            toks.extend(b"\n<parameter=code>\n".iter().map(|&b| u32::from(b)));
+            toks.extend_from_slice(code_tokens);
+            if use_text_close {
+                toks.extend(b"\n</parameter>\n".iter().map(|&b| u32::from(b)));
+            } else {
+                toks.push(param_close);
+                toks.push(u32::from(b'\n'));
+            }
+            toks.push(fn_close);
+            toks.push(u32::from(b'\n'));
+            toks.push(tc_close);
+            toks.push(eos_id);
+            toks
+        };
+
+        // 1. Plain non-empty raw string + wrapping `\n` + special `</parameter>`, plus minLength/maxLength.
+        let city_plain: Vec<u32> = b"Tallinn\n".iter().map(|&b| u32::from(b)).collect();
+        let code_min: Vec<u32> = b"ab\n".iter().map(|&b| u32::from(b)).collect();
+        let code_max: Vec<u32> = b"abcde\n".iter().map(|&b| u32::from(b)).collect();
+        assert!(accepts_tokens(&compiler, None, &env, &plan, &make_call(&city_plain, &code_min, false)));
+        assert!(accepts_tokens(&compiler, None, &env, &plan, &make_call(&city_plain, &code_max, false)));
+
+        // 2. Multiline raw string + trailing wrapping `\n` + special `</parameter>`.
+        let city_multiline: Vec<u32> = b"Tallinn\nEstonia\n".iter().map(|&b| u32::from(b)).collect();
+        assert!(accepts_tokens(&compiler, None, &env, &plan, &make_call(&city_multiline, &code_min, false)));
+
+        // 3. Merged multi-byte BPE token `"n\n"` at the value/newline boundary + special `</parameter>`.
+        let mut city_bpe: Vec<u32> = b"Tallin".iter().map(|&b| u32::from(b)).collect();
+        city_bpe.push(n_nl_id);
+        assert!(accepts_tokens(&compiler, None, &env, &plan, &make_call(&city_bpe, &code_min, false)));
+
+        // 4. Text-spelled `\n</parameter>` fallback still accepted.
+        let city_no_nl: Vec<u32> = b"Tallinn".iter().map(|&b| u32::from(b)).collect();
+        let code_no_nl: Vec<u32> = b"ab".iter().map(|&b| u32::from(b)).collect();
+        assert!(accepts_tokens(&compiler, None, &env, &plan, &make_call(&city_no_nl, &code_no_nl, true)));
+
+        // 5. Invalid lengths (`minLength` violation `"a\n"`, `maxLength` violation `"abcdef\n"`)
+        //    and missing wrapping `\n` before special `</parameter>` MUST be rejected.
+        let code_too_short: Vec<u32> = b"a\n".iter().map(|&b| u32::from(b)).collect();
+        let code_too_long: Vec<u32> = b"abcdef\n".iter().map(|&b| u32::from(b)).collect();
+        assert!(!accepts_tokens(&compiler, None, &env, &plan, &make_call(&city_plain, &code_too_short, false)));
+        assert!(!accepts_tokens(&compiler, None, &env, &plan, &make_call(&city_plain, &code_too_long, false)));
+        assert!(!accepts_tokens(&compiler, None, &env, &plan, &make_call(&city_no_nl, &code_min, false)));
+    }
+
+
 }
