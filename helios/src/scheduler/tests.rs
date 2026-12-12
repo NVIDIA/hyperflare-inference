@@ -3025,6 +3025,41 @@ fn mixed_batch_full_cohort_drain_memoizes_none_across_clock_polls_until_state_or
 }
 
 #[test]
+fn host_restore_hint_mutators_invalidate_memoized_drain_none() {
+    let policy = PolicyConfig {
+        estimate_ttl_ns: 20_000_000,
+        ..PolicyConfig::default()
+    };
+    let graphs = [
+        (1, 1, 31_000_000),
+        (2, 1, 40_000_000),
+        (4, 1, 52_000_000),
+        (1, 8, 68_000_000),
+        (2, 8, 105_000_000),
+        (4, 8, 145_000_000),
+    ];
+    let (mut s, _) = asymmetric_spec_scheduler(&[true, false, false, false], policy, &graphs);
+    let first = s.plan().unwrap();
+    s.commit(&first, Fence(s.submitted.0 + 1)).unwrap();
+
+    s.drain_plan_evaluations.set(0);
+    assert!(s.plan().is_none());
+    assert_eq!(s.drain_plan_evaluations.get(), 1);
+    assert!(s.plan().is_none());
+    assert_eq!(s.drain_plan_evaluations.get(), 1);
+
+    // Clearing host restore hints mid-frame must invalidate the memoized None so the next poll re-evaluates.
+    s.clear_host_restore_hints();
+    assert!(s.plan().is_none());
+    assert_eq!(s.drain_plan_evaluations.get(), 2);
+
+    // Marking host residency mid-frame must likewise invalidate the memoized None.
+    s.mark_checkpoint_host_resident(CheckpointId::new(0), Some(1_000_000));
+    assert!(s.plan().is_none());
+    assert_eq!(s.drain_plan_evaluations.get(), 3);
+}
+
+#[test]
 fn speculative_width_catalog_is_validated() {
     use super::speculation::validate_widths;
     for bad in [vec![2], vec![0, 1], vec![1, 1], vec![1, 4, 2]] {

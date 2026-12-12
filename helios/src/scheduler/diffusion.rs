@@ -1953,6 +1953,7 @@ impl RequestScheduler {
             self.refill_reservations()?;
         }
 
+        self.invalidate_drain_plan_cache();
         Ok(events)
     }
 

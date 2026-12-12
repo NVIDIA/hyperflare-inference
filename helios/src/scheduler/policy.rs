@@ -2736,10 +2736,12 @@ impl RequestScheduler {
     }
 
     pub(super) fn candidate_waits_for_grammar_feedback(&self, candidate: Candidate) -> bool {
-        if !matches!(candidate.kind, GraphKind::Decode | GraphKind::Speculative) {
-            return false;
-        }
-        bits(candidate.mask).any(|slot| {
+        let mask = match candidate.kind {
+            GraphKind::Decode | GraphKind::Speculative => candidate.mask,
+            GraphKind::Mixed => candidate.mask & !candidate.prefill_slot.map_or(0, |s| 1u64 << s),
+            _ => return false,
+        };
+        bits(mask).any(|slot| {
             self.slots[slot]
                 .request
                 .as_ref()

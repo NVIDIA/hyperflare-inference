@@ -1865,6 +1865,7 @@ impl RequestScheduler {
             .take(count)
             .zip(destinations)
             .collect();
+        self.invalidate_drain_plan_cache();
         Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))
     }
     /// Completes a device-VRAM-to-host-VMM checkpoint page migration after GPU copy completion,
@@ -1873,6 +1874,7 @@ impl RequestScheduler {
         let moved = self.commit_kv_migration_plan(plan)?;
         self.stats.device_pages_demoted =
             self.stats.device_pages_demoted.saturating_add(moved as u64);
+        self.invalidate_drain_plan_cache();
         Ok(moved)
     }
     /// Reserves up to `max_pages` unaliased device VRAM destination slots and pins the nearest idle
@@ -1922,6 +1924,7 @@ impl RequestScheduler {
             .take(count)
             .zip(destinations)
             .collect();
+        self.invalidate_drain_plan_cache();
         Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))
     }
     /// Completes a host-VMM-to-device-VRAM checkpoint page promotion after GPU copy completion,
@@ -1930,6 +1933,7 @@ impl RequestScheduler {
         let moved = self.commit_kv_migration_plan(plan)?;
         self.stats.device_pages_promoted =
             self.stats.device_pages_promoted.saturating_add(moved as u64);
+        self.invalidate_drain_plan_cache();
         Ok(moved)
     }
     /// Rolls back a planned inter-tier migration on copy error. Destination pages are returned
@@ -1939,6 +1943,7 @@ impl RequestScheduler {
         if drained {
             self.release_unaliased_destinations(&plan.pairs);
         }
+        self.invalidate_drain_plan_cache();
         Ok(())
     }
     fn commit_kv_migration_plan(&mut self, plan: KvPageMigrationPlan) -> Result<usize> {
@@ -2021,6 +2026,7 @@ impl RequestScheduler {
         if plans.is_empty() {
             return Ok(None);
         }
+        self.invalidate_drain_plan_cache();
         Ok(Some(KvPageMigrationBatch {
             plans,
             pairs: all_pairs,
@@ -2064,6 +2070,7 @@ impl RequestScheduler {
             .stats
             .device_pages_demoted
             .saturating_add(total_moved as u64);
+        self.invalidate_drain_plan_cache();
         Ok(total_moved)
     }
     /// Rolls back a coalesced demotion batch on copy error.
@@ -2078,6 +2085,7 @@ impl RequestScheduler {
                 first_err.get_or_insert(error);
             }
         }
+        self.invalidate_drain_plan_cache();
         match first_err {
             Some(error) => Err(error),
             None => Ok(()),
@@ -3034,11 +3042,13 @@ impl RequestScheduler {
     /// so VRAM eviction prices already-offloaded checkpoints by restore cost.
     pub fn mark_checkpoint_host_resident(&mut self, id: CheckpointId, restore_ns: Option<u64>) {
         self.cache.set_host_restore_ns(id, restore_ns);
+        self.invalidate_drain_plan_cache();
     }
 
     /// Clear all host-resident restore latency hints after host-store eviction or expiry.
     pub fn clear_host_restore_hints(&mut self) {
         self.cache.clear_host_restore_hints();
+        self.invalidate_drain_plan_cache();
     }
 
     pub(crate) fn has_pinned_checkpoints(&self) -> bool {
