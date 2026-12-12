@@ -26,7 +26,6 @@ use ring::digest;
 
 pub const MANIFEST: &str = "flare.manifest";
 pub const LOCATIONS: &str = "flare.locations";
-pub const DERIVATIONS: &str = "flare.derivations";
 /// Prefix for external zstd-compressed signed metadata body tensors in the primary container.
 pub const EXTERNAL_BODY_PREFIX: &str = "flare.body.";
 
@@ -58,7 +57,6 @@ pub struct Metadata {
     pub path: PathBuf,
     pub envelope: Vec<u8>,
     pub locations: wire::LocationSet,
-    pub derivations: Option<wire::DerivationSet>,
     primary: Arc<Container>,
 }
 
@@ -115,21 +113,10 @@ impl Metadata {
             wire::LocationSet::decode(read_metadata(&primary.tensor(LOCATIONS)?)?.as_slice())
                 .map_err(|e| invalid(format!("invalid payload locations: {e}")))?;
         schema::validate_locations(&locations)?;
-        let derivations = if primary.tensor_names().any(|name| name == DERIVATIONS) {
-            Some(
-                wire::DerivationSet::decode(
-                    read_metadata(&primary.tensor(DERIVATIONS)?)?.as_slice(),
-                )
-                .map_err(|e| invalid(format!("invalid payload derivations: {e}")))?,
-            )
-        } else {
-            None
-        };
         Ok(Self {
             path,
             envelope,
             locations,
-            derivations,
             primary,
         })
     }

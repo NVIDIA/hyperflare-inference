@@ -1143,7 +1143,7 @@ fn resolve_source_payload(
 fn is_reserved_primary_tensor(name: &str) -> bool {
     name == reader::MANIFEST
         || name == reader::LOCATIONS
-        || name == reader::DERIVATIONS
+        || name == "flare.derivations"
         || name.starts_with(reader::EXTERNAL_BODY_PREFIX)
 }
 
@@ -3375,7 +3375,6 @@ mod tests {
 
         // Verify metadata, absence of derivations, bucket locations, and schema validity.
         let metadata = Metadata::open(&assembled_out).unwrap();
-        assert!(metadata.derivations.is_none());
 
         let loc_files: BTreeSet<&str> = metadata
             .locations
@@ -3750,7 +3749,6 @@ mod tests {
 
         let meta_fwd = Metadata::open(&out_fwd).unwrap();
         let meta_rev = Metadata::open(&out_rev).unwrap();
-        assert!(meta_fwd.derivations.is_none());
 
         // Determinism: LocationSet and every companion file byte content must be identical regardless of input order!
         assert_eq!(meta_fwd.locations, meta_rev.locations);

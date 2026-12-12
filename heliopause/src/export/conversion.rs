@@ -658,10 +658,7 @@ fn convert_cache_at(
     // through commit, so same-minute conversions receive numeric suffixes rather
     // than racing a caller-chosen entry string.
     let staging = root.stage_named(&model, &candidate)?;
-    let mut plan = root.plan_acquisition(
-        core_source,
-        &helios_core::core::derivation::Limits::default(),
-    )?;
+    let mut plan = root.plan_acquisition(core_source)?;
     if adopt_source {
         plan = plan.adopt_companions();
     }

@@ -3195,7 +3195,7 @@ fn plan_payload_acquisition<'a>(
     model_root: &Path,
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<PayloadAcquisition<'a>> {
-    use flare_helios::core::{cache, derivation, reader};
+    use flare_helios::core::{cache, reader};
 
     let sizes =
         crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
@@ -3255,12 +3255,7 @@ fn plan_payload_acquisition<'a>(
 
         let candidate = acquisition_candidate(platform.as_deref(), &signed_sizes, options.rank)?;
         let staging = store.stage_named(&model_key, &candidate)?;
-        let plan = store.plan_acquisition_for_model(
-            source,
-            &derivation::Limits::default(),
-            Some(&model_key),
-            progress,
-        )?;
+        let plan = store.plan_acquisition_for_model(source, Some(&model_key), progress)?;
         Ok(PayloadAcquisition::Planned { plan, staging })
     })();
     if let Some(tree) = cleanup {
@@ -4091,7 +4086,7 @@ fn dependency_files(
     gpu_count: usize,
     publishers: &[flare_helios::runtime_core::Publisher],
 ) -> Result<Vec<String>> {
-    use flare_helios::core::{derivation, reader};
+    use flare_helios::core::reader;
 
     let Ok(metadata) = reader::Metadata::open(primary) else {
         if options.rank.is_some() {
@@ -4119,10 +4114,9 @@ fn dependency_files(
     // The shared cache closure decides which payload identities this selection
     // needs: its required payloads plus the derivation sources they depend on,
     // authorized only by the selected deployments' catalogs.
-    let needed = flare_helios::core::cache::selected_derivation_closure(
+    let needed = flare_helios::core::cache::selected_payload_closure(
         source.metadata(),
         source.verified(),
-        &derivation::Limits::default(),
     )
     .map_err(|error| error.to_string())?;
     let mut files: Vec<String> = needed
@@ -8118,7 +8112,7 @@ pub(crate) mod tests {
             let encoded = derivations.encode_to_vec();
             writer
                 .add(
-                    reader::DERIVATIONS,
+                    "flare.derivations",
                     encoded.len() as u64,
                     container::Source::Bytes(encoded),
                 )
@@ -8127,7 +8121,7 @@ pub(crate) mod tests {
         for name in metadata.primary().tensor_names() {
             if name == reader::MANIFEST
                 || name == reader::LOCATIONS
-                || name == reader::DERIVATIONS
+                || name == "flare.derivations"
                 || name.starts_with(container::ALIGNMENT_PREFIX)
                 || tensors.iter().any(|(replacement, _)| *replacement == name)
             {
@@ -8188,81 +8182,6 @@ pub(crate) mod tests {
             .flatten()
             .filter(|entry| entry.path().is_file())
             .count()
-    }
-
-    #[test]
-    fn warm_download_ignores_malformed_optional_hints_without_dependency_transfer() {
-        for variant in ["malformed", "overlimit"] {
-            let temp = tempfile::tempdir().unwrap();
-            let (core, _profile, publisher, _commit) = signed_payload_fixture(temp.path());
-            let metadata = flare_helios::core::reader::Metadata::open(&core).unwrap();
-            let locations = metadata.locations.locations.clone();
-            drop(metadata);
-            let hints = if variant == "malformed" {
-                flare_helios::core::schema::wire::DerivationSet {
-                    version: flare_helios::core::derivation::DERIVATION_VERSION + 1,
-                    derivations: Vec::new(),
-                }
-            } else {
-                let count =
-                    flare_helios::core::derivation::Limits::default().max_derivations + 1;
-                flare_helios::core::schema::wire::DerivationSet {
-                    version: flare_helios::core::derivation::DERIVATION_VERSION,
-                    derivations: (0..count)
-                        .map(|_| flare_helios::core::schema::wire::Derivation {
-                            target_payload_id: Vec::new(),
-                            operations: Vec::new(),
-                        })
-                        .collect(),
-                }
-            };
-            rewrite_payload_primary(&core, locations, Some(&hints), &[]);
-            let model_root = temp.path().join("models");
-            let options = HubOptions {
-                revision: Some("gb10".into()),
-                tensor_parallel: vec![1],
-                core_cache: Some(model_root.clone()),
-                ..Default::default()
-            };
-            let routes = core_routes(&core, "owner/offline", "gb10");
-            let (endpoint, worker, log) = mock_hub_counted(routes);
-            let (cold_entry, cold) =
-                counted_download_entry(&endpoint, "owner/offline", &options, &publisher, &log);
-            worker.join().unwrap();
-            let cold_id = cold_entry.id().to_owned();
-            let blobs = blob_count(&model_root);
-            drop(cold_entry);
-
-            let routes = core_routes(&core, "owner/offline", "gb10");
-            let (endpoint, worker, log) = mock_hub_counted(routes);
-            let (warm_entry, warm) =
-                counted_download_entry(&endpoint, "owner/offline", &options, &publisher, &log);
-            assert_eq!(warm_entry.id(), cold_id, "{variant}: warm entry changed");
-            assert!(
-                warm.files
-                    .keys()
-                    .all(|file| file.ends_with("/model.safetensors")),
-                "{variant}: optional hints caused dependency transfer: {warm:?}"
-            );
-            assert_eq!(
-                blob_count(&model_root),
-                blobs,
-                "{variant}: optional hints caused materialization"
-            );
-            let key = flare_helios::core::cache::model_key("owner/offline").unwrap();
-            assert_eq!(
-                flare_helios::core::cache::Root::open(&model_root)
-                    .unwrap()
-                    .ref_entry(&key)
-                    .unwrap()
-                    .as_deref(),
-                Some(cold_id.as_str()),
-                "{variant}: warm success changed the selected entry unexpectedly"
-            );
-            drop(warm_entry);
-            worker.join().unwrap();
-            let _ = cold;
-        }
     }
 
     #[test]
@@ -9883,226 +9802,6 @@ pub(crate) mod tests {
         assert!(acquisition_candidate(Some("gb202"), &[0], None).is_err());
     }
 
-    fn inverse_tp_core(
-        directory: &Path,
-        canonical: &[u8],
-        derived: &[u8],
-    ) -> flare_helios::runtime_core::Publisher {
-        use flare_helios::core::{PayloadId, conversion, derivation, export, schema::wire};
-        use flare_helios::runtime_core::Publisher;
-        use ring::signature::{Ed25519KeyPair, KeyPair};
-
-        std::fs::create_dir_all(directory).unwrap();
-        let graph = directory.join("graph.bin");
-        std::fs::write(&graph, b"graph-bytes").unwrap();
-        let canonical_path = directory.join("payload-canonical");
-        std::fs::write(&canonical_path, canonical).unwrap();
-        let derived_path = directory.join("payload-derived");
-        std::fs::write(&derived_path, derived).unwrap();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let publisher = Publisher {
-            name: "Inverse".into(),
-            namespace: "inverse".into(),
-            public_key: key.public_key().as_ref().try_into().unwrap(),
-            development: false,
-        };
-        let payload = |relative: &str, path: &Path, bytes: &[u8]| export::PublishPayload {
-            role: wire::PayloadRole::Weights,
-            relative: relative.into(),
-            source: export::pin_file(path, bytes.len() as u64).unwrap().into(),
-            id: PayloadId::of(bytes),
-            tensor: None,
-        };
-        let rank = |rank: u32,
-                    deployment: &str,
-                    target: PayloadId,
-                    nbytes: u64,
-                    payloads: Vec<export::PublishPayload>| export::PublishRank {
-            body: wire::RankBody {
-                rank,
-                deployment_id: deployment.into(),
-                context: Some(Default::default()),
-                allocations: vec![wire::Allocation {
-                    name: "weights".into(),
-                    nbytes: 32,
-                    alignment: 4096,
-                    address: Some(0x1000_0000),
-                    memory: flare_helios::runtime_core::wire::Memory::Device as i32,
-                    ..Default::default()
-                }],
-                initializers: vec![wire::Initializer {
-                    allocation: "weights".into(),
-                    destination_offset: 0,
-                    source: Some(wire::PayloadUse {
-                        slice: Some(wire::PayloadSlice {
-                            payload_id: target.as_bytes().to_vec(),
-                            offset: 0,
-                            nbytes,
-                        }),
-                        role: wire::PayloadRole::Weights as i32,
-                    }),
-                }],
-                graphs: vec![wire::Graph {
-                    name: "decode".into(),
-                    resource: 0,
-                    node_count: 1,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-            payloads,
-            resources: vec![export::PublishResource {
-                kind: wire::ExecutableKind::Graph,
-                path: graph.clone(),
-                nbytes: 11,
-            }],
-        };
-        let canonical_id = PayloadId::of(canonical);
-        let derived_id = PayloadId::of(derived);
-        let request = export::PublishRequest {
-            core: wire::CoreBody {
-                core_id: vec![19; 32],
-                model_identity: "inverse/tp".into(),
-                hardware_identity: "sm120".into(),
-                publisher: Some(wire::PublisherMetadata {
-                    namespace: publisher.namespace.clone(),
-                    official_source: "https://huggingface.co/inverse/tp".into(),
-                    ..Default::default()
-                }),
-                frontend: Some(Default::default()),
-                sampling_defaults: Some(Default::default()),
-                ..Default::default()
-            },
-            payloads: vec![],
-            deployments: vec![
-                export::PublishDeployment {
-                    body: wire::DeploymentBody {
-                        deployment_id: "gb10-tp1".into(),
-                        architecture: vec![12, 0],
-                        tensor_parallel: 1,
-                        contract: Some(Default::default()),
-                        ..Default::default()
-                    },
-                    ranks: vec![rank(
-                        0,
-                        "gb10-tp1",
-                        canonical_id,
-                        canonical.len() as u64,
-                        vec![payload(
-                            "weights/canonical.safetensors",
-                            &canonical_path,
-                            canonical,
-                        )],
-                    )],
-                    payloads: vec![],
-                },
-                export::PublishDeployment {
-                    body: wire::DeploymentBody {
-                        deployment_id: "gb10-tp2".into(),
-                        architecture: vec![12, 0],
-                        tensor_parallel: 2,
-                        contract: Some(Default::default()),
-                        ..Default::default()
-                    },
-                    ranks: vec![
-                        rank(
-                            0,
-                            "gb10-tp2",
-                            derived_id,
-                            derived.len() as u64,
-                            vec![payload(
-                                "weights/derived.safetensors",
-                                &derived_path,
-                                derived,
-                            )],
-                        ),
-                        rank(
-                            1,
-                            "gb10-tp2",
-                            derived_id,
-                            derived.len() as u64,
-                            vec![payload(
-                                "weights/derived-rank1.safetensors",
-                                &derived_path,
-                                derived,
-                            )],
-                        ),
-                    ],
-                    payloads: vec![],
-                },
-            ],
-            core_id: [19; 32],
-            public_key: publisher.public_key,
-            accepted: publisher.namespace.clone(),
-            no_weights: false,
-        };
-        export::publish(&request, &key, export::Destination::Directory(directory)).unwrap();
-        conversion::emit_derivations(
-            directory,
-            &[derivation::Derivation {
-                target: derived_id,
-                length: derived.len() as u64,
-                operations: vec![
-                    derivation::Operation::Copy(derivation::Copy {
-                        source: canonical_id,
-                        source_offset: 0,
-                        destination_offset: 8,
-                        contiguous: 8,
-                        outer: Vec::new(),
-                    }),
-                    derivation::Operation::Copy(derivation::Copy {
-                        source: canonical_id,
-                        source_offset: 8,
-                        destination_offset: 0,
-                        contiguous: 8,
-                        outer: Vec::new(),
-                    }),
-                ],
-            }],
-            &derivation::Limits::default(),
-        )
-        .unwrap();
-        publisher
-    }
-
-    #[test]
-    fn tp2_target_cache_recovers_tp1_over_http_without_canonical_transfer() {
-        let temp = tempfile::tempdir().unwrap();
-        let core = temp.path().join("core");
-        let canonical: Vec<u8> = (0..16).collect();
-        let mut derived = canonical[8..16].to_vec();
-        derived.extend_from_slice(&canonical[..8]);
-        let publisher = inverse_tp_core(&core, &canonical, &derived);
-        let model_root = temp.path().join("models");
-        let store = flare_helios::core::cache::Root::open(&model_root).unwrap();
-        let derived_id = flare_helios::core::PayloadId::of(&derived);
-        store
-            .insert_payload(derived_id, derived.len() as u64, derived.as_slice())
-            .unwrap();
-        let options = HubOptions {
-            revision: Some("gb10".into()),
-            tensor_parallel: vec![1],
-            core_cache: Some(model_root.clone()),
-            ..Default::default()
-        };
-        let (log, entry_id) =
-            counted_download(&core, "inverse/tp", "gb10", &options, &publisher);
-        assert!(entry_id.starts_with("gb10-tp1-"), "{entry_id}");
-        assert!(
-            !log.files
-                .keys()
-                .any(|path| path.contains("weights/canonical")),
-            "canonical payload was transferred: {log:?}"
-        );
-        assert!(
-            !log.files
-                .keys()
-                .any(|path| path.contains("weights/derived")),
-            "cached TP2 target was transferred again: {log:?}"
-        );
-    }
-
     #[test]
     #[ignore = "requires FLARE_LEGACY_FIXTURE with model.safetensors and publisher.json"]
     fn legacy_fixture_cold_and_warm_use_friendly_names_and_default() {
@@ -10493,7 +10192,7 @@ pub(crate) mod tests {
         Vec<flare_helios::runtime_core::Publisher>,
     ) {
         use flare_helios::core::{
-            PayloadId, container, conversion, derivation, export, schema::wire,
+            PayloadId, container, export, schema::wire,
         };
         use flare_helios::runtime_core::Publisher;
         use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -10722,26 +10421,6 @@ pub(crate) mod tests {
             no_weights: false,
         };
         export::publish(&request, &key, export::Destination::Directory(&directory)).unwrap();
-        let recipe = |target: PayloadId, source: PayloadId, length: usize| derivation::Derivation {
-            target,
-            length: length as u64,
-            operations: vec![derivation::Operation::Copy(derivation::Copy {
-                source,
-                source_offset: 0,
-                destination_offset: 0,
-                contiguous: length as u64,
-                outer: Vec::new(),
-            })],
-        };
-        conversion::emit_derivations(
-            &directory,
-            &[
-                recipe(t1_id, s1_id, t1.len()),
-                recipe(t2_id, s2_id, t2.len()),
-            ],
-            &derivation::Limits::default(),
-        )
-        .unwrap();
         (
             scratch,
             directory.join("model.safetensors"),
@@ -10761,7 +10440,7 @@ pub(crate) mod tests {
             files,
             vec![
                 "deployments/sm120-tp1/rank-0/graphs.safetensors".to_string(),
-                "weights/tp1-source.safetensors".to_string(),
+                "weights/tp1-target.safetensors".to_string(),
             ],
             "selected TP fetches its own executables and dependency source only"
         );
@@ -14970,339 +14649,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn download_synthesizes_shifted_weight_layer_locally_without_fetching_it() {
-        use flare_helios::core::{PayloadId, cache, container, export, schema::wire};
-        use flare_helios::runtime_core::Publisher;
-        use ring::signature::{Ed25519KeyPair, KeyPair};
-        use sha2::{Digest, Sha256};
-
-        let temp = tempfile::tempdir().unwrap();
-        let cache_dir = temp.path().join("cache");
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Synth Test".into(),
-            namespace: "local-development".into(),
-            public_key,
-            development: true,
-        };
-
-        let make_view = |name: &str, offset: u64, nbytes: u64, tensor: &str| {
-            wire::PreparedWeightView {
-                name: name.into(),
-                group: "layer-000".into(),
-                dtype: "bfloat16".into(),
-                element_bytes: 2,
-                shape: vec![nbytes / 2],
-                stride: vec![1],
-                layout_type: "dense".into(),
-                allocation: 0,
-                offset,
-                nbytes,
-                packing: None,
-                sources: vec![wire::WeightSource {
-                    tensor: tensor.into(),
-                    ranges: vec![wire::TensorRange {
-                        begin: 0,
-                        end: nbytes / 2,
-                    }],
-                    concatenation_axis: 0,
-                    pieces: vec![],
-                    piece_encoding: String::new(),
-                }],
-                padding: vec![],
-                statistics_domain: String::new(),
-            }
-        };
-
-        let build_core = |name: &str,
-                          core_seed: u8,
-                          graph_tag: &[u8],
-                          weights: &[u8],
-                          views: Vec<wire::PreparedWeightView>| {
-            let root = temp.path().join(name);
-            std::fs::create_dir_all(&root).unwrap();
-            let raw = temp.path().join(format!("{name}-weights.bin"));
-            std::fs::write(&raw, weights).unwrap();
-            let graph = temp.path().join(format!("{name}-graph.bin"));
-            std::fs::write(&graph, graph_tag).unwrap();
-            let id = PayloadId::of(weights);
-            let contract = flare_helios::runtime_core::wire::ServingContract {
-                model_id: "synth-model".into(),
-                identity: "synth-model-sm120".into(),
-                max_sequence_tokens: 8,
-                prefill_chunk_size: 1,
-                pages: 1,
-                state_rows: 1,
-                page_tokens: 1,
-                model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
-                    vocabulary: 8,
-                    graphs: vec![flare_helios::runtime_core::wire::GraphContract {
-                        graph: "decode".into(),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let rank = wire::RankBody {
-                rank: 0,
-                deployment_id: "gb10-tp1".into(),
-                context: Some(Default::default()),
-                allocations: vec![wire::Allocation {
-                    name: "device-0".into(),
-                    nbytes: weights.len() as u64,
-                    alignment: 4096,
-                    ..Default::default()
-                }],
-                initializers: vec![wire::Initializer {
-                    allocation: "device-0".into(),
-                    destination_offset: 0,
-                    source: Some(wire::PayloadUse {
-                        slice: Some(wire::PayloadSlice {
-                            payload_id: id.as_bytes().to_vec(),
-                            offset: 0,
-                            nbytes: weights.len() as u64,
-                        }),
-                        role: wire::PayloadRole::Weights as i32,
-                    }),
-                }],
-                graphs: vec![wire::Graph {
-                    name: "decode".into(),
-                    resource: 0,
-                    node_count: 1,
-                    ..Default::default()
-                }],
-                prepared_weights: Some(wire::PreparedWeightCatalog {
-                    version: 1,
-                    views,
-                    unavailable: vec![],
-                }),
-                ..Default::default()
-            };
-            let request = export::PublishRequest {
-                core: wire::CoreBody {
-                    model_identity: "owner/synth-model".into(),
-                    hardware_identity: "sm120".into(),
-                    frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
-                    sampling_defaults: Some(
-                        flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
-                    ),
-                    publisher: Some(wire::PublisherMetadata {
-                        namespace: "local-development".into(),
-                        official_source: "local-development".into(),
-                        development: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                payloads: vec![],
-                deployments: vec![export::PublishDeployment {
-                    payloads: vec![],
-                    body: wire::DeploymentBody {
-                        deployment_id: "gb10-tp1".into(),
-                        architecture: vec![12, 0],
-                        tensor_parallel: 1,
-                        contract: Some(contract),
-                        preparation: Some(flare_helios::runtime_core::wire::PreparationManifest {
-                            checkpoint_revision: "rev-1".into(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                    ranks: vec![export::PublishRank {
-                        body: rank,
-                        payloads: vec![export::PublishPayload {
-                            role: wire::PayloadRole::Weights,
-                            relative: "weights/layer-000.safetensors".into(),
-                            tensor: Some(container::COMPANION_TENSOR.into()),
-                            source: container::Slice::new(
-                                std::sync::Arc::new(std::fs::File::open(&raw).unwrap()),
-                                0,
-                                weights.len() as u64,
-                            )
-                            .unwrap()
-                            .into(),
-                            id,
-                        }],
-                        resources: vec![export::PublishResource {
-                            kind: wire::ExecutableKind::Graph,
-                            path: graph,
-                            nbytes: graph_tag.len() as u64,
-                        }],
-                    }],
-                }],
-                core_id: [core_seed; 32],
-                public_key,
-                accepted: "local-development".into(),
-                no_weights: false,
-            };
-            export::publish(&request, &key, export::Destination::Directory(&root)).unwrap();
-            (root, id)
-        };
-
-        let routes_at = |root: &Path, repo: &str, rev: &str, commit: &str| {
-            let files = core_files(root);
-            let names: Vec<&str> = files.iter().map(String::as_str).collect();
-            let mut routes = HubRoutes::default().document(
-                format!("/api/models/{repo}/revision/{rev}"),
-                revision_response_with(commit, &names),
-            );
-            for file in files {
-                let body = std::fs::read(root.join(&file)).unwrap();
-                let etag = format!("{:x}", Sha256::digest(&body));
-                routes = routes.file(
-                    format!("/{repo}/resolve/{commit}/{file}"),
-                    MockFile::new(&etag, body).at_commit(commit),
-                );
-            }
-            routes
-        };
-
-        let a: Vec<u8> = (0..4096).map(|i| ((i * 5 + 1) & 0xff) as u8).collect();
-        let removed: Vec<u8> = vec![0xcd; 2048];
-        let b: Vec<u8> = (0..4096).map(|i| ((i * 11 + 7) & 0xff) as u8).collect();
-
-        // v1: [A | REMOVED | B]
-        let mut v1_weights = Vec::new();
-        v1_weights.extend_from_slice(&a);
-        v1_weights.extend_from_slice(&removed);
-        v1_weights.extend_from_slice(&b);
-        let (v1_dir, _) = build_core(
-            "v1",
-            1,
-            b"graph-v1",
-            &v1_weights,
-            vec![
-                make_view("layer.0.a", 0, 4096, "model.layers.0.a"),
-                make_view("layer.0.removed", 4096, 2048, "model.layers.0.removed"),
-                make_view("layer.0.b", 6144, 4096, "model.layers.0.b"),
-            ],
-        );
-
-        let options = HubOptions {
-            core_cache: Some(cache_dir.clone()),
-            cache_dir: Some(temp.path().join("downloads")),
-            ..Default::default()
-        };
-        let commit_v1 = "1111111111111111111111111111111111111111";
-        let (endpoint, worker, log_v1) =
-            mock_hub_counted(routes_at(&v1_dir, "owner/synth-model", "main", commit_v1));
-        download_with_token_at(
-            &endpoint,
-            "owner/synth-model@main",
-            &options,
-            1,
-            None,
-            &[],
-            None,
-            std::slice::from_ref(&publisher),
-            None,
-        )
-        .unwrap();
-        worker.join().unwrap();
-        assert!(
-            log_v1
-                .lock()
-                .unwrap()
-                .files
-                .keys()
-                .any(|path| path.ends_with("/weights/layer-000.safetensors")),
-            "cold download must fetch layer-000 over HTTP"
-        );
-
-        // v2: [A | B] (middle tensor removed; different PayloadId, same checkpoint_revision)
-        let mut v2_weights = Vec::new();
-        v2_weights.extend_from_slice(&a);
-        v2_weights.extend_from_slice(&b);
-        let (v2_dir, v2_id) = build_core(
-            "v2",
-            2,
-            b"graph-v2",
-            &v2_weights,
-            vec![
-                make_view("layer.0.a", 0, 4096, "model.layers.0.a"),
-                make_view("layer.0.b", 4096, 4096, "model.layers.0.b"),
-            ],
-        );
-        let commit_v2 = "2222222222222222222222222222222222222222";
-        let (endpoint, worker, log_v2) =
-            mock_hub_counted(routes_at(&v2_dir, "owner/synth-model", "main", commit_v2));
-        download_with_token_at(
-            &endpoint,
-            "owner/synth-model@main",
-            &options,
-            1,
-            None,
-            &[],
-            None,
-            std::slice::from_ref(&publisher),
-            None,
-        )
-        .unwrap();
-        worker.join().unwrap();
-        let fetched_v2 = log_v2.lock().unwrap().files.clone();
-        assert!(
-            !fetched_v2
-                .keys()
-                .any(|path| path.ends_with("/weights/layer-000.safetensors")),
-            "shifted weight layer must be synthesized locally without HTTP fetch, got {fetched_v2:?}"
-        );
-        let store = cache::Root::open(&cache_dir).unwrap();
-        let blob = store
-            .verified_payload(v2_id, v2_weights.len() as u64)
-            .unwrap()
-            .expect("synthesized layer blob must exist and verify in cache");
-        let mut stored = vec![0u8; v2_weights.len()];
-        blob.slice().read_at(0, &mut stored).unwrap();
-        assert_eq!(stored, v2_weights);
-
-        // v3: weight bytes mutated -> synthesis SHA-256 mismatch -> falls back to HTTP download!
-        let mut v3_weights = v2_weights.clone();
-        v3_weights[123] ^= 0xff;
-        let (v3_dir, v3_id) = build_core(
-            "v3",
-            3,
-            b"graph-v3",
-            &v3_weights,
-            vec![
-                make_view("layer.0.a", 0, 4096, "model.layers.0.a"),
-                make_view("layer.0.b", 4096, 4096, "model.layers.0.b"),
-            ],
-        );
-        let commit_v3 = "3333333333333333333333333333333333333333";
-        let (endpoint, worker, log_v3) =
-            mock_hub_counted(routes_at(&v3_dir, "owner/synth-model", "main", commit_v3));
-        download_with_token_at(
-            &endpoint,
-            "owner/synth-model@main",
-            &options,
-            1,
-            None,
-            &[],
-            None,
-            std::slice::from_ref(&publisher),
-            None,
-        )
-        .unwrap();
-        worker.join().unwrap();
-        let fetched_v3 = log_v3.lock().unwrap().files.clone();
-        assert!(
-            fetched_v3
-                .keys()
-                .any(|path| path.ends_with("/weights/layer-000.safetensors")),
-            "modified weight bytes must fall back to HTTP fetch, got {fetched_v3:?}"
-        );
-        assert!(
-            store
-                .verified_payload(v3_id, v3_weights.len() as u64)
-                .unwrap()
-                .is_some()
-        );
-    }
-
-    #[test]
     fn transfer_file_workers_scales_down_on_hosts_below_16_gib() {
         assert_eq!(transfer_file_workers_for_host(Some(8 << 30)), 4);
         assert_eq!(transfer_file_workers_for_host(Some((16 << 30) - 1)), 4);
@@ -15314,7 +14660,7 @@ pub(crate) mod tests {
 
     #[test]
     fn external_repository_hints_fetch_verify_and_clear_locations() {
-        use flare_helios::core::{PayloadId, cache, container, derivation, export, reader, schema::wire};
+        use flare_helios::core::{PayloadId, cache, container, export, reader, schema::wire};
         use flare_helios::runtime_core::Publisher;
         use prost::Message;
         use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -15629,7 +14975,7 @@ pub(crate) mod tests {
             .unwrap();
             let staging = store.stage_named("owner_2Fexternal-hint-model", "ext-test").unwrap();
             let plan = store
-                .plan_acquisition(source, &derivation::Limits::default())
+                .plan_acquisition(source)
                 .unwrap();
             let specs = plan.remote_specs();
             assert!(
@@ -16540,7 +15886,7 @@ pub(crate) mod tests {
 
     #[test]
     fn corrupt_external_companion_retry_cleans_stale_snapshot_and_link_snapshot_rejects_inode_conflict() {
-        use flare_helios::core::{PayloadId, cache, container, derivation, export, reader, schema::wire};
+        use flare_helios::core::{PayloadId, cache, container, export, reader, schema::wire};
         use flare_helios::runtime_core::Publisher;
         use prost::Message;
         use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -16908,7 +16254,7 @@ pub(crate) mod tests {
             .stage_named("owner_2Fretry-ext-model", "stale-recovery")
             .unwrap();
         let plan = store
-            .plan_acquisition(source, &derivation::Limits::default())
+            .plan_acquisition(source)
             .unwrap();
         let specs = plan.remote_specs();
         let planned = plan_dependency_download_specs(
