@@ -2902,6 +2902,7 @@ pub(crate) mod tests {
             max_images: 2,
             patches_per_feature: 4,
             patch_capacities: vec![64],
+            patch_features: 0,
         };
         config.contract.frontend.image_preparation =
             Some(crate::model::contract::ImagePreparationKind::Qwen);
@@ -3145,6 +3146,7 @@ pub(crate) mod tests {
             max_images: 4,
             patches_per_feature: 4,
             patch_capacities: vec![64],
+            patch_features: 0,
         };
         config.contract.frontend.image_preparation =
             Some(crate::model::contract::ImagePreparationKind::Qwen);

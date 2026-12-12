@@ -84,6 +84,7 @@ impl Inputs {
                                 .ok_or("image tensor has no prepared layout")?;
                             let (dtype, minimum) = crate::frontend::images::packing::tensor_layout(
                                 layout,
+                                &config.contract.vision,
                                 &binding.tensor,
                                 graph.token_capacity,
                             )?;
@@ -91,6 +92,25 @@ impl Inputs {
                                 return Err(
                                     "image tensor type or extent differs from its layout".into()
                                 );
+                            }
+                            if binding.tensor == "vision_pixel_values" && buffer.shape.len() >= 2 {
+                                let expected_width =
+                                    crate::frontend::images::packing::pixel_row_width(
+                                        layout,
+                                        &config.contract.vision,
+                                    )?;
+                                let row_width = buffer.shape[1..]
+                                    .iter()
+                                    .copied()
+                                    .try_fold(1usize, usize::checked_mul);
+                                if buffer.shape[0] < graph.token_capacity
+                                    || row_width != Some(expected_width)
+                                {
+                                    return Err(
+                                        "vision_pixel_values buffer shape differs from its row layout"
+                                            .into(),
+                                    );
+                                }
                             }
                         }
                         let width = match binding.indexing {

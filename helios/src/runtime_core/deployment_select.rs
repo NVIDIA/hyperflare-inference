@@ -374,6 +374,8 @@ impl DeploymentCapabilities {
                             .map_err(|_| invalid("prepared vision patch capacity exceeds usize"))
                     })
                     .collect::<Result<Vec<_>>>()?,
+                patch_features: usize::try_from(vision_proto.patch_features)
+                    .map_err(|_| invalid("prepared vision patch_features exceeds usize"))?,
             };
             let context_tokens = usize::try_from(max_sequence_tokens)
                 .map_err(|_| invalid("prepared context ceiling exceeds usize"))?;

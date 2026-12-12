@@ -60,9 +60,13 @@ values must be reserved. Two fields require strict structural validation:
 
 - `vision` (`VisionCapacity` / `VisionCapabilities`) must decode non-null:
   text-only cores encode explicit zeros (`feature_slots`, `features_per_request`,
-  `max_images`, `patches_per_feature` equal to `0` and empty `patch_capacities`),
-  and absent/null `vision` fails with `invalid type: null, expected struct
-  VisionCapabilities`.
+  `max_images`, `patches_per_feature`, and `patch_features` equal to `0` and
+  empty `patch_capacities`), and absent/null `vision` fails with
+  `invalid type: null, expected struct VisionCapabilities`. For `Bracketed`
+  vision cores, `patch_features` declares the per-patch float width (`0`
+  inherits the legacy width `1176`; nonzero values must be a positive multiple
+  of 3 and match the loaded image processor and captured `vision_pixel_values`
+  row stride).
 - Every graph contract's `embedding_tables` indices are checked against the
   core's embedding-table catalog length; cores without embedding-table resources
   require empty `embedding_tables` on every graph, and out-of-range entries fail
@@ -342,6 +346,15 @@ a trailing generation header and rejecting continuation), and the TML encoder
 (deciding from control token IDs and tokenizing request text as ordinary) record
 no ordinary ranges. Image layout data declares feature IDs and atomic spans;
 layout code produces positions, mappings, and vision tensors for generic packing.
+For `Bracketed` vision cores, server bootstrap and `Server::start` verify
+`image_preparation` parity, check `patch_features` and `patches_per_feature`,
+require `frontend.image_tokens` (using its pairwise-distinct `feature_token`,
+`span.start_token`, and `span.end_token` directly when `span` is declared, and
+requiring a processor with envelope token strings only when `span` is absent),
+require `image_tokens.span` whenever graphs bind `ImageLeftContext` or
+`ImageRightContext`, bound the maximum image envelope (`max_image_tokens + 2`)
+against `prefill_chunk_size` and `span.max_tokens`, and verify/cache any
+processor-declared envelope token strings against the loaded tokenizer IDs.
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool

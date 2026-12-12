@@ -1608,6 +1608,241 @@ fn vision_upload_selects_source_image_independently_of_destination_feature_offse
     }
 }
 
+#[cfg(feature = "images")]
+#[test]
+fn legacy_bracketed_core_omitting_patch_features_loads_and_stages_1176_wide_pixels() {
+    use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, GraphKind, InputBinding, SamplingMode};
+    use crate::frontend::images::{ImageGeometry, ProcessedImages};
+    use crate::model::contract::{
+        GraphContract, GraphOperation, ImageLayoutKind, ImagePreparationKind, ImageTokenLayout,
+        InputIndexing, PreparedContract, ValueBinding, ValueSource,
+    };
+
+    let mut base_config = config();
+    base_config
+        .contract
+        .graphs
+        .retain(|g| g.kind != GraphOperation::Prefill || g.graph == "Prefill-1-1");
+    let mut base_manifest = manifest(&base_config);
+    let mut contract = base_config.contract.clone();
+    contract.vision = VisionCapabilities {
+        feature_slots: 1,
+        features_per_request: 4,
+        max_images: 1,
+        patches_per_feature: 4,
+        patch_capacities: vec![16],
+        patch_features: 0,
+    };
+    contract.frontend.image_layout = Some(ImageLayoutKind::Bracketed);
+    contract.frontend.image_preparation = Some(ImagePreparationKind::PatchMerge);
+    contract.frontend.image_tokens = Some(ImageTokenLayout {
+        feature_token: 42,
+        span: None,
+    });
+    let scalar_binding = |name: &str, source: ValueSource, tensor: &str| ValueBinding {
+        buffer: name.into(),
+        source,
+        indexing: InputIndexing::Scalar,
+        value_offset: 0,
+        padding: 0,
+        tensor: tensor.into(),
+        parameter: String::new(),
+    };
+    contract.graphs.push(GraphContract {
+        graph: "vision-1-16".into(),
+        kind: GraphOperation::Vision,
+        state_rows_per_request: 1,
+        inputs: vec![
+            scalar_binding("vision_slot", ValueSource::RequestSlot, ""),
+            scalar_binding("vision_generation", ValueSource::RequestGeneration, ""),
+            scalar_binding("vision_feature_slot", ValueSource::ImageFeatureSlot, ""),
+            scalar_binding("vision_pixel_values", ValueSource::ImageTensor, "vision_pixel_values"),
+            scalar_binding("vision_position_ids", ValueSource::ImageTensor, "vision_position_ids"),
+            scalar_binding("vision_cu_seqlens", ValueSource::ImageTensor, "vision_cu_seqlens"),
+            scalar_binding("vision_num_patches", ValueSource::ImageTensor, "vision_num_patches"),
+            scalar_binding("vision_num_features", ValueSource::ImageTensor, "vision_num_features"),
+            scalar_binding("vision_feature_offset", ValueSource::ImageTensor, "vision_feature_offset"),
+        ],
+        state: vec![],
+        outputs: vec![],
+        pending_token: None,
+        draft_cursor: None,
+        tuned_bindings: vec![],
+        embedding_tables: vec![],
+    });
+
+    // Simulate a legacy core JSON that predates `vision.patch_features`.
+    let mut json = serde_json::to_value(&contract).unwrap();
+    json["vision"].as_object_mut().unwrap().remove("patch_features");
+    let decoded: PreparedContract = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.vision.patch_features, 0);
+
+    let mut legacy_config = base_config;
+    legacy_config.contract = decoded;
+
+    let build_manifest = |pixel_rows: usize, pixel_width: usize| {
+        let mut m = base_manifest.clone();
+        let mut address = m
+            .buffers
+            .iter()
+            .map(|b| (b.address + b.nbytes).next_multiple_of(8))
+            .max()
+            .unwrap_or(0x10000);
+        let mut host = m.input_frame_bytes;
+        let frame_offset = m.graphs[0].input_bindings[0].clone();
+        let seq_offset = m.graphs[0].input_bindings[1].clone();
+        let mut bindings = vec![frame_offset, seq_offset];
+        for (name, dtype, shape) in [
+            ("vision_slot", Dtype::Int64, vec![1]),
+            ("vision_generation", Dtype::Int64, vec![1]),
+            ("vision_feature_slot", Dtype::Int32, vec![1]),
+            ("vision_pixel_values", Dtype::Float32, vec![pixel_rows, pixel_width]),
+            ("vision_position_ids", Dtype::Int64, vec![16, 2]),
+            ("vision_cu_seqlens", Dtype::Int32, vec![2]),
+            ("vision_num_patches", Dtype::Int32, vec![1]),
+            ("vision_num_features", Dtype::Int32, vec![1]),
+            ("vision_feature_offset", Dtype::Int32, vec![1]),
+        ] {
+            if let Some(existing) = m
+                .graphs
+                .iter()
+                .flat_map(|g| &g.input_bindings)
+                .find(|b| b.buffer_name == name)
+                .cloned()
+            {
+                bindings.push(existing);
+                continue;
+            }
+            let nbytes = shape.iter().product::<usize>() * dtype.size();
+            let mut stride = 1;
+            let mut strides: Vec<_> = shape
+                .iter()
+                .rev()
+                .map(|n| {
+                    let s = stride;
+                    stride *= n;
+                    s
+                })
+                .collect();
+            strides.reverse();
+            m.buffers.push(BufferDescriptor {
+                name: name.into(),
+                address,
+                nbytes,
+                dtype,
+                shape,
+                strides,
+            });
+            bindings.push(InputBinding {
+                buffer_name: name.into(),
+                host_offset: host,
+                nbytes,
+            });
+            address += nbytes.next_multiple_of(8);
+            host += nbytes.next_multiple_of(8);
+        }
+        m.input_frame_bytes = host;
+        let next_handle = m.graphs.iter().map(|g| g.handle).max().unwrap_or(0) + 1;
+        m.graphs.push(GraphDescriptor {
+            name: "vision-1-16".into(),
+            kind: GraphKind::Vision,
+            sampling_mode: SamplingMode::General,
+            handle: next_handle,
+            batch_capacity: 1,
+            token_capacity: 16,
+            prefill_capacity: 0,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 1000,
+            input_bindings: bindings,
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+        for (index, graph) in m.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        m
+    };
+
+    // Legacy 1176-wide Bracketed core loads cleanly through Inputs::new and stages 16 * 1176 floats.
+    let legacy_manifest = build_manifest(16, 1176);
+    legacy_manifest.validate().unwrap();
+    assert!(Inputs::new(&legacy_config, &legacy_manifest).is_ok());
+    let images = ProcessedImages {
+        pixel_values: (0..16 * 1176).map(|i| i as f32).collect(),
+        geometry: vec![ImageGeometry {
+            height: 56,
+            width: 56,
+            grid_thw: [1, 4, 4],
+            patches: 16,
+            tokens: 4,
+        }],
+        position_ids: (0..16).map(|i| [i % 4, i / 4]).collect(),
+        interpolation_indices: vec![],
+        interpolation_weights: vec![],
+        cu_seqlens: vec![0, 16],
+    };
+    let staged = crate::frontend::images::packing::prepare(
+        &legacy_config,
+        crate::scheduler::RequestHandle { slot: 0, generation: 1 },
+        &images,
+        0,
+        0,
+    )
+    .unwrap();
+    let pixels = staged
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "vision_pixel_values")
+        .unwrap();
+    assert_eq!(pixels.bytes.len(), 16 * 1176 * 4);
+
+    // Oversized or undersized row width on 1176-wide legacy Bracketed core is rejected, while 32-row padded is accepted.
+    assert!(Inputs::new(&legacy_config, &build_manifest(16, 768)).is_err());
+    assert!(Inputs::new(&legacy_config, &build_manifest(16, 1536)).is_err());
+    let padded_manifest = build_manifest(32, 1176);
+    padded_manifest.validate().unwrap();
+    assert!(Inputs::new(&legacy_config, &padded_manifest).is_ok());
+
+    // 768-wide Bracketed core accepts [16, 768] and [32, 768] and rejects [16, 1176] and [16, 1536].
+    let mut explicit_config = legacy_config.clone();
+    explicit_config.contract.vision.patch_features = 768;
+    let manifest_768 = build_manifest(16, 768);
+    manifest_768.validate().unwrap();
+    assert!(Inputs::new(&explicit_config, &manifest_768).is_ok());
+    let padded_768 = build_manifest(32, 768);
+    padded_768.validate().unwrap();
+    assert!(Inputs::new(&explicit_config, &padded_768).is_ok());
+    assert!(Inputs::new(&explicit_config, &build_manifest(16, 1176)).is_err());
+    assert!(Inputs::new(&explicit_config, &build_manifest(16, 1536)).is_err());
+
+    // Non-square patches_per_feature is rejected at Inputs::new.
+    let mut non_square = legacy_config;
+    non_square.contract.vision.patches_per_feature = 3;
+    non_square.contract.vision.patch_capacities = vec![15];
+    base_manifest = build_manifest(16, 1176);
+    assert!(Inputs::new(&non_square, &base_manifest).is_err());
+}
+
+#[test]
+fn vision_capabilities_validate_patch_features_multiple_of_three() {
+    let make = |patch_features: usize| VisionCapabilities {
+        feature_slots: 1,
+        features_per_request: 1024,
+        max_images: 4,
+        patches_per_feature: 9,
+        patch_capacities: vec![36],
+        patch_features,
+    };
+    assert!(make(0).validate().is_ok());
+    assert!(make(768).validate().is_ok());
+    for invalid in [1usize, 769] {
+        let err = make(invalid).validate().unwrap_err().to_string();
+        assert!(err.contains("invalid prepared vision capabilities"), "{invalid}: {err}");
+    }
+}
+
 fn grammar_packing_fixture() -> (
     ModelConfig,
     crate::execution::ExecutionManifest,
@@ -2749,6 +2984,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         features_per_request: 64,
         max_images: 4,
         patches_per_feature: 4,
+        patch_features: 0,
         patch_capacities: vec![256],
     };
     cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {

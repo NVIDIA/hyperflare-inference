@@ -72,6 +72,10 @@ fn main() {
             .field_attribute(".flare.runtime.OutputBinding.default_variant", "#[serde(default)]")
             .field_attribute(".flare.runtime.ExecutionGraph.output_bindings", "#[serde(default)]")
             .field_attribute(".flare.runtime.OutputReadback.rank_zero_only", "#[serde(default)]")
+            .field_attribute(
+                ".flare.runtime.VisionCapacity.patch_features",
+                "#[serde(default)]",
+            )
             .compile_protos(&["proto/runtime_core.proto"], &["proto"])
             .expect("compile runtime core protobuf schema");
         // The payload schema imports the execution schema and refers to the generated types

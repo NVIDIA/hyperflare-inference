@@ -43,6 +43,7 @@ IMAGE_PROFILES = frozenset({
     "deepseek4",
     "qwen",
     "mimo",
+    "area_budget",
 })
 
 _EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
@@ -228,6 +229,24 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
                 raise ValueError(f"unsupported image processor {key}")
             result[key] = [float(v) for v in values]
         return result
+    if profile == "area_budget":
+        expected_keys = {"patch_size", "pooling_kernel_size", "max_soft_tokens"}
+        if set(payload) != expected_keys:
+            raise ValueError("unsupported area_budget image payload fields")
+        patch_size = payload["patch_size"]
+        if type(patch_size) is not int or not 1 <= patch_size <= 64:
+            raise ValueError("unsupported image processor patch_size")
+        pooling_kernel_size = payload["pooling_kernel_size"]
+        if type(pooling_kernel_size) is not int or not 1 <= pooling_kernel_size <= 16:
+            raise ValueError("unsupported image processor pooling_kernel_size")
+        max_soft_tokens = payload["max_soft_tokens"]
+        if type(max_soft_tokens) is not int or not 1 <= max_soft_tokens < 2**32:
+            raise ValueError("unsupported image processor max_soft_tokens")
+        return {
+            "patch_size": patch_size,
+            "pooling_kernel_size": pooling_kernel_size,
+            "max_soft_tokens": max_soft_tokens,
+        }
     raise ValueError("unsupported image preprocessing profile")
 
 

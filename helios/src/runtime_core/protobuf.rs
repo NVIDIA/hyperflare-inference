@@ -224,6 +224,10 @@ pub(super) fn frontend_settings_for(
                     "image_mean": config.image_mean, "image_std": config.image_std,
                     "image_token": config.image_token, "start_token": config.start_token, "end_token": config.end_token,
                 }}),
+                Profile::AreaBudget(config) => serde_json::json!({"area_budget": {
+                    "patch_size": config.patch_size, "pooling_kernel_size": config.pooling_kernel_size,
+                    "max_soft_tokens": config.max_soft_tokens,
+                }}),
                 Profile::DeepseekRowMajor(config) => serde_json::json!({"deepseek_row_major": {
                     "min_pixels": config.min_pixels, "max_tokens": config.max_tokens,
                     "max_width_height_ratio": config.max_width_height_ratio,
@@ -1001,6 +1005,55 @@ mod tests {
                 crate::frontend::images::ImageProcessor::load(settings, Default::default())
                     .unwrap();
             assert_eq!(processor.geometry(81, 40).unwrap().tokens, 3);
+        }
+    }
+
+    #[test]
+    fn serialized_area_budget_profile_selects_only_image_preparation() {
+        // Field 11 adds the area-budget profile without changing any preceding profile tag.
+        let encoded = wire::FrontendSettings {
+            tokenizer: Some(wire::TokenizerSettings::default()),
+            image: Some(wire::ImageSettings {
+                profile: Some(wire::image_settings::Profile::AreaBudget(
+                    wire::AreaBudgetImageSettings {
+                        patch_size: 16,
+                        pooling_kernel_size: 3,
+                        max_soft_tokens: 280,
+                    },
+                )),
+            }),
+            eos_token_ids: vec![1],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let decoded = wire::FrontendSettings::decode(encoded.as_slice()).unwrap();
+        let json = frontend_settings(decoded).unwrap();
+        assert_eq!(
+            json["image"],
+            serde_json::json!({"area_budget": {
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "max_soft_tokens": 280,
+            }})
+        );
+        assert_eq!(json["prompt_encoder"], 0);
+        #[cfg(feature = "server")]
+        {
+            let frontend: crate::frontend::FrontendSettings = serde_json::from_value(json).unwrap();
+            let settings = frontend.image.unwrap();
+            assert_eq!(
+                settings.preparation_kind(),
+                crate::model::contract::ImagePreparationKind::AreaBudget
+            );
+            let processor = crate::frontend::images::ImageProcessor::load(
+                settings,
+                crate::frontend::images::ImageLimits {
+                    patches_per_feature: 9,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(processor.geometry(672, 672).unwrap().tokens, 256);
         }
     }
 

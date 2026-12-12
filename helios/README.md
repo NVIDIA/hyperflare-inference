@@ -251,8 +251,9 @@ The `images` feature provides `frontend::images::ImageProcessor` (enabling
 `image/webp`, and single-frame `image/gif` data URLs (animation, video, and
 remote URLs are unsupported). Typed core metadata selects preparation profile
 and layout independently across Qwen, MiMo, patch-merge, DeepSeek, DeepSeek
-row-major, MoonViT, Step, RADIO, GLM, and padded-grid
-(`ImagePreparationKind::PaddedGrid`).
+row-major, MoonViT, Step, RADIO, GLM, padded-grid
+(`ImagePreparationKind::PaddedGrid`), and area-budget
+(`ImagePreparationKind::AreaBudget`).
 
 Decoding enforces encoded-byte and pixel limits before allocation and matches
 Pillow parity without running Pillow at serving time: baseline/progressive
@@ -260,15 +261,28 @@ Huffman JPEG uses accurate IDCT, smooth chroma upsampling, and at most 100
 scans (lossless and arithmetic JPEG are rejected); 16-bit PNG keeps the high
 byte for RGB/RGBA/grayscale-alpha and clamps grayscale to 8 bits (animated PNG
 rejected); single-frame GIF renders onto the canvas covering logical screen and
-frame (animated GIF rejected; MoonViT and padded-grid retain the transparent
-index as alpha); PNG/JPEG EXIF orientations 1–8 apply before resize (invalid
-metadata rejected; GIF has no EXIF); RGB conversion drops alpha and ignores
-embedded color profiles. `RgbImage` carries the profile's decoded channels, and
-semantic identities cover decoded channels plus processor settings while
-encoded-source keys cover media type, source bytes, and settings. See
+frame (animated GIF rejected; MoonViT, padded-grid, and area-budget retain the
+transparent index as alpha); PNG/JPEG EXIF orientations 1–8 apply before resize
+(invalid metadata rejected; GIF has no EXIF); RGB conversion drops alpha and
+ignores embedded color profiles. `RgbImage` carries the profile's decoded
+channels, and semantic identities cover decoded channels plus processor settings
+(with area-budget hashing white-composited RGB bytes) while encoded-source keys cover
+media type, source bytes, and settings. See
 [host retention](../docs/prefix-cache-offload.md) and
 [multimodal identity](../docs/gpu-prefix-cache.md#multimodal-identity) for
 windowed vision replay and host tensor caching.
+
+For `AreaBudget`, `ImageProcessor` streams area-bounded RGB8 bicubic-antialias
+resizing and composites retained alpha onto opaque white per sample (matching
+Pillow's decoded-image compositing) to multiples of
+`patch_size * pooling_kernel_size`, packs interleaved `(y, x, channel)`
+float32 patch vectors scaled by `1/255` with width reported via
+`ImageProcessor::patch_features()` (`3 * patch_size²`), and emits `[x, y]`
+patch coordinates. `ImageLayoutKind::Bracketed` expands the start/feature/end
+token envelope, reading distinct token IDs directly from
+`FrontendContract.image_tokens` when `span` is declared (and emitting atomic
+spans) while falling back to string-configured envelope tokens on span-less
+profiles such as `PatchMerge`.
 
 Resize coefficient generation and integer convolution follow PyTorch's
 [`UpSampleKernel.cpp`](https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/aten/src/ATen/native/cpu/UpSampleKernel.cpp)
@@ -283,3 +297,16 @@ cargo test --manifest-path helios/Cargo.toml --features images --offline
 cargo run --manifest-path helios/Cargo.toml --features images,test-tools --offline \
   --bin test_images -- "$SNAPSHOT" tests/frontend/qwen38_images.json
 ```
+Area-budget reference fixtures in `tests/frontend/gemma4_images.json` pin Transformers
+`5.23.0`, PyTorch `2.14.1+cu132`, Torchvision `0.29.1+cu132`, and
+`google/gemma-4-31B-it` at revision `842da3794eaa0b77d5f08bae87a17459d91ff475`
+across 8 bit-exact SHA256 RGB cases (`max_soft_tokens` 280 and 1120) and 2
+encoded RGBA PNG cases, regenerated with:
+
+```sh
+.venv/bin/python tests/frontend/generate_gemma4_image_fixtures.py \
+  "$SNAPSHOT" tests/frontend/gemma4_images.json
+```
+
+These checks qualify CPU preparation; vision graph execution and decoder
+consumption require separate model integration.

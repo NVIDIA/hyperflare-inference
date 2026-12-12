@@ -9998,6 +9998,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
             max_images: 4,
             patches_per_feature: 1,
             patch_capacities: vec![64],
+            patch_features: 0,
         },
         draft_pages_per_request: 0,
         completion_inputs: vec![],
