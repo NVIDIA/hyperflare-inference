@@ -6336,6 +6336,23 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
     assert!(body.contains("\nflare_prefill_tokens_total 10\n"));
     assert!(body.contains("\nflare_first_response_samples 0\n"));
     assert!(!body.contains("flare_first_response_median_seconds"));
+    #[cfg(target_os = "linux")]
+    {
+        let process = flare_eos::process_metrics();
+        for (name, available) in [
+            ("process_cpu_seconds_total", process.cpu_seconds.is_some()),
+            ("process_resident_memory_bytes", process.resident_memory_bytes.is_some()),
+            ("process_open_fds", process.open_fds.is_some()),
+            ("process_start_time_seconds", process.start_time_seconds.is_some()),
+        ] {
+            if available {
+                let prefix = format!("{name} ");
+                let mut samples = body.lines().filter_map(|line| line.strip_prefix(&prefix));
+                assert!(samples.next().unwrap().parse::<f64>().unwrap().is_finite());
+                assert_eq!(samples.next(), None, "duplicate {name}");
+            }
+        }
+    }
     for (path, accept) in [
         ("/metrics", Some("application/json")),
         ("/metrics?format=json", Some("text/plain")),
@@ -6349,6 +6366,7 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(value["learned_drafter"], false);
         assert!(value["first_response"]["median_seconds"].is_null());
+        assert!(!value.as_object().unwrap().keys().any(|key| key.starts_with("process_")));
         assert_eq!(value["first_response"]["samples"], 0);
         assert_eq!(value["first_response"]["window_seconds"], 60);
         let snapshot: super::super::Snapshot = serde_json::from_value(value).unwrap();

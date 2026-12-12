@@ -18,6 +18,7 @@ pub use latency::FirstResponseSnapshot;
 mod metrics;
 mod models;
 mod observation;
+mod process;
 pub(crate) mod output;
 mod logprobs;
 mod protocol;
@@ -1252,6 +1253,7 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
         return ([(header::VARY, "accept")], Json(value)).into_response();
     }
     let mut text = state.runtime.metrics().render();
+    process::append(&mut text).await;
     for (name, help, value) in [
         ("first_response_samples", "Retained eligible server-side first-response samples in the rolling window.", first_response.samples),
         ("first_response_window_seconds", "Retention window for first-response observations.", first_response.window_seconds),
