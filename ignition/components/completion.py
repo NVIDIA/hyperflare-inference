@@ -104,11 +104,12 @@ class CompletionOutputs:
             mask = role.view(1, -1, *([1] * (output.ndim - 2)))
             output.index_copy_(0, index, torch.where(mask,
                 -1. if output is self.speculative_survival else a.index_select(0, index), b.index_select(0, index)))
-        from .logprobs import _merge
+        from .logprobs import _MERGE_COPY_BLOCK, _merge
         torch.library.wrap_triton(_merge)[(self.records.shape[1], tokens)](
-            self.logprobs, prompt.logprobs, decode.logprobs, self.token_id_counts,
-            prompt_slot, frame, self.records.shape[1], LOGPROB_FIELDS,
-            tokens, MAX_TOP_LOGPROBS, 512,
+            self.logprobs, prompt.logprobs, decode.logprobs, self.requested,
+            self.token_id_counts, prompt_slot, frame, self.records.shape[1],
+            LOGPROB_FIELDS, tokens, MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS,
+            _MERGE_COPY_BLOCK,
         )
 
 

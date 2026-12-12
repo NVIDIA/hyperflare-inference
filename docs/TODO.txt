@@ -124,10 +124,12 @@
 [ ] Reduce export memory with deferred graph executables and packed sparse
     initializers. Preserve core compatibility. See runtime-core-design.md.
 
-[ ] Measure the serving cost of the 258-field completion_logprobs output and of
-    width-masked mixed-graph merges on an exported core against a core whose
-    last extent is 42. Close when the cost is measured and accepted or reduced.
-    See docs/logprobs-design.md.
+[ ] Measure the full exported-core serving cost of the 258-field
+    completion_logprobs output against a paired core whose last extent is 42.
+    Mixed-graph merges are now gated on logprob_requested with clamped width
+    masking and component CUDA-graph/memory costs are measured in
+    scripts/benchmark_logprobs.py; close when paired exported-core serving A/B
+    is measured and accepted. See docs/logprobs-design.md.
 
 [ ] Re-measure scored-prefill throughput for DeepSeek V4.1 Flash TP4 with
     requests that do not set echo. The measured 0.50x (K=0) and 0.37x (K=20)
