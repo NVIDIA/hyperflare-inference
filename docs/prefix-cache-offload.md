@@ -215,13 +215,21 @@ complete page chain, tail count, bucket digest, and row slot.
   on sleep drain). Waiting holds no GPU pin and does not reserve capacity
   against restores or admission; an evicted candidate is still abandoned. Prefix
   depth is a scheduling heuristic, not a measured prefill-time estimate. Before
-  re-submitting a deferred `StoreReason::Slabs`
-  publication, the worker checks `can_retry_slabs` (`CompositeStore` returns
+  re-submitting a non-fresh deferred `StoreReason::Slabs` publication, the
+  worker checks `can_retry_slabs` (default `true`; `CompositeStore` returns
   `false` while disk spills sit at `MAX_SPILLS`, already cover the shortfall, or
-  wait on the 50 ms `ENOSPC` backoff; fresh publications bypass the gate).
-  Identical repeated `Retry` outcomes and `ENOSPC` write failures do not mark
-  worker progress so the worker parks instead of spinning; `CompositeStore`
-  marks progress once when the 50 ms backoff expires.
+  cannot start any parked spill due to the 50 ms `ENOSPC` backoff, pending
+  ancestor/reclaim blocks, or a latched disk-reservation stall; `MemoryStore`
+  returns `false` when free and reclaimable clean slots cannot cover the
+  checkpoint and no thinning, drain pruning, interior-row compaction, or pool
+  retirement can make progress; fresh publications bypass the gate). Identical
+  repeated `Retry` outcomes and `ENOSPC` write failures do not mark worker
+  progress so the worker parks instead of spinning; `CompositeStore` advances
+  progress once when the 50 ms backoff expires or a final disk unpin frees an
+  evictable record, and `MemoryStore` advances progress on slab, unpin (with
+  final-unpin tracking on `Core::unpin_epoch`), role-promotion,
+  `prefill_saved_ns`, announcement, spill-policy, and drain transitions so
+  waiting retries resume.
 - GPU eviction orders victims by offload-aware GDSF priority with a `4x`
   reuse multiplier for reused checkpoints (see
   [GPU prefix cache](gpu-prefix-cache.md)); host restores mark a GPU checkpoint

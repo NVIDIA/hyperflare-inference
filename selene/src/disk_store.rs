@@ -2220,6 +2220,10 @@ pub struct DiskStore {
     inbound: HashMap<JobId, Inbound>,
     /// Unlink and truncate jobs whose replies are awaited.
     maintenance: HashMap<JobId, Reclaim>,
+    /// Count of in-flight maintenance jobs per prefix key for O(1) pending-reclaim lookups.
+    pending_reclaims: HashMap<PrefixKey, usize>,
+    /// Monotonic counter incremented whenever `pending_reclaims` changes.
+    reclaim_epoch: u64,
     replacements: HashMap<PrefixKey, Replacement>,
     /// Keys whose files were unlinked since the last `take_evicted`.
     evicted: Vec<PrefixKey>,
@@ -2409,6 +2413,8 @@ impl DiskStore {
             outbound: HashMap::new(),
             inbound: HashMap::new(),
             maintenance: HashMap::new(),
+            pending_reclaims: HashMap::new(),
+            reclaim_epoch: 0,
             replacements: HashMap::new(),
             evicted: Vec::new(),
             outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
@@ -2494,8 +2500,11 @@ impl DiskStore {
             return;
         };
         for key in a.releases.drain() {
-            let _ = self.index.unpin(&key);
-            self.stats.progress += 1;
+            if self.index.unpin(&key).is_ok()
+                && self.index.node(&key).is_none_or(|node| !node.pinned())
+            {
+                self.stats.progress += 1;
+            }
         }
         for notice in a.view.drain() {
             match notice.event {
@@ -2669,8 +2678,92 @@ impl DiskStore {
         self.outbound.get(&id).map(|job| job.key)
     }
 
+    fn insert_maintenance(&mut self, id: JobId, reclaim: Reclaim) {
+        let key = reclaim.key;
+        let replaced = self.maintenance.insert(id, reclaim);
+        debug_assert!(replaced.is_none());
+        let entry = self.pending_reclaims.entry(key).or_insert(0);
+        if *entry == 0 {
+            self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+        }
+        *entry += 1;
+    }
+
+    fn remove_maintenance(&mut self, id: &JobId) -> Option<Reclaim> {
+        let reclaim = self.maintenance.remove(id)?;
+        let count = self.pending_reclaims.get_mut(&reclaim.key);
+        debug_assert!(
+            count.is_some(),
+            "pending_reclaims missing key for removed maintenance job"
+        );
+        if let Some(count) = count {
+            *count -= 1;
+            if *count == 0 {
+                self.pending_reclaims.remove(&reclaim.key);
+                self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+            }
+        }
+        Some(reclaim)
+    }
+
     pub(crate) fn has_pending_reclaim(&self, key: PrefixKey) -> bool {
-        self.maintenance.values().any(|job| job.key == key)
+        self.pending_reclaims.contains_key(&key)
+    }
+
+    pub(crate) fn reclaim_epoch(&self) -> u64 {
+        self.reclaim_epoch
+    }
+
+    /// Monotonic progress counter (local + shared budget) without running
+    /// debug-only `stats()` accounting scans.
+    pub(crate) fn progress(&self) -> u64 {
+        self.stats.progress
+            + self.budget.as_ref().map_or(0, |budget| budget.progress())
+    }
+
+    /// Release an external pin on a disk record and advance `stats.progress`
+    /// once its pin count reaches zero so deferred spill/reservation retries
+    /// reconsider newly evictable disk space without waking on non-final unpins.
+    pub(crate) fn unpin_record(&mut self, key: &PrefixKey) -> Result<()> {
+        self.index.unpin(key)?;
+        if self.index.node(key).is_none_or(|node| !node.pinned()) {
+            self.stats.progress += 1;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_pending_reclaim_for_test(&mut self, key: PrefixKey) -> JobId {
+        let id = self.next_job();
+        self.insert_maintenance(
+            id,
+            Reclaim {
+                key,
+                bytes: 0,
+                kind: ReclaimKind::Unlink {
+                    truncate: None,
+                    failed_truncate_bytes: 0,
+                },
+            },
+        );
+        id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_maintenance_for_test(&mut self, id: &JobId) {
+        let _ = self.remove_maintenance(id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_pending_reclaim_for_test(&mut self, id: JobId) {
+        let mut events = Vec::new();
+        self.apply(
+            TransportEvent::Unlinked {
+                id,
+                result: Ok(()),
+            },
+            &mut events,
+        );
     }
 
     pub(crate) fn has_held_spills(&self) -> bool {
@@ -3522,7 +3615,7 @@ impl DiskStore {
                 break;
             }
         }
-        self.maintenance.insert(
+        self.insert_maintenance(
             id,
             Reclaim {
                 key: node.key,
@@ -3778,7 +3871,7 @@ impl DiskStore {
         self.used = self.used.saturating_sub(freed);
         self.adjust_node_bytes(ready, failed, freed, false);
         let id = self.next_job();
-        self.maintenance.insert(
+        self.insert_maintenance(
             id,
             Reclaim {
                 key: *key,
@@ -3980,7 +4073,7 @@ impl DiskStore {
                 });
             }
             TransportEvent::Truncated { id, result } | TransportEvent::Unlinked { id, result } => {
-                let Some(reclaim) = self.maintenance.remove(&id) else {
+                let Some(reclaim) = self.remove_maintenance(&id) else {
                     return;
                 };
                 match reclaim.kind {
@@ -4109,6 +4202,11 @@ impl DiskStore {
         assert_eq!(self.committed_bytes, committed_bytes);
         assert_eq!(self.reserved_records, reserved_records);
         assert_eq!(self.reserved_bytes, reserved_bytes);
+        let mut expected_reclaims: HashMap<PrefixKey, usize> = HashMap::new();
+        for reclaim in self.maintenance.values() {
+            *expected_reclaims.entry(reclaim.key).or_insert(0) += 1;
+        }
+        assert_eq!(self.pending_reclaims, expected_reclaims);
     }
 }
 
@@ -4256,8 +4354,7 @@ impl HostStore for DiskStore {
             disk_bytes: self.committed_bytes,
             disk_reserved_records: self.reserved_records,
             disk_reserved_bytes: self.reserved_bytes,
-            progress: self.stats.progress
-                + self.budget.as_ref().map_or(0, |budget| budget.progress()),
+            progress: self.progress(),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
             ..self.stats
