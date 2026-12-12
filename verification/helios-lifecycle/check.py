@@ -40,7 +40,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "KV_MIGRATION_EDGE ", 10),
           ("ReclaimedPageMasking",
            "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
-           "RECLAIMED_PAGE_MASKING_EDGE ", 11),
+           "RECLAIMED_PAGE_MASKING_EDGE ", 10),
           ("DiffusionLifecycle",
            "scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model",
            "DIFFUSION_LIFECYCLE_EDGE ", 37)]
@@ -569,6 +569,22 @@ def main():
                 ("ReclaimedPageMasking",
                  "    /\\ readExtent \\in 1..before.reqValid",
                  "    /\\ readExtent \\in ValidCounts",
+                 "ReaderMaskingSafe"),
+                ("ReclaimedPageMasking",
+                 "CommitDemote(before, after) ==\n"
+                 "    /\\ before.migDir = 1\n"
+                 "    /\\ before.migDst \\in HostPages\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.cpPage = before.migDst,\n"
+                 "           !.freeMask = Mask(Bits(before.freeMask) \\cup {before.cpPage}),\n"
+                 "           !.junkMask = Mask(Bits(before.junkMask) \\ {before.migDst}),",
+                 "CommitDemote(before, after) ==\n"
+                 "    /\\ before.migDir = 1\n"
+                 "    /\\ before.migDst \\in HostPages\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.cpPage = before.migDst,\n"
+                 "           !.freeMask = Mask(Bits(before.freeMask) \\cup {before.cpPage}),\n"
+                 "           !.junkMask = before.junkMask,",
                  "ReaderMaskingSafe"),
                 ("ReclaimedPageMasking",
                  "CommitReuse(before, after, p, valid) ==\n"

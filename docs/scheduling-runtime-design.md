@@ -547,28 +547,37 @@ concurrent decoders or mutate VRAM for rejected requests:
 
 When a snapshot shares physical backing with KV page IDs (`snapshot_pages`) and
 `release_snapshot` drops the last reference on an aliased page, Helios returns
-the page directly to `free_pages` **without zeroing** and without any
-wire-protocol bump, dedicated zero stream, or dirty-page bitmap. Reclaimed
-pages may therefore retain arbitrary non-FP8 bit patterns (such as `0x7F`/`0xFF`
-FP8 E4M3FN NaN) in unwritten tail slots when subsequently reused for partial
-GPU allocations, `HostStore::fetch` prefix restores, or two-tier device↔host
-migrations.
+the page directly to `free_pages` without zeroing. Reclaimed pages therefore
+re-enter allocation carrying whatever prior row bytes (such as `0x7F`/`0xFF`
+FP8 E4M3FN NaN) occupy that backing storage, and are reused without pre-zeroing
+across GPU request allocations, `HostStore::fetch` prefix restores, and
+two-tier device↔host migrations (`GraphExecutor::migrate_kv_pages`).
+Complete-page transfers (published checkpoint migrations and full-page writes)
+overwrite all destination `plane.unit_bytes`, whereas partial GPU request
+allocations and any stored page carrying unwritten tail bytes retain prior
+bytes in slots at or past the valid token length.
 
-Correctness is enforced strictly on the KV read side:
-- Every attention, MLA, and indexer KV read kernel clamps token loads to
-  `[window_start, cache_seqlens)` (or `valid_count` / `bound` for sparse
-  indices and paged indexer gathers) and masks out-of-range V, scale, and
-  index operands to zero before MMA or reduction, so `0.0 * NaN` never enters
-  softmax or output accumulation (see `local-inference-lab/flashinfer#444` for
-  the SM120 `b12x` read-side masking, bounds, and split-KV merge fixes).
-- `verification/helios-lifecycle/ReclaimedPageMasking.tla` and
-  `helios/src/scheduler/reclaimed_masking_lifecycle_tests.rs` verify page
-  ownership partition and read-side bounds across snapshot release/re-alias,
-  partial/full GPU reuse, host restore, and two-tier migration with junk tails
-  retained in place; `two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place`
-  in `helios/src/execution/threaded/cuda_tests.rs` verifies the same invariant
-  on live 2-GPU CUDA graphs across `Local`, `Threaded`, `Parallel`, and
-  `HostStore` prefix-restore with `0xFF`/`0x7F` tails left untouched in VRAM.
+Correctness relies on read-side KV masking:
+- Masked KV read kernels clamp token loads to `[window_start, cache_seqlens)`
+  (or `valid_count` / `bound` for sparse indices and paged indexer gathers) and
+  replace/predicate out-of-range V, scale, and index operands with zero (never
+  multiplying an unsanitized operand by `0.0`) before MMA or reduction, so
+  `0.0 * NaN` never enters softmax or output accumulation.
+- **Support scope and compatibility:** SM120 `b12x` attention, MLA, and indexer
+  kernels enforce read-side masking once `local-inference-lab/flashinfer#444`
+  lands (head `7576cee88`, to be pinned after merge). SM103 `inkling2` TMA
+  V-tile masking remains open (`#116`), and pre-fix exported cores embed
+  unmasked kernel cubins and require re-export to obtain kernel-side masking.
+- **Verification:** `verification/helios-lifecycle/ReclaimedPageMasking.tla`
+  and `helios/src/scheduler/reclaimed_masking_lifecycle_tests.rs` verify
+  `RequestScheduler` page-ownership partitioning under unzeroed reuse and
+  read-side bounds over junk-bearing pages across snapshot release/re-alias,
+  partial/full GPU reuse, host restore, and complete-page two-tier migration.
+  `two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place`
+  in `helios/src/execution/threaded/cuda_tests.rs` exercises a synthetic PTX
+  FP8 masked reader through Helios's real `Local`, `Threaded`, and `Parallel`
+  executors and `HostStore` with `0xFF`/`0x7F` tails left untouched in VRAM,
+  while shipping `b12x` kernels are tested in `local-inference-lab/flashinfer`.
 
 ## Policy preferences
 

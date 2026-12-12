@@ -878,6 +878,11 @@ mod two_gpu_reclaimed_kv_masking_cuda_tests {
         PageId, Plane, PublishedCheckpoint, Registration, SplitMapping, StateSlotId, StoreEvent,
         StoreOutcome, memory::MemoryStore, offload::KvCompression, slab::SlabPool,
     };
+    use std::{
+        ffi::CString,
+        ptr::null_mut,
+        sync::{Arc, Mutex},
+    };
 
     struct TestCudaRegistrar;
 
@@ -907,11 +912,6 @@ mod two_gpu_reclaimed_kv_masking_cuda_tests {
                 .map(|parts| Box::new(parts) as Box<dyn SplitMapping>))
         }
     }
-    use std::{
-        ffi::CString,
-        ptr::null_mut,
-        sync::{Arc, Mutex},
-    };
 
     const VECTOR_RECORD_FIELDS: usize = COMPLETION_METADATA_FIELDS + 16;
     const PAGE_TOKENS: usize = 64;
@@ -922,7 +922,9 @@ mod two_gpu_reclaimed_kv_masking_cuda_tests {
     const TIMEOUT: Duration = Duration::from_secs(30);
     const IDENTITY: [u8; 32] = [0x5A; 32];
 
-    const MASKED_FP8_PAGED_KV_PTX: &str = "\
+    fn masked_fp8_paged_kv_ptx() -> String {
+        format!(
+            "\
 .version 8.1
 .target sm_90
 .address_size 64
@@ -931,7 +933,7 @@ mod two_gpu_reclaimed_kv_masking_cuda_tests {
     .param .u64 kv_pool,
     .param .u64 meta_ptr,
     .param .u64 out_f32
-) {
+) {{
     .reg .pred %p_valid, %p_loop;
     .reg .b16 %raw_b16, %h_lo, %h_hi;
     .reg .b32 %lane, %page_id, %valid_len, %t, %byte_u32, %f16x2;
@@ -946,15 +948,15 @@ mod two_gpu_reclaimed_kv_masking_cuda_tests {
     ld.global.u32 %page_id, [%m_ptr];
     ld.global.u32 %valid_len, [%m_ptr + 4];
 
-    mul.wide.u32 %page_off, %page_id, 4096;
+    mul.wide.u32 %page_off, %page_id, {PAGE_BYTES};
     mov.f32 %acc, 0f00000000;
     mov.u32 %t, 0;
 
 LOOP:
-    setp.lt.u32 %p_loop, %t, 64;
+    setp.lt.u32 %p_loop, %t, {PAGE_TOKENS};
     @!%p_loop bra DONE;
 
-    mul.wide.u32 %row_off, %t, 64;
+    mul.wide.u32 %row_off, %t, {HEAD_DIM};
     add.u64 %addr, %pool, %page_off;
     add.u64 %addr, %addr, %row_off;
     cvt.u64.u32 %row_off, %lane;
@@ -966,9 +968,8 @@ LOOP:
 
     cvt.u16.u32 %raw_b16, %byte_u32;
     cvt.rn.f16x2.e4m3x2 %f16x2, %raw_b16;
-    mov.b32 {%h_lo, %h_hi}, %f16x2;
+    mov.b32 {{%h_lo, %h_hi}}, %f16x2;
     cvt.f32.f16 %val, %h_lo;
-    selp.f32 %val, %val, 0f00000000, %p_valid;
     add.f32 %acc, %acc, %val;
 
     add.u32 %t, %t, 1;
@@ -981,8 +982,10 @@ DONE:
     add.u64 %out_addr, %out_ptr, %out_addr;
     st.global.f32 [%out_addr], %out_val;
     ret;
-}
-";
+}}
+"
+        )
+    }
 
     fn encoded_completion_template() -> Vec<u8> {
         let mut words = vec![0i64; 4 * VECTOR_RECORD_FIELDS];
@@ -1065,7 +1068,8 @@ DONE:
                 driver
                     .check("cuCtxSetCurrent", (driver.context_set)(context))
                     .unwrap();
-                let ptx = CString::new(MASKED_FP8_PAGED_KV_PTX).unwrap();
+                let ptx_src = masked_fp8_paged_kv_ptx();
+                let ptx = CString::new(ptx_src).unwrap();
                 driver
                     .check(
                         "cuModuleLoadData",

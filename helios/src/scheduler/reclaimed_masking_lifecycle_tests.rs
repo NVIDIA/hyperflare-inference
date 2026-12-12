@@ -7,7 +7,7 @@
 use super::*;
 use std::collections::{BTreeSet, VecDeque};
 
-type Projection = [u64; 11];
+type Projection = [u64; 10];
 type Action = [u64; 3];
 
 const PAGES: u32 = 3;
@@ -38,10 +38,10 @@ fn decode_fp8_e4m3fn(byte: u8) -> f32 {
     }
 }
 
-/// Masked FP8 paged-V reduction enforcing the read-side invariant:
-/// positions outside `[0, valid_tokens)` are zeroed before `p * v` accumulation,
-/// so `0xFF` (`-NaN`) junk bytes left in unwritten tails of reclaimed pages never
-/// propagate into the output.
+/// Masked FP8 paged-V reduction modeling the read-side contract:
+/// positions outside `[0, valid_tokens)` replace the V operand with `0.0` before
+/// `p * v` accumulation, so `0xFF` (`-NaN`) junk bytes retained in unwritten tails
+/// of reclaimed pages never enter `0.0 * NaN`.
 fn masked_fp8_page_read(page_bytes: &[u8; PAGE_TOKENS], valid_tokens: usize) -> f32 {
     assert!(valid_tokens > 0 && valid_tokens <= PAGE_TOKENS);
     let p = 1.0f32 / (valid_tokens as f32);
@@ -52,24 +52,38 @@ fn masked_fp8_page_read(page_bytes: &[u8; PAGE_TOKENS], valid_tokens: usize) -> 
         let val = if in_bounds {
             decode_fp8_e4m3fn(raw)
         } else {
-            0.0 // read-side V operand mask before P*V
+            0.0 // read-side V operand replaced with 0.0 before P*V
         };
         acc += prob * val;
     }
     acc
 }
 
+/// Unmasked FP8 paged-V reduction that multiplies out-of-range decoded values by
+/// `0.0` without first zero-predicating the V operand (`0.0 * NaN = NaN`).
+fn unmasked_fp8_page_read(page_bytes: &[u8; PAGE_TOKENS], valid_tokens: usize) -> f32 {
+    assert!(valid_tokens > 0 && valid_tokens <= PAGE_TOKENS);
+    let p = 1.0f32 / (valid_tokens as f32);
+    page_bytes
+        .iter()
+        .enumerate()
+        .map(|(slot, &raw)| {
+            let prob = if slot < valid_tokens { p } else { 0.0 };
+            prob * decode_fp8_e4m3fn(raw)
+        })
+        .sum()
+}
+
 struct Fixture {
     scheduler: RequestScheduler,
     cp: CheckpointId,
-    cp_valid: u64,
     next_fence: u64,
     /// Simulated per-page FP8 E4M3FN V-plane bytes; released snapshot-aliased pages
     /// retain `0xFF` junk bytes in place without zeroing.
     v_planes: [[u8; PAGE_TOKENS]; PAGES as usize],
     junk_mask: u64,
     active_req: Option<(RequestHandle, PageId, u64)>,
-    last_read_ok: u64,
+    req_read_extent: u64,
     restore_page: Option<PageId>,
     migration: Option<ActiveMigration>,
 }
@@ -79,8 +93,9 @@ impl Fixture {
         let mut s = tests::scheduler(2, PAGES, 4);
         s.set_device_pages(DEVICE_PAGES);
         // Snapshot 0 aliases onto device page 1; snapshot 1 aliases onto host page 2;
-        // snapshots 2 and 3 alias no pages (0..0), backing quiescent checkpoint `cp` on page 0
-        // plus one spare unaliased snapshot slot so request admission never evicts `cp`.
+        // snapshots 2 and 3 alias no pages (0..0), backing quiescent complete-page
+        // checkpoint `cp` on page 0 plus one spare unaliased snapshot slot so request
+        // admission never evicts `cp`.
         s.share_snapshot_pages(&[1..2, 2..3, 0..0, 0..0]).unwrap();
 
         let h = s.admit(tests::spec(PAGE_TOKENS, 1)).unwrap();
@@ -133,12 +148,11 @@ impl Fixture {
         Self {
             scheduler: s,
             cp,
-            cp_valid: 2,
             next_fence: 4,
             v_planes,
             junk_mask: 0,
             active_req: None,
-            last_read_ok: 1,
+            req_read_extent: 0,
             restore_page: None,
             migration: None,
         }
@@ -182,13 +196,12 @@ impl Fixture {
         };
         [
             self.cp_page().0 as u64,
-            self.cp_valid,
             self.aliased_mask(),
             Self::mask(self.scheduler.free_pages.iter().copied()),
             self.junk_mask,
             req_page,
             req_valid,
-            self.last_read_ok,
+            self.req_read_extent,
             restore_page,
             mig_dir,
             mig_dst,
@@ -203,10 +216,44 @@ impl Fixture {
         }
     }
 
+    fn assert_masked_vs_unmasked_page(
+        buf: &[u8; PAGE_TOKENS],
+        valid_tokens: usize,
+        has_junk: bool,
+        label: &str,
+    ) {
+        assert!(
+            buf[..valid_tokens].iter().all(|&b| b == FP8_FINITE_BYTE),
+            "{label}: valid prefix [0..{valid_tokens}) must contain finite FP8 bytes"
+        );
+        let out = masked_fp8_page_read(buf, valid_tokens);
+        assert!(out.is_finite(), "{label}: masked read must stay finite");
+        assert_eq!(
+            out.to_bits(),
+            1.0f32.to_bits(),
+            "{label}: masked read must match exact finite reference 1.0f32"
+        );
+        if has_junk && valid_tokens < PAGE_TOKENS {
+            assert!(
+                buf[valid_tokens..].iter().any(|&b| b == FP8_NAN_BYTE),
+                "{label}: partial junk page tail [{valid_tokens}..{PAGE_TOKENS}) must retain 0xFF FP8 NaN bytes"
+            );
+            let unmasked = unmasked_fp8_page_read(buf, valid_tokens);
+            assert!(
+                unmasked.is_nan(),
+                "{label}: unmasked 0.0 * decode_fp8_e4m3fn over the same dirty buffer must produce NaN"
+            );
+        }
+    }
+
     fn assert_invariants(&self) {
         let cp_page = self.cp_page();
         assert_eq!(self.scheduler.page_snapshot_refs[cp_page.0 as usize], 0);
-        assert_eq!(self.last_read_ok, 1);
+        assert_eq!(
+            (self.junk_mask >> cp_page.0) & 1,
+            0,
+            "complete-page checkpoint {cp_page:?} must carry no residual junk bit"
+        );
         for &p in &self.scheduler.free_pages {
             assert_eq!(
                 self.scheduler.page_snapshot_refs[p.0 as usize], 0,
@@ -214,25 +261,38 @@ impl Fixture {
             );
         }
 
-        // Checkpoint reads must remain bit-exact and NaN-free under read-side masking.
-        let cp_tokens = Self::token_count(self.cp_valid);
-        let cp_out = masked_fp8_page_read(&self.v_planes[cp_page.0 as usize], cp_tokens);
-        assert!(cp_out.is_finite());
-        assert_eq!(cp_out.to_bits(), 1.0f32.to_bits());
+        // Complete-page checkpoint reads must remain bit-exact and NaN-free.
+        Self::assert_masked_vs_unmasked_page(
+            &self.v_planes[cp_page.0 as usize],
+            PAGE_TOKENS,
+            false,
+            "checkpoint",
+        );
 
         if let Some((_, req_page, req_valid)) = self.active_req {
             assert_eq!(self.scheduler.page_snapshot_refs[req_page.0 as usize], 0);
-            let req_tokens = Self::token_count(req_valid);
-            let out = masked_fp8_page_read(&self.v_planes[req_page.0 as usize], req_tokens);
-            let mut zero_tail = self.v_planes[req_page.0 as usize];
-            zero_tail[req_tokens..].fill(0x00);
-            let ref_out = masked_fp8_page_read(&zero_tail, req_tokens);
-            assert!(out.is_finite(), "masked read of junk page must stay finite");
-            assert_eq!(
-                out.to_bits(),
-                ref_out.to_bits(),
-                "masked read with 0xFF junk tail must be bit-identical to zero-tail reference"
+            assert!(
+                self.req_read_extent <= req_valid,
+                "observed read extent {} exceeded valid count {}",
+                self.req_read_extent,
+                req_valid,
             );
+            let req_tokens = Self::token_count(req_valid);
+            let has_junk = ((self.junk_mask >> req_page.0) & 1) == 1;
+            if req_tokens == PAGE_TOKENS {
+                assert!(
+                    !has_junk,
+                    "full-page active request {req_page:?} must clear its junk bit"
+                );
+            }
+            Self::assert_masked_vs_unmasked_page(
+                &self.v_planes[req_page.0 as usize],
+                req_tokens,
+                has_junk,
+                "active request",
+            );
+        } else {
+            assert_eq!(self.req_read_extent, 0);
         }
     }
 
@@ -267,7 +327,7 @@ impl Fixture {
         if self.active_req.is_some() {
             out.push([5, 0, 0]);
         }
-        // 6/7/8: HostStore::fetch restore without pre-zeroing
+        // 6/7/8: HostStore::fetch restore without pre-zeroing (direct free-page reservation)
         match self.restore_page {
             None => {
                 for &p in &self.scheduler.free_pages {
@@ -280,7 +340,7 @@ impl Fixture {
                 out.push([8, 0, 0]); // AbortHostRestore
             }
         }
-        // 9..14: Two-tier KV migration without pre-zeroing
+        // 9..14: Two-tier complete-page KV migration without pre-zeroing
         match &self.migration {
             None => {
                 if self.cp_page().0 < DEVICE_PAGES {
@@ -313,7 +373,7 @@ impl Fixture {
             1 => {
                 let p = action[1] as u32;
                 let snap = SnapshotId(p - 1);
-                // Releasing the snapshot leaves non-FP8 0xFF row bytes in place — no zeroing!
+                // Releasing the snapshot leaves non-FP8 0xFF row bytes in place — no zeroing.
                 self.v_planes[p as usize].fill(FP8_NAN_BYTE);
                 self.junk_mask |= 1u64 << p;
                 self.scheduler.release_snapshot(snap);
@@ -334,7 +394,11 @@ impl Fixture {
                 // Keep `execution_limit = prompt_tokens + max_new_tokens <= PAGE_TOKENS` so
                 // admission reserves exactly 1 page: partial (`13 + 1 = 14 <= 64`), full
                 // (`63 + 1 = 64 <= 64`, covering all 64 token slots once the generated token lands).
-                let prompt_tokens = if valid == 2 { PAGE_TOKENS - 1 } else { PARTIAL_TOKENS };
+                let prompt_tokens = if valid == 2 {
+                    PAGE_TOKENS - 1
+                } else {
+                    PARTIAL_TOKENS
+                };
                 let mut spec = tests::spec(prompt_tokens, 1);
                 // Distinct tokens so admission allocates a fresh private page from `free_pages`
                 // rather than matching checkpoint `cp`'s cached prompt `(0..64)`.
@@ -365,7 +429,7 @@ impl Fixture {
                     .clone();
                 assert_eq!(req_pages, vec![expected_page]);
                 // Model GPU KV write writing ONLY `[0..tokens)` while leaving `[tokens..PAGE_TOKENS)`
-                // completely untouched (retaining `0xFF` junk if reclaimed from a snapshot!).
+                // untouched (retaining `0xFF` junk if reclaimed from a snapshot).
                 self.v_planes[expected_page.0 as usize][..tokens].fill(FP8_FINITE_BYTE);
                 if valid == 2 {
                     self.junk_mask &= !(1u64 << expected_page.0);
@@ -384,19 +448,25 @@ impl Fixture {
                         .unwrap();
                 }
                 self.active_req = Some((handle, expected_page, valid));
+                self.req_read_extent = 0;
             }
             4 => {
                 let read_extent = action[1];
                 let (_, req_page, req_valid) = self.active_req.unwrap();
                 assert!(read_extent >= 1 && read_extent <= req_valid);
                 let read_tokens = Self::token_count(read_extent);
-                let out = masked_fp8_page_read(&self.v_planes[req_page.0 as usize], read_tokens);
-                assert!(out.is_finite());
-                assert_eq!(out.to_bits(), 1.0f32.to_bits());
-                self.last_read_ok = u64::from(read_extent <= req_valid);
+                let has_junk = ((self.junk_mask >> req_page.0) & 1) == 1;
+                Self::assert_masked_vs_unmasked_page(
+                    &self.v_planes[req_page.0 as usize],
+                    read_tokens,
+                    has_junk,
+                    "masked read",
+                );
+                self.req_read_extent = read_extent;
             }
             5 => {
                 let (handle, page, _) = self.active_req.take().unwrap();
+                self.req_read_extent = 0;
                 self.scheduler.cancel(handle).unwrap();
                 assert!(self.scheduler.free_pages.contains(&page));
             }
@@ -414,10 +484,13 @@ impl Fixture {
                 if valid == 2 {
                     self.junk_mask &= !(1u64 << p.0);
                 }
-                let out = masked_fp8_page_read(&self.v_planes[p.0 as usize], tokens);
-                assert!(out.is_finite());
-                assert_eq!(out.to_bits(), 1.0f32.to_bits());
-                self.last_read_ok = 1;
+                let has_junk = ((self.junk_mask >> p.0) & 1) == 1;
+                Self::assert_masked_vs_unmasked_page(
+                    &self.v_planes[p.0 as usize],
+                    tokens,
+                    has_junk,
+                    "host restore",
+                );
                 assert!(self.scheduler.insert_free_page(p));
             }
             8 => {
@@ -439,12 +512,10 @@ impl Fixture {
                     panic!("expected demotion plan");
                 };
                 let (src, dst) = plan.pairs[0];
-                let cp_tokens = Self::token_count(self.cp_valid);
-                let src_copy = self.v_planes[src.0 as usize];
-                self.v_planes[dst.0 as usize][..cp_tokens].copy_from_slice(&src_copy[..cp_tokens]);
-                if self.cp_valid == 2 {
-                    self.junk_mask &= !(1u64 << dst.0);
-                }
+                // Complete-page migration (`GraphExecutor::migrate_kv_pages`) overwrites
+                // all `plane.unit_bytes` on `dst` without pre-zeroing, clearing `dst`'s junk bit.
+                self.v_planes[dst.0 as usize] = self.v_planes[src.0 as usize];
+                self.junk_mask &= !(1u64 << dst.0);
                 assert_eq!(self.scheduler.commit_device_demotion(plan).unwrap(), 1);
             }
             11 => {
@@ -468,12 +539,10 @@ impl Fixture {
                     panic!("expected promotion plan");
                 };
                 let (src, dst) = plan.pairs[0];
-                let cp_tokens = Self::token_count(self.cp_valid);
-                let src_copy = self.v_planes[src.0 as usize];
-                self.v_planes[dst.0 as usize][..cp_tokens].copy_from_slice(&src_copy[..cp_tokens]);
-                if self.cp_valid == 2 {
-                    self.junk_mask &= !(1u64 << dst.0);
-                }
+                // Complete-page migration (`GraphExecutor::migrate_kv_pages`) overwrites
+                // all `plane.unit_bytes` on `dst` without pre-zeroing, clearing `dst`'s junk bit.
+                self.v_planes[dst.0 as usize] = self.v_planes[src.0 as usize];
+                self.junk_mask &= !(1u64 << dst.0);
                 assert_eq!(self.scheduler.commit_device_promotion(plan).unwrap(), 1);
             }
             14 => {
@@ -505,6 +574,7 @@ fn reclaimed_page_masking_matches_model() {
     let mut edges = BTreeSet::new();
     let mut queue = VecDeque::from([Vec::<Action>::new()]);
     let mut saw_partial_junk_reuse = false;
+    let mut saw_partial_junk_masked_read = false;
     let mut saw_partial_junk_restore = false;
     let mut saw_junk_demote = false;
     let mut saw_junk_promote = false;
@@ -517,20 +587,28 @@ fn reclaimed_page_masking_matches_model() {
             let mut next = replay(&path);
             next.apply(action);
             let after = next.projection();
-            // Confirm reclaimed junk pages are actively reused without pre-zeroing.
-            if action[0] == 3 && action[2] == 1 && ((before[4] >> action[1]) & 1) == 1 {
+            // Confirm reclaimed junk pages are actively reused without pre-zeroing:
+            // projection layout: [0]=cpPage, [1]=aliasedMask, [2]=freeMask, [3]=junkMask,
+            // [4]=reqPage, [5]=reqValid, [6]=reqReadExtent, [7]=restorePage, [8]=migDir, [9]=migDst.
+            if action[0] == 3 && action[2] == 1 && ((before[3] >> action[1]) & 1) == 1 {
                 saw_partial_junk_reuse = true;
-                assert_eq!((after[4] >> action[1]) & 1, 1);
+                assert_eq!((after[3] >> action[1]) & 1, 1);
             }
-            if action[0] == 7 && action[1] == 1 && ((before[4] >> before[8]) & 1) == 1 {
+            if action[0] == 4 && before[5] == 1 && ((before[3] >> before[4]) & 1) == 1 {
+                saw_partial_junk_masked_read = true;
+                assert_eq!(after[6], 1);
+            }
+            if action[0] == 7 && action[1] == 1 && ((before[3] >> before[7]) & 1) == 1 {
                 saw_partial_junk_restore = true;
-                assert_eq!((after[4] >> before[8]) & 1, 1);
+                assert_eq!((after[3] >> before[7]) & 1, 1);
             }
-            if action[0] == 10 && ((before[4] >> before[10]) & 1) == 1 {
+            if action[0] == 10 && ((before[3] >> before[9]) & 1) == 1 {
                 saw_junk_demote = true;
+                assert_eq!((after[3] >> before[9]) & 1, 0);
             }
-            if action[0] == 13 && ((before[4] >> before[10]) & 1) == 1 {
+            if action[0] == 13 && ((before[3] >> before[9]) & 1) == 1 {
                 saw_junk_promote = true;
+                assert_eq!((after[3] >> before[9]) & 1, 0);
             }
             edges.insert((before, action, after));
             if seen.insert(after) && path.len() + 1 < MAX_DEPTH {
@@ -541,31 +619,31 @@ fn reclaimed_page_masking_matches_model() {
         }
     }
 
-    assert!(saw_partial_junk_reuse, "BFS must cover partial reuse of 0xFF reclaimed page");
-    assert!(saw_partial_junk_restore, "BFS must cover partial host restore of 0xFF reclaimed page");
-    assert!(saw_junk_demote, "BFS must cover D2H demotion onto 0xFF reclaimed host page");
-    assert!(saw_junk_promote, "BFS must cover H2D promotion onto 0xFF reclaimed device page");
-    assert!(edges.len() >= 100, "unexpectedly small state graph: {}", edges.len());
-
-    // Positive control: an UNMASKED read of a reclaimed partial page containing 0xFF tail bytes
-    // would produce NaN (`0.0 * NaN = NaN`), proving the simulated FP8 plane truly carries NaN bits.
-    let mut junk_page = [FP8_NAN_BYTE; PAGE_TOKENS];
-    junk_page[..PARTIAL_TOKENS].fill(FP8_FINITE_BYTE);
-    let masked = masked_fp8_page_read(&junk_page, PARTIAL_TOKENS);
-    assert!(masked.is_finite());
-    let unmasked: f32 = junk_page
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| {
-            let p = if i < PARTIAL_TOKENS {
-                1.0 / (PARTIAL_TOKENS as f32)
-            } else {
-                0.0
-            };
-            p * decode_fp8_e4m3fn(b)
-        })
-        .sum();
-    assert!(unmasked.is_nan(), "positive control: unmasked 0.0 * NaN must be NaN");
+    assert!(
+        saw_partial_junk_reuse,
+        "BFS must cover partial reuse of 0xFF reclaimed page"
+    );
+    assert!(
+        saw_partial_junk_masked_read,
+        "BFS must cover masked read of partial 0xFF reclaimed page"
+    );
+    assert!(
+        saw_partial_junk_restore,
+        "BFS must cover partial host restore of 0xFF reclaimed page"
+    );
+    assert!(
+        saw_junk_demote,
+        "BFS must cover D2H demotion onto 0xFF reclaimed host page"
+    );
+    assert!(
+        saw_junk_promote,
+        "BFS must cover H2D promotion onto 0xFF reclaimed device page"
+    );
+    assert!(
+        edges.len() >= 100,
+        "unexpectedly small state graph: {}",
+        edges.len()
+    );
 
     for (before, action, after) in &edges {
         println!(

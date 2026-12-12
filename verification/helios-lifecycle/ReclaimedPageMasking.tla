@@ -6,18 +6,23 @@ VARIABLE state
 \* Three physical KV pages: {0, 1} are device VRAM pages, {2} is a host VMM page.
 \* Snapshot 0 aliases onto device page 1; snapshot 1 aliases onto host page 2.
 \* Snapshots 2 and 3 have empty alias ranges (0..0) and back the quiescent
-\* checkpoint `cp` initially resident on clean device page 0.
+\* complete-page checkpoint `cp` initially resident on clean device page 0.
 \*
 \* Read-side masking invariant (Refs #116):
 \* When `release_snapshot` drops the last snapshot reference on an aliased page,
 \* the page returns directly to `free_pages` WITHOUT zeroing. Its physical bytes
 \* may retain arbitrary non-FP8 bit patterns (`0x7F`/`0xFF`, modeled by `junkMask`)
-\* in any unwritten tail past a request's or checkpoint's valid token count.
-\* Correctness is enforced on the KV read side: every active reader and checkpoint
-\* clamps reads strictly to `[0, validTokens)` (`1` = partial page with unwritten
-\* tail, `2` = full page) and masks out-of-range V/scale/index operands to zero
-\* before MMA or reduction, so arbitrary junk in reclaimed pages never corrupts
-\* outputs across normal GPU reuse, `HostStore::fetch`, or two-tier KV migration.
+\* across subsequent GPU request allocations, `HostStore::fetch` prefix restores,
+\* and two-tier KV migrations. Complete-page writes and checkpoint migrations
+\* (`cache.rs`, `GraphExecutor::migrate_kv_pages`) overwrite all destination
+\* `plane.unit_bytes`, clearing `junkMask` on the destination page, whereas
+\* partial GPU allocations (`valid = 1`) and partial restores retain unwritten
+\* junk bytes in slots at or past the valid token length.
+\*
+\* Correctness is enforced on the KV read side: every reader clamps token reads
+\* to `[0, reqValid)` (`1` = partial page with unwritten tail, `2` = full page)
+\* and replaces/predicates out-of-range V/scale/index operands with zero before
+\* MMA or reduction, so unwritten junk tail bytes are never exposed.
 Pages == {0, 1, 2}
 DevicePages == {0, 1}
 HostPages == {2}
@@ -31,20 +36,19 @@ Mask(ids) == (IF 0 \in ids THEN 1 ELSE 0)
            + (IF 2 \in ids THEN 4 ELSE 0)
 
 \* Initial state:
-\*   cpPage = 0 (clean ready checkpoint on device page 0), cpValid = 2 (full page)
+\*   cpPage = 0 (clean complete-page checkpoint on device page 0)
 \*   aliasedMask = 6 ({1, 2} held by snapshots 0 and 1)
 \*   freeMask = 0, junkMask = 0
-\*   reqPage = 3 (none), reqValid = 0, lastReadOk = 1
+\*   reqPage = 3 (none), reqValid = 0, reqReadExtent = 0
 \*   restorePage = 3 (none), migDir = 0 (none), migDst = 3 (none)
 Initial == [
     cpPage |-> 0,
-    cpValid |-> 2,
     aliasedMask |-> 6,
     freeMask |-> 0,
     junkMask |-> 0,
     reqPage |-> NonePage,
     reqValid |-> 0,
-    lastReadOk |-> 1,
+    reqReadExtent |-> 0,
     restorePage |-> NonePage,
     migDir |-> 0,
     migDst |-> NonePage
@@ -70,10 +74,10 @@ ReserveSnapshot(before, after, p) ==
            !.freeMask = Mask(Bits(before.freeMask) \ {p})]
 
 \* Normal GPU allocation via RequestScheduler::commit(): consumes a free page `p`
-\* (which MAY carry arbitrary junk in `junkMask`, with NO zeroing!) into an active
+\* (which MAY carry arbitrary junk in `junkMask`, with NO zeroing) into an active
 \* request's private page table with `valid \in {1, 2}` live tokens. Partial writes
 \* (`valid = 1`) leave junk bytes in the unwritten tail untouched; full-page writes
-\* (`valid = 2`) overwrite every slot of `p`.
+\* (`valid = 2`) overwrite every slot of `p` and clear `p` from `junkMask`.
 CommitReuse(before, after, p, valid) ==
     /\ before.reqPage = NonePage
     /\ p \in Bits(before.freeMask)
@@ -84,17 +88,17 @@ CommitReuse(before, after, p, valid) ==
                         THEN Mask(Bits(before.junkMask) \ {p})
                         ELSE before.junkMask,
            !.reqPage = p,
-           !.reqValid = valid]
+           !.reqValid = valid,
+           !.reqReadExtent = 0]
 
-\* Read-side masked KV access: the KV read kernel clamps token access to
-\* `readExtent \in 1..before.reqValid`, masking out any junk tail slots `>= reqValid`
-\* before P*V MMA or reduction. Even when `reqPage \in Bits(junkMask)` and
-\* `reqValid = 1`, `lastReadOk` remains 1 because `readExtent <= reqValid`.
+\* Read-side masked KV access: records the observed read extent `readExtent` on
+\* `reqPage`. Clamping `readExtent \in 1..before.reqValid` keeps reads strictly
+\* within written tokens so junk tails (`p \in Bits(junkMask)` at `>= reqValid`)
+\* are never exposed.
 MaskedRead(before, after, readExtent) ==
     /\ before.reqPage \in Pages
     /\ readExtent \in 1..before.reqValid
-    /\ after = [before EXCEPT
-           !.lastReadOk = IF readExtent <= before.reqValid THEN 1 ELSE 0]
+    /\ after = [before EXCEPT !.reqReadExtent = readExtent]
 
 \* Request finishes/cancels and returns its private page to free_pages.
 \* Any unwritten tail junk remains in `junkMask` untouched.
@@ -103,7 +107,8 @@ FinishRequest(before, after) ==
     /\ after = [before EXCEPT
            !.freeMask = Mask(Bits(before.freeMask) \cup {before.reqPage}),
            !.reqPage = NonePage,
-           !.reqValid = 0]
+           !.reqValid = 0,
+           !.reqReadExtent = 0]
 
 \* Host prefix restore (`HostStore::fetch`) reserves a free inbound page `p` directly
 \* WITHOUT pre-zeroing, even when `p \in Bits(junkMask)`.
@@ -115,8 +120,8 @@ BeginHostRestore(before, after, p) ==
            !.restorePage = p]
 
 \* Host prefix restore writes `valid \in {1, 2}` prefix tokens onto `restorePage`
-\* (leaving unwritten tail junk in place if `valid = 1`), reads safely within
-\* `[0, valid)`, and releases the page back to `free_pages`.
+\* (leaving unwritten tail junk in place if `valid = 1`, clearing `junkMask` on a
+\* full-page overwrite `valid = 2`) and returns the page to `free_pages`.
 FinishHostRestore(before, after, valid) ==
     /\ before.restorePage \in Pages
     /\ valid \in ValidCounts
@@ -125,8 +130,7 @@ FinishHostRestore(before, after, valid) ==
            !.junkMask = IF valid = 2
                         THEN Mask(Bits(before.junkMask) \ {before.restorePage})
                         ELSE before.junkMask,
-           !.restorePage = NonePage,
-           !.lastReadOk = 1]
+           !.restorePage = NonePage]
 
 \* Aborted host restore returns `restorePage` to `free_pages` with `junkMask` intact.
 AbortHostRestore(before, after) ==
@@ -145,16 +149,16 @@ BeginDemote(before, after, dst) ==
            !.migDir = 1,
            !.migDst = dst]
 
-\* Demotion copies checkpoint payload `[0, cpValid)` into `dst` without pre-zeroing.
+\* Complete-page demotion (`GraphExecutor::migrate_kv_pages`) copies full
+\* `plane.unit_bytes` from `cpPage` onto `migDst` without pre-zeroing,
+\* overwriting all destination bytes and clearing `migDst` from `junkMask`.
 CommitDemote(before, after) ==
     /\ before.migDir = 1
     /\ before.migDst \in HostPages
     /\ after = [before EXCEPT
            !.cpPage = before.migDst,
            !.freeMask = Mask(Bits(before.freeMask) \cup {before.cpPage}),
-           !.junkMask = IF before.cpValid = 2
-                        THEN Mask(Bits(before.junkMask) \ {before.migDst})
-                        ELSE before.junkMask,
+           !.junkMask = Mask(Bits(before.junkMask) \ {before.migDst}),
            !.migDir = 0,
            !.migDst = NonePage]
 
@@ -177,16 +181,16 @@ BeginPromote(before, after, dst) ==
            !.migDir = 2,
            !.migDst = dst]
 
-\* Promotion copies checkpoint payload `[0, cpValid)` into `dst` without pre-zeroing.
+\* Complete-page promotion (`GraphExecutor::migrate_kv_pages`) copies full
+\* `plane.unit_bytes` from `cpPage` onto `migDst` without pre-zeroing,
+\* overwriting all destination bytes and clearing `migDst` from `junkMask`.
 CommitPromote(before, after) ==
     /\ before.migDir = 2
     /\ before.migDst \in DevicePages
     /\ after = [before EXCEPT
            !.cpPage = before.migDst,
            !.freeMask = Mask(Bits(before.freeMask) \cup {before.cpPage}),
-           !.junkMask = IF before.cpValid = 2
-                        THEN Mask(Bits(before.junkMask) \ {before.migDst})
-                        ELSE before.junkMask,
+           !.junkMask = Mask(Bits(before.junkMask) \ {before.migDst}),
            !.migDir = 0,
            !.migDst = NonePage]
 
@@ -217,13 +221,12 @@ Next == Step(state, state')
 
 WellTyped(st) ==
     /\ st.cpPage \in Pages
-    /\ st.cpValid \in ValidCounts
     /\ st.aliasedMask \in 0..7
     /\ st.freeMask \in 0..7
     /\ st.junkMask \in 0..7
     /\ st.reqPage \in 0..NonePage
     /\ st.reqValid \in 0..2
-    /\ st.lastReadOk \in 0..1
+    /\ st.reqReadExtent \in 0..2
     /\ st.restorePage \in 0..NonePage
     /\ st.migDir \in 0..2
     /\ st.migDst \in 0..NonePage
@@ -257,14 +260,27 @@ PagePartitionAt(st) ==
        /\ res \cap mig = {}
        /\ (cp \cup aliased \cup free \cup req \cup res \cup mig) = Pages
 
-\* Read-side masking safety: every active reader and checkpoint stays strictly within
-\* positive valid bounds (`1..2`) and every read clamps to `[0, reqValid)` even when
-\* the underlying physical page holds arbitrary junk (`reqPage \in Bits(junkMask)`).
+\* A read exposes unwritten junk tail bytes iff the active request page carries
+\* residual junk (`p \in Bits(st.junkMask)`) and `reqReadExtent` exceeds `reqValid`.
+JunkTailExposedAt(st) ==
+    \E p \in Bits(st.junkMask) :
+        st.reqPage = p /\ st.reqReadExtent > st.reqValid
+
+\* Read-side masking safety (stated purely over state variables, independently of
+\* transitions):
+\* - Published complete-page checkpoints (`cpPage`) and full-page active requests
+\*   (`reqValid = 2`) overwrite all page slots and carry no residual junk bit.
+\* - Active request bounds and observed read extent are well-formed (`0` when idle,
+\*   `<= reqValid` when active).
+\* - No observed read on a junk-bearing page exposes unwritten tail bytes past
+\*   `reqValid` (`~JunkTailExposedAt`).
 ReaderMaskingSafeAt(st) ==
-    /\ st.lastReadOk = 1
-    /\ st.cpValid \in ValidCounts
+    /\ st.cpPage \notin Bits(st.junkMask)
     /\ (st.reqPage \in Pages <=> st.reqValid \in ValidCounts)
-    /\ (st.reqPage = NonePage => st.reqValid = 0)
+    /\ (st.reqPage = NonePage => (st.reqValid = 0 /\ st.reqReadExtent = 0))
+    /\ (st.reqPage \in Pages /\ st.reqValid = 2 => st.reqPage \notin Bits(st.junkMask))
+    /\ (st.reqPage \in Pages => st.reqReadExtent <= st.reqValid)
+    /\ ~JunkTailExposedAt(st)
 
 MigrationAndRestoreConsistencyAt(st) ==
     /\ (st.migDir = 0 <=> st.migDst = NonePage)
@@ -282,21 +298,20 @@ PagePartition == PagePartitionAt(state)
 ReaderMaskingSafe == ReaderMaskingSafeAt(state)
 MigrationAndRestoreConsistency == MigrationAndRestoreConsistencyAt(state)
 
-Projection(st) == <<st.cpPage, st.cpValid, st.aliasedMask, st.freeMask, st.junkMask,
-                    st.reqPage, st.reqValid, st.lastReadOk,
+Projection(st) == <<st.cpPage, st.aliasedMask, st.freeMask, st.junkMask,
+                    st.reqPage, st.reqValid, st.reqReadExtent,
                     st.restorePage, st.migDir, st.migDst>>
 Decode(v) == [
     cpPage |-> v[1],
-    cpValid |-> v[2],
-    aliasedMask |-> v[3],
-    freeMask |-> v[4],
-    junkMask |-> v[5],
-    reqPage |-> v[6],
-    reqValid |-> v[7],
-    lastReadOk |-> v[8],
-    restorePage |-> v[9],
-    migDir |-> v[10],
-    migDst |-> v[11]
+    aliasedMask |-> v[2],
+    freeMask |-> v[3],
+    junkMask |-> v[4],
+    reqPage |-> v[5],
+    reqValid |-> v[6],
+    reqReadExtent |-> v[7],
+    restorePage |-> v[8],
+    migDir |-> v[9],
+    migDst |-> v[10]
 ]
 ObservedState(v) == Decode(v)
 
