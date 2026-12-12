@@ -3224,3 +3224,163 @@ fn concurrent_packed_fetches_coalesce_opens_and_read_packed_windows() {
 
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
+    use std::sync::{Arc, Mutex};
+
+    struct BackpressuredActiveCopier {
+        inner: SharedCopier,
+        layout: Layout,
+        blocked: bool,
+        in_flight: Vec<copier::Job>,
+        active_elapsed: Duration,
+    }
+
+    impl PageCopier for BackpressuredActiveCopier {
+        fn layout(&self) -> &Layout {
+            &self.layout
+        }
+        fn submit(&mut self, job: copier::Job) -> crate::Result<()> {
+            if self.in_flight.len() >= copier::QUEUE_DEPTH {
+                return Err(crate::Error::from("copier queue full"));
+            }
+            self.in_flight.push(job);
+            Ok(())
+        }
+        fn poll(&mut self, out: &mut Vec<copier::Reply>) {
+            if self.blocked {
+                return;
+            }
+            let mut inner = self.inner.lock().unwrap();
+            for job in self.in_flight.drain(..) {
+                inner.submit(job).unwrap();
+            }
+            let mut replies = Vec::new();
+            inner.poll(&mut replies);
+            for mut reply in replies {
+                reply.active_elapsed = Some(self.active_elapsed);
+                out.push(reply);
+            }
+        }
+        fn in_flight(&self) -> usize {
+            self.in_flight.len()
+        }
+        fn close(&mut self) -> crate::Result<()> {
+            self.inner.lock().unwrap().close()
+        }
+    }
+
+    let Some(directory) = test_directory("disk-store", "coalesce-copier-backpressure") else {
+        return;
+    };
+    const PAGES: usize = 3 * WINDOW_PAGES; // 3 windows per record -> 8 * 3 = 24 > QUEUE_DEPTH (16)
+    let geom = geometry();
+    let layout = Layout::new(&geom).unwrap();
+    let mut records = Vec::new();
+    let mut scanned_records = Vec::new();
+    for idx in 0..RECORDS_IN_FLIGHT {
+        let mut h = PrefixHistory::new(IDENTITY);
+        let tokens: Vec<u32> = (0..(PAGES as u64 * PAGE_TOKENS) as u32)
+            .map(|t| t + (idx as u32 + 1) * 1_000_000)
+            .collect();
+        h.append(&tokens, &[]).unwrap();
+        let mut hdr = header(&geom, &h, PAGES as u64 * PAGE_TOKENS, None);
+        write_record(&directory, &mut hdr, (idx as u8) + 1);
+        scanned_records.push(scanned(&directory, hdr.clone(), 0, true));
+        records.push((h, hdr));
+    }
+
+    let intake = crate::offload::intake_slots(&layout, RECORDS_IN_FLIGHT)
+        .max(RECORDS_IN_FLIGHT * (2 * WINDOW_PAGES + layout.row_slots()));
+    let pool = SlabPool::new(layout.page_record_bytes, intake, intake).unwrap();
+    let (inner, _) = SimulatedGpu::shared_mapped(&geom).unwrap();
+    let copier = Arc::new(Mutex::new(BackpressuredActiveCopier {
+        inner,
+        layout: layout.clone(),
+        blocked: true,
+        in_flight: Vec::new(),
+        active_elapsed: Duration::from_micros(200),
+    }));
+    let mut store = DiskStore::new(
+        record::DirectoryLock::acquire(&directory).unwrap(),
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geom,
+        scanned_records,
+        Box::new(Staged::new(
+            Some(pool),
+            copier.clone(),
+            DiskThread::start("burst-backpressure").unwrap(),
+        )),
+    )
+    .unwrap();
+
+    for (idx, (h, hdr)) in records.iter().enumerate() {
+        let hit = store.lookup(h, 0, u64::MAX).unwrap();
+        let base = (idx as u32 + 1) * 1000;
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: hdr.key,
+                    pages: pages(base..base + PAGES as u32),
+                    slot: StateSlotId(idx as u32 + 1),
+                },
+            )
+            .unwrap();
+    }
+
+    // Pump until copier hits QUEUE_DEPTH and remaining records have read windows backpressured.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut events = Vec::new();
+    while copier.lock().unwrap().in_flight.len() < copier::QUEUE_DEPTH {
+        assert!(Instant::now() < deadline, "copier queue never saturated");
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Hold for 180 ms so both queued and backpressured records accumulate excluded wait.
+    let hold_end = Instant::now() + Duration::from_millis(180);
+    while Instant::now() < hold_end {
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    copier.lock().unwrap().blocked = false;
+
+    let fetched = poll_all_fetches(
+        &mut store,
+        RECORDS_IN_FLIGHT,
+        Instant::now() + Duration::from_secs(30),
+    );
+    assert_eq!(fetched.len(), RECORDS_IN_FLIGHT);
+    assert!(fetched
+        .iter()
+        .all(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. })));
+
+    let stats = store.stats();
+    let sample_hit = store.lookup(&records[0].0, 0, u64::MAX).unwrap();
+    let wall_seconds = sample_hit.bytes as f64 / stats.inbound_rate.max(1.0);
+    assert!(
+        wall_seconds >= 0.140,
+        "expected wall-clock inbound_rate to reflect >=140 ms backpressure, got {wall_seconds:.4}s (inbound_rate={})",
+        stats.inbound_rate
+    );
+    assert!(
+        crate::worth_restore(sample_hit.estimated_seconds, 0.200),
+        "backpressured concurrent burst must keep active restore estimate affordable: estimated={:.4}s (active_rate={}, wall_rate={})",
+        sample_hit.estimated_seconds,
+        stats.active_inbound_rate,
+        stats.inbound_rate
+    );
+    assert!(
+        stats.active_inbound_rate > stats.inbound_rate * 3.0,
+        "active_inbound_rate ({}) should exclude copier-queue backpressure relative to wall inbound_rate ({})",
+        stats.active_inbound_rate,
+        stats.inbound_rate
+    );
+
+    store.close().unwrap();
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}

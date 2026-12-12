@@ -558,8 +558,8 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             .into_iter()
             .find(|c| c.plan.source == plan.part.source && c.plan.key == plan.endpoint())?;
         let bytes = plan.pages() as u64 * self.page_record_bytes + self.row_record_bytes;
-        let estimated_seconds = self.rates.part_seconds(plan.part.level, bytes);
-        if self.rates.is_degraded(plan.part.level)
+        let estimated_seconds = self.active_rates.part_seconds(plan.part.level, bytes);
+        if self.active_rates.is_degraded(plan.part.level)
             && let Some(local_hit) = local.as_ref()
             && local_hit.consumed_tokens == plan.endpoint().consumed_tokens
             && local_hit.estimated_seconds < estimated_seconds

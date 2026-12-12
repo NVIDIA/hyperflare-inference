@@ -2125,6 +2125,8 @@ struct FakeStore {
     pool_candidates: Vec<flare_selene::pool::PoolCandidate>,
     /// Optional set of checkpoint IDs allowed to retry after `StoreReason::Slabs`.
     retry_slabs_ready: Option<std::collections::HashSet<crate::cache::CheckpointId>>,
+    inbound_rate: f64,
+    active_inbound_rate: f64,
 }
 
 impl FakeStore {
@@ -2165,6 +2167,8 @@ impl FakeStore {
             evicted: Vec::new(),
             pool_candidates: Vec::new(),
             retry_slabs_ready: None,
+            inbound_rate: 0.0,
+            active_inbound_rate: 0.0,
         }
     }
 }
@@ -2327,6 +2331,8 @@ impl flare_selene::HostStore for FakeStore {
             progress: self.progress,
             inbound_in_flight: self.inbound_in_flight,
             outbound_in_flight: self.outbound_in_flight,
+            inbound_rate: self.inbound_rate,
+            active_inbound_rate: self.active_inbound_rate,
             ..Default::default()
         }
     }
@@ -15619,4 +15625,326 @@ fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags
     let undrained: Arc<dyn crate::execution::SleepController> = Arc::new(UndrainedMock(true));
     apply_sleep_undrained_shutdown(&mut shutdown, Some(&undrained));
     assert!(!shutdown.drained);
+}
+
+#[test]
+fn concurrent_burst_under_gate_contention_admits_restores_via_restore_wait_without_cost_rejection() {
+    use flare_selene::{
+        HostStore, InboundTicket, Layout, PageId, StateSlotId, StoreOutcome,
+        copier::{Direction, Job, PageCopier, Reply},
+        memory::MemoryStore,
+        slab::SlabPool,
+        testing::{Ids, checkpoint},
+    };
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct ContendedCopier {
+        layout: Layout,
+        pending: Vec<Job>,
+        hold_inbound: bool,
+        wall_elapsed: Duration,
+        active_elapsed: Duration,
+    }
+
+    impl PageCopier for ContendedCopier {
+        fn layout(&self) -> &Layout {
+            &self.layout
+        }
+        fn submit(&mut self, job: Job) -> flare_selene::Result<()> {
+            self.pending.push(job);
+            Ok(())
+        }
+        fn poll(&mut self, out: &mut Vec<Reply>) {
+            let mut remaining = Vec::new();
+            for job in self.pending.drain(..) {
+                if job.direction == Direction::In && self.hold_inbound {
+                    remaining.push(job);
+                    continue;
+                }
+                let bytes = job.pages.len() as u64 * self.layout.page_record_bytes
+                    + if job.row.is_some() {
+                        self.layout.row_record_bytes
+                    } else {
+                        0
+                    };
+                out.push(Reply {
+                    id: job.id,
+                    window: job.window,
+                    direction: job.direction,
+                    result: Ok(()),
+                    bytes,
+                    elapsed: self.wall_elapsed,
+                    active_elapsed: Some(self.active_elapsed),
+                });
+            }
+            self.pending = remaining;
+        }
+        fn in_flight(&self) -> usize {
+            self.pending.len()
+        }
+        fn close(&mut self) -> flare_selene::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct BoundedMemoryStore {
+        inner: MemoryStore,
+        max_inbound: usize,
+    }
+
+    impl HostStore for BoundedMemoryStore {
+        fn lookup(
+            &mut self,
+            history: &dyn flare_selene::History,
+            resident: u64,
+            before: u64,
+        ) -> Option<flare_selene::HostHit> {
+            self.inner.lookup(history, resident, before)
+        }
+        fn store(
+            &mut self,
+            checkpoint: &flare_selene::PublishedCheckpoint,
+        ) -> flare_selene::Result<StoreOutcome> {
+            self.inner.store(checkpoint)
+        }
+        fn can_fetch(&self, _hit: &flare_selene::HostHit) -> bool {
+            self.inner.inbound_in_flight() < self.max_inbound
+        }
+        fn inbound_in_flight(&self) -> usize {
+            self.inner.inbound_in_flight()
+        }
+        fn reused(&mut self, key: crate::cache::PrefixKey) {
+            self.inner.reused(key);
+        }
+        fn fetch(
+            &mut self,
+            hit: flare_selene::HostHit,
+            ticket: InboundTicket,
+        ) -> flare_selene::Result<()> {
+            if !self.can_fetch(&hit) {
+                return Err("inbound slot limit reached".into());
+            }
+            self.inner.fetch(hit, ticket)
+        }
+        fn poll(
+            &mut self,
+            events: &mut Vec<flare_selene::StoreEvent>,
+        ) -> flare_selene::Result<()> {
+            self.inner.poll(events)
+        }
+        fn stats(&self) -> flare_selene::StoreStats {
+            self.inner.stats()
+        }
+        fn close(&mut self) -> flare_selene::Result<()> {
+            self.inner.close()
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.request_slots = 12;
+    fixture.config.limits.max_active = 12;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 24;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 200 ms per 64-token chunk => 70-token prompt saves 400 ms prefill (worth_restore threshold = 200 ms).
+    set_measured_prefill_ns(&fixture, &mut worker, 200_000_000);
+
+    let geom = vec![flare_selene::testing::geometry(
+        64,
+        &[("kv", 64 << 10)],
+        64 << 10,
+    )];
+    let layout = Layout::new(&geom).unwrap();
+    let pool = SlabPool::new(layout.page_record_bytes, 128, 0).unwrap();
+    let copier = Arc::new(Mutex::new(ContendedCopier {
+        layout: layout.clone(),
+        pending: Vec::new(),
+        hold_inbound: false,
+        wall_elapsed: Duration::from_millis(500),
+        active_elapsed: Duration::from_micros(500),
+    }));
+    let mut mem = MemoryStore::new(fixture.config.identity, pool, copier.clone()).unwrap();
+
+    // Populate 12 distinct cached prompts in MemoryStore.
+    let mut ids = Ids::new();
+    let mut prompts = Vec::new();
+    let mut events = Vec::new();
+    for idx in 0..12u32 {
+        let mut tokens = vec![idx % 5; 70];
+        tokens[0] = idx % 5;
+        tokens[1] = (idx / 5) % 5;
+        tokens[2] = idx;
+        let mut hist = crate::cache::PrefixHistory::new(fixture.config.identity);
+        hist.append(&tokens, &[]).unwrap();
+        let cp = checkpoint(
+            &mut ids,
+            &hist,
+            70,
+            None,
+            vec![PageId(idx + 1)],
+            1,
+            StateSlotId(idx + 1),
+        );
+        assert_eq!(mem.store(&cp).unwrap(), StoreOutcome::Queued);
+        events.clear();
+        mem.poll(&mut events).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [flare_selene::StoreEvent::Stored { result: Ok(_), .. }]
+        ));
+        prompts.push((tokens, hist, cp.key));
+    }
+
+    // Train MemoryStore with one contended restore (500 ms wall vs 500 us active):
+    // wall-clock transfer (500 ms) exceeds 0.5 * 400 ms prefill, while active transfer (500 us) is fast.
+    let warmup_hit = mem.lookup(&prompts[0].1, 0, u64::MAX).unwrap();
+    mem.fetch(
+        warmup_hit,
+        InboundTicket {
+            key: prompts[0].2,
+            pages: vec![PageId(50)],
+            slot: StateSlotId(20),
+        },
+    )
+    .unwrap();
+    events.clear();
+    mem.poll(&mut events).unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [flare_selene::StoreEvent::Fetched { result: Ok(_), .. }]
+    ));
+    let trained = mem.stats();
+    let sample = mem.lookup(&prompts[0].1, 0, u64::MAX).unwrap();
+    assert!(
+        !flare_selene::worth_restore(sample.bytes as f64 / trained.inbound_rate.max(1.0), 0.400),
+        "expected depressed wall-clock inbound_rate to exceed worth_restore threshold"
+    );
+    assert!(
+        flare_selene::worth_restore(sample.estimated_seconds, 0.400),
+        "expected active_inbound_rate pricing to remain affordable under gate contention"
+    );
+
+    // Hold inbound replies so the 12-request burst saturates max_inbound=4 and queues 8 waiters.
+    copier.lock().unwrap().hold_inbound = true;
+    worker.attach_store(Some(Box::new(BoundedMemoryStore {
+        inner: mem,
+        max_inbound: 4,
+    })));
+
+    let mut guards = Vec::new();
+    let mut incoming_burst = Vec::new();
+    for (tokens, _, _) in &prompts {
+        let (inc, guard) = fixture.incoming(tokens.clone(), 4);
+        incoming_burst.push(inc);
+        guards.push(guard);
+    }
+    sender.send(WorkerMessage::Text(incoming_burst)).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 8);
+    assert!(
+        worker
+            .pending
+            .iter()
+            .all(|inc| matches!(inc.blocked, Some(AdmissionBlock::StoreInbound))),
+        "remaining 8 burst requests should defer via RestoreWait into StoreInbound"
+    );
+
+    // Drain all 3 waves of 4 restores.
+    for wave in 0..3 {
+        copier.lock().unwrap().hold_inbound = false;
+        assert!(worker.service_store().unwrap());
+        copier.lock().unwrap().hold_inbound = true;
+        if wave < 2 {
+            assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        }
+    }
+    assert!(worker.pending.is_empty());
+    // Cancel active handles so Incoming drops record their host_lookup_outcome metrics.
+    for slot in 0..worker.active.len() {
+        if let Some(entry) = worker.active[slot].take() {
+            worker.scheduler.cancel(entry.request).unwrap();
+        }
+    }
+    // Poll once more so metrics export the store's depressed wall-clock inbound_rate gauge.
+    let _ = worker.service_store().unwrap();
+
+    let rendered = fixture.metrics.render();
+    let metric_val = |name: &str| -> u64 {
+        rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(name).and_then(|v| v.trim().parse::<u64>().ok()))
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        metric_val("flare_host_cache_lookup_outcomes_total{reason=\"cost_rejected\"} "),
+        0,
+        "burst under CopyEngineGate contention must have zero cost_rejected refusals:\n{rendered}"
+    );
+    assert_eq!(
+        metric_val("flare_host_cache_lookup_outcomes_total{reason=\"admitted\"} "),
+        12,
+        "all 12 burst requests should admit restores via RestoreWait:\n{rendered}"
+    );
+    let wall_gauge = metric_val("flare_host_cache_inbound_bytes_per_second ");
+    assert!(
+        wall_gauge > 0 && (wall_gauge as f64) < trained.active_inbound_rate / 100.0,
+        "inbound_bytes_per_second gauge ({wall_gauge}) must continue reporting wall-clock contention"
+    );
+}
+
+#[test]
+fn gdsf_host_restore_hint_uses_active_inbound_rate_under_contention() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    // Wall-clock rate crashed to 1 MiB/s under CopyEngineGate contention while active DMA is 10 GiB/s.
+    store.inbound_rate = 1_000_000.0;
+    store.active_inbound_rate = 10_000_000_000.0;
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    let (incoming, _guard) = fixture.incoming(vec![0; 70], 4);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let mut seq = 0u64;
+    for _ in 0..8 {
+        let step = worker.plan().unwrap().0.expect("step must plan");
+        seq += 1;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let token = matches!(step.kind, GraphKind::Decode | GraphKind::Resume).then_some(7);
+        let frame = completion(&worker, &step, seq, token);
+        worker.complete(step.kind, frame).unwrap();
+        worker.service_store().unwrap();
+        if !fake_store(&mut worker).stored.is_empty() {
+            break;
+        }
+    }
+    let stored = fake_store(&mut worker)
+        .stored
+        .pop()
+        .expect("expected checkpoint to publish for copy-out");
+    // 100 MiB checkpoint: at 10 GB/s active -> ~12 ms hint (2 ms + 10 ms); at 1 MB/s wall -> ~100 s!
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Stored {
+            checkpoint: stored.id,
+            key: stored.key,
+            result: Ok(100_000_000),
+        });
+    worker.service_store().unwrap();
+
+    let hint_ns = worker
+        .scheduler
+        .cache()
+        .checkpoint(stored.id)
+        .unwrap()
+        .host_restore_ns()
+        .expect("stored checkpoint should carry host_restore_ns hint");
+    assert!(
+        hint_ns < 50_000_000,
+        "GDSF host_restore_ns hint ({hint_ns} ns) should use active_inbound_rate (~12 ms), not contended wall rate (~100 s)"
+    );
 }

@@ -2195,7 +2195,7 @@ impl Core {
             bytes,
             tier: Tier::Dram,
             pooled: false,
-            estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
+            estimated_seconds: bytes as f64 / self.active_inbound_rate.get().max(1.0),
             chain,
         })
     }
@@ -2867,6 +2867,7 @@ impl Core {
             memory_bytes: self.resident_bytes(),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
+            active_inbound_rate: self.active_inbound_rate.get(),
             ..self.stats
         }
     }
@@ -8243,24 +8244,61 @@ mod tests {
         events.clear();
         core.settle(&mut events);
         let wall_rate = core.stats().inbound_rate;
-        let active_rate = core.active_inbound_rate.get();
+        let active_rate = core.stats().active_inbound_rate;
         assert!(wall_rate != INITIAL_MEMORY_RATE);
         assert!(
             active_rate > wall_rate * 100.0,
             "active_inbound_rate ({active_rate}) should track active_elapsed independently of wall inbound_rate ({wall_rate})"
         );
-        // Online hit pricing still uses wall-clock inbound_rate (not active_inbound_rate).
+        // Online hit pricing uses active_inbound_rate so gate/queue wait does not cause false
+        // cost rejections against idle-GPU prefill estimates, while stats().inbound_rate keeps wall time.
         let priced_hit = core.lookup(&full, 0, u64::MAX).unwrap();
         let expected_wall_seconds = priced_hit.bytes as f64 / wall_rate.max(1.0);
-        let active_seconds = priced_hit.bytes as f64 / active_rate.max(1.0);
+        let expected_active_seconds = priced_hit.bytes as f64 / active_rate.max(1.0);
         assert!(
-            priced_hit.estimated_seconds >= expected_wall_seconds * 0.95
-                && priced_hit.estimated_seconds <= expected_wall_seconds * 1.01
-                && priced_hit.estimated_seconds > active_seconds * 100.0,
-            "MemoryStore::lookup must keep wall-clock inbound_rate pricing: estimated={}, expected_wall={}, active={}",
+            priced_hit.estimated_seconds >= expected_active_seconds * 0.95
+                && priced_hit.estimated_seconds <= expected_active_seconds * 1.05
+                && expected_wall_seconds > priced_hit.estimated_seconds * 100.0,
+            "MemoryStore::lookup must price with active_inbound_rate: estimated={}, expected_active={}, wall={}",
             priced_hit.estimated_seconds,
-            expected_wall_seconds,
-            active_seconds
+            expected_active_seconds,
+            expected_wall_seconds
+        );
+        assert!(crate::worth_restore(priced_hit.estimated_seconds, 0.020));
+        assert!(!crate::worth_restore(expected_wall_seconds, 0.020));
+
+        // Genuinely slow active transfers (zero excluded wait) still raise estimated_seconds
+        // and reject unprofitable restores.
+        for slot_idx in 9..12u32 {
+            let h = core.lookup(&full, 0, u64::MAX).unwrap();
+            let t = InboundTicket {
+                key: cp.key,
+                pages: vec![PageId(slot_idx * 2), PageId(slot_idx * 2 + 1)],
+                slot: StateSlotId(slot_idx),
+            };
+            core.fetch_chain(&h.chain, t).unwrap();
+            submitted.clear();
+            core.pump(&mut |job| {
+                submitted.push(job);
+                Ok(())
+            });
+            core.absorb(Reply {
+                id: submitted[0].id,
+                window: submitted[0].window,
+                direction: Direction::In,
+                result: Ok(()),
+                bytes: 2 * PAGE + ROW,
+                elapsed: Duration::from_millis(50),
+                active_elapsed: Some(Duration::from_millis(50)),
+            });
+            events.clear();
+            core.settle(&mut events);
+        }
+        let slow_hit = core.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(
+            !crate::worth_restore(slow_hit.estimated_seconds, 0.020),
+            "genuinely slow active transfer must still reject restore: estimated={}s",
+            slow_hit.estimated_seconds
         );
     }
 
