@@ -77,6 +77,7 @@ struct Pending {
     queued: bool,
     ready: Vec<bool>,
     completions: Vec<Option<FrameCompletion>>,
+    peer_output_digests: Vec<Vec<protocol::OutputDigest>>,
 }
 impl Pending {
     fn uploads(&self) -> Vec<Upload<'_>> {
@@ -300,11 +301,6 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         if !manifest.persistent_workers.is_empty() {
             return Err(invalid(
                 "persistent workers are only supported on single-rank cores",
-            ));
-        }
-        if manifest.has_peer_output_readbacks() {
-            return Err(invalid(
-                "multi-rank output_bindings require rank_zero_only = true",
             ));
         }
         manifest.validate()?;
@@ -615,6 +611,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }).collect(),
             ready: vec![false; self.peers.len()],
             completions: (0..=self.peers.len()).map(|_| None).collect(),
+            peer_output_digests: vec![Vec::new(); self.peers.len()],
         });
         let result = wire::prepare(self.local.manifest(), fence, graph, grammar, uploads, |tag, bytes| {
             for peer in &mut self.peers { peer.channel.send(tag, bytes)?; }
@@ -752,17 +749,28 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         let timing = wire::timing(&mut reader)?;
                         let proposal_confidence = wire::proposal_confidence(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
                         let speculative_survival = wire::speculative_survival(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
-                        if reader.0.len() != self.local.manifest().completion_bytes() {
+                        let completion_bytes = self.local.manifest().completion_bytes();
+                        if reader.0.len() < completion_bytes {
                             return Err(invalid("rank completion size differs from its ABI"));
                         }
+                        let records = super::transport::decode_records(
+                            reader.bytes(completion_bytes)?,
+                            fence,
+                            self.local.manifest().request_capacity(),
+                            self.local.manifest().completion_fields(),
+                        )?;
+                        let output_digests = wire::output_digests(&mut reader, self.local.manifest(), graph)?;
+                        reader.end()?;
                         let completion = FrameCompletion {
                             logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
                             outputs: Vec::new(),
                             fence, graph_index: graph, timing,
-                            records: super::transport::decode_records(reader.0, fence,
-                                self.local.manifest().request_capacity(), self.local.manifest().completion_fields())?,
+                            records,
                         };
                         protocol::record_peer_completion(&mut self.pending, index, completion)?;
+                        if let Some(frame) = self.pending.iter_mut().find(|frame| frame.fence == fence) {
+                            frame.peer_output_digests[index] = output_digests;
+                        }
                         self.watchdog_state.record_progress();
                     } else { return Err(invalid("unexpected rank message")); }
                 }
@@ -800,12 +808,17 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             return Ok(None);
         };
         let mut root = frame.completions[0].take().unwrap();
+        let descriptor = &self.local.manifest().graphs[root.graph_index];
+        let root_digests = protocol::root_output_digests(&root, descriptor)?;
+        let peer_digests = frame.peer_output_digests;
         for (index, completion) in frame.completions.into_iter().skip(1).enumerate() {
             let completion = completion.unwrap();
-            let agreement = if uses_speculative_agreement(&self.local.manifest().graphs[root.graph_index]) {
+            let agreement = if uses_speculative_agreement(descriptor) {
                 agree_speculative
             } else { agree };
             agreement(&root, &completion).map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+            protocol::agree_output_digests(&root_digests, &peer_digests[index])
+                .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
             root.timing.merge_rank(index + 1, completion.timing)?;
         }
         root.timing.queued = frame.queued;
@@ -1519,7 +1532,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
         if let Some(completed) = executor.poll()? {
             leases.release_through(completed.fence);
             started.pop_front();
-            channel.send(COMPLETE, &completion(&completed))?;
+            let mut packet = completion(&completed);
+            wire::append_output_digests(&mut packet, &completed.outputs);
+            channel.send(COMPLETE, &packet)?;
             watchdog_state.record_progress();
         }
         if ready_pending && !leases.should_drain_for_offload() {
@@ -1579,14 +1594,6 @@ pub unsafe fn serve_rank_with_sleep(
             drained: true,
             error: Some(invalid(
                 "persistent workers are only supported on single-rank cores",
-            )),
-        };
-    }
-    if manifest.has_peer_output_readbacks() {
-        return Shutdown {
-            drained: true,
-            error: Some(invalid(
-                "multi-rank output_bindings require rank_zero_only = true",
             )),
         };
     }
