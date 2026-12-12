@@ -1058,6 +1058,17 @@ mod tests {
     use super::*;
     use std::io::Write;
     #[test]
+    fn priority_requires_a_signed_integer_when_present() {
+        for value in ["null", "true", "[]", "{}", "0.0", "1.5", "\"10\"", "2147483648", "-2147483649"] {
+            let body = format!(r#"{{"prompt":"x","priority":{value}}}"#);
+            assert!(matches!(
+                decode_request(Protocol::Completions, body.as_bytes(), "identity", 1024, false),
+                Err(PreparationError::Http(StatusCode::BAD_REQUEST, message)) if message.contains("priority")
+            ), "{value}");
+        }
+    }
+
+    #[test]
     fn failure_logs_include_utc_time_request_stage_and_typed_code() {
         let error = Error::admission(AdmissionError::Capacity, "full\nretry");
         assert_eq!(

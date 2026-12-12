@@ -17,6 +17,8 @@ pub use diffusion::{
 };
 mod learning;
 mod policy;
+mod priority;
+pub use priority::PriorityConfig;
 mod refresh;
 mod service;
 mod sharing;
@@ -835,6 +837,8 @@ pub struct RequestScheduler {
     submitted: Fence,
     now_ns: u64,
     policy: PolicyConfig,
+    text_admissions: u64,
+    text_steps: u64,
     candidates: std::cell::RefCell<Vec<policy::Candidate>>,
     checkpoint_selections: std::cell::RefCell<Option<checkpoints::SelectionCache>>,
     stats: SchedulerStats,
@@ -943,6 +947,8 @@ impl RequestScheduler {
             submitted: Fence(0),
             now_ns: 0,
             policy: PolicyConfig::default(),
+            text_admissions: 0,
+            text_steps: 0,
             candidates: policy::scratch(),
             checkpoint_selections: Default::default(),
             stats: SchedulerStats::default(),
@@ -2739,6 +2745,7 @@ impl RequestScheduler {
             core_parameters,
         });
         self.admissions += 1;
+        self.text_admissions += 1;
         if let Some(inbound) = &inbound {
             let request = self.request(handle)?;
             let role = if self.is_request_anchor_endpoint(request, inbound.consumed_tokens) {
@@ -3662,8 +3669,21 @@ impl RequestScheduler {
             step.token_capacity,
             step.packed_token_capacity,
         );
+        let is_prompt_step = step.lanes.iter().any(|lane| {
+            self.request(lane.request)
+                .ok()
+                .is_some_and(priority::is_prompt_work)
+        });
+        let dispatch = if is_prompt_step {
+            self.text_steps + 1
+        } else {
+            self.text_steps
+        };
         for (handle, pages, next_consumed_ceiling) in needed {
             let request = self.request_mut(handle)?;
+            if is_prompt_step && priority::is_prompt_work(request) {
+                request.accounting.last_dispatch = dispatch;
+            }
             let allocated: Vec<_> = (0..pages)
                 .map(|_| request.reserved_pages.pop().unwrap())
                 .collect();
@@ -3679,6 +3699,7 @@ impl RequestScheduler {
             }
         }
         self.submitted = fence;
+        self.text_steps = dispatch;
         self.refresh.commit(origin, fence, step);
         self.costs.record_attempt(key);
         if let PlanOrigin::RefreshStart(target) = origin {

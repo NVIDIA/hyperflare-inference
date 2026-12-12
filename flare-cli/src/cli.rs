@@ -686,6 +686,7 @@ impl OrbitPush {
             api_key_file: None,
             scheduler_policy: "balanced".into(),
             scheduler_terminal_value: None,
+            priority: PriorityOptions::default(),
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
             bypass_performance_check: false,
@@ -707,6 +708,17 @@ pub enum ControllersCommand {
         /// The controller's public key, in hex.
         key: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, Args)]
+pub struct PriorityOptions {
+    /// First request priority in the bulk tier [default: 100].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i32).range(1..), help_heading = "Serving options")]
+    pub scheduler_bulk_threshold: Option<i32>,
+
+    /// Prefer the oldest waiter every N + 1 admissions and text steps [default: 8].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), help_heading = "Serving options")]
+    pub scheduler_max_interactive_burst: Option<u32>,
 }
 
 #[derive(Debug, Args)]
@@ -798,6 +810,9 @@ pub struct OrbitRun {
     #[arg(long, value_name = "VALUE", value_parser = scheduler_coefficient, help_heading = "Serving options")]
     pub scheduler_terminal_value: Option<f64>,
 
+    #[command(flatten)]
+    pub priority: PriorityOptions,
+
     /// Terminal waiting cost in value/ms², independent of output cadence [default: 1].
     #[arg(long, value_name = "PRICE", value_parser = scheduler_coefficient, help_heading = "Serving options")]
     pub scheduler_terminal_age_price: Option<f64>,
@@ -850,6 +865,12 @@ impl OrbitRun {
         if self.no_advertise {
             options.push("--no-advertise".into());
         }
+        if let Some(threshold) = self.priority.scheduler_bulk_threshold {
+            options.extend(["--scheduler-bulk-threshold".into(), threshold.to_string()]);
+        }
+        if let Some(burst) = self.priority.scheduler_max_interactive_burst {
+            options.extend(["--scheduler-max-interactive-burst".into(), burst.to_string()]);
+        }
         if let Some(policy) = &self.scheduler_policy {
             options.extend(["--scheduler-policy".into(), policy.clone()]);
         }
@@ -894,6 +915,7 @@ impl OrbitRun {
                 .clone()
                 .unwrap_or_else(|| "balanced".into()),
             scheduler_terminal_value: self.scheduler_terminal_value,
+            priority: self.priority,
             scheduler_terminal_age_price: self.scheduler_terminal_age_price,
             scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
             bypass_performance_check: false,
@@ -1053,6 +1075,9 @@ pub struct Run {
     /// Value per terminal retirement in prompt-token units [default: 256].
     #[arg(long, value_name = "VALUE", value_parser = scheduler_coefficient, help_heading = "Serving options")]
     pub scheduler_terminal_value: Option<f64>,
+
+    #[command(flatten)]
+    pub priority: PriorityOptions,
 
     /// Terminal waiting cost in value/ms², independent of output cadence [default: 1].
     #[arg(long, value_name = "PRICE", value_parser = scheduler_coefficient, help_heading = "Serving options")]
@@ -1928,6 +1953,24 @@ mod tests {
         assert_eq!(options.mtp_max_verification_token_budget, None);
         assert_eq!(options.adaptive_verification, None);
         assert_eq!(options.prefix_cache, PrefixCacheOffload::default());
+    }
+
+    #[test]
+    fn priority_options_apply_on_rank_zero_and_reject_invalid_intervals() {
+        let args = ["--scheduler-bulk-threshold", "42", "--scheduler-max-interactive-burst", "3"];
+        let cli = Cli::try_parse_from(["flare", "orbit", "run", "model"].into_iter().chain(args)).unwrap();
+        let Command::Orbit(orbit) = cli.command else { panic!() };
+        let OrbitCommand::Run(orbit) = orbit.command else { panic!() };
+        let mut command = vec!["flare".to_owned(), "run".into(), "model".into()];
+        command.extend(orbit.rank_zero_options());
+        let Command::Run(effective) = Cli::try_parse_from(command).unwrap().command else { panic!() };
+        assert_eq!(effective.priority.scheduler_bulk_threshold, Some(42));
+        assert_eq!(effective.priority.scheduler_max_interactive_burst, Some(3));
+        for option in [args[0], args[2]] {
+            for invalid in ["0", "-1", "1.5", "4294967296"] {
+                assert!(Cli::try_parse_from(["flare", "run", "model", option, invalid]).is_err());
+            }
+        }
     }
 
     #[test]

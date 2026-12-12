@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from math import exp, expm1, isfinite, log, log1p
 
 from .model import Action, Graph, Lane, Value, View, expected_output
-from .scheduler import candidates
+from .scheduler import PriorityConfig, candidates
 
 COALESCING_HORIZON_TOKENS = 64.0
 
@@ -20,6 +20,7 @@ class UtilityConfig:
     age_price: float = 0.0
     rate_history: str = "exponential"
     coalescing_horizon_tokens: float = COALESCING_HORIZON_TOKENS
+    priority: PriorityConfig | None = None
 
     def __post_init__(self):
         if any(not isfinite(v) or v < 0 for v in (
@@ -303,7 +304,15 @@ class UtilityScheduler:
     def choose(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0) -> Action:
         self.prepare(views, catalog, now_ms)
         clocks = {v.name: v.last_service_ms for v in views}
-        actions = candidates(views, catalog, self.value, lane_value=self.action_lane_value)
+        step = getattr(self, "_priority_steps", 0)
+        actions = candidates(
+            views,
+            catalog,
+            self.value,
+            lane_value=self.action_lane_value,
+            priority_config=self.config.priority,
+            step=step,
+        )
         return min(actions, key=lambda a: (
             -self.score(a), a.graph.duration_ms, min(clocks[lane.name] for lane in a.lanes),
             (a.graph.packed_token_capacity or a.graph.prefill_capacity)
@@ -311,6 +320,8 @@ class UtilityScheduler:
             a.graph.name, tuple(lane.name for lane in a.lanes)))
 
     def observe(self, duration_ms: float, committed: list[dict]):
+        if any(row.get("prefill", 0) > 0 for row in committed):
+            self._priority_steps = getattr(self, "_priority_steps", 0) + 1
         delivered = {row["request"]: row for row in committed}
         for name, prices in self.prices.items():
             row = delivered.get(name, {})

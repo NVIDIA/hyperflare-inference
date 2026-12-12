@@ -522,6 +522,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,
+            priority: opts.priority,
             message_boundaries,
             data,
             conditioned_inputs,

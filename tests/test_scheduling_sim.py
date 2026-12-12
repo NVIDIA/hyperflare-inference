@@ -350,3 +350,60 @@ def test_packed_prefill_packs_burst_and_respects_lane_and_token_budgets():
     tight_choice = choose([prefill(512, f"r{i}") for i in range(4)], tight, Value(64))
     assert len(tight_choice.lanes) == 2
     assert sum(lane.prefill for lane in tight_choice.lanes) == 1024
+
+
+def test_priority_zero_matches_ordinary_utility_simulation_exactly():
+    from scripts.scheduling_sim.scheduler import PriorityConfig
+    from scripts.scheduling_sim.utility import UtilityConfig, UtilityScheduler
+
+    cat = catalog(packed_prefill=True)
+    reqs = [
+        Request("r0", 1024, 8, arrival_ms=0.0),
+        Request("r1", 256, 8, arrival_ms=1.0),
+        Request("r2", 512, 8, arrival_ms=2.0),
+        Request("r3", 128, 8, arrival_ms=3.0),
+    ]
+    base_cfg = UtilityConfig(token_fairness=16.0, delivery_fairness=4.0, adaptation_ms=100.0, age_price=0.1)
+    prio_cfg = UtilityConfig(
+        token_fairness=16.0,
+        delivery_fairness=4.0,
+        adaptation_ms=100.0,
+        age_price=0.1,
+        priority=PriorityConfig(bulk_threshold=1, max_interactive_burst=1),
+    )
+    a = run(reqs, cat, Value(64), horizon_ms=5000, scheduler=UtilityScheduler(Value(64), base_cfg))
+    b = run(reqs, cat, Value(64), horizon_ms=5000, scheduler=UtilityScheduler(Value(64), prio_cfg))
+    assert a.summary == b.summary
+    assert a.requests == b.requests
+
+
+def test_priority_and_aging_isolate_interactive_ttft_preserve_decode_and_pack_peers():
+    from scripts.scheduling_sim.scheduler import PriorityConfig
+    from scripts.scheduling_sim.utility import UtilityConfig, UtilityScheduler
+
+    cat = catalog(packed_prefill=True)
+    # Bulk prompts (512 tokens) earn immediate completion bonuses and outscore multi-chunk
+    # interactive prompts (1024 tokens) under ordinary utility; priority isolates chat TTFT.
+    reqs = [
+        Request("dec0", 0, 24, arrival_ms=0.0, priority=0),
+        *[Request(f"bulk{i}", 512, 2, arrival_ms=0.0, priority=100) for i in range(8)],
+        Request("chat0", 1024, 4, arrival_ms=1.0, priority=0),
+        Request("chat1", 1024, 4, arrival_ms=2.0, priority=0),
+    ]
+    base_cfg = UtilityConfig(token_fairness=16.0, delivery_fairness=4.0, adaptation_ms=100.0, age_price=0.1)
+    prio_cfg = UtilityConfig(
+        token_fairness=16.0,
+        delivery_fairness=4.0,
+        adaptation_ms=100.0,
+        age_price=0.1,
+        priority=PriorityConfig(bulk_threshold=100, max_interactive_burst=4),
+    )
+    base = run(reqs, cat, Value(64), horizon_ms=10_000, scheduler=UtilityScheduler(Value(64), base_cfg))
+    prio = run(reqs, cat, Value(64), horizon_ms=10_000, scheduler=UtilityScheduler(Value(64), prio_cfg))
+    assert prio.summary["unfinished"] == 0
+    by_name_base = {r["name"]: r for r in base.requests}
+    by_name_prio = {r["name"]: r for r in prio.requests}
+    assert by_name_prio["chat0"]["ttft_ms"] < by_name_base["chat0"]["ttft_ms"]
+    assert by_name_prio["chat1"]["ttft_ms"] < by_name_base["chat1"]["ttft_ms"]
+    assert any(e["graph"].startswith("packed-prefill-") for e in prio.trace)
+    assert by_name_prio["dec0"]["max_output_gap_ms"] <= by_name_base["dec0"]["max_output_gap_ms"] * 1.5 + 25.0

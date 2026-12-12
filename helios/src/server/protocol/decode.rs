@@ -545,6 +545,10 @@ fn responses_text_format(body: &Value) -> Result<Option<(Option<Constraint>, Val
 
 fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)> {
     let mut options = Options::default();
+    if let Some(value) = body.get("priority") {
+        options.priority = value.as_i64().and_then(|n| i32::try_from(n).ok())
+            .ok_or("priority must be a signed 32-bit integer")?;
+    }
     options.sampling = serde_json::from_value(body.clone())
         .map_err(|e| format!("invalid sampling options: {e}"))?;
     if let Some(budget) = body.get("thinking_token_budget").filter(|v| !v.is_null()) {
@@ -1726,6 +1730,32 @@ mod native_prompt_tests {
             let plain = decode(protocol, plain, false).unwrap();
             assert!(decoded.request.checkpoint_hints.is_empty());
             assert_eq!(decoded.request, plain.request);
+        }
+    }
+
+    #[test]
+    fn priority_reaches_every_generation_protocol_without_changing_the_prompt() {
+        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV4);
+        for (protocol, mut body) in [
+            (Protocol::Chat, json!({"messages":[{"role":"user","content":"hello"}]})),
+            (Protocol::Messages, json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":4})),
+            (Protocol::Responses, json!({"input":"hello"})),
+            (Protocol::Completions, json!({"prompt":"hello"})),
+        ] {
+            let prepare = |body| {
+                let decoded = decode(protocol, body, false).unwrap();
+                crate::server::request::prepare_inference(
+                    &frontend, None, &compiler, &config, &decoded.request, 0, false,
+                ).unwrap().prompt
+            };
+            let baseline = prepare(body.clone());
+            assert_eq!(baseline.priority, 0);
+            for priority in [i32::MIN, 0, 100, i32::MAX] {
+                body["priority"] = priority.into();
+                let prompt = prepare(body.clone());
+                assert_eq!(prompt.priority, priority);
+                assert_eq!(prompt.tokens, baseline.tokens);
+            }
         }
     }
 

@@ -13,12 +13,18 @@ impl RequestScheduler {
         self.proposal_forecast_tokens(request, width, true)
     }
 
+    #[cfg(test)]
     pub(super) fn acceptance_probe(&self, ordinary: Candidate,
         values: &[LaneValue; REQUEST_LANES], age_price: f64) -> Option<Candidate> {
+        self.acceptance_probe_with_turn(ordinary, values, age_price, self.priority_turn())
+    }
+
+    pub(super) fn acceptance_probe_with_turn(&self, ordinary: Candidate,
+        values: &[LaneValue; REQUEST_LANES], age_price: f64, turn: priority::Turn) -> Option<Candidate> {
         let mut candidates = Vec::new();
         let mut curves = CurveCache::new(true);
         self.packed_round_candidates_with_curves(&mut candidates, values, age_price, true, &mut curves);
-        self.mixed_candidates_with_curves(&mut candidates, values, age_price, true, &mut curves);
+        self.mixed_candidates_with_curves(&mut candidates, values, age_price, true, &mut curves, turn);
         let count = self.prune_padding(&mut candidates);
         // Round lengths depend only on the candidate, so each is estimated once.
         let widths = |candidate: Candidate, optimistic: bool| -> [usize; REQUEST_LANES] {

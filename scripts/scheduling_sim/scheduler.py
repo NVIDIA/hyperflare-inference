@@ -4,14 +4,50 @@
 """Maximum expected useful work per millisecond over prepared graph choices."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from .model import Action, Graph, Lane, Value, View, expected_output
+
+
+@dataclass(frozen=True)
+class PriorityConfig:
+    bulk_threshold: int = 100
+    max_interactive_burst: int = 8
+
+    def __post_init__(self):
+        if self.bulk_threshold <= 0 or self.max_interactive_burst <= 0:
+            raise ValueError("bulk threshold and maximum interactive burst must be positive")
+
+    def aged(self, step: int, since: int) -> bool:
+        burst = self.max_interactive_burst
+        return step % (burst + 1) == burst and step - since >= burst
+
+
+def priority_turn(
+    views: list[View],
+    step: int,
+    config: PriorityConfig | None,
+) -> tuple[str | None, frozenset[str] | None]:
+    if config is None or not any(v.priority != 0 for v in views):
+        return None, None
+    prefills = [v for v in views if v.remaining_prefill]
+    if not prefills:
+        return None, None
+    oldest = min(prefills, key=lambda v: (v.last_dispatch, v.admission_order, v.name))
+    if config.aged(step, oldest.last_dispatch):
+        leader = oldest
+    else:
+        leader = min(prefills, key=lambda v: (v.priority, v.admission_order, v.name))
+    peers = frozenset(v.name for v in prefills if v.priority == leader.priority)
+    return leader.name, peers
 
 
 def _select_packed_prefill_lanes(
     prefills: list[View],
     graph: Graph,
     reward: Callable[[Lane, Graph], float],
+    *,
+    required_name: str | None = None,
 ) -> tuple[Lane, ...] | None:
     """Two-order greedy cohort selection mirroring Helios select_packed_prefill_cohort."""
     if len(prefills) < 2:
@@ -26,23 +62,37 @@ def _select_packed_prefill_lanes(
         offers.append((view, lane, reward(lane, graph)))
     if len(offers) < 2:
         return None
-    min1_tokens = 0
-    min1_index = -1
-    min2_tokens = 0
-    for index, (_, lane, _) in enumerate(offers):
-        tokens = lane.prefill
-        if min1_index < 0 or tokens < min1_tokens:
-            min2_tokens = min1_tokens if min1_index >= 0 else 0
-            min1_tokens = tokens
-            min1_index = index
-        elif min2_tokens == 0 or tokens < min2_tokens:
-            min2_tokens = tokens
-    pairable = [
-        offer
-        for index, offer in enumerate(offers)
-        if offer[1].prefill + (min2_tokens if index == min1_index else min1_tokens)
-        <= graph.packed_token_capacity
-    ]
+    required_offer = None
+    if required_name is not None:
+        required_offer = next((o for o in offers if o[1].name == required_name), None)
+        if required_offer is None:
+            return None
+        req_tokens = required_offer[1].prefill
+        partners = [
+            o for o in offers
+            if o[1].name != required_name and o[1].prefill + req_tokens <= graph.packed_token_capacity
+        ]
+        if not partners:
+            return None
+        pairable = [required_offer, *partners]
+    else:
+        min1_tokens = 0
+        min1_index = -1
+        min2_tokens = 0
+        for index, (_, lane, _) in enumerate(offers):
+            tokens = lane.prefill
+            if min1_index < 0 or tokens < min1_tokens:
+                min2_tokens = min1_tokens if min1_index >= 0 else 0
+                min1_tokens = tokens
+                min1_index = index
+            elif min2_tokens == 0 or tokens < min2_tokens:
+                min2_tokens = tokens
+        pairable = [
+            offer
+            for index, offer in enumerate(offers)
+            if offer[1].prefill + (min2_tokens if index == min1_index else min1_tokens)
+            <= graph.packed_token_capacity
+        ]
     if len(pairable) < 2:
         return None
     best: tuple[float, int, int, tuple[str, ...], tuple[Lane, ...]] | None = None
@@ -60,9 +110,15 @@ def _select_packed_prefill_lanes(
         chosen: list[Lane] = []
         total_tokens = 0
         total_val = 0.0
+        if required_offer is not None:
+            chosen.append(required_offer[1])
+            total_tokens = required_offer[1].prefill
+            total_val = required_offer[2]
         for _, lane, val in ordered:
             if len(chosen) == graph.prefill_batch_capacity:
                 break
+            if required_name is not None and lane.name == required_name:
+                continue
             if total_tokens + lane.prefill > graph.packed_token_capacity:
                 continue
             chosen.append(lane)
@@ -78,16 +134,23 @@ def _select_packed_prefill_lanes(
 
 
 def candidates(views: list[View], catalog: tuple[Graph, ...], value: Value,
-               *, lane_value: Callable[[Lane, Graph], float] | None = None) -> list[Action]:
+               *, lane_value: Callable[[Lane, Graph], float] | None = None,
+               priority_config: PriorityConfig | None = None,
+               step: int = 0) -> list[Action]:
     if len({v.name for v in views}) != len(views):
         raise ValueError("request names must be unique")
     prefills = [v for v in views if v.remaining_prefill]
     decodes = [v for v in views if not v.remaining_prefill]
+    leader_name, peer_names = priority_turn(views, step, priority_config)
+    solo_prefills = [v for v in prefills if v.name == leader_name] if leader_name is not None else prefills
+    packed_prefills = [v for v in prefills if v.name in peer_names] if peer_names is not None else prefills
     actions = []
     reward = lane_value if lane_value is not None else lambda lane, graph: lane.useful_work(value)
     for graph in catalog:
         if graph.prefill_batch_capacity >= 2:
-            chosen = _select_packed_prefill_lanes(prefills, graph, reward)
+            chosen = _select_packed_prefill_lanes(
+                packed_prefills, graph, reward, required_name=leader_name
+            )
             if chosen:
                 actions.append(Action(graph, chosen))
             continue
@@ -101,7 +164,7 @@ def candidates(views: list[View], catalog: tuple[Graph, ...], value: Value,
             # weighted contributions. Empty physical rows earn no work.
             rows.sort(key=lambda row: (-reward(row[1], graph), row[0].last_service_ms, row[0].name))
             rows = [lane for _, lane in rows[:graph.decode_capacity]]
-        for view in [None, *prefills] if graph.prefill_capacity else [None]:
+        for view in [None, *solo_prefills] if graph.prefill_capacity else [None]:
             lanes = list(rows)
             if view is not None:
                 tokens = min(view.remaining_prefill, graph.prefill_capacity)

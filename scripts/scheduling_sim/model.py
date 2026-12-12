@@ -61,6 +61,9 @@ class View:
     acceptance: tuple[float, ...]
     weight: float = 1.0
     last_service_ms: float = 0.0
+    priority: int = 0
+    last_dispatch: int = 0
+    admission_order: int = 0
 
     def __post_init__(self):
         if self.remaining_prefill < 0 or self.output_budget < 1:
@@ -114,6 +117,7 @@ class Request:
     acceptance: tuple[float, ...] = (1.0,) * 7
     max_new_tokens: int = 4096
     weight: float = 1.0
+    priority: int = 0
 
     def __post_init__(self):
         if not self.name or self.prompt_tokens < 0 or self.output_tokens < 1:

@@ -18,13 +18,25 @@ class State:
     remaining_prefill: int
     generated: int = 0
     last_service_ms: float = 0.0
+    last_dispatch: int = 0
+    admission_order: int = 0
+    admitted: bool = False
     deliveries: list[tuple[float, int]] = field(default_factory=list)
     completion_ms: float | None = None
 
     def view(self) -> View:
         r = self.request
-        return View(r.name, self.remaining_prefill, r.max_new_tokens - self.generated,
-                    r.acceptance, r.weight, self.last_service_ms)
+        return View(
+            r.name,
+            self.remaining_prefill,
+            r.max_new_tokens - self.generated,
+            r.acceptance,
+            r.weight,
+            self.last_service_ms,
+            r.priority,
+            self.last_dispatch,
+            self.admission_order,
+        )
 
 
 @dataclass
@@ -45,11 +57,19 @@ def run(requests: list[Request], catalog: tuple[Graph, ...], value: Value,
     rngs = {r.name: Random(f"{seed}:{r.name}") for r in requests}
     now = busy = 0.0
     events = []
+    prompt_steps = 0
+    next_admission = 0
     while now < horizon_ms:
         unfinished = [s for s in states.values() if s.completion_ms is None]
         if not unfinished:
             break
         active = [s for s in unfinished if s.request.arrival_ms <= now]
+        for s in active:
+            if not s.admitted:
+                s.admitted = True
+                s.admission_order = next_admission
+                s.last_dispatch = prompt_steps
+                next_admission += 1
         if not active:
             arrival = min(s.request.arrival_ms for s in unfinished)
             now = min(arrival, horizon_ms)
@@ -78,6 +98,8 @@ def run(requests: list[Request], catalog: tuple[Graph, ...], value: Value,
             emitted = min(emitted, min(r.output_tokens, r.max_new_tokens) - state.generated)
             state.generated += emitted
             state.last_service_ms = end
+            if lane.prefill:
+                state.last_dispatch = prompt_steps + 1
             if emitted:
                 state.deliveries.append((end, emitted))
             if state.generated == min(r.output_tokens, r.max_new_tokens):
@@ -96,6 +118,8 @@ def run(requests: list[Request], catalog: tuple[Graph, ...], value: Value,
                        "selection_score": selection_score,
                        "selection_log_scale": scheduler.log_scale if scheduler is not None else 0.0,
                        "lanes": committed})
+        if any(row["prefill"] > 0 for row in committed):
+            prompt_steps += 1
         if scheduler is not None:
             scheduler.observe(action.graph.duration_ms, committed)
         busy += action.graph.duration_ms

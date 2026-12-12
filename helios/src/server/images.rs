@@ -3788,6 +3788,7 @@ mod tests {
 
         // Submit 2 text requests and 2 diffusion requests concurrently (4 > max_active = 2).
         let make_text_prompt = |seed: u64| Prompt {
+            priority: 0,
             tokens: vec![b'h' as u32, b'i' as u32, 128],
             message_boundaries: Vec::new(),
             data: PromptData::default(),

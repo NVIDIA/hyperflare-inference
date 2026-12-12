@@ -34,6 +34,7 @@ pub struct PolicyConfig {
     pub output_token_value: f64,
     pub token_fairness: f64,
     pub delivery_fairness: f64,
+    pub priority: PriorityConfig,
     pub decode_age_price: f64,
     pub terminal_value: f64,
     pub terminal_age_price: f64,
@@ -50,6 +51,7 @@ impl Default for PolicyConfig {
             output_token_value: 64.0,
             token_fairness: 16.0,
             delivery_fairness: 4.0,
+            priority: PriorityConfig::default(),
             decode_age_price: 0.1,
             terminal_value: 256.0,
             terminal_age_price: 1.0,
@@ -75,6 +77,7 @@ impl PolicyConfig {
         {
             return Err("checkpoint extra work fraction must be finite and within 0..=1".into());
         }
+        self.priority.validate()?;
         if !self.adaptive_verification_alpha.is_finite()
             || self.adaptive_verification_alpha <= 0.0
         {
@@ -104,6 +107,8 @@ impl PolicyConfig {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RequestAccounting {
+    pub priority: i32,
+    pub(super) last_dispatch: u64,
     pub arrival_ns: u64,
     pub last_progress_ns: u64,
     pub first_output_wait_ns: u64,
@@ -380,6 +385,7 @@ impl RequestScheduler {
 
     pub(super) fn accounting(&self) -> RequestAccounting {
         RequestAccounting {
+            last_dispatch: self.text_steps,
             arrival_ns: self.now_ns,
             last_progress_ns: self.now_ns,
             first_output_wait_ns: self.now_ns,
@@ -1600,6 +1606,7 @@ impl RequestScheduler {
                 age_price,
                 &mut prefill_plans,
                 Some((mask, kind)),
+                None,
             );
             let Some(choice) =
                 Self::select_packed_prefill_cohort(&offers[..n], batch, packed, Some(capacity))
@@ -1893,42 +1900,74 @@ impl RequestScheduler {
         packed: usize,
         promoted_limit: Option<usize>,
     ) -> Option<PackedCohort> {
+        Self::select_packed_prefill_cohort_required(offers, batch, packed, promoted_limit, 0)
+    }
+
+    pub(super) fn select_packed_prefill_cohort_required(
+        offers: &[(usize, usize, f64, bool)],
+        batch: usize,
+        packed: usize,
+        promoted_limit: Option<usize>,
+        required_mask: u64,
+    ) -> Option<PackedCohort> {
         let count = offers.len();
         if count < 2 || batch < 2 || promoted_limit == Some(0) {
             return None;
         }
-        // Compute each offer's smallest legal partner in O(N) so unpairable offers
-        // (`work + min_partner > packed`, including `work == packed`) cannot claim the
-        // first or seeded slot and poison both greedy passes when valid cohorts exist.
-        let mut min1 = (usize::MAX, usize::MAX);
-        let mut min2_work = usize::MAX;
-        let mut min_ready_work = usize::MAX;
-        for (i, &(_, work, _, promoted)) in offers.iter().enumerate() {
-            if work < min1.0 {
-                min2_work = min1.0;
-                min1 = (work, i);
-            } else if work < min2_work {
-                min2_work = work;
-            }
-            if !promoted && work < min_ready_work {
-                min_ready_work = work;
-            }
-        }
         let mut base = [0usize; REQUEST_LANES];
         let mut pairable = 0usize;
-        for (i, &(_, work, _, promoted)) in offers.iter().enumerate() {
-            let min_partner = if promoted && promoted_limit == Some(1) {
-                min_ready_work
-            } else if i == min1.1 {
-                min2_work
-            } else {
-                min1.0
-            };
-            if min_partner < usize::MAX && work.saturating_add(min_partner) <= packed {
-                base[pairable] = i;
-                pairable += 1;
+        let required_idx = if required_mask != 0 {
+            let idx = offers
+                .iter()
+                .position(|&(slot, _, _, _)| (1u64 << slot) == required_mask)?;
+            let req_work = offers[idx].1;
+            let mut has_partner = false;
+            for (i, &(_, work, _, _)) in offers.iter().enumerate() {
+                if i != idx && req_work.saturating_add(work) <= packed {
+                    base[pairable] = i;
+                    pairable += 1;
+                    has_partner = true;
+                }
             }
-        }
+            if !has_partner {
+                return None;
+            }
+            base[pairable] = idx;
+            pairable += 1;
+            Some(idx)
+        } else {
+            // Compute each offer's smallest legal partner in O(N) so unpairable offers
+            // (`work + min_partner > packed`, including `work == packed`) cannot claim the
+            // first or seeded slot and poison both greedy passes when valid cohorts exist.
+            let mut min1 = (usize::MAX, usize::MAX);
+            let mut min2_work = usize::MAX;
+            let mut min_ready_work = usize::MAX;
+            for (i, &(_, work, _, promoted)) in offers.iter().enumerate() {
+                if work < min1.0 {
+                    min2_work = min1.0;
+                    min1 = (work, i);
+                } else if work < min2_work {
+                    min2_work = work;
+                }
+                if !promoted && work < min_ready_work {
+                    min_ready_work = work;
+                }
+            }
+            for (i, &(_, work, _, promoted)) in offers.iter().enumerate() {
+                let min_partner = if promoted && promoted_limit == Some(1) {
+                    min_ready_work
+                } else if i == min1.1 {
+                    min2_work
+                } else {
+                    min1.0
+                };
+                if min_partner < usize::MAX && work.saturating_add(min_partner) <= packed {
+                    base[pairable] = i;
+                    pairable += 1;
+                }
+            }
+            None
+        };
         if pairable < 2 {
             return None;
         }
@@ -1953,10 +1992,20 @@ impl RequestScheduler {
             let mut total_work = 0usize;
             let mut total_value = 0.0f64;
 
-            // In continuation valuation, seed the best pairable promoted lane first so ready lanes
-            // cannot crowd out all promoted lanes and spuriously reject a valid cohort.
+            // Seed the required priority leader (or the best pairable promoted lane in
+            // continuation valuation) so higher-density peers cannot crowd it out.
             let mut seeded: Option<usize> = None;
-            if promoted_limit.is_some() {
+            if let Some(idx) = required_idx {
+                let (slot, work, val, promoted) = offers[idx];
+                mask |= 1u64 << slot;
+                if promoted {
+                    promoted_mask |= 1u64 << slot;
+                }
+                lengths[slot] = work;
+                total_work = work;
+                total_value = val;
+                seeded = Some(idx);
+            } else if promoted_limit.is_some() {
                 if let Some(&idx) = order[..pairable].iter().find(|&&i| offers[i].3) {
                     let (slot, work, val, _) = offers[idx];
                     mask |= 1u64 << slot;
@@ -2055,6 +2104,7 @@ impl RequestScheduler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn packed_prefill_offers(
         &self,
         kind: GraphKind,
@@ -2064,10 +2114,14 @@ impl RequestScheduler {
         age_price: f64,
         prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
         continuation: Option<(u64, GraphKind)>,
+        allowed_mask: Option<u64>,
     ) -> ([(usize, usize, f64, bool); REQUEST_LANES], usize) {
         let mut offers = [(0usize, 0usize, 0.0f64, false); REQUEST_LANES];
         let mut count = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
+            if allowed_mask.is_some_and(|allowed| allowed & (1u64 << slot) == 0) {
+                continue;
+            }
             let Some(request) = entry.request.as_ref() else {
                 continue;
             };
@@ -2159,6 +2213,7 @@ impl RequestScheduler {
         discovery: cost::PrefillDiscoveryAvailability,
         min_solo_ordinary_seed: Option<usize>,
         prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
+        turn: super::priority::Turn,
     ) {
         let cold_seed_mode = age_price > 0.0
             && discovery.has_measured_decode
@@ -2188,9 +2243,15 @@ impl RequestScheduler {
                 age_price,
                 prefill_plans,
                 None,
+                turn.packed_prefill_peers(),
             );
-            let Some(choice) =
-                Self::select_packed_prefill_cohort(&offers[..count], batch, packed, None)
+            let Some(choice) = Self::select_packed_prefill_cohort_required(
+                &offers[..count],
+                batch,
+                packed,
+                None,
+                turn.packed_prefill_leader(),
+            )
             else {
                 continue;
             };
@@ -2381,11 +2442,12 @@ impl RequestScheduler {
         output: &mut Vec<Candidate>,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
-    ) {
+    ) -> super::priority::Turn {
         output.clear();
+        let turn = self.priority_turn();
         // Request and forecast state stay fixed within a candidate pass; evaluate each lane curve at most once.
         let mut curves = CurveCache::new(false);
-        self.mixed_candidates_with_curves(output, values, age_price, false, &mut curves);
+        self.mixed_candidates_with_curves(output, values, age_price, false, &mut curves, turn);
         self.packed_round_candidates_with_curves(output, values, age_price, false, &mut curves);
         let mut discovery = self.costs.prefill_discovery_availability();
         let backoff_armed = age_price > 0.0
@@ -2395,7 +2457,7 @@ impl RequestScheduler {
             // cold-seed backoff is armed, so we inspect actual emitted service candidates
             // without changing candidate emission order on normal passes.
             for kind in [GraphKind::Resume, GraphKind::Decode] {
-                let mask = self.eligible_mask(kind);
+                let mask = turn.mask(self.eligible_mask(kind));
                 if mask == 0 {
                     continue;
                 }
@@ -2440,7 +2502,7 @@ impl RequestScheduler {
             if backoff_armed && matches!(kind, GraphKind::Resume | GraphKind::Decode) {
                 continue;
             }
-            let mask = self.eligible_mask(kind);
+            let mask = turn.mask(self.eligible_mask(kind));
             if mask == 0 {
                 continue;
             }
@@ -2488,6 +2550,7 @@ impl RequestScheduler {
             discovery,
             min_solo_ordinary_seed,
             &mut prefill_plans,
+            turn,
         );
         // Liveness fallback: never leave a backed-off cold seed suppressed if no
         // actual age-priced service candidate was emitted into `output`.
@@ -2505,7 +2568,7 @@ impl RequestScheduler {
                 if !discovery.cold_seed_backed_off(kind) || discovery.has_measured_prefill_peer(kind) {
                     continue;
                 }
-                let mask = self.eligible_mask(kind);
+                let mask = turn.mask(self.eligible_mask(kind));
                 if mask == 0 {
                     continue;
                 }
@@ -2532,9 +2595,12 @@ impl RequestScheduler {
                     discovery,
                     min_solo,
                     &mut prefill_plans,
+                    turn,
                 );
             }
         }
+        debug_assert!(output.iter().all(|c| turn.allows(c)));
+        turn
     }
 
     #[cfg(test)]
@@ -2546,7 +2612,8 @@ impl RequestScheduler {
         optimistic: bool,
     ) {
         let mut curves = CurveCache::new(optimistic);
-        self.mixed_candidates_with_curves(output, values, age_price, optimistic, &mut curves);
+        let turn = self.priority_turn();
+        self.mixed_candidates_with_curves(output, values, age_price, optimistic, &mut curves, turn);
     }
 
     pub(super) fn mixed_candidates_with_curves(
@@ -2556,6 +2623,7 @@ impl RequestScheduler {
         age_price: f64,
         optimistic: bool,
         curves: &mut CurveCache,
+        turn: super::priority::Turn,
     ) {
         let decode = if self.speculative_widths.is_empty() {
             GraphKind::Decode
@@ -2578,7 +2646,7 @@ impl RequestScheduler {
                     continue;
                 };
                 match self.request_kind(r) {
-                    Some(GraphKind::Prefill) if !r.deferred_prefill => {
+                    Some(GraphKind::Prefill) if !r.deferred_prefill && turn.allows_mixed_prefill(slot) => {
                         let work = self.prefill_work(r, prefill);
                         if work == 0 {
                             continue;
@@ -2752,7 +2820,7 @@ impl RequestScheduler {
         defer_empty_queue_check: bool,
     ) -> Option<ScheduledPlan> {
         let mut candidates = self.candidates.borrow_mut();
-        self.candidates(&mut candidates, values, age_price);
+        let turn = self.candidates(&mut candidates, values, age_price);
         let ordinary_count = self.prune_padding(&mut candidates);
         let compare = |a: &Candidate, b: &Candidate| self.compare_candidates(a, b);
         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
@@ -2764,6 +2832,7 @@ impl RequestScheduler {
                 log_scale,
                 PlanOrigin::Discovery,
                 defer_empty_queue_check,
+                turn,
             );
         }
         if self.refresh_ready() {
@@ -2842,20 +2911,25 @@ impl RequestScheduler {
                     log_scale,
                     PlanOrigin::RefreshStart(target),
                     defer_empty_queue_check,
+                    turn,
                 );
             }
         }
-        if self.refresh.acceptance_ready() && self.speculative_fixed_width.is_none() {
-            if let Some(candidate) = self.acceptance_probe(ordinary, values, age_price) {
-                return self.available_plan_inner(
-                    candidate,
-                    values,
-                    age_price,
-                    log_scale,
-                    PlanOrigin::AcceptanceStart(ordinary.duration_ns),
-                    defer_empty_queue_check,
-                );
-            }
+        if self.refresh.acceptance_ready()
+            && self.speculative_fixed_width.is_none()
+            && !turn.protects(&ordinary)
+            && let Some(candidate) = self.acceptance_probe_with_turn(ordinary, values, age_price, turn)
+            && turn.allows(&candidate)
+        {
+            return self.available_plan_inner(
+                candidate,
+                values,
+                age_price,
+                log_scale,
+                PlanOrigin::AcceptanceStart(ordinary.duration_ns),
+                defer_empty_queue_check,
+                turn,
+            );
         }
         self.available_plan_inner(
             ordinary,
@@ -2864,6 +2938,7 @@ impl RequestScheduler {
             log_scale,
             PlanOrigin::Ordinary,
             defer_empty_queue_check,
+            turn,
         )
     }
 
@@ -2900,9 +2975,18 @@ impl RequestScheduler {
         log_scale: f64,
         origin: PlanOrigin,
     ) -> Option<ScheduledPlan> {
-        self.available_plan_inner(candidate, values, age_price, log_scale, origin, false)
+        self.available_plan_inner(
+            candidate,
+            values,
+            age_price,
+            log_scale,
+            origin,
+            false,
+            self.priority_turn(),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn available_plan_inner(
         &self,
         mut candidate: Candidate,
@@ -2911,6 +2995,7 @@ impl RequestScheduler {
         log_scale: f64,
         mut origin: PlanOrigin,
         defer_empty_queue_check: bool,
+        turn: super::priority::Turn,
     ) -> Option<ScheduledPlan> {
         if ((candidate.kind.is_prefill() && candidate.batch == 1)
             || candidate.prefill_slot.is_some())
@@ -2986,7 +3071,7 @@ impl RequestScheduler {
             if matches!(origin, PlanOrigin::Ordinary | PlanOrigin::Discovery) {
                 if changed || !fits_packed {
                     if let Some(resized) =
-                        self.resize_packed_prefill(candidate, values, age_price)
+                        self.resize_packed_prefill(candidate, values, age_price, turn)
                     {
                         candidate = resized;
                         origin = if self.is_unmeasured_candidate(candidate) {
@@ -3019,14 +3104,19 @@ impl RequestScheduler {
         Some(plan)
     }
 
-    fn resize_packed_prefill(
+    pub(super) fn resize_packed_prefill(
         &self,
         candidate: Candidate,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
+        turn: super::priority::Turn,
     ) -> Option<Candidate> {
         let mut quoted_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        let allowed_peers = turn.packed_prefill_peers();
         for (slot, entry) in self.slots.iter().enumerate() {
+            if allowed_peers.is_some_and(|allowed| allowed & (1u64 << slot) == 0) {
+                continue;
+            }
             let Some(request) = entry.request.as_ref() else {
                 continue;
             };
@@ -3048,18 +3138,21 @@ impl RequestScheduler {
         }
         let discovery = self.costs.prefill_discovery_availability();
         let mut solo = Vec::new();
-        for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
-            for &capacity in self.prefill_catalog(kind) {
-                self.add_prefill_candidate(
-                    &mut solo,
-                    kind,
-                    capacity,
-                    candidate.mask,
-                    values,
-                    age_price,
-                    discovery,
-                    &mut quoted_plans,
-                );
+        let solo_mask = turn.mask(candidate.mask);
+        if solo_mask != 0 {
+            for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
+                for &capacity in self.prefill_catalog(kind) {
+                    self.add_prefill_candidate(
+                        &mut solo,
+                        kind,
+                        capacity,
+                        solo_mask,
+                        values,
+                        age_price,
+                        discovery,
+                        &mut quoted_plans,
+                    );
+                }
             }
         }
         let min_solo_seed = solo
@@ -3079,6 +3172,7 @@ impl RequestScheduler {
             discovery,
             min_solo_seed,
             &mut quoted_plans,
+            turn,
         );
         let retained = self.prune_padding(&mut rebuilt);
         if let Some(best) = rebuilt[..retained]
