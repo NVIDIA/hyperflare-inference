@@ -4655,6 +4655,8 @@ mod vision_window_tests;
 mod kv_migration_lifecycle_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod reclaimed_masking_lifecycle_tests;
 
 #[cfg(test)]
 mod speculative_lifecycle_tests;

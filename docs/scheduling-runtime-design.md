@@ -543,6 +543,33 @@ concurrent decoders or mutate VRAM for rejected requests:
   ownership, pin/quiescence gating, snapshot-alias disjointness, and rollback
   conservation across demotion, promotion, and abort paths.
 
+### Reclaimed snapshot-aliased KV pages (read-side masking contract)
+
+When a snapshot shares physical backing with KV page IDs (`snapshot_pages`) and
+`release_snapshot` drops the last reference on an aliased page, Helios returns
+the page directly to `free_pages` **without zeroing** and without any
+wire-protocol bump, dedicated zero stream, or dirty-page bitmap. Reclaimed
+pages may therefore retain arbitrary non-FP8 bit patterns (such as `0x7F`/`0xFF`
+FP8 E4M3FN NaN) in unwritten tail slots when subsequently reused for partial
+GPU allocations, `HostStore::fetch` prefix restores, or two-tier device↔host
+migrations.
+
+Correctness is enforced strictly on the KV read side:
+- Every attention, MLA, and indexer KV read kernel clamps token loads to
+  `[window_start, cache_seqlens)` (or `valid_count` / `bound` for sparse
+  indices and paged indexer gathers) and masks out-of-range V, scale, and
+  index operands to zero before MMA or reduction, so `0.0 * NaN` never enters
+  softmax or output accumulation (see `local-inference-lab/flashinfer#444` for
+  the SM120 `b12x` read-side masking, bounds, and split-KV merge fixes).
+- `verification/helios-lifecycle/ReclaimedPageMasking.tla` and
+  `helios/src/scheduler/reclaimed_masking_lifecycle_tests.rs` verify page
+  ownership partition and read-side bounds across snapshot release/re-alias,
+  partial/full GPU reuse, host restore, and two-tier migration with junk tails
+  retained in place; `two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place`
+  in `helios/src/execution/threaded/cuda_tests.rs` verifies the same invariant
+  on live 2-GPU CUDA graphs across `Local`, `Threaded`, `Parallel`, and
+  `HostStore` prefix-restore with `0xFF`/`0x7F` tails left untouched in VRAM.
+
 ## Policy preferences
 
 `PolicyConfig` (`helios/src/scheduler/policy.rs`), set before admission via

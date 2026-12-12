@@ -488,6 +488,20 @@ Automatic safety, overflow, and unwinding checks remain enabled. Vector geometri
 
 The invariants require exact physical page conservation and disjointness across checkpoint ownership, `free_pages`, reserved migration destinations, and unconfirmed-abort quarantined pages (`PagePartition`), checkpoint pin retention and tier direction during migration (`MigrationHoldsPinAndTier`), GPU quiescence before migration (`MigrationRequiresQuiescence`), and exclusion of snapshot-aliased pages (`AliasedPageNeverMigrated`). `scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model` explores reachable scheduler transitions, asserts transactional rejection of pinned/non-quiescent `remap_tail_pages` and snapshot-aliased destinations, and emits 10-integer observed edges checked against `KvMigration.tla`.
 
+## Reclaimed snapshot-aliased KV page read-side masking
+
+`ReclaimedPageMasking.tla` / `ReclaimedPageMasking.cfg` models bounded KV page reuse after releasing snapshot-aliased pages without zeroing (`Refs #116`). Across three physical pages (`{0, 1}` device VRAM, `{2}` host VMM; snapshots `0` and `1` aliasing pages `1` and `2`), releasing a snapshot returns its aliased page directly to `free_pages` with arbitrary non-FP8 row bytes (`junkMask`, e.g. `0x7F`/`0xFF` FP8 E4M3FN NaN) left in place. Subsequent partial or full GPU request allocations (`CommitReuse`), `HostStore::fetch` prefix restores (`BeginHostRestore` / `FinishHostRestore`), and two-tier device↔host migrations (`BeginDemote`/`CommitDemote`, `BeginPromote`/`CommitPromote`) reuse those pages without pre-zeroing.
+
+| Model operation | Rust implementation |
+|---|---|
+| `ReleaseSnapshot`, `ReserveSnapshot` | `RequestScheduler::release_snapshot`, `reserve_snapshot_id` in `helios/src/scheduler/cache_memory.rs` |
+| `CommitReuse`, `FinishRequest` | `RequestScheduler::admit`, `commit`, `complete`, `cancel` in `helios/src/scheduler.rs` |
+| `MaskedRead` | Read-side sequence-length / V-operand masking contract (`[0, valid_tokens)` clamp before MMA/reduction) |
+| `BeginHostRestore`, `FinishHostRestore`, `AbortHostRestore` | `HostStore::fetch` inbound page reservation and partial/full payload restore without pre-zeroing |
+| `BeginDemote`, `CommitDemote`, `AbortDemote`, `BeginPromote`, `CommitPromote`, `AbortPromote` | `RequestScheduler::begin_device_demotion`, `commit_device_demotion`, `begin_device_promotion`, `commit_device_promotion`, `abort_kv_migration` |
+
+The invariants require disjoint page ownership across checkpoints, active snapshot aliases, `free_pages`, active requests, host restores, and in-flight migrations (`PagePartition`), read-side clamping strictly within `[0, valid_tokens)` even when `junkMask` is set (`ReaderMaskingSafe`), and consistent migration tier directions (`MigrationAndRestoreConsistency`). `scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model` drives production `RequestScheduler` transitions through depth 12, verifies a byte-level FP8 E4M3FN masked reader produces bit-identical finite results against a zero-tail reference (plus a positive control confirming an unmasked `0.0 * 0xFF` read produces `NaN`), and emits 11-integer observed edges checked against `ReclaimedPageMasking.tla`. Model and Rust mutations in `check.py --mutations` verify detection of unmasked out-of-range reads (`ReaderMaskingSafe`), alias/free-page partition faults (`PagePartition`), tier mismatches (`MigrationAndRestoreConsistency`), and missing `release_snapshot`/`reserve_snapshot_id` free-page updates.
+
 ## Mutation coverage with cargo-mutants
 
 Install `cargo-mutants` `27.1.0`. Run from the repository root with `TMPDIR="$PWD"` so the copied crate sits beside `eos/`, `selene/`, and `selene-manager/` (preserving relative dev/target dependency paths that `cargo-mutants` does not rewrite):
