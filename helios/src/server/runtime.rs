@@ -7,7 +7,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
@@ -89,6 +89,15 @@ impl Prompt {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RequestTimings {
+    pub first_step_ns: Option<u64>,
+    pub first_token_ns: Option<u64>,
+    pub last_token_ns: Option<u64>,
+    pub offered_drafts: u64,
+    pub accepted_drafts: u64,
+}
+
 #[derive(Clone, Debug)]
 pub enum GenerationEvent {
     Token(u32),
@@ -118,12 +127,17 @@ const OUTCOME_COMPLETED: u8 = 3;
 const OUTCOME_CANCELLED: u8 = 4;
 const OUTCOME_FAILED: u8 = 5;
 
+struct DeliveryState {
+    outcome: AtomicU8,
+    timings: OnceLock<RequestTimings>,
+}
+
 /// Atomic outcome state shared between the model worker (`Incoming`) and the
 /// response consumer (`Generation`). Each request increments at most one of
 /// `completed`, `cancelled`, or `failed` without decrementing counters.
 #[derive(Clone)]
 struct RequestOutcome {
-    state: Arc<AtomicU8>,
+    state: Arc<DeliveryState>,
     metrics: Arc<super::metrics::Metrics>,
     /// When true, normal worker completion parks in `OUTCOME_GENERATED` until
     /// the response consumer confirms output processing succeeded, rejects
@@ -134,16 +148,19 @@ struct RequestOutcome {
 impl RequestOutcome {
     fn new(metrics: Arc<super::metrics::Metrics>, defer_completion: bool) -> Self {
         Self {
-            state: Arc::new(AtomicU8::new(OUTCOME_PENDING)),
+            state: Arc::new(DeliveryState {
+                outcome: AtomicU8::new(OUTCOME_PENDING),
+                timings: OnceLock::new(),
+            }),
             metrics,
             defer_completion,
         }
     }
 
     fn transition<'a>(&'a self, next: impl Fn(u8) -> Option<(u8, Option<&'a AtomicU64>)>) {
-        let mut current = self.state.load(Ordering::Acquire);
+        let mut current = self.state.outcome.load(Ordering::Acquire);
         while let Some((target, counter)) = next(current) {
-            match self.state.compare_exchange_weak(
+            match self.state.outcome.compare_exchange_weak(
                 current,
                 target,
                 Ordering::AcqRel,
@@ -284,6 +301,10 @@ impl Generation {
         self.first_token.is_some()
     }
 
+    pub(super) fn request_timings(&self) -> RequestTimings {
+        self.outcome.state.timings.get().copied().unwrap_or_default()
+    }
+
     pub(super) fn take_reused_prompt_tokens(&mut self) -> Option<u64> {
         let receiver = self.first_token.as_mut()?;
         match receiver.try_recv() {
@@ -332,6 +353,8 @@ struct Incoming {
     outcome: RequestOutcome,
     metrics: Arc<super::metrics::Metrics>,
     observation: Option<bool>,
+    // The worker owns these counters across requeues. Publish only the final snapshot.
+    timings: std::cell::Cell<RequestTimings>,
     /// Consult the host prefix store at admission; cleared after a failed restore.
     host_lookup: bool,
     /// Admitted once already, so the admission counter is not advanced again.
@@ -510,6 +533,36 @@ impl Drop for Incoming {
 }
 
 impl Incoming {
+    fn record_submission(&self, at_ns: u64) {
+        let mut timings = self.timings.get();
+        if timings.first_step_ns.is_none() {
+            timings.first_step_ns = Some(at_ns);
+            self.timings.set(timings);
+        }
+    }
+
+    fn clear_pre_token_submission(&self) {
+        let mut timings = self.timings.get();
+        if timings.first_token_ns.is_none() {
+            timings.first_step_ns = None;
+            self.timings.set(timings);
+        }
+    }
+
+    fn record_generated(&self, at_ns: u64) {
+        let mut timings = self.timings.get();
+        timings.first_token_ns.get_or_insert(at_ns);
+        timings.last_token_ns = Some(at_ns);
+        self.timings.set(timings);
+    }
+
+    fn record_drafts(&self, offered: u64, accepted: u64) {
+        let mut timings = self.timings.get();
+        timings.offered_drafts = timings.offered_drafts.saturating_add(offered);
+        timings.accepted_drafts = timings.accepted_drafts.saturating_add(accepted);
+        self.timings.set(timings);
+    }
+
     fn speculative_grammar_reasoning(&self) -> bool {
         self.prompt.grammar.is_some()
             && self.grammar_reasoning_mode.unwrap_or_else(|| {
@@ -590,6 +643,7 @@ impl Incoming {
     }
 
     fn finish_cancelled(&self, carried: Carried) {
+        let _ = self.outcome.state.timings.set(self.timings.get());
         self.outcome.record_cancelled();
         self.emit(GenerationEvent::Finished {
             prompt_tokens: carried.prompt_tokens.unwrap_or(self.prompt.tokens.len()),
@@ -634,6 +688,7 @@ impl Incoming {
                 // Record worker completion after reserving the channel slot so
                 // an event-budget overflow fails instead of marking completed,
                 // and before sending so the consumer observes the settled state.
+                let _ = self.outcome.state.timings.set(self.timings.get());
                 self.outcome.record_generated();
                 permit.send(event);
             }
@@ -2062,6 +2117,7 @@ impl ModelRuntime {
                 outcome: outcome.clone(),
                 metrics: self.metrics.clone(),
                 observation,
+                timings: Default::default(),
                 host_lookup: true,
                 readmitted: false,
                 blocked: None,
@@ -3755,8 +3811,13 @@ impl<'a> Worker<'a> {
                             (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));
                         verification_drafts += offered as u64;
                         if offered > 0 {
-                            accepted += (vector.accepted_drafts as usize).min(offered) as u64;
+                            let accepted_drafts =
+                                (vector.accepted_drafts as usize).min(offered) as u64;
+                            accepted += accepted_drafts;
                             draft_rounds += 1;
+                            if let Some(active) = self.active(lane.request) {
+                                active.incoming.record_drafts(offered as u64, accepted_drafts);
+                            }
                         }
                     }
                 }
@@ -3992,6 +4053,7 @@ impl<'a> Worker<'a> {
                                         continue;
                                     }
                                 };
+                                request.incoming.record_generated(completed_at_ns);
                                 if request.incoming.publications.get() != before {
                                     self.scheduler
                                         .advance_to(super::observation::monotonic_ns())?;
@@ -4239,6 +4301,8 @@ impl<'a> Worker<'a> {
                         continue;
                     }
                 };
+                // Only count a token after reasoning, grammar, logprob, and output checks accept it.
+                request.incoming.record_generated(completed_at_ns);
                 if request.incoming.publications.get() != before {
                     self.scheduler
                         .advance_to(super::observation::monotonic_ns())?;
@@ -4705,6 +4769,11 @@ impl<'a> Worker<'a> {
                                     .reasoning_budget_cuts
                                     .fetch_add(1, Ordering::Relaxed);
                                 self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
+                                if !injected.is_empty() {
+                                    request.incoming.record_generated(
+                                        super::observation::monotonic_ns(),
+                                    );
+                                }
                             }
                             if !abandon && request.incoming.cancelled.load(Ordering::Acquire) {
                                 continue;
@@ -5152,6 +5221,7 @@ impl<'a> Worker<'a> {
                 });
             }
         }
+        let submitted_ns = super::observation::monotonic_ns();
         if executor.submit_step(
             graph,
             &uploads,
@@ -5162,9 +5232,16 @@ impl<'a> Worker<'a> {
             return Err("executor refused a reserved scheduler submission".into());
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
+        if step.kind.is_text_forward() || step.kind == GraphKind::Vision {
+            for lane in &step.lanes {
+                if let Some(active) = self.active(lane.request) {
+                    active.incoming.record_submission(submitted_ns);
+                }
+            }
+        }
         self.metrics
             .scheduler_trace
-            .submitted(super::observation::monotonic_ns(), graph, step, feedback);
+            .submitted(submitted_ns, graph, step, feedback);
         Ok(true)
     }
 
@@ -5749,21 +5826,26 @@ impl<'a> Worker<'a> {
         Ok(progress)
     }
 
+    fn active(&self, handle: RequestHandle) -> Option<&Active<'_>> {
+        self.active
+            .get(handle.slot as usize)
+            .and_then(Option::as_ref)
+            .filter(|active| active.request == handle)
+    }
+
     /// Return a retired request to the front of the queue for another admission.
     fn requeue(&mut self, handle: RequestHandle, host_lookup: bool) {
-        let slot = handle.slot as usize;
-        if !self.active[slot]
-            .as_ref()
-            .is_some_and(|active| active.request == handle)
-        {
+        if self.active(handle).is_none() {
             return;
         }
+        let slot = handle.slot as usize;
         let active = self.clear_active_slot(slot).unwrap();
         let mut incoming = active.incoming;
         incoming.host_lookup = host_lookup;
         if !host_lookup {
             incoming.clear_pool_lookup();
         }
+        incoming.clear_pre_token_submission();
         incoming.readmitted = true;
         self.parked.push_front((
             incoming,
@@ -6778,6 +6860,7 @@ mod tests {
             outcome: outcome.clone(),
             metrics,
             observation: None,
+            timings: Default::default(),
             host_lookup: true,
             readmitted: false,
             prompt_score_end: 0,

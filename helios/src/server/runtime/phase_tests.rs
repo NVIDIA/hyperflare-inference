@@ -257,6 +257,7 @@ impl Fixture {
                 outcome: outcome.clone(),
                 metrics: self.metrics.clone(),
                 observation: Some(false),
+                timings: Default::default(),
                 host_lookup: true,
                 readmitted: false,
                 prompt_score_end: 0,
@@ -413,6 +414,205 @@ fn advance(worker: &mut Worker<'_>, kind: GraphKind, sequence: u64, token: Optio
     let step = planned(worker, kind, sequence);
     let frame = completion(worker, &step, sequence, token);
     worker.complete(kind, frame).unwrap();
+}
+
+struct TimingStubExecutor {
+    manifest: ExecutionManifest,
+    next_fence: u64,
+}
+
+impl TimingStubExecutor {
+    fn new(config: &ModelConfig) -> Self {
+        Self {
+            manifest: crate::model::testing::manifest(config),
+            next_fence: 1,
+        }
+    }
+}
+
+impl RuntimeExecutor for TimingStubExecutor {
+    fn manifest(&self) -> &ExecutionManifest {
+        &self.manifest
+    }
+
+    fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+        true
+    }
+
+    fn next_fence(&self) -> Result<Fence> {
+        Ok(Fence(self.next_fence))
+    }
+
+    fn submit_step(
+        &mut self,
+        _graph: usize,
+        _uploads: &[crate::execution::Upload<'_>],
+        _empty: bool,
+        _feedback: bool,
+    ) -> Result<Option<Fence>> {
+        let fence = Fence(self.next_fence);
+        self.next_fence += 1;
+        Ok(Some(fence))
+    }
+
+    fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        Ok(None)
+    }
+
+    fn park(&self) -> bool {
+        false
+    }
+
+    fn outstanding(&self) -> usize {
+        0
+    }
+
+    fn has_copy_gate(&self) -> bool {
+        false
+    }
+
+    fn set_offload_background_urgent(&self, _urgent: bool) {}
+
+    fn close(&mut self) -> Shutdown {
+        Shutdown { drained: true, error: None }
+    }
+}
+
+fn submit_and_complete(
+    worker: &mut Worker<'_>,
+    executor: &mut TimingStubExecutor,
+    expected: GraphKind,
+    token: Option<u32>,
+) -> crate::scheduler::ScheduledPlan {
+    let step = worker.plan().unwrap().0.expect("planned step");
+    assert_eq!(step.kind, expected);
+    let fence = executor.next_fence().unwrap().0;
+    assert!(worker.submit(executor, &step).unwrap());
+    let frame = completion(worker, &step, fence, token);
+    worker.complete(expected, frame).unwrap();
+    step
+}
+
+#[test]
+fn worker_complete_records_request_timing_snapshot() {
+    let mut fixture = Fixture::new();
+    fixture.config.speculative_widths = vec![1, 4];
+    fixture.config.speculative_fixed_width = Some(4);
+    let mut executor = TimingStubExecutor::new(&fixture.config);
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, generation) = fixture.incoming(vec![0; 13], 4);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker.inputs = Some(crate::model::Inputs::new(worker.config, executor.manifest()).unwrap());
+    worker.scheduler.enable_speculation(&[1, 4]).unwrap();
+    worker.scheduler.fixed_speculative_width(Some(4)).unwrap();
+    let _ = worker.admit().unwrap();
+
+    // Init is not a forward graph and must not stamp first_step_ns.
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
+    assert_eq!(
+        worker.active[0].as_ref().unwrap().incoming.timings.get().first_step_ns,
+        None
+    );
+
+    // Prefill stamps first_step_ns and commits the first token.
+    let before_prefill = super::super::observation::monotonic_ns();
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, Some(1));
+    let first_step_ns = worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .timings
+        .get()
+        .first_step_ns
+        .expect("prefill submission stamped");
+    assert!(first_step_ns >= before_prefill);
+
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Snapshot, None);
+    let step = worker.plan().unwrap().0.expect("speculative step");
+    assert_eq!(step.kind, GraphKind::Speculative);
+    let fence = executor.next_fence().unwrap().0;
+    assert!(worker.submit(&mut executor, &step).unwrap());
+    let mut frame = completion(&worker, &step, fence, None);
+    let record = &mut frame.records[step.lanes[0].request.slot as usize];
+    record.consumed_tokens = 16;
+    record.generated_tokens = 4;
+    record.token_id = 1;
+    record.vector = Some(crate::execution::TokenVector {
+        emitted_count: 3,
+        offered_drafts: 2,
+        accepted_drafts: 2,
+        verification_width: 4,
+        draft_cache_consumed: 15,
+        tokens: vec![1, 1, 1, -1, -1, -1, -1, -1],
+        ..Default::default()
+    });
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_eq!(generation.request_timings(), RequestTimings::default());
+    assert!(worker.publish().unwrap());
+    let timings = generation.request_timings();
+    assert_eq!(timings.first_step_ns, Some(first_step_ns));
+    assert!(timings.first_token_ns.is_some_and(|first| first >= first_step_ns));
+    assert!(timings.last_token_ns >= timings.first_token_ns);
+    assert_eq!(timings.offered_drafts, 2);
+    assert_eq!(timings.accepted_drafts, 2);
+}
+
+#[test]
+fn worker_submit_filters_graph_kinds_and_requeue_resets_pre_token_submission() {
+    let fixture = Fixture::new();
+    let mut executor = TimingStubExecutor::new(&fixture.config);
+    let (sender, receiver) = mpsc::channel();
+    // 80 prompt tokens span two 64-token prefill chunks so chunk 1 finishes before first token.
+    let (incoming, generation) = fixture.incoming(vec![0; 80], 4);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker.inputs = Some(crate::model::Inputs::new(worker.config, executor.manifest()).unwrap());
+    let _ = worker.admit().unwrap();
+
+    // Non-forward Init must not stamp first_step_ns.
+    let handle = worker.active[0].as_ref().unwrap().request;
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
+    assert_eq!(worker.active(handle).unwrap().incoming.timings.get().first_step_ns, None);
+
+    // Pre-token Prefill chunk stamps first_step_ns; requeue before first token clears it.
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, None);
+    let first_attempt_ns = worker
+        .active(handle)
+        .unwrap()
+        .incoming
+        .timings
+        .get()
+        .first_step_ns
+        .expect("prefill stamped");
+    assert_eq!(worker.active(handle).unwrap().incoming.timings.get().first_token_ns, None);
+    worker.scheduler.cancel(handle).unwrap();
+    worker.requeue(handle, true);
+    assert_eq!(worker.parked.front().unwrap().0.timings.get().first_step_ns, None);
+
+    // Re-admission submits Init (still None), then two Prefill chunks ending in the first token.
+    let _ = worker.admit().unwrap();
+    let readmitted = worker.active.iter().flatten().next().unwrap().request;
+    assert_ne!(readmitted, handle);
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
+    assert_eq!(worker.active(readmitted).unwrap().incoming.timings.get().first_step_ns, None);
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, None);
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, Some(1));
+    let stamped = worker.active(readmitted).unwrap().incoming.timings.get();
+    assert!(stamped.first_step_ns.is_some_and(|ns| ns >= first_attempt_ns));
+    assert!(stamped.first_token_ns.is_some_and(|ns| ns >= stamped.first_step_ns.unwrap()));
+
+    // Requeue after first token preserves first_step_ns and first_token_ns.
+    worker.scheduler.cancel(readmitted).unwrap();
+    worker.requeue(readmitted, false);
+    let parked_timings = worker.parked.front().unwrap().0.timings.get();
+    assert_eq!(parked_timings.first_step_ns, stamped.first_step_ns);
+    assert_eq!(parked_timings.first_token_ns, stamped.first_token_ns);
+
+    // Cancelled completion publishes RequestTimings so tool-limit stops can still report it.
+    let (parked_incoming, parked) = worker.parked.pop_front().unwrap();
+    parked_incoming.finish_cancelled(parked.carried);
+    assert_eq!(generation.request_timings(), parked_timings);
 }
 
 fn budget_cut(close: u32, after: u32) -> ReasoningCut {
@@ -11872,6 +12072,105 @@ fn plain_request_body(path: &str, stream: bool, max_tokens: u32) -> serde_json::
             "prompt": "a"
         }),
         _ => panic!("unexpected path: {path}"),
+    }
+}
+
+#[tokio::test]
+async fn http_final_responses_carry_request_timings_for_every_protocol() {
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/messages",
+        "/v1/responses",
+    ] {
+        for (stream, include_usage) in [(false, false), (true, true), (true, false)] {
+            let has_usage_option = matches!(path, "/v1/chat/completions" | "/v1/completions");
+            if stream && !include_usage && !has_usage_option {
+                continue;
+            }
+            let (sender, receiver) = mpsc::sync_channel(4);
+            let state = http_state_for(Fixture::new(), sender, None, &[]);
+            let mut body = plain_request_body(path, stream, 1);
+            if include_usage && has_usage_option {
+                body["stream_options"] = serde_json::json!({"include_usage": true});
+            }
+            let response_task = send_http_generate(&state, path, body).await;
+            let incoming = tokio::task::spawn_blocking(move || {
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .into_text()
+            })
+            .await
+            .unwrap();
+            incoming[0].record_submission(1_000_000);
+            incoming[0].record_generated(11_000_000);
+            incoming[0].record_drafts(2, 1);
+            incoming[0].notify_admission(Ok(()));
+            incoming[0].observe_token(1, 1);
+            incoming[0].emit_token(1);
+            let expected_prompt = incoming[0].prompt.tokens.len() as u64;
+            incoming[0].emit_finished(GenerationEvent::Finished {
+                prompt_tokens: incoming[0].prompt.tokens.len(),
+                generated_tokens: 1,
+                reused_prompt_tokens: 1,
+                reason: "stop",
+                stop_sequence: None,
+                termination: crate::output::Termination::Eos,
+            });
+            let response = response_task.await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+            let frames: Vec<serde_json::Value> = if stream {
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|data| *data != "[DONE]")
+                    .map(|data| serde_json::from_str(data).unwrap())
+                    .collect()
+            } else {
+                vec![serde_json::from_slice(&bytes).unwrap()]
+            };
+            let terminal = if stream {
+                match path {
+                    "/v1/messages" => frames.iter().find(|frame| frame["type"] == "message_delta").unwrap(),
+                    "/v1/responses" => frames.iter().find(|frame| frame["type"] == "response.completed").unwrap(),
+                    _ => frames.last().unwrap(),
+                }
+            } else {
+                &frames[0]
+            };
+            assert_eq!(frames.iter().filter(|f| f.get("timings").is_some()).count(), 1);
+            let timings = &terminal["timings"];
+            assert_eq!(timings["cache_n"], 1, "{path} stream={stream}");
+            assert_eq!(timings["prompt_ms"], 10.0, "{path} stream={stream}");
+            assert_eq!(timings["predicted_n"], 1, "{path} stream={stream}");
+            assert_eq!(timings["predicted_ms"], 0.0, "{path} stream={stream}");
+            assert_eq!(timings["predicted_per_token_ms"], 0.0);
+            assert_eq!(timings["predicted_per_second"], 0.0);
+            assert_eq!(timings["draft_n"], 2);
+            assert_eq!(timings["draft_n_accepted"], 1);
+            for key in ["prompt_per_token_ms", "prompt_per_second"] {
+                assert!(timings[key].as_f64().is_some_and(f64::is_finite));
+            }
+            let prompt_tokens = match (path, stream) {
+                ("/v1/messages", _) => terminal["usage"]["input_tokens"].as_u64().unwrap()
+                    + terminal["usage"]["cache_read_input_tokens"].as_u64().unwrap(),
+                ("/v1/responses", true) => terminal["response"]["usage"]["input_tokens"].as_u64().unwrap(),
+                ("/v1/responses", false) => terminal["usage"]["input_tokens"].as_u64().unwrap(),
+                (_, true) if !include_usage => {
+                    assert!(terminal.get("usage").is_none_or(serde_json::Value::is_null));
+                    assert!(terminal["choices"][0]["finish_reason"].is_string());
+                    expected_prompt
+                }
+                _ => terminal["usage"]["prompt_tokens"].as_u64().unwrap(),
+            };
+            assert_eq!(timings["prompt_n"].as_u64().unwrap() + 1, prompt_tokens);
+            if path == "/v1/responses" {
+                assert!(terminal["response"].get("timings").is_none());
+            }
+        }
     }
 }
 

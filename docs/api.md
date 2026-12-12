@@ -542,6 +542,25 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   string stops set `stop_sequence`). Chat/Completions SSE
   `stream_options: {"include_usage": true, "continuous_usage_stats": true}`
   emits cumulative usage on every chunk plus the final usage chunk.
+- **Request timings.** Successful single-prompt, single-choice text generations
+  with both forward submission and first-token runtime measurements unconditionally
+  include `timings` (a non-standard llama.cpp-compatible extension outside the
+  OpenAI/Anthropic schemas) on the final HTTP, SSE, or `/v1/responses` WebSocket
+  response (including `parallel_tool_calls: false` and
+  `disable_parallel_tool_use: true` tool-limit stops; zero-token completions,
+  multi-prompt or `n > 1` `/v1/completions` requests, cancelled/failed responses,
+  and runtime-unobserved responses omit `timings`). Chat and Completions streams
+  carry it on the usage chunk if requested, otherwise on the finish chunk.
+  Messages uses `message_delta`; Responses HTTP SSE and WebSocket use
+  `response.completed` / `response.incomplete` beside `response`. `cache_n` counts
+  reused prompt tokens and `prompt_n` counts the remaining uncached prompt tokens
+  (gateways must not subtract `cache_n` from `prompt_n` again). `prompt_ms` spans
+  the first forward graph submission (prefill/vision) to the first committed
+  token. `predicted_n` counts generated tokens; `predicted_ms` spans the first to
+  last committed token. The `_per_token_ms` and `_per_second` fields use uncached
+  prompt tokens and generated-token intervals (`predicted_n - 1`) respectively
+  and return zero for zero denominators. `draft_n` and `draft_n_accepted` appear
+  only when speculative drafts were offered.
 
 ## Raw completions
 
