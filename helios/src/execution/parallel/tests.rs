@@ -351,7 +351,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 10);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 11);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -374,9 +374,12 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
                     sender.send(DRAIN, &[]).unwrap();
                 });
                 let (tag, packet) = receiver.wait(false).unwrap();
-                let (fence, graph, grammar, owned) =
+                let (fence, graph, requires_empty_queue, blocks_following, owned) =
                     receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
-                assert_eq!((fence, graph, grammar), (Fence(7), 0, true));
+                assert_eq!(
+                    (fence, graph, requires_empty_queue, blocks_following),
+                    (Fence(7), 0, true, true)
+                );
                 assert_eq!(owned.len(), 1);
                 let mut offset = 8;
                 for upload in &owned {
@@ -411,11 +414,57 @@ fn small_prepare_preserves_one_packet_and_upload_extents() {
         sender.send(tag, data)
     }).unwrap();
     let (tag, packet) = receiver.wait(false).unwrap();
-    let (fence, graph, grammar, owned) = receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
-    assert_eq!((fence, graph, grammar), (Fence(3), 0, false));
+    let (fence, graph, requires_empty_queue, blocks_following, owned) =
+        receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
+    assert_eq!(
+        (fence, graph, requires_empty_queue, blocks_following),
+        (Fence(3), 0, false, false)
+    );
     assert_eq!(owned.len(), 1);
     assert_eq!(owned[0].offset, 8);
     assert_eq!(owned[0].bytes, bytes);
+}
+
+#[test]
+fn prepare_step_flags_roundtrip_all_combinations() {
+    let manifest = super::super::tests::manifest();
+    let (sender, receiver) = crate::execution::rank_stream::test_pair().unwrap();
+    let mut sender = Channel::new(sender).unwrap();
+    let mut receiver = Channel::new(receiver).unwrap();
+    let mut packet = Vec::new();
+    for (index, (req_empty, blocks_following)) in [
+        (false, false),
+        (false, true),
+        (true, false),
+        (true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fence = Fence(index as u64 + 1);
+        wire::prepare_into(
+            &mut packet,
+            &manifest,
+            fence,
+            0,
+            req_empty,
+            blocks_following,
+            &[],
+            |tag, data| {
+                assert_eq!(tag, PREPARE);
+                sender.send(tag, data)
+            },
+        )
+        .unwrap();
+        let (tag, bytes) = receiver.wait(false).unwrap();
+        let (got_fence, got_graph, got_req_empty, got_blocks, owned) =
+            receive_prepare(&mut receiver, &manifest, tag, bytes).unwrap();
+        assert_eq!(
+            (got_fence, got_graph, got_req_empty, got_blocks),
+            (fence, 0, req_empty, blocks_following)
+        );
+        assert!(owned.is_empty());
+    }
 }
 
 #[test]
@@ -433,7 +482,9 @@ fn prepare_continuations_reject_identity_changes_wrong_tags_and_frame_overflow()
         (PREPARE, packet(8, 0, 0, 8), "identity differs"),
         (PREPARE, packet(7, 1, 0, 8), "identity differs"),
         (PREPARE, packet(7, 0, 1, 8), "identity differs"),
-        (PREPARE, packet(7, 0, 2, 8), "invalid grammar"),
+        (PREPARE, packet(7, 0, 2, 8), "identity differs"),
+        (PREPARE, packet(7, 0, 3, 8), "identity differs"),
+        (PREPARE, packet(7, 0, 4, 8), "invalid step barrier flags"),
         (COMMIT, vec![], "expected rank prepare"),
         (PREPARE, packet(7, 0, 0, 32), "input-frame extent"),
     ] {
@@ -713,7 +764,7 @@ fn two_frame_window_retains_preparing_and_unconsumed_completions() {
     let mut manifest = crate::execution::tests::manifest();
     manifest.graphs[0].kind = crate::execution::GraphKind::Decode;
     let frame = |sequence| Pending {
-        fence: Fence(sequence), graph: 0, grammar: false, uploads: Vec::new(),
+        fence: Fence(sequence), graph: 0, requires_empty_queue: false, blocks_following: false, uploads: Vec::new(),
         dispatched: Instant::now(), committed: false, queued: sequence > 1,
         ready: vec![false; 3], completions: (0..4).map(|_| None).collect(),
     };
@@ -939,8 +990,11 @@ fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
         "test must split uploads across multiple prepare packets"
     );
 
-    let (fence, graph, grammar, received) = receiver.join().unwrap();
-    assert_eq!((fence, graph, grammar), (Fence(1), 0, false));
+    let (fence, graph, requires_empty_queue, blocks_following, received) = receiver.join().unwrap();
+    assert_eq!(
+        (fence, graph, requires_empty_queue, blocks_following),
+        (Fence(1), 0, false, false)
+    );
     let received_hashes: Vec<_> = received
         .iter()
         .filter(|u| u.buffer == "engram_hashes")

@@ -103,6 +103,7 @@ impl TimedBarrier {
 struct EngineState {
     next_fence: u64,
     outstanding: usize,
+    outstanding_frames: VecDeque<(usize, bool)>,
     submitted: Vec<SubmittedFrame>,
     ready_completions: VecDeque<FrameCompletion>,
     tuning_runs: Vec<usize>,
@@ -287,7 +288,41 @@ impl ParallelRankEngine for MockEngine {
 
     fn can_submit(&self, grammar: bool) -> bool {
         let state = self.control.state.lock().unwrap();
-        state.shutdown.is_none() && state.outstanding < 2 && (!grammar || state.outstanding == 0)
+        state.shutdown.is_none()
+            && state.outstanding < 2
+            && !state.outstanding_frames.iter().any(|&(_, blocks)| blocks)
+            && (!grammar || state.outstanding == 0)
+    }
+
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        let Some(descriptor) = self.manifest.graphs.get(graph) else {
+            return false;
+        };
+        let (requires_empty_queue, blocks_following) =
+            protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
+        let state = self.control.state.lock().unwrap();
+        let pending_matches_predecessor =
+            protocol::trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
+                state
+                    .outstanding_frames
+                    .iter()
+                    .all(|&(g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
+            });
+        let must_be_empty = protocol::step_requires_empty_queue(
+            descriptor.kind,
+            requires_empty_queue,
+            blocks_following,
+            pending_matches_predecessor,
+        );
+        state.shutdown.is_none()
+            && state.outstanding < 2
+            && !state.outstanding_frames.iter().any(|&(_, blocks)| blocks)
+            && (!must_be_empty || state.outstanding == 0)
     }
 
     fn next_fence(&self) -> Result<Fence> {
@@ -298,13 +333,34 @@ impl ParallelRankEngine for MockEngine {
     fn validate_submission(
         &mut self,
         graph: usize,
-        _uploads: &[Upload<'_>],
+        uploads: &[Upload<'_>],
         grammar: bool,
+    ) -> Result<Option<Fence>> {
+        let requires_empty_queue = grammar
+            || !self
+                .manifest
+                .graphs
+                .get(graph)
+                .is_some_and(super::super::GraphDescriptor::can_pipeline);
+        self.validate_submission_step(graph, uploads, requires_empty_queue, grammar)
+    }
+
+    fn validate_submission_step(
+        &mut self,
+        graph: usize,
+        _uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
     ) -> Result<Option<Fence>> {
         if graph >= self.manifest.graphs.len() {
             return Err(invalid("mock graph out of bounds"));
         }
         self.manifest.check_async_transfers()?;
+        let (requires_empty_queue, blocks_following) = protocol::effective_step_barriers(
+            &self.manifest.graphs[graph],
+            requires_empty_queue,
+            blocks_following,
+        );
         let mut state = self.control.state.lock().unwrap();
         state.validate_calls += 1;
         state.parked_after_validate = false;
@@ -315,7 +371,25 @@ impl ParallelRankEngine for MockEngine {
         {
             return result.clone();
         }
-        if state.outstanding >= 2 || (grammar && state.outstanding != 0) {
+        let pending_matches_predecessor =
+            protocol::trailing_barrier_predecessor(self.manifest.graphs[graph].kind).is_some_and(
+                |pred| {
+                    state
+                        .outstanding_frames
+                        .iter()
+                        .all(|&(g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
+                },
+            );
+        let must_be_empty = protocol::step_requires_empty_queue(
+            self.manifest.graphs[graph].kind,
+            requires_empty_queue,
+            blocks_following,
+            pending_matches_predecessor,
+        );
+        if state.outstanding >= 2
+            || state.outstanding_frames.iter().any(|&(_, blocks)| blocks)
+            || (must_be_empty && state.outstanding != 0)
+        {
             return Ok(None);
         }
         Ok(Some(Fence(state.next_fence)))
@@ -327,7 +401,28 @@ impl ParallelRankEngine for MockEngine {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
+        let requires_empty_queue = grammar
+            || !self
+                .manifest
+                .graphs
+                .get(graph)
+                .is_some_and(super::super::GraphDescriptor::can_pipeline);
+        self.submit_step(graph, uploads, requires_empty_queue, grammar)
+    }
+
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
         self.manifest.check_async_transfers()?;
+        let (_, blocks_following) = protocol::effective_step_barriers(
+            &self.manifest.graphs[graph],
+            requires_empty_queue,
+            blocks_following,
+        );
         let barrier = {
             let mut state = self.control.state.lock().unwrap();
             state.submit_calls += 1;
@@ -348,10 +443,11 @@ impl ParallelRankEngine for MockEngine {
         let fence = Fence(state.next_fence);
         state.next_fence += 1;
         state.outstanding += 1;
+        state.outstanding_frames.push_back((graph, blocks_following));
         state.submitted.push(SubmittedFrame {
             fence,
             graph,
-            grammar,
+            grammar: blocks_following,
             uploads: uploads
                 .iter()
                 .map(|upload| RecordedUpload {
@@ -374,6 +470,7 @@ impl ParallelRankEngine for MockEngine {
         self.manifest.check_async_transfers()?;
         let mut state = self.control.state.lock().unwrap();
         state.outstanding = state.outstanding.saturating_sub(1);
+        state.outstanding_frames.pop_front();
         self.control.changed.notify_all();
         Ok(Some(completion))
     }
@@ -2568,4 +2665,119 @@ fn peer_wake_partial_oom_rolls_back_woken_peers_and_poisons_on_failed_resleep() 
     drop(coord);
     let _ = t1.join().unwrap();
     let _ = t2.join().unwrap();
+}
+
+#[test]
+fn submit_step_chains_trailing_barrier_behind_prefill_with_commit_barrier_and_park_guard() {
+    let mut manifest = super::super::tests::manifest();
+    let mut decode = manifest.graphs[0].clone();
+    decode.name = "decode".into();
+    decode.kind = GraphKind::Decode;
+    decode.handle += 0x200;
+    manifest.graphs[0].kind = GraphKind::Prefill;
+    manifest.graphs[0].batch_capacity = 1;
+    let mut terminal = manifest.graphs[0].clone();
+    terminal.name = "terminal_prefill".into();
+    terminal.kind = GraphKind::TerminalPrefill;
+    terminal.handle += 0x100;
+    manifest.graphs.push(terminal);
+    manifest.graphs.push(decode);
+    manifest.validate().unwrap();
+
+    let local_ctrl = MockControl::new();
+    let peer1_ctrl = MockControl::new();
+    let peer2_ctrl = MockControl::new();
+    let commit_barrier = TimedBarrier::new(3);
+    for ctrl in [&local_ctrl, &peer1_ctrl, &peer2_ctrl] {
+        ctrl.state.lock().unwrap().commit_barrier = Some(commit_barrier.clone());
+    }
+
+    let (root1, peer1) = tcp_pair();
+    let (root2, peer2) = tcp_pair();
+
+    let t1 = {
+        let m = manifest.clone();
+        let c = peer1_ctrl.clone();
+        thread::spawn(move || {
+            serve_rank_with(peer1, 1, 3, PeerGraphLeases::new(None, Vec::new()), MockEngine::new(m, c))
+        })
+    };
+    let t2 = {
+        let m = manifest.clone();
+        let c = peer2_ctrl.clone();
+        thread::spawn(move || {
+            serve_rank_with(peer2, 2, 3, PeerGraphLeases::new(None, Vec::new()), MockEngine::new(m, c))
+        })
+    };
+
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(manifest.clone(), vec![root1, root2], move |m| {
+        Ok(MockEngine::new(m, lc))
+    })
+    .unwrap();
+
+    // 1. Submit non-barrier Prefill (graph 0); park() must service peers, not local.park().
+    assert_eq!(coord.submit_step(0, &[], false, false).unwrap(), Some(Fence(1)));
+    let _ = coord.park();
+    assert!(
+        !local_ctrl.state.lock().unwrap().parked_after_validate,
+        "coordinator must not call local.park() while frame 1 awaits READY"
+    );
+    poll_until_submitted(&mut coord, &local_ctrl, 1);
+    assert_eq!(commit_barrier.arrivals(), 3);
+
+    // 2. Chain TerminalPrefill (graph 1, trailing barrier) directly behind running Prefill.
+    // Trailing-barrier Prefill (graph 0) also chains; Decode trailing barrier and explicit
+    // requires_empty_queue=true do not.
+    assert!(coord.can_submit_step(0, false, true));
+    assert!(coord.can_submit_step(1, false, true));
+    assert!(!coord.can_submit_step(1, true, true));
+    assert!(!coord.can_submit_step(2, false, true));
+    assert_eq!(coord.submit_step(1, &[], false, true).unwrap(), Some(Fence(2)));
+    // Even though Fence(1) is active on local GPU and sleep_hint is None (Wfet path),
+    // park() must not call local.park() while Fence(2) awaits peer READY over TCP.
+    let _ = coord.park();
+    assert!(
+        !local_ctrl.state.lock().unwrap().parked_after_validate,
+        "coordinator must not call local.park() while frame 2 awaits peer READY"
+    );
+    poll_until_submitted(&mut coord, &local_ctrl, 2);
+    assert_eq!(commit_barrier.arrivals(), 6);
+    peer1_ctrl.wait_submitted(2);
+    peer2_ctrl.wait_submitted(2);
+
+    // Trailing barrier blocks any following submission until TerminalPrefill completes.
+    assert!(!coord.can_submit_step(0, false, false));
+    assert_eq!(coord.submit_step(0, &[], false, false).unwrap(), None);
+
+    // Complete Fence(1) and Fence(2) across all 3 ranks.
+    local_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 100));
+    peer1_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 120));
+    peer2_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 140));
+    assert_eq!(poll_until_some(&mut coord).fence, Fence(1));
+
+    local_ctrl.complete_frame(default_completion(&manifest, Fence(2), 1, 200));
+    peer1_ctrl.complete_frame(default_completion(&manifest, Fence(2), 1, 220));
+    peer2_ctrl.complete_frame(default_completion(&manifest, Fence(2), 1, 240));
+    assert_eq!(poll_until_some(&mut coord).fence, Fence(2));
+
+    // 3. Submit Decode (graph 2); TerminalPrefill (graph 1) must NOT chain behind Decode.
+    assert!(coord.can_submit_step(2, false, false));
+    assert_eq!(coord.submit_step(2, &[], false, false).unwrap(), Some(Fence(3)));
+    poll_until_submitted(&mut coord, &local_ctrl, 3);
+    assert_eq!(commit_barrier.arrivals(), 9);
+    assert!(!coord.can_submit_step(1, false, true));
+    assert_eq!(coord.submit_step(1, &[], false, true).unwrap(), None);
+    local_ctrl.complete_frame(default_completion(&manifest, Fence(3), 2, 150));
+    peer1_ctrl.complete_frame(default_completion(&manifest, Fence(3), 2, 160));
+    peer2_ctrl.complete_frame(default_completion(&manifest, Fence(3), 2, 170));
+    assert_eq!(poll_until_some(&mut coord).fence, Fence(3));
+    assert!(coord.can_submit_step(1, false, true));
+
+    let s0 = coord.close();
+    assert!(s0.drained && s0.error.is_none(), "{s0:?}");
+    let s1 = t1.join().unwrap();
+    let s2 = t2.join().unwrap();
+    assert!(s1.drained && s1.error.is_none(), "{s1:?}");
+    assert!(s2.drained && s2.error.is_none(), "{s2:?}");
 }
