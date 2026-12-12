@@ -10680,6 +10680,192 @@ fn host_restore_pricing_uses_scheduler_prefill_delta_instead_of_noisy_ema() {
 }
 
 #[test]
+fn host_restore_queue_aware_pricing_admits_under_gpu_prefill_backlog_and_preserves_idle_and_cap() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 10 ms per 64-token chunk => 70-token prompt takes 20 ms (idle threshold = 10 ms).
+    set_measured_prefill_ns(&fixture, &mut worker, 10_000_000);
+
+    // 1. Idle GPU (queued_prefill == 0): a 15 ms restore against 20 ms saved prefill is rejected.
+    let (idle_req, _g0, mut idle_hit) = incoming_with_hit(&fixture, vec![10; 70], 4, 70);
+    idle_hit.estimated_seconds = 0.015;
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(idle_hit)))));
+    sender.send(WorkerMessage::Text(vec![idle_req])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(fake_store(&mut worker).fetched.is_empty());
+    assert_eq!(
+        worker.active[0]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::CostRejected)
+    );
+    // Request 0 is now admitted in `Initialize` with 20 ms of queued GPU prefill work.
+    assert_eq!(worker.scheduler.estimate_queued_prefill_ns(8000.0), 20_000_000);
+
+    // 2. Loaded GPU (queued_prefill == 20 ms >= saved 20 ms => threshold rises to 20 ms):
+    //    the exact same 15 ms restore against 20 ms saved prefill IS admitted because DMA
+    //    overlaps with the 20 ms GPU prefill backlog.
+    let (loaded_req, _g1, mut loaded_hit) = incoming_with_hit(&fixture, vec![11; 70], 4, 70);
+    loaded_hit.estimated_seconds = 0.015;
+    fake_store(&mut worker).hit = Some(loaded_hit);
+    sender.send(WorkerMessage::Text(vec![loaded_req])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let active1 = worker.active[1].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active1.request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+
+    // 3. Strict self-payback cap: even with active GPU prefill backlog, a restore slower than
+    //    the prefill it replaces (21 ms >= 20 ms) is still rejected (`CostRejected`).
+    let (slow_req, _g2, mut slow_hit) = incoming_with_hit(&fixture, vec![12; 70], 4, 70);
+    slow_hit.estimated_seconds = 0.021;
+    fake_store(&mut worker).hit = Some(slow_hit);
+    sender.send(WorkerMessage::Text(vec![slow_req])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    assert_eq!(
+        worker.active[2]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::CostRejected)
+    );
+}
+
+#[test]
+fn host_restore_queued_prefill_excludes_inbound_and_decode_requests() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 10 ms per 64-token chunk => 70-token prompt takes 20 ms (idle threshold = 10 ms).
+    set_measured_prefill_ns(&fixture, &mut worker, 10_000_000);
+
+    // Admit an Inbound waiter (cheap 2 ms hit): its KV is arriving via DMA, not queued on GPU.
+    let (inbound_req, _g0, mut cheap_hit) = incoming_with_hit(&fixture, vec![20; 70], 4, 70);
+    cheap_hit.estimated_seconds = 0.002;
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(cheap_hit)))));
+    sender.send(WorkerMessage::Text(vec![inbound_req])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(
+        worker
+            .scheduler
+            .request(worker.active[0].as_ref().unwrap().request)
+            .unwrap()
+            .phase,
+        RequestPhase::Inbound
+    );
+    assert_eq!(worker.scheduler.estimate_queued_prefill_ns(8000.0), 0);
+
+    // Admit a Decode-phase request (already finished prompt prefill): contributes 0 queued prefill.
+    let (decode_req, _g1) = fixture.incoming(vec![21; 70], 4);
+    fake_store(&mut worker).hit = None;
+    sender.send(WorkerMessage::Text(vec![decode_req])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let decode_handle = worker.active[1].as_ref().unwrap().request;
+    for seq in 1u64..=16 {
+        if worker.scheduler.request(decode_handle).unwrap().phase == RequestPhase::Decode {
+            break;
+        }
+        let step = worker.plan().unwrap().0.expect("advance to decode");
+        let kind = step.kind;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let token = kind.is_prefill().then_some(0);
+        let frame = completion(&worker, &step, seq, token);
+        worker.complete(kind, frame).unwrap();
+    }
+    assert_eq!(
+        worker.scheduler.request(decode_handle).unwrap().phase,
+        RequestPhase::Decode
+    );
+    assert_eq!(worker.scheduler.estimate_queued_prefill_ns(8000.0), 0);
+
+    // With only Inbound + Decode requests active, queued_prefill == 0 so 15 ms vs 20 ms is rejected.
+    let (probe_req, _g2, mut probe_hit) = incoming_with_hit(&fixture, vec![22; 70], 4, 70);
+    probe_hit.estimated_seconds = 0.015;
+    fake_store(&mut worker).hit = Some(probe_hit);
+    sender.send(WorkerMessage::Text(vec![probe_req])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    assert_eq!(
+        worker.active[2]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::CostRejected)
+    );
+}
+
+#[test]
+fn host_restore_partial_gpu_backlog_interpolates_threshold_smoothly() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 10 ms per 64-token chunk:
+    //   - queued 32-token prompt = 10 ms backlog (1 chunk)
+    //   - incoming 70-token prompt = 20 ms saved prefill (2 chunks)
+    //   => threshold = 0.5 * (20 ms + min(10 ms, 20 ms)) = 15 ms!
+    set_measured_prefill_ns(&fixture, &mut worker, 10_000_000);
+
+    let (short_queued, _g0) = fixture.incoming(vec![30; 32], 4);
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    sender.send(WorkerMessage::Text(vec![short_queued])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.scheduler.estimate_queued_prefill_ns(8000.0), 10_000_000);
+
+    // 16 ms >= 15 ms interpolated threshold => rejected.
+    let (req_above, _g1, mut hit_above) = incoming_with_hit(&fixture, vec![31; 70], 4, 70);
+    hit_above.estimated_seconds = 0.016;
+    fake_store(&mut worker).hit = Some(hit_above);
+    sender.send(WorkerMessage::Text(vec![req_above])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(fake_store(&mut worker).fetched.is_empty());
+    assert_eq!(
+        worker.active[1]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::CostRejected)
+    );
+
+    // Cancel req_above so queued backlog returns to exactly 10 ms, then 14 ms < 15 ms => admitted!
+    let above_handle = worker.active[1].take().unwrap().request;
+    worker.scheduler.cancel(above_handle).unwrap();
+    assert_eq!(worker.scheduler.estimate_queued_prefill_ns(8000.0), 10_000_000);
+
+    let (req_below, _g2, mut hit_below) = incoming_with_hit(&fixture, vec![32; 70], 4, 70);
+    hit_below.estimated_seconds = 0.014;
+    fake_store(&mut worker).hit = Some(hit_below);
+    sender.send(WorkerMessage::Text(vec![req_below])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let active_idx = worker
+        .active
+        .iter()
+        .position(|slot| {
+            slot.as_ref().is_some_and(|a| {
+                worker.scheduler.request(a.request).unwrap().phase == RequestPhase::Inbound
+            })
+        })
+        .expect("14 ms restore must be admitted against 15 ms interpolated threshold");
+    assert_eq!(
+        worker
+            .scheduler
+            .request(worker.active[active_idx].as_ref().unwrap().request)
+            .unwrap()
+            .phase,
+        RequestPhase::Inbound
+    );
+}
+
+#[test]
 fn host_restore_same_chunk_zero_delta_is_rejected_without_ema_fallback() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();

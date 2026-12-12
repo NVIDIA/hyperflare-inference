@@ -448,7 +448,9 @@ Admission prices saved prefill time via the scheduler's read-only prefill-delta
 estimator over prepared graph timings (covering terminal/scored variants,
 sliding-window tails, atomic spans, and partial fills, with a cold per-token
 fallback only before prefill graphs are measured) and fetches when effective
-transfer time is below half the saved prefill time; row-only restores
+transfer time passes `worth_restore_with_queue(transfer, saved_prefill, queued_prefill)`
+(below `0.5 * (saved_prefill + min(queued_prefill, saved_prefill))`, reducing to
+`0.5 * saved_prefill` when idle and capping strictly below `saved_prefill` under load); row-only restores
 (`pages == 0`) track setup/transfer latency separately from bulk bandwidth. If
 a distinct restore key cannot start immediately because the store has reached
 its inbound concurrency limit (`!scheduler.has_inbound_ticket(&hit.key)` and
@@ -506,7 +508,9 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   completion notice). Notices update only the named key's LRU position without
   recreating evicted copies or blocking compaction.
 - **Inbound profitability and initial rates.** Restores run when transfer time
-  (bytes / tier rate) is below half of replaced prefill time. Initial seeds
+  (bytes / tier rate) passes `worth_restore_with_queue` against the replaced prefill
+  time and active GPU prefill backlog (`< 0.5 * (saved + min(queued, saved))`, i.e.,
+  `< 0.5 * saved` when idle and strictly `< saved` under load). Initial seeds
   before three completed transfers set the rolling median are `20e9` bytes/s
   (~18.6 GiB/s) for memory (`INITIAL_MEMORY_RATE` in `selene/src/store.rs`),
   `3e9` bytes/s (~2.79 GiB/s) for disk (`INITIAL_STAGED_DISK_RATE`), 400 MiB/s

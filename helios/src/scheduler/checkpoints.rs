@@ -513,6 +513,77 @@ impl RequestScheduler {
         Some(from_resident.saturating_sub(from_candidate))
     }
 
+    /// Estimated GPU prefill nanoseconds queued across already-admitted requests that still
+    /// have prompt prefill work ahead (`Initialize`, `Restore`, `Vision`, `Prefill`),
+    /// excluding `Inbound` waiters and preempted/parking requests.
+    ///
+    /// Uses the same read-only graph-timing catalog as `estimate_prefill_delta_ns`, falling
+    /// back per unmeasured request to `remaining_tokens / fallback_prefill_rate`.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn estimate_queued_prefill_ns(&self, fallback_prefill_rate: f64) -> u64 {
+        let mut standard_catalog: Option<Vec<PrefillCatalogCost>> = None;
+        let mut scored_catalog: Option<Vec<PrefillCatalogCost>> = None;
+        let terminal_window = self.terminal_prefill_window();
+        let fallback_rate = if fallback_prefill_rate.is_finite() && fallback_prefill_rate > 0.0 {
+            fallback_prefill_rate.max(1.0)
+        } else {
+            1e9 / crate::cache::FALLBACK_NS_PER_TOKEN as f64
+        };
+        let mut total_ns: u64 = 0;
+
+        for slot in &self.slots {
+            let Some(request) = slot.request.as_ref() else {
+                continue;
+            };
+            if request.preempted || request.paused_for_park {
+                continue;
+            }
+            if !matches!(
+                request.phase,
+                RequestPhase::Initialize
+                    | RequestPhase::Restore
+                    | RequestPhase::Vision
+                    | RequestPhase::Prefill
+            ) {
+                continue;
+            }
+            let start = request.consumed_tokens as usize;
+            let end = request.prompt_tokens;
+            if start >= end {
+                continue;
+            }
+            let (catalog, req_terminal_window) = if request.prompt_logprobs {
+                let cat = scored_catalog.get_or_insert_with(|| self.prefill_catalog_costs_for(true));
+                (cat.as_slice(), 0)
+            } else {
+                let cat =
+                    standard_catalog.get_or_insert_with(|| self.prefill_catalog_costs_for(false));
+                (cat.as_slice(), terminal_window)
+            };
+            let windows: Vec<usize> = request
+                .conditioned_windows
+                .iter()
+                .map(|w| w.prefill_end)
+                .filter(|&w_end| w_end > start)
+                .collect();
+            let req_ns = Self::interval_prefill_ns_for(
+                &windows,
+                &request.prefill_spans,
+                catalog,
+                req_terminal_window,
+                start,
+                end,
+            )
+            .unwrap_or_else(|| {
+                let remaining = end.saturating_sub(start) as f64;
+                ((remaining / fallback_rate) * 1e9) as u64
+            });
+            total_ns = total_ns.saturating_add(req_ns);
+        }
+
+        total_ns
+    }
+
     fn span_prefill_ns_from_catalog(
         catalog: &[PrefillCatalogCost],
         terminal_window: usize,

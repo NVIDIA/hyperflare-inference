@@ -6220,6 +6220,8 @@ fn admit_with_host_store<'m>(
             ));
         }
         let conditioned_inputs = conditioned_inputs_from_images(conditioned_images);
+        let queued_prefill_seconds =
+            scheduler.estimate_queued_prefill_ns(prefill_rate) as f64 * 1e-9;
         let mut outcome = LookupOutcome::NoMatch;
         let mut before = u64::MAX;
         let mut cost_samples = Vec::new();
@@ -6247,7 +6249,11 @@ fn admit_with_host_store<'m>(
                 hit.estimated_seconds
             };
             cost_samples.push((missing_tokens, transfer_seconds, prefill_saved_seconds));
-            if flare_selene::worth_restore(transfer_seconds, prefill_saved_seconds) {
+            if flare_selene::worth_restore_with_queue(
+                transfer_seconds,
+                prefill_saved_seconds,
+                queued_prefill_seconds,
+            ) {
                 break Some((hit, source, transfer_seconds, prefill_saved_seconds));
             }
             // A slow pooled row-only source can be ranked ahead of an affordable local copy
@@ -6272,7 +6278,11 @@ fn admit_with_host_store<'m>(
                     local_transfer_seconds,
                     prefill_saved_seconds,
                 ));
-                if flare_selene::worth_restore(local_transfer_seconds, prefill_saved_seconds) {
+                if flare_selene::worth_restore_with_queue(
+                    local_transfer_seconds,
+                    prefill_saved_seconds,
+                    queued_prefill_seconds,
+                ) {
                     break Some((
                         local_hit,
                         local_source,

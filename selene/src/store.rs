@@ -531,6 +531,37 @@ pub fn worth_restore(transfer_seconds: f64, prefill_saved_seconds: f64) -> bool 
         && transfer_seconds < 0.5 * prefill_saved_seconds
 }
 
+/// Queue-aware restore profitability check.
+///
+/// While host DMA runs concurrently with `queued_prefill_seconds` of already-admitted GPU
+/// prefill backlog, recomputing this request would wait behind that backlog in addition to
+/// burning `prefill_saved_seconds` on the GPU. We therefore compare `transfer_seconds`
+/// against half of `prefill_saved_seconds + queued_prefill_seconds`, capped at
+/// `prefill_saved_seconds` so an arbitrarily deep GPU backlog can never admit a restore
+/// slower than the prefill work it replaces (preventing tiny hits from tying up transfer
+/// slots or VRAM pages).
+///
+/// When `queued_prefill_seconds == 0.0`, this reduces identically to
+/// `worth_restore(transfer_seconds, prefill_saved_seconds)` for non-negative inputs.
+pub fn worth_restore_with_queue(
+    transfer_seconds: f64,
+    prefill_saved_seconds: f64,
+    queued_prefill_seconds: f64,
+) -> bool {
+    if !transfer_seconds.is_finite()
+        || !prefill_saved_seconds.is_finite()
+        || !queued_prefill_seconds.is_finite()
+        || transfer_seconds < 0.0
+        || prefill_saved_seconds <= 0.0
+        || queued_prefill_seconds < 0.0
+    {
+        return false;
+    }
+    let effective_prefill_seconds =
+        prefill_saved_seconds + queued_prefill_seconds.min(prefill_saved_seconds);
+    worth_restore(transfer_seconds, effective_prefill_seconds)
+}
+
 /// A fetch is worthwhile when the transfer takes less than half the prefill it replaces.
 pub fn worth_fetching(hit: &HostHit, prefill_tokens_per_second: f64) -> bool {
     worth_transfer(
@@ -620,6 +651,31 @@ mod tests {
         assert!(!worth_restore(0.50, 1.0));
         assert!(!worth_restore(0.1, f64::INFINITY));
         assert!(!worth_restore(f64::NAN, 1.0));
+
+        // Zero queue reduces identically to `worth_restore`.
+        assert!(worth_restore_with_queue(0.49, 1.0, 0.0));
+        assert!(!worth_restore_with_queue(0.50, 1.0, 0.0));
+
+        // Partial queue interpolates threshold smoothly between 0.5 * S and S.
+        assert!(worth_restore_with_queue(0.74, 1.0, 0.5));
+        assert!(!worth_restore_with_queue(0.75, 1.0, 0.5));
+
+        // Deep queue allows restores faster than self-recompute (`T < S`),
+        // e.g. PCIe restore under load (0.30 s) replacing 0.48 s prefill behind 1.44 s backlog.
+        assert!(worth_restore_with_queue(0.30, 0.48, 1.44));
+        assert!(worth_restore_with_queue(0.99, 1.0, 10.0));
+
+        // Strict self-payback cap: even with a huge queue, never admit `T >= S` or tiny hits.
+        assert!(!worth_restore_with_queue(1.00, 1.0, 10.0));
+        assert!(!worth_restore_with_queue(0.002, 0.001, 10.0));
+        assert!(!worth_restore_with_queue(0.0, 0.0, 10.0));
+
+        // Non-finite or negative inputs fail closed.
+        assert!(!worth_restore_with_queue(-0.1, 1.0, 0.0));
+        assert!(!worth_restore_with_queue(0.1, -1.0, 1.0));
+        assert!(!worth_restore_with_queue(0.1, 1.0, -0.5));
+        assert!(!worth_restore_with_queue(0.1, 1.0, f64::INFINITY));
+        assert!(!worth_restore_with_queue(0.1, 1.0, f64::NAN));
     }
 
     #[test]
