@@ -428,30 +428,47 @@ impl<'a> TimedGate<'a> {
 /// Sequences one or more batched Copy Engine transfers with optional [`TimedGate`]
 /// coordination and automatic stream drain on error.
 ///
-/// When `copy_gate` is `Some`, each [`Self::batch`] call acquires an offload lease and
-/// synchronizes before releasing it (including on error). When `None`, batches enqueue
-/// without intermediate syncs and [`Self::finish`] performs one sync at window end;
-/// dropping before `finish` drains any already-enqueued ungated batches.
-pub(super) struct GatedCopies<'a> {
+/// When `copy_gate` is `Some`, each [`Self::batch`] call synchronizes the batch
+/// (draining the stream before releasing the lease on error). Non-urgent batches
+/// acquire and release an offload lease per call; urgent background waves may
+/// retain and carry a single lease across consecutive batches and immediately
+/// queued outbound windows via [`Self::with_lease`] and
+/// [`Self::finish_returning_lease`] while `should_continue_wave()` holds. When
+/// `None`, batches enqueue without intermediate syncs and [`Self::finish`]
+/// performs one sync at window end; dropping before `finish` drains any
+/// already-enqueued ungated batches.
+pub(super) struct GatedCopies<'a, 'g> {
     stream: &'a Stream,
     event: &'a Event,
-    copy_gate: Option<&'a TimedGate<'a>>,
+    copy_gate: Option<&'a TimedGate<'g>>,
     priority: super::OffloadPriority,
+    lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
     needs_drain: bool,
 }
 
-impl<'a> GatedCopies<'a> {
+impl<'a, 'g> GatedCopies<'a, 'g> {
     pub(super) fn new(
         stream: &'a Stream,
         event: &'a Event,
-        copy_gate: Option<&'a TimedGate<'a>>,
+        copy_gate: Option<&'a TimedGate<'g>>,
         direction: Direction,
+    ) -> Self {
+        Self::with_lease(stream, event, copy_gate, direction, None)
+    }
+
+    pub(super) fn with_lease(
+        stream: &'a Stream,
+        event: &'a Event,
+        copy_gate: Option<&'a TimedGate<'g>>,
+        direction: Direction,
+        lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
     ) -> Self {
         Self {
             stream,
             event,
             copy_gate,
             priority: offload_priority(direction),
+            lease,
             needs_drain: false,
         }
     }
@@ -466,7 +483,12 @@ impl<'a> GatedCopies<'a> {
         sizes: &[usize],
     ) -> Result<()> {
         if let Some(gate) = self.copy_gate {
-            let _ce = gate.enter_offload_batch(self.priority)?;
+            super::copy_gate::OffloadBatchGuard::release_unless_continuing(&mut self.lease, true);
+            if let Some(lease) = &self.lease {
+                lease.record_continued_quantum();
+            } else {
+                self.lease = Some(gate.enter_offload_batch(self.priority)?);
+            }
             let result = (|| -> Result<()> {
                 unsafe {
                     self.stream.copy_batch(destinations, sources, sizes)?;
@@ -478,6 +500,10 @@ impl<'a> GatedCopies<'a> {
             if result.is_err() {
                 drain_stream(self.stream, self.event);
             }
+            super::copy_gate::OffloadBatchGuard::release_unless_continuing(
+                &mut self.lease,
+                result.is_ok(),
+            );
             result
         } else {
             self.needs_drain = true;
@@ -488,21 +514,29 @@ impl<'a> GatedCopies<'a> {
         }
     }
 
-    pub(super) fn finish(mut self) -> Result<()> {
+    pub(super) fn finish(self) -> Result<()> {
+        let _ = self.finish_returning_lease()?;
+        Ok(())
+    }
+
+    pub(super) fn finish_returning_lease(
+        mut self,
+    ) -> Result<Option<super::copy_gate::OffloadBatchGuard<'g>>> {
         if self.copy_gate.is_none() {
             self.stream.record(self.event)?;
             self.event.synchronize()?;
         }
         self.needs_drain = false;
-        Ok(())
+        Ok(self.lease.take())
     }
 }
 
-impl Drop for GatedCopies<'_> {
+impl Drop for GatedCopies<'_, '_> {
     fn drop(&mut self) {
         if self.needs_drain {
             drain_stream(self.stream, self.event);
         }
+        self.lease = None;
     }
 }
 
@@ -580,8 +614,14 @@ impl RankWorker {
     }
 
     /// Issue every batch of the job, then wait for the last one; returns the bytes copied.
-    fn run(&mut self, job: &Job, copy_gate: Option<&TimedGate<'_>>) -> Result<u64> {
+    fn run<'g>(
+        &mut self,
+        job: &Job,
+        copy_gate: Option<&TimedGate<'g>>,
+        carried_lease: &mut Option<super::copy_gate::OffloadBatchGuard<'g>>,
+    ) -> Result<u64> {
         if let Some(window) = &job.codec {
+            *carried_lease = None;
             return self
                 .codec
                 .as_mut()
@@ -607,7 +647,19 @@ impl RankWorker {
             &mut self.descriptors,
         )?;
         coalesce_descriptors(&mut self.descriptors, batch_limit);
-        let mut copies = GatedCopies::new(&self.stream, &self.event, copy_gate, job.direction);
+        let initial_lease = if job.direction == Direction::Out {
+            carried_lease.take()
+        } else {
+            *carried_lease = None;
+            None
+        };
+        let mut copies = GatedCopies::with_lease(
+            &self.stream,
+            &self.event,
+            copy_gate,
+            job.direction,
+            initial_lease,
+        );
         let mut start = 0;
         let mut bytes = 0u64;
         while start < self.descriptors.len() {
@@ -632,7 +684,7 @@ impl RankWorker {
             }
             start = end;
         }
-        copies.finish()?;
+        *carried_lease = copies.finish_returning_lease()?;
         Ok(bytes)
     }
 
@@ -645,13 +697,14 @@ impl RankWorker {
     fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
         let rank = self.rank;
         let copy_gate = self.copy_gate.take();
-        serve_jobs(rank, copy_gate, jobs, replies, |job, gate| {
-            match self.run(job, gate) {
+        serve_jobs_with_lease(rank, copy_gate, jobs, replies, |job, gate, carried| {
+            match self.run(job, gate, carried) {
                 Ok(bytes) => (Ok(()), bytes),
                 Err(error) => {
                     // Drain the stream before reporting, so destination ids
                     // are quiescent when the caller frees them.
                     self.drain();
+                    *carried = None;
                     (Err(error), 0)
                 }
             }
@@ -664,22 +717,39 @@ impl RankWorker {
 ///
 /// Measures active per-rank execution time starting after `job` is dequeued
 /// from `jobs` and ending before sending [`RankReply`], subtracting any time
-/// spent blocked in [`TimedGate::enter_offload_batch`].
-fn serve_jobs<F>(
+/// spent blocked in [`TimedGate::enter_offload_batch`]. Carries an active
+/// urgent background wave lease only into an immediately queued outbound job;
+/// drops the lease before blocking on `jobs.recv()`, on inbound jobs, or on
+/// errors.
+fn serve_jobs_with_lease<F>(
     rank: usize,
     copy_gate: Option<Arc<super::CopyEngineGate>>,
     jobs: Receiver<Job>,
     replies: Sender<RankReply>,
     mut execute: F,
 ) where
-    F: FnMut(&Job, Option<&TimedGate<'_>>) -> (Result<()>, u64),
+    F: for<'g> FnMut(
+        &Job,
+        Option<&TimedGate<'g>>,
+        &mut Option<super::copy_gate::OffloadBatchGuard<'g>>,
+    ) -> (Result<()>, u64),
 {
-    for job in jobs {
-        let timed_gate = copy_gate.as_deref().map(TimedGate::new);
+    let gate_ref = copy_gate.as_deref();
+    let mut carried: Option<super::copy_gate::OffloadBatchGuard<'_>> = None;
+    let mut next_job = jobs.recv().ok();
+    while let Some(job) = next_job {
+        if job.direction != Direction::Out {
+            carried = None;
+        }
+        let timed_gate = gate_ref.map(TimedGate::new);
         let started = Instant::now();
-        let (result, bytes) = execute(&job, timed_gate.as_ref());
+        let (result, bytes) = execute(&job, timed_gate.as_ref(), &mut carried);
         let gate_wait = timed_gate.as_ref().map_or(Duration::ZERO, TimedGate::wait);
         let active_elapsed = started.elapsed().saturating_sub(gate_wait);
+        super::copy_gate::OffloadBatchGuard::release_unless_continuing(
+            &mut carried,
+            result.is_ok(),
+        );
         let reply = RankReply {
             id: job.id,
             window: job.window,
@@ -691,7 +761,29 @@ fn serve_jobs<F>(
         if replies.send(reply).is_err() {
             break;
         }
+        // Only carry an urgent background wave lease into an immediately queued
+        // outbound job; always drop before blocking on `jobs.recv()`.
+        next_job = if carried.is_some() {
+            match jobs.try_recv() {
+                Ok(queued) if queued.direction == Direction::Out => Some(queued),
+                Ok(queued) => {
+                    carried = None;
+                    Some(queued)
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    carried = None;
+                    jobs.recv().ok()
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    carried = None;
+                    None
+                }
+            }
+        } else {
+            jobs.recv().ok()
+        };
     }
+    drop(carried);
 }
 
 impl Transfers {
@@ -1707,7 +1799,7 @@ mod tests {
             let page_bytes = rank_geometry.page_record_bytes();
             let row_bytes = rank_geometry.row.unit_bytes;
             let thread = std::thread::spawn(move || {
-                serve_jobs(rank, gate_rank, jobs, replies, |job, gate| {
+                serve_jobs_with_lease(rank, gate_rank, jobs, replies, |job, gate, _| {
                     work_rank(rank, job, gate, page_bytes, row_bytes)
                 });
             });
@@ -3072,6 +3164,126 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn serve_jobs_with_lease_carries_urgent_outbound_and_drops_on_empty_inbound_or_error() {
+        use std::sync::Mutex;
+
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        gate.set_background_urgent(true);
+        gate.set_urgent_wave_deadline_for_test(Some(Duration::from_secs(5)));
+
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (reply_tx, reply_rx) = mpsc::channel::<RankReply>();
+        // Records (window, had_carried_lease_on_entry) for each executed job.
+        let observed = Arc::new(Mutex::new(Vec::<(u32, bool)>::new()));
+        let obs = Arc::clone(&observed);
+        let gate_worker = Arc::clone(&gate);
+
+        let worker = std::thread::spawn(move || {
+            serve_jobs_with_lease(0, Some(gate_worker), job_rx, reply_tx, |job, gate, carried| {
+                let had_carried = carried.is_some();
+                obs.lock().unwrap().push((job.window, had_carried));
+                let gate = gate.expect("test attaches CopyEngineGate");
+                if job.window == 4 {
+                    // Simulate error while holding a carried lease: serve_jobs_with_lease
+                    // must drop the lease on Err so waiting peer graphs unblock.
+                    return (Err(invalid("simulated outbound copy failure")), 0);
+                }
+                if job.direction == Direction::Out {
+                    if let Some(lease) = carried.as_ref() {
+                        lease.record_continued_quantum();
+                    } else {
+                        *carried = Some(
+                            gate.enter_offload_batch(crate::offload::OffloadPriority::Background)
+                                .unwrap(),
+                        );
+                        gate.gate()
+                            .set_urgent_wave_deadline_for_test(Some(Duration::from_secs(5)));
+                    }
+                } else {
+                    assert!(
+                        !had_carried,
+                        "inbound job must drop any carried outbound lease before execute"
+                    );
+                    let _urgent = gate
+                        .enter_offload_batch(crate::offload::OffloadPriority::Urgent)
+                        .unwrap();
+                }
+                (Ok(()), 64)
+            });
+        });
+
+        let make_job = |window: u32, direction: Direction| {
+            let mut j = job(direction);
+            j.window = window;
+            j
+        };
+
+        // Case 1: Hold a peer graph while queueing two outbound jobs so job 1 is
+        // guaranteed to be queued before job 0 completes. Job 0 acquires the lease,
+        // job 1 receives it via `try_recv()`, then job 1 sees `Empty` and drops the
+        // lease before blocking on `jobs.recv()`.
+        let hold = gate.enter_peer_graph().unwrap();
+        job_tx.send(make_job(0, Direction::Out)).unwrap();
+        job_tx.send(make_job(1, Direction::Out)).unwrap();
+        gate.wait_offload_waiting(1, Duration::from_secs(5));
+        drop(hold);
+        let r0 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let r1 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(r0.result.is_ok() && r1.result.is_ok());
+        assert_eq!((r0.window, r1.window), (0, 1));
+        // Lease MUST have been dropped when `try_recv()` saw Empty, so a peer graph enters
+        // immediately without blocking.
+        let peer_after_empty = gate.enter_peer_graph().unwrap();
+        drop(peer_after_empty);
+        // 1 initial lease acquisition (job 0) + 1 continued quantum (job 1) = 2 quanta.
+        assert_eq!(gate.stats().background_quanta, 2);
+
+        // Case 2: Queue Out -> In while holding a peer graph; job 2 acquires the
+        // lease, and `try_recv()` drops it when dequeuing inbound job 3.
+        let hold = gate.enter_peer_graph().unwrap();
+        job_tx.send(make_job(2, Direction::Out)).unwrap();
+        job_tx.send(make_job(3, Direction::In)).unwrap();
+        gate.wait_offload_waiting(1, Duration::from_secs(5));
+        drop(hold);
+        let r2 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let r3 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(r2.result.is_ok() && r3.result.is_ok());
+        assert_eq!((r2.window, r3.window), (2, 3));
+        assert_eq!(gate.stats().background_quanta, 3);
+
+        // Case 3: Queue Out (window 5) -> Out error (window 4) while holding a peer
+        // graph; job 5 carries its lease into job 4, and job 4's Err drops the lease
+        // cleanly so a subsequent peer graph enters immediately.
+        let hold = gate.enter_peer_graph().unwrap();
+        job_tx.send(make_job(5, Direction::Out)).unwrap();
+        job_tx.send(make_job(4, Direction::Out)).unwrap();
+        gate.wait_offload_waiting(1, Duration::from_secs(5));
+        drop(hold);
+        let r5 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let r4 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(r5.result.is_ok());
+        assert!(r4.result.is_err());
+        let peer_after_err = gate.enter_peer_graph().unwrap();
+        drop(peer_after_err);
+        assert_eq!(gate.stats().background_quanta, 4);
+
+        drop(job_tx);
+        worker.join().unwrap();
+
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![
+                (0, false),
+                (1, true),
+                (2, false),
+                (3, false),
+                (5, false),
+                (4, true),
+            ]
+        );
     }
 }
 

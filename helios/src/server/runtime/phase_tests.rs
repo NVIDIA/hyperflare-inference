@@ -7546,6 +7546,150 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
 }
 
 #[test]
+fn offload_gate_urgency_promotes_on_queue_slabs_and_pool_exports_only() {
+    use flare_selene::{ExportId, StoreOutcome::*, StoreReason};
+    use std::cell::RefCell;
+
+    struct UrgencyProbeExecutor {
+        manifest: ExecutionManifest,
+        transitions: RefCell<Vec<bool>>,
+    }
+
+    impl RuntimeExecutor for UrgencyProbeExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<crate::cache::Fence> {
+            Ok(crate::cache::Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<crate::cache::Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, urgent: bool) {
+            self.transitions.borrow_mut().push(urgent);
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 64;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let exec = UrgencyProbeExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        transitions: RefCell::new(Vec::new()),
+    };
+
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Budget),
+    ]);
+    worker.attach_store(Some(Box::new(store)));
+
+    // 1. Single active outbound capture with no queue/slab/export/VRAM pressure stays non-urgent
+    //    (preserves low-concurrency decode isolation).
+    let in_flight = unpinned_checkpoint(&mut worker, 0, 64);
+    worker.service_store().unwrap();
+    fake_store(&mut worker).outbound_in_flight = 1;
+    assert_eq!(pins(&worker, in_flight), 1);
+    assert_eq!(worker.store_outbound_in_flight, 1);
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+    assert!(exec.transitions.borrow().is_empty());
+
+    // 2. StoreReason::Queue backlog promotes urgency immediately while in_flight is pinned.
+    let queued_retry = unpinned_checkpoint(&mut worker, 1, 64);
+    worker.service_store().unwrap();
+    assert_eq!(worker.deferred_stores, [(queued_retry, StoreReason::Queue)]);
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true]);
+
+    // 3. Hysteresis: once promoted by queue saturation, urgency stays active while
+    //    saturated outbound captures drain (store_outbound_in_flight > 0) and demotes
+    //    cleanly once in-flight outbound captures finish draining (0), even if only
+    //    Budget deferrals remain.
+    worker.store_outbound_in_flight = 4;
+    worker.deferred_stores.clear();
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true]);
+
+    worker.store_outbound_in_flight = 1;
+    let budget_retry = unpinned_checkpoint(&mut worker, 2, 64);
+    worker.service_store().unwrap();
+    assert_eq!(worker.deferred_stores, [(budget_retry, StoreReason::Budget)]);
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true]);
+
+    worker.store_outbound_in_flight = 0;
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true, false]);
+
+    // 4. Budget-only deferral while outbound_in_flight > 0 never promotes urgency,
+    //    whereas StoreReason::Slabs while GPU D2H is actively pinned promotes urgency.
+    worker.store_outbound_in_flight = 1;
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+    worker.deferred_stores = vec![(budget_retry, StoreReason::Slabs)];
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true, false, true]);
+
+    // 5. Draining in-flight outbound captures demotes; an active remote pool export
+    //    promotes urgency even when store_outbound_in_flight == 0.
+    worker.deferred_stores.clear();
+    worker.store_outbound_in_flight = 0;
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+    worker.exports.insert(ExportId(1), in_flight);
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true, false, true, false, true]);
+
+    // 6. Once the export ends and the pinned copy finishes, urgency demotes cleanly.
+    worker.exports.clear();
+    worker.scheduler.unpin_checkpoint(in_flight).unwrap();
+    worker.store_outbound_in_flight = 0;
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+    assert_eq!(
+        *exec.transitions.borrow(),
+        vec![true, false, true, false, true, false]
+    );
+}
+
+#[test]
 fn queue_retry_promotion_preserves_ancestor_order_and_reoffers() {
     use flare_selene::{StoreOutcome::*, StoreReason};
     let mut fixture = Fixture::new();

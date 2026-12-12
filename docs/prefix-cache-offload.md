@@ -528,14 +528,28 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   `[prefix_cache] background_batch_bytes` across `1M..=16M` for raw transfers,
   CPU-codec staging, and GPU-codec page batches, or one unit for GPU-codec pages
   or rows exceeding the configured quantum, running immediately during idle gaps
-  and tracking an independent 64-admission peer streak so urgent restores never
-  reset a waiting background countdown). Once a waiting background capture
-  reaches its streak budget (or in a peer-free gap), at most 2 urgent waves or
-  unqueued urgent admissions may preempt it before it earns a bounded wave;
-  when GPU cache unpin pressure is active (`set_background_urgent(true)` on
-  eviction shortfall, admission blocking, starved decode reservations, or
-  deferred copy-outs), background captures promote to the 4-step streak and
-  strict 1:1 wave alternation with urgent restores.
+  and tracking an independent 64-credit peer streak normalized by `4 ms` nominal
+  peer steps (calibrated to SM120 Blackwell PCIe TP single-request decode step
+  latency, ~3–4 ms, so urgent restores never reset a waiting background
+  countdown, fast decode steps keep the exact 64/4 cadence, and longer
+  prefill/batched steps yield on wall time rather than waiting 64 long graphs).
+  Once a waiting background capture reaches its streak budget (or in a
+  peer-free gap), at most 2 urgent waves or unqueued urgent admissions may
+  preempt it before it earns a bounded wave; when GPU cache unpin pressure,
+  outbound store queue/slab backpressure (`StoreReason::Queue` or
+  `StoreReason::Slabs`), or a remote pool export (`ExportRequested`) is active
+  (`set_background_urgent(true)`, sustained until saturated outbound in-flight
+  captures finish draining), background captures promote to the 4-credit
+  streak, strict 1:1 wave alternation with urgent restores, and a duty-cycle
+  wave window (`1/5` of peer-active time, capped at `8 ms`, staying sub-step
+  `<= 3.2 ms` after 4 fast decode steps and bounding pause after `>= 40 ms`
+  prefill/batched steps) that allows consecutive configured quanta (and
+  immediately queued outbound windows) inside one lease while yielding at the
+  next quantum/D2H boundary (at most one configured batch quantum, plus
+  inter-chunk CPU emission on retained GPU-codec urgent waves) to waiting or
+  active urgent H2D restores or gate demotion. Non-urgent background captures
+  remain strictly single-quantum per wave to preserve low-concurrency decode
+  isolation.
   When a gated submission fails after cross-rank commit or an executor closes
   (including on `RankExecutor` drop) without confirming GPU drain,
   `CopyEngineGate::poison` terminally blocks all waiting and future peer-graph
@@ -583,8 +597,9 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
   as `ExecutionError::Poisoned` on failing offload or peer-copy operations.
   Background copy-gate visibility is exposed via
   `flare_host_cache_background_gate_wait_nanoseconds_total` (contended condvar
-  wait time), `flare_host_cache_background_gate_quanta_total` (acquired
-  background leases), and `flare_host_cache_background_batch_bytes` (configured
+  wait time), `flare_host_cache_background_gate_quanta_total` (executed gated
+  background D2H batch quanta: initial lease acquisitions plus continued
+  urgent-wave quanta), and `flare_host_cache_background_batch_bytes` (configured
   quantum in bytes; `0` when ungated). Outbound queue retry promotion is
   covered by the Linux-only `capture_pressure_tests` real-`DiskStore` suite and
   `phase_tests` ancestor-ordering regressions.
