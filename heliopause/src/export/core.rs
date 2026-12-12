@@ -7973,7 +7973,6 @@ mod lcm_pipeline_tests {
         assert!(report.divergences.is_empty());
 
         let meta = Metadata::open(&assembled)?;
-        assert!(meta.derivations.is_none());
         let slab_id = PayloadId::of(&slab_bytes);
         #[cfg(unix)]
         {

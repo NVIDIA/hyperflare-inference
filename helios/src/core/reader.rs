@@ -26,9 +26,19 @@ use ring::digest;
 
 pub const MANIFEST: &str = "flare.manifest";
 pub const LOCATIONS: &str = "flare.locations";
-pub const DERIVATIONS: &str = "flare.derivations";
+/// Reserved legacy primary tensor name ignored on read and omitted on assembly.
+pub const LEGACY_DERIVATIONS: &str = "flare.derivations";
 /// Prefix for external zstd-compressed signed metadata body tensors in the primary container.
 pub const EXTERNAL_BODY_PREFIX: &str = "flare.body.";
+
+/// True when `name` is reserved for primary container metadata or alignment padding.
+pub fn is_reserved_primary_tensor(name: &str) -> bool {
+    name == MANIFEST
+        || name == LOCATIONS
+        || name == LEGACY_DERIVATIONS
+        || name.starts_with(EXTERNAL_BODY_PREFIX)
+        || name.starts_with(container::ALIGNMENT_PREFIX)
+}
 
 /// Deterministic primary tensor name for one SHA-256-referenced external metadata body.
 pub fn external_body_tensor(sha256: &[u8; 32]) -> String {
@@ -58,7 +68,6 @@ pub struct Metadata {
     pub path: PathBuf,
     pub envelope: Vec<u8>,
     pub locations: wire::LocationSet,
-    pub derivations: Option<wire::DerivationSet>,
     primary: Arc<Container>,
 }
 
@@ -115,21 +124,10 @@ impl Metadata {
             wire::LocationSet::decode(read_metadata(&primary.tensor(LOCATIONS)?)?.as_slice())
                 .map_err(|e| invalid(format!("invalid payload locations: {e}")))?;
         schema::validate_locations(&locations)?;
-        let derivations = if primary.tensor_names().any(|name| name == DERIVATIONS) {
-            Some(
-                wire::DerivationSet::decode(
-                    read_metadata(&primary.tensor(DERIVATIONS)?)?.as_slice(),
-                )
-                .map_err(|e| invalid(format!("invalid payload derivations: {e}")))?,
-            )
-        } else {
-            None
-        };
         Ok(Self {
             path,
             envelope,
             locations,
-            derivations,
             primary,
         })
     }
