@@ -140,3 +140,33 @@ fn core_parameter_resolution_produces_valid_canonical_value() {
         }
     }
 }
+
+#[kani::proof]
+fn output_kind_validate_metadata_invariants() {
+    let raw: u8 = kani::any();
+    kani::assume(raw <= 7);
+    let kind = match raw {
+        0 => OutputKind::TextTokens,
+        1 => OutputKind::Logprobs,
+        2 => OutputKind::PromptLogprobs,
+        3 => OutputKind::ImageRgbU8,
+        4 => OutputKind::ImageRgbaU8,
+        5 => OutputKind::ImagePreviewRgbU8,
+        6 => OutputKind::VideoRgbU8,
+        _ => OutputKind::AudioPcmF32,
+    };
+    let rate_hz: u32 = kani::any();
+    let default_variant: bool = kani::any();
+    let timed = matches!(kind, OutputKind::VideoRgbU8 | OutputKind::AudioPcmF32);
+    match kind.validate_metadata(rate_hz, default_variant) {
+        Ok(()) => {
+            assert_eq!(timed, rate_hz > 0);
+            if kind.uses_frame_telemetry() {
+                assert!(!default_variant);
+            }
+        }
+        Err(_) => {
+            assert!(timed != (rate_hz > 0) || (kind.uses_frame_telemetry() && default_variant));
+        }
+    }
+}

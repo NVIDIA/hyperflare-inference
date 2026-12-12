@@ -37,6 +37,7 @@ use crate::{
         DiffusionStep, RequestHandle, RequestScheduler,
     },
 };
+use super::outputs::OutputCatalog;
 
 /// Resolved host input binding for one prepared diffusion graph.
 struct BoundDiffusionInput {
@@ -720,6 +721,7 @@ pub struct DiffusionRequest {
     pub vision_images: Vec<PreparedImageInput>,
     pub resolution_index: usize,
     pub total_steps: u32,
+    pub partial_images: u8,
     pub seed: u64,
     pub core_parameters: CoreParameters,
 }
@@ -733,11 +735,31 @@ pub struct DecodedImage {
     pub bytes: Vec<u8>,
 }
 
-/// Progress and completion events delivered for one image generation item.
+/// Decoded video or IEEE-float audio produced by a terminal diffusion graph.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DecodedMedia {
+    Video {
+        frames: u32,
+        width: u32,
+        height: u32,
+        rate_hz: u32,
+        bytes: Vec<u8>,
+    },
+    Audio {
+        channels: u32,
+        samples: u32,
+        rate_hz: u32,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Progress, preview, and completion events delivered for one generation item.
 #[derive(Debug)]
 pub enum DiffusionEvent {
     Progress { step: u32, total_steps: u32 },
+    Preview(DecodedImage),
     Completed(DecodedImage),
+    CompletedMedia(DecodedMedia),
     Error(Error),
 }
 
@@ -762,7 +784,7 @@ impl DiffusionGeneration {
             .unwrap_or_else(|| {
                 Error::execution(
                     ExecutionError::Worker,
-                    "diffusion worker closed without completing the image",
+                    "diffusion worker closed without completing the request",
                 )
             })
     }
@@ -826,7 +848,7 @@ pub(super) fn validate_diffusion_requests(
         if catalog.resolution(req.resolution_index).is_none() {
             return Err(Error::admission(
                 AdmissionError::Invalid,
-                "requested image resolution is not prepared by this model core",
+                "requested output resolution is not prepared by this model core",
             ));
         }
         if req.total_steps < catalog.min_steps || req.total_steps > catalog.max_steps {
@@ -950,7 +972,7 @@ pub(super) fn build_diffusion_generations(
     for (req, permit) in requests.into_iter().zip(permits) {
         let channel_cap = usize::try_from(req.total_steps)
             .unwrap_or(event_capacity)
-            .saturating_add(4)
+            .saturating_add(7)
             .max(event_capacity);
         let (tx, rx) = async_mpsc::channel(channel_cap);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1079,6 +1101,7 @@ pub(super) fn apply_diffusion_completion(
     scheduler: &mut RequestScheduler,
     active: &mut [Option<ActiveDiffusion>],
     metrics: &super::metrics::Metrics,
+    output_catalog: &OutputCatalog,
     mut completion: FrameCompletion,
     now_ns: u64,
 ) -> Result<()> {
@@ -1087,7 +1110,7 @@ pub(super) fn apply_diffusion_completion(
     let events = scheduler.complete_diffusion(completion.fence, &completion.records, timing)?;
     metrics.replay_completed(now_ns, timing, 0);
 
-    for event in events {
+    for (row, event) in events.into_iter().enumerate() {
         if event.cancelled {
             continue;
         }
@@ -1129,53 +1152,71 @@ pub(super) fn apply_diffusion_completion(
                         step: event.completed_steps,
                         total_steps: event.total_steps,
                     });
+                    let preview_limit = u32::from(entry.incoming.request.partial_images.min(3));
+                    if preview_limit > 0
+                        && event.completed_steps <= preview_limit
+                        && let Some(preview) = output_catalog.preview(completion.graph_index)
+                    {
+                        let preview_image = completion
+                            .outputs
+                            .iter()
+                            .find(|output| output.buffer_name == preview.buffer)
+                            .ok_or("diffusion_denoise completed without bound preview readback")
+                            .and_then(|readback| {
+                                let frame_bytes = (preview.width as usize)
+                                    .checked_mul(preview.height as usize)
+                                    .and_then(|pixels| pixels.checked_mul(3))
+                                    .ok_or("preview output byte extent overflow")?;
+                                let expected_bytes = frame_bytes
+                                    .checked_mul(preview.batch)
+                                    .ok_or("preview output batch extent overflow")?;
+                                if readback.dtype != Dtype::Uint8
+                                    || readback.shape
+                                        != [preview.batch, preview.height as usize, preview.width as usize, 3]
+                                    || readback.bytes.len() != expected_bytes
+                                    || row >= preview.batch
+                                {
+                                    return Err("preview output layout does not match its prepared binding");
+                                }
+                                let start = row * frame_bytes;
+                                Ok(DecodedImage {
+                                    width: preview.width,
+                                    height: preview.height,
+                                    channels: 3,
+                                    bytes: readback.bytes[start..start + frame_bytes].to_vec(),
+                                })
+                            });
+                        match preview_image {
+                            Ok(image) => entry.incoming.emit(DiffusionEvent::Preview(image)),
+                            Err(reason) => eprintln!("warning: skipping malformed diffusion preview: {reason}"),
+                        }
+                    }
                     scheduler.published_diffusion_output(event.handle, completion.fence)?;
                 }
             }
             GraphKind::DiffusionDecode => {
                 let entry = active[slot].take().unwrap();
                 let res_idx = entry.incoming.request.resolution_index;
-                let catalog = scheduler
-                    .diffusion_catalog()
-                    .ok_or("completed diffusion lane lacks a diffusion catalog")?;
-                let expected_res = catalog
-                    .resolution(res_idx)
-                    .ok_or("completed diffusion lane lacks a declared resolution")?;
-                let expected_buffer = catalog
-                    .output_buffer(res_idx)
-                    .ok_or("completed diffusion lane lacks a bound output buffer")?
-                    .to_owned();
-                let expected_channels = expected_res.channels as usize;
-                let expected_bytes = (expected_res.width as usize)
-                    .checked_mul(expected_res.height as usize)
-                    .and_then(|px| px.checked_mul(expected_channels))
-                    .ok_or("diffusion output image byte length overflow")?;
+                let variant = output_catalog
+                    .variant(res_idx)
+                    .ok_or("completed diffusion lane lacks a declared output variant")?;
                 let readback = completion
                     .outputs
                     .iter()
-                    .position(|out| out.buffer_name == expected_buffer)
+                    .position(|out| out.buffer_name == variant.buffer)
                     .map(|idx| completion.outputs.swap_remove(idx));
                 let Some(readback) = readback else {
                     entry.incoming.fail(Error::execution(
                         ExecutionError::Completion,
-                        "diffusion_decode completed without bound image output readback",
+                        "diffusion_decode completed without bound output readback",
                     ));
                     metrics.failed.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
-                let expected_shape = [
-                    1,
-                    expected_res.height as usize,
-                    expected_res.width as usize,
-                    expected_channels,
-                ];
-                if readback.dtype != Dtype::Uint8
-                    || readback.shape != expected_shape
-                    || readback.bytes.len() != expected_bytes
-                {
+                if let Err(error) = variant.validate_terminal_readback(&readback) {
                     entry.incoming.fail(Error::execution(
                         ExecutionError::Completion,
-                        "diffusion_decode output layout does not match requested resolution",
+                        error.to_string(),
                     ));
                     metrics.failed.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -1183,12 +1224,39 @@ pub(super) fn apply_diffusion_completion(
                 if entry.incoming.is_cancelled() {
                     metrics.cancelled.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    entry.incoming.emit(DiffusionEvent::Completed(DecodedImage {
-                        width: expected_res.width,
-                        height: expected_res.height,
-                        channels: expected_res.channels,
-                        bytes: readback.bytes,
-                    }));
+                    use crate::model::contract::OutputKind;
+                    match variant.kind {
+                        OutputKind::ImageRgbU8 | OutputKind::ImageRgbaU8 => {
+                            entry.incoming.emit(DiffusionEvent::Completed(DecodedImage {
+                                width: variant.shape[2] as u32,
+                                height: variant.shape[1] as u32,
+                                channels: variant.shape[3] as u8,
+                                bytes: readback.bytes,
+                            }));
+                        }
+                        OutputKind::VideoRgbU8 => {
+                            entry.incoming.emit(DiffusionEvent::CompletedMedia(
+                                DecodedMedia::Video {
+                                    frames: variant.shape[1] as u32,
+                                    width: variant.shape[3] as u32,
+                                    height: variant.shape[2] as u32,
+                                    rate_hz: variant.rate_hz,
+                                    bytes: readback.bytes,
+                                },
+                            ));
+                        }
+                        OutputKind::AudioPcmF32 => {
+                            entry.incoming.emit(DiffusionEvent::CompletedMedia(
+                                DecodedMedia::Audio {
+                                    channels: variant.shape[1] as u32,
+                                    samples: variant.shape[2] as u32,
+                                    rate_hz: variant.rate_hz,
+                                    bytes: readback.bytes,
+                                },
+                            ));
+                        }
+                        _ => return Err("nonterminal output reached diffusion decode dispatch".into()),
+                    }
                     metrics.completed.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -1374,6 +1442,7 @@ impl DiffusionExecutor for RankExecutor {
 
 struct DiffusionWorker {
     config: Arc<ModelConfig>,
+    outputs: Arc<OutputCatalog>,
     scheduler: DiffusionScheduler,
     inputs: DiffusionInputs,
     vision_inputs: Option<crate::model::Inputs>,
@@ -1391,6 +1460,7 @@ struct DiffusionWorker {
 impl DiffusionWorker {
     fn new(
         config: Arc<ModelConfig>,
+        outputs: Arc<OutputCatalog>,
         scheduler: DiffusionScheduler,
         inputs: DiffusionInputs,
         vision_inputs: Option<crate::model::Inputs>,
@@ -1407,6 +1477,7 @@ impl DiffusionWorker {
         active.resize_with(slots, || None);
         Self {
             config,
+            outputs,
             scheduler,
             inputs,
             vision_inputs,
@@ -1590,6 +1661,7 @@ impl DiffusionWorker {
                 self.scheduler.as_request_scheduler_mut(),
                 &mut self.active,
                 &self.metrics,
+                &self.outputs,
                 completion,
                 now_ns,
             )?;
@@ -1697,6 +1769,7 @@ pub struct DiffusionRuntime {
     healthy: Arc<AtomicBool>,
     config: Arc<ModelConfig>,
     catalog: Arc<DiffusionCatalog>,
+    outputs: Arc<OutputCatalog>,
     capabilities: Arc<CoreCapabilities>,
     event_capacity: usize,
     capacity: Arc<Semaphore>,
@@ -1727,6 +1800,7 @@ fn collect_async_transfer_health(
 struct PreparedDiffusionStartup {
     config: Arc<ModelConfig>,
     catalog: Arc<DiffusionCatalog>,
+    outputs: Arc<OutputCatalog>,
     capabilities: Arc<CoreCapabilities>,
     scheduler: DiffusionScheduler,
     inputs: DiffusionInputs,
@@ -1807,8 +1881,8 @@ impl DiffusionRuntime {
             return Err("invalid native request/event queue capacity".into());
         }
         let capabilities = CoreCapabilities::from_contract(&config.contract, manifest)?;
-        let catalog = DiffusionCatalog::from_contract(manifest, &config.contract)?
-            .with_max_active(config.limits.max_active)?;
+        let (catalog, outputs) = OutputCatalog::from_contract(manifest, &config.contract)?;
+        let catalog = catalog.with_max_active(config.limits.max_active)?;
         let scheduler = DiffusionScheduler::new(catalog.clone(), policy)?;
         let inputs = DiffusionInputs::new(&config, manifest)?;
         let vision_inputs = if config.contract.vision.enabled() {
@@ -1829,6 +1903,7 @@ impl DiffusionRuntime {
         Ok(PreparedDiffusionStartup {
             config: Arc::new(config),
             catalog: Arc::new(catalog),
+            outputs: Arc::new(outputs),
             capabilities: Arc::new(capabilities),
             scheduler,
             inputs,
@@ -1850,6 +1925,7 @@ impl DiffusionRuntime {
         let PreparedDiffusionStartup {
             config,
             catalog,
+            outputs,
             capabilities,
             scheduler,
             inputs,
@@ -1870,6 +1946,7 @@ impl DiffusionRuntime {
         let worker_health = healthy.clone();
         let worker_finished = finished.clone();
         let worker_metrics = metrics.clone();
+        let worker_outputs = outputs.clone();
 
         let thread = thread::Builder::new()
             .name("flare-diffusion".into())
@@ -1889,6 +1966,7 @@ impl DiffusionRuntime {
                 };
                 let mut worker = DiffusionWorker::new(
                     worker_config,
+                    worker_outputs,
                     scheduler,
                     inputs,
                     vision_inputs,
@@ -1948,6 +2026,7 @@ impl DiffusionRuntime {
                 healthy,
                 config,
                 catalog,
+                outputs,
                 capabilities,
                 event_capacity,
                 capacity,
@@ -1995,6 +2074,10 @@ impl DiffusionRuntime {
 
     pub fn capabilities(&self) -> &CoreCapabilities {
         &self.capabilities
+    }
+
+    pub(super) fn outputs(&self) -> &Arc<OutputCatalog> {
+        &self.outputs
     }
 
     pub fn healthy(&self) -> bool {
@@ -2143,6 +2226,102 @@ pub(crate) mod tests {
     pub(crate) struct RecordedSubmission {
         pub(crate) kind: GraphKind,
         pub(crate) uploads: HashMap<String, Vec<u8>>,
+    }
+
+    pub(crate) fn test_media_manifest_and_config(
+        kind: OutputKind,
+    ) -> (ExecutionManifest, ModelConfig) {
+        let (mut manifest, mut config) = test_diffusion_manifest_and_config(Vec::new());
+        manifest.graphs.truncate(5);
+        config.contract.graphs.truncate(5);
+        manifest.graphs.remove(3);
+        config.contract.graphs.remove(3);
+        manifest
+            .buffers
+            .retain(|buffer| !matches!(buffer.name.as_str(), "rgb_16x16" | "rgb_32x16"));
+        let (dtype, shape, rate_hz) = match kind {
+            OutputKind::VideoRgbU8 => (Dtype::Uint8, vec![1, 2, 16, 16, 3], 24),
+            OutputKind::AudioPcmF32 => (Dtype::Float32, vec![1, 2, 480], 48000),
+            _ => panic!("media fixture requires video or audio"),
+        };
+        let address = manifest
+            .buffers
+            .iter()
+            .map(|buffer| (buffer.address + buffer.nbytes + 255) & !255)
+            .max()
+            .unwrap();
+        let mut strides = vec![1usize; shape.len()];
+        for index in (0..shape.len() - 1).rev() {
+            strides[index] = strides[index + 1] * shape[index + 1];
+        }
+        manifest.buffers.push(BufferDescriptor {
+            name: "media".into(),
+            address,
+            nbytes: shape.iter().product::<usize>() * dtype.size(),
+            dtype,
+            shape,
+            strides,
+        });
+        manifest.graphs[3].output_bindings[0].buffer_name = "media".into();
+        config.contract.graphs[3].outputs = vec![OutputBinding {
+            buffer: "media".into(),
+            kind,
+            rate_hz,
+            default_variant: true,
+        }];
+        (manifest, config)
+    }
+
+    pub(crate) fn test_batched_preview_manifest_and_config() -> (ExecutionManifest, ModelConfig) {
+        let (mut manifest, mut config) = test_diffusion_manifest_and_config(Vec::new());
+        for index in [5usize, 3, 1] {
+            manifest.graphs.remove(index);
+            config.contract.graphs.remove(index);
+        }
+        add_test_preview_output(&mut manifest, &mut config);
+        (manifest, config)
+    }
+
+    pub(crate) fn add_test_preview_output(
+        manifest: &mut ExecutionManifest,
+        config: &mut ModelConfig,
+    ) {
+        let denoise = manifest
+            .graphs
+            .iter()
+            .enumerate()
+            .filter(|(_, graph)| graph.kind == GraphKind::DiffusionDenoise)
+            .map(|(index, graph)| (index, graph.batch_capacity))
+            .collect::<Vec<_>>();
+        for (graph_index, batch) in denoise {
+            let name = format!("preview_{graph_index}");
+            let address = manifest
+                .buffers
+                .iter()
+                .map(|buffer| (buffer.address + buffer.nbytes + 255) & !255)
+                .max()
+                .unwrap();
+            manifest.buffers.push(BufferDescriptor {
+                name: name.clone(),
+                address,
+                nbytes: batch * 4 * 4 * 3,
+                dtype: Dtype::Uint8,
+                shape: vec![batch, 4, 4, 3],
+                strides: vec![4 * 4 * 3, 4 * 3, 3, 1],
+            });
+            manifest.graphs[graph_index]
+                .output_bindings
+                .push(OutputReadback {
+                    buffer_name: name.clone(),
+                    rank_zero_only: true,
+                });
+            config.contract.graphs[graph_index].outputs.push(OutputBinding {
+                buffer: name,
+                kind: OutputKind::ImagePreviewRgbU8,
+                rate_hz: 0,
+                default_variant: false,
+            });
+        }
     }
 
     pub(crate) struct MockDiffusionExecutor {
@@ -2299,7 +2478,30 @@ pub(crate) mod tests {
                         let buf = self.manifest.buffer(&binding.buffer_name).unwrap();
                         let height = buf.shape[1] as u32;
                         let width = buf.shape[2] as u32;
-                        let bytes = (self.rgb_generator)(width, height, seed);
+                        let bytes = match buf.dtype {
+                            Dtype::Uint8 => {
+                                let item = (self.rgb_generator)(width, height, seed);
+                                let item_count = buf.nbytes / item.len();
+                                let mut bytes = Vec::with_capacity(buf.nbytes);
+                                for index in 0..item_count {
+                                    bytes.extend_from_slice(&(self.rgb_generator)(
+                                        width,
+                                        height,
+                                        seed.wrapping_add(index as u64),
+                                    ));
+                                }
+                                bytes
+                            }
+                            Dtype::Float32 => {
+                                let mut bytes = Vec::with_capacity(buf.nbytes);
+                                for index in 0..buf.nbytes / 4 {
+                                    let sample = ((seed as usize + index) % 2000) as f32 / 1000.0 - 1.0;
+                                    bytes.extend_from_slice(&sample.to_le_bytes());
+                                }
+                                bytes
+                            }
+                            _ => panic!("unsupported mock bulk output dtype"),
+                        };
                         BufferReadback {
                             buffer_name: binding.buffer_name.clone(),
                             dtype: buf.dtype,
@@ -2720,6 +2922,7 @@ pub(crate) mod tests {
             vision_images: Vec::new(),
             resolution_index: 1,
             total_steps: 4,
+            partial_images: 0,
             seed: 987_654_321,
             core_parameters,
         };
@@ -2880,6 +3083,7 @@ pub(crate) mod tests {
                 vision_images: Vec::new(),
                 resolution_index: 0,
                 total_steps: 2,
+                partial_images: 0,
                 seed: 7,
                 core_parameters: BTreeMap::new(),
             }])
@@ -3059,6 +3263,7 @@ pub(crate) mod tests {
             vision_images: Vec::new(),
             resolution_index: 0,
             total_steps: 4,
+            partial_images: 0,
             seed: 42,
             core_parameters: BTreeMap::new(),
         };
@@ -3105,6 +3310,7 @@ pub(crate) mod tests {
             vision_images: Vec::new(),
             resolution_index: 0,
             total_steps: 4,
+            partial_images: 0,
             seed: 43,
             core_parameters: BTreeMap::new(),
         };
@@ -3474,6 +3680,7 @@ pub(crate) mod tests {
                 vision_images: vec![img0, img1],
                 resolution_index: 0,
                 total_steps: 2,
+                partial_images: 0,
                 seed: 51,
                 core_parameters: BTreeMap::new(),
             }])
@@ -3487,10 +3694,12 @@ pub(crate) mod tests {
                     assert_eq!(total_steps, 2);
                     progress_steps.push(step);
                 }
+                DiffusionEvent::Preview(_) => {}
                 DiffusionEvent::Completed(img) => {
                     decoded = Some(img);
                     break;
                 }
+                DiffusionEvent::CompletedMedia(_) => panic!("expected image output"),
                 DiffusionEvent::Error(err) => panic!("unexpected diffusion error: {err}"),
             }
         }
@@ -3567,6 +3776,7 @@ pub(crate) mod tests {
                 vision_images: Vec::new(),
                 resolution_index: 1,
                 total_steps: 1,
+                partial_images: 0,
                 seed: 73,
                 core_parameters: BTreeMap::new(),
             }])
@@ -3654,6 +3864,7 @@ pub(crate) mod tests {
                 vision_images: vec![img],
                 resolution_index: 0,
                 total_steps: 2,
+                partial_images: 0,
                 seed,
                 core_parameters: BTreeMap::new(),
             }
@@ -3736,7 +3947,8 @@ pub(crate) mod tests {
                         done = Some(img);
                         break;
                     }
-                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Progress { .. } | DiffusionEvent::Preview(_) => {}
+                    DiffusionEvent::CompletedMedia(_) => panic!("expected image output"),
                     DiffusionEvent::Error(err) => panic!("unexpected error on req {idx}: {err}"),
                 }
             }
@@ -3818,6 +4030,7 @@ pub(crate) mod tests {
                 vision_images: vec![img],
                 resolution_index: 0,
                 total_steps: 1,
+                partial_images: 0,
                 seed,
                 core_parameters: BTreeMap::new(),
             }
@@ -3860,7 +4073,8 @@ pub(crate) mod tests {
                     completed = Some(img);
                     break;
                 }
-                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::Progress { .. } | DiffusionEvent::Preview(_) => {}
+                DiffusionEvent::CompletedMedia(_) => panic!("expected image output"),
                 DiffusionEvent::Error(err) => panic!("survivor failed: {err}"),
             }
         }
@@ -3910,7 +4124,7 @@ pub(crate) mod tests {
         assert_eq!(catalog.resolutions[0].channels, 4);
         assert_eq!(catalog.resolutions[1].channels, 3);
 
-        // Non-image output kind on a DiffusionDecode graph must be rejected by DiffusionCatalog.
+        // Reinterpreting RGBA pixels as video without a frame dimension or rate is invalid.
         let mut bad_config = config.clone();
         bad_config
             .contract
@@ -3960,6 +4174,7 @@ pub(crate) mod tests {
                 vision_images: Vec::new(),
                 resolution_index: 0,
                 total_steps: 2,
+                partial_images: 0,
                 seed: 19,
                 core_parameters: BTreeMap::new(),
             }])
@@ -3972,7 +4187,8 @@ pub(crate) mod tests {
                     completed = Some(img);
                     break;
                 }
-                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::Progress { .. } | DiffusionEvent::Preview(_) => {}
+                DiffusionEvent::CompletedMedia(_) => panic!("expected image output"),
                 DiffusionEvent::Error(err) => panic!("unexpected RGBA8 diffusion error: {err}"),
             }
         }

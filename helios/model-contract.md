@@ -181,8 +181,15 @@ buffers; cores that declare any `GraphContract.outputs` entry derive every
 output capability solely from those bindings. Discovery endpoints
 (`/v1/models`, `/v1/model/info`, `/api/show`), mDNS `protocols`
 advertisement, and HTTP route admission consume `CoreCapabilities` directly.
-Serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
-`AUDIO_PCM_F32` are designed, not implemented.
+Serving routes implement `IMAGE_PREVIEW_RGB_U8` as bounded
+`image_generation.partial_image` (`/v1/images/generations`) or
+`image_edit.partial_image` (`/v1/images/edits`, JSON or multipart) SSE events
+when an image request sets `stream: true` and `partial_images` to 1 through 3.
+`VIDEO_RGB_U8` is served by
+`POST /v1/videos/generations` as uncompressed RGB AVI at the declared `rate_hz`.
+`AUDIO_PCM_F32` is served by `POST /v1/audio/generations` as IEEE-float WAV at
+the declared `rate_hz`; non-finite PCM samples fail completion. Multi-item video
+and audio responses use length-delimited `multipart/mixed` framing.
 
 ### Iterative diffusion and omni graphs
 

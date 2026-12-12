@@ -40,11 +40,22 @@ pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [Strin
 }
 
 impl ModelCatalog {
+    #[cfg(test)]
     fn new(
         model: &ModelConfig,
         capabilities: &CoreCapabilities,
         served_names: &[String],
         thinking_token_budget: Option<u32>,
+    ) -> Self {
+        Self::new_with_outputs(model, capabilities, served_names, thinking_token_budget, None)
+    }
+
+    fn new_with_outputs(
+        model: &ModelConfig,
+        capabilities: &CoreCapabilities,
+        served_names: &[String],
+        thinking_token_budget: Option<u32>,
+        outputs: Option<&super::outputs::OutputCatalog>,
     ) -> Self {
         // The timestamp describes this serving instance, not the source checkpoint.
         let created = SystemTime::now()
@@ -141,6 +152,12 @@ impl ModelCatalog {
                 json!(limits.map_or(0, |l| l.max_encoded_bytes)),
             );
         }
+        let video_resolutions = outputs
+            .map(|catalog| catalog.resolutions(Modality::Video))
+            .unwrap_or_default();
+        let default_video_resolution = outputs
+            .and_then(|catalog| catalog.default_resolution(Modality::Video))
+            .unwrap_or_default();
         if produces_image {
             let resolutions: Vec<String> = capabilities
                 .image_outputs
@@ -154,6 +171,17 @@ impl ModelCatalog {
             flare.insert("resolutions".into(), json!(resolutions));
             flare.insert("default_resolution".into(), json!(default_resolution));
             flare.insert("image_editing".into(), json!(capabilities.image_editing));
+        }
+        if capabilities.produces(Modality::Video) && !video_resolutions.is_empty() {
+            flare.insert("video_resolutions".into(), json!(&video_resolutions));
+            flare.insert(
+                "default_video_resolution".into(),
+                json!(&default_video_resolution),
+            );
+            if !produces_image {
+                flare.insert("resolutions".into(), json!(&video_resolutions));
+                flare.insert("default_resolution".into(), json!(&default_video_resolution));
+            }
         }
         if let Some(bounds) = capabilities.iteration_bounds {
             flare.insert(
@@ -216,6 +244,8 @@ impl ModelCatalog {
             "image_generation"
         } else if capabilities.produces(Modality::Video) {
             "video_generation"
+        } else if capabilities.produces(Modality::Audio) {
+            "audio_generation"
         } else {
             "chat"
         };
@@ -233,6 +263,12 @@ impl ModelCatalog {
             if capabilities.image_editing {
                 supported_endpoints.push("/v1/images/edits");
             }
+        }
+        if capabilities.produces(Modality::Video) {
+            supported_endpoints.push("/v1/videos/generations");
+        }
+        if capabilities.produces(Modality::Audio) {
+            supported_endpoints.push("/v1/audio/generations");
         }
         let mut info_fields = serde_json::Map::new();
         info_fields.insert("mode".into(), json!(mode));
@@ -255,6 +291,14 @@ impl ModelCatalog {
             info_fields.insert("supported_sizes".into(), json!(resolutions));
             info_fields.insert("default_size".into(), json!(default_resolution));
         }
+        if capabilities.produces(Modality::Video) && !video_resolutions.is_empty() {
+            info_fields.insert("video_supported_sizes".into(), json!(&video_resolutions));
+            info_fields.insert("default_video_size".into(), json!(&default_video_resolution));
+            if !produces_image {
+                info_fields.insert("supported_sizes".into(), json!(&video_resolutions));
+                info_fields.insert("default_size".into(), json!(&default_video_resolution));
+            }
+        }
         let model_info = json!({
             "model_name": id,
             "model_info": Value::Object(info_fields),
@@ -274,6 +318,12 @@ impl ModelCatalog {
         }
         if produces_image {
             ollama_capabilities.push("image_generation");
+        }
+        if capabilities.produces(Modality::Video) {
+            ollama_capabilities.push("video_generation");
+        }
+        if capabilities.produces(Modality::Audio) {
+            ollama_capabilities.push("audio_generation");
         }
         let details = json!({
             "parent_model": "",
@@ -319,6 +369,7 @@ pub(super) fn router<S>(
     capabilities: &CoreCapabilities,
     served_names: &[String],
     thinking_token_budget: Option<u32>,
+    outputs: Option<&super::outputs::OutputCatalog>,
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -331,11 +382,12 @@ where
         .route("/model/info", get(model_info))
         .route("/api/tags", get(ollama_list))
         .route("/api/show", post(ollama_show))
-        .with_state(Arc::new(ModelCatalog::new(
+        .with_state(Arc::new(ModelCatalog::new_with_outputs(
             model,
             capabilities,
             served_names,
             thinking_token_budget,
+            outputs,
         )))
 }
 
@@ -711,7 +763,7 @@ mod tests {
         ]
         .map(String::from);
         let model = config();
-        let router = router::<()>(&model, &capabilities_for(&model), &aliases, None)
+        let router = router::<()>(&model, &capabilities_for(&model), &aliases, None, None)
             .layer(axum::extract::DefaultBodyLimit::max(1024));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -780,7 +832,7 @@ mod tests {
         ]
         .map(String::from);
         let model = config();
-        let router = router::<()>(&model, &capabilities_for(&model), &aliases, Some(1536));
+        let router = router::<()>(&model, &capabilities_for(&model), &aliases, Some(1536), None);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -837,5 +889,41 @@ mod tests {
         .await;
         serving.abort();
         result.unwrap();
+    }
+
+    #[test]
+    fn video_models_advertise_prepared_resolutions() {
+        use crate::{
+            model::contract::OutputKind,
+            server::{
+                diffusion_runtime::tests::test_media_manifest_and_config,
+                outputs::OutputCatalog,
+            },
+        };
+        let (manifest, model) = test_media_manifest_and_config(OutputKind::VideoRgbU8);
+        let capabilities = CoreCapabilities::from_contract(&model.contract, &manifest).unwrap();
+        let (_, outputs) = OutputCatalog::from_contract(&manifest, &model.contract).unwrap();
+        let catalog =
+            ModelCatalog::new_with_outputs(&model, &capabilities, &[], None, Some(&outputs));
+        assert_eq!(catalog.card["flare"]["video_resolutions"], json!(["16x16"]));
+        assert_eq!(catalog.card["flare"]["default_video_resolution"], json!("16x16"));
+        assert_eq!(catalog.card["flare"]["resolutions"], json!(["16x16"]));
+        assert_eq!(catalog.card["flare"]["default_resolution"], json!("16x16"));
+        assert_eq!(
+            catalog.model_info["model_info"]["video_supported_sizes"],
+            json!(["16x16"])
+        );
+        assert_eq!(
+            catalog.model_info["model_info"]["default_video_size"],
+            json!("16x16")
+        );
+        assert_eq!(
+            catalog.model_info["model_info"]["supported_sizes"],
+            json!(["16x16"])
+        );
+        assert_eq!(
+            catalog.model_info["model_info"]["default_size"],
+            json!("16x16")
+        );
     }
 }

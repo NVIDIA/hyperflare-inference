@@ -112,6 +112,7 @@ pub struct DiffusionGraphEntry {
     pub graph_index: usize,
     pub kind: GraphKind,
     pub profile: u32,
+    pub cost_profile: u32,
     pub batch_capacity: usize,
     pub token_capacity: usize,
     pub output_width: u32,
@@ -123,14 +124,14 @@ impl DiffusionGraphEntry {
     pub fn cost_key(self) -> DiffusionCostKey {
         DiffusionCostKey {
             kind: self.kind,
-            profile: self.profile,
+            profile: self.cost_profile,
             batch: self.batch_capacity,
         }
     }
 }
 
-/// Output image geometry, channel count (`3` for RGB8, `4` for RGBA8), and latent patch-token
-/// count derived from a `DiffusionDecode` port.
+/// Terminal geometry and latent patch-token count. Images and video use pixel dimensions;
+/// audio uses sample count and channel count with no color channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffusionResolution {
     pub width: u32,
@@ -151,7 +152,6 @@ pub struct DiffusionCatalog {
     pub min_steps: u32,
     pub max_steps: u32,
     pub default_steps: u32,
-    pub default_resolution: usize,
     pub encode_graphs: Vec<DiffusionGraphEntry>,
     pub denoise_graphs: Vec<DiffusionGraphEntry>,
     pub decode_graphs: Vec<DiffusionGraphEntry>,
@@ -177,13 +177,9 @@ impl DiffusionCatalog {
         if state_rows < manifest.max_active || state_rows > REQUEST_LANES {
             return Err("diffusion catalog state_rows must cover max_active within 1..=64".into());
         }
-        if capabilities.image_outputs.is_empty() {
-            return Err("diffusion catalog declares no image output variants".into());
-        }
-
-        let default_resolution = capabilities
-            .default_image_output_index()
-            .ok_or("diffusion catalog lacks a default image output")?;
+        // Image requests use CoreCapabilities indices, even when another modality's
+        // graph appears first in the manifest. Append non-image profiles after them.
+        let mut output_graphs = Vec::with_capacity(capabilities.image_outputs.len());
         let mut resolutions = Vec::with_capacity(capabilities.image_outputs.len());
         let mut output_buffers = Vec::with_capacity(capabilities.image_outputs.len());
         let mut seen_resolutions = HashSet::with_capacity(capabilities.image_outputs.len());
@@ -219,6 +215,40 @@ impl DiffusionCatalog {
                 patch_tokens: variant.patch_tokens,
             });
             output_buffers.push(variant.buffer.clone());
+            output_graphs.push(variant.graph_index);
+        }
+        let mut media_sizes = HashSet::new();
+        for (index, graph) in manifest.graphs.iter().enumerate() {
+            use crate::model::contract::OutputKind;
+            for output in &contract.graph(&graph.name)?.outputs {
+                if !matches!(output.kind, OutputKind::VideoRgbU8 | OutputKind::AudioPcmF32) {
+                    continue;
+                }
+                if graph.kind != GraphKind::DiffusionDecode {
+                    return Err("terminal media outputs require diffusion_decode graphs".into());
+                }
+                let shape = &manifest.buffer(&output.buffer)?.shape;
+                let (width, height, channels) = if output.kind == OutputKind::VideoRgbU8 {
+                    u32::try_from(shape[1]).map_err(|_| "video frame count exceeds u32")?;
+                    (shape[3], shape[2], 3)
+                } else {
+                    (shape[2], shape[1], 0)
+                };
+                if !media_sizes.insert((channels, width, height)) {
+                    return Err("duplicate terminal media geometry".into());
+                }
+                resolutions.push(DiffusionResolution {
+                    width: u32::try_from(width).map_err(|_| "media width exceeds u32")?,
+                    height: u32::try_from(height).map_err(|_| "media height exceeds u32")?,
+                    channels,
+                    patch_tokens: graph.token_capacity as u64,
+                });
+                output_buffers.push(output.buffer.clone());
+                output_graphs.push(index);
+            }
+        }
+        if resolutions.is_empty() {
+            return Err("diffusion catalog declares no terminal output variants".into());
         }
 
         let mut encode_graphs = Vec::new();
@@ -263,6 +293,7 @@ impl DiffusionCatalog {
                         graph_index,
                         kind: graph.kind,
                         profile,
+                        cost_profile: profile,
                         batch_capacity: graph.batch_capacity,
                         token_capacity: graph.token_capacity,
                         output_width: 0,
@@ -287,6 +318,7 @@ impl DiffusionCatalog {
                         graph_index,
                         kind: graph.kind,
                         profile,
+                        cost_profile: profile,
                         batch_capacity: graph.batch_capacity,
                         token_capacity: graph.token_capacity,
                         output_width: 0,
@@ -298,29 +330,31 @@ impl DiffusionCatalog {
                     if graph.batch_capacity != 1 {
                         return Err("diffusion_decode graphs require batch_capacity == 1".into());
                     }
-                    let res_idx = capabilities
-                        .image_outputs
-                        .iter()
-                        .position(|variant| variant.graph_index == graph_index)
-                        .ok_or_else(|| {
-                            format!(
-                                "diffusion_decode graph {} lacks an image output binding",
-                                graph.name
-                            )
-                        })?;
-                    let variant = &capabilities.image_outputs[res_idx];
-                    let profile = u32::try_from(res_idx)
-                        .map_err(|_| "resolution index exceeds u32")?;
-                    DiffusionGraphEntry {
-                        graph_index,
-                        kind: graph.kind,
-                        profile,
-                        batch_capacity: graph.batch_capacity,
-                        token_capacity: graph.token_capacity,
-                        output_width: variant.width,
-                        output_height: variant.height,
-                        has_output_bindings: !graph.output_bindings.is_empty(),
+                    let mut first_profile = None;
+                    for (idx, &owner) in output_graphs.iter().enumerate() {
+                        if owner != graph_index {
+                            continue;
+                        }
+                        let profile = u32::try_from(idx).map_err(|_| "resolution index exceeds u32")?;
+                        let cost_profile = *first_profile.get_or_insert(profile);
+                        let variant = &resolutions[idx];
+                        decode_graphs.push(DiffusionGraphEntry {
+                            graph_index,
+                            kind: graph.kind,
+                            profile,
+                            cost_profile,
+                            batch_capacity: graph.batch_capacity,
+                            token_capacity: graph.token_capacity,
+                            output_width: variant.width,
+                            output_height: variant.height,
+                            has_output_bindings: !graph.output_bindings.is_empty(),
+                        });
                     }
+                    let found = first_profile.is_some();
+                    if !found {
+                        return Err(format!("diffusion_decode graph {} lacks a terminal output", graph.name).into());
+                    }
+                    continue;
                 }
                 _ => unreachable!(),
             };
@@ -330,7 +364,6 @@ impl DiffusionCatalog {
             match entry.kind {
                 GraphKind::DiffusionEncode => encode_graphs.push(entry),
                 GraphKind::DiffusionDenoise => denoise_graphs.push(entry),
-                GraphKind::DiffusionDecode => decode_graphs.push(entry),
                 _ => unreachable!(),
             }
         }
@@ -389,7 +422,6 @@ impl DiffusionCatalog {
             min_steps: bounds.min_steps,
             max_steps: bounds.max_steps,
             default_steps: bounds.default_steps,
-            default_resolution,
             encode_graphs,
             denoise_graphs,
             decode_graphs,
@@ -491,6 +523,7 @@ impl DiffusionCatalog {
             graph_index: idx,
             kind: GraphKind::Vision,
             profile,
+            cost_profile: profile,
             batch_capacity: 1,
             token_capacity: patch_capacity,
             output_width: 0,
@@ -517,7 +550,7 @@ impl DiffusionCatalog {
         self.encode_graphs
             .iter()
             .chain(&self.denoise_graphs)
-            .chain(&self.decode_graphs)
+            .chain(self.decode_graphs.iter().filter(|g| g.profile == g.cost_profile))
             .map(|g| g.cost_key())
             .chain(self.vision_graphs.iter().map(|&(_, cap)| DiffusionCostKey {
                 kind: GraphKind::Vision,
@@ -1198,7 +1231,7 @@ impl RequestScheduler {
                 }
                 let entry = *diff
                     .catalog
-                    .graph(req.decode_graph_index)
+                    .decode_graph_for_resolution(req.spec.resolution_index)
                     .expect("validated decode graph");
                 let duration_ns = diff.costs.duration(entry.cost_key()).unwrap_or(0);
                 let duration_ms = duration_ns as f64 / 1e6;
@@ -1446,10 +1479,26 @@ impl RequestScheduler {
             if diff.frame_owner[parity].is_some() {
                 return Err("submission frame parity is still owned".into());
             }
-            let entry = diff
-                .catalog
-                .graph_entry(plan.step.graph_index)
-                .ok_or("unknown diffusion graph index")?;
+            let entry = if plan.step.kind == GraphKind::DiffusionDecode {
+                let slot = plan.step.lanes[0].slot;
+                let req = self
+                    .slots
+                    .get(slot)
+                    .and_then(|s| s.diffusion.as_ref())
+                    .ok_or("unknown diffusion slot")?;
+                let entry = *diff
+                    .catalog
+                    .decode_graph_for_resolution(req.spec.resolution_index)
+                    .ok_or("unknown diffusion decode resolution")?;
+                if entry.graph_index != plan.step.graph_index {
+                    return Err("diffusion plan graph metadata mismatch".into());
+                }
+                entry
+            } else {
+                diff.catalog
+                    .graph_entry(plan.step.graph_index)
+                    .ok_or("unknown diffusion graph index")?
+            };
             if entry.kind != plan.step.kind || entry.cost_key() != plan.cost_key {
                 return Err("diffusion plan graph metadata mismatch".into());
             }
@@ -6371,5 +6420,265 @@ mod omni_tests {
             )
             .unwrap();
         assert_eq!(scheduler.diffusion_image_slot(h1).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn multi_output_decode_graph_shares_cost_key_and_completes_second_variant() {
+        use crate::execution::{BufferDescriptor, Dtype, OutputReadback};
+        use crate::model::{
+            VisionCapabilities,
+            contract::{
+                CacheContract, FrontendContract, GraphContract, GraphOperation, IterationBounds,
+                OutputBinding, OutputKind, PreparedContract,
+            },
+        };
+
+        let graphs = vec![
+            GraphDescriptor {
+                name: "encode".into(),
+                kind: GraphKind::DiffusionEncode,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 1,
+                token_capacity: 64,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                output_bindings: vec![],
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "denoise".into(),
+                kind: GraphKind::DiffusionDenoise,
+                sampling_mode: SamplingMode::General,
+                handle: 2,
+                batch_capacity: 1,
+                token_capacity: 16,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                output_bindings: vec![],
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "decode_shared".into(),
+                kind: GraphKind::DiffusionDecode,
+                sampling_mode: SamplingMode::General,
+                handle: 3,
+                batch_capacity: 1,
+                token_capacity: 16,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                output_bindings: vec![
+                    OutputReadback {
+                        buffer_name: "video_out".into(),
+                        rank_zero_only: true,
+                    },
+                    OutputReadback {
+                        buffer_name: "audio_out".into(),
+                        rank_zero_only: true,
+                    },
+                ],
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            },
+        ];
+        let contract = PreparedContract {
+            version: 3,
+            vocabulary: 0,
+            input_vocabulary: 128,
+            cache: CacheContract {
+                codec_layout: None,
+                page_tokens: 0,
+                regions: vec![],
+                page_tables: vec![],
+            },
+            vision: VisionCapabilities::disabled(),
+            frontend: FrontendContract {
+                tools: None,
+                reasoning: None,
+                image_preparation: None,
+                image_layout: None,
+                rejected_tokens: vec![],
+                position_dimensions: 0,
+                assistant_marker: String::new(),
+                message_end_markers: vec![],
+                prefix_boundary: None,
+                image_tokens: None,
+            },
+            iteration_bounds: Some(IterationBounds {
+                min_steps: 1,
+                max_steps: 4,
+                default_steps: 1,
+            }),
+            core_parameters: vec![],
+            graphs: vec![
+                GraphContract {
+                    graph: "encode".into(),
+                    kind: GraphOperation::DiffusionEncode,
+                    inputs: vec![],
+                    state: vec![],
+                    state_rows_per_request: 1,
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    pending_token: None,
+                    tuned_bindings: vec![],
+                    outputs: vec![],
+                },
+                GraphContract {
+                    graph: "denoise".into(),
+                    kind: GraphOperation::DiffusionDenoise,
+                    inputs: vec![],
+                    state: vec![],
+                    state_rows_per_request: 1,
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    pending_token: None,
+                    tuned_bindings: vec![],
+                    outputs: vec![],
+                },
+                GraphContract {
+                    graph: "decode_shared".into(),
+                    kind: GraphOperation::DiffusionDecode,
+                    inputs: vec![],
+                    state: vec![],
+                    state_rows_per_request: 1,
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    pending_token: None,
+                    tuned_bindings: vec![],
+                    outputs: vec![
+                        OutputBinding {
+                            buffer: "video_out".into(),
+                            kind: OutputKind::VideoRgbU8,
+                            rate_hz: 24,
+                            default_variant: true,
+                        },
+                        OutputBinding {
+                            buffer: "audio_out".into(),
+                            kind: OutputKind::AudioPcmF32,
+                            rate_hz: 48_000,
+                            default_variant: true,
+                        },
+                    ],
+                },
+            ],
+        };
+        let manifest = ExecutionManifest {
+            engram: None,
+            collectives: None,
+            async_transfers: None,
+            cache: None,
+            offload: None,
+            abi_version: crate::execution::ABI_VERSION,
+            completion_token_capacity: 8,
+            context: 0,
+            device: 0,
+            max_active: 2,
+            input_frame_bytes: 4096,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            buffers: vec![
+                BufferDescriptor {
+                    name: "video_out".into(),
+                    address: 0x100_000,
+                    nbytes: 2 * 4 * 4 * 3,
+                    dtype: Dtype::Uint8,
+                    shape: vec![1, 2, 4, 4, 3],
+                    strides: vec![],
+                },
+                BufferDescriptor {
+                    name: "audio_out".into(),
+                    address: 0x200_000,
+                    nbytes: 2 * 8 * 4,
+                    dtype: Dtype::Float32,
+                    shape: vec![1, 2, 8],
+                    strides: vec![],
+                },
+            ],
+            graphs,
+            peer_copy_graphs: vec![],
+            tuning_graphs: vec![],
+            persistent_workers: vec![],
+        };
+        let catalog = DiffusionCatalog::from_contract(&manifest, &contract).unwrap();
+        assert_eq!(catalog.decode_graphs.len(), 2);
+        assert_eq!(catalog.decode_graphs[0].graph_index, 2);
+        assert_eq!(catalog.decode_graphs[1].graph_index, 2);
+        assert_eq!(catalog.decode_graphs[0].profile, 0);
+        assert_eq!(catalog.decode_graphs[1].profile, 1);
+        assert_eq!(
+            catalog.decode_graphs[0].cost_key(),
+            catalog.decode_graphs[1].cost_key()
+        );
+        assert_eq!(
+            catalog
+                .all_cost_keys()
+                .filter(|k| k.kind == GraphKind::DiffusionDecode)
+                .count(),
+            1
+        );
+
+        let mut scheduler =
+            DiffusionScheduler::new(catalog, DiffusionPolicyConfig::default()).unwrap();
+        let slots = scheduler.catalog().max_active;
+        let handle = scheduler
+            .admit(
+                DiffusionRequestSpec {
+                    resolution_index: 1,
+                    prompt_tokens: 8,
+                    total_steps: 1,
+                    vision_patches: vec![],
+                },
+                0,
+            )
+            .unwrap();
+        let mut t = 0u64;
+        for fence_id in 1..=3u64 {
+            let plan = scheduler.plan(t).unwrap();
+            if fence_id == 3 {
+                assert_eq!(plan.step.kind, GraphKind::DiffusionDecode);
+                assert_eq!(plan.step.graph_index, 2);
+                assert_eq!(
+                    plan.cost_key,
+                    DiffusionCostKey {
+                        kind: GraphKind::DiffusionDecode,
+                        profile: 0,
+                        batch: 1,
+                    }
+                );
+            }
+            scheduler.commit(&plan, Fence(fence_id), t).unwrap();
+            t += 5 * MS;
+            scheduler
+                .complete(
+                    Fence(fence_id),
+                    &diff_records(&plan.step, Fence(fence_id), slots),
+                    gpu_timing(5 * MS, false),
+                    t,
+                )
+                .unwrap();
+        }
+        let decode_key = DiffusionCostKey {
+            kind: GraphKind::DiffusionDecode,
+            profile: 0,
+            batch: 1,
+        };
+        assert_eq!(
+            scheduler.0.diffusion_state().unwrap().costs.duration(decode_key),
+            Some(5 * MS)
+        );
+        assert!(scheduler.stale_cost_keys().is_empty());
+        assert_eq!(scheduler.active_count(), 0);
+        let _ = handle;
     }
 }

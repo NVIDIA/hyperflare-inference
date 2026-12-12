@@ -33,6 +33,10 @@ const TEXT_PROTOCOLS: [&str; 5] = [
 ];
 /// The profile's token for the image-generation route under `/v1`.
 const IMAGE_PROTOCOL: &str = "images-generations";
+/// The profile's token for the video-generation route under `/v1`.
+const VIDEO_PROTOCOL: &str = "videos-generations";
+/// The profile's token for the audio-generation route under `/v1`.
+const AUDIO_PROTOCOL: &str = "audio-generations";
 /// Longest wait for the mDNS thread to report its interfaces while registering.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest time withdrawing an advertisement and stopping the mDNS thread takes in total, so an
@@ -65,6 +69,12 @@ pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<Str
     }
     if capabilities.produces(Modality::Image) {
         tokens.push(IMAGE_PROTOCOL);
+    }
+    if capabilities.produces(Modality::Video) {
+        tokens.push(VIDEO_PROTOCOL);
+    }
+    if capabilities.produces(Modality::Audio) {
+        tokens.push(AUDIO_PROTOCOL);
     }
     (!tokens.is_empty()).then(|| tokens.join(","))
 }
@@ -462,7 +472,27 @@ mod tests {
             protocols_for_capabilities(&caps(vec![Modality::Text, Modality::Image])).as_deref(),
             Some("chat-completions,responses,messages,completions,count-tokens,images-generations")
         );
-        assert_eq!(protocols_for_capabilities(&caps(vec![Modality::Video])), None);
+        assert_eq!(
+            protocols_for_capabilities(&caps(vec![Modality::Video])).as_deref(),
+            Some("videos-generations")
+        );
+        assert_eq!(
+            protocols_for_capabilities(&caps(vec![Modality::Audio])).as_deref(),
+            Some("audio-generations")
+        );
+        assert_eq!(
+            protocols_for_capabilities(&caps(vec![
+                Modality::Text,
+                Modality::Image,
+                Modality::Video,
+                Modality::Audio
+            ]))
+            .as_deref(),
+            Some(
+                "chat-completions,responses,messages,completions,count-tokens,images-generations,videos-generations,audio-generations"
+            )
+        );
+        assert_eq!(protocols_for_capabilities(&caps(vec![])), None);
     }
 
     #[test]
