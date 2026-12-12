@@ -118,6 +118,10 @@ pub struct GroupStatus {
     #[serde(default)]
     pub gpus: Vec<String>,
     pub running: bool,
+    #[serde(default)]
+    pub sleeping: bool,
+    #[serde(default)]
+    pub sleep_level: Option<u8>,
     pub exit: Option<i32>,
     pub uptime_seconds: u64,
 }
@@ -133,8 +137,11 @@ pub struct GpuStatus {
     /// True for integrated unified-DRAM GPUs (such as GB10/Orin); absent on older agents.
     #[serde(default)]
     pub integrated: Option<bool>,
-    /// The running group holding the GPU.
+    /// The running awake group holding the GPU.
     pub group: Option<String>,
+    /// Running sleeping standby groups assigned to this GPU.
+    #[serde(default)]
+    pub sleeping_groups: Vec<String>,
 }
 
 impl GpuStatus {
@@ -618,7 +625,18 @@ impl Controller {
                 Ok(status) => {
                     let running: Vec<String> = status
                         .running()
-                        .map(|g| format!("{} rank {}", g.name, g.rank))
+                        .map(|g| {
+                            if g.sleeping {
+                                match g.sleep_level {
+                                    Some(level) => {
+                                        format!("{} rank {} (sleeping L{level})", g.name, g.rank)
+                                    }
+                                    None => format!("{} rank {} (sleeping)", g.name, g.rank),
+                                }
+                            } else {
+                                format!("{} rank {}", g.name, g.rank)
+                            }
+                        })
                         .collect();
                     println!(
                         "{:<width$}  {:<12}  {:>8.1}  {:>8}  {}",
@@ -633,17 +651,24 @@ impl Controller {
                         }
                     );
                     for gpu in &status.gpus {
+                        let mut suffix = String::new();
+                        if let Some(holder) = gpu.group.as_deref() {
+                            suffix.push_str(&format!(", held by {holder}"));
+                        }
+                        if !gpu.sleeping_groups.is_empty() {
+                            suffix.push_str(&format!(
+                                ", sleeping: {}",
+                                gpu.sleeping_groups.join(",")
+                            ));
+                        }
                         println!(
-                            "{:<width$}  gpu {} {} ({}) {:.1}/{:.1} GiB free{}",
+                            "{:<width$}  gpu {} {} ({}) {:.1}/{:.1} GiB free{suffix}",
                             "",
                             gpu.index,
                             gpu.name,
                             gpu.revision,
                             gpu.memory_free as f64 / GIB,
                             gpu.memory_total as f64 / GIB,
-                            gpu.group
-                                .as_deref()
-                                .map_or(String::new(), |g| format!(", held by {g}"))
                         );
                     }
                     if let Some(error) = &status.gpus_error {
@@ -712,7 +737,14 @@ impl Controller {
                             } else {
                                 gpus.join(",")
                             },
-                            if g.running {
+                            if g.running && g.sleeping {
+                                match g.sleep_level {
+                                    Some(level) => {
+                                        format!("sleeping (L{level}) {}", uptime(g.uptime_seconds))
+                                    }
+                                    None => format!("sleeping {}", uptime(g.uptime_seconds)),
+                                }
+                            } else if g.running {
                                 format!("running {}", uptime(g.uptime_seconds))
                             } else {
                                 format!(
@@ -6295,6 +6327,7 @@ mod tests {
                     memory_free: free_gib * GIB_U64,
                     integrated: Some(false),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 gpus_error: None,
                 cores: vec![],
@@ -6464,6 +6497,7 @@ mod tests {
                         memory_free: free_gib * GIB_U64,
                         integrated,
                         group: None,
+                        sleeping_groups: Vec::new(),
                     }],
                     gpus_error: None,
                     cores: vec![],
@@ -6606,6 +6640,7 @@ mod tests {
                     memory_free: 31 * GIB_U64 + 512 * MIB_U64,
                     integrated: Some(false),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 gpus_error: None,
                 cores: vec![CoreStatus {
@@ -6633,6 +6668,7 @@ mod tests {
                     memory_free: 31 * GIB_U64,
                     integrated: Some(false),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 gpus_error: None,
                 cores: vec![],
@@ -6763,6 +6799,7 @@ mod tests {
                     memory_free: 15 * GIB_U64,
                     integrated: Some(false),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 cores: vec![CoreStatus {
                     name: "pooled-export-123".into(),
@@ -6784,6 +6821,7 @@ mod tests {
                     memory_free: 30 * GIB_U64,
                     integrated: Some(false),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 cores: vec![],
                 host_memory_total: Some(256 * GIB_U64),
@@ -6846,6 +6884,7 @@ mod tests {
                     memory_free: 112 * GIB_U64,
                     integrated: Some(true),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 host_memory_total: Some(128 * GIB_U64),
                 host_memory_free: Some(112 * GIB_U64),
@@ -6861,6 +6900,7 @@ mod tests {
                     memory_free: 31 * GIB_U64,
                     integrated: Some(false),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 host_memory_total: Some(512 * GIB_U64),
                 host_memory_free: Some(450 * GIB_U64),
@@ -7102,6 +7142,7 @@ mod tests {
                 memory_free: 31 << 30,
                 integrated: Some(false),
                 group: None,
+                sleeping_groups: Vec::new(),
             }],
             gpus_error: None,
             cores: vec![],
@@ -7724,6 +7765,7 @@ mod tests {
                 memory_free: 105 * GIB_U64,
                 integrated: Some(true),
                 group: None,
+                sleeping_groups: Vec::new(),
             }],
             gpus_error: None,
             cores: vec![],
@@ -8034,6 +8076,7 @@ mod tests {
                 memory_free: 94 * GIB_U64,
                 integrated: Some(false),
                 group: None,
+                sleeping_groups: Vec::new(),
             }],
             gpus_error: None,
             cores: vec![],

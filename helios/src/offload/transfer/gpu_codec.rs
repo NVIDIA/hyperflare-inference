@@ -147,9 +147,23 @@ mod imp {
         d_coal_len: DeviceBuffer,
         d_transforms: DeviceBuffer,
         num_transforms: usize,
+        // Retained host copies of the tiny plan tables so wake can re-upload after sleep release.
+        h_mat_offs: Vec<u8>,
+        h_chunk_offs: Vec<u8>,
+        h_chunk_sizes: Vec<u8>,
+        h_coal_trans: Vec<u8>,
+        h_coal_ans: Vec<u8>,
+        h_coal_len: Vec<u8>,
+        h_transforms: Vec<u8>,
     }
 
     impl DevicePlan {
+        fn u64s_to_le_bytes(vals: &[u64]) -> Vec<u8> {
+            let mut out = vec![0u8; vals.len() * 8];
+            write_u64s(&mut out, vals);
+            out
+        }
+
         fn upload(
             plan: &GpuPlan,
             h_stage: &mut PinnedHost,
@@ -168,39 +182,45 @@ mod imp {
                 .alloc_device(tr_n.max(1) * TRANSFORM_DESC_BYTES)
                 .map_err(io_err)?;
 
-            let upload_u64 = |dst: &DeviceBuffer, vals: &[u64], stage: &mut PinnedHost| -> Result<()> {
-                if vals.is_empty() {
+            let upload_bytes = |dst: &DeviceBuffer, bytes: &[u8], stage: &mut PinnedHost| -> Result<()> {
+                if bytes.is_empty() {
                     return Ok(());
                 }
-                let bytes = vals.len() * 8;
-                debug_assert!(bytes <= stage.bytes().len());
-                write_u64s(&mut stage.bytes_mut()[..bytes], vals);
+                debug_assert!(bytes.len() <= stage.bytes().len());
+                stage.bytes_mut()[..bytes.len()].copy_from_slice(bytes);
                 unsafe {
                     stream
-                        .copy_htod_async(dst.ptr(), stage.address() as _, bytes)
+                        .copy_htod_async(dst.ptr(), stage.address() as _, bytes.len())
                         .map_err(io_err)?;
                 }
                 sync_stream(stream, event)
             };
 
-            upload_u64(&d_mat_offs, plan.matrix_offsets(), h_stage)?;
+            let h_mat_offs = Self::u64s_to_le_bytes(plan.matrix_offsets());
             let cho: Vec<u64> = plan.chunk_offsets().iter().map(|&v| v as u64).collect();
             let chs: Vec<u64> = plan.chunk_sizes().iter().map(|&v| v as u64).collect();
-            upload_u64(&d_chunk_offs, &cho, h_stage)?;
-            upload_u64(&d_chunk_sizes, &chs, h_stage)?;
+            let h_chunk_offs = Self::u64s_to_le_bytes(&cho);
+            let h_chunk_sizes = Self::u64s_to_le_bytes(&chs);
             let ct: Vec<u64> = plan.coalesce().iter().map(|c| c.trans_offset as u64).collect();
             let ca: Vec<u64> = plan.coalesce().iter().map(|c| c.ans_offset as u64).collect();
             let cl: Vec<u64> = plan.coalesce().iter().map(|c| c.length as u64).collect();
-            upload_u64(&d_coal_trans, &ct, h_stage)?;
-            upload_u64(&d_coal_ans, &ca, h_stage)?;
-            upload_u64(&d_coal_len, &cl, h_stage)?;
+            let h_coal_trans = Self::u64s_to_le_bytes(&ct);
+            let h_coal_ans = Self::u64s_to_le_bytes(&ca);
+            let h_coal_len = Self::u64s_to_le_bytes(&cl);
 
+            upload_bytes(&d_mat_offs, &h_mat_offs, h_stage)?;
+            upload_bytes(&d_chunk_offs, &h_chunk_offs, h_stage)?;
+            upload_bytes(&d_chunk_sizes, &h_chunk_sizes, h_stage)?;
+            upload_bytes(&d_coal_trans, &h_coal_trans, h_stage)?;
+            upload_bytes(&d_coal_ans, &h_coal_ans, h_stage)?;
+            upload_bytes(&d_coal_len, &h_coal_len, h_stage)?;
+
+            let mut h_transforms = Vec::new();
             if tr_n > 0 {
                 let bytes = tr_n * TRANSFORM_DESC_BYTES;
-                debug_assert!(bytes <= h_stage.bytes().len());
-                let dst = &mut h_stage.bytes_mut()[..bytes];
+                h_transforms.resize(bytes, 0);
                 for (i, op) in plan.transforms().iter().enumerate() {
-                    let s = &mut dst[i * TRANSFORM_DESC_BYTES..(i + 1) * TRANSFORM_DESC_BYTES];
+                    let s = &mut h_transforms[i * TRANSFORM_DESC_BYTES..(i + 1) * TRANSFORM_DESC_BYTES];
                     s[0..8].copy_from_slice(&(op.offset as u64).to_le_bytes());
                     s[8..16].copy_from_slice(&(op.length as u64).to_le_bytes());
                     let (kind, block, rows, cols, stride, scale_w, planar) = match op.encoding {
@@ -228,12 +248,7 @@ mod imp {
                     s[40..44].copy_from_slice(&planar.to_le_bytes());
                     s[44..48].copy_from_slice(&0u32.to_le_bytes());
                 }
-                unsafe {
-                    stream
-                        .copy_htod_async(d_transforms.ptr(), h_stage.address() as _, bytes)
-                        .map_err(io_err)?;
-                }
-                sync_stream(stream, event)?;
+                upload_bytes(&d_transforms, &h_transforms, h_stage)?;
             }
 
             Ok(Self {
@@ -246,7 +261,51 @@ mod imp {
                 d_coal_len,
                 d_transforms,
                 num_transforms: tr_n,
+                h_mat_offs,
+                h_chunk_offs,
+                h_chunk_sizes,
+                h_coal_trans,
+                h_coal_ans,
+                h_coal_len,
+                h_transforms,
             })
+        }
+
+        fn release(&mut self) -> crate::Result<u64> {
+            let mut freed = 0u64;
+            freed = freed.saturating_add(self.d_mat_offs.release()?);
+            freed = freed.saturating_add(self.d_chunk_offs.release()?);
+            freed = freed.saturating_add(self.d_chunk_sizes.release()?);
+            freed = freed.saturating_add(self.d_coal_trans.release()?);
+            freed = freed.saturating_add(self.d_coal_ans.release()?);
+            freed = freed.saturating_add(self.d_coal_len.release()?);
+            freed = freed.saturating_add(self.d_transforms.release()?);
+            Ok(freed)
+        }
+
+        fn reallocate(&mut self) -> crate::Result<u64> {
+            let mut allocated = 0u64;
+            let result = (|| -> crate::Result<u64> {
+                allocated = allocated.saturating_add(self.d_mat_offs.reallocate()?);
+                allocated = allocated.saturating_add(self.d_chunk_offs.reallocate()?);
+                allocated = allocated.saturating_add(self.d_chunk_sizes.reallocate()?);
+                allocated = allocated.saturating_add(self.d_coal_trans.reallocate()?);
+                allocated = allocated.saturating_add(self.d_coal_ans.reallocate()?);
+                allocated = allocated.saturating_add(self.d_coal_len.reallocate()?);
+                allocated = allocated.saturating_add(self.d_transforms.reallocate()?);
+                self.d_mat_offs.upload_from_host(&self.h_mat_offs)?;
+                self.d_chunk_offs.upload_from_host(&self.h_chunk_offs)?;
+                self.d_chunk_sizes.upload_from_host(&self.h_chunk_sizes)?;
+                self.d_coal_trans.upload_from_host(&self.h_coal_trans)?;
+                self.d_coal_ans.upload_from_host(&self.h_coal_ans)?;
+                self.d_coal_len.upload_from_host(&self.h_coal_len)?;
+                self.d_transforms.upload_from_host(&self.h_transforms)?;
+                Ok(allocated)
+            })();
+            if result.is_err() {
+                let _ = self.release();
+            }
+            result
         }
 
         #[cfg(test)]
@@ -470,6 +529,68 @@ mod imp {
 
         pub fn page_batch_cap(&self) -> usize {
             self.page_batch_cap
+        }
+
+        /// Free all non-VMM device workspace and plan buffers during GPU sleep while keeping
+        /// the loaded cubin module, kernel handles, and host-side plan tables intact.
+        pub(crate) fn release_device_buffers(&mut self) -> crate::Result<u64> {
+            let mut freed = 0u64;
+            for buf in [
+                &mut self.buf_a,
+                &mut self.buf_b,
+                &mut self.buf_c,
+                &mut self.d_chunk_words,
+                &mut self.d_chunk_pkt_offs,
+                &mut self.d_lane_u32s,
+                &mut self.d_lane_offs,
+                &mut self.d_copy_dst,
+                &mut self.d_copy_src,
+                &mut self.d_copy_len,
+                &mut self.d_crc_partials,
+                &mut self.d_crc_part_lens,
+                &mut self.d_scalars,
+                &mut self.d_batch_meta,
+            ] {
+                freed = freed.saturating_add(buf.release()?);
+            }
+            for plan in &mut self.dev_plans {
+                freed = freed.saturating_add(plan.release()?);
+            }
+            Ok(freed)
+        }
+
+        /// Re-allocate device workspace and re-upload plan tables on wake before resuming
+        /// serving. On any allocation failure, rolls back partially allocated buffers.
+        pub(crate) fn reallocate_device_buffers(&mut self) -> crate::Result<u64> {
+            let mut allocated = 0u64;
+            let result = (|| -> crate::Result<u64> {
+                for buf in [
+                    &mut self.buf_a,
+                    &mut self.buf_b,
+                    &mut self.buf_c,
+                    &mut self.d_chunk_words,
+                    &mut self.d_chunk_pkt_offs,
+                    &mut self.d_lane_u32s,
+                    &mut self.d_lane_offs,
+                    &mut self.d_copy_dst,
+                    &mut self.d_copy_src,
+                    &mut self.d_copy_len,
+                    &mut self.d_crc_partials,
+                    &mut self.d_crc_part_lens,
+                    &mut self.d_scalars,
+                    &mut self.d_batch_meta,
+                ] {
+                    allocated = allocated.saturating_add(buf.reallocate()?);
+                }
+                for plan in &mut self.dev_plans {
+                    allocated = allocated.saturating_add(plan.reallocate()?);
+                }
+                Ok(allocated)
+            })();
+            if result.is_err() {
+                let _ = self.release_device_buffers();
+            }
+            result
         }
 
         #[cfg(test)]
@@ -2802,6 +2923,12 @@ mod imp {
     use super::*;
     pub struct GpuRankCodec;
     impl GpuRankCodec {
+        pub(crate) fn release_device_buffers(&mut self) -> crate::Result<u64> {
+            Ok(0)
+        }
+        pub(crate) fn reallocate_device_buffers(&mut self) -> crate::Result<u64> {
+            Ok(0)
+        }
         pub fn new(
             _: &GpuPlan,
             _: &GpuPlan,

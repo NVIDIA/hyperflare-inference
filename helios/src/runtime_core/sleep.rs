@@ -1254,6 +1254,20 @@ impl SleepController for ModelSleepController {
         Ok(())
     }
 
+    fn default_sleep_level(&self) -> SleepLevel {
+        let Ok(ranks) = self.upgrade_ranks() else {
+            return SleepLevel::Level1;
+        };
+        let integrated = ranks
+            .iter()
+            .any(|rank| rank.lock().unwrap_or_else(|e| e.into_inner()).integrated);
+        if integrated {
+            SleepLevel::Level2
+        } else {
+            SleepLevel::Level1
+        }
+    }
+
     fn status(&self) -> SleepStatus {
         let Ok(ranks) = self.upgrade_ranks() else {
             return SleepStatus::default();

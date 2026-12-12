@@ -4921,6 +4921,10 @@ fn http_state_for(
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: tokio::sync::watch::channel(false).0,
     })
 }
@@ -14674,6 +14678,10 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: tokio::sync::watch::channel(false).0,
     });
     let app = super::super::router(state.clone(), &[], 65536);
@@ -15010,6 +15018,10 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: tokio::sync::watch::channel(false).0,
     });
     let app = super::super::router(state.clone(), &[], 65536);
@@ -15619,4 +15631,321 @@ fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags
     let undrained: Arc<dyn crate::execution::SleepController> = Arc::new(UndrainedMock(true));
     apply_sleep_undrained_shutdown(&mut shutdown, Some(&undrained));
     assert!(!shutdown.drained);
+}
+
+#[tokio::test]
+async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_default_level() {
+    use super::super::{HttpState, ServingRuntime};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Semaphore;
+
+    struct CoalescedSleepMock {
+        integrated: bool,
+        wake_calls: AtomicUsize,
+        sleep_levels: Mutex<Vec<u8>>,
+        state: Mutex<crate::execution::SleepStatus>,
+    }
+
+    impl crate::execution::SleepController for CoalescedSleepMock {
+        fn validate(&self, level: crate::execution::SleepLevel) -> Result<()> {
+            if self.integrated && level == crate::execution::SleepLevel::Level1 {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "level-1 sleep unsupported on integrated GPU",
+                ));
+            }
+            Ok(())
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            *self.state.lock().unwrap()
+        }
+        fn default_sleep_level(&self) -> crate::execution::SleepLevel {
+            if self.integrated {
+                crate::execution::SleepLevel::Level2
+            } else {
+                crate::execution::SleepLevel::Level1
+            }
+        }
+        fn sleep(
+            &self,
+            level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            self.sleep_levels.lock().unwrap().push(level.as_u8());
+            let mut status = self.state.lock().unwrap();
+            status.is_sleeping = true;
+            status.level = Some(level.as_u8());
+            status.reclaimed_bytes = 4u64 << 30;
+            Ok(crate::execution::SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 4u64 << 30,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            })
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            self.wake_calls.fetch_add(1, Ordering::AcqRel);
+            // Hold briefly so concurrent callers overlap on admin_lock and coalesce.
+            std::thread::sleep(Duration::from_millis(40));
+            let mut status = self.state.lock().unwrap();
+            if !status.is_sleeping {
+                return Ok(crate::execution::WakeOutcome { restored_bytes: 0 });
+            }
+            *status = crate::execution::SleepStatus::default();
+            Ok(crate::execution::WakeOutcome {
+                restored_bytes: 4u64 << 30,
+            })
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
+        Arc::new(Mutex::new(None));
+    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let mock_sleep = Arc::new(CoalescedSleepMock {
+        integrated: true,
+        wake_calls: AtomicUsize::new(0),
+        sleep_levels: Mutex::new(Vec::new()),
+        state: Mutex::new(crate::execution::SleepStatus::default()),
+    });
+    let controller_for_worker: Arc<dyn crate::execution::SleepController> = mock_sleep.clone();
+    let state_for_worker = sleep_state.clone();
+    let worker_handle = std::thread::spawn(move || {
+        while let Ok(command) = admin_rx.recv() {
+            match command {
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                }
+                AdminCommand::Sleep {
+                    level,
+                    timeout: _,
+                    reply,
+                } => {
+                    let result = controller_for_worker.sleep(level).map(|outcome| {
+                        let status = controller_for_worker.status();
+                        *state_for_worker.lock().unwrap() = status;
+                        SleepReport {
+                            level: outcome.level,
+                            reclaimed_bytes: outcome.reclaimed_bytes,
+                            kept_mapped_bytes: outcome.kept_mapped_bytes,
+                            host_backup_bytes: outcome.host_backup_bytes,
+                            evicted_checkpoints: 0,
+                            evicted_pages: 0,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+                AdminCommand::Wake(reply) => {
+                    let result = controller_for_worker.wake().map(|outcome| {
+                        let status = controller_for_worker.status();
+                        *state_for_worker.lock().unwrap() = status;
+                        WakeReport {
+                            restored_bytes: outcome.restored_bytes,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(
+            &fixture.config.contract,
+            &crate::model::testing::manifest(&fixture.config),
+        )
+        .unwrap(),
+    );
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state,
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config),
+        diffusion_catalog: None,
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    model.attach_sleep_controller(mock_sleep.clone());
+
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: ServingRuntime::Text {
+            model: model.clone(),
+            grammar: Arc::new(grammar),
+        },
+        capabilities,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        frontend_slots: Arc::new(Semaphore::new(4)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        max_body_bytes: 65536,
+        frontend_capacity: 4,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: None,
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: Instant::now(),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: Some(Duration::from_millis(80)),
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: true,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx: shutdown_tx.clone(),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+    });
+
+    let idle_state = state.clone();
+    let idle_task = tokio::spawn(async move {
+        super::super::idle_sleep_loop(idle_state, Duration::from_millis(80)).await;
+    });
+
+    let router = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let send = |method: &'static str, path: &'static str, body: &'static str| async move {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let (head, body_part) = text.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(body_part).unwrap_or(serde_json::Value::Null);
+        (code, json)
+    };
+
+    // 1. Wait for idle_sleep_loop to automatically sleep at level 2 (integrated Auto).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !model.sleep_status().is_sleeping && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        model.sleep_status().is_sleeping,
+        "idle_sleep_loop must sleep after idle timeout"
+    );
+    assert_eq!(model.sleep_status().level, Some(2));
+    assert_eq!(*mock_sleep.sleep_levels.lock().unwrap(), vec![2]);
+
+    // 2. /metrics?format=json reports live sleeping state.
+    let (code, metrics_json) = send("GET", "/metrics?format=json", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(metrics_json["sleep"]["is_sleeping"], true);
+    assert_eq!(metrics_json["sleep"]["level"], 2);
+
+    // 3. Two concurrent requests hitting admit_http coalesce onto a single wake_up().
+    let req_body = r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
+    let (r1, r2) = tokio::join!(
+        send("POST", "/v1/messages/count_tokens", req_body),
+        send("POST", "/v1/messages/count_tokens", req_body),
+    );
+    assert_ne!(r1.0, 503, "first coalesced request should wake instead of 503: {:?}", r1);
+    assert_ne!(r2.0, 503, "second coalesced request should wake instead of 503: {:?}", r2);
+    assert!(!model.sleep_status().is_sleeping);
+    assert_eq!(
+        mock_sleep.wake_calls.load(Ordering::Acquire),
+        1,
+        "concurrent arriving requests must coalesce onto exactly one wake_up() call"
+    );
+
+    // 4. Explicit operator pause_admission() must NOT be bypassed by wake_on_request.
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(false, Ordering::Release);
+    let (code, body) = send("POST", "/v1/messages/count_tokens", req_body).await;
+    assert_eq!(code, 503, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("paused"));
+
+    let _ = shutdown_tx.send(true);
+    let _ = idle_task.await;
+    serving.abort();
+    let _ = serving.await;
+    drop(state);
+    drop(model);
+    let _ = worker_handle.join();
+}
+
+#[test]
+fn sleep_drain_does_not_resubmit_deferred_stores_or_publications() {
+    use flare_selene::StoreReason;
+
+    let fixture = Fixture::new();
+    let scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities(&fixture.config),
+    )
+    .unwrap();
+    let (_tx, rx) = mpsc::sync_channel(4);
+    let (_atx, arx) = mpsc::sync_channel(4);
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        rx,
+        arx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        4,
+    );
+    let mut store = FakeStore::new(None);
+    store.progress = 1;
+    worker.attach_store(Some(Box::new(store)));
+    worker
+        .deferred_stores
+        .push((crate::cache::CheckpointId::new(1), StoreReason::Queue));
+    worker
+        .deferred_copyouts
+        .push(crate::cache::CheckpointId::new(2));
+    worker.draining_for_sleep = true;
+
+    let _ = worker.service_store().unwrap();
+    assert_eq!(
+        worker.store_outbound_in_flight, 0,
+        "service_store() must not submit deferred stores or copyouts while draining_for_sleep"
+    );
 }

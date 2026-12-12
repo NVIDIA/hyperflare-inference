@@ -1358,7 +1358,7 @@ impl ModelRuntime {
                 // persistent worker graph: GPU codec initialization calls
                 // cuModuleLoadData, which can deadlock in the CUDA driver while
                 // a persistent worker kernel is resident.
-                let store = manifest
+                let (store, gpu_codecs) = match manifest
                     .offload
                     .as_ref()
                     .and_then(|binding| {
@@ -1376,9 +1376,13 @@ impl ModelRuntime {
                                 eprintln!("warning: {warning}");
                             }
                         }
-                        crate::offload::open(prepared, gpu_cubins, copy_gate)
+                        crate::offload::open_with_gpu_codecs(prepared, gpu_cubins, copy_gate)
                     })
-                    .transpose()?;
+                    .transpose()?
+                {
+                    Some((store, codecs)) => (Some(store), Some(codecs)),
+                    None => (None, None),
+                };
                 // SAFETY: start's caller retains all prepared resources through
                 // confirmed drain. This thread exclusively owns the executor;
                 // construction binds both streams to the manifest's context.
@@ -1393,7 +1397,7 @@ impl ModelRuntime {
                         return Err(error);
                     }
                 };
-                Ok((executor, store))
+                Ok((executor, store, gpu_codecs))
             },
         )
     }
@@ -1426,7 +1430,7 @@ impl ModelRuntime {
             Vec::new(),
             None,
             None,
-            move |manifest, _| Ok((make_executor(manifest)?, None)),
+            move |manifest, _| Ok((make_executor(manifest)?, None, None)),
         )
     }
 
@@ -1450,7 +1454,11 @@ impl ModelRuntime {
         F: FnOnce(
                 ExecutionManifest,
                 &super::metrics::Metrics,
-            ) -> Result<(E, Option<Box<dyn flare_selene::HostStore>>)>
+            ) -> Result<(
+                E,
+                Option<Box<dyn flare_selene::HostStore>>,
+                Option<crate::offload::GpuCodecSleepHandle>,
+            )>
             + Send
             + 'static,
     {
@@ -1510,8 +1518,8 @@ impl ModelRuntime {
         let thread = thread::Builder::new()
             .name("flare-model".into())
             .spawn(move || {
-                let (mut executor, store) = match make_executor(manifest, &worker_metrics) {
-                    Ok(pair) => pair,
+                let (mut executor, store, gpu_codecs) = match make_executor(manifest, &worker_metrics) {
+                    Ok(triple) => triple,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.clone()));
                         return Shutdown {
@@ -1659,6 +1667,7 @@ impl ModelRuntime {
                 );
                 worker.omni = omni_diffusion;
                 worker.attach_store(store);
+                worker.gpu_codecs = gpu_codecs;
                 worker.attach_health(&worker_health);
                 worker.attach_sleep_transitioning(&worker_sleep_transitioning);
                 if worker.config.contract.vision.enabled() {
@@ -1878,6 +1887,24 @@ impl ModelRuntime {
     /// Current VMM sleep state sampled without blocking the model worker loop.
     pub fn sleep_status(&self) -> crate::execution::SleepStatus {
         *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Whether a VMM sleep controller is attached to this runtime.
+    pub fn has_sleep_controller(&self) -> bool {
+        self.sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+    /// Preferred sleep level for this runtime's hardware topology (`Level2` on integrated GPUs,
+    /// `Level1` on discrete GPUs).
+    pub fn default_sleep_level(&self) -> crate::execution::SleepLevel {
+        self.sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(crate::execution::SleepLevel::Level1, |c| {
+                c.default_sleep_level()
+            })
     }
     /// Pre-validate sleep feasibility before pausing HTTP admission.
     pub fn validate_sleep(&self, level: crate::execution::SleepLevel) -> Result<()> {
@@ -2252,6 +2279,7 @@ struct Worker<'a> {
     inputs: Option<crate::model::Inputs>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
+    gpu_codecs: Option<crate::offload::GpuCodecSleepHandle>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     queue_retry_seq: HashMap<crate::cache::CheckpointId, u64>,
     next_queue_retry_seq: u64,
@@ -2329,6 +2357,7 @@ impl<'a> Worker<'a> {
             draining_for_sleep: false,
             queue_capacity,
             store: None,
+            gpu_codecs: None,
             deferred_stores: Vec::new(),
             queue_retry_seq: HashMap::new(),
             next_queue_retry_seq: 0,
@@ -2755,6 +2784,13 @@ impl<'a> Worker<'a> {
         // refusing new export pins so GPU KV cache can be evicted completely without UAF.
         if self.store.is_some() {
             self.draining_for_sleep = true;
+            // Discard pending/deferred outbound publications before draining so in-flight
+            // completions never trigger new outbound store submissions during sleep drain.
+            let _ = self.scheduler.take_publications();
+            self.deferred_stores.clear();
+            self.queue_retry_seq.clear();
+            self.deferred_copyouts.clear();
+            self.yield_capture_priority = false;
             loop {
                 let _ = self.service_store()?;
                 let stats = self.store.as_ref().unwrap().stats();
@@ -2797,8 +2833,24 @@ impl<'a> Worker<'a> {
         }
         self.scheduler.assert_idle()?;
         executor.synchronize_idle()?;
+        let codec_freed_bytes = if let Some(codecs) = &self.gpu_codecs {
+            codecs.release_device_buffers()?
+        } else {
+            0
+        };
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
-        let peer = executor.sleep_peers(level, timeout)?;
+        let peer = match executor.sleep_peers(level, timeout) {
+            Ok(peer) => peer,
+            Err(err) => {
+                if codec_freed_bytes > 0
+                    && matches!(err, Error::Admission(_))
+                    && let Some(codecs) = &self.gpu_codecs
+                {
+                    let _ = codecs.reallocate_device_buffers();
+                }
+                return Err(err);
+            }
+        };
         let local = match controller.sleep(level) {
             Ok(local) => local,
             Err(err) => {
@@ -2816,12 +2868,19 @@ impl<'a> Worker<'a> {
                         ),
                     ));
                 }
+                if codec_freed_bytes > 0
+                    && matches!(err, Error::Admission(_))
+                    && let Some(codecs) = &self.gpu_codecs
+                {
+                    let _ = codecs.reallocate_device_buffers();
+                }
                 return Err(err);
             }
         };
         let reclaimed_bytes = local
             .reclaimed_bytes
-            .saturating_add(peer.map_or(0, |p| p.reclaimed_bytes));
+            .saturating_add(peer.map_or(0, |p| p.reclaimed_bytes))
+            .saturating_add(codec_freed_bytes);
         let kept_mapped_bytes = local
             .kept_mapped_bytes
             .saturating_add(peer.map_or(0, |p| p.kept_mapped_bytes));
@@ -2883,9 +2942,43 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        let codec_restored_bytes = if let Some(codecs) = &self.gpu_codecs {
+            match codecs.reallocate_device_buffers() {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if matches!(err, Error::Admission(_)) {
+                        // Roll back local VMM and any woken peers to sleeping so the runtime
+                        // stays consistently sleeping and retryable after GPU OOM.
+                        if let Err(resleep_err) = controller.sleep(current_level) {
+                            return Err(Error::execution(
+                                ExecutionError::Worker,
+                                format!(
+                                    "wake rollback failed to re-sleep local VMM after GPU codec reallocation rejected ({err}): {resleep_err}"
+                                ),
+                            ));
+                        }
+                        if peer.is_some()
+                            && let Err(resleep_err) =
+                                executor.sleep_peers(current_level, wake_timeout)
+                        {
+                            return Err(Error::execution(
+                                ExecutionError::Worker,
+                                format!(
+                                    "wake rollback failed to re-sleep peers after GPU codec reallocation rejected ({err}): {resleep_err}"
+                                ),
+                            ));
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            0
+        };
         let restored_bytes = local
             .restored_bytes
-            .saturating_add(peer.map_or(0, |p| p.restored_bytes));
+            .saturating_add(peer.map_or(0, |p| p.restored_bytes))
+            .saturating_add(codec_restored_bytes);
         self.draining_for_sleep = false;
         self.set_sleep_status(crate::execution::SleepStatus::default());
         Ok(WakeReport { restored_bytes })
@@ -5361,6 +5454,14 @@ impl<'a> Worker<'a> {
         self.store_outbound_in_flight = store_stats.outbound_in_flight;
         let retry = current_progress != self.store_progress;
         self.store_progress = current_progress;
+        if self.draining_for_sleep {
+            let _ = self.scheduler.take_publications();
+            self.metrics.store(store.stats());
+            for handle in requeued {
+                self.requeue(handle, false);
+            }
+            return Ok(progress);
+        }
         let mut pending = Pending::new();
         for publication in self.scheduler.take_publications() {
             pending.claim(publication, None, true);

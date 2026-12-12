@@ -49,6 +49,7 @@ use flare_selene::{
 
 mod codec;
 mod gpu_codec;
+pub(crate) use codec::SharedGpuCodecs;
 #[cfg(test)]
 pub(crate) use gpu_codec::GpuRankCodec;
 use crate::cuda::{Event, Stream};
@@ -3096,6 +3097,10 @@ impl Copiers {
             shared_gpu: Default::default(),
             copy_gate,
         }
+    }
+
+    pub(crate) fn shared_gpu_codecs(&self) -> codec::SharedGpuCodecs {
+        self.shared_gpu.clone()
     }
 
     pub(crate) fn start(

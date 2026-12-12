@@ -1,6 +1,6 @@
 //! Typed host configuration independent of frontend argument parsing.
 use flare_helios::{
-    execution::roce_fabric,
+    execution::{IdleSleepLevel, roce_fabric},
     offload::{KvCompression, parse_drain_on_shutdown, parse_max_age, parse_size},
     runtime_core::{KvCacheExtend, PoolMemoryLimit},
 };
@@ -37,6 +37,9 @@ pub struct Server {
     pub advertise: Option<bool>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub sleep_on_idle: Option<String>,
+    pub sleep_on_idle_level: Option<String>,
+    pub wake_on_request: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -103,6 +106,14 @@ impl Configuration {
         if configuration.server.scheduler_checkpoint_extra_work_fraction.is_some_and(|value|
             !value.is_finite() || !(0.0..=1.0).contains(&value)) {
             return Err("server.scheduler_checkpoint_extra_work_fraction must be finite and between zero and one".into());
+        }
+        if let Some(value) = nonempty(configuration.server.sleep_on_idle.as_deref()) {
+            parse_max_age(value).map_err(|error| format!("server.sleep_on_idle: {error}"))?;
+        }
+        if let Some(value) = nonempty(configuration.server.sleep_on_idle_level.as_deref()) {
+            value
+                .parse::<IdleSleepLevel>()
+                .map_err(|error| format!("server.sleep_on_idle_level: {error}"))?;
         }
         size(configuration.memory.reserve.as_deref(), "memory.reserve")?;
         if let Some(value) = nonempty(configuration.memory.pool_vram.as_deref()) {

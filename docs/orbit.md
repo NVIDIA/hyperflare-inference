@@ -184,13 +184,17 @@ rather than zero), falling back to `/proc/meminfo` (`MemTotal` / `MemAvailable`)
 integrated GPUs lacking NVML memory queries, and report cgroup-clamped host RAM
 (`host_memory_total`, `host_memory_free`) in `STATUS`.
 Grant members expose listed GPU UUIDs via `CUDA_VISIBLE_DEVICES` as contiguous local
-ordinals, allowing disjoint groups per host while rejecting held GPUs; empty `gpus` claims
-the entire node exclusively. Single-host TP grants set `single_host: true` (one PCIe
-process, no rendezvous); multi-host grants run one rank per node over RoCEnante. An agent
-sampler reads GPUs every 1 second and scrapes local rank zero's `/metrics?format=json` (via
-loopback for wildcard binds); `orbit dashboard` polls `METRICS` every 500 ms and displays
-estimated weight bandwidth (verification steps/s times declared decode weight bytes), not a
-hardware counter.
+ordinals, rejecting GPUs held by awake running groups while permitting sleeping standby
+groups on overlapping GPUs; empty `gpus` claims the entire node exclusively while awake.
+Single-host TP grants set `single_host: true` (one PCIe process, no rendezvous);
+multi-host grants run one rank per node over RoCEnante. An agent resolves rank zero's
+local HTTP base and metrics URLs from `--host`/`--port` falling back to `[server]` in
+`config.toml` (via loopback for wildcard binds), reads GPUs every 1 second, scrapes
+`/metrics?format=json` (recording live `sleep` state alongside `SLEEP`/`WAKE` frames),
+and reports awake holders (`gpu.group`), sleeping standbys (`gpu.sleeping_groups`), and
+per-group `sleeping` / `sleep_level` in `STATUS` and `METRICS`. `orbit dashboard` polls
+`METRICS` every 500 ms and displays estimated weight bandwidth (verification steps/s times
+declared decode weight bytes), not a hardware counter.
 
 ## Core caching
 

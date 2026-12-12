@@ -73,6 +73,24 @@ impl Configuration {
                 if run.scheduler_checkpoint_extra_work_fraction.is_none() {
                     run.scheduler_checkpoint_extra_work_fraction = self.server.scheduler_checkpoint_extra_work_fraction;
                 }
+                if run.sleep_on_idle.is_none() {
+                    run.sleep_on_idle = nonempty(self.server.sleep_on_idle.as_deref())
+                        .map(parse_max_age)
+                        .transpose()
+                        .map_err(|error| format!("server.sleep_on_idle: {error}"))?;
+                }
+                if run.sleep_on_idle_level.is_none() {
+                    run.sleep_on_idle_level = nonempty(self.server.sleep_on_idle_level.as_deref())
+                        .map(|value| {
+                            value
+                                .parse::<flare_helios::execution::IdleSleepLevel>()
+                                .map_err(|error| format!("server.sleep_on_idle_level: {error}"))
+                        })
+                        .transpose()?;
+                }
+                if !run.wake_on_request && self.server.wake_on_request == Some(true) {
+                    run.wake_on_request = true;
+                }
                 let serving = &mut run.serving;
                 if serving.memory_limit.is_none() {
                     serving.memory_limit = size(self.memory.reserve.as_deref(), "memory.reserve")?
@@ -256,6 +274,44 @@ mod tests {
         };
         config.apply_model(&mut run.serving, names).unwrap();
         (config, *run)
+    }
+
+    #[test]
+    fn sleep_on_idle_and_wake_on_request_configuration_and_flag_precedence() {
+        let args = ["flare", "run", "model.safetensors"];
+        let (_, defaults) = configured("", &args, &[]);
+        assert_eq!(defaults.sleep_on_idle, None);
+        assert_eq!(defaults.sleep_on_idle_level, None);
+        assert!(!defaults.wake_on_request);
+
+        let text = "[server]\nsleep_on_idle = '5m'\nsleep_on_idle_level = '2'\nwake_on_request = true\n";
+        let (_, from_cfg) = configured(text, &args, &[]);
+        assert_eq!(from_cfg.sleep_on_idle, Some(std::time::Duration::from_secs(300)));
+        assert_eq!(
+            from_cfg.sleep_on_idle_level,
+            Some(flare_helios::execution::IdleSleepLevel::Level2)
+        );
+        assert!(from_cfg.wake_on_request);
+
+        let override_args = [
+            "flare",
+            "run",
+            "model.safetensors",
+            "--sleep-on-idle",
+            "off",
+            "--sleep-on-idle-level",
+            "1",
+        ];
+        let (_, overridden) = configured(text, &override_args, &[]);
+        assert_eq!(overridden.sleep_on_idle, Some(std::time::Duration::ZERO));
+        assert_eq!(
+            overridden.sleep_on_idle_level,
+            Some(flare_helios::execution::IdleSleepLevel::Level1)
+        );
+        assert!(overridden.wake_on_request);
+
+        assert!(Configuration::parse("[server]\nsleep_on_idle_level = '3'\n").is_err());
+        assert!(Configuration::parse("[server]\nsleep_on_idle = '0s'\n").is_err());
     }
 
     #[test]

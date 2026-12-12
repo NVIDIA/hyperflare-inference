@@ -688,6 +688,9 @@ impl OrbitPush {
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
+            sleep_on_idle: None,
+            sleep_on_idle_level: None,
+            wake_on_request: false,
             bypass_performance_check: false,
             serving: self.serving.clone(),
         }
@@ -807,6 +810,18 @@ pub struct OrbitRun {
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
 
+    /// Put the server to sleep automatically after this idle duration (e.g. 5m, 300s, off) [default: server.sleep_on_idle, else off].
+    #[arg(long, value_name = "DURATION|off", value_parser = parse_max_age, help_heading = "Serving options")]
+    pub sleep_on_idle: Option<std::time::Duration>,
+
+    /// Sleep level used by --sleep-on-idle: 1, 2, or auto [default: server.sleep_on_idle_level, else auto].
+    #[arg(long, value_name = "1|2|auto", help_heading = "Serving options")]
+    pub sleep_on_idle_level: Option<flare_helios::execution::IdleSleepLevel>,
+
+    /// Automatically wake a sleeping server when an inference HTTP request arrives [default: server.wake_on_request, else false].
+    #[arg(long, help_heading = "Serving options")]
+    pub wake_on_request: bool,
+
     /// File on rank zero's node containing the serving API key; overrides its [server].api_key.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
@@ -865,6 +880,20 @@ impl OrbitRun {
         if let Some(path) = &self.api_key_file {
             options.extend(["--api-key-file".into(), path.display().to_string()]);
         }
+        if let Some(idle) = self.sleep_on_idle {
+            let value = if idle.is_zero() {
+                "off".to_owned()
+            } else {
+                format!("{}s", idle.as_secs().max(1))
+            };
+            options.extend(["--sleep-on-idle".into(), value]);
+        }
+        if let Some(level) = self.sleep_on_idle_level {
+            options.extend(["--sleep-on-idle-level".into(), level.to_string()]);
+        }
+        if self.wake_on_request {
+            options.push("--wake-on-request".into());
+        }
         options
     }
 
@@ -896,6 +925,9 @@ impl OrbitRun {
             scheduler_terminal_value: self.scheduler_terminal_value,
             scheduler_terminal_age_price: self.scheduler_terminal_age_price,
             scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
+            sleep_on_idle: self.sleep_on_idle,
+            sleep_on_idle_level: self.sleep_on_idle_level,
+            wake_on_request: self.wake_on_request,
             bypass_performance_check: false,
             serving: self.serving.clone(),
         }
@@ -1062,6 +1094,18 @@ pub struct Run {
     /// Terminal checkpoints also earn allowance from completed decode work.
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+
+    /// Put the server to sleep automatically after this idle duration (e.g. 5m, 300s, off) [default: server.sleep_on_idle, else off].
+    #[arg(long, value_name = "DURATION|off", value_parser = parse_max_age, help_heading = "Serving options")]
+    pub sleep_on_idle: Option<std::time::Duration>,
+
+    /// Sleep level used by --sleep-on-idle: 1, 2, or auto [default: server.sleep_on_idle_level, else auto].
+    #[arg(long, value_name = "1|2|auto", help_heading = "Serving options")]
+    pub sleep_on_idle_level: Option<flare_helios::execution::IdleSleepLevel>,
+
+    /// Automatically wake a sleeping server when an inference HTTP request arrives [default: server.wake_on_request, else false].
+    #[arg(long, help_heading = "Serving options")]
+    pub wake_on_request: bool,
 
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
     #[arg(long, help_heading = "Serving options")]

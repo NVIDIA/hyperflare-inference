@@ -293,22 +293,46 @@ fn option_value(args: &[String], name: &str) -> Option<String> {
     })
 }
 
-/// The base HTTP URL of rank zero for its last `--host` and `--port` options;
-/// a wildcard bind is reached through the loopback address.
-pub fn base_url(rank_zero: &[String]) -> String {
-    let host = match option_value(rank_zero, "--host").as_deref() {
+/// The base HTTP URL of rank zero for its last `--host` and `--port` options, falling back to
+/// `config`'s `[server]` host/port and then `127.0.0.1:8000`; a wildcard bind is reached through
+/// the loopback address.
+pub fn base_url_with_config(rank_zero: &[String], config: &crate::config::Configuration) -> String {
+    let raw_host = option_value(rank_zero, "--host")
+        .or_else(|| config.server.host.map(|h| h.to_string()));
+    let host = match raw_host.as_deref() {
         None | Some("0.0.0.0") | Some("::") => "127.0.0.1".to_owned(),
         Some(host) if host.contains(':') => format!("[{host}]"),
         Some(host) => host.to_owned(),
     };
-    let port = option_value(rank_zero, "--port").unwrap_or_else(|| "8000".into());
+    let port = option_value(rank_zero, "--port")
+        .or_else(|| config.server.port.map(|p| p.get().to_string()))
+        .unwrap_or_else(|| "8000".into());
     format!("http://{host}:{port}")
+}
+
+/// The base HTTP URL of rank zero for its last `--host` and `--port` options;
+/// a wildcard bind is reached through the loopback address.
+#[cfg(test)]
+pub fn base_url(rank_zero: &[String]) -> String {
+    base_url_with_config(rank_zero, &crate::config::Configuration::default())
 }
 
 /// The URL of rank zero's metrics endpoint for its last `--host` and `--port` options;
 /// a wildcard bind is reached through the loopback address.
+#[cfg(test)]
 pub fn metrics_url(rank_zero: &[String]) -> String {
     format!("{}/metrics?format=json", base_url(rank_zero))
+}
+
+fn resolve_rank_zero_base_url(rank_zero: &[String]) -> String {
+    let home = super::home();
+    let explicit = config_file(rank_zero);
+    let config_path = explicit
+        .as_deref()
+        .map(|path| crate::config::expand(&home, path))
+        .unwrap_or_else(|| home.join(".config/flare/config.toml"));
+    let config = crate::config::Configuration::load(&config_path, false).unwrap_or_default();
+    base_url_with_config(rank_zero, &config)
 }
 
 fn api_key_file(rank_zero: &[String]) -> Option<PathBuf> {
@@ -430,6 +454,8 @@ pub struct Group {
     log: Mutex<Log>,
     /// The latest metrics document scraped from the rank, with the Unix millisecond it was read.
     metrics: Mutex<Option<(u64, Value)>>,
+    /// Observed VMM sleep state for this group (`None` when awake; `Some(level)` when sleeping).
+    sleep_level: Mutex<Option<u8>>,
 }
 
 impl Group {
@@ -454,10 +480,27 @@ impl Group {
         log.pins = None;
         log.core_lease = None;
         log.staging_lease = None;
+        *self.sleep_level.lock().unwrap() = None;
     }
 
     pub fn running(&self) -> bool {
         self.log.lock().unwrap().exit.is_none()
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        self.running() && self.sleep_level.lock().unwrap().is_some()
+    }
+
+    pub fn sleep_level(&self) -> Option<u8> {
+        if self.running() {
+            *self.sleep_level.lock().unwrap()
+        } else {
+            None
+        }
+    }
+
+    fn set_sleep_level(&self, level: Option<u8>) {
+        *self.sleep_level.lock().unwrap() = level;
     }
 
     pub fn exit(&self) -> Option<i32> {
@@ -490,6 +533,18 @@ impl Group {
             .and_then(|mut response| response.body_mut().read_to_string().ok())
             .and_then(|text| serde_json::from_str::<Value>(&text).ok());
         if let Some(document) = document {
+            if let Some(sleep) = document.get("sleep") {
+                if sleep.get("is_sleeping").and_then(Value::as_bool) == Some(true) {
+                    let level = sleep
+                        .get("level")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u8::try_from(v).ok())
+                        .unwrap_or(1);
+                    self.set_sleep_level(Some(level));
+                } else if sleep.get("is_sleeping").and_then(Value::as_bool) == Some(false) {
+                    self.set_sleep_level(None);
+                }
+            }
             *self.metrics.lock().unwrap() = Some((now_millis(), document));
         }
     }
@@ -1714,10 +1769,16 @@ impl Agent {
                 .map(|gpu| {
                     let holder = groups
                         .iter()
-                        .find(|g| g.running() && g.gpus.contains(&gpu.uuid))
+                        .find(|g| g.running() && !g.is_sleeping() && g.gpus.contains(&gpu.uuid))
                         .map(|g| g.id.clone());
+                    let sleeping_groups: Vec<String> = groups
+                        .iter()
+                        .filter(|g| g.running() && g.is_sleeping() && g.gpus.contains(&gpu.uuid))
+                        .map(|g| g.id.clone())
+                        .collect();
                     let mut value = serde_json::to_value(gpu).unwrap_or(Value::Null);
                     value["group"] = holder.into();
+                    value["sleeping_groups"] = sleeping_groups.into();
                     value
                 })
                 .collect::<Vec<_>>(),
@@ -1736,6 +1797,8 @@ impl Agent {
                         "rank": g.rank,
                         "gpus": g.gpus,
                         "running": g.running(),
+                        "sleeping": g.is_sleeping(),
+                        "sleep_level": g.sleep_level(),
                         "exit": g.exit(),
                         "uptime_seconds": g.started.elapsed().as_secs(),
                         "metrics_at": metrics_at,
@@ -4328,7 +4391,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
         );
     }
     let mut groups = agent.groups.lock().unwrap();
-    for current in groups.iter().filter(|g| g.running()) {
+    for current in groups.iter().filter(|g| g.running() && !g.is_sleeping()) {
         let conflict = gpus.is_empty()
             || current.gpus.is_empty()
             || current.gpus.iter().any(|held| gpus.contains(held));
@@ -4374,6 +4437,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| grant.primary().to_owned());
+    let rank_zero_base = (rank == 0).then(|| resolve_rank_zero_base_url(&grant.rank_zero));
     let group = Arc::new(Group {
         id: grant.group.clone(),
         name: grant.name.clone(),
@@ -4383,8 +4447,10 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
         pid: child.id() as i32,
         reap: Mutex::new(()),
         exited: AtomicBool::new(false),
-        metrics_url: (rank == 0).then(|| metrics_url(&grant.rank_zero)),
-        api_url: (rank == 0).then(|| base_url(&grant.rank_zero)),
+        metrics_url: rank_zero_base
+            .as_ref()
+            .map(|base| format!("{base}/metrics?format=json")),
+        api_url: rank_zero_base,
         api_key_file: (rank == 0)
             .then(|| api_key_file(&grant.rank_zero))
             .flatten(),
@@ -4393,6 +4459,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             .flatten(),
         started: Instant::now(),
         metrics: Mutex::new(None),
+        sleep_level: Mutex::new(None),
         log: Mutex::new(Log {
             lines: VecDeque::new(),
             bytes: 0,
@@ -4617,7 +4684,7 @@ fn sleep_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
     }
     // Allow drain timeout plus time to back up weights to host RAM and unmap VMM allocations.
     let http_timeout = Duration::from_secs(timeout_seconds.saturating_add(300));
-    post_rank_zero_admin(
+    let bytes = post_rank_zero_admin(
         &group,
         "/v1/sleep",
         &json!({
@@ -4625,13 +4692,22 @@ fn sleep_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
             "timeout_seconds": timeout_seconds,
         }),
         http_timeout,
-    )
+    )?;
+    let recorded_level = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("level").and_then(Value::as_u64))
+        .and_then(|v| u8::try_from(v).ok())
+        .unwrap_or(level as u8);
+    group.set_sleep_level(Some(recorded_level));
+    Ok(bytes)
 }
 
 fn wake_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
     let group = named_group(agent, request)?;
     // Level-2 wake reloads weights from local core files before returning.
-    post_rank_zero_admin(&group, "/v1/wake_up", &json!({}), Duration::from_secs(600))
+    let bytes = post_rank_zero_admin(&group, "/v1/wake_up", &json!({}), Duration::from_secs(600))?;
+    group.set_sleep_level(None);
+    Ok(bytes)
 }
 
 fn stop(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
@@ -4680,6 +4756,8 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
             "gpus": g.gpus,
             "pid": g.pid,
             "running": g.running(),
+            "sleeping": g.is_sleeping(),
+            "sleep_level": g.sleep_level(),
             "exit": g.exit(),
             "uptime_seconds": g.started.elapsed().as_secs(),
         })
@@ -4690,8 +4768,13 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
                 .map(|gpu| {
                     let holder = groups
                         .iter()
-                        .find(|g| g.running() && g.gpus.contains(&gpu.uuid))
+                        .find(|g| g.running() && !g.is_sleeping() && g.gpus.contains(&gpu.uuid))
                         .map(|g| g.id.clone());
+                    let sleeping_groups: Vec<String> = groups
+                        .iter()
+                        .filter(|g| g.running() && g.is_sleeping() && g.gpus.contains(&gpu.uuid))
+                        .map(|g| g.id.clone())
+                        .collect();
                     json!({
                         "index": gpu.index,
                         "uuid": gpu.uuid,
@@ -4701,6 +4784,7 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
                         "memory_free": gpu.memory_free,
                         "integrated": gpu.integrated,
                         "group": holder,
+                        "sleeping_groups": sleeping_groups,
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -6021,6 +6105,7 @@ pub mod tests {
                 staging_lease: None,
             }),
             metrics: Mutex::new(None),
+            sleep_level: Mutex::new(None),
         })
     }
 
@@ -6168,6 +6253,28 @@ pub mod tests {
         assert!(state["group"].is_null());
         harness.agent.groups.lock().unwrap().push(expired);
         assert!(harness.agent.find_group(Some("expired")).is_err());
+    }
+
+    #[test]
+    fn base_url_with_config_honors_server_host_port_and_cli_overrides() {
+        let cfg = crate::config::Configuration::parse("[server]\nhost = '10.0.0.5'\nport = 9123\n")
+            .unwrap();
+        assert_eq!(base_url_with_config(&[], &cfg), "http://10.0.0.5:9123");
+        assert_eq!(
+            base_url_with_config(&["--port".into(), "7777".into()], &cfg),
+            "http://10.0.0.5:7777"
+        );
+        assert_eq!(
+            base_url_with_config(&["--host".into(), "0.0.0.0".into()], &cfg),
+            "http://127.0.0.1:9123"
+        );
+        let wildcard_cfg =
+            crate::config::Configuration::parse("[server]\nhost = '0.0.0.0'\nport = 8081\n")
+                .unwrap();
+        assert_eq!(
+            base_url_with_config(&[], &wildcard_cfg),
+            "http://127.0.0.1:8081"
+        );
     }
 
     #[test]
@@ -7909,6 +8016,7 @@ exit 0
                 staging_lease: None,
             }),
             metrics: Mutex::new(None),
+            sleep_level: Mutex::new(None),
         });
         harness.agent.groups.lock().unwrap().push(group);
 
@@ -7924,6 +8032,11 @@ exit 0
         .unwrap();
         assert_eq!(slept["is_sleeping"], true);
         assert_eq!(slept["level"], 2);
+        {
+            let groups = harness.agent.groups();
+            assert!(groups[0].is_sleeping());
+            assert_eq!(groups[0].sleep_level(), Some(2));
+        }
 
         let woken: Value = serde_json::from_slice(
             &session
@@ -7932,6 +8045,11 @@ exit 0
         )
         .unwrap();
         assert_eq!(woken["is_sleeping"], false);
+        {
+            let groups = harness.agent.groups();
+            assert!(!groups[0].is_sleeping());
+            assert_eq!(groups[0].sleep_level(), None);
+        }
         assert_eq!(woken["restored_bytes"], 1073741824);
 
         let err = session

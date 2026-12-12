@@ -32,6 +32,9 @@ pub struct Settings {
     pub publisher_keys: Vec<PathBuf>,
     pub thinking_token_budget: Option<u32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub sleep_on_idle: Option<std::time::Duration>,
+    pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
+    pub wake_on_request: bool,
     pub prefix_cache: PrefixCacheOffload,
     pub prefix_cache_background_batch_bytes: Option<usize>,
     pub model_concurrency: std::collections::HashMap<String, usize>,
@@ -231,6 +234,25 @@ impl Settings {
             pool: None,
         };
         let thinking_token_budget = configuration.thinking_token_budget();
+        let sleep_on_idle = configuration
+            .server
+            .sleep_on_idle
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(flare_helios::offload::parse_max_age)
+            .transpose()?
+            .filter(|d| !d.is_zero());
+        let sleep_on_idle_level = configuration
+            .server
+            .sleep_on_idle_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.parse::<flare_helios::execution::IdleSleepLevel>())
+            .transpose()?
+            .unwrap_or_default();
+        let wake_on_request = configuration.server.wake_on_request.unwrap_or(false);
         let model_concurrency = configuration
             .models
             .into_iter()
@@ -285,6 +307,9 @@ impl Settings {
             publisher_keys: Vec::new(),
             thinking_token_budget,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
+            sleep_on_idle,
+            sleep_on_idle_level,
+            wake_on_request,
             prefix_cache,
             prefix_cache_background_batch_bytes,
             model_concurrency,

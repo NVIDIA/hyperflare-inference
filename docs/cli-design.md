@@ -234,6 +234,15 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   unbracketed IPv6 (`::1`). Non-loopback listeners advertise
   `_ai-gateway._tcp.local.` unless `--no-advertise` or `[server] advertise =
   false` ([mDNS advertisement](api.md#mdns-advertisement)).
+- **Idle sleep and wake-on-request.** `--sleep-on-idle DURATION|off`
+  (`[server] sleep_on_idle`, default `off`) puts a VMM-sleep-capable server to
+  sleep automatically after the configured idle duration with no active HTTP
+  requests. `--sleep-on-idle-level 1|2|auto` (`[server] sleep_on_idle_level`,
+  default `auto`) selects level 2 on integrated unified-memory GPUs and level 1
+  on discrete GPUs. `--wake-on-request` (`[server] wake_on_request`, default
+  `false`) coalesces concurrent inference HTTP requests arriving while sleeping
+  onto one serialized `wake_up()` without overriding explicit admission pauses.
+  `flare orbit run` forwards these flags to rank zero.
 - **Host prefix cache and pool.** See
   [tiered prefix cache offload](prefix-cache-offload.md) and
   `flare-cli/src/cli.rs` for `--lossless-kv-compression off|cpu|gpu`,

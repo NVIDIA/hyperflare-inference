@@ -88,6 +88,51 @@ pub struct CacheResetReport {
     pub remaining_checkpoints: usize,
 }
 
+/// Sleep level policy for automatic idle sleep (`auto` selects level 2 on integrated GPUs and
+/// level 1 on discrete GPUs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdleSleepLevel {
+    #[default]
+    Auto,
+    Level1,
+    Level2,
+}
+
+impl IdleSleepLevel {
+    pub fn resolve(self, default_level: SleepLevel) -> SleepLevel {
+        match self {
+            Self::Auto => default_level,
+            Self::Level1 => SleepLevel::Level1,
+            Self::Level2 => SleepLevel::Level2,
+        }
+    }
+}
+
+impl std::fmt::Display for IdleSleepLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Level1 => f.write_str("1"),
+            Self::Level2 => f.write_str("2"),
+        }
+    }
+}
+
+impl std::str::FromStr for IdleSleepLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "1" => Ok(Self::Level1),
+            "2" => Ok(Self::Level2),
+            other => Err(format!(
+                "invalid idle sleep level {other:?}: expected 1, 2, or auto"
+            )),
+        }
+    }
+}
+
 /// Controls zero-recapture VMM physical memory release and re-backing across fixed virtual addresses.
 pub trait SleepController: Send + Sync {
     /// Validate that every rank can enter `level` without mutating any allocation or worker state.
@@ -95,6 +140,12 @@ pub trait SleepController: Send + Sync {
 
     /// Return the current sleep state.
     fn status(&self) -> SleepStatus;
+
+    /// Preferred sleep level for this hardware topology (`Level2` on unified-memory integrated
+    /// GPUs, `Level1` on discrete GPUs).
+    fn default_sleep_level(&self) -> SleepLevel {
+        SleepLevel::Level1
+    }
 
     /// Pause background workers, synchronize contexts, and release unpinned VMM physical backing.
     /// Callers must drain all active requests, executor streams, and GPU prefix cache references first.

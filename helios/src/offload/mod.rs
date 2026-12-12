@@ -171,15 +171,98 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     )?)
 }
 
+/// Handle for releasing and reallocating non-VMM `GpuRankCodec` device scratch buffers
+/// across GPU sleep/wake transitions once all Selene transfers have drained.
+#[derive(Clone, Default)]
+pub(crate) struct GpuCodecSleepHandle {
+    shared: transfer::SharedGpuCodecs,
+}
+
+impl GpuCodecSleepHandle {
+    fn is_cuda_oom(err: &crate::Error) -> bool {
+        matches!(
+            err,
+            crate::Error::Execution(crate::ExecutionError::Driver(crate::CudaError { code: 2, .. }))
+        )
+    }
+
+    pub(crate) fn release_device_buffers(&self) -> Result<u64> {
+        let codecs: Vec<_> = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut freed = 0u64;
+        for codec in codecs {
+            let bytes = codec
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release_device_buffers()?;
+            freed = freed.saturating_add(bytes);
+        }
+        Ok(freed)
+    }
+
+    pub(crate) fn reallocate_device_buffers(&self) -> Result<u64> {
+        let codecs: Vec<_> = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut restored = 0u64;
+        for (idx, codec) in codecs.iter().enumerate() {
+            match codec
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reallocate_device_buffers()
+            {
+                Ok(bytes) => restored = restored.saturating_add(bytes),
+                Err(err) => {
+                    for prev in &codecs[..idx] {
+                        let _ = prev
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .release_device_buffers();
+                    }
+                    if Self::is_cuda_oom(&err) {
+                        return Err(crate::Error::admission(
+                            crate::AdmissionError::Capacity,
+                            format!(
+                                "insufficient GPU memory to reallocate GPU KV codec workspace on wake: {err}"
+                            ),
+                        ));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(restored)
+    }
+}
+
 pub fn open(
     prepared: Prepared,
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
 ) -> Result<Box<dyn HostStore>> {
-    Ok(flare_selene::offload::open(
-        prepared,
-        &transfer::Copiers::with_gate(gpu_cubins, copy_gate),
-    )?)
+    Ok(open_with_gpu_codecs(prepared, gpu_cubins, copy_gate)?.0)
+}
+
+pub(crate) fn open_with_gpu_codecs(
+    prepared: Prepared,
+    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+    copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
+) -> Result<(Box<dyn HostStore>, GpuCodecSleepHandle)> {
+    let copiers = transfer::Copiers::with_gate(gpu_cubins, copy_gate);
+    let handle = GpuCodecSleepHandle {
+        shared: copiers.shared_gpu_codecs(),
+    };
+    let store = flare_selene::offload::open(prepared, &copiers)?;
+    Ok((store, handle))
 }
 
 /// One bounded ordinary-memory window for serialized prepared inputs and disk-read leases.
