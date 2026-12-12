@@ -214,6 +214,48 @@ class PersistentWorker:
             raise ValueError("persistent worker stop_flag_offset must be a nonnegative 4-byte-aligned integer")
 
 
+def set_graph_instantiation_flags(graph, flags: int | None) -> int | None:
+    """Attach or clear validated CUDA graph instantiation flags on a recorded retained graph.
+
+    Must be called after ``record_export_graph`` / ``capture_forwards`` (which resets prior
+    overrides before recording). When ``flags`` is an integer bitmask, validates that ``graph``
+    retains a live CUDA graph template (rejecting ``RecordedExportGraph`` and post-release
+    metadata wrappers) and ORs ``flags`` with any permitted flags already on the instantiated
+    executable so flags such as ``AUTO_FREE_ON_LAUNCH`` are preserved. Passing ``None`` clears
+    any explicit override.
+    """
+    from .runtime_core import (
+        _validated_executable_instantiation_flags,
+        validate_instantiation_flags,
+        validate_retained_template,
+    )
+
+    if flags is None:
+        if hasattr(graph, "_flare_instantiation_flags"):
+            delattr(graph, "_flare_instantiation_flags")
+        return None
+    validate_instantiation_flags(flags)
+    validate_retained_template(graph)
+    prior_flags = 0
+    raw_exec = getattr(graph, "raw_cuda_graph_exec", None)
+    if callable(raw_exec):
+        try:
+            has_exec = bool(int(raw_exec()))
+        except RuntimeError:
+            has_exec = False
+        if has_exec:
+            prior_flags = _validated_executable_instantiation_flags(graph)
+    combined = prior_flags | flags
+    graph._flare_instantiation_flags = combined
+    return combined
+
+
+def graph_instantiation_flags(graph) -> int | None:
+    """Return the CUDA graph instantiation flags override recorded on ``graph``, or ``None`` when unset."""
+    flags = getattr(graph, "_flare_instantiation_flags", None)
+    return None if flags is None else int(flags)
+
+
 def reject_in_process_async_transfers(channels) -> None:
     """Reject in-process execution when async transfer channels require native core serving."""
     if channels:

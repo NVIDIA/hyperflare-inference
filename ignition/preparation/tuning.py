@@ -138,7 +138,31 @@ class RecordedPreparationSession(PreparationSession):
         self._sharded = False
         self._workload_schema = workload_schema
         self._search_limits = dict(search_limits or {})
+        self._extra_auxiliary_streams = []
         self.tuning_report = None
+
+    def add_auxiliary_streams(self, streams) -> None:
+        """Register auxiliary CUDA streams whose cuBLAS workspaces stay outside transient pools."""
+        extra = getattr(self, "_extra_auxiliary_streams", None)
+        if extra is None:
+            extra = []
+            self._extra_auxiliary_streams = extra
+        if isinstance(streams, (list, tuple, set)):
+            items = streams
+        elif hasattr(streams, "__iter__") and not isinstance(streams, (str, bytes)):
+            items = tuple(streams)
+        else:
+            items = (streams,)
+        for stream in items:
+            if stream is None:
+                continue
+            handle = getattr(stream, "cuda_stream", None)
+            if type(handle) is not int or not callable(getattr(stream, "synchronize", None)):
+                raise TypeError(f"auxiliary stream must be a CUDA stream object, got {type(stream).__name__}")
+            if handle <= 0:
+                raise ValueError(f"auxiliary stream requires a non-default positive CUDA stream handle, got {handle}")
+            if stream not in extra:
+                extra.append(stream)
 
     def _require_collecting(self):
         self.check_thread()

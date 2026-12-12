@@ -822,25 +822,70 @@ class ScratchPool:
         self.pool = torch.cuda.MemPool(storage._allocator.allocator())
         self.pool_id = self.pool.id
         self.unbacked = []
+        self.scope = None
+        self._depth = 0
 
     def __enter__(self):
         import torch
 
         if self.pool is None:
             raise RuntimeError("scratch allocations are closed")
-        self.scope = torch.cuda.use_mem_pool(self.pool, device=self.storage.device)
-        self.scope.__enter__()
+        depth = getattr(self, "_depth", 0)
+        if depth > 0:
+            self._depth = depth + 1
+            return self
+        scope = torch.cuda.use_mem_pool(self.pool, device=self.storage.device)
+        scope.__enter__()
+        self.scope = scope
+        self._depth = 1
         return self
 
     def __exit__(self, *exc):
-        self.scope.__exit__(*exc)
+        depth = getattr(self, "_depth", 0)
+        if depth > 1:
+            self._depth = depth - 1
+            return False
+        self._depth = 0
+        scope = self.scope
+        self.scope = None
+        if scope is not None:
+            return scope.__exit__(*exc)
+        return False
 
-    def retire(self):
-        """Close allocations and return cached segments after all allocation contexts have exited."""
+    def retire(self, *, discard_unbacked=False):
+        """Close allocations and return cached segments after all allocation contexts have exited.
+
+        When ``discard_unbacked=True`` and every block in the pool is already inactive (all
+        referencing tensors have been released), unbacked segments can be retired directly
+        without re-allocating physical VRAM via ``materialize()``: CUDA VMM ``cuMemUnmap``
+        on an already-unmapped range is a documented no-op, so ``flare_core_free`` reclaims
+        the virtual address range at zero peak physical memory cost.
+        """
+        import gc
         import torch
 
+        if self.unbacked:
+            if not discard_unbacked:
+                raise RuntimeError("cannot retire unbacked ScratchPool; call materialize() first")
+            gc.collect()
+            torch.cuda.synchronize(self.storage.device)
+            torch.cuda.empty_cache()
+            if getattr(self.storage, "error", None) is not None:
+                raise self.storage.error
+            live_bytes = sum(
+                block["size"]
+                for segment in _pool_memory_snapshot(self.storage.device, self.pool_id)
+                for block in segment["blocks"]
+                if block["state"] != "inactive"
+            )
+            if live_bytes:
+                self.materialize()
+            else:
+                self.unbacked.clear()
         self.pool = None
         torch.cuda.empty_cache()
+        if getattr(self.storage, "error", None) is not None:
+            raise self.storage.error
 
     def release_backing(self):
         """Discard scratch contents after all GPU users have completed."""
@@ -862,10 +907,39 @@ class ScratchPool:
 
     def materialize(self):
         """Restore the scratch pool's physical storage at its original addresses."""
-        while self.unbacked:
-            address, size = self.unbacked[-1]
-            DeviceRegion(self.storage.cuda, address, size, self.storage.device)
-            self.unbacked.pop()
+        if not self.unbacked:
+            return
+        import torch
+
+        # Reconcile against segments still owned by this pool so ranges already reclaimed by
+        # torch.cuda.empty_cache() (and returned to CoreStorage's free list) are never remapped.
+        owned_segments = {
+            segment["address"]
+            for segment in _pool_memory_snapshot(self.storage.device, self.pool_id)
+        }
+        mappings = self.storage.mappings
+        remapped = False
+        try:
+            while self.unbacked:
+                address, size = self.unbacked[-1]
+                mapping = mappings.get(address)
+                if address not in owned_segments or mapping is None or mapping.nbytes != size:
+                    self.unbacked.pop()
+                    continue
+                DeviceRegion(
+                    self.storage.cuda,
+                    address,
+                    size,
+                    self.storage.device,
+                    gpudirect=self.storage.gpudirect,
+                )
+                self.unbacked.pop()
+                remapped = True
+        finally:
+            if remapped:
+                # DeviceRegion.grow zeroes via cuMemsetD8Async (async w.r.t. host on device
+                # memory); drain before any non-blocking stream access or retire() cuMemUnmap.
+                torch.cuda.synchronize(self.storage.device)
 
 
 class DeviceRegion:
