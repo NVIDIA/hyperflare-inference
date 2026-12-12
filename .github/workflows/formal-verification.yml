@@ -21,18 +21,20 @@ jobs:
   changes:
     runs-on: ubuntu-24.04
     outputs:
-      run: ${{ steps.filter.outputs.run }}
+      helios: ${{ steps.filter.outputs.helios }}
+      selene_gdsf: ${{ steps.filter.outputs.selene_gdsf }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Detect lifecycle and validator changes
+      - name: Detect lifecycle, validator, and manager GDSF changes
         id: filter
         shell: bash
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "helios=true" >> "$GITHUB_OUTPUT"
+            echo "selene_gdsf=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [[ "${{ github.ref }}" == refs/heads/pull-request/* ]]; then
@@ -41,20 +43,26 @@ jobs:
           else
             before="${{ github.event.before }}"
             if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
-              echo "run=true" >> "$GITHUB_OUTPUT"
+              echo "helios=true" >> "$GITHUB_OUTPUT"
+              echo "selene_gdsf=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             changed="$(git diff --name-only "$before" "${{ github.sha }}")"
           fi
           if printf '%s\n' "$changed" | grep -Eq '^(helios|selene|eos|verification/helios-lifecycle|\.github/workflows/formal-verification\.yml)(/|$)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "helios=true" >> "$GITHUB_OUTPUT"
           else
-            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "helios=false" >> "$GITHUB_OUTPUT"
+          fi
+          if printf '%s\n' "$changed" | grep -Eq '^(selene|selene-manager|verification/selene-manager-gdsf|\.github/workflows/formal-verification\.yml)(/|$)'; then
+            echo "selene_gdsf=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "selene_gdsf=false" >> "$GITHUB_OUTPUT"
           fi
 
   lifecycle:
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    if: needs.changes.outputs.helios == 'true'
     timeout-minutes: 45
     runs-on: linux-amd64-cpu16
     steps:
@@ -100,9 +108,57 @@ jobs:
       - name: Check lifecycle model and Rust conformance
         run: python3 verification/helios-lifecycle/check.py --tlc-jar "$RUNNER_TEMP/tla2tools.jar"
 
+  selene-manager-gdsf:
+    needs: changes
+    if: needs.changes.outputs.selene_gdsf == 'true'
+    timeout-minutes: 20
+    runs-on: linux-amd64-cpu16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up NVIDIA proxy cache
+        uses: nv-gha-runners/setup-proxy-cache@14229018fe157c83e03c008f27d183d8e99bc67c
+        continue-on-error: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+            rustup default "$RUST_TOOLCHAIN"
+          fi
+          rustc -vV
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Install build dependencies
+        run: |
+          sudo apt-get -o Acquire::Languages=none update
+          sudo apt-get install -y build-essential pkg-config protobuf-compiler liburing-dev
+      - name: Download TLA+ tools
+        run: curl --fail --location --retry 2 --output "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+      - name: Check selene-manager GDSF TLA+ models and Rust invariant scenario
+        run: python3 verification/selene-manager-gdsf/check.py --tlc-jar "$RUNNER_TEMP/tla2tools.jar"
+
   kani:
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    if: needs.changes.outputs.helios == 'true'
     timeout-minutes: 45
     runs-on: linux-amd64-cpu16
     steps:
