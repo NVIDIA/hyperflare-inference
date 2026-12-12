@@ -555,7 +555,7 @@ impl Server {
         manifest: ExecutionManifest,
         model: ModelConfig,
         frontend: Frontend,
-        mut images: Option<ImageProcessor>,
+        images: Option<ImageProcessor>,
         config: ServerConfig,
         peers: Option<crate::execution::RankPeers>,
     ) -> std::result::Result<Self, StartFailure> {
@@ -570,7 +570,7 @@ impl Server {
         manifest: ExecutionManifest,
         model: ModelConfig,
         frontend: Frontend,
-        images: Option<ImageProcessor>,
+        mut images: Option<ImageProcessor>,
         config: ServerConfig,
         peers: Option<crate::execution::RankPeers>,
         graph_cost_cache: Option<GraphCostCacheLocation>,

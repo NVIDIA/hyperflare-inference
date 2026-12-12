@@ -3806,6 +3806,19 @@ fn terminal_age_starts_at_eos_and_survives_an_already_queued_decode() {
 fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_it_unset() {
     // Only capacity 512 splits into non-terminal Prefill / TerminalPrefill (window = 128).
     let mut s = engine_with_terminal_prefill(&[512]);
+    // Give fixed launch overhead so 512 + TerminalPrefill(512) (25 ms) is the cheapest cover for
+    // 896 tokens while keeping the 640 boundary split (1.0 ms + 0.1 ms snapshot <= 1.25 ms) within
+    // the 5% checkpoint budget once Snapshot becomes cheap.
+    for &capacity in &[64usize, 128, 256, 512] {
+        set_cost(
+            &mut s,
+            GraphKind::Prefill,
+            1,
+            capacity,
+            (capacity as u64 / 64 + 4) * MS,
+        );
+    }
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 512, 13 * MS);
     // Start with an expensive Snapshot estimate so chunk 0 skips the optional message cut at 640
     // and selects non-terminal Prefill(512), setting deferred_prefill.
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, 10 * MS);
@@ -5301,6 +5314,16 @@ fn deferred_prefill_finish_early_skips_incomplete_terminal_snapshot() {
 fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode() {
     // Only capacity 512 has a TerminalPrefill graph (window = 128).
     let mut s = engine_with_terminal_prefill(&[512]);
+    for &capacity in &[64usize, 128, 256, 512] {
+        set_cost(
+            &mut s,
+            GraphKind::Prefill,
+            1,
+            capacity,
+            (capacity as u64 / 64 + 4) * MS,
+        );
+    }
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 512, 13 * MS);
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, 10 * MS);
     let handle = s
         .admit(RequestSpec {
@@ -13215,7 +13238,7 @@ fn prefill_launches(
         delivery_fairness: 0.0,
         decode_age_price: 0.0,
         checkpoint_extra_work_fraction: 1.0,
-        ..s.policy
+        ..s.policy.clone()
     })
     .unwrap();
     let h = add(&mut s, 1, prompt, 16);
@@ -13308,7 +13331,7 @@ fn prefill_sequence_rating_preserves_smaller_chunk_under_high_decode_age_price()
         delivery_fairness: 0.0,
         decode_age_price: 0.25,
         coalescing_horizon_tokens: 0.0,
-        ..s.policy
+        ..s.policy.clone()
     })
     .unwrap();
     let dec = add(&mut s, 1, 64, 128);
@@ -13372,7 +13395,7 @@ fn prefill_sequence_rating_respects_terminal_prefill_catalog_and_window() {
             token_fairness: 0.0,
             delivery_fairness: 0.0,
             decode_age_price: 0.0,
-            ..s.policy
+            ..s.policy.clone()
         })
         .unwrap();
 
@@ -13414,7 +13437,7 @@ fn prefill_sequence_rating_respects_position_dependent_context_slope() {
         delivery_fairness: 0.0,
         decode_age_price: 0.0,
         checkpoint_extra_work_fraction: 1.0,
-        ..s.policy
+        ..s.policy.clone()
     })
     .unwrap();
     let observe_prefill = |s: &mut RequestScheduler, cap: usize, work: usize, start_position: u64, ns: u64| {
@@ -13482,6 +13505,7 @@ fn unmeasured_prefill_graphs_do_not_penalize_measured_first_launches() {
         s.lane_value_for_tokens_within(
             s.request(h).unwrap(),
             GraphKind::Prefill,
+            1,
             128,
             0,
             215 * MS,

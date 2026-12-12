@@ -1151,7 +1151,7 @@ impl RequestScheduler {
     /// a non-terminal prefill chunk must leave strictly more than 128 tokens before the
     /// next stop so the following full-suffix prefill chunk establishes a fresh SWA boundary
     /// via `replay_start` without reading prior chunk SWA KV.
-    const SUFFIX_REPLAY_WINDOW: usize = 128;
+    pub(super) const SUFFIX_REPLAY_WINDOW: usize = 128;
 
     pub(super) fn terminal_prefill_window(&self) -> usize {
         self.terminal_prefill_window

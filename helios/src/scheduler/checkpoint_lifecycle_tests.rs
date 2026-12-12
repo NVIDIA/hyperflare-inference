@@ -970,7 +970,7 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
             token_capacity: capacity,
             packed_token_capacity: 0,
             prefill_capacity: 0,
-            estimated_duration_ns: (capacity as u64 / 64 + 1) * 1_000_000,
+            estimated_duration_ns: (capacity as u64 / 64 + 4) * 1_000_000,
             input_bindings: vec![],
         });
     }
@@ -986,7 +986,7 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
         token_capacity: 512,
         packed_token_capacity: 0,
         prefill_capacity: 0,
-        estimated_duration_ns: 12_000_000,
+        estimated_duration_ns: 13_000_000,
         input_bindings: vec![],
     });
     for g in &mut graphs {

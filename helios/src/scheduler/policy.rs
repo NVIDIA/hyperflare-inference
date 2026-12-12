@@ -297,6 +297,8 @@ pub(super) struct PrefillCoverCatalog {
     has_terminal_catalog: bool,
     supports_forward_band: bool,
     terminal_window: usize,
+    band_window: usize,
+    max_non_terminal_capacity: usize,
     max_capacity: usize,
     max_terminal_capacity: usize,
     largest_units: usize,
@@ -376,18 +378,35 @@ impl PrefillCoverCatalog {
         } else {
             0
         };
+        let max_non_terminal_capacity = if has_terminal_catalog {
+            shapes
+                .iter()
+                .filter(|shape| !shape.in_terminal)
+                .map(|shape| shape.capacity)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let band_window = if has_terminal_catalog {
+            terminal_window.max(max_non_terminal_capacity)
+        } else {
+            0
+        };
         let supports_forward_band = !has_terminal_catalog
             || (max_terminal_capacity == max_capacity
-                && terminal_window < max_capacity
-                && shapes
-                    .iter()
-                    .all(|shape| shape.capacity <= terminal_window || shape.in_terminal));
+                && band_window < max_capacity
+                && (max_non_terminal_capacity == 0
+                    || terminal_window
+                        >= max_non_terminal_capacity.min(RequestScheduler::SUFFIX_REPLAY_WINDOW)));
         Some(Self {
             shapes,
             unit,
             has_terminal_catalog,
             supports_forward_band,
             terminal_window,
+            band_window,
+            max_non_terminal_capacity,
             max_capacity,
             max_terminal_capacity,
             largest_units,
@@ -447,8 +466,7 @@ impl PrefillCoverCatalog {
     }
 
     pub(super) fn tail_units(&self) -> usize {
-        (3 * self.largest_units)
-            .max(self.terminal_window.div_ceil(self.unit) + self.largest_units)
+        (3 * self.largest_units).max(self.band_window.div_ceil(self.unit) + self.largest_units)
     }
 
     pub(super) fn tail_tokens(&self) -> usize {
@@ -465,6 +483,11 @@ impl PrefillCoverCatalog {
 
     pub(super) fn terminal_window(&self) -> usize {
         self.terminal_window
+    }
+
+    pub(super) fn has_non_terminal_above_suffix_window(&self) -> bool {
+        self.has_terminal_catalog
+            && self.max_non_terminal_capacity > RequestScheduler::SUFFIX_REPLAY_WINDOW
     }
 
     pub(super) fn supports_forward_band(&self) -> bool {
@@ -502,17 +525,23 @@ impl PrefillCoverCatalog {
             let pos_rem = end - pos;
             for def_idx in 0..def_states {
                 let cur_deferred = def_idx != 0;
+                let smallest_fit = self.shapes.iter().find(|s| s.capacity >= pos_rem);
                 let terminal_only = self.has_terminal_catalog
                     && age_price == 0.0
                     && if cur_deferred {
-                        pos_rem <= self.max_terminal_capacity
+                        let can_complete_via_full_prefill = pos_rem
+                            > RequestScheduler::SUFFIX_REPLAY_WINDOW
+                            && smallest_fit.is_some_and(|s| {
+                                !s.in_terminal
+                                    && s.capacity > RequestScheduler::SUFFIX_REPLAY_WINDOW
+                            });
+                        if can_complete_via_full_prefill {
+                            false
+                        } else {
+                            pos_rem <= self.max_terminal_capacity
+                        }
                     } else {
-                        pos_rem <= self.max_capacity
-                            && self
-                                .shapes
-                                .iter()
-                                .find(|s| s.capacity >= pos_rem)
-                                .is_some_and(|s| s.in_terminal)
+                        pos_rem <= self.max_capacity && smallest_fit.is_some_and(|s| s.in_terminal)
                     };
                 let mut best = u64::MAX;
                 for shape in &self.shapes {
@@ -526,7 +555,10 @@ impl PrefillCoverCatalog {
                     let (pred, next_def_idx) = if !self.has_terminal_catalog {
                         (shape.prefill, 0)
                     } else if !shape.in_terminal {
-                        if cur_deferred || terminal_only {
+                        let clears_deferred = shape.capacity
+                            > RequestScheduler::SUFFIX_REPLAY_WINDOW
+                            && w > RequestScheduler::SUFFIX_REPLAY_WINDOW;
+                        if terminal_only || (cur_deferred && !clears_deferred) {
                             continue;
                         }
                         (shape.prefill, 0)
@@ -601,8 +633,14 @@ impl PrefillCoverCatalog {
                     let Some(pred) = shape.prefill else {
                         continue;
                     };
-                    let (prev, next_def) = if !self.has_terminal_catalog || !shape.in_terminal {
+                    let (prev, next_def) = if !self.has_terminal_catalog {
                         (fwd[prev_u][0], 0)
+                    } else if !shape.in_terminal {
+                        if shape.capacity > RequestScheduler::SUFFIX_REPLAY_WINDOW {
+                            (fwd[prev_u][0].min(fwd[prev_u][1]), 0)
+                        } else {
+                            (fwd[prev_u][0], 0)
+                        }
                     } else {
                         (fwd[prev_u][0].min(fwd[prev_u][1]), 1)
                     };
@@ -663,7 +701,7 @@ impl PrefillCoverCatalog {
             return (best, 0);
         }
         let units = rem.div_ceil(self.unit);
-        let window_start_u = rem.saturating_sub(self.terminal_window).div_ceil(self.unit);
+        let window_start_u = rem.saturating_sub(self.band_window).div_ceil(self.unit);
         let window_units = if window_start_u < units {
             self.solve_dp_into(start + window_start_u * self.unit, end, 0.0, window_dp)
         } else {
@@ -719,7 +757,9 @@ impl PrefillCoverCatalog {
         for shape in &self.shapes {
             let start_prev_u = first_last_u.saturating_sub(shape.units);
             for prev_u in start_prev_u..=max_prev_u {
-                let prev = if shape.in_terminal {
+                let prev = if shape.in_terminal
+                    || shape.capacity > RequestScheduler::SUFFIX_REPLAY_WINDOW
+                {
                     fwd[prev_u][0].min(fwd[prev_u][1])
                 } else {
                     fwd[prev_u][0]
@@ -741,15 +781,20 @@ impl PrefillCoverCatalog {
                         *slot = (*slot).min(sum);
                     }
                 } else {
-                    let tail = window_dp[dest_u - window_start_u][0];
+                    let dest_rem = end - (pos + shape.capacity);
+                    let (pred, tail_def) = if !shape.in_terminal {
+                        (shape.prefill, 0)
+                    } else if dest_rem == 0
+                        || (self.terminal_window > 0 && dest_rem <= self.terminal_window)
+                    {
+                        (shape.terminal, 0)
+                    } else {
+                        (shape.prefill, 1)
+                    };
+                    let tail = window_dp[dest_u - window_start_u][tail_def];
                     if tail == u64::MAX {
                         continue;
                     }
-                    let pred = if shape.in_terminal {
-                        shape.terminal
-                    } else {
-                        shape.prefill
-                    };
                     let Some(pred) = pred else {
                         continue;
                     };
@@ -818,7 +863,11 @@ impl PrefillCoverCatalog {
         while pos < tail_start {
             let mut best: Option<(usize, usize, u64, cost::FullChunkAffine, bool)> = None;
             for shape in &self.shapes {
-                if self.has_terminal_catalog && cur_deferred && !shape.in_terminal {
+                if self.has_terminal_catalog
+                    && cur_deferred
+                    && !shape.in_terminal
+                    && shape.capacity <= RequestScheduler::SUFFIX_REPLAY_WINDOW
+                {
                     continue;
                 }
                 let Some(pred) = shape.prefill else {
@@ -859,7 +908,10 @@ impl PrefillCoverCatalog {
                 let mut limit_pos = tail_start;
                 for shape in &self.shapes {
                     if shape.capacity == best_cap
-                        || (self.has_terminal_catalog && cur_deferred && !shape.in_terminal)
+                        || (self.has_terminal_catalog
+                            && cur_deferred
+                            && !shape.in_terminal
+                            && shape.capacity <= RequestScheduler::SUFFIX_REPLAY_WINDOW)
                     {
                         continue;
                     }
@@ -2945,7 +2997,7 @@ impl RequestScheduler {
             && r.deferred_prefill;
         let next_deferred = if r.prompt_logprobs
             || self.terminal_prefill_catalog.is_empty()
-            || kind == GraphKind::TerminalPrefill
+            || self.completes_deferred_prefill(kind, capacity, work)
         {
             false
         } else if self.is_non_terminal_prefill(kind, capacity) {
@@ -4265,14 +4317,35 @@ impl RequestScheduler {
         let Some(kind) = self.request_kind(r) else { return };
         let discovery = self.costs.prefill_discovery_availability();
         let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        let mut cover_cache = PrefillCoverCache::default();
         if kind.is_prefill() {
             self.mixed_candidates_with_curves(output, values, age_price, false, Some(slot), curves);
             for &capacity in self.prefill_catalog(kind) {
-                self.add_prefill_candidate(output, kind, capacity, 1 << slot, values, age_price, discovery, &mut prefill_plans);
+                self.add_prefill_candidate(
+                    output,
+                    kind,
+                    capacity,
+                    1 << slot,
+                    values,
+                    age_price,
+                    discovery,
+                    &mut prefill_plans,
+                    &mut cover_cache,
+                );
             }
             if kind == GraphKind::Prefill {
                 for &capacity in &self.terminal_prefill_catalog {
-                    self.add_prefill_candidate(output, GraphKind::TerminalPrefill, capacity, 1 << slot, values, age_price, discovery, &mut prefill_plans);
+                    self.add_prefill_candidate(
+                        output,
+                        GraphKind::TerminalPrefill,
+                        capacity,
+                        1 << slot,
+                        values,
+                        age_price,
+                        discovery,
+                        &mut prefill_plans,
+                        &mut cover_cache,
+                    );
                 }
             }
         } else if kind == GraphKind::Vision {

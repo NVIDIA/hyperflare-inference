@@ -1164,6 +1164,7 @@ mod tests {
             max_images: 8,
             patches_per_feature: 4,
             patch_capacities: vec![1024, 4096],
+            patch_features: 0,
         };
         contract
             .graphs
