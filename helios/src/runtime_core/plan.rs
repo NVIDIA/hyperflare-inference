@@ -204,7 +204,6 @@ pub fn plan_memory(
     if devices.is_empty() {
         return Err(invalid("the memory dry run requires at least one device"));
     }
-    refuse_unmodelled_options(options)?;
     let options = LoadOptions {
         device_labels: Some(devices.iter().map(|device| device.label).collect()),
         ..options.clone()

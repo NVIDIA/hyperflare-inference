@@ -180,10 +180,10 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   deployment directly by signed `deployment_id` from a payload-format core
   (rejected on legacy cores or with a conflicting `--tensor-parallel` size),
   skipping automatic capability selection and cluster re-negotiation.
-- **Offline memory planning (`--dry-run`, `--dry-run-free-memory`).** `flare run
-  --dry-run` computes the serving memory plan and KV capacity from authenticated
+- **Offline memory planning (`--plan-memory`, `--plan-free-memory`).** `flare run
+  --plan-memory` computes the serving memory plan and KV capacity from authenticated
   core metadata and exits without creating a CUDA context, allocating GPU
-  memory, or reading weights. `--dry-run-free-memory SIZE[,SIZE...]` sets the
+  memory, or reading weights. `--plan-free-memory SIZE[,SIZE...]` sets the
   assumed pre-load free memory (one size for all GPUs or one per selected GPU;
   when omitted, uses each GPU's CUDA driver total minus the 606 MiB idle reserve;
   when live GPUs are visible, assumed free memory cannot exceed device total;
@@ -223,10 +223,10 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   absorbs a tiny final message segment `<= chunk/16`, clamped 64–512 tokens,
   into the prior chunk across a message-checkpoint boundary when
   `!preserve_message_anchor`),
-  `--scheduler-prefill-tail-balance` / `--no-scheduler-prefill-tail-balance`
-  (default disabled, rebalances a penultimate single-request non-terminal prefill
-  chunk across two balanced page-aligned catalog chunks when `chunk_size >= 12288`
-  and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)`),
+  `--scheduler-prefill-tail-balance true|false` (default `false`, rebalances a
+  penultimate single-request non-terminal prefill chunk across two balanced
+  page-aligned catalog chunks when `chunk_size >= 12288` and
+  `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)`),
   `--scheduler-prefill-merge-min-rows ROWS` (default `0` = off), and
   `--no-scheduler-cost-cache` (disables reading and writing persistent Linux
   graph duration priors under `~/.cache/flare/scheduler-costs`, e.g. during

@@ -19,7 +19,6 @@ mod core_cache;
 #[cfg(unix)]
 mod distribution;
 mod doctor;
-mod dry_run;
 mod environment;
 #[cfg(unix)]
 mod fabric;
@@ -33,6 +32,7 @@ mod launch;
 #[cfg(unix)]
 mod orbit;
 mod parallax;
+mod plan_memory;
 mod trust;
 #[cfg(windows)]
 use flare::windows;
@@ -218,10 +218,10 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if args.rank.is_some_and(|rank| rank != 0) {
         args.serving.select_gpus(1);
     }
-    let skip_env_for_offline_dry_run = args.dry_run
-        && !args.dry_run_free_memory.is_empty()
+    let skip_env_for_offline_plan = args.plan_memory
+        && !args.plan_free_memory.is_empty()
         && std::env::var_os("CUDA_VISIBLE_DEVICES").is_some_and(|v| v.is_empty());
-    if !args.gpus.is_empty() && !skip_env_for_offline_dry_run {
+    if !args.gpus.is_empty() && !skip_env_for_offline_plan {
         environment::configure(&args.gpus)?;
     }
     let key = configuration
@@ -249,10 +249,15 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configuration
             .apply_model(&mut args.serving, &authorized.model_names()?)
             .map_err(|error| error.to_string())?;
-        if args.dry_run {
-            select_dry_run_devices(&mut args, &authorized, &mut progress, skip_env_for_offline_dry_run)?;
+        if args.plan_memory {
+            select_plan_memory_devices(
+                &mut args,
+                &authorized,
+                &mut progress,
+                skip_env_for_offline_plan,
+            )?;
             progress.finish_animation();
-            dry_run::run(&args, authorized)?;
+            plan_memory::run(&args, authorized)?;
             return Ok(std::process::ExitCode::SUCCESS);
         }
         configure_core_devices(&mut args, &authorized, &mut progress)?;
@@ -321,10 +326,15 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configuration
             .apply_model(&mut args.serving, &authorized.model_names()?)
             .map_err(|error| error.to_string())?;
-        if args.dry_run {
-            select_dry_run_devices(&mut args, &authorized, &mut progress, skip_env_for_offline_dry_run)?;
+        if args.plan_memory {
+            select_plan_memory_devices(
+                &mut args,
+                &authorized,
+                &mut progress,
+                skip_env_for_offline_plan,
+            )?;
             progress.finish_animation();
-            dry_run::run(&args, authorized)?;
+            plan_memory::run(&args, authorized)?;
             return Ok(std::process::ExitCode::SUCCESS);
         }
         configure_core_devices(&mut args, &authorized, &mut progress)?;
@@ -432,7 +442,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     Ok(std::process::ExitCode::SUCCESS)
 }
 
-fn select_dry_run_devices(
+fn select_plan_memory_devices(
     args: &mut cli::Run,
     core: &flare_helios::runtime_core::AuthorizedCore,
     progress: &mut StartupProgress,

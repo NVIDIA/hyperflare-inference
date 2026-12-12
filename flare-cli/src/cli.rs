@@ -682,8 +682,8 @@ impl OrbitPush {
             controller_key: None,
             transfer_streams: self.transfer_streams,
             stage_only: false,
-            dry_run: false,
-            dry_run_free_memory: Vec::new(),
+            plan_memory: false,
+            plan_free_memory: Vec::new(),
             prestaged: false,
             api_key_file: None,
             scheduler_policy: "balanced".into(),
@@ -930,8 +930,8 @@ impl OrbitRun {
             controller_key: None,
             transfer_streams: self.transfer_streams,
             stage_only: false,
-            dry_run: false,
-            dry_run_free_memory: Vec::new(),
+            plan_memory: false,
+            plan_free_memory: Vec::new(),
             prestaged: false,
             api_key_file: self.api_key_file.clone(),
             scheduler_policy: self
@@ -1089,19 +1089,19 @@ pub struct Run {
         conflicts_with_all = ["hosts", "rank", "rendezvous", "stage_only"],
         help_heading = "Planning options"
     )]
-    pub dry_run: bool,
+    pub plan_memory: bool,
 
-    /// Free GPU memory the dry run assumes before loading: one size for every GPU or one per
+    /// Free GPU memory `--plan-memory` assumes before loading: one size for every GPU or one per
     /// selected GPU [default: each GPU's CUDA driver total minus 606 MiB].
     #[arg(
         long,
         value_name = "SIZE[,SIZE...]",
         value_delimiter = ',',
         value_parser = parse_size,
-        requires = "dry_run",
+        requires = "plan_memory",
         help_heading = "Planning options"
     )]
-    pub dry_run_free_memory: Vec<u64>,
+    pub plan_free_memory: Vec<u64>,
 
     /// Use independently acquired, rank-local cores without distributing other ranks' files.
     #[arg(
@@ -1223,23 +1223,10 @@ pub struct SchedulerOptions {
 
     /// Rebalance a penultimate single-request prefill chunk when remaining tokens would leave a
     /// short trailing partial chunk (< min(4096, chunk_size / 4) tokens), splitting across two
-    /// balanced page-aligned catalog chunks [default: disabled].
-    #[serde(skip)]
-    #[arg(
-        long,
-        overrides_with = "no_scheduler_prefill_tail_balance",
-        help_heading = "Scheduler options"
-    )]
-    pub scheduler_prefill_tail_balance: bool,
-
-    /// Disable penultimate prefill tail rebalancing.
-    #[serde(skip)]
-    #[arg(
-        long,
-        overrides_with = "scheduler_prefill_tail_balance",
-        help_heading = "Scheduler options"
-    )]
-    pub no_scheduler_prefill_tail_balance: bool,
+    /// balanced page-aligned catalog chunks [default: false].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "BOOL", help_heading = "Scheduler options")]
+    pub scheduler_prefill_tail_balance: Option<bool>,
 
     /// Disable reading and writing the persistent Linux graph duration cache
     /// (`~/.cache/flare/scheduler-costs`), for example during profiling runs.
@@ -1258,46 +1245,23 @@ pub struct SchedulerOptions {
 }
 
 impl SchedulerOptions {
-    fn prefill_tail_balance_override(&self) -> Option<bool> {
-        if self.scheduler_prefill_tail_balance {
-            Some(true)
-        } else if self.no_scheduler_prefill_tail_balance {
-            Some(false)
-        } else {
-            None
-        }
-    }
-
     fn entries(&self) -> serde_json::Map<String, serde_json::Value> {
-        let mut map = match serde_json::to_value(self)
-            .expect("SchedulerOptions serializes to a JSON object")
-        {
+        match serde_json::to_value(self).expect("SchedulerOptions serializes to a JSON object") {
             serde_json::Value::Object(map) => map,
             _ => unreachable!("SchedulerOptions always serializes as a JSON object"),
-        };
-        if let Some(enabled) = self.prefill_tail_balance_override() {
-            map.insert(
-                "scheduler_prefill_tail_balance".into(),
-                serde_json::Value::Bool(enabled),
-            );
         }
-        map
     }
 
     /// The equivalent command-line flags, for forwarding to rank zero.
     pub fn options(&self) -> Vec<String> {
         let mut flags = Vec::new();
         for (name, value) in self.entries() {
-            if name == "scheduler_prefill_tail_balance" {
-                flags.push(if value.as_bool() == Some(false) {
-                    "--no-scheduler-prefill-tail-balance".into()
-                } else {
-                    "--scheduler-prefill-tail-balance".into()
-                });
-            } else {
-                flags.push(format!("--{}", name.replace('_', "-")));
-                flags.push(value.as_str().map_or_else(|| value.to_string(), str::to_owned));
-            }
+            flags.push(format!("--{}", name.replace('_', "-")));
+            flags.push(
+                value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned),
+            );
         }
         if self.no_scheduler_cost_cache {
             flags.push("--no-scheduler-cost-cache".into());
@@ -3810,6 +3774,7 @@ mod cache_cli_tests {
         };
 
         let default_args = parse_run(&["flare", "run", "model.safetensors"]);
+        assert_eq!(default_args.scheduler.scheduler_prefill_tail_balance, None);
         assert!(default_args.scheduler.options().is_empty());
         let mut default_cfg = serde_json::json!({});
         default_args.scheduler.configure(&mut default_cfg);
@@ -3819,11 +3784,12 @@ mod cache_cli_tests {
             "flare",
             "run",
             "model.safetensors",
-            "--no-scheduler-prefill-tail-balance",
+            "--scheduler-prefill-tail-balance",
+            "false",
         ]);
         assert_eq!(
             disabled.scheduler.options(),
-            vec!["--no-scheduler-prefill-tail-balance"]
+            vec!["--scheduler-prefill-tail-balance", "false"]
         );
         let mut disabled_cfg = serde_json::json!({});
         disabled.scheduler.configure(&mut disabled_cfg);
@@ -3837,22 +3803,69 @@ mod cache_cli_tests {
         let reparsed = parse_run(&forwarded.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!(reparsed.scheduler, disabled.scheduler);
 
-        let reenabled = parse_run(&[
+        let enabled = parse_run(&[
             "flare",
             "run",
             "model.safetensors",
-            "--no-scheduler-prefill-tail-balance",
             "--scheduler-prefill-tail-balance",
+            "true",
         ]);
         assert_eq!(
-            reenabled.scheduler.options(),
-            vec!["--scheduler-prefill-tail-balance"]
+            enabled.scheduler.options(),
+            vec!["--scheduler-prefill-tail-balance", "true"]
         );
         let mut enabled_cfg = serde_json::json!({});
-        reenabled.scheduler.configure(&mut enabled_cfg);
+        enabled.scheduler.configure(&mut enabled_cfg);
         assert_eq!(
             enabled_cfg["scheduler_prefill_tail_balance"],
             serde_json::Value::Bool(true)
         );
+    }
+
+    #[test]
+    fn plan_memory_flags_parse_and_do_not_collide_with_orbit_dry_run() {
+        let Command::Run(run) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--plan-memory",
+            "--plan-free-memory",
+            "95G,95G",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Run command");
+        };
+        assert!(run.plan_memory);
+        assert_eq!(run.plan_free_memory, vec![95 << 30, 95 << 30]);
+
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--plan-free-memory",
+                "95G",
+            ])
+            .is_err(),
+            "--plan-free-memory must require --plan-memory"
+        );
+        assert!(
+            Cli::try_parse_from(["flare", "run", "model.safetensors", "--dry-run"]).is_err(),
+            "flare run must not collide with flare orbit run --dry-run"
+        );
+        let Command::Orbit(orbit) =
+            Cli::try_parse_from(["flare", "orbit", "run", "model.safetensors", "--dry-run"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected Orbit command");
+        };
+        let OrbitCommand::Run(orbit_run) = orbit.command else {
+            panic!("expected Orbit run command");
+        };
+        assert!(orbit_run.dry_run);
+        assert!(!orbit_run.run_args().plan_memory);
     }
 }

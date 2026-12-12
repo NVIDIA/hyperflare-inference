@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! `flare run --dry-run`: the memory plan and KV capacity of a serving configuration, computed
-//! from package metadata and assumed device memory without a CUDA context.
+//! `flare run --plan-memory`: the memory plan and KV capacity of a serving configuration,
+//! computed from package metadata and assumed device memory without a CUDA context.
 
 use std::fmt::Write as _;
 
@@ -23,13 +23,13 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn run(args: &crate::cli::Run, authorized: AuthorizedCore) -> Result<()> {
     let labels = &args.gpus;
     let ordinals: Vec<i32> = (0..labels.len() as i32).collect();
-    let assumed = match args.dry_run_free_memory.as_slice() {
+    let assumed = match args.plan_free_memory.as_slice() {
         [] => None,
         [one] => Some(vec![*one; labels.len()]),
         many if many.len() == labels.len() => Some(many.to_vec()),
         many => {
             return Err(format!(
-                "--dry-run-free-memory names {} sizes for {} selected GPUs; give one size or one per GPU",
+                "--plan-free-memory names {} sizes for {} selected GPUs; give one size or one per GPU",
                 many.len(),
                 labels.len()
             )
@@ -71,7 +71,7 @@ fn planned_devices(
             for ((&label, &free_bytes), &total_bytes) in labels.iter().zip(free).zip(&totals) {
                 if free_bytes > total_bytes {
                     return Err(format!(
-                        "--dry-run-free-memory ({}) for GPU {label} exceeds device total ({}); \
+                        "--plan-free-memory ({}) for GPU {label} exceeds device total ({}); \
                          set CUDA_VISIBLE_DEVICES=\"\" to plan for a hypothetical larger GPU",
                         bytes(free_bytes),
                         bytes(total_bytes),
@@ -84,7 +84,7 @@ fn planned_devices(
         (Ok(totals), None) => totals,
         (Err(error), Some(free)) => {
             eprintln!(
-                "note: GPU totals unavailable ({error}); using --dry-run-free-memory as each device total"
+                "note: GPU totals unavailable ({error}); using --plan-free-memory as each device total"
             );
             free.to_vec()
         }
@@ -111,17 +111,17 @@ pub fn render(plan: &MemoryPlan, default_free: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "Memory dry run: no CUDA context was created, no GPU memory was allocated, and no weights were read."
+        "Memory plan: no CUDA context was created, no GPU memory was allocated, and no weights were read."
     );
     if default_free {
         let _ = writeln!(
             out,
             "Assumed free memory per GPU: the CUDA driver's device total minus {} for the CUDA \
-             context, driver, and display; --dry-run-free-memory overrides it.",
+             context, driver, and display; --plan-free-memory overrides it.",
             bytes(IDLE_DEVICE_RESERVE_BYTES)
         );
     } else {
-        let _ = writeln!(out, "Assumed free memory per GPU: --dry-run-free-memory.");
+        let _ = writeln!(out, "Assumed free memory per GPU: --plan-free-memory.");
     }
     let _ = writeln!(
         out,
@@ -311,7 +311,7 @@ mod tests {
         ));
         assert!(report.contains("prepared image inputs"));
         let explicit = render(&plan, false);
-        assert!(explicit.contains("Assumed free memory per GPU: --dry-run-free-memory."));
+        assert!(explicit.contains("Assumed free memory per GPU: --plan-free-memory."));
         assert!(!explicit.contains("device total minus"));
     }
 
@@ -323,7 +323,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("--dry-run-free-memory")
+            err.contains("--plan-free-memory")
                 && err.contains("GPU 0")
                 && err.contains("exceeds device total")
                 && err.contains("CUDA_VISIBLE_DEVICES=\"\""),

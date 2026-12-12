@@ -267,11 +267,7 @@ impl<'a> IntervalPrefillPricer<'a> {
         let def_idx = usize::from(self.has_terminal_catalog && cur_deferred);
         let unit = cover.unit();
         let rem = limit - start;
-        if cover.all_fill_constant()
-            && cover.terminal_window() == 0
-            && (!cover.has_non_terminal_above_suffix_window()
-                || RequestScheduler::SUFFIX_REPLAY_WINDOW.is_multiple_of(unit))
-        {
+        if cover.all_fill_constant() && cover.terminal_window() == 0 {
             let tail_units = cover.tail_units();
             let dp = self.const_tail_dp.get_or_insert_with(|| {
                 let mut table = Vec::new();
@@ -476,28 +472,17 @@ impl<'a> IntervalPrefillPricer<'a> {
                 }
                 through >= limit && step_remaining <= cap
             };
-            let smallest_fit = self
-                .catalog
-                .iter()
-                .find(|entry| entry.capacity >= step_remaining);
             let terminal_only = self.has_terminal_catalog
                 && if cur_deferred {
-                    let can_complete_via_full_prefill = step_remaining
-                        > RequestScheduler::SUFFIX_REPLAY_WINDOW
-                        && smallest_fit.is_some_and(|entry| {
-                            !entry.has_terminal
-                                && entry.capacity > RequestScheduler::SUFFIX_REPLAY_WINDOW
-                                && cap_reaches_limit(entry.capacity)
-                        });
-                    if can_complete_via_full_prefill {
-                        false
-                    } else {
-                        self.max_terminal_cap > 0 && cap_reaches_limit(self.max_terminal_cap)
-                    }
+                    self.max_terminal_cap > 0 && cap_reaches_limit(self.max_terminal_cap)
                 } else {
                     self.max_catalog_cap > 0
                         && cap_reaches_limit(self.max_catalog_cap)
-                        && smallest_fit.is_some_and(|entry| entry.has_terminal)
+                        && self
+                            .catalog
+                            .iter()
+                            .find(|entry| entry.capacity >= step_remaining)
+                            .is_some_and(|entry| entry.has_terminal)
                 };
             if !terminal_only
                 && (self.constant_stride.is_some() || self.all_affine)
@@ -528,19 +513,15 @@ impl<'a> IntervalPrefillPricer<'a> {
                     bound = bound.min(limit.saturating_sub(self.terminal_window + 1));
                 }
                 if let Some((capacity, nanos, stride_in_terminal)) = self.constant_stride {
-                    if !self.has_terminal_catalog
-                        || !cur_deferred
-                        || stride_in_terminal
-                        || capacity > RequestScheduler::SUFFIX_REPLAY_WINDOW
-                    {
+                    if !self.has_terminal_catalog || !cur_deferred || stride_in_terminal {
                         let chunks = bound.saturating_sub(start) / capacity;
                         if chunks > 0 {
                             #[cfg(test)]
                             tests::STRIDE_RUNS.set(tests::STRIDE_RUNS.get() + 1);
                             total = total.checked_add(nanos.checked_mul(chunks as u64)?)?;
                             start += chunks * capacity;
-                            if self.has_terminal_catalog {
-                                cur_deferred = stride_in_terminal;
+                            if self.has_terminal_catalog && stride_in_terminal {
+                                cur_deferred = true;
                             }
                             continue;
                         }
@@ -548,11 +529,7 @@ impl<'a> IntervalPrefillPricer<'a> {
                 } else if self.all_affine && start < bound {
                     let mut best: Option<(usize, u64, cost::FullChunkAffine, bool)> = None;
                     for entry in self.catalog {
-                        if self.has_terminal_catalog
-                            && cur_deferred
-                            && !entry.has_terminal
-                            && entry.capacity <= RequestScheduler::SUFFIX_REPLAY_WINDOW
-                        {
+                        if self.has_terminal_catalog && cur_deferred && !entry.has_terminal {
                             continue;
                         }
                         let pred = entry.non_terminal.unwrap();
@@ -563,59 +540,63 @@ impl<'a> IntervalPrefillPricer<'a> {
                         }
                     }
                     if let Some((win_cap, _, win_aff, win_in_terminal)) = best {
-                        let win_inv_cap = 1.0 / win_cap as f64;
-                        let win_intercept = win_aff.intercept_ns * win_inv_cap;
-                        let win_slope = win_aff.slope_per_pos_ns * win_inv_cap;
-                        let mut limit_pos = bound;
-                        for entry in self.catalog {
-                            if entry.capacity == win_cap
-                                || (self.has_terminal_catalog
-                                    && cur_deferred
-                                    && !entry.has_terminal
-                                    && entry.capacity <= RequestScheduler::SUFFIX_REPLAY_WINDOW)
-                            {
+                        let next_deferred =
+                            self.has_terminal_catalog && (cur_deferred || win_in_terminal);
+                        // Guard multi-chunk striding whenever this chunk transitions
+                        // `cur_deferred` (matching `PrefillCoverCatalog::bulk_cover_with_tail_ns`):
+                        // fall through to execute one chunk and update `cur_deferred` before
+                        // computing crossover bounds under the post-transition eligible set.
+                        if next_deferred == cur_deferred {
+                            let win_inv_cap = 1.0 / win_cap as f64;
+                            let win_intercept = win_aff.intercept_ns * win_inv_cap;
+                            let win_slope = win_aff.slope_per_pos_ns * win_inv_cap;
+                            let mut limit_pos = bound;
+                            for entry in self.catalog {
+                                if entry.capacity == win_cap
+                                    || (self.has_terminal_catalog
+                                        && cur_deferred
+                                        && !entry.has_terminal)
+                                {
+                                    continue;
+                                }
+                                let other = entry.non_terminal.unwrap().full_chunk_affine();
+                                let other_inv_cap = 1.0 / entry.capacity as f64;
+                                let other_slope = other.slope_per_pos_ns * other_inv_cap;
+                                if other_slope < win_slope {
+                                    let diff_intercept =
+                                        other.intercept_ns * other_inv_cap - win_intercept;
+                                    let diff_slope = win_slope - other_slope;
+                                    if diff_intercept <= 0.0 {
+                                        limit_pos = start;
+                                        break;
+                                    }
+                                    let cross = (diff_intercept / diff_slope).floor();
+                                    if cross < limit_pos as f64 {
+                                        limit_pos = cross.max(start as f64) as usize;
+                                    }
+                                }
+                            }
+                            let chunks = limit_pos.saturating_sub(start) / win_cap;
+                            if chunks > 0 {
+                                #[cfg(test)]
+                                tests::STRIDE_RUNS.set(tests::STRIDE_RUNS.get() + 1);
+                                let step_ns = if let Some(nanos) = win_aff.exact_constant_ns {
+                                    nanos.checked_mul(chunks as u64)?
+                                } else {
+                                    let m = chunks as f64;
+                                    let sum = m * win_aff.intercept_ns
+                                        + win_aff.slope_per_pos_ns
+                                            * (m * start as f64
+                                                + win_cap as f64 * (m * (m - 1.0) * 0.5));
+                                    if !sum.is_finite() || sum >= u64::MAX as f64 {
+                                        return None;
+                                    }
+                                    sum.floor().max(m) as u64
+                                };
+                                total = total.checked_add(step_ns)?;
+                                start += chunks * win_cap;
                                 continue;
                             }
-                            let other = entry.non_terminal.unwrap().full_chunk_affine();
-                            let other_inv_cap = 1.0 / entry.capacity as f64;
-                            let other_slope = other.slope_per_pos_ns * other_inv_cap;
-                            if other_slope < win_slope {
-                                let diff_intercept =
-                                    other.intercept_ns * other_inv_cap - win_intercept;
-                                let diff_slope = win_slope - other_slope;
-                                if diff_intercept <= 0.0 {
-                                    limit_pos = start;
-                                    break;
-                                }
-                                let cross = (diff_intercept / diff_slope).floor();
-                                if cross < limit_pos as f64 {
-                                    limit_pos = cross.max(start as f64) as usize;
-                                }
-                            }
-                        }
-                        let chunks = limit_pos.saturating_sub(start) / win_cap;
-                        if chunks > 0 {
-                            #[cfg(test)]
-                            tests::STRIDE_RUNS.set(tests::STRIDE_RUNS.get() + 1);
-                            let step_ns = if let Some(nanos) = win_aff.exact_constant_ns {
-                                nanos.checked_mul(chunks as u64)?
-                            } else {
-                                let m = chunks as f64;
-                                let sum = m * win_aff.intercept_ns
-                                    + win_aff.slope_per_pos_ns
-                                        * (m * start as f64
-                                            + win_cap as f64 * (m * (m - 1.0) * 0.5));
-                                if !sum.is_finite() || sum >= u64::MAX as f64 {
-                                    return None;
-                                }
-                                sum.floor().max(m) as u64
-                            };
-                            total = total.checked_add(step_ns)?;
-                            start += chunks * win_cap;
-                            if self.has_terminal_catalog {
-                                cur_deferred = win_in_terminal;
-                            }
-                            continue;
                         }
                     }
                 }
@@ -623,29 +604,19 @@ impl<'a> IntervalPrefillPricer<'a> {
             let eligible_pricing_capacity = if self.has_terminal_catalog && cur_deferred {
                 self.catalog
                     .iter()
-                    .filter(|entry| {
-                        entry.has_terminal
-                            || (entry.capacity > RequestScheduler::SUFFIX_REPLAY_WINDOW
-                                && step_remaining > RequestScheduler::SUFFIX_REPLAY_WINDOW)
-                    })
+                    .filter(|entry| entry.has_terminal)
                     .map(|entry| entry.capacity)
                     .find(|&capacity| capacity >= step_remaining)
-                    .or_else(|| {
-                        self.catalog
-                            .iter()
-                            .filter(|entry| {
-                                entry.has_terminal
-                                    || entry.capacity > RequestScheduler::SUFFIX_REPLAY_WINDOW
-                            })
-                            .map(|entry| entry.capacity)
-                            .max()
-                    })
+                    .or((self.max_terminal_cap > 0).then_some(self.max_terminal_cap))
             } else {
                 pricing_capacity
             };
             let mut best: Option<(usize, u64, bool)> = None;
             let mut max_work = 0usize;
             for entry in self.catalog {
+                if self.has_terminal_catalog && cur_deferred && !entry.has_terminal {
+                    continue;
+                }
                 let mut through = start.saturating_add(entry.capacity).min(limit);
                 if let Some(span) = self
                     .prefill_spans
@@ -656,16 +627,6 @@ impl<'a> IntervalPrefillPricer<'a> {
                 }
                 let work = through.saturating_sub(start);
                 if work == 0 {
-                    continue;
-                }
-                let clears_deferred = !entry.has_terminal
-                    && entry.capacity > RequestScheduler::SUFFIX_REPLAY_WINDOW
-                    && work > RequestScheduler::SUFFIX_REPLAY_WINDOW;
-                if self.has_terminal_catalog
-                    && cur_deferred
-                    && !entry.has_terminal
-                    && !clears_deferred
-                {
                     continue;
                 }
                 let is_terminal = entry.has_terminal
@@ -692,8 +653,7 @@ impl<'a> IntervalPrefillPricer<'a> {
                     return None;
                 };
                 let nanos = predictor.predict(work, start as u64);
-                let next_deferred = if !self.has_terminal_catalog || is_terminal || clears_deferred
-                {
+                let next_deferred = if !self.has_terminal_catalog || is_terminal {
                     false
                 } else if entry.has_terminal {
                     true
@@ -1424,13 +1384,8 @@ impl RequestScheduler {
                 .find(|cut| cut.role == RetentionRole::Anchor)
                 .map_or_else(|| request.checkpoint_anchor(), |cut| cut.endpoint);
             let end = lane.start_position as usize + lane.tokens;
-            let deferred_after = (request.deferred_prefill || non_terminal)
-                && !self.completes_deferred_prefill_step(
-                    kind,
-                    step.batch_capacity,
-                    step.token_capacity,
-                    lane.tokens,
-                );
+            let deferred_after =
+                (request.deferred_prefill || non_terminal) && kind != GraphKind::TerminalPrefill;
             let cut = accounting
                 .cuts
                 .iter()
@@ -2367,10 +2322,7 @@ mod tests {
         partial_scheduler
             .terminal_prefill_graphs(&term_caps)
             .unwrap();
-        assert_eq!(
-            partial_scheduler.terminal_prefill_window(),
-            partial_caps[0].min(RequestScheduler::SUFFIX_REPLAY_WINDOW)
-        );
+        assert_eq!(partial_scheduler.terminal_prefill_window(), partial_caps[0]);
         for &cap in &partial_caps {
             let full_0 = 2_000_000 + cap as u64 * 25_000;
             let quarter_0 = 2_000_000 + (cap / 4).max(1) as u64 * 25_000;
@@ -7016,22 +6968,21 @@ mod tests {
 
     #[test]
     fn interval_prefill_fallback_preserves_deferred_state_on_partial_terminal_catalog() {
-        // Subcase A: `all_affine` with a partial terminal catalog (`prefill = [128, 512]`,
-        // `terminal = [512]`) where 512 is cheaper per token at pos=0 but crosses over to 128
+        // Subcase A: `all_affine` with a partial terminal catalog (`prefill = [256, 512]`,
+        // `terminal = [512]`) where 512 is cheaper per token at pos=0 but crosses over to 256
         // before pos=512 (`chunks == 0`), forcing the fallback loop at start=0. Taking non-terminal
-        // 512 must set `cur_deferred = true` so subsequent steps cannot select non-terminal 128
-        // (`<= SUFFIX_REPLAY_WINDOW`).
+        // 512 must set `cur_deferred = true` so subsequent steps cannot select non-terminal 256.
         let mut sched = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &[512]);
-        sched.prefill_graphs(&[128, 512]).unwrap();
+        sched.prefill_graphs(&[256, 512]).unwrap();
         sched
             .advance_to(sched.now_ns + sched.policy.estimate_ttl_ns + 1)
             .unwrap();
-        // 128: flat 100 ns/tok (12_800 ns at all depths).
-        observe_prefill(&mut sched, 128, 128, 0, 12_800);
-        observe_prefill(&mut sched, 128, 64, 0, 6_400);
-        observe_prefill(&mut sched, 128, 128, 4096, 12_800);
+        // 256: flat 100 ns/tok (25_600 ns at all depths).
+        observe_prefill(&mut sched, 256, 256, 0, 25_600);
+        observe_prefill(&mut sched, 256, 64, 0, 6_400);
+        observe_prefill(&mut sched, 256, 256, 4096, 25_600);
         // 512: cheaper at pos=0 (46_080 ns = 90 ns/tok), steeper depth slope (20 ns/pos) so it
-        // crosses 128 around pos=256 (< 512), making `all_affine` yield `chunks == 0` at start=0.
+        // crosses 256 around pos=256 (< 512), making `all_affine` yield `chunks == 0` at start=0.
         observe_prefill(&mut sched, 512, 512, 0, 46_080);
         observe_prefill(&mut sched, 512, 128, 0, 11_520);
         observe_prefill(&mut sched, 512, 512, 4096, 46_080 + 81_920);
@@ -7043,18 +6994,18 @@ mod tests {
         let got = RequestScheduler::interval_prefill_ns_for(&[], &[], &catalog, 0, 0, end)
             .expect("affine partial terminal catalog must price");
         // Starting with 512 at pos=0 sets `cur_deferred = true`, forcing every remaining chunk
-        // to use 512 (ending with terminal 512) rather than crossing over to non-terminal 128.
+        // to use 512 (ending with terminal 512) rather than crossing over to non-terminal 256.
         let deferred_from_512 =
             catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][1];
-        let illegal_with_128 =
+        let illegal_with_256 =
             catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][0];
         assert!(
-            deferred_from_512 > illegal_with_128 + 10_000,
-            "test setup must separate legal deferred-512 cost ({deferred_from_512}) from illegal 128 crossover ({illegal_with_128})"
+            deferred_from_512 > illegal_with_256 + 10_000,
+            "test setup must separate legal deferred-512 cost ({deferred_from_512}) from illegal 256 crossover ({illegal_with_256})"
         );
         assert!(
             got.abs_diff(deferred_from_512) <= 8,
-            "fallback loop must propagate cur_deferred=true after 512 (got={got}, expected={deferred_from_512}, illegal={illegal_with_128})"
+            "fallback loop must propagate cur_deferred=true after 512 (got={got}, expected={deferred_from_512}, illegal={illegal_with_256})"
         );
 
         // Subcase B: `prefill_spans` disables `cover_ready`. Partial terminal catalog
@@ -7307,10 +7258,7 @@ mod tests {
         let caps4 = [128usize, 256, 384, 512];
         let mut s3d = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &caps4);
         s3d.terminal_prefill_graphs(&[512]).unwrap();
-        assert_eq!(
-            s3d.terminal_prefill_window(),
-            RequestScheduler::SUFFIX_REPLAY_WINDOW
-        );
+        assert_eq!(s3d.terminal_prefill_window(), 384);
         s3d.advance_to(s3d.now_ns + s3d.policy.estimate_ttl_ns + 1).unwrap();
         for &c in &caps4 {
             let full_0 = 2_000_000 + c as u64 * 25_000;
@@ -7331,9 +7279,6 @@ mod tests {
             20_000_000,
         );
         let cat3d = s3d.prefill_catalog_costs_for(false);
-        let cover3d_128 = policy::PrefillCoverCatalog::from_catalog_costs(&cat3d, 128).unwrap();
-        assert!(cover3d_128.supports_forward_band());
-        check_catalog("pos_dep_partial_terminal_win128_multi_nonterm", &cat3d, 128);
         let cover3d = policy::PrefillCoverCatalog::from_catalog_costs(&cat3d, 384).unwrap();
         assert!(cover3d.supports_forward_band());
         check_catalog("pos_dep_partial_terminal_win384", &cat3d, 384);
@@ -7415,5 +7360,56 @@ mod tests {
         }
         assert!(pricer4.rem_tail_entries.is_empty());
         assert!(pricer4.suffix_entries.is_empty());
+    }
+
+    #[test]
+    fn interval_prefill_all_affine_respects_cur_deferred_transition_guard() {
+        // Partial terminal catalog (`prefill = [256, 512]`, `terminal = [512]`,
+        // `terminal_prefill_window = 256`) with `all_affine = true` where `512` is cheaper at
+        // `pos = 0` (`90 ns/tok`) and would cross flat non-terminal `256` (`100 ns/tok`) at
+        // `pos = 1024` (after chunk 1). Because chunk 1 transitions `cur_deferred: false -> true`,
+        // `all_affine` must stop before striding across the transition, let chunk 1 update
+        // `cur_deferred = true`, and then stride `[512, bound)` in one run without letting
+        // now-ineligible non-terminal `256` clip `limit_pos`.
+        let mut sched = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &[512]);
+        sched.prefill_graphs(&[256, 512]).unwrap();
+        assert_eq!(sched.terminal_prefill_window(), 256);
+        sched
+            .advance_to(sched.now_ns + sched.policy.estimate_ttl_ns + 1)
+            .unwrap();
+        // 256 (non-terminal): flat 100 ns/tok (25_600 ns at all depths).
+        observe_prefill(&mut sched, 256, 256, 0, 25_600);
+        observe_prefill(&mut sched, 256, 64, 0, 6_400);
+        observe_prefill(&mut sched, 256, 256, 4096, 25_600);
+        // 512 (terminal): 90 ns/tok at pos=0 (46_080 ns), slope 5 ns/pos -> crosses 256 at pos=1024.
+        observe_prefill(&mut sched, 512, 512, 0, 46_080);
+        observe_prefill(&mut sched, 512, 128, 0, 11_520);
+        observe_prefill(&mut sched, 512, 512, 4096, 46_080 + 20_480);
+        measure(&mut sched, GraphKind::TerminalPrefill, 512, 60_000);
+
+        let catalog = sched.prefill_catalog_costs_for(false);
+        let window = sched.terminal_prefill_window();
+        let cover = policy::PrefillCoverCatalog::from_catalog_costs(&catalog, window).unwrap();
+        let end = 10_240usize;
+        STRIDE_RUNS.set(0);
+        let got = RequestScheduler::interval_prefill_ns_for(&[], &[], &catalog, window, 0, end)
+            .expect("all_affine partial terminal catalog must price");
+        let strides = STRIDE_RUNS.get();
+        assert_eq!(
+            strides, 1,
+            "transition guard should step chunk 0 once and stride [512, bound) in a single run"
+        );
+        let expected_dp =
+            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][1];
+        let illegal_with_256 =
+            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][0];
+        assert!(
+            expected_dp > illegal_with_256 + 10_000,
+            "test must separate deferred-512 ({expected_dp}) from illegal 256 ({illegal_with_256})"
+        );
+        assert!(
+            got.abs_diff(expected_dp) <= 16,
+            "all_affine transition guard must match exact deferred DP (got={got}, expected={expected_dp}, illegal={illegal_with_256})"
+        );
     }
 }

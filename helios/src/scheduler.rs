@@ -1104,7 +1104,6 @@ impl RequestScheduler {
                 .filter(|capacity| self.terminal_prefill_catalog.binary_search(capacity).is_err())
                 .max()
                 .unwrap_or(0)
-                .min(Self::SUFFIX_REPLAY_WINDOW)
         };
     }
 
@@ -1133,43 +1132,8 @@ impl RequestScheduler {
         }
     }
 
-    pub(super) fn completes_deferred_prefill_step(
-        &self,
-        kind: GraphKind,
-        batch: usize,
-        capacity: usize,
-        work: usize,
-    ) -> bool {
-        if batch <= 1 {
-            self.completes_deferred_prefill(kind, capacity, work)
-        } else {
-            kind == GraphKind::TerminalPrefill
-        }
-    }
-
-    /// Maximum SWA suffix dependency window (`PreparedDecoderSuffix(window=128)`):
-    /// a non-terminal prefill chunk must leave strictly more than 128 tokens before the
-    /// next stop so the following full-suffix prefill chunk establishes a fresh SWA boundary
-    /// via `replay_start` without reading prior chunk SWA KV.
-    pub(super) const SUFFIX_REPLAY_WINDOW: usize = 128;
-
     pub(super) fn terminal_prefill_window(&self) -> usize {
         self.terminal_prefill_window
-    }
-
-    pub(super) fn completes_deferred_prefill(
-        &self,
-        kind: GraphKind,
-        capacity: usize,
-        work: usize,
-    ) -> bool {
-        if kind == GraphKind::TerminalPrefill {
-            return true;
-        }
-        kind == GraphKind::Prefill
-            && !self.is_non_terminal_prefill(kind, capacity)
-            && capacity > Self::SUFFIX_REPLAY_WINDOW
-            && work > Self::SUFFIX_REPLAY_WINDOW
     }
 
     pub(super) fn prefill_cursor(request: &LiveRequest) -> usize {
@@ -1194,25 +1158,6 @@ impl RequestScheduler {
         work: usize,
         cut: Option<usize>,
     ) -> GraphKind {
-        self.resolve_prefill_kind_with_deferred(
-            request,
-            start,
-            capacity,
-            work,
-            cut,
-            request.deferred_prefill,
-        )
-    }
-
-    pub(super) fn resolve_prefill_kind_with_deferred(
-        &self,
-        request: &LiveRequest,
-        start: usize,
-        capacity: usize,
-        work: usize,
-        cut: Option<usize>,
-        deferred_prefill: bool,
-    ) -> GraphKind {
         if request.prompt_logprobs {
             return GraphKind::ScoredPrefill;
         }
@@ -1225,9 +1170,7 @@ impl RequestScheduler {
         let needs_terminal =
             end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
         if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
-            return if deferred_prefill
-                && !self.completes_deferred_prefill(GraphKind::Prefill, capacity, work)
-            {
+            return if request.deferred_prefill {
                 GraphKind::TerminalPrefill
             } else {
                 GraphKind::Prefill
@@ -1266,21 +1209,10 @@ impl RequestScheduler {
             return false;
         }
         if request.deferred_prefill {
-            let can_complete_via_full_prefill = remaining > Self::SUFFIX_REPLAY_WINDOW
-                && self
-                    .prefill_catalog
-                    .iter()
-                    .find(|&&cap| cap >= remaining)
-                    .is_some_and(|&cap| {
-                        self.completes_deferred_prefill(GraphKind::Prefill, cap, remaining)
-                            && self.prefill_work_from(request, start, cap, cut) >= remaining
-                    });
-            if !can_complete_via_full_prefill {
-                let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {
-                    return false;
-                };
-                return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;
-            }
+            let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {
+                return false;
+            };
+            return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;
         }
         let Some(&max_capacity) = self.prefill_catalog.last() else {
             return false;
@@ -1296,9 +1228,10 @@ impl RequestScheduler {
             .is_ok()
     }
 
-    /// Whether no legal non-terminal `Prefill` capacity can advance `request` from `start`
-    /// (including full-state capacities absent from `terminal_prefill_catalog` when allowed,
-    /// and terminal-catalog chunks that stop before the tail-protection window and `next_stop`).
+    /// Whether no legal non-terminal `Prefill` capacity can advance `request` from `start`.
+    /// Terminal-capable `Prefill` shapes absent from `terminal_prefill_catalog` remain legal
+    /// when `!request.deferred_prefill`, alongside terminal-catalog chunks that stop before
+    /// the tail-protection window and `next_stop`.
     pub(super) fn prefill_must_complete_terminally_from(
         &self,
         request: &LiveRequest,
@@ -1308,7 +1241,17 @@ impl RequestScheduler {
         if !self.prefill_requires_terminal_completion_from(request, start, cut) {
             return false;
         }
-        for &capacity in &self.prefill_catalog {
+        let catalog = if request.deferred_prefill {
+            &self.terminal_prefill_catalog
+        } else {
+            &self.prefill_catalog
+        };
+        let limit = if request.deferred_prefill {
+            0
+        } else {
+            self.terminal_prefill_window
+        };
+        for &capacity in catalog {
             let work = self.prefill_work_from(request, start, capacity, cut);
             if work == 0 {
                 continue;
@@ -1317,6 +1260,9 @@ impl RequestScheduler {
                 == GraphKind::Prefill
             {
                 return false;
+            }
+            if capacity >= limit {
+                return true;
             }
         }
         true
@@ -3544,7 +3490,7 @@ impl RequestScheduler {
                 return None;
             }
             let tail = remaining - cap;
-            if tail <= Self::SUFFIX_REPLAY_WINDOW || tail > max_final_cap {
+            if tail <= self.terminal_prefill_window() || tail > max_final_cap {
                 return None;
             }
             let end = start.saturating_add(cap);
@@ -3692,6 +3638,10 @@ impl RequestScheduler {
             (Some(text), None) => UnifiedPlan::Text(text),
             (None, Some(diff)) => UnifiedPlan::Diffusion(diff),
             (Some(text), Some(diff)) => self.arbitrate_unified(text, diff),
+        };
+        let winner = match winner {
+            UnifiedPlan::Text(plan) => UnifiedPlan::Text(self.maybe_balance_prefill_tail(plan)),
+            other => other,
         };
 
         if queue_empty {
@@ -4240,12 +4190,6 @@ impl RequestScheduler {
         let mut window_snapshots = Vec::new();
         for (row, lane) in step.lanes.iter().enumerate() {
             let kind = step.lane_kind(row);
-            let non_terminal_prefill = self.is_non_terminal_prefill_step(
-                kind,
-                step.batch_capacity,
-                step.token_capacity,
-                step.packed_token_capacity,
-            );
             let record = &records[lane.request.slot as usize];
             if matches!(
                 kind,
@@ -4295,7 +4239,7 @@ impl RequestScheduler {
                 }
                 continue;
             }
-            let (finished, prefill, output, clears_deferred, preserve_first_output_wait) =
+            let (finished, prefill, output, preserve_first_output_wait) =
                 match self.request(lane.request) {
                     Ok(request) => {
                         let finished = record.status == 3
@@ -4309,22 +4253,10 @@ impl RequestScheduler {
                         };
                         let output =
                             (record.generated_tokens - request.generated_tokens as i64) as u32;
-                        let clears_deferred = kind == GraphKind::TerminalPrefill
-                            || (step.batch_capacity <= 1
-                                && kind == GraphKind::Prefill
-                                && !non_terminal_prefill
-                                && step.token_capacity > Self::SUFFIX_REPLAY_WINDOW
-                                && (prefill as usize) > Self::SUFFIX_REPLAY_WINDOW);
                         let preserve = self.preserves_first_output_wait(
-                            kind,
-                            request,
-                            record,
-                            finished,
-                            prefill,
-                            output,
-                            clears_deferred,
+                            kind, request, record, finished, prefill, output,
                         );
-                        (finished, prefill, output, clears_deferred, preserve)
+                        (finished, prefill, output, preserve)
                     }
                     Err(_) => continue,
                 };
@@ -4374,7 +4306,7 @@ impl RequestScheduler {
                     .credit(prefill, output, now_ns, preserve_first_output_wait);
                 useful_tokens[lane.request.slot as usize] = prefill + u64::from(output);
             }
-            if clears_deferred && record.status != 3 {
+            if kind == GraphKind::TerminalPrefill && record.status != 3 {
                 request.deferred_prefill = false;
             }
             request.consumed_tokens = record.consumed_tokens as u64;
@@ -5085,8 +5017,9 @@ mod tail_balance_tests {
             128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
             18432,
         ];
-        let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
+        let ds41_term = [2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360, 18432];
         let mut sched = make_ds41_scheduler(&ds41_caps, &ds41_term, 18_432, 131_072 + 128);
+        assert_eq!(sched.terminal_prefill_window(), 1536);
         sched
             .configure_policy(PolicyConfig {
                 prefill_tail_balance: true,
@@ -5128,7 +5061,7 @@ mod tail_balance_tests {
             128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
             18432,
         ];
-        let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
+        let ds41_term = [2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360, 18432];
         let mut sched = make_ds41_scheduler(&ds41_caps, &ds41_term, 18_432, 131_072 + 128);
         sched
             .configure_policy(PolicyConfig {
@@ -5162,7 +5095,7 @@ mod tail_balance_tests {
             128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
             18432,
         ];
-        let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
+        let ds41_term = [2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360, 18432];
         let mut sched = make_ds41_scheduler(&ds41_caps, &ds41_term, 18_432, 32_768);
         sched
             .configure_policy(PolicyConfig {
@@ -5229,7 +5162,7 @@ mod tail_balance_tests {
             128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
             18432,
         ];
-        let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
+        let ds41_term = [2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360, 18432];
         let mut sched = make_ds41_scheduler(&ds41_caps, &ds41_term, 18_432, 32_768);
         sched
             .configure_policy(PolicyConfig {
@@ -5606,12 +5539,15 @@ mod tail_balance_tests {
     }
 
     #[test]
-    fn prefill_must_complete_terminally_checks_larger_full_state_capacity_past_atomic_span() {
-        let mut sched = make_ds41_scheduler(&[256, 512], &[256], 512, 4096);
-        assert_eq!(sched.terminal_prefill_window, 128);
-        let handle = sched
+    fn partial_terminal_catalog_preserves_catalog_derived_window_above_128() {
+        // Normative TERMINAL_PREFILL contract: tail-protection window is the largest non-terminal
+        // PREFILL capacity without a hardcoded cap, and deferred_prefill clears only on
+        // TerminalPrefill.
+        let mut sched = make_ds41_scheduler(&[128, 256, 512, 1024], &[1024], 1024, 4096);
+        assert_eq!(sched.terminal_prefill_window(), 512);
+        let h_short = sched
             .admit(RequestSpec {
-                prompt: vec![7; 448],
+                prompt: vec![7; 768],
                 message_boundaries: Vec::new(),
                 conditioning: Vec::new(),
                 max_new_tokens: 16,
@@ -5621,17 +5557,163 @@ mod tail_balance_tests {
                 preserve_message_anchor: false,
             })
             .unwrap();
-        let slot = handle.slot as usize;
-        // Mark request deferred and add an atomic span [64, 320):
-        // capacity 256 clips at span.start => work = 64 (<= 128 -> TerminalPrefill),
-        // while capacity 512 clears the span => work = 448 (> 128, full-state Prefill).
-        let req = sched.slots[slot].request.as_mut().unwrap();
-        req.deferred_prefill = true;
-        req.prefill_spans.push(64..320);
-        let req = sched.request(handle).unwrap();
-        assert!(
-            !sched.prefill_must_complete_terminally_from(req, 0, None),
-            "full-state capacity 512 clears atomic span with work > 128 and resolves to Prefill"
+        sched.slots[h_short.slot as usize]
+            .request
+            .as_mut()
+            .unwrap()
+            .deferred_prefill = true;
+        let req_short = sched.request(h_short).unwrap();
+        assert_eq!(
+            sched.resolve_prefill_kind_from(req_short, 0, 256, 256, None),
+            GraphKind::TerminalPrefill,
+            "non-terminal capacity 256 must be excluded while deferred_prefill is set"
+        );
+        assert_eq!(
+            sched.resolve_prefill_kind_from(req_short, 0, 512, 512, None),
+            GraphKind::TerminalPrefill,
+            "non-terminal capacity 512 must be excluded while deferred_prefill is set"
+        );
+        assert!(sched.prefill_requires_terminal_completion_from(req_short, 0, None));
+        assert!(sched.prefill_must_complete_terminally_from(req_short, 0, None));
+
+        // Tail protection for a 1280-token prompt: 1024 leaves 256 <= 512, requiring TerminalPrefill.
+        let h_tail = sched
+            .admit(RequestSpec {
+                prompt: vec![9; 1280],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let req_tail = sched.request(h_tail).unwrap();
+        assert_eq!(
+            sched.resolve_prefill_kind_from(req_tail, 0, 1024, 1024, None),
+            GraphKind::TerminalPrefill,
+            "chunk leaving 256 <= 512 must use TerminalPrefill to preserve tail protection"
+        );
+    }
+
+    #[test]
+    fn plan_omni_applies_opt_in_prefill_tail_balance_for_text_winner() {
+        let caps = [
+            256usize, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432,
+        ];
+        let catalog = diffusion::DiffusionCatalog {
+            max_active: 8,
+            state_rows: 8,
+            state_rows_per_request: 1,
+            resolutions: vec![diffusion::DiffusionResolution {
+                width: 512,
+                height: 512,
+                channels: 3,
+                patch_tokens: 1024,
+            }],
+            output_buffers: vec!["image".into()],
+            min_steps: 1,
+            max_steps: 16,
+            default_steps: 4,
+            default_resolution: 0,
+            encode_graphs: vec![diffusion::DiffusionGraphEntry {
+                graph_index: 100,
+                kind: GraphKind::DiffusionEncode,
+                profile: 512,
+                batch_capacity: 1,
+                token_capacity: 512,
+                output_width: 0,
+                output_height: 0,
+                has_output_bindings: false,
+            }],
+            denoise_graphs: vec![diffusion::DiffusionGraphEntry {
+                graph_index: 101,
+                kind: GraphKind::DiffusionDenoise,
+                profile: 1024,
+                batch_capacity: 1,
+                token_capacity: 1024,
+                output_width: 0,
+                output_height: 0,
+                has_output_bindings: false,
+            }],
+            decode_graphs: vec![diffusion::DiffusionGraphEntry {
+                graph_index: 102,
+                kind: GraphKind::DiffusionDecode,
+                profile: 0,
+                batch_capacity: 1,
+                token_capacity: 1024,
+                output_width: 512,
+                output_height: 512,
+                has_output_bindings: true,
+            }],
+            supports_vision: false,
+            vision: VisionCapabilities::disabled(),
+            vision_graphs: Vec::new(),
+        };
+        let mut diff_policy = diffusion::DiffusionPolicyConfig::throughput();
+        diff_policy.job_value = 1.0;
+        let mut sched = make_ds41_scheduler(&caps, &[], 18_432, 32_768)
+            .with_diffusion(catalog.clone(), diff_policy)
+            .unwrap();
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+        // Give slow diffusion costs so text prefill wins `arbitrate_unified` inside `plan_omni`.
+        sched.set_measured_diffusion_cost(catalog.encode_graphs[0].cost_key(), 10_000_000_000);
+        sched.set_measured_diffusion_cost(catalog.denoise_graphs[0].cost_key(), 10_000_000_000);
+        sched.set_measured_diffusion_cost(catalog.decode_graphs[0].cost_key(), 10_000_000_000);
+
+        let text_handle = sched
+            .admit(RequestSpec {
+                prompt: vec![3; 20_480],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        // Complete Init for the text request first.
+        let init_plan = sched.plan().unwrap();
+        assert_eq!(init_plan.kind, GraphKind::Init);
+        sched.commit(&init_plan, Fence(1)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 8];
+        recs[text_handle.slot as usize] = CompletionRecord {
+            generation: text_handle.generation as i64,
+            submission_sequence: 1,
+            status: 1,
+            token_id: -1,
+            ..CompletionRecord::default()
+        };
+        sched
+            .complete(Fence(1), &recs, ExecutionTiming::default())
+            .unwrap();
+        // Admit a concurrent diffusion request so `plan_unified` routes through `plan_omni`.
+        let _diff_handle = sched
+            .admit_diffusion(diffusion::DiffusionRequestSpec {
+                resolution_index: 0,
+                prompt_tokens: 16,
+                total_steps: 4,
+                vision_patches: Vec::new(),
+            })
+            .unwrap();
+        let UnifiedPlan::Text(plan) = sched.plan_unified().expect("omni must schedule text") else {
+            panic!("expected text prefill to win omni arbitration");
+        };
+        assert_eq!(
+            (
+                plan.step.kind,
+                plan.step.token_capacity,
+                plan.step.lanes[0].tokens,
+            ),
+            (GraphKind::Prefill, 10_240, 10_240),
+            "plan_omni must apply opt-in prefill_tail_balance identically to plan()"
         );
     }
 }
