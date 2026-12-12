@@ -26,6 +26,7 @@ pub mod rdma;
 pub mod record;
 pub mod region;
 pub mod slice;
+pub mod turboquant_codec;
 #[allow(clippy::all, dead_code)]
 pub mod wire {
     tonic::include_proto!("selene.v2");
