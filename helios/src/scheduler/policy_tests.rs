@@ -62,6 +62,239 @@ fn equal_counts_from_different_cohorts_and_different_logical_prefixes_are_not_pr
 }
 
 #[test]
+fn tight_batch_prunes_wider_padded_ragged_speculative_shapes_for_active_cohort() {
+    // Disjoint ragged token grids across batch buckets (B=4 P=[5,8,13,20,32] vs wider padded
+    // B=8 P=[9,11,14,18,24,31,64]): a 4-request cohort must stay on tight B=4 even if a wider
+    // padded batch reports a faster duration at an intermediate P=11.
+    let mut s = engine(8, true);
+    let b4_shapes = [5usize, 8, 13, 20, 32];
+    let b8_shapes = [9usize, 11, 14, 18, 24, 31, 64];
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+    for g in &mut graphs {
+        if g.kind == GraphKind::Speculative {
+            g.estimated_duration_ns = 10 * MS;
+        }
+    }
+    let mut allocations = Vec::new();
+    for &p in &b4_shapes {
+        allocations.push((4, 7, 8, p, crate::execution::PrefixAllocation::Gpu));
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 7,
+            draft_tokens: 7,
+            packed_token_capacity: p,
+            name: format!("packed-speculative4x8-drafts7-tokens{p}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: 4,
+            token_capacity: 8,
+            prefill_capacity: 0,
+            estimated_duration_ns: 11 * MS,
+            input_bindings: vec![],
+            output_bindings: vec![],
+        });
+    }
+    for &p in &b8_shapes {
+        allocations.push((8, 7, 8, p, crate::execution::PrefixAllocation::Gpu));
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 7,
+            draft_tokens: 7,
+            packed_token_capacity: p,
+            name: format!("packed-speculative8x8-drafts7-tokens{p}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: 8,
+            token_capacity: 8,
+            prefill_capacity: 0,
+            // Deliberately faster than B=4 to prove pruning blocks padded batch leakage.
+            estimated_duration_ns: if p == 11 { 7 * MS } else { 10 * MS },
+            input_bindings: vec![],
+            output_bindings: vec![],
+        });
+    }
+    s.capabilities.speculative_allocations = allocations;
+    s.measured_graph_durations(&graphs).unwrap();
+    s.enable_speculation(&[1, 8]).unwrap();
+
+    let handles = (0..4).map(|id| add(&mut s, id, 64, 4096)).collect::<Vec<_>>();
+    ready(&mut s, &handles);
+
+    let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, age);
+    assert!(
+        candidates.iter().any(|c| c.kind == GraphKind::Speculative && c.batch == 8 && c.packed_token_capacity == 11),
+        "setup must expose padded B=8 P=11 candidate before pruning"
+    );
+    let count = s.prune_padding(&mut candidates);
+    let retained = &candidates[..count];
+    assert!(
+        retained.iter().any(|c| c.kind == GraphKind::Speculative && c.batch == 4 && c.packed_token_capacity == 13),
+        "tight B=4 ragged shapes must survive pruning"
+    );
+    assert!(
+        !retained.iter().any(|c| c.kind == GraphKind::Speculative && c.batch == 8 && c.capacity == 8),
+        "wider padded B=8 must be pruned for C=4 when tight B=4 covers full target token capacity"
+    );
+
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Speculative);
+    assert_eq!(plan.token_capacity, 8, "C=4 must select speculative W=8 ragged shape");
+    assert_eq!(plan.batch_capacity, 4, "C=4 must select tight B=4, never padded B=8");
+    assert_eq!(plan.lanes.len(), 4);
+
+    // Negative check: when C=6 exceeds B=4, B=8 is no longer padded relative to B=4 and is selected.
+    let more = (4..6).map(|id| add(&mut s, id, 64, 4096)).collect::<Vec<_>>();
+    ready(&mut s, &more);
+    let plan6 = s.plan().unwrap();
+    assert_eq!(plan6.kind, GraphKind::Speculative);
+    assert_eq!(plan6.token_capacity, 8, "C=6 must select speculative W=8 ragged shape");
+    assert_eq!(plan6.batch_capacity, 8, "C=6 exceeds B=4 and must be allowed to select B=8");
+    assert_eq!(plan6.lanes.len(), 6);
+}
+
+#[test]
+fn wider_speculative_batch_is_retained_when_tighter_batch_lacks_token_capacity() {
+    let mut s = engine(8, true);
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+    for g in &mut graphs {
+        if g.kind == GraphKind::Speculative {
+            g.estimated_duration_ns = 10 * MS;
+        }
+    }
+    s.capabilities.speculative_allocations = vec![
+        (4, 7, 8, 12, crate::execution::PrefixAllocation::Gpu),
+        (8, 7, 8, 28, crate::execution::PrefixAllocation::Gpu),
+    ];
+    for &(b, p, ns) in &[(4usize, 12usize, 10 * MS), (8, 28, 11 * MS)] {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 7,
+            draft_tokens: 7,
+            packed_token_capacity: p,
+            name: format!("packed-speculative{b}x8-drafts7-tokens{p}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: 8,
+            prefill_capacity: 0,
+            estimated_duration_ns: ns,
+            input_bindings: vec![],
+            output_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.enable_speculation(&[1, 8]).unwrap();
+
+    let handles = (0..4).map(|id| add(&mut s, id, 64, 4096)).collect::<Vec<_>>();
+    ready(&mut s, &handles);
+
+    let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, age);
+    let count = s.prune_padding(&mut candidates);
+    let retained = &candidates[..count];
+    assert!(
+        retained.iter().any(|c| c.kind == GraphKind::Speculative && c.batch == 8 && c.packed_token_capacity == 28),
+        "B=8 P=28 must remain available when B=4 only offers P=12 < 28"
+    );
+}
+
+#[test]
+fn prune_padding_gpu_ragged_requires_surviving_witness_covering_cohort() {
+    let mut s = engine(8, true);
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+    s.capabilities.speculative_allocations = vec![
+        (2, 7, 8, 12, crate::execution::PrefixAllocation::Gpu),
+        (4, 7, 8, 12, crate::execution::PrefixAllocation::Gpu),
+        (8, 7, 8, 12, crate::execution::PrefixAllocation::Gpu),
+    ];
+    for &(b, ns) in &[(2usize, 6_500_000u64), (4, 5 * MS), (8, 6 * MS)] {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 7,
+            draft_tokens: 7,
+            packed_token_capacity: 12,
+            name: format!("packed-speculative{b}x8-drafts7-tokens12"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: 8,
+            prefill_capacity: 0,
+            estimated_duration_ns: ns,
+            input_bindings: vec![],
+            output_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.enable_speculation(&[1, 8]).unwrap();
+
+    let handles = (0..4).map(|id| add(&mut s, id, 64, 4096)).collect::<Vec<_>>();
+    ready(&mut s, &handles);
+    let m01 = (1u64 << handles[0].slot) | (1u64 << handles[1].slot);
+    let m012 = m01 | (1u64 << handles[2].slot);
+    let m0123 = m012 | (1u64 << handles[3].slot);
+    let m2 = 1u64 << handles[2].slot;
+
+    let make = |batch, mask| Candidate {
+        kind: GraphKind::Speculative,
+        batch,
+        capacity: 8,
+        prefill_capacity: 0,
+        draft_tokens: 7,
+        packed_token_capacity: 12,
+        prefill_slot: None,
+        mask,
+        host_lengths: None,
+        work: 0,
+        duration_ns: 6 * MS,
+        feedback: false,
+        cold_seed_prefill: false,
+        rate: ValueRate::new(6 * MS, 10.0, 0.0),
+    };
+
+    // Dead-witness chain S2 -> S4 -> S8: S4 is dominated by S2 on {0,1} and must not prune S8 on
+    // {0,1,2} because no surviving tighter batch covers {0,1,2}.
+    let mut chain = vec![make(2, m01), make(4, m01), make(8, m012)];
+    let count = s.prune_padding(&mut chain);
+    let retained = &chain[..count];
+    assert!(retained.iter().any(|c| c.batch == 2 && c.mask == m01));
+    assert!(!retained.iter().any(|c| c.batch == 4), "S4 must be pruned by S2");
+    assert!(
+        retained.iter().any(|c| c.batch == 8 && c.mask == m012),
+        "S8 must survive when only already-dominated S4 has batch >= 3"
+    );
+
+    // Disjoint masks: a tighter batch on {2} must not prune a wider batch on {0,1}.
+    let mut disjoint = vec![make(4, m2), make(8, m01)];
+    let count = s.prune_padding(&mut disjoint);
+    let retained = &disjoint[..count];
+    assert!(retained.iter().any(|c| c.batch == 4 && c.mask == m2));
+    assert!(
+        retained.iter().any(|c| c.batch == 8 && c.mask == m01),
+        "disjoint tighter batch must not prune wider cohort"
+    );
+
+    // Superset cohort: a surviving tighter batch covering {0,1,2,3} still prunes B=8 on {0,1,2}.
+    let mut superset = vec![make(4, m0123), make(8, m012)];
+    let count = s.prune_padding(&mut superset);
+    let retained = &superset[..count];
+    assert!(retained.iter().any(|c| c.batch == 4 && c.mask == m0123));
+    assert!(
+        !retained.iter().any(|c| c.batch == 8 && c.mask == m012),
+        "surviving tighter batch covering candidate mask must prune wider padded batch"
+    );
+}
+
+#[test]
 fn prefill_keeps_candidate_without_resized_duration() {
     let mut s = engine(1, false);
     s.prefill_graphs(&[128, 256, 512]).unwrap();
@@ -5107,7 +5340,9 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
             token_capacity: capacity,
             packed_token_capacity: 0,
             prefill_capacity: 0,
-            estimated_duration_ns: (capacity as u64 / 64 + 1) * MS,
+            // Non-terminal-catalog shapes (64, 128) run all layers and cannot beat
+            // Prefill(512) + TerminalPrefill(512) (49 ms) across a 1024-token prompt.
+            estimated_duration_ns: if capacity < 256 { 10 * MS } else { (capacity as u64 / 64 + 1) * MS },
             input_bindings: vec![],
         });
         graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
@@ -6723,7 +6958,9 @@ fn expensive_stale_shape_does_not_starve_smaller_stale_shapes_under_credit_refil
     let mut saw_ordinary_2048 = false;
 
     for req_id in 1u32..=120 {
-        let handle = add(&mut s, req_id, 65_536, 1);
+        // Exact multiple of 6144 (10 * 6144) so Prefill(6144) remains the sole cheapest-cover
+        // ordinary winner while Prefill(8192) stays unused and re-expires during debt refill.
+        let handle = add(&mut s, req_id, 61_440, 1);
         while s.request(handle).is_ok() {
             let plan = s.plan().unwrap();
             let duration = match plan.kind {
@@ -7586,7 +7823,7 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
     let mut s = interactive_engine(4, false);
     s.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
     s.configure_policy(PolicyConfig {
-        checkpoint_extra_work_fraction: 0.5,
+        checkpoint_extra_work_fraction: 0.8,
         ..Default::default()
     })
     .unwrap();
@@ -9067,7 +9304,7 @@ fn first_output_wait_preserved_across_age_priced_non_terminal_prefill_chunks() {
             &[256, 512, 1024, 2048],
             true,
             |cap| match cap {
-                128 => 3 * MS,
+                128 => 12 * MS,
                 256 => 5 * MS,
                 512 => 10 * MS,
                 1024 => 80 * MS,
@@ -9169,7 +9406,7 @@ fn first_output_wait_preserved_across_age_priced_non_terminal_prefill_chunks() {
     let mut plain = interactive_engine(4, false);
     plain.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
     plain.configure_policy(PolicyConfig {
-        checkpoint_extra_work_fraction: 0.5,
+        checkpoint_extra_work_fraction: 0.8,
         ..Default::default()
     }).unwrap();
     set_cost(&mut plain, GraphKind::Prefill, 1, 64, 5 * MS);
@@ -12599,4 +12836,669 @@ fn packed_prefill_honors_active_age_cold_seed_backoff_and_upward_secant_guard() 
         (GraphKind::TerminalPrefill, 16, 2048),
         "zero-age concurrent burst must preserve immediate full packed discovery"
     );
+}
+
+#[test]
+fn open_reasoning_anchor_split_avoids_redundant_endpoint_and_tail_starvation() {
+    fn mk_graph(kind: GraphKind, batch: usize, tokens: usize, ms: u64) -> crate::execution::GraphDescriptor {
+        crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            draft_tokens: if kind == GraphKind::Speculative { tokens.saturating_sub(1) } else { 0 },
+            packed_token_capacity: if kind == GraphKind::Speculative { batch * tokens } else { 0 },
+            name: format!("{kind:?}-{batch}-{tokens}"),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: tokens,
+            prefill_capacity: 0,
+            estimated_duration_ns: ms * MS,
+            input_bindings: vec![],
+            output_bindings: vec![],
+        }
+    }
+
+    for with_terminal in [false, true] {
+        let mut s = RequestScheduler::new(
+            [7; 32],
+            SchedulerLimits {
+                max_active: 4,
+                request_slots: 4,
+                max_sequence_tokens: 32768,
+                prefill_chunk_size: 16384,
+                pages: 2048,
+                snapshots: 256,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 16,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                core_parameters: vec![],
+                state_rows_per_request: None,
+            },
+        )
+        .unwrap();
+        let prefill_caps = [128, 256, 512, 1024, 2048, 4096, 8192, 16384];
+        let prefill_ms = [12, 14, 18, 26, 40, 70, 130, 230];
+        s.prefill_graphs(&prefill_caps).unwrap();
+        if with_terminal {
+            s.terminal_prefill_graphs(&[256, 512, 1024, 2048, 4096, 8192, 16384]).unwrap();
+        }
+        s.enable_speculation(&[1, 4]).unwrap();
+        s.configure_policy(PolicyConfig::default()).unwrap();
+
+        let mut graphs = Vec::new();
+        for (&cap, &ms) in prefill_caps.iter().zip(prefill_ms.iter()) {
+            graphs.push(mk_graph(GraphKind::Prefill, 1, cap, ms));
+            if with_terminal && cap >= 256 {
+                graphs.push(mk_graph(GraphKind::TerminalPrefill, 1, cap, ms));
+            }
+        }
+        for (kind, batch, cap, ms) in [
+            (GraphKind::Init, 1, 1, 1),
+            (GraphKind::Snapshot, 1, 1, 1),
+            (GraphKind::Restore, 1, 1, 1),
+            (GraphKind::Resume, 1, 1, 9),
+            (GraphKind::Decode, 1, 1, 9),
+            (GraphKind::Speculative, 1, 1, 9),
+            (GraphKind::Speculative, 1, 4, 9),
+            (GraphKind::Decode, 2, 1, 10),
+            (GraphKind::Speculative, 2, 1, 10),
+            (GraphKind::Speculative, 2, 4, 10),
+        ] {
+            graphs.push(mk_graph(kind, batch, cap, ms));
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+
+        let dec = add(&mut s, 1, 512, 1024);
+        ready(&mut s, &[dec]);
+        for _ in 0..10 {
+            step(&mut s, 2);
+        }
+        let anchors_before = s.stats.checkpoint_anchor_captures;
+        let endpoints_before = s.stats.checkpoint_endpoint_captures;
+
+        let arrival_ns = s.now_ns;
+        let req = s
+            .admit(RequestSpec {
+                prompt: vec![42; 1349],
+                message_boundaries: vec![1348],
+                conditioning: vec![],
+                max_new_tokens: 256,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: true,
+            })
+            .unwrap();
+
+        let mut ttft_ns = None;
+        let mut saw_anchor_snapshot = false;
+        let mut dec_steps_during_anchor_tail = 0usize;
+        let mut saw_intermediate_terminal_prefill = false;
+
+        for _ in 0..40 {
+            let plan = s.plan().unwrap();
+            let r_before = s.request(req).unwrap();
+            if r_before.consumed_tokens == 1348 && ttft_ns.is_none() && plan.kind == GraphKind::Speculative {
+                dec_steps_during_anchor_tail += 1;
+            }
+            if plan.kind == GraphKind::Snapshot && plan.lanes.iter().any(|l| l.request == req && l.start_position == 1348) {
+                saw_anchor_snapshot = true;
+            }
+            let is_mid_terminal = plan.kind == GraphKind::TerminalPrefill
+                && plan.lanes.iter().any(|l| l.request == req && (l.start_position as usize + l.tokens) < 1348);
+
+            let fence = Fence(s.submitted.0 + 1);
+            s.commit(&plan, fence).unwrap();
+            s.advance_to(s.now_ns + plan.estimated_duration_ns()).unwrap();
+            complete_timed(&mut s, &plan, fence, 2, true, gpu_time(plan.estimated_duration_ns()));
+
+            if is_mid_terminal {
+                saw_intermediate_terminal_prefill = true;
+                assert_eq!(
+                    s.request(req).unwrap().accounting.first_output_wait_ns,
+                    arrival_ns,
+                    "intermediate TerminalPrefill without checkpoint capture must preserve first_output_wait_ns"
+                );
+            }
+            if ttft_ns.is_none() && s.request(req).unwrap().generated_tokens > 0 {
+                ttft_ns = Some(s.now_ns - arrival_ns);
+                assert_eq!(
+                    s.request(req).unwrap().phase,
+                    RequestPhase::Decode,
+                    "open-reasoning prompt end must enter Decode directly without redundant Endpoint snapshot"
+                );
+            }
+            if let Some(t0) = ttft_ns {
+                if s.now_ns - arrival_ns > t0 + 25 * MS {
+                    break;
+                }
+            }
+        }
+
+        assert!(saw_anchor_snapshot, "interior Anchor at 1348 must still be captured (term={with_terminal})");
+        assert_eq!(
+            dec_steps_during_anchor_tail, 0,
+            "indivisible 1-token reasoning tail must not starve behind active decoder rounds (term={with_terminal})"
+        );
+        assert_eq!(
+            s.stats.checkpoint_anchor_captures - anchors_before,
+            1,
+            "exactly one Anchor capture at raw_anchor=1348 (term={with_terminal})"
+        );
+        assert_eq!(
+            s.stats.checkpoint_endpoint_captures - endpoints_before,
+            0,
+            "zero redundant Endpoint captures at prompt_tokens=1349 (term={with_terminal})"
+        );
+        assert!(
+            ttft_ns.unwrap() <= 70 * MS,
+            "simulated TTFT should stay <= 70ms (got {}ms, term={with_terminal})",
+            ttft_ns.unwrap() / MS
+        );
+        let _ = saw_intermediate_terminal_prefill;
+    }
+
+    // Explicitly exercise intermediate TerminalPrefill(256) (when 256 + 128 = 13 ms is strictly
+    // cheaper than TerminalPrefill(512) = 25 ms on a 323-token Anchor segment) and verify it
+    // preserves first_output_wait_ns without checkpoint capture.
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 2,
+            request_slots: 2,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 512,
+            pages: 512,
+            snapshots: 32,
+        },
+        &[128, 256, 512],
+        &[256, 512],
+        true,
+        |cap| match cap {
+            128 => 5 * MS,
+            256 => 8 * MS,
+            _ => 25 * MS,
+        },
+        |cap| if cap == 256 { 8 * MS } else { 25 * MS },
+    );
+    s.configure_policy(PolicyConfig::default()).unwrap();
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 9 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS);
+    let dec = add(&mut s, 1, 64, 512);
+    ready(&mut s, &[dec]);
+    let arrival_ns = s.now_ns;
+    let req = s
+        .admit(RequestSpec {
+            prompt: vec![42; 324],
+            message_boundaries: vec![323],
+            conditioning: vec![],
+            max_new_tokens: 64,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        })
+        .unwrap();
+    initialize(&mut s, req);
+    let mid = s.phase_plan(GraphKind::TerminalPrefill, Some(req));
+    assert_eq!((mid.kind, mid.token_capacity, mid.lanes[0].tokens), (GraphKind::TerminalPrefill, 256, 256));
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&mid, fence).unwrap();
+    s.advance_to(s.now_ns + 8 * MS).unwrap();
+    complete_timed(&mut s, &mid, fence, 0, true, gpu_time(8 * MS));
+    assert_eq!(
+        s.request(req).unwrap().accounting.first_output_wait_ns,
+        arrival_ns,
+        "intermediate TerminalPrefill without checkpoint capture must preserve first_output_wait_ns"
+    );
+}
+
+#[test]
+fn coalescing_indivisible_tail_receives_full_surplus_without_inflating_multi_chunk() {
+    let mut s = interactive_engine(4, true);
+    s.prefill_graphs(&[128, 256, 512, 1024, 2048, 4096]).unwrap();
+    s.enable_speculation(&[1, 4]).unwrap();
+    set_cost(&mut s, GraphKind::Speculative, 1, 4, 9 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 2, 4, 10 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 1 * MS);
+    for (cap, ms) in [(128, 12), (256, 14), (512, 18), (1024, 26), (2048, 40), (4096, 70)] {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, ms * MS);
+    }
+    s.configure_policy(PolicyConfig::default()).unwrap();
+
+    let dec = add(&mut s, 1, 256, 1024);
+    ready(&mut s, &[dec]);
+
+    let req = s
+        .admit(RequestSpec {
+            prompt: vec![7; 1349],
+            message_boundaries: vec![1348],
+            conditioning: vec![],
+            max_new_tokens: 256,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        })
+        .unwrap();
+    initialize(&mut s, req);
+    let slot = req.slot as usize;
+
+    // 1. At start (remaining = 1349 > min_cap 128), amortized over initial_prefill = 1349.
+    let base_log = s.coalescing_prefill_log_bonus()[slot];
+    assert!(base_log.is_finite());
+
+    // 2. Multi-chunk intermediate position (remaining = 325 > 128) keeps initial_prefill denominator.
+    {
+        let r = s.request_mut(req).unwrap();
+        r.consumed_tokens = 1024;
+        r.scheduled_consumed = 1024;
+    }
+    let mid_log = s.coalescing_prefill_log_bonus()[slot];
+    assert!((mid_log - base_log).abs() < 1e-12);
+
+    // 3. Before interior anchor cut (remaining = 69 <= 128, but cut = Some(1348) < 1349):
+    //    not yet the completing tail, so keeps initial_prefill denominator.
+    {
+        let r = s.request_mut(req).unwrap();
+        r.consumed_tokens = 1280;
+        r.scheduled_consumed = 1280;
+    }
+    let pre_cut_log = s.coalescing_prefill_log_bonus()[slot];
+    assert!((pre_cut_log - base_log).abs() < 1e-12);
+
+    // 4. After interior anchor (remaining = 1 <= 128, no interior cut before prompt_tokens):
+    //    indivisible completing tail receives full unlocked coalescing surplus (1349x per-token).
+    {
+        let r = s.request_mut(req).unwrap();
+        r.consumed_tokens = 1348;
+        r.scheduled_consumed = 1348;
+    }
+    let tail_log = s.coalescing_prefill_log_bonus()[slot];
+    let ratio = (tail_log - base_log).exp();
+    assert!((ratio - 1349.0).abs() < 1e-6, "expected 1349x ratio, got {ratio}");
+}
+
+/// Prefill launches `(capacity, consumed_tokens)` of one request on a lone lane with fixed launch
+/// times in milliseconds.
+fn prefill_launches(
+    costs_ms: &[(usize, u64)],
+    prompt: usize,
+    boundaries: &[usize],
+) -> Vec<(usize, usize)> {
+    let max_cap = costs_ms.iter().map(|&(cap, _)| cap).max().unwrap();
+    let capacities: Vec<_> = costs_ms.iter().map(|&(capacity, _)| capacity).collect();
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 1,
+            request_slots: 1,
+            max_sequence_tokens: prompt.max(max_cap) + 256,
+            prefill_chunk_size: max_cap,
+            pages: 1024,
+            snapshots: 64,
+        },
+        &capacities,
+        &[],
+        true,
+        |cap| costs_ms.iter().find(|&&(c, _)| c == cap).unwrap().1 * MS,
+        |_| MS,
+    );
+    s.configure_policy(PolicyConfig {
+        output_token_value: 8.0,
+        token_fairness: 0.0,
+        delivery_fairness: 0.0,
+        decode_age_price: 0.0,
+        checkpoint_extra_work_fraction: 1.0,
+        ..s.policy
+    })
+    .unwrap();
+    let h = add(&mut s, 1, prompt, 16);
+    s.request_mut(h).unwrap().message_boundaries = boundaries.to_vec();
+    let mut launches = Vec::new();
+    while (s.request(h).unwrap().consumed_tokens as usize) < prompt {
+        let plan = step(&mut s, 0);
+        if plan.kind == GraphKind::Prefill {
+            launches.push((plan.token_capacity, plan.lanes[0].tokens));
+        }
+    }
+    launches
+}
+
+const FIXED_COST_PREFILL_MS: [(usize, u64); 3] = [(128, 68), (256, 126), (512, 250)];
+
+#[test]
+fn prefill_tail_takes_one_padded_graph_when_two_launches_cost_more() {
+    let costs = FIXED_COST_PREFILL_MS;
+    assert_eq!(prefill_launches(&costs, 100, &[]), [(128, 100)]);
+    // 128 + 128 costs 136 ms, one 256 launch costs 126 ms.
+    assert_eq!(prefill_launches(&costs, 161, &[]), [(256, 161)]);
+    // 256 + 128 + 128 costs 262 ms and 256 + 256 costs 252 ms, one 512 launch costs 250 ms.
+    assert_eq!(prefill_launches(&costs, 411, &[]), [(512, 411)]);
+}
+
+#[test]
+fn prefill_split_keeps_the_cheapest_sequence_and_its_most_efficient_launch_first() {
+    let costs = FIXED_COST_PREFILL_MS;
+    // 256 + 128 costs 194 ms, one 512 launch costs 250 ms.
+    assert_eq!(prefill_launches(&costs, 300, &[]), [(256, 256), (128, 44)]);
+    // 512 + 256 costs 376 ms, 512 + 128 + 128 costs 386 ms.
+    assert_eq!(prefill_launches(&costs, 700, &[]), [(512, 512), (256, 188)]);
+}
+
+#[test]
+fn prefill_sequence_is_planned_inside_each_message_segment() {
+    let costs = FIXED_COST_PREFILL_MS;
+    assert_eq!(prefill_launches(&costs, 300, &[161]), [(256, 161), (256, 139)]);
+}
+
+#[test]
+fn long_prefill_keeps_the_graph_with_the_least_time_per_token() {
+    let launches = prefill_launches(&FIXED_COST_PREFILL_MS, 4000, &[]);
+    assert_eq!(launches.len(), 8);
+    assert!(launches.iter().all(|(capacity, _)| *capacity == 512));
+    assert_eq!(launches.iter().map(|(_, tokens)| tokens).sum::<usize>(), 4000);
+}
+
+#[test]
+fn prefill_cheapest_cover_selects_full_large_chunks_across_single_and_multi_chunk_segments() {
+    let costs = [
+        (128, 169),
+        (256, 333),
+        (512, 498),
+        (1024, 722),
+        (2048, 1084),
+        (2560, 1253),
+        (3072, 1438),
+        (3584, 1656),
+        (4096, 1920),
+    ];
+    // 3584 has slightly higher single-launch tok/ms than 4096, but 4096 (1920 ms) beats
+    // 3584 + 512 (2154 ms), and 4096 + 4096 (3840 ms) beats 3584 + 3584 + 1024 (4034 ms).
+    assert_eq!(prefill_launches(&costs, 4096, &[]), [(4096, 4096)]);
+    assert_eq!(prefill_launches(&costs, 8192, &[]), [(4096, 4096), (4096, 4096)]);
+}
+
+#[test]
+fn prefill_sequence_rating_preserves_smaller_chunk_under_high_decode_age_price() {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 2,
+            request_slots: 2,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 512,
+            pages: 512,
+            snapshots: 32,
+        },
+        &[128, 256, 512],
+        &[],
+        true,
+        |cap| FIXED_COST_PREFILL_MS.iter().find(|&&(c, _)| c == cap).unwrap().1 * MS,
+        |_| MS,
+    );
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 20 * MS);
+    s.configure_policy(PolicyConfig {
+        output_token_value: 8.0,
+        token_fairness: 0.0,
+        delivery_fairness: 0.0,
+        decode_age_price: 0.25,
+        coalescing_horizon_tokens: 0.0,
+        ..s.policy
+    })
+    .unwrap();
+    let dec = add(&mut s, 1, 64, 128);
+    ready(&mut s, &[dec]);
+    let pre = add(&mut s, 2, 161, 16);
+    initialize(&mut s, pre);
+
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    assert!(age_price > 0.0);
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, age_price);
+    let c128 = candidates
+        .iter()
+        .find(|c| c.kind == GraphKind::Prefill && c.capacity == 128)
+        .unwrap();
+    let c256 = candidates
+        .iter()
+        .find(|c| c.kind == GraphKind::Prefill && c.capacity == 256)
+        .unwrap();
+    // High decode_age_price makes 128 (68 ms blocking) outscore 256 (126 ms blocking) even after
+    // sequence-rate capping because ValueRate::sequence charges age delay only for the launch.
+    assert!(
+        c128.rate.score > c256.rate.score,
+        "128 ({:.4}) should still outscore 256 ({:.4}) under high decode age pressure",
+        c128.rate.score,
+        c256.rate.score
+    );
+}
+
+#[test]
+fn prefill_sequence_rating_respects_terminal_prefill_catalog_and_window() {
+    for (term1024_ms, expected_first) in [
+        // TerminalPrefill(1024) at 280 ms beats TerminalPrefill(512) (230 ms) + Prefill(128) (65 ms) = 295 ms.
+        (280u64, (GraphKind::TerminalPrefill, 1024usize, 600usize)),
+        // TerminalPrefill(1024) at 360 ms loses to TerminalPrefill(512) (230 ms) + Prefill(128) (65 ms) = 295 ms.
+        (360u64, (GraphKind::TerminalPrefill, 512usize, 512usize)),
+    ] {
+        let mut s = prefill_catalog_engine(
+            SchedulerLimits {
+                max_active: 1,
+                request_slots: 1,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 1024,
+                pages: 512,
+                snapshots: 32,
+            },
+            &[64, 128, 256, 512, 1024],
+            &[512, 1024],
+            true,
+            |cap| match cap {
+                64 => 40 * MS,
+                128 => 65 * MS,
+                256 => 110 * MS,
+                512 => 200 * MS,
+                _ => 340 * MS,
+            },
+            |cap| if cap == 512 { 230 * MS } else { term1024_ms * MS },
+        );
+        s.configure_policy(PolicyConfig {
+            output_token_value: 8.0,
+            token_fairness: 0.0,
+            delivery_fairness: 0.0,
+            decode_age_price: 0.0,
+            ..s.policy
+        })
+        .unwrap();
+
+        let h = add(&mut s, 1, 600, 16);
+        initialize(&mut s, h);
+        let plan = s.plan().unwrap();
+        assert_eq!(
+            (plan.kind, plan.token_capacity, plan.lanes[0].tokens),
+            expected_first,
+            "term1024_ms={term1024_ms}"
+        );
+    }
+}
+
+#[test]
+fn prefill_sequence_rating_respects_position_dependent_context_slope() {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 1,
+            request_slots: 1,
+            max_sequence_tokens: 16384,
+            prefill_chunk_size: 512,
+            pages: 2048,
+            snapshots: 32,
+        },
+        &[128, 256, 512],
+        &[],
+        true,
+        |cap| match cap {
+            128 => 50 * MS,
+            256 => 120 * MS,
+            _ => 300 * MS,
+        },
+        |_| MS,
+    );
+    s.configure_policy(PolicyConfig {
+        output_token_value: 8.0,
+        token_fairness: 0.0,
+        delivery_fairness: 0.0,
+        decode_age_price: 0.0,
+        checkpoint_extra_work_fraction: 1.0,
+        ..s.policy
+    })
+    .unwrap();
+    let observe_prefill = |s: &mut RequestScheduler, cap: usize, work: usize, start_position: u64, ns: u64| {
+        let step = ScheduledStep {
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position,
+                tokens: work,
+            }],
+            mixed: None,
+            requires_feedback: false,
+        };
+        s.costs.observe(&step, gpu_time(ns));
+    };
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
+    // Train Prefill(128) with strong context slope and Prefill(256) with partial-fill savings plus
+    // moderate context slope so at deep context (pos=8192) a single padded 256 launch beats
+    // 128 + 128 on 161 remaining tokens.
+    for _ in 0..3 {
+        observe_prefill(&mut s, 128, 128, 0, 50 * MS);
+        observe_prefill(&mut s, 128, 64, 0, 40 * MS);
+        observe_prefill(&mut s, 128, 128, 8192, 110 * MS);
+        observe_prefill(&mut s, 256, 256, 0, 120 * MS);
+        observe_prefill(&mut s, 256, 128, 0, 90 * MS);
+        observe_prefill(&mut s, 256, 256, 8192, 180 * MS);
+        observe_prefill(&mut s, 512, 512, 0, 300 * MS);
+        observe_prefill(&mut s, 512, 512, 8192, 420 * MS);
+    }
+    let h = add(&mut s, 1, 8192 + 161, 16);
+    initialize(&mut s, h);
+    {
+        let r = s.request_mut(h).unwrap();
+        r.consumed_tokens = 8192;
+        r.scheduled_consumed = 8192;
+    }
+    let plan = s.plan().unwrap();
+    assert_eq!(
+        (plan.kind, plan.token_capacity, plan.lanes[0].tokens),
+        (GraphKind::Prefill, 256, 161)
+    );
+}
+
+#[test]
+fn unmeasured_prefill_graphs_do_not_penalize_measured_first_launches() {
+    let mut s = cold_engine(1, false);
+    s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 128, 215 * MS);
+    let h = add(&mut s, 1, 4096, 128);
+    s.request_mut(h).unwrap().message_boundaries = vec![200];
+    assert_eq!(measured_step(&mut s, MS / 10, 0).kind, GraphKind::Init);
+    let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, age);
+    let c128 = candidates
+        .iter()
+        .find(|c| c.kind == GraphKind::Prefill && c.capacity == 128)
+        .expect("measured 128-token candidate must remain available");
+    let expected_rate = ValueRate::new(
+        215 * MS,
+        s.lane_value_for_tokens_within(
+            s.request(h).unwrap(),
+            GraphKind::Prefill,
+            128,
+            0,
+            215 * MS,
+            values[h.slot as usize],
+        ),
+        age,
+    );
+    assert!((c128.rate.score - expected_rate.score).abs() < 1e-12);
+}
+
+#[test]
+fn bulk_slot_cover_reuses_shared_tail_dp_across_candidate_capacities() {
+    let mut s = cold_engine(1, false);
+    s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+    for (cap, ns) in [(64, 120 * MS), (128, 200 * MS), (256, 360 * MS), (512, 680 * MS)] {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, ns);
+    }
+    let catalog = super::policy::PrefillCoverCatalog::build(&s, false).unwrap();
+    // Exercise both a long segment well above 3 * max_capacity (512 * 3 = 1536) and a boundary
+    // segment just above 3 * max_capacity where `start + work` lands inside `tail_dp`.
+    for segment in [1536 + 64, 4096 + 161] {
+        let exact_dp = catalog.solve_dp(0, segment, 0.0);
+        let mut cache = super::policy::PrefillCoverCache::default();
+        for work in [64, 128, 256, 512] {
+            let (best_ns, rest_ns, has_terminal) = cache
+                .cover_pair(&s, 0, false, 0, segment, false, work, false, 0.0)
+                .expect("bulk cover should resolve");
+            assert!(!has_terminal);
+            assert_eq!(best_ns, exact_dp[0][0], "best_ns mismatch for segment={segment}");
+            assert_eq!(
+                rest_ns,
+                exact_dp[work / super::policy::PREFILL_COVER_UNIT][0],
+                "rest_ns mismatch for segment={segment}, work={work}"
+            );
+        }
+        assert!(matches!(cache.slots[0], Some(super::policy::SlotCover::Bulk { .. })));
+    }
+}
+
+#[test]
+fn bulk_slot_cover_affine_stride_handles_segments_past_2048_chunks() {
+    let mut s = cold_engine(1, false);
+    s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+    // Positive depth slope (`theta[2] > 0`) so `all_constant == false`, with 64 cheaper at
+    // shallow depth and 128 cheaper after crossover (leaving 256/512 unmeasured so only 64/128
+    // participate in the bulk cover).
+    let observe = |s: &mut RequestScheduler, cap: usize, work: usize, start: usize, ns: u64| {
+        let step = ScheduledStep {
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position: start as u64,
+                tokens: work,
+            }],
+            mixed: None,
+            requires_feedback: false,
+        };
+        s.costs.observe(&step, gpu_time(ns));
+    };
+    observe(&mut s, 64, 64, 0, 6_000);
+    observe(&mut s, 64, 16, 0, 1_500);
+    observe(&mut s, 64, 64, 65_536, 12_000);
+    observe(&mut s, 128, 128, 0, 14_000);
+    observe(&mut s, 128, 32, 0, 3_500);
+    observe(&mut s, 128, 128, 65_536, 16_000);
+
+    // 2500 chunks of 64 exceeds the prior 2048-step loop limit.
+    let segment = 64 * 2500 + 32;
+    let mut cache = super::policy::PrefillCoverCache::default();
+    let (best_ns, rest_ns, has_terminal) = cache
+        .cover_pair(&s, 0, false, 0, segment, false, 64, false, 0.0)
+        .expect("affine bulk stride must resolve segments needing >2048 chunks");
+    assert!(!has_terminal);
+    assert!(rest_ns < best_ns && rest_ns > 0);
+    assert!(matches!(cache.slots[0], Some(super::policy::SlotCover::Bulk { .. })));
 }

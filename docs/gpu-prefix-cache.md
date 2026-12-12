@@ -55,7 +55,9 @@ when splitting prefill adds predicted work within
 when it does not; retaining a budgeted interior anchor charges its split
 overhead against that allowance while its single anchor snapshot copy remains
 uncharged. Earlier complete-message boundaries compete in reverse message order,
-followed by a distinct prompt end, with no capture-count cap or fixed
+followed by a distinct prompt end (omitted from checkpoint selection and
+zero-decode terminal capture when an interior anchor is preserved for an
+open-reasoning prompt), with no capture-count cap or fixed
 per-request snapshot share.
 
 Extra captures share that request-local work allowance, charging the extra
@@ -159,7 +161,8 @@ single-child ancestor compaction (clamped to at least 1, using exact unblocked
 backing counts under snapshot-alias pressure and configured
 `snapshot_backing_pages` otherwise). Role-preserving single-child interior
 compactions (`child.role >= ancestor.role`, or any `Endpoint` interior
-compaction) have priority `0`; all other candidates have priority
+compaction, excluding interior message anchors preserved before an open
+reasoning block) have priority `0`; all other candidates have priority
 `clock_base_l + (reuse_multiplier * miss_cost_ns) / freed_pages`. Publishing,
 reuse hits, and completion refreshes latch `clock_base_l` to `inflation_l`.
 Retiring a ready leaf or a non-zero-cost (role-destroying) ancestor compaction
@@ -194,10 +197,12 @@ Optional capture cannot displace an equal or higher `RetentionRank`. Optional
 order. Optional `Endpoint` captures (prompt-end and ordinary terminal) use the
 same order while bounding cumulative protected victim destruction by marginal
 prefill cost beyond the already-resident parent (or full consumed length
-without one): role-preserving single-child interior compactions and older
+without one): role-preserving single-child interior compactions (excluding
+interior message anchors preserved before an open reasoning block) and older
 non-root `Endpoint` leaves cost zero protected budget, while evicting
 higher-role (`Anchor`, `Message`) or root leaves—or compacting a higher-role
-ancestor into a strictly lower-role child—charges the age-discounted miss cost
+ancestor into a strictly lower-role child or compacting a preserved
+open-reasoning boundary anchor—charges the age-discounted miss cost
 `miss_cost_ns / (1 + age)`, where `age = rank.use_epoch - victim.accessed`.
 Early finish and preemption under page pressure use mandatory reclamation, which
 can reclaim any eligible rank and revoke unused anchor guards. Host, disk, and

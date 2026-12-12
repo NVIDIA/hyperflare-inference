@@ -150,6 +150,765 @@ struct PrefillSlotPlan {
     fit: Option<Option<PrefillDiscoveryFit>>,
 }
 
+pub(super) const PREFILL_COVER_UNIT: usize = 64;
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+#[derive(Clone, Copy)]
+struct PrefillCoverShape {
+    capacity: usize,
+    units: usize,
+    in_terminal: bool,
+    prefill: Option<cost::PrefillPredictor>,
+    terminal: Option<cost::PrefillPredictor>,
+}
+
+pub(super) struct PrefillCoverCatalog {
+    shapes: Vec<PrefillCoverShape>,
+    unit: usize,
+    has_terminal_catalog: bool,
+    supports_forward_band: bool,
+    terminal_window: usize,
+    max_capacity: usize,
+    max_terminal_capacity: usize,
+    largest_units: usize,
+    all_constant: bool,
+    all_fill_constant: bool,
+}
+
+impl PrefillCoverCatalog {
+    fn from_shape_predictors(
+        entries: impl ExactSizeIterator<
+            Item = (
+                usize,
+                bool,
+                Option<cost::PrefillPredictor>,
+                Option<cost::PrefillPredictor>,
+            ),
+        >,
+        terminal_window: usize,
+    ) -> Option<Self> {
+        if entries.len() == 0 {
+            return None;
+        }
+        let mut shapes = Vec::with_capacity(entries.len());
+        let mut unit = 0usize;
+        let mut has_terminal_catalog = false;
+        let mut max_capacity = 0usize;
+        let mut max_terminal_capacity = 0usize;
+        let mut largest_measured_cap = 0usize;
+        let mut all_constant = true;
+        let mut all_fill_constant = true;
+        for (capacity, in_terminal, prefill, terminal) in entries {
+            if capacity == 0 || !capacity.is_multiple_of(PREFILL_COVER_UNIT) {
+                return None;
+            }
+            unit = if unit == 0 {
+                capacity
+            } else {
+                gcd_usize(unit, capacity)
+            };
+            max_capacity = max_capacity.max(capacity);
+            if in_terminal {
+                has_terminal_catalog = true;
+                max_terminal_capacity = max_terminal_capacity.max(capacity);
+            }
+            let prefill = prefill.filter(|p| p.has_positive_fill());
+            let terminal = if in_terminal {
+                terminal.filter(|p| p.has_positive_fill())
+            } else {
+                None
+            };
+            for p in prefill.into_iter().chain(terminal) {
+                largest_measured_cap = largest_measured_cap.max(capacity);
+                if p.full_chunk_affine().exact_constant_ns.is_none() {
+                    all_constant = false;
+                }
+                if !p.is_constant() {
+                    all_fill_constant = false;
+                }
+            }
+            shapes.push(PrefillCoverShape {
+                capacity,
+                units: 0,
+                in_terminal,
+                prefill,
+                terminal,
+            });
+        }
+        if largest_measured_cap == 0 || unit == 0 {
+            return None;
+        }
+        for shape in &mut shapes {
+            shape.units = shape.capacity / unit;
+        }
+        let largest_units = largest_measured_cap / unit;
+        let terminal_window = if has_terminal_catalog {
+            terminal_window
+        } else {
+            0
+        };
+        let supports_forward_band = !has_terminal_catalog
+            || (max_terminal_capacity == max_capacity
+                && terminal_window < max_capacity
+                && shapes
+                    .iter()
+                    .all(|shape| shape.capacity <= terminal_window || shape.in_terminal));
+        Some(Self {
+            shapes,
+            unit,
+            has_terminal_catalog,
+            supports_forward_band,
+            terminal_window,
+            max_capacity,
+            max_terminal_capacity,
+            largest_units,
+            all_constant,
+            all_fill_constant,
+        })
+    }
+
+    pub(super) fn build(scheduler: &RequestScheduler, prompt_logprobs: bool) -> Option<Self> {
+        let (catalog, kind, has_terminal_catalog) = if prompt_logprobs {
+            (&scheduler.scored_prefill_catalog, GraphKind::ScoredPrefill, false)
+        } else {
+            (
+                &scheduler.prefill_catalog,
+                GraphKind::Prefill,
+                !scheduler.terminal_prefill_catalog.is_empty(),
+            )
+        };
+        let terminal_window = if has_terminal_catalog {
+            scheduler.terminal_prefill_window()
+        } else {
+            0
+        };
+        Self::from_shape_predictors(
+            catalog.iter().map(|&capacity| {
+                let in_terminal = has_terminal_catalog
+                    && scheduler.terminal_prefill_catalog.binary_search(&capacity).is_ok();
+                let prefill = scheduler.costs.prefill_predictor(kind, capacity);
+                let terminal = in_terminal
+                    .then(|| scheduler.costs.prefill_predictor(GraphKind::TerminalPrefill, capacity))
+                    .flatten();
+                (capacity, in_terminal, prefill, terminal)
+            }),
+            terminal_window,
+        )
+    }
+
+    pub(super) fn from_catalog_costs(
+        catalog: &[checkpoints::PrefillCatalogCost],
+        terminal_window: usize,
+    ) -> Option<Self> {
+        Self::from_shape_predictors(
+            catalog.iter().map(|entry| {
+                (
+                    entry.capacity,
+                    entry.has_terminal,
+                    entry.non_terminal,
+                    entry.terminal,
+                )
+            }),
+            terminal_window,
+        )
+    }
+
+    pub(super) fn unit(&self) -> usize {
+        self.unit
+    }
+
+    pub(super) fn tail_units(&self) -> usize {
+        (3 * self.largest_units)
+            .max(self.terminal_window.div_ceil(self.unit) + self.largest_units)
+    }
+
+    pub(super) fn tail_tokens(&self) -> usize {
+        self.tail_units() * self.unit
+    }
+
+    pub(super) fn all_constant(&self) -> bool {
+        self.all_constant
+    }
+
+    pub(super) fn all_fill_constant(&self) -> bool {
+        self.all_fill_constant
+    }
+
+    pub(super) fn terminal_window(&self) -> usize {
+        self.terminal_window
+    }
+
+    pub(super) fn supports_forward_band(&self) -> bool {
+        self.supports_forward_band
+    }
+
+    pub(super) fn forward_band_needed_u(&self, start: usize, end: usize) -> Option<usize> {
+        debug_assert!(self.supports_forward_band());
+        let rem = end - start;
+        if !self.has_terminal_catalog {
+            Some((rem - 1) / self.unit)
+        } else if rem <= self.max_capacity {
+            None
+        } else {
+            let threshold = end - self.max_capacity;
+            Some((threshold - 1 - start) / self.unit)
+        }
+    }
+
+    pub(super) fn solve_dp_into(
+        &self,
+        start: usize,
+        end: usize,
+        age_price: f64,
+        dp: &mut Vec<[u64; 2]>,
+    ) -> usize {
+        let rem = end.saturating_sub(start);
+        let units = rem.div_ceil(self.unit);
+        dp.clear();
+        dp.resize(units + 1, [u64::MAX; 2]);
+        dp[units] = [0, 0];
+        let def_states = if self.has_terminal_catalog { 2 } else { 1 };
+        for idx in (0..units).rev() {
+            let pos = start + idx * self.unit;
+            let pos_rem = end - pos;
+            for def_idx in 0..def_states {
+                let cur_deferred = def_idx != 0;
+                let terminal_only = self.has_terminal_catalog
+                    && age_price == 0.0
+                    && if cur_deferred {
+                        pos_rem <= self.max_terminal_capacity
+                    } else {
+                        pos_rem <= self.max_capacity
+                            && self
+                                .shapes
+                                .iter()
+                                .find(|s| s.capacity >= pos_rem)
+                                .is_some_and(|s| s.in_terminal)
+                    };
+                let mut best = u64::MAX;
+                for shape in &self.shapes {
+                    let w = pos_rem.min(shape.capacity);
+                    let next_pos = pos + w;
+                    let next_idx = if next_pos >= end {
+                        units
+                    } else {
+                        idx + shape.units
+                    };
+                    let (pred, next_def_idx) = if !self.has_terminal_catalog {
+                        (shape.prefill, 0)
+                    } else if !shape.in_terminal {
+                        if cur_deferred || terminal_only {
+                            continue;
+                        }
+                        (shape.prefill, 0)
+                    } else {
+                        let needs_terminal = next_pos >= end
+                            || (self.terminal_window > 0
+                                && end - next_pos <= self.terminal_window);
+                        if needs_terminal {
+                            (shape.terminal, 0)
+                        } else {
+                            if terminal_only {
+                                continue;
+                            }
+                            (shape.prefill, 1)
+                        }
+                    };
+                    let Some(pred) = pred else {
+                        continue;
+                    };
+                    let tail = dp[next_idx][next_def_idx];
+                    if tail == u64::MAX {
+                        continue;
+                    }
+                    let ns = pred.predict(w, pos as u64);
+                    if ns == 0 {
+                        continue;
+                    }
+                    if let Some(sum) = ns.checked_add(tail) {
+                        best = best.min(sum);
+                    }
+                }
+                dp[idx][def_idx] = best;
+            }
+        }
+        units
+    }
+
+    pub(super) fn solve_dp(&self, start: usize, end: usize, age_price: f64) -> Vec<[u64; 2]> {
+        let mut dp = Vec::new();
+        self.solve_dp_into(start, end, age_price, &mut dp);
+        dp
+    }
+
+    /// Extends a 2-column full-chunk non-terminal forward DP anchored at
+    /// `(start, start_deferred)` through unit index `needed_u`, returning the number of newly
+    /// computed units.
+    pub(super) fn extend_forward_dp(
+        &self,
+        start: usize,
+        start_deferred: bool,
+        needed_u: usize,
+        fwd: &mut Vec<[u64; 2]>,
+    ) -> usize {
+        if fwd.is_empty() {
+            let init = if self.has_terminal_catalog && start_deferred {
+                [u64::MAX, 0]
+            } else {
+                [0, u64::MAX]
+            };
+            fwd.push(init);
+        }
+        let old_len = fwd.len();
+        if old_len > needed_u {
+            return 0;
+        }
+        fwd.reserve(needed_u + 1 - old_len);
+        for u in old_len..=needed_u {
+            let mut best = [u64::MAX; 2];
+            for shape in &self.shapes {
+                if shape.units <= u {
+                    let prev_u = u - shape.units;
+                    let Some(pred) = shape.prefill else {
+                        continue;
+                    };
+                    let (prev, next_def) = if !self.has_terminal_catalog || !shape.in_terminal {
+                        (fwd[prev_u][0], 0)
+                    } else {
+                        (fwd[prev_u][0].min(fwd[prev_u][1]), 1)
+                    };
+                    if prev != u64::MAX {
+                        let pos = start + prev_u * self.unit;
+                        let ns = pred.predict(shape.capacity, pos as u64);
+                        if ns != 0
+                            && let Some(sum) = prev.checked_add(ns)
+                        {
+                            best[next_def] = best[next_def].min(sum);
+                        }
+                    }
+                }
+            }
+            fwd.push(best);
+        }
+        needed_u + 1 - old_len
+    }
+
+    /// Answers `solve_dp(start, end, 0.0)[0][def_idx]` from an extended forward full-chunk
+    /// table anchored at `(start, start_deferred)`. Requires `self.supports_forward_band()`
+    /// and `start < end`. Returns `(best_ns, window_dp_units)`.
+    pub(super) fn query_forward_band(
+        &self,
+        start: usize,
+        end: usize,
+        start_deferred: bool,
+        fwd: &[[u64; 2]],
+        cross: &mut Vec<u64>,
+        window_dp: &mut Vec<[u64; 2]>,
+    ) -> (u64, usize) {
+        debug_assert!(self.supports_forward_band());
+        let rem = end - start;
+        if !self.has_terminal_catalog {
+            let last_u = (rem - 1) / self.unit;
+            let mut best = u64::MAX;
+            for shape in &self.shapes {
+                let Some(pred) = shape.prefill else {
+                    continue;
+                };
+                let min_pos = end.saturating_sub(shape.capacity);
+                let min_u = min_pos.saturating_sub(start).div_ceil(self.unit);
+                for u in min_u..=last_u {
+                    let prev = fwd[u][0];
+                    if prev == u64::MAX {
+                        continue;
+                    }
+                    let pos = start + u * self.unit;
+                    let w = end - pos;
+                    let ns = pred.predict(w, pos as u64);
+                    if ns != 0
+                        && let Some(sum) = prev.checked_add(ns)
+                    {
+                        best = best.min(sum);
+                    }
+                }
+            }
+            return (best, 0);
+        }
+        let units = rem.div_ceil(self.unit);
+        let window_start_u = rem.saturating_sub(self.terminal_window).div_ceil(self.unit);
+        let window_units = if window_start_u < units {
+            self.solve_dp_into(start + window_start_u * self.unit, end, 0.0, window_dp)
+        } else {
+            0
+        };
+        if rem <= self.max_capacity {
+            if window_start_u == 0 {
+                return (window_dp[0][usize::from(start_deferred)], window_units);
+            }
+            let mut best = u64::MAX;
+            for shape in &self.shapes {
+                if !shape.in_terminal || rem > shape.capacity.saturating_add(self.terminal_window)
+                {
+                    continue;
+                }
+                let Some(pred) = shape.terminal else {
+                    continue;
+                };
+                let (w, tail) = if rem <= shape.capacity {
+                    (rem, 0)
+                } else {
+                    (shape.capacity, window_dp[shape.units - window_start_u][0])
+                };
+                if tail == u64::MAX {
+                    continue;
+                }
+                let ns = pred.predict(w, start as u64);
+                if ns != 0
+                    && let Some(sum) = ns.checked_add(tail)
+                {
+                    best = best.min(sum);
+                }
+            }
+            return (best, window_units);
+        }
+        // With `max_terminal_capacity == max_capacity`, `terminal_window < max_capacity`,
+        // and every shape above `terminal_window` in the terminal catalog:
+        // - For `pos < end - max_capacity` (`u <= max_prev_u`), neither `terminal_only` nor
+        //   `needs_terminal` triggers on internal edges, so `fwd` stays independent of `end`.
+        // - For `end - max_capacity <= pos < end - terminal_window`
+        //   (`first_last_u..window_start_u`), `terminal_only` holds for both deferred states,
+        //   so every legal launch is a terminal launch finishing directly at `end` or landing
+        //   inside `window_dp` (`def_idx = 0`).
+        // - For `pos >= end - terminal_window` (`window_start_u..units`), `window_dp` holds
+        //   the exact suffix DP.
+        let threshold = end - self.max_capacity;
+        let max_prev_u = (threshold - 1 - start) / self.unit;
+        let first_last_u = max_prev_u + 1;
+        let mid_len = window_start_u - first_last_u;
+        cross.clear();
+        cross.resize(mid_len, u64::MAX);
+        let mut best = u64::MAX;
+        for shape in &self.shapes {
+            let start_prev_u = first_last_u.saturating_sub(shape.units);
+            for prev_u in start_prev_u..=max_prev_u {
+                let prev = if shape.in_terminal {
+                    fwd[prev_u][0].min(fwd[prev_u][1])
+                } else {
+                    fwd[prev_u][0]
+                };
+                if prev == u64::MAX {
+                    continue;
+                }
+                let dest_u = prev_u + shape.units;
+                let pos = start + prev_u * self.unit;
+                if dest_u < window_start_u {
+                    let Some(pred) = shape.prefill else {
+                        continue;
+                    };
+                    let ns = pred.predict(shape.capacity, pos as u64);
+                    if ns != 0
+                        && let Some(sum) = prev.checked_add(ns)
+                    {
+                        let slot = &mut cross[dest_u - first_last_u];
+                        *slot = (*slot).min(sum);
+                    }
+                } else {
+                    let tail = window_dp[dest_u - window_start_u][0];
+                    if tail == u64::MAX {
+                        continue;
+                    }
+                    let pred = if shape.in_terminal {
+                        shape.terminal
+                    } else {
+                        shape.prefill
+                    };
+                    let Some(pred) = pred else {
+                        continue;
+                    };
+                    let ns = pred.predict(shape.capacity, pos as u64);
+                    if ns != 0
+                        && let Some(sum) = prev.checked_add(ns).and_then(|s| s.checked_add(tail))
+                    {
+                        best = best.min(sum);
+                    }
+                }
+            }
+        }
+        if mid_len > 0 {
+            for shape in &self.shapes {
+                if !shape.in_terminal {
+                    continue;
+                }
+                let Some(pred) = shape.terminal else {
+                    continue;
+                };
+                let min_pos =
+                    end.saturating_sub(shape.capacity.saturating_add(self.terminal_window));
+                let min_u = min_pos
+                    .saturating_sub(start)
+                    .div_ceil(self.unit)
+                    .max(first_last_u);
+                for dest_u in min_u..window_start_u {
+                    let prev = cross[dest_u - first_last_u];
+                    if prev == u64::MAX {
+                        continue;
+                    }
+                    let pos = start + dest_u * self.unit;
+                    let pos_rem = end - pos;
+                    let (w, tail) = if pos_rem <= shape.capacity {
+                        (pos_rem, 0)
+                    } else {
+                        (
+                            shape.capacity,
+                            window_dp[dest_u + shape.units - window_start_u][0],
+                        )
+                    };
+                    if tail == u64::MAX {
+                        continue;
+                    }
+                    let ns = pred.predict(w, pos as u64);
+                    if ns != 0
+                        && let Some(sum) = prev.checked_add(ns).and_then(|s| s.checked_add(tail))
+                    {
+                        best = best.min(sum);
+                    }
+                }
+            }
+        }
+        (best, window_units)
+    }
+
+    fn bulk_cover_with_tail_ns(
+        &self,
+        mut pos: usize,
+        tail_start: usize,
+        tail_dp: &[[u64; 2]],
+        mut cur_deferred: bool,
+    ) -> Option<u64> {
+        let mut total = 0u64;
+        let mut steps = 0usize;
+        while pos < tail_start {
+            let mut best: Option<(usize, usize, u64, cost::FullChunkAffine, bool)> = None;
+            for shape in &self.shapes {
+                if self.has_terminal_catalog && cur_deferred && !shape.in_terminal {
+                    continue;
+                }
+                let Some(pred) = shape.prefill else {
+                    continue;
+                };
+                let ns = pred.predict(shape.capacity, pos as u64);
+                if ns == 0 {
+                    continue;
+                }
+                let next_deferred = self.has_terminal_catalog && shape.in_terminal;
+                let better = best.is_none_or(|(b_cap, _, b_ns, _, _)| {
+                    let lhs = u128::from(ns) * (b_cap as u128);
+                    let rhs = u128::from(b_ns) * (shape.capacity as u128);
+                    lhs < rhs || (lhs == rhs && shape.capacity < b_cap)
+                });
+                if better {
+                    best = Some((
+                        shape.capacity,
+                        shape.units,
+                        ns,
+                        pred.full_chunk_affine(),
+                        next_deferred,
+                    ));
+                }
+            }
+            let (best_cap, best_units, best_ns, best_aff, best_next_deferred) = best?;
+            if best_next_deferred == cur_deferred {
+                if self.all_constant {
+                    let rem_units = (tail_start - pos) / self.unit;
+                    let repeats = rem_units.div_ceil(best_units);
+                    total = total.saturating_add(best_ns.saturating_mul(repeats as u64));
+                    pos += repeats * best_cap;
+                    break;
+                }
+                let win_inv_cap = 1.0 / best_cap as f64;
+                let win_intercept = best_aff.intercept_ns * win_inv_cap;
+                let win_slope = best_aff.slope_per_pos_ns * win_inv_cap;
+                let mut limit_pos = tail_start;
+                for shape in &self.shapes {
+                    if shape.capacity == best_cap
+                        || (self.has_terminal_catalog && cur_deferred && !shape.in_terminal)
+                    {
+                        continue;
+                    }
+                    let Some(pred) = shape.prefill else {
+                        continue;
+                    };
+                    let other = pred.full_chunk_affine();
+                    let other_inv_cap = 1.0 / shape.capacity as f64;
+                    let other_slope = other.slope_per_pos_ns * other_inv_cap;
+                    if other_slope < win_slope {
+                        let diff_intercept = other.intercept_ns * other_inv_cap - win_intercept;
+                        let diff_slope = win_slope - other_slope;
+                        if diff_intercept <= 0.0 {
+                            limit_pos = pos;
+                            break;
+                        }
+                        let cross = (diff_intercept / diff_slope).floor();
+                        if cross < limit_pos as f64 {
+                            limit_pos = cross.max(pos as f64) as usize;
+                        }
+                    }
+                }
+                let chunks = if limit_pos >= tail_start {
+                    ((tail_start - pos) / self.unit).div_ceil(best_units)
+                } else {
+                    limit_pos.saturating_sub(pos) / best_cap
+                };
+                if chunks > 0 {
+                    let step_ns = if let Some(nanos) = best_aff.exact_constant_ns {
+                        nanos.saturating_mul(chunks as u64)
+                    } else {
+                        let m = chunks as f64;
+                        let sum = m * best_aff.intercept_ns
+                            + best_aff.slope_per_pos_ns
+                                * (m * pos as f64 + best_cap as f64 * (m * (m - 1.0) * 0.5));
+                        if !sum.is_finite() || sum >= u64::MAX as f64 {
+                            return None;
+                        }
+                        sum.floor().max(m) as u64
+                    };
+                    total = total.saturating_add(step_ns);
+                    pos += chunks * best_cap;
+                    steps += 1;
+                    if steps > 2048 {
+                        return None;
+                    }
+                    continue;
+                }
+            }
+            total = total.saturating_add(best_ns);
+            pos += best_cap;
+            cur_deferred = best_next_deferred;
+            steps += 1;
+            if steps > 2048 {
+                return None;
+            }
+        }
+        let tail_idx = (pos - tail_start) / self.unit;
+        let tail =
+            tail_dp.get(tail_idx).copied()?[usize::from(self.has_terminal_catalog && cur_deferred)];
+        (tail != u64::MAX).then_some(total.saturating_add(tail))
+    }
+}
+
+pub(super) enum SlotCover {
+    Unavailable,
+    Exact {
+        dp: Vec<[u64; 2]>,
+    },
+    Bulk {
+        best_total: u64,
+        tail_start: usize,
+        tail_dp: Vec<[u64; 2]>,
+    },
+}
+
+pub(super) struct PrefillCoverCache {
+    ordinary: Option<Option<PrefillCoverCatalog>>,
+    scored: Option<Option<PrefillCoverCatalog>>,
+    pub(super) slots: [Option<SlotCover>; REQUEST_LANES],
+}
+
+impl Default for PrefillCoverCache {
+    fn default() -> Self {
+        Self {
+            ordinary: None,
+            scored: None,
+            slots: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl PrefillCoverCache {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cover_pair(
+        &mut self,
+        scheduler: &RequestScheduler,
+        slot: usize,
+        prompt_logprobs: bool,
+        start: usize,
+        end: usize,
+        start_deferred: bool,
+        work: usize,
+        next_deferred: bool,
+        age_price: f64,
+    ) -> Option<(u64, u64, bool)> {
+        let slot_entry = if prompt_logprobs {
+            self.scored
+                .get_or_insert_with(|| PrefillCoverCatalog::build(scheduler, true))
+                .as_ref()?
+        } else {
+            self.ordinary
+                .get_or_insert_with(|| PrefillCoverCatalog::build(scheduler, false))
+                .as_ref()?
+        };
+        if !work.is_multiple_of(slot_entry.unit) {
+            return None;
+        }
+        let has_terminal_catalog = slot_entry.has_terminal_catalog;
+        let units = end.saturating_sub(start).div_ceil(slot_entry.unit);
+        let start_def_idx = usize::from(has_terminal_catalog && start_deferred);
+        let next_def_idx = usize::from(has_terminal_catalog && next_deferred);
+        if self.slots[slot].is_none() {
+            let tail_units = slot_entry.tail_units();
+            let computed = if units <= tail_units {
+                let dp = slot_entry.solve_dp(start, end, age_price);
+                if dp[0][start_def_idx] == u64::MAX {
+                    SlotCover::Unavailable
+                } else {
+                    SlotCover::Exact { dp }
+                }
+            } else {
+                let tail_start = start + (units - tail_units) * slot_entry.unit;
+                let tail_dp = slot_entry.solve_dp(tail_start, end, age_price);
+                match slot_entry.bulk_cover_with_tail_ns(start, tail_start, &tail_dp, start_deferred)
+                {
+                    Some(best_total) => SlotCover::Bulk {
+                        best_total,
+                        tail_start,
+                        tail_dp,
+                    },
+                    None => SlotCover::Unavailable,
+                }
+            };
+            self.slots[slot] = Some(computed);
+        }
+        match self.slots[slot].as_ref().unwrap() {
+            SlotCover::Unavailable => None,
+            SlotCover::Exact { dp } => {
+                let best_ns = dp[0][start_def_idx];
+                let rest_ns = dp[work / slot_entry.unit][next_def_idx];
+                (rest_ns != u64::MAX).then_some((best_ns, rest_ns, has_terminal_catalog))
+            }
+            SlotCover::Bulk {
+                best_total,
+                tail_start,
+                tail_dp,
+            } => {
+                let rest_ns = slot_entry.bulk_cover_with_tail_ns(
+                    start + work,
+                    *tail_start,
+                    tail_dp,
+                    next_deferred,
+                )?;
+                Some((*best_total, rest_ns, has_terminal_catalog))
+            }
+        }
+    }
+}
+
 /// Per-slot memoization of powered speculative survival curves within one pricing pass.
 /// Each cache instance is bound to one `optimistic` mode so optimistic and ordinary curves never mix.
 pub(super) struct CurveCache {
@@ -244,17 +1003,41 @@ impl RequestScheduler {
         let right = physical(larger);
         if smaller.kind != larger.kind || smaller.mask != larger.mask
             || smaller.prefill_slot != larger.prefill_slot
-            || left == right || left.iter().zip(right).any(|(a, b)| *a > b) {
+            || left == right {
             return false;
         }
         if smaller.kind == GraphKind::Speculative {
+            let gpu_smaller = self.gpu_prefix_allocation(
+                smaller.batch, smaller.draft_tokens, smaller.capacity, smaller.packed_token_capacity,
+            );
+            if gpu_smaller
+                && smaller.batch < larger.batch
+                && smaller.capacity == larger.capacity
+                && smaller.draft_tokens == larger.draft_tokens
+                && smaller.packed_token_capacity != 0
+                && larger.packed_token_capacity != 0
+                && self.gpu_prefix_allocation(
+                    larger.batch, larger.draft_tokens, larger.capacity, larger.packed_token_capacity,
+                )
+            {
+                let long = long();
+                let needed = long.iter().sum::<usize>().min(larger.packed_token_capacity);
+                return smaller.packed_token_capacity >= needed;
+            }
+            if left.iter().zip(right).any(|(a, b)| *a > b) {
+                return false;
+            }
             let short = short();
             let long = long();
-            let gpu = self.gpu_prefix_allocation(smaller.batch, smaller.draft_tokens, smaller.capacity,
-                smaller.packed_token_capacity);
-            if gpu && smaller.packed_token_capacity != larger.packed_token_capacity
-                && short.iter().sum::<usize>() > smaller.packed_token_capacity { return false; }
+            if gpu_smaller && smaller.packed_token_capacity != larger.packed_token_capacity
+                && short.iter().sum::<usize>() > smaller.packed_token_capacity
+            {
+                return false;
+            }
             return short == long;
+        }
+        if left.iter().zip(right).any(|(a, b)| *a > b) {
+            return false;
         }
         if smaller.kind.is_prefill() {
             return smaller.work == larger.work && smaller.host_lengths == larger.host_lengths;
@@ -278,9 +1061,10 @@ impl RequestScheduler {
     }
 
     pub(super) fn prune_padding(&self, candidates: &mut [Candidate]) -> usize {
-        // Only candidates with the same kind, cohort, and prefill row can dominate one
-        // another. Domination does not depend on candidate order, and each candidate's
-        // round lengths are estimated at most once.
+        // In the general pass, only candidates with the same kind, cohort, and prefill row can
+        // dominate one another; the second pass adds an explicit cross-cohort exception for
+        // GPU-allocated ragged speculative shapes. Domination does not depend on candidate order,
+        // and each candidate's round lengths are estimated at most once.
         let dominated = {
             let candidates = &*candidates;
             let group = |index: &usize| {
@@ -298,6 +1082,40 @@ impl RequestScheduler {
                     dominated[index] = peers.iter().any(|&other| self.dominates_padding_with(
                         &candidates[other], &candidates[index], || length(other), || length(index)));
                 }
+            }
+            // Reject padded GPU-allocated ragged speculative batch capacities when a strictly
+            // tighter surviving prepared batch covers the candidate's active cohort with at least
+            // as much usable target token capacity (even when ragged token grids differ across
+            // batch buckets). Process in ascending batch order so a dominated intermediate batch
+            // can never prune a wider cohort that no surviving tighter batch covers.
+            let mut ragged_order: Vec<usize> = (0..candidates.len())
+                .filter(|&index| {
+                    !dominated[index]
+                        && candidates[index].kind == GraphKind::Speculative
+                        && candidates[index].packed_token_capacity != 0
+                        && self.gpu_prefix_allocation(
+                            candidates[index].batch,
+                            candidates[index].draft_tokens,
+                            candidates[index].capacity,
+                            candidates[index].packed_token_capacity,
+                        )
+                })
+                .collect();
+            ragged_order.sort_unstable_by_key(|&index| candidates[index].batch);
+            for &index in &ragged_order {
+                let candidate = &candidates[index];
+                let lanes = candidate.mask.count_ones() as usize;
+                let needed = length(index).iter().sum::<usize>().min(candidate.packed_token_capacity);
+                dominated[index] = ragged_order.iter().any(|&other_idx| {
+                    let other = &candidates[other_idx];
+                    !dominated[other_idx]
+                        && other.batch >= lanes
+                        && other.batch < candidate.batch
+                        && other.capacity == candidate.capacity
+                        && other.draft_tokens == candidate.draft_tokens
+                        && other.packed_token_capacity >= needed
+                        && (other.mask & candidate.mask) == candidate.mask
+                });
             }
             dominated
         };
@@ -545,11 +1363,11 @@ impl RequestScheduler {
     /// capacities to the same work, and when `TerminalPrefill` clears `deferred_prefill`
     /// at an interior anchor, `fits_single_prefill_from` runs against the pre-completion
     /// `deferred_prefill` state so it checks the terminal prefill catalog), and
-    /// (2) an age-priced non-terminal `Prefill` chunk without a checkpoint capture
-    /// under an active age-priced stream (`decode_age_price > 0.0`) whose full uncached
-    /// prompt `[request.admission_reused_tokens, request.prompt_tokens)` fit in one
-    /// eligible prefill graph, including subsequent chunks while `deferred_prefill` is
-    /// set. Multi-chunk prompts exceeding max capacity at admission keep resetting on
+    /// (2) an age-priced intermediate `Prefill` or `TerminalPrefill` chunk without a
+    /// checkpoint capture under an active age-priced stream (`decode_age_price > 0.0`)
+    /// whose full uncached prompt `[request.admission_reused_tokens, request.prompt_tokens)`
+    /// fit in one eligible prefill graph, including subsequent chunks while
+    /// `deferred_prefill` is set or reconciled before an interior anchor. Multi-chunk prompts exceeding max capacity at admission keep resetting on
     /// chunk progress so their tail cannot jump to a large `TerminalPrefill`.
     pub(super) fn preserves_first_output_wait(
         &self,
@@ -573,7 +1391,7 @@ impl RequestScheduler {
             })
             && self.fits_single_prefill_from(request, request.consumed_tokens as usize);
         let age_priced_chunk = request.checkpoint_capture.is_none()
-            && kind == GraphKind::Prefill
+            && matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
             && self.policy.decode_age_price > 0.0
             && self.has_active_age_priced_stream()
             && self.fits_single_prefill_from(request, request.admission_reused_tokens as usize);
@@ -666,7 +1484,7 @@ impl RequestScheduler {
     /// pricing the steady-state decode-batch efficiency gain (`K -> K + m`)
     /// unlocked over a bounded output horizon when queued prefills join an
     /// under-batched active decode cohort.
-    fn coalescing_prefill_log_bonus(&self) -> [f64; REQUEST_LANES] {
+    pub(super) fn coalescing_prefill_log_bonus(&self) -> [f64; REQUEST_LANES] {
         let mut bonus_log = [f64::NEG_INFINITY; REQUEST_LANES];
         if self.policy.coalescing_horizon_tokens <= 0.0 {
             return bonus_log;
@@ -699,11 +1517,35 @@ impl RequestScheduler {
                 }
             } else if !r.prompt_logprobs && r.scheduled_consumed < r.prompt_tokens as u64 {
                 let initial_prefill = r.initial_prefill_tokens();
+                let remaining = r.prompt_tokens.saturating_sub(r.scheduled_consumed as usize);
+                let amortize = if remaining < initial_prefill && r.prefill_limit() == r.prompt_tokens {
+                    let terminal_only =
+                        self.prefill_must_complete_terminally_from(r, r.scheduled_consumed as usize, None);
+                    let pure_min = self
+                        .prefill_catalog_for_terminal(r.prefill_kind(), terminal_only)
+                        .first()
+                        .copied();
+                    let mixed_min = (!r.deferred_prefill)
+                        .then(|| self.mixed_catalog.iter().map(|&(_, _, p)| p).min())
+                        .flatten();
+                    let min_cap = pure_min.into_iter().chain(mixed_min).min().unwrap_or(0);
+                    if remaining <= min_cap
+                        && self
+                            .estimated_checkpoint_cut(r)
+                            .is_none_or(|cut| cut >= r.prompt_tokens)
+                    {
+                        remaining
+                    } else {
+                        initial_prefill
+                    }
+                } else {
+                    initial_prefill
+                };
                 let post_prefill = (r.max_new_tokens as usize)
                     .min(self.limits.max_sequence_tokens.saturating_sub(r.prompt_tokens))
                     .saturating_sub(1);
                 if post_prefill > 0 {
-                    prefillers[prefiller_count] = (slot, initial_prefill, post_prefill);
+                    prefillers[prefiller_count] = (slot, amortize, post_prefill);
                     prefiller_count += 1;
                 }
             }
@@ -1835,12 +2677,81 @@ impl RequestScheduler {
         }
     }
 
+    /// Rate of the cheapest sequence of measured solo prefill launches that starts with
+    /// `(kind, capacity)` and reaches the end of the request's current prefill segment.
+    /// Returns `None` when the launch finishes the segment, starts a cheapest cover, uses
+    /// atomic spans, or has no measured cover.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_sequence_rate(
+        &self,
+        cover_cache: &mut PrefillCoverCache,
+        slot: usize,
+        r: &LiveRequest,
+        kind: GraphKind,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+        duration_ns: u64,
+        value: LaneValue,
+        age_price: f64,
+    ) -> Option<ValueRate> {
+        if duration_ns == 0 || !r.prefill_spans.is_empty() {
+            return None;
+        }
+        let segment = self.prefill_work_through(r, usize::MAX, cut);
+        if work >= segment {
+            return None;
+        }
+        let start = Self::prefill_cursor(r);
+        let end = start.saturating_add(segment);
+        let start_deferred = !r.prompt_logprobs
+            && !self.terminal_prefill_catalog.is_empty()
+            && r.deferred_prefill;
+        let next_deferred = if r.prompt_logprobs
+            || self.terminal_prefill_catalog.is_empty()
+            || kind == GraphKind::TerminalPrefill
+        {
+            false
+        } else if self.is_non_terminal_prefill(kind, capacity) {
+            true
+        } else {
+            r.deferred_prefill
+        };
+        let (best_ns, rest_ns, has_terminal_catalog) = cover_cache.cover_pair(
+            self,
+            slot,
+            r.prompt_logprobs,
+            start,
+            end,
+            start_deferred,
+            work,
+            next_deferred,
+            age_price,
+        )?;
+        let sequence_ns = duration_ns.saturating_add(rest_ns);
+        if sequence_ns <= best_ns {
+            return None;
+        }
+        let finishing_kind = if r.prompt_logprobs {
+            GraphKind::ScoredPrefill
+        } else if has_terminal_catalog
+            && (r.deferred_prefill || cut == Some(end) || end == r.prompt_tokens)
+        {
+            GraphKind::TerminalPrefill
+        } else {
+            GraphKind::Prefill
+        };
+        let total = self.prefill_lane_value(r, finishing_kind, segment, value);
+        Some(ValueRate::sequence(duration_ns, sequence_ns, total, age_price))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_prefill_candidate(
         &self, output: &mut Vec<Candidate>, kind: GraphKind, capacity: usize, mask: u64,
         values: &[LaneValue; REQUEST_LANES], age_price: f64,
         discovery: cost::PrefillDiscoveryAvailability,
         prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
+        cover_cache: &mut PrefillCoverCache,
     ) {
         let Some(predictor) = self.costs.prefill_entry(kind, capacity) else { return; };
         let mut winner: Option<(usize, usize, u64, ValueRate, bool)> = None;
@@ -1856,7 +2767,17 @@ impl RequestScheduler {
             ) else {
                 continue;
             };
-            let rate = ValueRate::new(slot_ns, self.prefill_lane_value(r, kind, work, values[slot]), age_price);
+            let mut rate = ValueRate::new(slot_ns, self.prefill_lane_value(r, kind, work, values[slot]), age_price);
+            // A solo prefill launch off the cheapest cover is worth no more than the sequence it
+            // starts, preventing full smaller chunks from stranding padded tails.
+            if predictor.is_some()
+                && let Some(seq_rate) = self.prefill_sequence_rate(
+                    cover_cache, slot, r, kind, capacity, work, cut, slot_ns, values[slot], age_price,
+                )
+                && seq_rate.score < rate.score
+            {
+                rate = seq_rate;
+            }
             if winner.is_none_or(|(best_slot, _, _, best_rate, _)| match rate.compare(best_rate) {
                 std::cmp::Ordering::Greater => true,
                 std::cmp::Ordering::Equal => slot < best_slot,
@@ -2426,6 +3347,7 @@ impl RequestScheduler {
                     .any(|c| self.candidate_services_age_priced_lane(c));
         }
         let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        let mut cover_cache = PrefillCoverCache::default();
         for kind in [
             GraphKind::Prefill,
             GraphKind::TerminalPrefill,
@@ -2447,7 +3369,8 @@ impl RequestScheduler {
             if kind.is_prefill() {
                 for &capacity in self.prefill_catalog(kind) {
                     self.add_prefill_candidate(
-                        output, kind, capacity, mask, values, age_price, discovery, &mut prefill_plans,
+                        output, kind, capacity, mask, values, age_price, discovery,
+                        &mut prefill_plans, &mut cover_cache,
                     );
                 }
             } else if kind == GraphKind::Vision {
@@ -2511,7 +3434,8 @@ impl RequestScheduler {
                 }
                 for &capacity in self.prefill_catalog(kind) {
                     self.add_prefill_candidate(
-                        output, kind, capacity, mask, values, age_price, discovery, &mut prefill_plans,
+                        output, kind, capacity, mask, values, age_price, discovery,
+                        &mut prefill_plans, &mut cover_cache,
                     );
                 }
             }
@@ -3048,6 +3972,7 @@ impl RequestScheduler {
         }
         let discovery = self.costs.prefill_discovery_availability();
         let mut solo = Vec::new();
+        let mut cover_cache = PrefillCoverCache::default();
         for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
             for &capacity in self.prefill_catalog(kind) {
                 self.add_prefill_candidate(
@@ -3059,6 +3984,7 @@ impl RequestScheduler {
                     age_price,
                     discovery,
                     &mut quoted_plans,
+                    &mut cover_cache,
                 );
             }
         }
@@ -3274,9 +4200,11 @@ impl RequestScheduler {
         let discovery = cost::PrefillDiscoveryAvailability::default();
         if kind.is_prefill() {
             let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+            let mut cover_cache = PrefillCoverCache::default();
             for &capacity in self.prefill_catalog(kind) {
                 self.add_prefill_candidate(
-                    &mut candidates, kind, capacity, mask, &values, age_price, discovery, &mut prefill_plans,
+                    &mut candidates, kind, capacity, mask, &values, age_price, discovery,
+                    &mut prefill_plans, &mut cover_cache,
                 );
             }
         } else {

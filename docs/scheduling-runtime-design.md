@@ -158,7 +158,10 @@ bonus valuing the `K -> K + m` decode-batch throughput surplus at intrinsic
 (`coalescing_horizon_tokens`, default `64.0`, clamping each decoder's remaining
 budget and expected speculative output to the prefiller's post-prefill budget
 and configured horizon), amortized uniformly across `initial_prefill` uncached
-tokens (1x total regardless of chunking; zero when saturated or
+tokens (1x total regardless of chunking; except when the remaining prompt suffix
+is an indivisible completing tail fitting the smallest eligible prefill capacity
+with no remaining interior cut or prefill limit, where the completing launch
+receives the full unlocked surplus; zero when saturated or
 `max_new_tokens == 1`).
 
 Only excluded decoders pay linear waiting cost `c_j*(A_j*T + T^2/2)` over `T`
@@ -199,8 +202,9 @@ on partial chunks (propagated through `Init`/`Restore`/`Vision`/`Snapshot`
 lookahead). `first_output_wait_ns` is preserved across progress on (1) an armed
 interior `RetentionRole::Anchor` split and boundary snapshot when the pre-chunk
 remainder fits in one eligible prefill graph (even if anchor equals chosen
-capacity), and (2) an age-priced non-terminal `Prefill` chunk without capture
-when the admission uncached prompt fit in one eligible prefill graph; if a
+capacity), and (2) an age-priced intermediate `Prefill` or `TerminalPrefill`
+chunk without capture when the admission uncached prompt fit in one eligible
+prefill graph; if a
 `deferred_prefill` request lands `TerminalPrefill` on an interior cut before
 `prompt_tokens`, `first_output_value` credits `(end - prefix_tokens) /
 initial_prefill` while token credit stays proportional to chunk tokens.
@@ -214,8 +218,12 @@ and adaptive GPU ragged checks cohort prefixes under three orderings (total
 value, pending-token delivery value, value per target row) priced with their
 causal allocation. `prune_padding` discards physically dominated shapes for the
 same kind, cohort, prefill row, and logical prefixes (plus `D` for speculative
-and prompt work for mixed), keeping dominated candidates only in the tail for
-timing refresh.
+and prompt work for mixed), as well as strictly wider padded GPU-allocated
+ragged speculative batches when a surviving (non-dominated, ascending-batch)
+strictly tighter witness covers the active cohort (including strict superset
+cohorts) with identical `(W, D)` and `packed_token_capacity >=
+min(lane_ceilings_sum, larger.packed_token_capacity)`, keeping dominated
+candidates only in the tail for timing refresh.
 
 Prefill planning predicts checkpoint-cut work without quoting storage (estimate
 and quote selections cache separately per planning scope, reusing entries with
@@ -238,6 +246,20 @@ checkpoints/early retirement). Under active age-priced streams, prompts fitting
 the largest terminal capacity still allow non-terminal `PREFILL` chunks leaving
 more than the tail-protection window; cut budgeting uses separate non-terminal
 and terminal durations (with sibling fallback).
+
+Measured solo prefill candidates (`batch == 1`, no atomic prefill spans) that
+do not finish the current segment (up to the next checkpoint cut, conditioned
+window limit, or prompt end) are capped by `ValueRate::sequence` whenever their
+launch plus the cheapest measured cover of the remaining segment takes longer
+than the cheapest measured cover of the full segment. Sequence valuation spreads
+the whole segment's value over the sequence duration while charging decoder-age
+waiting only for the single launch duration, so padded larger graphs win when
+splitting leaves a slower tail, while launches on a cheapest cover, finishing
+launches, unmeasured or interpolated discovery candidates, packed multi-request
+prefills, mixed graphs, and active-decoder age-price knees retain their normal
+rates. The cover dynamic program respects position- and partial-fill-dependent
+`PrefillPredictor` durations as well as `TERMINAL_PREFILL` catalogs,
+`deferred_prefill`, and the tail-protection window.
 
 ## Prerequisites and completion
 
