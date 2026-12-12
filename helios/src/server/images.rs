@@ -2263,6 +2263,10 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
@@ -2861,6 +2865,8 @@ mod tests {
             ("mtp_adaptive_verification_alpha", json!(0.25)),
             ("scheduler_terminal_value", json!(1.0)),
             ("scheduler_checkpoint_extra_work_fraction", json!(0.1)),
+            ("sleep_on_idle_seconds", json!(60)),
+            ("wake_on_request", json!(true)),
         ] {
             let mut bad = base_config.clone();
             bad[key] = val;
@@ -2872,6 +2878,9 @@ mod tests {
                 "{key}: {err}"
             );
         }
+        let mut wake_false = base_config.clone();
+        wake_false["wake_on_request"] = json!(false);
+        assert!(crate::server::Bootstrap::load(&wake_false.to_string(), &manifest).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3962,6 +3971,10 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
@@ -4491,6 +4504,10 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
@@ -5166,6 +5183,10 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
@@ -5595,6 +5616,10 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
@@ -5917,6 +5942,10 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
@@ -6088,6 +6117,10 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
@@ -6445,6 +6478,10 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         });

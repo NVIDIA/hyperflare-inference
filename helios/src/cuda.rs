@@ -1404,7 +1404,6 @@ pub(crate) struct DeviceBuffer {
     driver: Arc<Driver>,
     context: usize,
     ptr: u64,
-    #[cfg_attr(not(test), allow(dead_code))]
     bytes: usize,
 }
 
@@ -1414,8 +1413,77 @@ impl DeviceBuffer {
     }
 
     #[cfg(test)]
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        if self.ptr == 0 { 0 } else { self.bytes }
+    }
+
+    fn with_context<T>(&self, f: impl FnOnce(&Driver) -> Result<T>) -> Result<T> {
+        let mut previous: Handle = std::ptr::null_mut();
+        let had_previous = unsafe { (self.driver.get_context)(&mut previous) == 0 };
+        let set_result = self
+            .driver
+            .check("cuCtxSetCurrent", unsafe {
+                (self.driver.set_context)(self.context as Handle)
+            });
+        let outcome = set_result.and_then(|()| f(&self.driver));
+        if had_previous && previous != self.context as Handle {
+            let _ = unsafe { (self.driver.set_context)(previous) };
+        }
+        outcome
+    }
+
+    /// Free the underlying CUDA device allocation while retaining its size and context for
+    /// a later [`Self::reallocate`] call. Returns the freed byte count (0 if already released).
+    pub(crate) fn release(&mut self) -> Result<u64> {
+        if self.ptr == 0 {
+            return Ok(0);
+        }
+        let ptr = self.ptr;
+        self.with_context(|driver| {
+            driver.check("cuMemFree_v2", unsafe { (driver.mem_free)(ptr) })
+        })?;
+        self.ptr = 0;
+        Ok(self.bytes as u64)
+    }
+
+    /// Re-allocate a previously released device buffer on its original CUDA context.
+    /// Returns the newly allocated byte count (0 if already allocated).
+    pub(crate) fn reallocate(&mut self) -> Result<u64> {
+        if self.ptr != 0 || self.bytes == 0 {
+            return Ok(0);
+        }
+        let size = self.bytes;
+        let ptr = self.with_context(|driver| {
+            let mut ptr = 0u64;
+            driver.check("cuMemAlloc_v2", unsafe {
+                (driver.mem_alloc)(&mut ptr, size)
+            })?;
+            Ok(ptr)
+        })?;
+        self.ptr = ptr;
+        Ok(size as u64)
+    }
+
+    /// Synchronously copy `src` into this device buffer on its owning CUDA context.
+    pub(crate) fn upload_from_host(&self, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        if self.ptr == 0 || src.len() > self.bytes {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "device buffer is unallocated or smaller than upload payload",
+            ));
+        }
+        let dst = self.ptr;
+        self.with_context(|driver| {
+            driver.check("cuMemcpyHtoDAsync_v2", unsafe {
+                (driver.upload)(dst, src.as_ptr().cast(), src.len(), std::ptr::null_mut())
+            })?;
+            driver.check("cuStreamSynchronize", unsafe {
+                (driver.stream_synchronize)(std::ptr::null_mut())
+            })
+        })
     }
 }
 
@@ -1424,22 +1492,7 @@ impl Drop for DeviceBuffer {
         if self.ptr == 0 {
             return;
         }
-        let result = unsafe {
-            let mut previous: Handle = std::ptr::null_mut();
-            let had_previous = (self.driver.get_context)(&mut previous) == 0;
-            let outcome = self
-                .driver
-                .check("cuCtxSetCurrent", (self.driver.set_context)(self.context as Handle))
-                .and_then(|()| {
-                    self.driver
-                        .check("cuMemFree_v2", (self.driver.mem_free)(self.ptr))
-                });
-            if had_previous && previous != self.context as Handle {
-                let _ = (self.driver.set_context)(previous);
-            }
-            outcome
-        };
-        if let Err(error) = result {
+        if let Err(error) = self.release() {
             eprintln!(
                 "warning: cannot free device buffer at {:#x}: {error}",
                 self.ptr
@@ -2059,6 +2112,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "runtime-core")]
     #[test]
     #[ignore = "requires CUDA device 0"]
     fn write_then_wait_value_round_trips_on_gpu() {

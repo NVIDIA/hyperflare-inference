@@ -184,13 +184,28 @@ rather than zero), falling back to `/proc/meminfo` (`MemTotal` / `MemAvailable`)
 integrated GPUs lacking NVML memory queries, and report cgroup-clamped host RAM
 (`host_memory_total`, `host_memory_free`) in `STATUS`.
 Grant members expose listed GPU UUIDs via `CUDA_VISIBLE_DEVICES` as contiguous local
-ordinals, allowing disjoint groups per host while rejecting held GPUs; empty `gpus` claims
-the entire node exclusively. Single-host TP grants set `single_host: true` (one PCIe
-process, no rendezvous); multi-host grants run one rank per node over RoCEnante. An agent
-sampler reads GPUs every 1 second and scrapes local rank zero's `/metrics?format=json` (via
-loopback for wildcard binds); `orbit dashboard` polls `METRICS` every 500 ms and displays
-estimated weight bandwidth (verification steps/s times declared decode weight bytes), not a
-hardware counter.
+ordinals, rejecting GPUs held by awake running groups or multi-host groups while permitting
+single-host sleeping standby groups on overlapping GPUs; empty `gpus` claims the entire node
+exclusively while awake. Before launching onto GPUs with a single-host sleeping standby or
+forwarding `WAKE`, the agent refreshes overlapping sleeping groups' `/metrics?format=json`
+state (failing closed to awake on scrape failure), rejects waking a group whose GPUs overlap
+another awake or waking running group, and reserves exclusivity while `/v1/wake_up` is in
+flight. Orbit rejects concurrent `WAKE` or `SLEEP` frames targeting a group whose `/v1/wake_up`
+is already in flight. Orbit's `WAKE` conflict guard covers Orbit-mediated wakes only; `--wake-on-request`
+wakes directly inside Helios without consulting Orbit, so operators sharing a GPU across Orbit
+standbys should coordinate wakes externally (for example, through a router calling `/v1/sleep`
+and `/v1/wake_up` or `flare orbit wake`). Single-host TP grants set `single_host: true` (one
+PCIe process, no rendezvous); multi-host grants run one rank per node over RoCEnante. An agent
+resolves rank zero's local HTTP base and metrics URLs from `--host`/`--port` falling back to
+`[server]` in `config.toml` (via loopback for wildcard binds, failing launch if an explicit
+`--config` or malformed `config.toml` cannot be loaded), reads GPUs every 1 second, scrapes
+`/metrics?format=json` (recording live `sleep` state alongside `SLEEP`/`WAKE` frames), and
+reports non-shareable GPU holders (`gpu.group`: awake running groups and multi-host groups,
+including sleeping multi-host groups), sleeping groups (`gpu.sleeping_groups`), and per-group
+`sleeping` / `sleep_level` in `STATUS` and `METRICS` (with `orbit status`, `orbit ls`, and
+`orbit dashboard` applying rank zero's sleep state across every rank of a multi-host group).
+`orbit dashboard` polls `METRICS` every 500 ms and displays estimated weight bandwidth
+(verification steps/s times declared decode weight bytes), not a hardware counter.
 
 ## Core caching
 

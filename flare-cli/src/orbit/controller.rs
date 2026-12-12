@@ -118,6 +118,10 @@ pub struct GroupStatus {
     #[serde(default)]
     pub gpus: Vec<String>,
     pub running: bool,
+    #[serde(default)]
+    pub sleeping: bool,
+    #[serde(default)]
+    pub sleep_level: Option<u8>,
     pub exit: Option<i32>,
     pub uptime_seconds: u64,
 }
@@ -133,8 +137,11 @@ pub struct GpuStatus {
     /// True for integrated unified-DRAM GPUs (such as GB10/Orin); absent on older agents.
     #[serde(default)]
     pub integrated: Option<bool>,
-    /// The running group holding the GPU.
+    /// The running awake group holding the GPU.
     pub group: Option<String>,
+    /// Running sleeping standby groups assigned to this GPU.
+    #[serde(default)]
+    pub sleeping_groups: Vec<String>,
 }
 
 impl GpuStatus {
@@ -607,6 +614,7 @@ impl Controller {
     pub fn status(&self, cluster: Option<&str>) -> Result<(), Failure> {
         let (name, nodes) = self.cluster(cluster)?;
         let results = parallel(&nodes, |_, node| self.query_status(node, None));
+        let rank_zero_sleep = rank_zero_sleep(&results);
         let width = nodes.iter().map(|n| n.name.len()).max().unwrap_or(0).max(4);
         println!("cluster {name}");
         println!(
@@ -618,7 +626,20 @@ impl Controller {
                 Ok(status) => {
                     let running: Vec<String> = status
                         .running()
-                        .map(|g| format!("{} rank {}", g.name, g.rank))
+                        .map(|g| {
+                            let (sleeping, sleep_level) =
+                                effective_sleep_state(g, &rank_zero_sleep);
+                            if sleeping {
+                                match sleep_level {
+                                    Some(level) => {
+                                        format!("{} rank {} (sleeping L{level})", g.name, g.rank)
+                                    }
+                                    None => format!("{} rank {} (sleeping)", g.name, g.rank),
+                                }
+                            } else {
+                                format!("{} rank {}", g.name, g.rank)
+                            }
+                        })
                         .collect();
                     println!(
                         "{:<width$}  {:<12}  {:>8.1}  {:>8}  {}",
@@ -633,17 +654,31 @@ impl Controller {
                         }
                     );
                     for gpu in &status.gpus {
+                        let mut suffix = String::new();
+                        let mut sleeping_groups = gpu.sleeping_groups.clone();
+                        if let Some(holder) = gpu.group.as_deref() {
+                            if rank_zero_sleep.contains_key(holder) {
+                                if !sleeping_groups.iter().any(|id| id == holder) {
+                                    sleeping_groups.push(holder.to_owned());
+                                }
+                            } else {
+                                suffix.push_str(&format!(", held by {holder}"));
+                            }
+                        }
+                        if !sleeping_groups.is_empty() {
+                            suffix.push_str(&format!(
+                                ", sleeping: {}",
+                                sleeping_groups.join(",")
+                            ));
+                        }
                         println!(
-                            "{:<width$}  gpu {} {} ({}) {:.1}/{:.1} GiB free{}",
+                            "{:<width$}  gpu {} {} ({}) {:.1}/{:.1} GiB free{suffix}",
                             "",
                             gpu.index,
                             gpu.name,
                             gpu.revision,
                             gpu.memory_free as f64 / GIB,
                             gpu.memory_total as f64 / GIB,
-                            gpu.group
-                                .as_deref()
-                                .map_or(String::new(), |g| format!(", held by {g}"))
                         );
                     }
                     if let Some(error) = &status.gpus_error {
@@ -674,6 +709,7 @@ impl Controller {
     pub fn ls(&self, cluster: Option<&str>) -> Result<(), Failure> {
         let (name, nodes) = self.cluster(cluster)?;
         let results = parallel(&nodes, |_, node| self.query_status(node, None));
+        let rank_zero_sleep = rank_zero_sleep(&results);
         println!("cluster {name}");
         for spec in &self.orbit.group {
             if !spec.nodes.is_empty() && !nodes.iter().any(|node| spec.nodes.contains(&node.name)) {
@@ -701,6 +737,7 @@ impl Controller {
                                     .map_or_else(|| uuid.clone(), |gpu| gpu.index.to_string())
                             })
                             .collect();
+                        let (sleeping, sleep_level) = effective_sleep_state(g, &rank_zero_sleep);
                         println!(
                             "{:<16}  {:<36}  {:<10}  {:>4}  {:<24}  {}",
                             g.name,
@@ -712,7 +749,14 @@ impl Controller {
                             } else {
                                 gpus.join(",")
                             },
-                            if g.running {
+                            if g.running && sleeping {
+                                match sleep_level {
+                                    Some(level) => {
+                                        format!("sleeping (L{level}) {}", uptime(g.uptime_seconds))
+                                    }
+                                    None => format!("sleeping {}", uptime(g.uptime_seconds)),
+                                }
+                            } else if g.running {
                                 format!("running {}", uptime(g.uptime_seconds))
                             } else {
                                 format!(
@@ -4159,6 +4203,33 @@ fn saved_group_state(spec: &GroupSpec, statuses: &[Result<NodeStatus, Failure>])
     }
 }
 
+/// Map running group IDs whose rank zero reports sleeping to rank zero's sleep level.
+/// Only rank zero serves `/metrics?format=json` and `/v1/sleep`, so peer ranks inherit its state.
+fn rank_zero_sleep(statuses: &[Result<NodeStatus, Failure>]) -> BTreeMap<String, Option<u8>> {
+    statuses
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .flat_map(|s| s.groups.iter())
+        .filter(|g| g.rank == 0 && g.running && g.sleeping)
+        .map(|g| (g.id.clone(), g.sleep_level))
+        .collect()
+}
+
+fn effective_sleep_state(
+    group: &GroupStatus,
+    rank_zero_sleep: &BTreeMap<String, Option<u8>>,
+) -> (bool, Option<u8>) {
+    if !group.running {
+        (false, None)
+    } else if group.sleeping {
+        (true, group.sleep_level)
+    } else if let Some(&level) = rank_zero_sleep.get(&group.id) {
+        (true, level)
+    } else {
+        (false, None)
+    }
+}
+
 fn is_disqualified_error(error: &Failure) -> bool {
     error.to_string().contains("disqualified")
 }
@@ -6299,6 +6370,7 @@ mod tests {
                     memory_free: free_gib * GIB_U64,
                     integrated: Some(false),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 gpus_error: None,
                 cores: vec![],
@@ -6468,6 +6540,7 @@ mod tests {
                         memory_free: free_gib * GIB_U64,
                         integrated,
                         group: None,
+                        sleeping_groups: Vec::new(),
                     }],
                     gpus_error: None,
                     cores: vec![],
@@ -6610,6 +6683,7 @@ mod tests {
                     memory_free: 31 * GIB_U64 + 512 * MIB_U64,
                     integrated: Some(false),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 gpus_error: None,
                 cores: vec![CoreStatus {
@@ -6637,6 +6711,7 @@ mod tests {
                     memory_free: 31 * GIB_U64,
                     integrated: Some(false),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 gpus_error: None,
                 cores: vec![],
@@ -6767,6 +6842,7 @@ mod tests {
                     memory_free: 15 * GIB_U64,
                     integrated: Some(false),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 cores: vec![CoreStatus {
                     name: "pooled-export-123".into(),
@@ -6788,6 +6864,7 @@ mod tests {
                     memory_free: 30 * GIB_U64,
                     integrated: Some(false),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 cores: vec![],
                 host_memory_total: Some(256 * GIB_U64),
@@ -6850,6 +6927,7 @@ mod tests {
                     memory_free: 112 * GIB_U64,
                     integrated: Some(true),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 host_memory_total: Some(128 * GIB_U64),
                 host_memory_free: Some(112 * GIB_U64),
@@ -6865,6 +6943,7 @@ mod tests {
                     memory_free: 31 * GIB_U64,
                     integrated: Some(false),
                     group: None,
+                    sleeping_groups: Vec::new(),
                 }],
                 host_memory_total: Some(512 * GIB_U64),
                 host_memory_free: Some(450 * GIB_U64),
@@ -7106,6 +7185,7 @@ mod tests {
                 memory_free: 31 << 30,
                 integrated: Some(false),
                 group: None,
+                sleeping_groups: Vec::new(),
             }],
             gpus_error: None,
             cores: vec![],
@@ -7728,6 +7808,7 @@ mod tests {
                 memory_free: 105 * GIB_U64,
                 integrated: Some(true),
                 group: None,
+                sleeping_groups: Vec::new(),
             }],
             gpus_error: None,
             cores: vec![],
@@ -8038,6 +8119,7 @@ mod tests {
                 memory_free: 94 * GIB_U64,
                 integrated: Some(false),
                 group: None,
+                sleeping_groups: Vec::new(),
             }],
             gpus_error: None,
             cores: vec![],
@@ -9831,5 +9913,65 @@ mod tests {
             unique_companions.len(),
             "grouped canonical lookup must open each unique companion once, not once per tensor location"
         );
+    }
+
+    #[test]
+    fn rank_zero_sleep_projects_to_running_peer_ranks_only() {
+        let make_group = |id: &str, rank: usize, running: bool, sleeping: bool, level: Option<u8>| {
+            GroupStatus {
+                id: id.into(),
+                name: id.into(),
+                rank,
+                gpus: vec!["GPU-0".into()],
+                running,
+                sleeping,
+                sleep_level: level,
+                exit: (!running).then_some(0),
+                uptime_seconds: 10,
+            }
+        };
+        let make_node = |groups: Vec<GroupStatus>| NodeStatus {
+            fingerprint: "fp".into(),
+            free_bytes: 0,
+            controllers_revision: 1,
+            group: None,
+            groups,
+            gpus: Vec::new(),
+            gpus_error: None,
+            cores: Vec::new(),
+            address_toward: None,
+            host_memory_total: None,
+            host_memory_free: None,
+        };
+        let r0_sleeping = make_group("grp-mh", 0, true, true, Some(2));
+        let r1_running = make_group("grp-mh", 1, true, false, None);
+        let r1_exited = make_group("grp-mh", 1, false, false, None);
+        let r0_exited = make_group("grp-exited", 0, false, true, Some(1));
+        let r1_for_exited = make_group("grp-exited", 1, true, false, None);
+        let awake_solo = make_group("grp-awake", 0, true, false, None);
+
+        let statuses = vec![
+            Ok(make_node(vec![
+                r0_sleeping.clone(),
+                r0_exited,
+                awake_solo.clone(),
+            ])),
+            Ok(make_node(vec![
+                r1_running.clone(),
+                r1_exited.clone(),
+                r1_for_exited.clone(),
+            ])),
+            Err(Failure::from("unreachable")),
+        ];
+        let map = rank_zero_sleep(&statuses);
+        assert_eq!(map.get("grp-mh"), Some(&Some(2)));
+        assert!(!map.contains_key("grp-exited"));
+        assert!(!map.contains_key("grp-awake"));
+
+        assert_eq!(effective_sleep_state(&r0_sleeping, &map), (true, Some(2)));
+        assert_eq!(effective_sleep_state(&r1_running, &map), (true, Some(2)));
+        assert_eq!(effective_sleep_state(&r1_exited, &map), (false, None));
+        assert_eq!(effective_sleep_state(&r1_for_exited, &map), (false, None));
+        assert_eq!(effective_sleep_state(&awake_solo, &map), (false, None));
     }
 }

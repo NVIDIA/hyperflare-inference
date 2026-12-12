@@ -293,22 +293,36 @@ fn option_value(args: &[String], name: &str) -> Option<String> {
     })
 }
 
-/// The base HTTP URL of rank zero for its last `--host` and `--port` options;
-/// a wildcard bind is reached through the loopback address.
-pub fn base_url(rank_zero: &[String]) -> String {
-    let host = match option_value(rank_zero, "--host").as_deref() {
+/// The base HTTP URL of rank zero for its last `--host` and `--port` options, falling back to
+/// `config`'s `[server]` host/port and then `127.0.0.1:8000`; a wildcard bind is reached through
+/// the loopback address.
+pub fn base_url_with_config(rank_zero: &[String], config: &crate::config::Configuration) -> String {
+    let raw_host = option_value(rank_zero, "--host")
+        .or_else(|| config.server.host.map(|h| h.to_string()));
+    let host = match raw_host.as_deref() {
         None | Some("0.0.0.0") | Some("::") => "127.0.0.1".to_owned(),
         Some(host) if host.contains(':') => format!("[{host}]"),
         Some(host) => host.to_owned(),
     };
-    let port = option_value(rank_zero, "--port").unwrap_or_else(|| "8000".into());
+    let port = option_value(rank_zero, "--port")
+        .or_else(|| config.server.port.map(|p| p.get().to_string()))
+        .unwrap_or_else(|| "8000".into());
     format!("http://{host}:{port}")
 }
 
-/// The URL of rank zero's metrics endpoint for its last `--host` and `--port` options;
-/// a wildcard bind is reached through the loopback address.
-pub fn metrics_url(rank_zero: &[String]) -> String {
-    format!("{}/metrics?format=json", base_url(rank_zero))
+fn resolve_rank_zero_base_url(rank_zero: &[String]) -> Result<String, Failure> {
+    let home = super::home();
+    let explicit = config_file(rank_zero);
+    let config_path = explicit
+        .as_deref()
+        .map(|path| crate::config::expand(&home, path))
+        .unwrap_or_else(|| home.join(".config/flare/config.toml"));
+    let config = crate::config::Configuration::load(&config_path, explicit.is_some())?;
+    Ok(base_url_with_config(rank_zero, &config))
+}
+
+fn gpus_overlap(left: &[String], right: &[String]) -> bool {
+    left.is_empty() || right.is_empty() || left.iter().any(|held| right.contains(held))
 }
 
 fn api_key_file(rank_zero: &[String]) -> Option<PathBuf> {
@@ -405,11 +419,24 @@ impl Drop for SlotGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupSleepState {
+    Awake,
+    Sleeping(u8),
+    /// In-flight `/v1/wake_up`: reserves GPU exclusivity and serializes concurrent wake and
+    /// sleep frames until the owning call finishes or rolls back. `observed_awake` records
+    /// whether `/metrics` already reported the group awake (or failed closed) while the wake
+    /// was in flight.
+    Waking { observed_awake: bool },
+}
+
 /// A rank process this agent started and supervises.
 pub struct Group {
     pub id: String,
     pub name: String,
     pub rank: usize,
+    /// True when every rank of this group runs on this node (single-host standby overlap eligible).
+    single_host: bool,
     pub core: String,
     /// UUIDs of the GPUs the rank holds while it runs.
     pub gpus: Vec<String>,
@@ -430,6 +457,8 @@ pub struct Group {
     log: Mutex<Log>,
     /// The latest metrics document scraped from the rank, with the Unix millisecond it was read.
     metrics: Mutex<Option<(u64, Value)>>,
+    /// Observed VMM sleep state for this group.
+    sleep_state: Mutex<GroupSleepState>,
 }
 
 impl Group {
@@ -454,10 +483,87 @@ impl Group {
         log.pins = None;
         log.core_lease = None;
         log.staging_lease = None;
+        *self.sleep_state.lock().unwrap() = GroupSleepState::Awake;
     }
 
     pub fn running(&self) -> bool {
         self.log.lock().unwrap().exit.is_none()
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        self.running()
+            && matches!(
+                *self.sleep_state.lock().unwrap(),
+                GroupSleepState::Sleeping(_)
+            )
+    }
+
+    /// True when this group may share its assigned GPUs with another launch while sleeping.
+    /// Scoped to single-host groups because multi-host peer agents have no local HTTP metrics
+    /// surface to observe rank-zero sleep transitions symmetrically.
+    fn can_share_standby_gpus(&self) -> bool {
+        self.single_host && self.is_sleeping()
+    }
+
+    pub fn sleep_level(&self) -> Option<u8> {
+        if self.running() {
+            match *self.sleep_state.lock().unwrap() {
+                GroupSleepState::Sleeping(level) => Some(level),
+                GroupSleepState::Awake | GroupSleepState::Waking { .. } => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    fn is_waking(&self) -> bool {
+        matches!(
+            *self.sleep_state.lock().unwrap(),
+            GroupSleepState::Waking { .. }
+        )
+    }
+
+    fn record_sleep(&self, level: u8) {
+        let mut state = self.sleep_state.lock().unwrap();
+        if !matches!(*state, GroupSleepState::Waking { .. }) {
+            *state = GroupSleepState::Sleeping(level);
+        }
+    }
+
+    fn begin_wake(&self) -> Result<Option<u8>, Failure> {
+        let mut state = self.sleep_state.lock().unwrap();
+        match *state {
+            GroupSleepState::Sleeping(level) => {
+                *state = GroupSleepState::Waking {
+                    observed_awake: false,
+                };
+                Ok(Some(level))
+            }
+            GroupSleepState::Awake => {
+                *state = GroupSleepState::Waking {
+                    observed_awake: true,
+                };
+                Ok(None)
+            }
+            GroupSleepState::Waking { .. } => Err(format!(
+                "group {} ({}) is already waking",
+                self.id, self.name
+            )
+            .into()),
+        }
+    }
+
+    fn finish_wake(&self, succeeded: bool, previous_level: Option<u8>) {
+        let mut state = self.sleep_state.lock().unwrap();
+        if succeeded {
+            *state = GroupSleepState::Awake;
+        } else if let GroupSleepState::Waking { observed_awake } = *state {
+            *state = if observed_awake {
+                GroupSleepState::Awake
+            } else {
+                previous_level.map_or(GroupSleepState::Awake, GroupSleepState::Sleeping)
+            };
+        }
     }
 
     pub fn exit(&self) -> Option<i32> {
@@ -489,8 +595,53 @@ impl Group {
             .ok()
             .and_then(|mut response| response.body_mut().read_to_string().ok())
             .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-        if let Some(document) = document {
-            *self.metrics.lock().unwrap() = Some((now_millis(), document));
+        match document {
+            Some(document) => {
+                let mut state = self.sleep_state.lock().unwrap();
+                match document
+                    .get("sleep")
+                    .and_then(|sleep| sleep.get("is_sleeping").and_then(Value::as_bool))
+                {
+                    Some(true) => {
+                        if !matches!(*state, GroupSleepState::Waking { .. }) {
+                            let level = document
+                                .get("sleep")
+                                .and_then(|sleep| sleep.get("level"))
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u8::try_from(v).ok())
+                                .unwrap_or(1);
+                            *state = GroupSleepState::Sleeping(level);
+                        }
+                    }
+                    Some(false) => match &mut *state {
+                        GroupSleepState::Waking { observed_awake } => {
+                            *observed_awake = true;
+                        }
+                        _ => *state = GroupSleepState::Awake,
+                    },
+                    None => match &mut *state {
+                        GroupSleepState::Sleeping(_) => *state = GroupSleepState::Awake,
+                        GroupSleepState::Waking { observed_awake } => {
+                            *observed_awake = true;
+                        }
+                        GroupSleepState::Awake => {}
+                    },
+                }
+                drop(state);
+                *self.metrics.lock().unwrap() = Some((now_millis(), document));
+            }
+            None => {
+                // Fail closed for GPU exclusivity if a sleeping standby's metrics endpoint is
+                // unreachable or malformed.
+                let mut state = self.sleep_state.lock().unwrap();
+                match &mut *state {
+                    GroupSleepState::Sleeping(_) => *state = GroupSleepState::Awake,
+                    GroupSleepState::Waking { observed_awake } => {
+                        *observed_awake = true;
+                    }
+                    GroupSleepState::Awake => {}
+                }
+            }
         }
     }
 
@@ -1714,10 +1865,20 @@ impl Agent {
                 .map(|gpu| {
                     let holder = groups
                         .iter()
-                        .find(|g| g.running() && g.gpus.contains(&gpu.uuid))
+                        .find(|g| {
+                            g.running()
+                                && !g.can_share_standby_gpus()
+                                && g.gpus.contains(&gpu.uuid)
+                        })
                         .map(|g| g.id.clone());
+                    let sleeping_groups: Vec<String> = groups
+                        .iter()
+                        .filter(|g| g.running() && g.is_sleeping() && g.gpus.contains(&gpu.uuid))
+                        .map(|g| g.id.clone())
+                        .collect();
                     let mut value = serde_json::to_value(gpu).unwrap_or(Value::Null);
                     value["group"] = holder.into();
+                    value["sleeping_groups"] = sleeping_groups.into();
                     value
                 })
                 .collect::<Vec<_>>(),
@@ -1736,6 +1897,8 @@ impl Agent {
                         "rank": g.rank,
                         "gpus": g.gpus,
                         "running": g.running(),
+                        "sleeping": g.is_sleeping(),
+                        "sleep_level": g.sleep_level(),
                         "exit": g.exit(),
                         "uptime_seconds": g.started.elapsed().as_secs(),
                         "metrics_at": metrics_at,
@@ -4327,12 +4490,34 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
                 .join(","),
         );
     }
+    let rank_zero_base = if rank == 0 {
+        Some(resolve_rank_zero_base_url(&grant.rank_zero)?)
+    } else {
+        None
+    };
+    // Refresh overlapping single-host sleeping standbys synchronously before admitting a new
+    // launch so a direct `/v1/wake_up` or `--wake-on-request` wake never lags behind the 1 s poll.
+    let standbys_to_refresh: Vec<Arc<Group>> = {
+        let groups = agent.groups.lock().unwrap();
+        groups
+            .iter()
+            .filter(|g| {
+                g.can_share_standby_gpus()
+                    && g.metrics_url.is_some()
+                    && gpus_overlap(&g.gpus, &gpus)
+            })
+            .cloned()
+            .collect()
+    };
+    for standby in standbys_to_refresh {
+        standby.scrape();
+    }
     let mut groups = agent.groups.lock().unwrap();
-    for current in groups.iter().filter(|g| g.running()) {
-        let conflict = gpus.is_empty()
-            || current.gpus.is_empty()
-            || current.gpus.iter().any(|held| gpus.contains(held));
-        if conflict {
+    for current in groups
+        .iter()
+        .filter(|g| g.running() && !g.can_share_standby_gpus())
+    {
+        if gpus_overlap(&current.gpus, &gpus) {
             return Err(format!(
                 "group {} ({}) runs on this node as rank {} and holds {}",
                 current.id,
@@ -4378,13 +4563,16 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
         id: grant.group.clone(),
         name: grant.name.clone(),
         rank,
+        single_host: grant.members.len() == 1,
         core: core_display,
         gpus,
         pid: child.id() as i32,
         reap: Mutex::new(()),
         exited: AtomicBool::new(false),
-        metrics_url: (rank == 0).then(|| metrics_url(&grant.rank_zero)),
-        api_url: (rank == 0).then(|| base_url(&grant.rank_zero)),
+        metrics_url: rank_zero_base
+            .as_ref()
+            .map(|base| format!("{base}/metrics?format=json")),
+        api_url: rank_zero_base,
         api_key_file: (rank == 0)
             .then(|| api_key_file(&grant.rank_zero))
             .flatten(),
@@ -4393,6 +4581,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             .flatten(),
         started: Instant::now(),
         metrics: Mutex::new(None),
+        sleep_state: Mutex::new(GroupSleepState::Awake),
         log: Mutex::new(Log {
             lines: VecDeque::new(),
             bytes: 0,
@@ -4615,9 +4804,12 @@ fn sleep_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
             format!("invalid timeout_seconds {timeout_seconds}: expected 1..=3600").into(),
         );
     }
+    if group.is_waking() {
+        return Err(format!("group {} ({}) is currently waking", group.id, group.name).into());
+    }
     // Allow drain timeout plus time to back up weights to host RAM and unmap VMM allocations.
     let http_timeout = Duration::from_secs(timeout_seconds.saturating_add(300));
-    post_rank_zero_admin(
+    let bytes = post_rank_zero_admin(
         &group,
         "/v1/sleep",
         &json!({
@@ -4625,13 +4817,80 @@ fn sleep_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
             "timeout_seconds": timeout_seconds,
         }),
         http_timeout,
-    )
+    )?;
+    let recorded_level = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("level").and_then(Value::as_u64))
+        .and_then(|v| u8::try_from(v).ok())
+        .unwrap_or(level as u8);
+    group.record_sleep(recorded_level);
+    Ok(bytes)
 }
 
 fn wake_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
     let group = named_group(agent, request)?;
+    if !group.running() {
+        return Err(format!("group {} rank {} is not running", group.id, group.rank).into());
+    }
+    // Refresh overlapping sleeping groups synchronously before checking awake GPU holders so
+    // an external wake never goes undetected behind the 1 s background metrics poll.
+    let other_standbys: Vec<Arc<Group>> = {
+        let groups = agent.groups.lock().unwrap();
+        groups
+            .iter()
+            .filter(|other| {
+                !Arc::ptr_eq(other, &group)
+                    && other.running()
+                    && other.is_sleeping()
+                    && other.metrics_url.is_some()
+                    && gpus_overlap(&other.gpus, &group.gpus)
+            })
+            .cloned()
+            .collect()
+    };
+    for standby in other_standbys {
+        standby.scrape();
+    }
+    let previous_level = {
+        let groups = agent.groups.lock().unwrap();
+        if !group.running() {
+            return Err(format!("group {} rank {} is not running", group.id, group.rank).into());
+        }
+        for current in groups
+            .iter()
+            .filter(|other| !Arc::ptr_eq(other, &group) && other.running() && !other.is_sleeping())
+        {
+            if gpus_overlap(&current.gpus, &group.gpus) {
+                return Err(format!(
+                    "cannot wake group {} ({}): group {} ({}) runs on this node as rank {} and holds {}",
+                    group.id,
+                    group.name,
+                    current.id,
+                    current.name,
+                    current.rank,
+                    if current.gpus.is_empty() {
+                        "every GPU".to_owned()
+                    } else {
+                        current.gpus.join(",")
+                    }
+                )
+                .into());
+            }
+        }
+        // Reserve GPU exclusivity atomically across the in-flight `/v1/wake_up` call.
+        group.begin_wake()?
+    };
     // Level-2 wake reloads weights from local core files before returning.
-    post_rank_zero_admin(&group, "/v1/wake_up", &json!({}), Duration::from_secs(600))
+    match post_rank_zero_admin(&group, "/v1/wake_up", &json!({}), Duration::from_secs(600)) {
+        Ok(bytes) => {
+            group.finish_wake(true, previous_level);
+            Ok(bytes)
+        }
+        Err(err) => {
+            group.finish_wake(false, previous_level);
+            Err(err)
+        }
+    }
 }
 
 fn stop(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
@@ -4680,6 +4939,8 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
             "gpus": g.gpus,
             "pid": g.pid,
             "running": g.running(),
+            "sleeping": g.is_sleeping(),
+            "sleep_level": g.sleep_level(),
             "exit": g.exit(),
             "uptime_seconds": g.started.elapsed().as_secs(),
         })
@@ -4690,8 +4951,17 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
                 .map(|gpu| {
                     let holder = groups
                         .iter()
-                        .find(|g| g.running() && g.gpus.contains(&gpu.uuid))
+                        .find(|g| {
+                            g.running()
+                                && !g.can_share_standby_gpus()
+                                && g.gpus.contains(&gpu.uuid)
+                        })
                         .map(|g| g.id.clone());
+                    let sleeping_groups: Vec<String> = groups
+                        .iter()
+                        .filter(|g| g.running() && g.is_sleeping() && g.gpus.contains(&gpu.uuid))
+                        .map(|g| g.id.clone())
+                        .collect();
                     json!({
                         "index": gpu.index,
                         "uuid": gpu.uuid,
@@ -4701,6 +4971,7 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
                         "memory_free": gpu.memory_free,
                         "integrated": gpu.integrated,
                         "group": holder,
+                        "sleeping_groups": sleeping_groups,
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -6001,6 +6272,7 @@ pub mod tests {
             id: id.into(),
             name: "history-test".into(),
             rank: 0,
+            single_host: true,
             core: "model.safetensors".into(),
             gpus: Vec::new(),
             pid: 0,
@@ -6021,6 +6293,7 @@ pub mod tests {
                 staging_lease: None,
             }),
             metrics: Mutex::new(None),
+            sleep_state: Mutex::new(GroupSleepState::Awake),
         })
     }
 
@@ -6168,6 +6441,35 @@ pub mod tests {
         assert!(state["group"].is_null());
         harness.agent.groups.lock().unwrap().push(expired);
         assert!(harness.agent.find_group(Some("expired")).is_err());
+    }
+
+    fn metrics_url(rank_zero: &[String]) -> String {
+        format!(
+            "{}/metrics?format=json",
+            base_url_with_config(rank_zero, &crate::config::Configuration::default())
+        )
+    }
+
+    #[test]
+    fn base_url_with_config_honors_server_host_port_and_cli_overrides() {
+        let cfg = crate::config::Configuration::parse("[server]\nhost = '10.0.0.5'\nport = 9123\n")
+            .unwrap();
+        assert_eq!(base_url_with_config(&[], &cfg), "http://10.0.0.5:9123");
+        assert_eq!(
+            base_url_with_config(&["--port".into(), "7777".into()], &cfg),
+            "http://10.0.0.5:7777"
+        );
+        assert_eq!(
+            base_url_with_config(&["--host".into(), "0.0.0.0".into()], &cfg),
+            "http://127.0.0.1:9123"
+        );
+        let wildcard_cfg =
+            crate::config::Configuration::parse("[server]\nhost = '0.0.0.0'\nport = 8081\n")
+                .unwrap();
+        assert_eq!(
+            base_url_with_config(&[], &wildcard_cfg),
+            "http://127.0.0.1:8081"
+        );
     }
 
     #[test]
@@ -7889,6 +8191,7 @@ exit 0
             id: "grp-sleep".into(),
             name: "sleep-test".into(),
             rank: 0,
+            single_host: true,
             core: "model.safetensors".into(),
             gpus: Vec::new(),
             pid: 0,
@@ -7909,6 +8212,7 @@ exit 0
                 staging_lease: None,
             }),
             metrics: Mutex::new(None),
+            sleep_state: Mutex::new(GroupSleepState::Awake),
         });
         harness.agent.groups.lock().unwrap().push(group);
 
@@ -7924,6 +8228,11 @@ exit 0
         .unwrap();
         assert_eq!(slept["is_sleeping"], true);
         assert_eq!(slept["level"], 2);
+        {
+            let groups = harness.agent.groups();
+            assert!(groups[0].is_sleeping());
+            assert_eq!(groups[0].sleep_level(), Some(2));
+        }
 
         let woken: Value = serde_json::from_slice(
             &session
@@ -7932,6 +8241,11 @@ exit 0
         )
         .unwrap();
         assert_eq!(woken["is_sleeping"], false);
+        {
+            let groups = harness.agent.groups();
+            assert!(!groups[0].is_sleeping());
+            assert_eq!(groups[0].sleep_level(), None);
+        }
         assert_eq!(woken["restored_bytes"], 1073741824);
 
         let err = session
@@ -7950,6 +8264,756 @@ exit 0
         assert_eq!(body0["timeout_seconds"], 45);
         assert!(seen[1].0.starts_with("POST /v1/wake_up "), "{:?}", seen[1]);
         assert_eq!(seen[1].1, "Bearer orbit-secret-token");
+    }
+
+    #[test]
+    fn wake_group_rejects_awake_overlap_and_reserves_gpus_while_waking() {
+        let harness = harness(99);
+        let make_group = |id: &str, gpu: &str, state: GroupSleepState, api_url: Option<String>| {
+            Arc::new(Group {
+                id: id.into(),
+                name: id.into(),
+                rank: 0,
+                single_host: true,
+                core: "model.safetensors".into(),
+                gpus: vec![gpu.into()],
+                pid: 0,
+                reap: Mutex::new(()),
+                exited: AtomicBool::new(false),
+                metrics_url: None,
+                api_url,
+                api_key_file: None,
+                config_file: None,
+                started: Instant::now(),
+                log: Mutex::new(Log {
+                    lines: VecDeque::new(),
+                    bytes: 0,
+                    exit: None,
+                    subscribers: Vec::new(),
+                    pins: None,
+                    core_lease: None,
+                    staging_lease: None,
+                }),
+                metrics: Mutex::new(None),
+                sleep_state: Mutex::new(state),
+            })
+        };
+
+        // 1. Waking standby A while awake B holds the same GPU must fail before hitting HTTP.
+        let standby_a = make_group("grp-a", "GPU-0", GroupSleepState::Sleeping(2), None);
+        let awake_b = make_group("grp-b", "GPU-0", GroupSleepState::Awake, None);
+        {
+            let mut groups = harness.agent.groups.lock().unwrap();
+            groups.push(standby_a.clone());
+            groups.push(awake_b.clone());
+        }
+        let err = wake_group(&harness.agent, &json!({"group": "grp-a"}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cannot wake group grp-a") && err.contains("grp-b"),
+            "{err}"
+        );
+        assert!(standby_a.is_sleeping());
+
+        // 2. While grp-a's `/v1/wake_up` is in flight (Waking), a concurrent wake_group on
+        //    overlapping standby grp-c must be rejected immediately, and scrape(is_sleeping:true)
+        //    must not clobber the Waking reservation.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let wake_server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            let body = r#"{"is_sleeping":false,"level":null,"restored_bytes":1024,"elapsed_ms":5}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            use std::io::Write;
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+
+        // Put grp-b to sleep and point grp-a at the blocking wake endpoint.
+        awake_b.record_sleep(2);
+        let waking_a = make_group(
+            "grp-wake",
+            "GPU-0",
+            GroupSleepState::Sleeping(2),
+            Some(format!("http://{addr}")),
+        );
+        {
+            let mut groups = harness.agent.groups.lock().unwrap();
+            groups.clear();
+            groups.push(waking_a.clone());
+            groups.push(awake_b.clone());
+        }
+        let agent_for_wake = harness.agent.clone();
+        let wake_thread = thread::spawn(move || {
+            wake_group(&agent_for_wake, &json!({"group": "grp-wake"}))
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!waking_a.is_sleeping());
+
+        let race_err = wake_group(&harness.agent, &json!({"group": "grp-b"}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            race_err.contains("cannot wake group grp-b") && race_err.contains("grp-wake"),
+            "{race_err}"
+        );
+
+        release_tx.send(()).unwrap();
+        let bytes = wake_thread.join().unwrap().unwrap();
+        wake_server.join().unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["is_sleeping"], false);
+        assert!(!waking_a.is_sleeping());
+
+        // 3. If standby B is still cached as Sleeping locally but woke directly (e.g. via
+        //    --wake-on-request), wake_group on standby A synchronously refreshes B's /metrics
+        //    endpoint before admitting the wake and rejects the overlap immediately.
+        let metrics_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let metrics_addr = metrics_listener.local_addr().unwrap();
+        let metrics_server = thread::spawn(move || {
+            let (mut stream, _) = metrics_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let body = r#"{"sleep":{"is_sleeping":false,"level":null}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            use std::io::Write;
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let standby_target = make_group("grp-target", "GPU-0", GroupSleepState::Sleeping(2), None);
+        let stale_woken = Arc::new(Group {
+            id: "grp-stale-woken".into(),
+            name: "stale-woken".into(),
+            rank: 0,
+            single_host: true,
+            core: "model.safetensors".into(),
+            gpus: vec!["GPU-0".into()],
+            pid: 0,
+            reap: Mutex::new(()),
+            exited: AtomicBool::new(false),
+            metrics_url: Some(format!("http://{metrics_addr}/metrics?format=json")),
+            api_url: None,
+            api_key_file: None,
+            config_file: None,
+            started: Instant::now(),
+            log: Mutex::new(Log {
+                lines: VecDeque::new(),
+                bytes: 0,
+                exit: None,
+                subscribers: Vec::new(),
+                pins: None,
+                core_lease: None,
+                staging_lease: None,
+            }),
+            metrics: Mutex::new(None),
+            sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
+        });
+        {
+            let mut groups = harness.agent.groups.lock().unwrap();
+            groups.clear();
+            groups.push(standby_target.clone());
+            groups.push(stale_woken.clone());
+        }
+        let refresh_err = wake_group(&harness.agent, &json!({"group": "grp-target"}))
+            .unwrap_err()
+            .to_string();
+        metrics_server.join().unwrap();
+        assert!(
+            refresh_err.contains("cannot wake group grp-target")
+                && refresh_err.contains("grp-stale-woken"),
+            "{refresh_err}"
+        );
+        assert!(!stale_woken.is_sleeping());
+        assert!(standby_target.is_sleeping());
+    }
+
+    #[test]
+    fn wake_group_rejects_concurrent_same_group_wake_and_preserves_reservation() {
+        let harness = harness(100);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let wake_posts = Arc::new(AtomicUsize::new(0));
+        let wake_posts_server = wake_posts.clone();
+        let wake_server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                wake_posts_server.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                let body = r#"{"error":{"message":"cuda OOM during wake"}}"#;
+                let reply = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                use std::io::Write;
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let make_group = |id: &str, metrics_url: Option<String>, api_url: Option<String>| {
+            Arc::new(Group {
+                id: id.into(),
+                name: id.into(),
+                rank: 0,
+                single_host: true,
+                core: "model.safetensors".into(),
+                gpus: vec!["GPU-0".into()],
+                pid: 0,
+                reap: Mutex::new(()),
+                exited: AtomicBool::new(false),
+                metrics_url,
+                api_url,
+                api_key_file: None,
+                config_file: None,
+                started: Instant::now(),
+                log: Mutex::new(Log {
+                    lines: VecDeque::new(),
+                    bytes: 0,
+                    exit: None,
+                    subscribers: Vec::new(),
+                    pins: None,
+                    core_lease: None,
+                    staging_lease: None,
+                }),
+                metrics: Mutex::new(None),
+                sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
+            })
+        };
+
+        let waking_a = make_group("grp-same", None, Some(format!("http://{addr}")));
+        let standby_b = make_group("grp-peer-standby", None, None);
+        {
+            let mut groups = harness.agent.groups.lock().unwrap();
+            groups.push(waking_a.clone());
+            groups.push(standby_b.clone());
+        }
+
+        // 1. Two concurrent wake_group calls targeting the same sleeping group: the second must
+        //    fail fast before posting `/v1/wake_up`, leaving only the first call in flight. When
+        //    the first call fails with HTTP 503, the group rolls back to Sleeping(2) with no
+        //    second `/v1/wake_up` still running.
+        let agent_for_first = harness.agent.clone();
+        let first_wake = thread::spawn(move || {
+            wake_group(&agent_for_first, &json!({"group": "grp-same"}))
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let dup_err = wake_group(&harness.agent, &json!({"group": "grp-same"}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup_err.contains("grp-same") && dup_err.contains("already waking"),
+            "{dup_err}"
+        );
+        assert_eq!(wake_posts.load(Ordering::SeqCst), 1);
+        assert!(!waking_a.is_sleeping());
+
+        let overlap_err = wake_group(&harness.agent, &json!({"group": "grp-peer-standby"}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            overlap_err.contains("cannot wake group grp-peer-standby")
+                && overlap_err.contains("grp-same"),
+            "{overlap_err}"
+        );
+
+        release_tx.send(()).unwrap();
+        let first_err = first_wake.join().unwrap().unwrap_err().to_string();
+        assert!(first_err.contains("HTTP 503"), "{first_err}");
+        assert_eq!(wake_posts.load(Ordering::SeqCst), 1);
+        assert_eq!(waking_a.sleep_level(), Some(2));
+
+        // 2. If a background scrape observes `is_sleeping: false` while a wake call is in flight,
+        //    a second concurrent wake call still fails fast (`already waking`) instead of racing
+        //    with the first session's rollback, and a subsequent HTTP error on the first call
+        //    keeps the group Awake rather than regressing it to Sleeping(2).
+        let metrics_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let metrics_addr = metrics_listener.local_addr().unwrap();
+        let metrics_awake = Arc::new(AtomicBool::new(false));
+        let metrics_stop = Arc::new(AtomicBool::new(false));
+        let metrics_awake_server = metrics_awake.clone();
+        let metrics_stop_server = metrics_stop.clone();
+        let metrics_server = thread::spawn(move || {
+            while let Ok((mut stream, _)) = metrics_listener.accept() {
+                if metrics_stop_server.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = if metrics_awake_server.load(Ordering::SeqCst) {
+                    r#"{"sleep":{"is_sleeping":false,"level":null}}"#
+                } else {
+                    r#"{"sleep":{"is_sleeping":true,"level":2}}"#
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                use std::io::Write;
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+
+        let waking_b = make_group(
+            "grp-same-awake",
+            Some(format!("http://{metrics_addr}/metrics?format=json")),
+            Some(format!("http://{addr}")),
+        );
+        {
+            let mut groups = harness.agent.groups.lock().unwrap();
+            groups.clear();
+            groups.push(waking_b.clone());
+        }
+
+        let agent_for_second = harness.agent.clone();
+        let second_wake = thread::spawn(move || {
+            wake_group(&agent_for_second, &json!({"group": "grp-same-awake"}))
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        metrics_awake.store(true, Ordering::SeqCst);
+        waking_b.scrape();
+        let dup_after_scrape = wake_group(&harness.agent, &json!({"group": "grp-same-awake"}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup_after_scrape.contains("grp-same-awake")
+                && dup_after_scrape.contains("already waking"),
+            "{dup_after_scrape}"
+        );
+        assert_eq!(wake_posts.load(Ordering::SeqCst), 2);
+
+        release_tx.send(()).unwrap();
+        let second_err = second_wake.join().unwrap().unwrap_err().to_string();
+        assert!(second_err.contains("HTTP 503"), "{second_err}");
+        wake_server.join().unwrap();
+        assert!(!waking_b.is_sleeping());
+        assert_eq!(waking_b.sleep_level(), None);
+
+        metrics_stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(metrics_addr);
+        metrics_server.join().unwrap();
+    }
+
+    #[test]
+    fn sleep_group_rejects_waking_group_and_preserves_inflight_wake_reservation() {
+        let harness = harness(100);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (sleep_entered_tx, sleep_entered_rx) = mpsc::channel();
+        let (sleep_release_tx, sleep_release_rx) = mpsc::channel::<()>();
+        let sleep_release_rx = Arc::new(Mutex::new(sleep_release_rx));
+        let (wake_entered_tx, wake_entered_rx) = mpsc::channel();
+        let (wake_release_tx, wake_release_rx) = mpsc::channel::<()>();
+        let wake_release_rx = Arc::new(Mutex::new(wake_release_rx));
+        let sleep_posts = Arc::new(AtomicUsize::new(0));
+        let wake_posts = Arc::new(AtomicUsize::new(0));
+        let stop_server = Arc::new(AtomicBool::new(false));
+
+        let sleep_posts_server = sleep_posts.clone();
+        let wake_posts_server = wake_posts.clone();
+        let stop_server_flag = stop_server.clone();
+        let admin_server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_server_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let sleep_entered_tx = sleep_entered_tx.clone();
+                let sleep_release_rx = sleep_release_rx.clone();
+                let wake_entered_tx = wake_entered_tx.clone();
+                let wake_release_rx = wake_release_rx.clone();
+                let sleep_posts_server = sleep_posts_server.clone();
+                let wake_posts_server = wake_posts_server.clone();
+                handlers.push(thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    reader.read_line(&mut request_line).unwrap();
+                    let mut content_length = 0usize;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if content_length > 0 {
+                        let mut body = vec![0u8; content_length];
+                        std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                    }
+
+                    let reply = if request_line.starts_with("POST /v1/sleep ") {
+                        sleep_posts_server.fetch_add(1, Ordering::SeqCst);
+                        sleep_entered_tx.send(()).unwrap();
+                        sleep_release_rx.lock().unwrap().recv().unwrap();
+                        let body = r#"{"is_sleeping":true,"level":2}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if request_line.starts_with("POST /v1/wake_up ") {
+                        wake_posts_server.fetch_add(1, Ordering::SeqCst);
+                        wake_entered_tx.send(()).unwrap();
+                        wake_release_rx.lock().unwrap().recv().unwrap();
+                        let body = r#"{"error":{"message":"cuda OOM during wake"}}"#;
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        panic!("unexpected request line: {request_line}");
+                    };
+                    use std::io::Write;
+                    stream.write_all(reply.as_bytes()).unwrap();
+                }));
+            }
+            for handler in handlers {
+                handler.join().unwrap();
+            }
+        });
+
+        let dead_metrics_port = {
+            let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+            dead.local_addr().unwrap().port()
+        };
+        let make_group = |id: &str, state: GroupSleepState, metrics_url: Option<String>, api_url: Option<String>| {
+            Arc::new(Group {
+                id: id.into(),
+                name: id.into(),
+                rank: 0,
+                single_host: true,
+                core: "model.safetensors".into(),
+                gpus: vec!["GPU-0".into()],
+                pid: 0,
+                reap: Mutex::new(()),
+                exited: AtomicBool::new(false),
+                metrics_url,
+                api_url,
+                api_key_file: None,
+                config_file: None,
+                started: Instant::now(),
+                log: Mutex::new(Log {
+                    lines: VecDeque::new(),
+                    bytes: 0,
+                    exit: None,
+                    subscribers: Vec::new(),
+                    pins: None,
+                    core_lease: None,
+                    staging_lease: None,
+                }),
+                metrics: Mutex::new(None),
+                sleep_state: Mutex::new(state),
+            })
+        };
+
+        let target = make_group(
+            "grp-race",
+            GroupSleepState::Awake,
+            Some(format!("http://127.0.0.1:{dead_metrics_port}/metrics?format=json")),
+            Some(format!("http://{addr}")),
+        );
+        let peer_standby = make_group("grp-peer-standby", GroupSleepState::Sleeping(2), None, None);
+        {
+            let mut groups = harness.agent.groups.lock().unwrap();
+            groups.push(target.clone());
+            groups.push(peer_standby.clone());
+        }
+
+        // 1. A normal sleep_group on an Awake group posts `/v1/sleep` and records Sleeping(2).
+        let agent_for_initial_sleep = harness.agent.clone();
+        let initial_sleep = thread::spawn(move || {
+            sleep_group(
+                &agent_for_initial_sleep,
+                &json!({"group": "grp-race", "level": 2}),
+            )
+        });
+        sleep_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        sleep_release_tx.send(()).unwrap();
+        initial_sleep.join().unwrap().unwrap();
+        assert_eq!(sleep_posts.load(Ordering::SeqCst), 1);
+        assert_eq!(target.sleep_level(), Some(2));
+
+        // 2. While wake_group is in flight, a new sleep_group targeting the same group fails fast
+        //    without posting `/v1/sleep`, and the Waking GPU reservation remains intact.
+        let agent_for_wake = harness.agent.clone();
+        let inflight_wake = thread::spawn(move || {
+            wake_group(&agent_for_wake, &json!({"group": "grp-race"}))
+        });
+        wake_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let sleep_err = sleep_group(&harness.agent, &json!({"group": "grp-race", "level": 2}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            sleep_err.contains("grp-race") && sleep_err.contains("currently waking"),
+            "{sleep_err}"
+        );
+        assert_eq!(sleep_posts.load(Ordering::SeqCst), 1);
+        assert!(!target.is_sleeping());
+
+        let overlap_err = wake_group(&harness.agent, &json!({"group": "grp-peer-standby"}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            overlap_err.contains("cannot wake group grp-peer-standby")
+                && overlap_err.contains("grp-race"),
+            "{overlap_err}"
+        );
+
+        wake_release_tx.send(()).unwrap();
+        let wake_err = inflight_wake.join().unwrap().unwrap_err().to_string();
+        assert!(wake_err.contains("HTTP 503"), "{wake_err}");
+        assert_eq!(target.sleep_level(), Some(2));
+
+        // 3. An earlier-started sleep_group whose HTTP 200 arrives after a concurrent wake_group
+        //    has entered Waking must not overwrite the Waking reservation or clear observed_awake.
+        let agent_for_racing_sleep = harness.agent.clone();
+        let racing_sleep = thread::spawn(move || {
+            sleep_group(
+                &agent_for_racing_sleep,
+                &json!({"group": "grp-race", "level": 2}),
+            )
+        });
+        sleep_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let agent_for_racing_wake = harness.agent.clone();
+        let racing_wake = thread::spawn(move || {
+            wake_group(&agent_for_racing_wake, &json!({"group": "grp-race"}))
+        });
+        wake_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Fail-closed scrape sets `observed_awake = true` while keeping the group in Waking.
+        target.scrape();
+
+        // Complete the earlier `/v1/sleep` call while `/v1/wake_up` is still in flight.
+        sleep_release_tx.send(()).unwrap();
+        racing_sleep.join().unwrap().unwrap();
+        assert_eq!(sleep_posts.load(Ordering::SeqCst), 2);
+        assert_eq!(wake_posts.load(Ordering::SeqCst), 2);
+
+        // Reservation must remain active: not sleeping, peer wake blocked, duplicate wake/sleep
+        // blocked.
+        assert!(!target.is_sleeping());
+        assert_eq!(target.sleep_level(), None);
+        let peer_err = wake_group(&harness.agent, &json!({"group": "grp-peer-standby"}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            peer_err.contains("cannot wake group grp-peer-standby")
+                && peer_err.contains("grp-race"),
+            "{peer_err}"
+        );
+        let dup_wake_err = wake_group(&harness.agent, &json!({"group": "grp-race"}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup_wake_err.contains("grp-race") && dup_wake_err.contains("already waking"),
+            "{dup_wake_err}"
+        );
+        let dup_sleep_err = sleep_group(&harness.agent, &json!({"group": "grp-race", "level": 2}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup_sleep_err.contains("grp-race") && dup_sleep_err.contains("currently waking"),
+            "{dup_sleep_err}"
+        );
+        assert_eq!(sleep_posts.load(Ordering::SeqCst), 2);
+
+        // Completing the wake with HTTP 503 preserves `observed_awake` (fail-closed Awake rather
+        // than regressing to Sleeping(2)).
+        wake_release_tx.send(()).unwrap();
+        let racing_wake_err = racing_wake.join().unwrap().unwrap_err().to_string();
+        assert!(racing_wake_err.contains("HTTP 503"), "{racing_wake_err}");
+        assert!(!target.is_sleeping());
+        assert_eq!(target.sleep_level(), None);
+
+        stop_server.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(addr);
+        admin_server.join().unwrap();
+    }
+
+    #[test]
+    fn scrape_failure_clears_sleeping_state_and_multihost_standby_stays_exclusive() {
+        // Bind then drop a listener to guarantee an unreachable local metrics port.
+        let dead_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let group = Group {
+            id: "grp-stale".into(),
+            name: "stale".into(),
+            rank: 0,
+            single_host: true,
+            core: "model.safetensors".into(),
+            gpus: vec!["GPU-0".into()],
+            pid: 0,
+            reap: Mutex::new(()),
+            exited: AtomicBool::new(false),
+            metrics_url: Some(format!("http://127.0.0.1:{dead_port}/metrics?format=json")),
+            api_url: None,
+            api_key_file: None,
+            config_file: None,
+            started: Instant::now(),
+            log: Mutex::new(Log {
+                lines: VecDeque::new(),
+                bytes: 0,
+                exit: None,
+                subscribers: Vec::new(),
+                pins: None,
+                core_lease: None,
+                staging_lease: None,
+            }),
+            metrics: Mutex::new(None),
+            sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
+        };
+        assert!(group.is_sleeping());
+        assert!(group.can_share_standby_gpus());
+        // Failed /metrics scrape fails closed to Awake so stale sleep state never leaks GPU claims.
+        group.scrape();
+        assert!(!group.is_sleeping());
+        assert_eq!(group.sleep_level(), None);
+
+        // Multi-host groups do not relax GPU exclusivity even when rank zero is sleeping.
+        let multihost = Group {
+            single_host: false,
+            sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
+            ..group
+        };
+        assert!(multihost.is_sleeping());
+        assert!(!multihost.can_share_standby_gpus());
+    }
+
+    #[test]
+    fn status_and_metrics_keep_multihost_sleeping_group_as_gpu_holder() {
+        let harness = harness(101);
+        let gpus = fake_gpus();
+        let make_sleeping = |id: &str, single_host: bool, gpu_uuid: &str| {
+            Arc::new(Group {
+                id: id.into(),
+                name: id.into(),
+                rank: 0,
+                single_host,
+                core: "model.safetensors".into(),
+                gpus: vec![gpu_uuid.into()],
+                pid: 0,
+                reap: Mutex::new(()),
+                exited: AtomicBool::new(false),
+                metrics_url: None,
+                api_url: None,
+                api_key_file: None,
+                config_file: None,
+                started: Instant::now(),
+                log: Mutex::new(Log {
+                    lines: VecDeque::new(),
+                    bytes: 0,
+                    exit: None,
+                    subscribers: Vec::new(),
+                    pins: None,
+                    core_lease: None,
+                    staging_lease: None,
+                }),
+                metrics: Mutex::new(None),
+                sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
+            })
+        };
+        {
+            let mut groups = harness.agent.groups.lock().unwrap();
+            groups.push(make_sleeping("grp-multihost", false, &gpus[0].uuid));
+            groups.push(make_sleeping("grp-single", true, &gpus[1].uuid));
+        }
+        *harness.agent.sampled_gpus.lock().unwrap() = Some((1, gpus.clone()));
+
+        let status_reply: Value =
+            serde_json::from_slice(&status(&harness.agent, &json!({})).unwrap()).unwrap();
+        let metrics_reply = harness.agent.metrics();
+        for (label, reply) in [("STATUS", &status_reply), ("METRICS", &metrics_reply)] {
+            let reported = reply["gpus"].as_array().unwrap();
+            assert_eq!(reported.len(), 2, "{label}");
+            assert_eq!(
+                reported[0]["group"], "grp-multihost",
+                "{label}: sleeping multi-host group must remain GPU holder so placement skips it"
+            );
+            assert_eq!(
+                reported[0]["sleeping_groups"],
+                json!(["grp-multihost"]),
+                "{label}"
+            );
+            assert!(
+                reported[1]["group"].is_null(),
+                "{label}: sleeping single-host standby must clear gpu.group for standby sharing"
+            );
+            assert_eq!(
+                reported[1]["sleeping_groups"],
+                json!(["grp-single"]),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_rank_zero_base_url_rejects_missing_or_malformed_explicit_config() {
+        let missing = resolve_rank_zero_base_url(&[
+            "--config".into(),
+            "/nonexistent-flare-orbit-test-config.toml".into(),
+        ]);
+        assert!(missing.is_err());
+
+        let temp = tempfile::tempdir().unwrap();
+        let bad_path = temp.path().join("bad.toml");
+        fs::write(&bad_path, "[server]\nport = 'not-a-number'\n").unwrap();
+        let malformed = resolve_rank_zero_base_url(&[
+            "--config".into(),
+            bad_path.display().to_string(),
+        ]);
+        assert!(malformed.is_err());
     }
 
     #[test]

@@ -21,9 +21,9 @@ use flare_selene::{
 };
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-pub(super) type SharedGpuCodecs = Arc<Mutex<HashMap<(usize, usize), Arc<Mutex<GpuRankCodec>>>>>;
+pub(crate) type SharedGpuCodecs = Arc<Mutex<HashMap<(usize, usize), Weak<Mutex<GpuRankCodec>>>>>;
 
 fn cpu_pool() -> flare_selene::Result<&'static rayon::ThreadPool> {
     flare_selene::shared::codec::cpu_pool()
@@ -116,11 +116,11 @@ impl RankCodec {
                 };
                 let codec = if let Some(shared) = shared_gpu {
                     let mut map = shared.lock().unwrap();
-                    if let Some(existing) = map.get(&(context, rank)) {
-                        existing.clone()
+                    if let Some(existing) = map.get(&(context, rank)).and_then(Weak::upgrade) {
+                        existing
                     } else {
                         let created = make_codec()?;
-                        map.insert((context, rank), created.clone());
+                        map.insert((context, rank), Arc::downgrade(&created));
                         created
                     }
                 } else {

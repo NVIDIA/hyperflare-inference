@@ -41,8 +41,8 @@ pub use diffusion_runtime::{
 pub use metrics::Snapshot;
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
 pub use crate::execution::{
-    CacheResetReport, PersistentWorkerSnapshot, SleepController, SleepLevel, SleepOutcome,
-    SleepStatus, WakeOutcome, WorkerState,
+    CacheResetReport, IdleSleepLevel, PersistentWorkerSnapshot, SleepController, SleepLevel,
+    SleepOutcome, SleepStatus, WakeOutcome, WorkerState,
 };
 
 /// Read-only JSON payload served by `GET /v1/worker`.
@@ -142,6 +142,13 @@ pub struct ServerConfig {
     pub capacity_hint: String,
     pub scheduling_policy: crate::scheduler::PolicyConfig,
     pub diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig,
+    /// Put the server to sleep automatically after this idle duration with no active requests.
+    pub sleep_on_idle: Option<Duration>,
+    /// Sleep level used by automatic idle sleep (`Auto` selects level 2 on integrated GPUs and
+    /// level 1 on discrete GPUs).
+    pub sleep_on_idle_level: IdleSleepLevel,
+    /// Automatically wake a sleeping server when an inference HTTP request arrives.
+    pub wake_on_request: bool,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -159,6 +166,9 @@ impl Default for ServerConfig {
             capacity_hint: String::new(),
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
             diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig::default(),
+            sleep_on_idle: None,
+            sleep_on_idle_level: IdleSleepLevel::Auto,
+            wake_on_request: false,
         }
     }
 }
@@ -281,6 +291,20 @@ impl ServingRuntime {
         }
     }
 
+    fn has_sleep_controller(&self) -> bool {
+        match self {
+            Self::Text { model, .. } => model.has_sleep_controller(),
+            Self::Diffusion(_) => false,
+        }
+    }
+
+    fn default_sleep_level(&self) -> SleepLevel {
+        match self {
+            Self::Text { model, .. } => model.default_sleep_level(),
+            Self::Diffusion(_) => SleepLevel::Level1,
+        }
+    }
+
     fn validate_sleep(&self, level: SleepLevel) -> Result<()> {
         match self {
             Self::Text { model, .. } => model.validate_sleep(level),
@@ -347,9 +371,14 @@ struct HttpState {
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
     accepting: Mutex<bool>,
-    /// True only when `sleep_handler` paused admission, so `wake_up_handler` never overrides
-    /// an explicit operator `Server::pause_admission()`.
+    /// True only when `sleep_handler` or idle auto-sleep paused admission, so `wake_up_handler`
+    /// and wake-on-request never override an explicit operator `Server::pause_admission()`.
     sleep_paused_admission: AtomicBool,
+    sleep_on_idle: Option<Duration>,
+    sleep_on_idle_level: IdleSleepLevel,
+    wake_on_request: bool,
+    /// Monotonic milliseconds since `started` of the most recent request activity or wake.
+    last_activity_ms: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
     admin_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -360,6 +389,17 @@ fn run_id() -> u64 {
 }
 
 impl HttpState {
+    fn touch_activity(&self) {
+        let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_activity_ms.fetch_max(now_ms, Ordering::AcqRel);
+    }
+
+    fn idle_elapsed(&self) -> Duration {
+        let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let last_ms = self.last_activity_ms.load(Ordering::Acquire);
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+
     fn text_runtime(
         &self,
     ) -> std::result::Result<(&Arc<ModelRuntime>, &Arc<crate::grammar::GrammarCompiler>), Error> {
@@ -606,6 +646,10 @@ impl Server {
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
             sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: config.sleep_on_idle,
+            sleep_on_idle_level: config.sleep_on_idle_level,
+            wake_on_request: config.wake_on_request,
+            last_activity_ms: AtomicU64::new(0),
             shutdown_tx: shutdown_watch_tx,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
@@ -634,6 +678,14 @@ impl Server {
                             sampler.sample_generated();
                         }
                     });
+                    if let Some(idle_timeout) = state.sleep_on_idle
+                        && !matches!(state.runtime, ServingRuntime::Diffusion(_))
+                    {
+                        let idle_state = state.clone();
+                        tokio::spawn(async move {
+                            idle_sleep_loop(idle_state, idle_timeout).await;
+                        });
+                    }
                     let router = router(state, &config.served_names, config.max_body_bytes);
                     let listener = match tokio::net::TcpListener::bind(config.bind).await {
                         Ok(listener) => listener,
@@ -1145,6 +1197,7 @@ async fn wake_up_handler(
     let result = tokio::task::spawn_blocking(move || runtime.wake_up()).await;
     match result {
         Ok(Ok(report)) => {
+            state.touch_activity();
             restore_sleep_paused_admission(&state);
             Json(json!({
                 "is_sleeping": false,
@@ -1159,6 +1212,163 @@ async fn wake_up_handler(
             StatusCode::INTERNAL_SERVER_ERROR,
             "wake task panicked before completion",
         ),
+    }
+}
+
+async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duration) {
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let poll = (idle_timeout / 4)
+        .max(Duration::from_millis(25))
+        .min(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(poll) => {}
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+        }
+        if *shutdown_rx.borrow() || !state.runtime.healthy() {
+            return;
+        }
+        // Any active HTTP request (including long-lived SSE streams) keeps the idle clock reset.
+        if state.ingress_slots.available_permits() < state.ingress_capacity {
+            state.touch_activity();
+            continue;
+        }
+        if !state.runtime.has_sleep_controller()
+            || state.runtime.sleep_or_transitioning()
+            || state.idle_elapsed() < idle_timeout
+        {
+            continue;
+        }
+        let _admin = tokio::select! {
+            guard = state.admin_lock.lock() => guard,
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+        };
+        if !state.runtime.healthy()
+            || !state.runtime.has_sleep_controller()
+            || state.runtime.sleep_or_transitioning()
+        {
+            continue;
+        }
+        if state.ingress_slots.available_permits() < state.ingress_capacity
+            || state.idle_elapsed() < idle_timeout
+        {
+            continue;
+        }
+        let level = state
+            .sleep_on_idle_level
+            .resolve(state.runtime.default_sleep_level());
+        if let Err(err) = state.runtime.validate_sleep(level) {
+            if state.log_to_stderr {
+                eprintln!("warning: idle sleep (level {}) skipped: {err}", level.as_u8());
+            }
+            if matches!(err, Error::Admission(AdmissionError::Feature(_))) {
+                return;
+            }
+            state.touch_activity();
+            continue;
+        }
+        {
+            let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+            if !*accepting {
+                // Respect explicit operator admission pause instead of overriding it.
+                continue;
+            }
+            if state.ingress_slots.available_permits() < state.ingress_capacity {
+                state.touch_activity();
+                continue;
+            }
+            if state.idle_elapsed() < idle_timeout {
+                continue;
+            }
+            *accepting = false;
+            state.sleep_paused_admission.store(true, Ordering::Release);
+        }
+        let drain_timeout = Duration::from_secs(DEFAULT_SLEEP_TIMEOUT_SECS);
+        if !wait_for_ingress_drain(&state, drain_timeout).await {
+            restore_sleep_paused_admission(&state);
+            state.touch_activity();
+            continue;
+        }
+        let runtime = state.runtime.clone();
+        let result = tokio::task::spawn_blocking(move || runtime.sleep(level, drain_timeout)).await;
+        match result {
+            Ok(Ok(_report)) => {}
+            Ok(Err(err)) => {
+                if !state.runtime.sleep_status().is_sleeping {
+                    restore_sleep_paused_admission(&state);
+                }
+                if state.log_to_stderr {
+                    eprintln!("warning: idle sleep (level {}) failed: {err}", level.as_u8());
+                }
+                if matches!(err, Error::Admission(AdmissionError::Feature(_))) {
+                    return;
+                }
+                state.touch_activity();
+            }
+            Err(_) => {
+                if !state.runtime.sleep_status().is_sleeping {
+                    restore_sleep_paused_admission(&state);
+                }
+                state.touch_activity();
+            }
+        }
+    }
+}
+
+async fn wake_for_request(state: &Arc<HttpState>) -> std::result::Result<(), (StatusCode, String)> {
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    if *shutdown_rx.borrow() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prepared model runtime is unavailable".into(),
+        ));
+    }
+    let _admin = tokio::select! {
+        guard = state.admin_lock.lock() => guard,
+        _ = shutdown_rx.changed() => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "prepared model runtime is unavailable".into(),
+            ));
+        }
+    };
+    if !state.runtime.healthy() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prepared model runtime is unavailable".into(),
+        ));
+    }
+    if !state.runtime.sleep_status().is_sleeping {
+        return Ok(());
+    }
+    if !state.sleep_paused_admission.load(Ordering::Acquire) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "HTTP admission is paused".into(),
+        ));
+    }
+    let runtime = state.runtime.clone();
+    let result = tokio::task::spawn_blocking(move || runtime.wake_up()).await;
+    match result {
+        Ok(Ok(_report)) => {
+            state.touch_activity();
+            restore_sleep_paused_admission(state);
+            Ok(())
+        }
+        Ok(Err(err)) => Err((status(&err), err.to_string())),
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "wake task panicked before completion".into(),
+        )),
     }
 }
 
@@ -1248,6 +1458,14 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
             if let Some(worker) = state.runtime.persistent_worker_snapshot() {
                 object.insert("persistent_worker".into(), serde_json::to_value(worker).unwrap());
             }
+            let sleep = state.runtime.sleep_status();
+            object.insert(
+                "sleep".into(),
+                json!({
+                    "is_sleeping": sleep.is_sleeping,
+                    "level": sleep.level,
+                }),
+            );
         }
         return ([(header::VARY, "accept")], Json(value)).into_response();
     }
@@ -1295,6 +1513,11 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
             "generated_tokens_last_minute",
             "Committed generated tokens during the most recent minute, sampled every five seconds.",
             state.generated_last_minute() as usize,
+        ),
+        (
+            "sleeping",
+            "Whether GPU VMM physical backing is currently released for sleep (1=sleeping, 0=awake).",
+            usize::from(state.runtime.sleep_status().is_sleeping),
         ),
     ] {
         metrics::metric(&mut text, name, "gauge", help, value as u64);
@@ -1423,19 +1646,40 @@ fn admit_generation(
     }
 }
 
+async fn admit_generation_with_wake(
+    state: &Arc<HttpState>,
+) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
+    let permit = match admit_generation(state) {
+        Ok(permit) => permit,
+        Err((StatusCode::SERVICE_UNAVAILABLE, _))
+            if state.wake_on_request
+                && state.sleep_paused_admission.load(Ordering::Acquire)
+                && state.runtime.healthy() =>
+        {
+            wake_for_request(state).await?;
+            admit_generation(state)?
+        }
+        Err(err) => return Err(err),
+    };
+    state.touch_activity();
+    Ok(permit)
+}
+
 async fn admit_http(
     State(state): State<Arc<HttpState>>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let protocol = protocol::Protocol::from_path(request.uri().path());
-    let ingress = match admit_generation(&state) {
+    let ingress = match admit_generation_with_wake(&state).await {
         Ok(permit) => permit,
         Err((status, message)) => return http::error(protocol, status, message),
     };
     request.extensions_mut().insert(ingress);
     request.extensions_mut().insert(AdmittedAt(Instant::now()));
-    next.run(request).await
+    let response = next.run(request).await;
+    state.touch_activity();
+    response
 }
 
 enum IngressRejection { Paused, Full }

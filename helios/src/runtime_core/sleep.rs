@@ -12,7 +12,7 @@ use std::{
     ptr::null_mut,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1201,18 +1201,47 @@ unsafe fn apply_resolved_relocation(
     }
 }
 
+/// Hook for releasing and reallocating non-VMM GPU KV codec device scratch buffers inside
+/// [`ModelSleepController`] while persistent workers are paused and VMM mappings are unmapped.
+pub(crate) trait CodecSleepController: Send + Sync {
+    fn release_device_buffers(&self) -> Result<u64>;
+    fn reallocate_device_buffers(&self) -> Result<u64>;
+}
+
+impl CodecSleepController for crate::offload::GpuCodecSleepHandle {
+    fn release_device_buffers(&self) -> Result<u64> {
+        Self::release_device_buffers(self)
+    }
+
+    fn reallocate_device_buffers(&self) -> Result<u64> {
+        Self::reallocate_device_buffers(self)
+    }
+}
+
 /// Multi-rank coordinator implementing [`SleepController`] over weak references to `NativeModel`'s
 /// per-rank VMM state so `DrainGuard` ownership lifetimes remain unchanged.
 pub(super) struct ModelSleepController {
     ranks: Vec<Weak<Mutex<RankVmmState>>>,
+    codecs: Option<Arc<dyn CodecSleepController>>,
+    codec_reclaimed_bytes: AtomicU64,
     transition: Mutex<()>,
     undrained_work: AtomicBool,
 }
 
 impl ModelSleepController {
+    #[cfg(test)]
     pub(super) fn new(ranks: Vec<Weak<Mutex<RankVmmState>>>) -> Arc<Self> {
+        Self::new_with_codecs(ranks, None)
+    }
+
+    pub(super) fn new_with_codecs(
+        ranks: Vec<Weak<Mutex<RankVmmState>>>,
+        codecs: Option<Arc<dyn CodecSleepController>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             ranks,
+            codecs,
+            codec_reclaimed_bytes: AtomicU64::new(0),
             transition: Mutex::new(()),
             undrained_work: AtomicBool::new(false),
         })
@@ -1254,11 +1283,25 @@ impl SleepController for ModelSleepController {
         Ok(())
     }
 
+    fn default_sleep_level(&self) -> SleepLevel {
+        let Ok(ranks) = self.upgrade_ranks() else {
+            return SleepLevel::Level1;
+        };
+        let integrated = ranks
+            .iter()
+            .any(|rank| rank.lock().unwrap_or_else(|e| e.into_inner()).integrated);
+        if integrated {
+            SleepLevel::Level2
+        } else {
+            SleepLevel::Level1
+        }
+    }
+
     fn status(&self) -> SleepStatus {
         let Ok(ranks) = self.upgrade_ranks() else {
             return SleepStatus::default();
         };
-        aggregate_rank_sleep_status(ranks.iter().map(|rank| {
+        let mut status = aggregate_rank_sleep_status(ranks.iter().map(|rank| {
             let state = rank.lock().unwrap_or_else(|e| e.into_inner());
             (
                 state.sleeping_level,
@@ -1266,7 +1309,13 @@ impl SleepController for ModelSleepController {
                 state.kept_mapped_bytes,
                 state.host_backup_bytes,
             )
-        }))
+        }));
+        if status.is_sleeping {
+            status.reclaimed_bytes = status
+                .reclaimed_bytes
+                .saturating_add(self.codec_reclaimed_bytes.load(Ordering::Acquire));
+        }
+        status
     }
 
     fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
@@ -1285,7 +1334,8 @@ impl SleepController for ModelSleepController {
         if states.iter().all(|s| s.sleeping_level == Some(level)) {
             let reclaimed_bytes = states
                 .iter()
-                .fold(0u64, |acc, s| acc.saturating_add(s.reclaimed_bytes));
+                .fold(0u64, |acc, s| acc.saturating_add(s.reclaimed_bytes))
+                .saturating_add(self.codec_reclaimed_bytes.load(Ordering::Acquire));
             let kept_mapped_bytes = states
                 .iter()
                 .fold(0u64, |acc, s| acc.saturating_add(s.kept_mapped_bytes));
@@ -1310,7 +1360,7 @@ impl SleepController for ModelSleepController {
                 .iter()
                 .map(|state| state.prepare_downgrade_to_level2())
                 .collect::<Result<_>>()?;
-            let mut reclaimed_bytes = 0u64;
+            let mut reclaimed_bytes = self.codec_reclaimed_bytes.load(Ordering::Acquire);
             let mut kept_mapped_bytes = 0u64;
             for (state, extracted) in states.iter_mut().zip(prepared) {
                 let outcome = state.commit_downgrade_to_level2(extracted);
@@ -1392,7 +1442,34 @@ impl SleepController for ModelSleepController {
                 return Err(err);
             }
         };
-        let mut reclaimed_bytes = 0u64;
+        // Phase 4: release non-VMM GPU KV codec device scratch AFTER persistent workers are paused
+        // and VMM physical backing has been unmapped, so synchronous `cuMemFree_v2` can never
+        // deadlock against a resident persistent worker and sleep rejections never need codec
+        // rollback. Any failure here fails closed by poisoning every rank.
+        let codec_freed_bytes = if let Some(codecs) = &self.codecs {
+            match run_on_scoped_thread(|| codecs.release_device_buffers()) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    for state in &mut states {
+                        state.poisoned = true;
+                    }
+                    return Err(match err {
+                        Error::Execution(_) => err,
+                        other => Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "failed to release GPU KV codec buffers after VMM unmap: {other}"
+                            ),
+                        ),
+                    });
+                }
+            }
+        } else {
+            0
+        };
+        self.codec_reclaimed_bytes
+            .store(codec_freed_bytes, Ordering::Release);
+        let mut reclaimed_bytes = codec_freed_bytes;
         let mut kept_mapped_bytes = 0u64;
         let mut host_backup_bytes = 0u64;
         for outcome in outcomes {
@@ -1423,6 +1500,24 @@ impl SleepController for ModelSleepController {
         if states.iter().all(|s| s.sleeping_level.is_none()) {
             return Ok(WakeOutcome { restored_bytes: 0 });
         }
+        // Phase 0.5: reallocate non-VMM GPU KV codec scratch and re-upload plan tables BEFORE
+        // remapping VMM slabs or restarting persistent workers, so synchronous allocations/copies
+        // run while persistent workers are paused and codec OOM leaves VMM and backups untouched.
+        let codec_restored_bytes = if let Some(codecs) = &self.codecs {
+            match run_on_scoped_thread(|| codecs.reallocate_device_buffers()) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if !matches!(err, Error::Admission(_)) {
+                        for state in &mut states {
+                            state.poisoned = true;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            0
+        };
         // Phase 1: stage VMM physical backing, multi-VA aliases, P2P grants, and weight restore
         // across every rank on scoped threads. Keep backups and `sleeping_level` intact until
         // every rank succeeds so a CUDA OOM on any rank rolls back cleanly and remains retryable.
@@ -1466,7 +1561,8 @@ impl SleepController for ModelSleepController {
             }
         }
         if let Some(err) = first_err {
-            // Roll back any rank that succeeded in Phase 1 so the entire model remains cleanly
+            // Roll back any rank that succeeded in Phase 1 and release reallocated GPU codec
+            // scratch while persistent workers remain paused, so the entire model remains cleanly
             // sleeping with all host/tuning backups preserved for a retry.
             let rollback_ok = std::thread::scope(|scope| {
                 let handles: Vec<_> = states
@@ -1482,19 +1578,28 @@ impl SleepController for ModelSleepController {
                     .into_iter()
                     .all(|h| h.join().ok().is_some_and(|r| r.is_ok()))
             });
-            if !rollback_ok {
+            let codec_rollback_ok = match &self.codecs {
+                Some(codecs) => run_on_scoped_thread(|| codecs.release_device_buffers()).is_ok(),
+                None => true,
+            };
+            if !rollback_ok || !codec_rollback_ok {
                 for state in &mut states {
                     state.poisoned = true;
                 }
                 return Err(invalid(format!(
-                    "wake failed ({err}) and partial rollback could not unmap all ranks"
+                    "wake failed ({err}) and partial rollback could not restore sleeping state across all ranks and GPU KV codecs"
                 )));
+            }
+            if !matches!(err, Error::Admission(_)) {
+                for state in &mut states {
+                    state.poisoned = true;
+                }
             }
             return Err(err);
         }
         // Phase 2: reset and restart async-transfer workers, replay startup tuning graphs to
-        // rebuild pool directories, and start persistent workers once every rank's mappings and
-        // peer grants are live.
+        // rebuild pool directories, and start persistent workers once every rank's mappings,
+        // peer grants, and GPU codec buffers are live.
         if let Err(err) = run_across_ranks(&mut states, |state| state.wake_workers_and_tuning()) {
             let any_undrained = states.iter().any(|s| s.undrained_wake_work);
             if any_undrained {
@@ -1512,7 +1617,10 @@ impl SleepController for ModelSleepController {
         for state in &mut states {
             state.commit_wake();
         }
-        Ok(WakeOutcome { restored_bytes })
+        self.codec_reclaimed_bytes.store(0, Ordering::Release);
+        Ok(WakeOutcome {
+            restored_bytes: restored_bytes.saturating_add(codec_restored_bytes),
+        })
     }
 
     fn has_undrained_work(&self) -> bool {
@@ -1528,6 +1636,17 @@ impl SleepController for ModelSleepController {
                 .has_undrained_wake_work()
         })
     }
+}
+
+fn run_on_scoped_thread<T: Send>(op: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    std::thread::scope(|scope| {
+        scope.spawn(op).join().unwrap_or_else(|_| {
+            Err(Error::execution(
+                ExecutionError::Worker,
+                "VMM sleep/wake helper thread panicked",
+            ))
+        })
+    })
 }
 
 fn run_across_ranks(
@@ -2716,5 +2835,562 @@ mod tests {
             let _ = (driver.context_destroy)(context);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_cuda_vmm_sleep_wake_releases_gpu_codec_with_persistent_worker_and_preserves_downgrade_bytes() {
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        use crate::runtime_core::driver::{
+            Access, CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_MEMHOSTREGISTER_DEVICEMAP, KernelParams,
+        };
+        use crate::runtime_core::persistent_worker::PersistentWorkerRuntime;
+        use flare_selene::shared::{
+            codec::{Encoding, Field, Plan},
+            gpu_codec::{DeviceSpan, GpuPlan},
+            wire::{PackedUnit, packed_unit::Representation},
+        };
+        use std::sync::atomic::AtomicU64;
+
+        let driver = Arc::new(Driver::load().expect("load CUDA driver"));
+        let mut device = 0i32;
+        let mut context = null_mut();
+        let mut major = 0i32;
+        let mut minor = 0i32;
+        let mut integrated_attr = 0i32;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(MAJOR)",
+                    (driver.device_attribute)(&mut major, 75, device),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(MINOR)",
+                    (driver.device_attribute)(&mut minor, 76, device),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(INTEGRATED)",
+                    (driver.device_attribute)(
+                        &mut integrated_attr,
+                        CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                        device,
+                    ),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxCreate_v2", (driver.context_create)(&mut context, 0, device))
+                .unwrap();
+        }
+        let integrated = integrated_attr != 0;
+
+        let nvcc = ["/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .unwrap_or("nvcc");
+        let arch = if (major, minor) == (10, 3) {
+            format!("-arch=sm_{major}{minor}a")
+        } else {
+            format!("-arch=sm_{major}{minor}")
+        };
+        let unique = format!(
+            "flare-vmm-codec-worker-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+
+        // 1. Compile the real GPU KV codec cubin and a spinning persistent worker kernel.
+        let codec_cu = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ignition/preparation/kv_codec_gpu.cu");
+        let codec_cubin_path = std::env::temp_dir().join(format!("{unique}-codec.cubin"));
+        let codec_compile = std::process::Command::new(nvcc)
+            .args([
+                "-cubin",
+                "-O3",
+                &arch,
+                codec_cu.to_str().unwrap(),
+                "-o",
+                codec_cubin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("execute nvcc for kv_codec_gpu.cu");
+        assert!(
+            codec_compile.status.success(),
+            "nvcc failed on kv_codec_gpu.cu: {}",
+            String::from_utf8_lossy(&codec_compile.stderr)
+        );
+        let codec_cubin = std::fs::read(&codec_cubin_path).unwrap();
+        let _ = std::fs::remove_file(&codec_cubin_path);
+
+        let worker_src = r#"
+extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned long long* metrics) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        unsigned long long iters = 0;
+        while (true) {
+            unsigned int stop = 0;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(stop) : "l"(stop_flag) : "memory");
+            if (stop != 0u) break;
+            ++iters;
+            asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(metrics), "l"(iters) : "memory");
+            asm volatile("nanosleep.u32 500;");
+        }
+        asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(metrics + 1), "l"(1ULL) : "memory");
+    }
+}
+"#;
+        let worker_cu = std::env::temp_dir().join(format!("{unique}-worker.cu"));
+        let worker_cubin_path = std::env::temp_dir().join(format!("{unique}-worker.cubin"));
+        std::fs::write(&worker_cu, worker_src).unwrap();
+        let worker_compile = std::process::Command::new(nvcc)
+            .args([
+                "-cubin",
+                "-O3",
+                &arch,
+                worker_cu.to_str().unwrap(),
+                "-o",
+                worker_cubin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("execute nvcc for worker_spin");
+        assert!(
+            worker_compile.status.success(),
+            "nvcc failed on worker_spin: {}",
+            String::from_utf8_lossy(&worker_compile.stderr)
+        );
+        let worker_cubin = std::fs::read(&worker_cubin_path).unwrap();
+        let _ = std::fs::remove_file(&worker_cu);
+        let _ = std::fs::remove_file(&worker_cubin_path);
+
+        // 2. Allocate one VMM slab, mapped-host persistent worker control/metrics, and persistent
+        //    worker graph, plus a live `GpuRankCodec` BEFORE starting the persistent worker.
+        let props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location { kind: 1, device },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        let mut gran = 0usize;
+        unsafe {
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity",
+                    (driver.granularity)(&mut gran, &props, 1),
+                )
+                .unwrap();
+        }
+        let slab_bytes = gran.max(2 << 20);
+        let mut slab_va = 0u64;
+        unsafe {
+            driver
+                .check(
+                    "cuMemAddressReserve",
+                    (driver.reserve)(&mut slab_va, slab_bytes, gran, 0, 0),
+                )
+                .unwrap();
+            let mut physical = 0u64;
+            driver
+                .check(
+                    "cuMemCreate",
+                    (driver.physical_create)(&mut physical, slab_bytes, &props, 0),
+                )
+                .unwrap();
+            let mapped = (driver.map)(slab_va, slab_bytes, 0, physical, 0);
+            (driver.physical_release)(physical);
+            driver.check("cuMemMap", mapped).unwrap();
+            let access = Access {
+                location: Location { kind: 1, device },
+                flags: 3,
+            };
+            driver
+                .check("cuMemSetAccess", (driver.access)(slab_va, slab_bytes, &access, 1))
+                .unwrap();
+            driver
+                .check("cuMemsetD8_v2", (driver.zero)(slab_va, 0, slab_bytes))
+                .unwrap();
+        }
+        let pattern: Vec<u8> = (0..4096usize).map(|i| ((i * 29) ^ 0xA3) as u8).collect();
+        unsafe {
+            driver
+                .check(
+                    "cuMemcpyHtoD_v2",
+                    (driver.upload)(slab_va, pattern.as_ptr().cast(), pattern.len()),
+                )
+                .unwrap();
+        }
+
+        // Initialize GpuRankCodec BEFORE starting the spinning persistent worker (matching
+        // ModelRuntime startup ordering).
+        let codec_stream = crate::cuda::Stream::open_lowest_priority(context as usize, 0).unwrap();
+        let codec_event = codec_stream.blocking_event().unwrap();
+        let page_fields = [
+            Field {
+                offset: 0,
+                length: 32_768,
+                encoding: Encoding::Fp8Page512,
+            },
+            Field {
+                offset: 32_768,
+                length: 4096,
+                encoding: Encoding::Bfloat16,
+            },
+        ];
+        let page_total = 36_864usize.next_multiple_of(4096);
+        let page_plan = Plan::new(page_total, &page_fields).unwrap();
+        let page_gplan = GpuPlan::from_plan(&page_plan).unwrap();
+        let codec = Arc::new(Mutex::new(
+            crate::offload::GpuRankCodec::new(
+                &page_gplan,
+                &page_gplan,
+                4,
+                &codec_cubin,
+                &codec_stream,
+                &codec_event,
+            )
+            .unwrap(),
+        ));
+        let codec_bytes = codec.lock().unwrap().allocated_device_bytes();
+        assert!(codec_bytes > 0);
+        let shared_codecs: crate::offload::transfer::SharedGpuCodecs =
+            Arc::new(Mutex::new(HashMap::new()));
+        shared_codecs
+            .lock()
+            .unwrap()
+            .insert((context as usize, 0), Arc::downgrade(&codec));
+        let codec_handle = crate::offload::GpuCodecSleepHandle::from_shared(shared_codecs);
+
+        let mut src_mem = codec_stream.mapped_host_buffer(page_total).unwrap();
+        let mut dst_mem = codec_stream.mapped_host_buffer(page_total).unwrap();
+        for (i, b) in src_mem.bytes_mut().iter_mut().enumerate() {
+            *b = (((i * 5) / 11) % 31) as u8;
+        }
+        let src_addr = codec_stream.mapped_address(&src_mem).unwrap() as u64;
+        let dst_addr = codec_stream.mapped_address(&dst_mem).unwrap() as u64;
+        let src_spans = [DeviceSpan {
+            device: src_addr,
+            offset: 0,
+            length: page_total,
+        }];
+        let dst_spans = [DeviceSpan {
+            device: dst_addr,
+            offset: 0,
+            length: page_total,
+        }];
+        let profile = [0x71u8; 32];
+
+        // Start a real spinning PersistentWorkerRuntime on a non-blocking stream in the same context.
+        let worker_ctrl_host = crate::os::map_host(4096).unwrap();
+        let mut worker_ctrl_dev = 0u64;
+        let mut worker_module = null_mut();
+        let mut worker_fn = null_mut();
+        let mut worker_stream = null_mut();
+        let mut worker_exec = null_mut();
+        unsafe {
+            driver
+                .check("cuCtxSetCurrent", (driver.context_set)(context))
+                .unwrap();
+            driver
+                .check(
+                    "cuMemHostRegister_v2(worker_ctrl)",
+                    (driver.host_register)(
+                        worker_ctrl_host as Handle,
+                        4096,
+                        CU_MEMHOSTREGISTER_DEVICEMAP,
+                    ),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuMemHostGetDevicePointer_v2(worker_ctrl)",
+                    (driver.host_device)(&mut worker_ctrl_dev, worker_ctrl_host as Handle, 0),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuModuleLoadData(worker)",
+                    (driver.module_load)(&mut worker_module, worker_cubin.as_ptr().cast()),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuModuleGetFunction(worker_spin)",
+                    (driver.function)(&mut worker_fn, worker_module, c"worker_spin".as_ptr()),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuStreamCreate(worker)",
+                    (driver.stream_create)(&mut worker_stream, CU_STREAM_NON_BLOCKING),
+                )
+                .unwrap();
+            let mut graph = null_mut();
+            driver
+                .check("cuGraphCreate(worker)", (driver.graph_create)(&mut graph, 0))
+                .unwrap();
+            let mut stop_ptr = worker_ctrl_dev;
+            let mut metrics_ptr = worker_ctrl_dev + 64;
+            let mut args: [Handle; 2] = [
+                (&mut stop_ptr as *mut u64).cast(),
+                (&mut metrics_ptr as *mut u64).cast(),
+            ];
+            let params = KernelParams {
+                function: worker_fn,
+                grid: [1, 1, 1],
+                block: [32, 1, 1],
+                shared: 0,
+                arguments: args.as_mut_ptr(),
+                extra: null_mut(),
+                kernel: null_mut(),
+                context: null_mut(),
+            };
+            let mut node = null_mut();
+            driver
+                .check(
+                    "cuGraphAddKernelNode_v2(worker)",
+                    (driver.graph_kernel)(&mut node, graph, std::ptr::null(), 0, &params),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuGraphInstantiateWithFlags(worker)",
+                    (driver.graph_instantiate)(&mut worker_exec, graph, 0),
+                )
+                .unwrap();
+            driver
+                .check("cuGraphDestroy(worker)", (driver.graph_destroy)(graph))
+                .unwrap();
+        }
+        let persistent_worker = PersistentWorkerRuntime::new(
+            "test-worker".into(),
+            1,
+            Arc::clone(&driver),
+            context,
+            worker_stream,
+            worker_exec,
+            worker_ctrl_host,
+            worker_ctrl_host + 64,
+            2,
+        );
+        persistent_worker.start().unwrap();
+        let read_iters = || unsafe { (*((worker_ctrl_host + 64) as *const AtomicU64)).load(Ordering::Acquire) };
+        let spin_deadline = Instant::now() + Duration::from_secs(5);
+        while read_iters() == 0 && Instant::now() < spin_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(read_iters() > 0, "persistent worker should be actively spinning");
+
+        // Pre-sleep encode while persistent worker is resident.
+        let (pre_u, pre_pkt) = codec
+            .lock()
+            .unwrap()
+            .encode_from_device_with(
+                &page_gplan,
+                PackedUnit::default(),
+                &profile,
+                &src_spans,
+                &codec_stream,
+                &codec_event,
+                |u, b| (u, b.to_vec()),
+            )
+            .unwrap();
+        assert_eq!(pre_u.representation, Representation::Packet as i32);
+
+        let mut active_mappings = HashMap::new();
+        active_mappings.insert("weights".into(), vec![(slab_va, slab_bytes)]);
+        let mut allocation_bases = HashMap::new();
+        allocation_bases.insert("weights".into(), slab_va);
+        let vmm = Arc::new(Mutex::new(RankVmmState {
+            driver: Arc::clone(&driver),
+            context,
+            execution_context: context,
+            device,
+            rank: 0,
+            integrated,
+            multi_host: false,
+            peer_readers: HashMap::new(),
+            persistent_worker: Some(Arc::clone(&persistent_worker)),
+            async_transfers: Vec::new(),
+            wake_tuning_graphs: Vec::new(),
+            has_non_vmm_device_allocations: false,
+            fixed_allocations: vec![FixedVmmAllocation {
+                name: "weights".into(),
+                address: slab_va,
+                nbytes: slab_bytes,
+                pinned: false,
+                preserve_in_level1: true,
+                zero_on_level2_wake: false,
+            }],
+            shared_cache: None,
+            allocation_bases,
+            reload_plan: None,
+            active_mappings,
+            sleeping_level: None,
+            poisoned: false,
+            undrained_wake_work: false,
+            reclaimed_bytes: 0,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+            host_backups: Vec::new(),
+            tuning_backups: Vec::new(),
+        }));
+        let controller = ModelSleepController::new_with_codecs(
+            vec![Arc::downgrade(&vmm)],
+            Some(Arc::new(codec_handle.clone())),
+        );
+
+        // 3. Sleep pauses persistent worker BEFORE freeing GpuRankCodec buffers (zero deadlock)
+        //    and accounts for VMM + codec reclaimed bytes.
+        let sleep_level = if integrated {
+            SleepLevel::Level2
+        } else {
+            SleepLevel::Level1
+        };
+        let slept = controller.sleep(sleep_level).unwrap();
+        assert_eq!(codec.lock().unwrap().allocated_device_bytes(), 0);
+        assert_eq!(slept.reclaimed_bytes, slab_bytes as u64 + codec_bytes);
+        assert_eq!(
+            controller.status().reclaimed_bytes,
+            slab_bytes as u64 + codec_bytes
+        );
+
+        // Idempotent sleep preserves codec_bytes in reclaimed_bytes.
+        let idempotent = controller.sleep(sleep_level).unwrap();
+        assert_eq!(idempotent.reclaimed_bytes, slab_bytes as u64 + codec_bytes);
+
+        // 4. Wake reallocates GpuRankCodec buffers BEFORE restarting persistent worker (zero
+        //    deadlock), restores weights, and restarts persistent worker cleanly.
+        let woken = controller.wake().unwrap();
+        assert_eq!(codec.lock().unwrap().allocated_device_bytes(), codec_bytes);
+        assert_eq!(woken.restored_bytes, slab_bytes as u64 + codec_bytes);
+        assert!(!controller.status().is_sleeping);
+        let iters_after_wake = read_iters();
+        let resume_deadline = Instant::now() + Duration::from_secs(5);
+        while read_iters() <= iters_after_wake && Instant::now() < resume_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            read_iters() > iters_after_wake,
+            "persistent worker must resume spinning after wake"
+        );
+
+        // Verify post-wake codec encode/decode is bit-exact while persistent worker is active.
+        dst_mem.bytes_mut().fill(0x5A);
+        let (post_u, post_pkt) = codec
+            .lock()
+            .unwrap()
+            .encode_from_device_with(
+                &page_gplan,
+                PackedUnit::default(),
+                &profile,
+                &src_spans,
+                &codec_stream,
+                &codec_event,
+                |u, b| (u, b.to_vec()),
+            )
+            .unwrap();
+        assert_eq!(post_u.stored_crc, pre_u.stored_crc);
+        assert_eq!(post_u.original_crc, pre_u.original_crc);
+        assert_eq!(post_pkt, pre_pkt);
+        codec
+            .lock()
+            .unwrap()
+            .decode_to_device(
+                &page_gplan,
+                &[&post_pkt],
+                &dst_spans,
+                post_u.stored_crc,
+                post_u.original_crc,
+                &codec_stream,
+                &codec_event,
+            )
+            .unwrap();
+        assert_eq!(dst_mem.bytes(), src_mem.bytes());
+
+        // 5. Verify Level 1 -> Level 2 downgrade preserves codec_reclaimed_bytes and simulated
+        //    codec OOM on wake leaves VMM sleeping without re-backing up weights.
+        if !integrated {
+            let dir = std::env::temp_dir().join(format!("{unique}-reload"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let reload_file = dir.join("weights.bin");
+            let mut reload_bytes = vec![0u8; slab_bytes];
+            reload_bytes[..pattern.len()].copy_from_slice(&pattern);
+            std::fs::write(&reload_file, &reload_bytes).unwrap();
+            vmm.lock().unwrap().reload_plan = Some(DeviceReloadPlan {
+                source_path: reload_file,
+                device_plan: DeviceLoadPlan::empty(),
+                relocations: Vec::new(),
+                capacity_target: None,
+                tuning_output_spans: Vec::new(),
+            });
+
+            let l1 = controller.sleep(SleepLevel::Level1).unwrap();
+            assert_eq!(l1.reclaimed_bytes, slab_bytes as u64 + codec_bytes);
+            let l2 = controller.sleep(SleepLevel::Level2).unwrap();
+            assert_eq!(l2.reclaimed_bytes, slab_bytes as u64 + codec_bytes);
+            assert_eq!(
+                controller.status().reclaimed_bytes,
+                slab_bytes as u64 + codec_bytes
+            );
+
+            // Simulate recoverable CUDA OOM during codec reallocation on wake: VMM stays
+            // sleeping (no remap/re-backup) and a retry with the real codec succeeds cleanly.
+            struct OomCodec;
+            impl CodecSleepController for OomCodec {
+                fn release_device_buffers(&self) -> Result<u64> {
+                    Ok(0)
+                }
+                fn reallocate_device_buffers(&self) -> Result<u64> {
+                    Err(Error::admission(
+                        AdmissionError::Capacity,
+                        "simulated GPU codec OOM on wake",
+                    ))
+                }
+            }
+            let oom_controller = ModelSleepController::new_with_codecs(
+                vec![Arc::downgrade(&vmm)],
+                Some(Arc::new(OomCodec)),
+            );
+            let oom_err = oom_controller.wake().unwrap_err();
+            assert!(matches!(oom_err, Error::Admission(AdmissionError::Capacity(_))));
+            assert!(vmm.lock().unwrap().sleeping_level == Some(SleepLevel::Level2));
+            assert!(!vmm.lock().unwrap().poisoned);
+
+            let retried = controller.wake().unwrap();
+            assert_eq!(retried.restored_bytes, slab_bytes as u64 + codec_bytes);
+            assert_eq!(codec.lock().unwrap().allocated_device_bytes(), codec_bytes);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Strict teardown order: stop persistent worker -> drop codec/stream -> detach VMM -> destroy.
+        persistent_worker.stop().unwrap();
+        persistent_worker.invalidate_metrics();
+        drop(src_mem);
+        drop(dst_mem);
+        drop(codec);
+        drop(codec_event);
+        drop(codec_stream);
+        let remaining = vmm.lock().unwrap().take_teardown_mappings();
+        unsafe {
+            driver
+                .check("cuCtxSetCurrent", (driver.context_set)(context))
+                .unwrap();
+            for (addr, len) in remaining {
+                let _ = (driver.unmap)(addr, len);
+            }
+            let _ = (driver.executable_destroy)(worker_exec);
+            let _ = (driver.stream_destroy)(worker_stream);
+            let _ = (driver.module_unload)(worker_module);
+            let _ = (driver.release_address)(slab_va, slab_bytes);
+            let _ = (driver.host_unregister)(worker_ctrl_host as Handle);
+            crate::os::unmap_host(worker_ctrl_host, 4096);
+            let _ = (driver.context_destroy)(context);
+        }
     }
 }

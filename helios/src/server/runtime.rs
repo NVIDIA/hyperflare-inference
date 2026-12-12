@@ -1363,11 +1363,12 @@ impl ModelRuntime {
                     .as_ref()
                     .and_then(|binding| {
                         let copy_gate = binding.copy_gate();
+                        let gpu_codecs = binding.gpu_codecs();
                         binding
                             .take()
-                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate))
+                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate, gpu_codecs))
                     })
-                    .map(|(prepared, gpu_cubins, copy_gate)| {
+                    .map(|(prepared, gpu_cubins, copy_gate, gpu_codecs)| {
                         if let Some(rank) = prepared.geometry.first() {
                             worker_metrics.codec_placement(rank.placement);
                         }
@@ -1376,7 +1377,12 @@ impl ModelRuntime {
                                 eprintln!("warning: {warning}");
                             }
                         }
-                        crate::offload::open(prepared, gpu_cubins, copy_gate)
+                        crate::offload::open_with_shared_gpu_codecs(
+                            prepared,
+                            gpu_cubins,
+                            copy_gate,
+                            gpu_codecs,
+                        )
                     })
                     .transpose()?;
                 // SAFETY: start's caller retains all prepared resources through
@@ -1878,6 +1884,24 @@ impl ModelRuntime {
     /// Current VMM sleep state sampled without blocking the model worker loop.
     pub fn sleep_status(&self) -> crate::execution::SleepStatus {
         *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Whether a VMM sleep controller is attached to this runtime.
+    pub fn has_sleep_controller(&self) -> bool {
+        self.sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+    /// Preferred sleep level for this runtime's hardware topology (`Level2` on integrated GPUs,
+    /// `Level1` on discrete GPUs).
+    pub fn default_sleep_level(&self) -> crate::execution::SleepLevel {
+        self.sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(crate::execution::SleepLevel::Level1, |c| {
+                c.default_sleep_level()
+            })
     }
     /// Pre-validate sleep feasibility before pausing HTTP admission.
     pub fn validate_sleep(&self, level: crate::execution::SleepLevel) -> Result<()> {
@@ -2755,6 +2779,13 @@ impl<'a> Worker<'a> {
         // refusing new export pins so GPU KV cache can be evicted completely without UAF.
         if self.store.is_some() {
             self.draining_for_sleep = true;
+            // Discard pending/deferred outbound publications before draining so in-flight
+            // completions never trigger new outbound store submissions during sleep drain.
+            let _ = self.scheduler.take_publications();
+            self.deferred_stores.clear();
+            self.queue_retry_seq.clear();
+            self.deferred_copyouts.clear();
+            self.yield_capture_priority = false;
             loop {
                 let _ = self.service_store()?;
                 let stats = self.store.as_ref().unwrap().stats();
@@ -5361,6 +5392,14 @@ impl<'a> Worker<'a> {
         self.store_outbound_in_flight = store_stats.outbound_in_flight;
         let retry = current_progress != self.store_progress;
         self.store_progress = current_progress;
+        if self.draining_for_sleep {
+            let _ = self.scheduler.take_publications();
+            self.metrics.store(store.stats());
+            for handle in requeued {
+                self.requeue(handle, false);
+            }
+            return Ok(progress);
+        }
         let mut pending = Pending::new();
         for publication in self.scheduler.take_publications() {
             pending.claim(publication, None, true);
@@ -7734,8 +7773,12 @@ mod tests {
         )
         .unwrap();
         let mem_shared = mem_prep.into_shared().unwrap();
-        let mem_binding =
-            crate::offload::Binding::new(SeleneBinding::new(mem_shared, 0), Vec::new(), None);
+        let mem_binding = crate::offload::Binding::new(
+            SeleneBinding::new(mem_shared, 0),
+            Vec::new(),
+            None,
+            crate::offload::GpuCodecSleepHandle::default(),
+        );
         assert!(validate_rank_process_offload(None, Some(&mem_binding)).is_ok());
         let err = validate_rank_process_offload(Some(&peers_one), Some(&mem_binding))
             .unwrap_err()
@@ -7871,8 +7914,12 @@ mod tests {
         )
         .unwrap();
         startup.attach(prep, &NoCopies).unwrap();
-        let pool_binding =
-            crate::offload::Binding::new(startup.binding(0).unwrap(), Vec::new(), None);
+        let pool_binding = crate::offload::Binding::new(
+            startup.binding(0).unwrap(),
+            Vec::new(),
+            None,
+            crate::offload::GpuCodecSleepHandle::default(),
+        );
 
         // Before join_rank_zero: rejected with the single-process error.
         let pre_join_err = validate_rank_process_offload(Some(&peers_one), Some(&pool_binding))

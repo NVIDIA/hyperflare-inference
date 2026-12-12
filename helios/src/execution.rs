@@ -22,7 +22,8 @@ pub mod roce_proxy;
 pub mod roce_fabric;
 mod sleep;
 pub use sleep::{
-    CacheResetReport, SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome,
+    CacheResetReport, IdleSleepLevel, SleepController, SleepLevel, SleepOutcome, SleepStatus,
+    WakeOutcome, parse_sleep_on_idle,
 };
 mod threaded;
 mod watchdog;
