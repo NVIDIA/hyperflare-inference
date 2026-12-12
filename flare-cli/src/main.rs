@@ -391,6 +391,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(fraction) = args.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
+    if args.speculative_surplus_cusum {
+        config["speculative_surplus_cusum"] = true.into();
+    }
+    if let Some(cutoff) = args.speculative_batch_cutoff {
+        config["speculative_batch_cutoff"] = cutoff.into();
+    }
     if let Some(name) = args.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }

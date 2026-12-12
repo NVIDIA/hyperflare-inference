@@ -185,7 +185,13 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   or best-effort last eligible message when timing estimates are absent and
   fraction > 0); zero snapshot capacity disables all cuts. A distinct terminal
   endpoint earns allowance from completed decode (at most one zero-priced
-  discovery copy before snapshot cost is measured).
+  discovery copy before snapshot cost is measured). `--speculative-surplus-cusum`
+  (default off; `flare run` and `flare orbit run`, rejected on diffusion-only
+  cores) enables two-sided Page CUSUM regime-shift soft-trimming on speculative
+  allocation-surplus rings, and `--speculative-batch-cutoff BATCH` (default
+  unset, integer `>= 1`; `flare run` and `flare orbit run`, rejected on
+  diffusion-only cores) retires adaptive speculative widths above `1` for batch
+  capacities `>= BATCH` ([scheduling runtime](scheduling-runtime-design.md)).
 - **Load-time capacity reductions.** `--max-concurrency` and `--mtp-draft-tokens`
   must fit prepared capacities (concurrency 3 uses batch-4). Actual `D` is
   never inferred from `W`; uncaptured draft reductions fail before GPU

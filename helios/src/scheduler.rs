@@ -1348,12 +1348,25 @@ impl RequestScheduler {
             .map_or(&[], |index| self.speculative_catalog[index].1.as_slice())
     }
     fn refresh_speculative_catalog(&mut self) {
-        self.speculative_catalog = speculation::graph_catalog(
+        let mut catalog = speculation::graph_catalog(
             self.costs.batches(GraphKind::Speculative),
             &self.speculative_widths,
             self.speculative_fixed_width,
             self.limits.request_slots,
         );
+        if self.speculative_fixed_width.is_none()
+            && let Some(cutoff) = self.policy.speculative_batch_cutoff
+        {
+            for (batch, widths) in &mut catalog {
+                if *batch >= cutoff {
+                    widths.retain(|&w| w <= 1);
+                    if widths.is_empty() {
+                        widths.push(1);
+                    }
+                }
+            }
+        }
+        self.speculative_catalog = catalog;
     }
     /// Restricts scheduling to graph shapes present in the loaded execution manifest.
     pub fn speculative_graphs(&mut self, shapes: &[(usize, usize)]) -> Result<()> {

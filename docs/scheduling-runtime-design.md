@@ -106,7 +106,12 @@ two completed-round corrections adjust pricing:
   ratio at quota `r = (P - b)/b`, scaled by `(1 - 1/b) * min(alpha, 1.0)`
   (where `alpha` is `adaptive_verification_alpha`), clamped `[1.0, 2.0]`, and
   capped by `draft_budget` (identically `1.0` for `b = 1`, uncrowded shapes,
-  mean shifts, and between-request heterogeneity).
+  mean shifts, and between-request heterogeneity). When
+  `PolicyConfig::speculative_surplus_cusum` is enabled, an `O(1)` two-sided
+  Page CUSUM detector over depth-1 acceptance observations (`alpha = 0.04`,
+  slack `k = 0.10`, threshold `h = 1.20`, 16-sample warmup) soft-trims both
+  rings chronologically to the 8 newest observations on an alarm so surplus
+  tables remain immediately warm (`>= 4` samples).
 
 Ordinary selection uses calibrated means plus surplus; funded acceptance
 learning adds Hoeffding UCB `min(1, calibrated_mean + sqrt(ln(20) / (2 *
@@ -539,6 +544,8 @@ concurrent decoders or mutate VRAM for rejected requests:
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates (`> 0`) |
 | `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies |
 | `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
+| `speculative_surplus_cusum` | `false` | Enable two-sided Page CUSUM soft-trim on speculative surplus history rings |
+| `speculative_batch_cutoff` | `None` | Batch capacity (`>= 1`) at or above which adaptive speculative catalogs retain only width `1` |
 
 Coefficients express throughput/cadence preferences, not latency guarantees
 (zero disables a term). `flare run` defaults to `--scheduler-policy balanced`;
@@ -547,7 +554,9 @@ Coefficients express throughput/cadence preferences, not latency guarantees
 fairness, output-token value, and terminal terms) and
 `DiffusionPolicyConfig::throughput()` (zeroing `delivery_fairness` and
 `step_age_price`). `--scheduler-terminal-value`, `--scheduler-terminal-age-price`,
-and `--mtp-adaptive-verification-alpha` override those fields ([CLI design](cli-design.md)).
+`--scheduler-checkpoint-extra-work-fraction`, `--mtp-adaptive-verification-alpha`,
+`--speculative-surplus-cusum`, and `--speculative-batch-cutoff` override those
+fields ([CLI design](cli-design.md)).
 
 `DiffusionPolicyConfig` (`helios/src/scheduler/diffusion.rs`, mirrored by
 `DiffusionUtilityConfig` in `scripts/scheduling_sim/diffusion.py`) sets the
