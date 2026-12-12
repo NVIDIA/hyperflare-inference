@@ -2858,6 +2858,7 @@ mod tests {
         let link = Link {
             connection: 7,
             namespace: [0; 32],
+            holder_recorded: true,
         };
         let put = (INSTANCE, NONCE, 2);
         core.puts.insert(
@@ -3177,6 +3178,7 @@ mod tests {
                 crate::pool::core::Proc {
                     pid: None,
                     pidfd: None,
+                    start_time: None,
                     exited: false,
                     claim_hw: 0,
                     put_hw: 0,
@@ -3582,6 +3584,7 @@ mod tests {
             super::super::core::Proc {
                 pid,
                 pidfd: None,
+                start_time: None,
                 exited: false,
                 claim_hw: 0,
                 put_hw: 0,
@@ -3601,6 +3604,7 @@ mod tests {
             link: Link {
                 connection: 1,
                 namespace: [0; 32],
+                holder_recorded: true,
             },
             transfer: 1,
             pending_windows: 0,
@@ -3950,6 +3954,7 @@ mod tests {
             super::super::core::Proc {
                 pid: None,
                 pidfd: None,
+                start_time: None,
                 exited: true,
                 claim_hw: 0,
                 put_hw: 0,
@@ -4073,6 +4078,7 @@ mod tests {
             super::super::core::Proc {
                 pid: None,
                 pidfd: Some(pidfd),
+                start_time: None,
                 exited: false,
                 claim_hw: 0,
                 put_hw: 0,
