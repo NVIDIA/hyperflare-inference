@@ -42,6 +42,11 @@ pub struct PolicyConfig {
     pub adaptive_verification_alpha: f64,
     pub checkpoint_extra_work_fraction: f64,
     pub coalescing_horizon_tokens: f64,
+    /// Enable two-sided Page CUSUM soft-trim on speculative surplus history rings.
+    pub speculative_surplus_cusum: bool,
+    /// Optional fluid-limit batch-size threshold at or above which multi-token
+    /// speculative graphs retire to width 1 when speculative width is adaptive.
+    pub speculative_batch_cutoff: Option<usize>,
 }
 
 impl Default for PolicyConfig {
@@ -58,6 +63,8 @@ impl Default for PolicyConfig {
             checkpoint_extra_work_fraction: 0.05,
             adaptive_verification_alpha: 1.0,
             coalescing_horizon_tokens: 64.0,
+            speculative_surplus_cusum: false,
+            speculative_batch_cutoff: None,
         }
     }
 }
@@ -97,6 +104,9 @@ impl PolicyConfig {
             .any(|v| !v.is_finite() || v < 0.0)
         {
             return Err("invalid scheduler utility coefficients or estimation intervals".into());
+        }
+        if self.speculative_batch_cutoff == Some(0) {
+            return Err("speculative batch cutoff must be at least 1 when set".into());
         }
         Ok(())
     }
@@ -319,6 +329,7 @@ impl RequestScheduler {
         policy.validate()?;
         self.policy = policy;
         self.costs.advance_to(self.now_ns, policy.estimate_ttl_ns);
+        self.refresh_speculative_catalog();
         Ok(())
     }
 

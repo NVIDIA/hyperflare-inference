@@ -2861,6 +2861,8 @@ mod tests {
             ("mtp_adaptive_verification_alpha", json!(0.25)),
             ("scheduler_terminal_value", json!(1.0)),
             ("scheduler_checkpoint_extra_work_fraction", json!(0.1)),
+            ("speculative_surplus_cusum", json!(true)),
+            ("speculative_batch_cutoff", json!(8)),
         ] {
             let mut bad = base_config.clone();
             bad[key] = val;

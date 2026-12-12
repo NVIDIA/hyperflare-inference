@@ -25,6 +25,11 @@ const REQUEST_CALIBRATION_ANCHOR_FLOOR: f64 = 0.05;
 const SURPLUS_HISTORY_CAPACITY: usize = 256;
 const SURPLUS_MIN_SAMPLES: usize = 4;
 const SURPLUS_FACTOR_MAX: f64 = 2.0;
+const CUSUM_EWMA_ALPHA: f32 = 0.04;
+const CUSUM_SLACK_K: f32 = 0.10;
+const CUSUM_THRESHOLD_H: f32 = 1.20;
+const CUSUM_MIN_WARMUP: usize = 16;
+const CUSUM_RETAIN_SAMPLES: usize = 8;
 
 #[derive(Clone, Copy)]
 struct DepthCalibration {
@@ -126,11 +131,37 @@ impl RequestCalibration {
 /// for estimating the GPU causal prefix allocator's cross-lane order-statistic surplus.
 /// Depth-1 (`width = 2`) pairs are stored in a dedicated 256-entry ring so sustained
 /// `W=2` rounds keep depth-1 surplus fresh without evicting deeper (`depth >= 2`) curves.
+/// Retains the `keep` chronologically newest entries from a circular ring buffer,
+/// handling both pre-wrap (`len < capacity`, `next == 0`) and post-wrap (`len == capacity`) states.
+fn retain_newest_ring<T: Clone>(buf: &mut Vec<T>, next: &mut usize, keep: usize) {
+    let len = buf.len();
+    if len <= keep {
+        return;
+    }
+    let wrapped = len == SURPLUS_HISTORY_CAPACITY;
+    let mut newest = Vec::with_capacity(keep);
+    for i in 0..keep {
+        let idx = if wrapped {
+            (*next + len - keep + i) % len
+        } else {
+            len - keep + i
+        };
+        newest.push(buf[idx].clone());
+    }
+    *buf = newest;
+    *next = 0;
+}
+
 struct SurplusHistory {
     deep: Vec<(Vec<f32>, Vec<f32>)>,
     deep_next: usize,
     depth_one: Vec<(f32, f32)>,
     depth_one_next: usize,
+    // O(1) two-sided Page CUSUM running statistics over depth-1 acceptance observations.
+    cusum_mean: f32,
+    cusum_pos: f32,
+    cusum_neg: f32,
+    cusum_samples: usize,
 }
 
 impl SurplusHistory {
@@ -140,11 +171,16 @@ impl SurplusHistory {
             deep_next: 0,
             depth_one: Vec::with_capacity(SURPLUS_HISTORY_CAPACITY),
             depth_one_next: 0,
+            cusum_mean: 0.0,
+            cusum_pos: 0.0,
+            cusum_neg: 0.0,
+            cusum_samples: 0,
         }
     }
 
-    fn push(&mut self, actual: Vec<f32>, forecast: Vec<f32>) {
+    fn push(&mut self, actual: Vec<f32>, forecast: Vec<f32>, cusum_enabled: bool) {
         debug_assert_eq!(actual.len(), forecast.len());
+        let first_a0 = actual.first().copied();
         if let (Some(&a0), Some(&f0)) = (actual.first(), forecast.first()) {
             if self.depth_one.len() < SURPLUS_HISTORY_CAPACITY {
                 self.depth_one.push((a0, f0));
@@ -159,6 +195,38 @@ impl SurplusHistory {
             } else {
                 self.deep[self.deep_next] = (actual, forecast);
                 self.deep_next = (self.deep_next + 1) % SURPLUS_HISTORY_CAPACITY;
+            }
+        }
+        if cusum_enabled && let Some(a0) = first_a0 {
+            if self.cusum_samples == 0 {
+                self.cusum_mean = a0;
+                self.cusum_samples = 1;
+            } else {
+                // Two-sided Page CUSUM (Page 1954): O(1) per sample, invariant to ring wrap-around.
+                self.cusum_pos = (self.cusum_pos + (a0 - self.cusum_mean) - CUSUM_SLACK_K).max(0.0);
+                self.cusum_neg = (self.cusum_neg + (self.cusum_mean - a0) - CUSUM_SLACK_K).max(0.0);
+                self.cusum_mean += CUSUM_EWMA_ALPHA * (a0 - self.cusum_mean);
+                self.cusum_samples += 1;
+                if self.cusum_samples >= CUSUM_MIN_WARMUP
+                    && (self.cusum_pos > CUSUM_THRESHOLD_H || self.cusum_neg > CUSUM_THRESHOLD_H)
+                {
+                    // Soft-trim both rings to the chronologically newest entries (>= SURPLUS_MIN_SAMPLES)
+                    // rather than wiping to empty, keeping surplus estimation immediately warm.
+                    retain_newest_ring(
+                        &mut self.depth_one,
+                        &mut self.depth_one_next,
+                        CUSUM_RETAIN_SAMPLES,
+                    );
+                    retain_newest_ring(&mut self.deep, &mut self.deep_next, CUSUM_RETAIN_SAMPLES);
+                    let n = self.depth_one.len();
+                    if n > 0 {
+                        self.cusum_mean =
+                            self.depth_one.iter().map(|(a, _)| *a).sum::<f32>() / n as f32;
+                    }
+                    self.cusum_pos = 0.0;
+                    self.cusum_neg = 0.0;
+                    self.cusum_samples = n;
+                }
             }
         }
     }
@@ -433,8 +501,18 @@ impl Forecasts {
             )
     }
 
+    #[cfg(test)]
     pub(super) fn observe_surplus(&mut self, actual: Vec<f32>, forecast: Vec<f32>) {
-        self.surplus.push(actual, forecast);
+        self.surplus.push(actual, forecast, false);
+    }
+
+    pub(super) fn observe_surplus_with_cusum(
+        &mut self,
+        actual: Vec<f32>,
+        forecast: Vec<f32>,
+        cusum_reset: bool,
+    ) {
+        self.surplus.push(actual, forecast, cusum_reset);
     }
 
     pub(super) fn surplus_table(&self, depth: usize) -> Option<SurplusTable> {
@@ -746,7 +824,11 @@ impl RequestScheduler {
                 if gpu_confidence { self.forecasts.observe_population(depth, prefix); }
             }
             if !host_pred.is_empty() {
-                self.forecasts.observe_surplus(actual_cal, std::mem::take(&mut host_pred));
+                self.forecasts.observe_surplus_with_cusum(
+                    actual_cal,
+                    std::mem::take(&mut host_pred),
+                    self.policy.speculative_surplus_cusum,
+                );
             }
             if gpu_confidence {
                 let mut prev_realized = 1.0f64;
@@ -1037,4 +1119,85 @@ impl RequestScheduler {
 /// Expected tokens from a round of `width` positions with powered prefix survival.
 pub(super) fn forecast_tokens(powered: &[f64], width: usize) -> f64 {
     f64::from(width != 0) + powered[..width.saturating_sub(1)].iter().sum::<f64>()
+}
+
+#[cfg(test)]
+mod cusum_tests {
+    use super::*;
+
+    #[test]
+    fn cusum_detects_realistic_shift_after_ring_wraparound_and_preserves_newest_chronologically() {
+        let mut h = SurplusHistory::new();
+        // Push 300 samples (> 256) so the circular buffer wraps well past index 0 (next = 44).
+        for _ in 0..300 {
+            h.push(vec![0.90, 0.70], vec![0.85, 0.65], true);
+        }
+        assert_eq!(h.depth_one.len(), SURPLUS_HISTORY_CAPACITY);
+        assert_eq!(h.depth_one_next, 300 % SURPLUS_HISTORY_CAPACITY);
+        assert_eq!(h.deep.len(), SURPLUS_HISTORY_CAPACITY);
+
+        // Apply a realistic acceptance shift (0.90 -> 0.50, delta = -0.40) after wrap-around.
+        for _ in 0..6 {
+            h.push(vec![0.50, 0.30], vec![0.85, 0.65], true);
+        }
+        assert!(
+            h.depth_one.len() <= CUSUM_RETAIN_SAMPLES + 2,
+            "Page CUSUM should soft-trim wrapped ring on realistic 0.90->0.50 shift, got len={}",
+            h.depth_one.len()
+        );
+        assert!(
+            h.depth_one.len() >= SURPLUS_MIN_SAMPLES && h.deep.len() >= SURPLUS_MIN_SAMPLES,
+            "soft-trim must keep both rings warm (>= SURPLUS_MIN_SAMPLES)"
+        );
+        // Verify newest retained entries are the post-shift 0.50 observations (not stale slots 250..255!).
+        let newest_a0 = h.depth_one.last().unwrap().0;
+        assert!((newest_a0 - 0.50).abs() < 1e-6);
+        assert!(
+            h.build_table(2).is_some(),
+            "deep surplus table must stay immediately usable"
+        );
+    }
+
+    #[test]
+    fn cusum_ignores_single_sample_outlier_after_wraparound() {
+        let mut h = SurplusHistory::new();
+        for _ in 0..270 {
+            h.push(vec![0.90, 0.70], vec![0.85, 0.65], true);
+        }
+        // Single severe outlier must not trigger a trim.
+        h.push(vec![0.05, 0.01], vec![0.85, 0.65], true);
+        assert_eq!(h.depth_one.len(), SURPLUS_HISTORY_CAPACITY);
+        // Returning to steady state decays accumulated statistic back down cleanly.
+        for _ in 0..10 {
+            h.push(vec![0.90, 0.70], vec![0.85, 0.65], true);
+        }
+        assert_eq!(h.depth_one.len(), SURPLUS_HISTORY_CAPACITY);
+    }
+
+    #[test]
+    fn cusum_ignores_bimodal_alternating_steady_state() {
+        let mut h = SurplusHistory::new();
+        for i in 0..300 {
+            let a = if i % 2 == 0 { 0.95 } else { 0.25 };
+            h.push(vec![a, a * 0.6], vec![0.60, 0.36], true);
+        }
+        assert_eq!(
+            h.depth_one.len(),
+            SURPLUS_HISTORY_CAPACITY,
+            "alternating bimodal steady state must not false-trigger CUSUM"
+        );
+    }
+
+    #[test]
+    fn retain_newest_ring_unwraps_straddling_boundary_in_order() {
+        let mut ring: Vec<usize> = (0..SURPLUS_HISTORY_CAPACITY).collect();
+        // Simulate 3 writes past wrap: slots 0, 1, 2 hold newest values 1000, 1001, 1002; next = 3.
+        ring[0] = 1000;
+        ring[1] = 1001;
+        ring[2] = 1002;
+        let mut next = 3;
+        retain_newest_ring(&mut ring, &mut next, 6);
+        assert_eq!(ring, vec![253, 254, 255, 1000, 1001, 1002]);
+        assert_eq!(next, 0);
+    }
 }

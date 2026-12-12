@@ -12600,3 +12600,35 @@ fn packed_prefill_honors_active_age_cold_seed_backoff_and_upward_secant_guard() 
         "zero-age concurrent burst must preserve immediate full packed discovery"
     );
 }
+
+#[test]
+fn speculative_batch_cutoff_validates_and_retires_wide_adaptive_batches() {
+    let mut scheduler = engine(16, true);
+    assert!(
+        scheduler
+            .configure_policy(PolicyConfig {
+                speculative_batch_cutoff: Some(0),
+                ..PolicyConfig::default()
+            })
+            .is_err()
+    );
+    assert_eq!(scheduler.speculative_widths_for(4), &[1, 2, 4, 8]);
+    assert_eq!(scheduler.speculative_widths_for(8), &[1, 2, 4, 8]);
+    assert_eq!(scheduler.speculative_widths_for(16), &[1, 2, 4, 8]);
+
+    scheduler
+        .configure_policy(PolicyConfig {
+            speculative_batch_cutoff: Some(8),
+            ..PolicyConfig::default()
+        })
+        .unwrap();
+    assert_eq!(scheduler.speculative_widths_for(1), &[1, 2, 4, 8]);
+    assert_eq!(scheduler.speculative_widths_for(4), &[1, 2, 4, 8]);
+    assert_eq!(scheduler.speculative_widths_for(8), &[1]);
+    assert_eq!(scheduler.speculative_widths_for(16), &[1]);
+
+    // Explicit fixed speculative width takes precedence over adaptive batch cutoff.
+    scheduler.fixed_speculative_width(Some(4)).unwrap();
+    assert_eq!(scheduler.speculative_widths_for(8), &[4]);
+    assert_eq!(scheduler.speculative_widths_for(16), &[4]);
+}

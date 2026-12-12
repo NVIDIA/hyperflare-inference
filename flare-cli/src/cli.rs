@@ -688,6 +688,8 @@ impl OrbitPush {
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
+            speculative_surplus_cusum: false,
+            speculative_batch_cutoff: None,
             bypass_performance_check: false,
             serving: self.serving.clone(),
         }
@@ -807,6 +809,14 @@ pub struct OrbitRun {
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
 
+    /// Enable two-sided Page CUSUM soft-trim on speculative surplus history rings.
+    #[arg(long, help_heading = "Serving options")]
+    pub speculative_surplus_cusum: bool,
+
+    /// Optional batch-size cutoff at or above which adaptive multi-token speculation retires to width 1.
+    #[arg(long, value_name = "BATCH", value_parser = speculative_batch_cutoff, help_heading = "Serving options")]
+    pub speculative_batch_cutoff: Option<usize>,
+
     /// File on rank zero's node containing the serving API key; overrides its [server].api_key.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
@@ -862,6 +872,12 @@ impl OrbitRun {
         if let Some(fraction) = self.scheduler_checkpoint_extra_work_fraction {
             options.extend(["--scheduler-checkpoint-extra-work-fraction".into(), fraction.to_string()]);
         }
+        if self.speculative_surplus_cusum {
+            options.push("--speculative-surplus-cusum".into());
+        }
+        if let Some(cutoff) = self.speculative_batch_cutoff {
+            options.extend(["--speculative-batch-cutoff".into(), cutoff.to_string()]);
+        }
         if let Some(path) = &self.api_key_file {
             options.extend(["--api-key-file".into(), path.display().to_string()]);
         }
@@ -896,6 +912,8 @@ impl OrbitRun {
             scheduler_terminal_value: self.scheduler_terminal_value,
             scheduler_terminal_age_price: self.scheduler_terminal_age_price,
             scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
+            speculative_surplus_cusum: self.speculative_surplus_cusum,
+            speculative_batch_cutoff: self.speculative_batch_cutoff,
             bypass_performance_check: false,
             serving: self.serving.clone(),
         }
@@ -1062,6 +1080,14 @@ pub struct Run {
     /// Terminal checkpoints also earn allowance from completed decode work.
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+
+    /// Enable two-sided Page CUSUM soft-trim on speculative surplus history rings.
+    #[arg(long, help_heading = "Serving options")]
+    pub speculative_surplus_cusum: bool,
+
+    /// Optional batch-size cutoff at or above which adaptive multi-token speculation retires to width 1.
+    #[arg(long, value_name = "BATCH", value_parser = speculative_batch_cutoff, help_heading = "Serving options")]
+    pub speculative_batch_cutoff: Option<usize>,
 
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
     #[arg(long, help_heading = "Serving options")]
@@ -1342,6 +1368,14 @@ fn verification_alpha(value: &str) -> Result<f64, String> {
         .ok()
         .filter(|v| v.is_finite() && *v > 0.0)
         .ok_or_else(|| "adaptive verification alpha must be finite and greater than zero".into())
+}
+
+fn speculative_batch_cutoff(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "speculative batch cutoff must be a positive integer".into())
 }
 
 impl std::ops::Deref for Run {
@@ -1670,6 +1704,75 @@ mod tests {
         for value in ["0", "0.05", "1"] {
             assert!(Cli::try_parse_from(["flare", "run", "model", "--scheduler-checkpoint-extra-work-fraction", value]).is_ok());
         }
+    }
+
+    #[test]
+    fn speculative_scheduler_controls_parse_validate_and_forward_in_orbit() {
+        let defaults = run(&["flare", "run", "model"]);
+        assert!(!defaults.speculative_surplus_cusum);
+        assert_eq!(defaults.speculative_batch_cutoff, None);
+
+        for bad in ["0", "-1", "1.5", "NaN", "abc"] {
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model",
+                    &format!("--speculative-batch-cutoff={bad}")
+                ])
+                .is_err()
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "orbit",
+                    "run",
+                    "model",
+                    &format!("--speculative-batch-cutoff={bad}")
+                ])
+                .is_err()
+            );
+        }
+
+        let configured = run(&[
+            "flare",
+            "run",
+            "model",
+            "--speculative-surplus-cusum",
+            "--speculative-batch-cutoff",
+            "8",
+        ]);
+        assert!(configured.speculative_surplus_cusum);
+        assert_eq!(configured.speculative_batch_cutoff, Some(8));
+
+        let parsed = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model",
+            "--speculative-surplus-cusum",
+            "--speculative-batch-cutoff",
+            "16",
+        ])
+        .unwrap();
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Run(orbit),
+            ..
+        }) = parsed.command
+        else {
+            panic!("expected orbit run");
+        };
+        assert!(orbit.speculative_surplus_cusum);
+        assert_eq!(orbit.speculative_batch_cutoff, Some(16));
+        assert_eq!(orbit.run_args().speculative_surplus_cusum, true);
+        assert_eq!(orbit.run_args().speculative_batch_cutoff, Some(16));
+        let forwarded = orbit.rank_zero_options();
+        assert!(forwarded.contains(&"--speculative-surplus-cusum".to_string()));
+        assert!(
+            forwarded
+                .windows(2)
+                .any(|w| w == ["--speculative-batch-cutoff", "16"])
+        );
     }
 
     #[test]

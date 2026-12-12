@@ -479,6 +479,34 @@ impl Bootstrap {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .ok_or("adaptive verification alpha must be finite and greater than zero")?;
         }
+        if let Some(value) = object
+            .get("speculative_surplus_cusum")
+            .filter(|v| !v.is_null())
+        {
+            reject_for_diffusion(
+                model.contract.is_diffusion_only(),
+                "speculative_surplus_cusum",
+            )?;
+            scheduling_policy.speculative_surplus_cusum = value
+                .as_bool()
+                .ok_or("speculative_surplus_cusum must be a boolean")?;
+        }
+        if let Some(value) = object
+            .get("speculative_batch_cutoff")
+            .filter(|v| !v.is_null())
+        {
+            reject_for_diffusion(
+                model.contract.is_diffusion_only(),
+                "speculative_batch_cutoff",
+            )?;
+            scheduling_policy.speculative_batch_cutoff = Some(
+                value
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .ok_or("speculative_batch_cutoff must be a positive integer or null")?,
+            );
+        }
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
@@ -896,6 +924,8 @@ mod tests {
             assert_eq!(defaults.server.scheduling_policy.terminal_value, 256.0);
             assert_eq!(defaults.server.scheduling_policy.terminal_age_price, 1.0);
             assert_eq!(defaults.server.scheduling_policy.checkpoint_extra_work_fraction, 0.05);
+            assert!(!defaults.server.scheduling_policy.speculative_surplus_cusum);
+            assert_eq!(defaults.server.scheduling_policy.speculative_batch_cutoff, None);
             if preference == "balanced" {
                 assert_eq!(
                     defaults.server.diffusion_scheduling_policy,
@@ -947,6 +977,62 @@ mod tests {
                 configured["mtp_adaptive_verification_alpha"] = invalid;
                 assert!(Bootstrap::load(&configured.to_string(), &manifest).err().unwrap()
                     .to_string().contains("adaptive verification alpha"));
+            }
+            configured["mtp_adaptive_verification_alpha"] = 0.5.into();
+            for (cusum_val, expected_cusum) in [
+                (json!(true), true),
+                (json!(false), false),
+                (json!(null), false),
+            ] {
+                let mut overrides = configured.clone();
+                overrides["speculative_surplus_cusum"] = cusum_val;
+                let loaded = Bootstrap::load(&overrides.to_string(), &manifest).unwrap();
+                assert_eq!(
+                    loaded.server.scheduling_policy.speculative_surplus_cusum,
+                    expected_cusum
+                );
+            }
+            for invalid in [json!(1), json!("true"), json!([])] {
+                let mut overrides = configured.clone();
+                overrides["speculative_surplus_cusum"] = invalid;
+                assert!(
+                    Bootstrap::load(&overrides.to_string(), &manifest)
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("speculative_surplus_cusum")
+                );
+            }
+            for (cutoff_val, expected_cutoff) in [
+                (json!(1), Some(1)),
+                (json!(8), Some(8)),
+                (json!(null), None),
+            ] {
+                let mut overrides = configured.clone();
+                overrides["speculative_batch_cutoff"] = cutoff_val;
+                let loaded = Bootstrap::load(&overrides.to_string(), &manifest).unwrap();
+                assert_eq!(
+                    loaded.server.scheduling_policy.speculative_batch_cutoff,
+                    expected_cutoff
+                );
+            }
+            for invalid in [json!(0), json!(-1), json!(1.5), json!("8"), json!(true)] {
+                let mut overrides = configured.clone();
+                overrides["speculative_batch_cutoff"] = invalid;
+                assert!(
+                    Bootstrap::load(&overrides.to_string(), &manifest)
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("speculative_batch_cutoff")
+                );
+            }
+            for key in ["speculative_surplus_cusum", "speculative_batch_cutoff"] {
+                let err = reject_for_diffusion(true, key).unwrap_err().to_string();
+                assert!(
+                    err.contains("not supported for diffusion models") && err.contains(key),
+                    "{err}"
+                );
             }
         }
         assert_eq!(
