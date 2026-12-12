@@ -88,11 +88,17 @@ Locking and routing in `gpu` mode:
   `ZKV1` restores decode on the CPU pool over async H2D DMA.
 
 Both `cpu` and `gpu` modes advertise `[ZKV1, GKV1]` across single-process local
-tiers, single-process pools (including single-host `TP >= 2`), and standalone
-multi-host `--rank` local disk (mismatched rank modes fail startup handshake).
-Multi-host `--rank` combined with `--prefix-cache-pool` rejects active
-compression at startup, and `selene-manager` negotiates raw-only and excludes
-packed records (including all-literal v4) for multi-process sessions. Running
+tiers, single-process pools (including single-host `TP >= 2`), standalone
+multi-host `--rank` local disk, and multi-host `--rank` + `--prefix-cache-pool`
+(both pool-only and combined with local `--prefix-cache-disk`; rank rendezvous
+and `RankAttach` handshakes reject mismatched compression modes across ranks at
+startup, and rank 0 merges per-rank v4/literal metadata into world-wide packed
+offers for pool puts and host-tier exports). Multi-process packed pool paths
+(pool-only and combined with local disk, using `ZKV1` wire envelopes over shared
+memory and per-rank TCP) are exercised in in-process CPU tests (single-process
+tests additionally cover mixed `ZKV1` and `GKV1` profiles); spawned-process
+packed pool runs and physical multi-host GPU serving (live CUDA `GKV1`
+encode/decode across distinct hosts) require separate qualification. Running
 with `off` incurs zero codec overhead, misses packed pool records, and **prunes
 v4 `.ckpt` files** during startup scan of an exclusive local
 `--prefix-cache-disk` directory. Any `selene-manager` sharing a root with codec

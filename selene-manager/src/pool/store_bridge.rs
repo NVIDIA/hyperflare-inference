@@ -409,15 +409,7 @@ impl Core {
             return Ok(());
         };
         let descriptor = self.scopes[&scope].valid.descriptor.clone();
-        if m.packed.is_some() && self.sessions[&sid].ranks.is_some() {
-            self.put_refusal(
-                sid,
-                put_id,
-                v2::Reason::Invalid,
-                "packed storage is not supported for multi-process puts",
-            );
-            return Ok(());
-        }
+
         let next_child = match m
             .next_child
             .as_ref()
@@ -439,6 +431,15 @@ impl Core {
         let descendant_row = m.descendant_row;
         let row = m.row;
         let packed = m.packed;
+        if packed.is_some() && self.sessions[&sid].codec.is_none() {
+            self.put_refusal(
+                sid,
+                put_id,
+                v2::Reason::Invalid,
+                "packed put requires negotiated codec capabilities",
+            );
+            return Ok(());
+        }
         let raw_chain_pages = m.chain_pages;
         let Some(transfer) = self.new_store_transfer() else {
             self.put_refusal(sid, put_id, v2::Reason::Io, "the store is not available");
@@ -800,6 +801,31 @@ impl Core {
         {
             return Err(Violation::new("PutFilled for a put on the data channel"));
         }
+        if self.puts.get(&key).is_some_and(|rec| rec.packed) {
+            if !m.page_xxh3.is_empty() || m.has_row || !m.rank_sums.is_empty() {
+                return Err(Violation::new(
+                    "packed put windows do not carry raw checksums",
+                ));
+            }
+            let rec = &self.puts[&key];
+            let world = rec.mp.layout.world();
+            let parts: Vec<_> = (0..world)
+                .filter(|&rank| {
+                    rank == 0 || rec.legs.iter().all(|leg| leg.rank as usize != rank)
+                })
+                .map(|rank| {
+                    (
+                        rank,
+                        flare_selene::shared::SliceSums {
+                            pages: Vec::new(),
+                            row: None,
+                        },
+                    )
+                })
+                .collect();
+            self.window_parts(ChanOwner::Put(key), m.index, parts, 0);
+            return Ok(());
+        }
         if self
             .puts
             .get(&key)
@@ -839,6 +865,9 @@ impl Core {
         let Some(rec) = self.puts.get_mut(&key) else {
             return;
         };
+        if rec.packed {
+            return self.put_window_filled(key, index, Vec::new(), None);
+        }
         let mp = &mut rec.mp;
         if mp.layout.world() == 1 {
             let whole = stated.into_iter().next().unwrap();
@@ -1061,7 +1090,7 @@ impl Core {
         // A multi-process writer's ranks cannot state whole-page checksums; the record keeps
         // the ones the manager computed over the assembled windows.
         let mut metadata = m.metadata.clone();
-        if rec.mp.layout.world() > 1 {
+        if rec.mp.layout.world() > 1 && !rec.packed {
             let mp = &rec.mp;
             let header = Header::decode(&metadata).expect("validated above");
             let pages: Option<Vec<u64>> = (0..header.tail_pages as usize)

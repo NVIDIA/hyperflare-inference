@@ -80,11 +80,39 @@ const MAINTENANCE_DEFER_LIMIT: usize = 8;
 pub struct DiskRecord {
     pub path: PathBuf,
     pub header: Header,
+    /// Shard-wide packed summary across every rank holding this record (default when
+    /// single-process or all ranks hold raw v3 files).
+    pub shard_packed: crate::shared::packed::ShardPacked,
     /// Reserved or committed file length. Unreserved DRAM records and
     /// discarded writes consume zero disk bytes.
     pub bytes: u64,
     /// A failed record remains indexed while its children refer to it.
     failed: bool,
+}
+
+impl DiskRecord {
+    pub(crate) fn is_packed(&self) -> bool {
+        self.header.packed.is_some() || self.shard_packed.packed
+    }
+
+    pub(crate) fn announced_packed(&self, row: bool, raw_bytes: u64) -> Option<(u64, Vec<Vec<u8>>)> {
+        let mut merged = crate::shared::packed::ShardPacked::from_header(&self.header);
+        merged.merge(&self.shard_packed);
+        if !merged.packed {
+            return None;
+        }
+        let bytes = match &self.header.packed {
+            Some(layout) => {
+                if row {
+                    layout.physical_bytes()
+                } else {
+                    layout.page_offset(layout.page_count())
+                }
+            }
+            None => raw_bytes,
+        };
+        Some((bytes, merged.required_profiles(row)))
+    }
 }
 
 /// Completion the transport reports to the disk store.
@@ -168,6 +196,9 @@ pub trait DiskTransport {
         Vec::new()
     }
     fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
+        None
+    }
+    fn take_shard_packed(&mut self, _id: super::JobId) -> Option<crate::shared::packed::ShardPacked> {
         None
     }
 }
@@ -2376,6 +2407,7 @@ impl DiskStore {
                 true,
                 DiskRecord {
                     path: record.path.clone(),
+                    shard_packed: crate::shared::packed::ShardPacked::from_header(&record.header),
                     header: record.header.clone(),
                     bytes: record.bytes,
                     failed: false,
@@ -2447,6 +2479,28 @@ impl DiskStore {
         self.flush_announcements();
     }
 
+    /// Merge shard-wide packed summaries gathered during multi-process startup agreement
+    /// onto scanned records before pool announcements begin.
+    pub fn set_shard_packed(
+        &mut self,
+        packed: HashMap<PrefixKey, crate::shared::packed::ShardPacked>,
+    ) {
+        for (key, summary) in packed {
+            if summary.packed
+                && let Some(node) = self.index.node_mut(&key)
+            {
+                node.location.shard_packed.merge(&summary);
+            }
+        }
+    }
+
+    pub(crate) fn take_shard_packed(
+        &mut self,
+        id: JobId,
+    ) -> Option<crate::shared::packed::ShardPacked> {
+        self.transport.take_shard_packed(id)
+    }
+
     /// What this tier announced for a complete record, as the next tier below
     /// memory: the entry a record spilled here is announced as.
     pub fn announced_entry(&self, key: &PrefixKey) -> Option<IndexEntry> {
@@ -2454,27 +2508,17 @@ impl DiskStore {
         if !self.announce.as_ref()?.view.contains(key) {
             return None;
         }
-        let (bytes, packed, required_profiles) = match &node.location.header.packed {
-            Some(layout) => (
-                if node.row {
-                    layout.physical_bytes()
-                } else {
-                    layout.page_offset(layout.page_count())
-                },
-                true,
-                layout.required_profiles(node.row),
-            ),
-            None => (
-                node.tail_pages as u64 * self.layout.page_record_bytes
-                    + if node.row {
-                        self.layout.row_record_bytes
-                    } else {
-                        0
-                    },
-                false,
-                Vec::new(),
-            ),
-        };
+        let raw_bytes = node.tail_pages as u64 * self.layout.page_record_bytes
+            + if node.row {
+                self.layout.row_record_bytes
+            } else {
+                0
+            };
+        let (bytes, packed, required_profiles) =
+            match node.location.announced_packed(node.row, raw_bytes) {
+                Some((bytes, profiles)) => (bytes, true, profiles),
+                None => (raw_bytes, false, Vec::new()),
+            };
         Some(IndexEntry {
             key: *key,
             parent: node.parent,
@@ -2505,14 +2549,13 @@ impl DiskStore {
                         .node(&notice.key)
                         .filter(|n| !n.location.header.replicated())
                     {
-                        let packed = node.location.header.packed.as_ref().map(|layout| {
-                            let bytes = if notice.row {
-                                layout.physical_bytes()
+                        let raw_bytes = node.tail_pages as u64 * self.layout.page_record_bytes
+                            + if notice.row {
+                                self.layout.row_record_bytes
                             } else {
-                                layout.page_offset(layout.page_count())
+                                0
                             };
-                            (bytes, layout.required_profiles(notice.row))
-                        });
+                        let packed = node.location.announced_packed(notice.row, raw_bytes);
                         a.view.announce_packed(&notice, notice.parent, packed);
                     }
                 }
@@ -3056,6 +3099,7 @@ impl DiskStore {
         let temporary = self.directory().join(record::temporary_name(&key));
         let location = DiskRecord {
             path: path.clone(),
+            shard_packed: crate::shared::packed::ShardPacked::from_header(&header),
             header: header.clone(),
             bytes,
             failed: false,
@@ -3105,7 +3149,17 @@ impl DiskStore {
         result: Result<u64>,
         header: Option<Header>,
     ) -> Result<()> {
-        self.finish_record(key, result, header, true)
+        self.finish_record(key, result, header, None, true)
+    }
+
+    pub(crate) fn commit_record_with_packed(
+        &mut self,
+        key: PrefixKey,
+        result: Result<u64>,
+        header: Option<Header>,
+        shard_packed: Option<crate::shared::packed::ShardPacked>,
+    ) -> Result<()> {
+        self.finish_record(key, result, header, shard_packed, true)
     }
 
     fn finish_record(
@@ -3113,6 +3167,7 @@ impl DiskStore {
         key: PrefixKey,
         result: Result<u64>,
         header: Option<Header>,
+        shard_packed: Option<crate::shared::packed::ShardPacked>,
         prior_readable: bool,
     ) -> Result<()> {
         self.stats.progress += 1;
@@ -3123,6 +3178,11 @@ impl DiskStore {
                 .ok_or_else(|| invalid("cannot commit an unindexed host record"))?;
             if let Some(header) = header {
                 node.location.header = header;
+            }
+            node.location.shard_packed =
+                crate::shared::packed::ShardPacked::from_header(&node.location.header);
+            if let Some(summary) = shard_packed {
+                node.location.shard_packed.merge(&summary);
             }
             if node.location.header.replicated() {
                 self.stats.packed_records[1] += 1;
@@ -3910,6 +3970,7 @@ impl DiskStore {
         self.stats.progress += 1;
         match event {
             TransportEvent::Stored { id, result, header } => {
+                let shard_packed = self.transport.take_shard_packed(id);
                 if self.outbound.contains_key(&id)
                     && result.as_ref().err().is_some_and(|e| {
                         e.carried().is_some_and(|e| e.is::<disk::ReplicaMismatch>())
@@ -3917,10 +3978,11 @@ impl DiskStore {
                 {
                     self.stats.abandoned_stores += 1;
                 }
-                self.finish_outbound(id, result, header.map(|h| *h), true, events);
+                self.finish_outbound(id, result, header.map(|h| *h), shard_packed, true, events);
             }
             TransportEvent::StoreInvalidated { id, error } => {
-                self.finish_outbound(id, Err(error), None, false, events);
+                let _ = self.transport.take_shard_packed(id);
+                self.finish_outbound(id, Err(error), None, None, false, events);
             }
             TransportEvent::Fetched {
                 id,
@@ -4060,6 +4122,7 @@ impl DiskStore {
         id: JobId,
         result: Result<u64>,
         header: Option<Header>,
+        shard_packed: Option<crate::shared::packed::ShardPacked>,
         prior_readable: bool,
         events: &mut Vec<StoreEvent>,
     ) {
@@ -4070,7 +4133,13 @@ impl DiskStore {
             self.outbound_rate.observe(*bytes, job.started.elapsed());
         }
         let pressure = result.as_ref().err().is_some_and(Error::no_space);
-        let result = match self.finish_record(job.key, result.clone(), header, prior_readable) {
+        let result = match self.finish_record(
+            job.key,
+            result.clone(),
+            header,
+            shard_packed,
+            prior_readable,
+        ) {
             Ok(()) => result,
             Err(error) => Err(error),
         };
@@ -4314,7 +4383,7 @@ impl crate::store::TierStore for DiskStore {
     fn record_is_packed(&self, key: PrefixKey) -> bool {
         self.index
             .node(&key)
-            .is_some_and(|node| node.location.header.packed.is_some())
+            .is_some_and(|node| node.location.is_packed())
     }
     fn retirement_predecessor(&self, key: PrefixKey, candidates: bool) -> Option<Retiring> {
         let node = self.index.node(&key)?;
@@ -10653,6 +10722,7 @@ mod tests {
                 true,
                 DiskRecord {
                     header: p_side.clone(),
+                    shard_packed: crate::shared::packed::ShardPacked::default(),
                     path: p_side_path,
                     bytes: p_side.length_with_row(),
                     failed: false,

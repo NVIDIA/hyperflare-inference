@@ -94,13 +94,15 @@ impl PrefixCacheOffload {
         Ok(())
     }
 
-    /// Reject unsupported multi-host (`--rank`) + pool + compression combinations.
-    /// Called both during core selection (for fast startup failure) and during
-    /// offload store preparation (for direct callers).
+    /// Validate multi-host (`--rank`) offload topology settings.
+    /// Multi-host `--rank` serving supports `--lossless-kv-compression cpu|gpu` with
+    /// `--prefix-cache-pool` (both pool-only and with local `--prefix-cache-disk`);
+    /// host DRAM prefix caching (`--prefix-cache-memory > 0`) remains single-host only.
     pub fn validate_topology(&self, multi_host: bool) -> Result<()> {
-        if multi_host && self.pool.is_some() && self.compression != KvCompression::Off {
+        if multi_host && self.memory_bytes.unwrap_or(0) != 0 {
             return Err(
-                "multi-host --rank serving does not support --lossless-kv-compression with --prefix-cache-pool; use --lossless-kv-compression off with a pool or local --prefix-cache-disk without a pool".into(),
+                "a multi-host core keeps host prefix records on disk only; set --prefix-cache-memory 0"
+                    .into(),
             );
         }
         Ok(())
@@ -396,6 +398,8 @@ pub struct Prepared {
     /// Rank zero's record connection to each peer rank, ranks 1 onward, when the ranks run as
     /// separate processes; see [`shard`].
     pub shards: Vec<crate::shard::Link>,
+    /// Shard-wide packed summaries from multi-process startup agreement.
+    pub shard_packed: std::collections::HashMap<crate::PrefixKey, crate::shared::packed::ShardPacked>,
     pub(crate) pool_joined: bool,
     pub pool: Option<pool::PreparedPool>,
     pub drain_on_shutdown: Duration,
@@ -870,6 +874,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         scanned,
         directory_lock,
         shards: Vec::new(),
+        shard_packed: std::collections::HashMap::new(),
         pool_joined: false,
         pool: None,
         timings,
@@ -912,6 +917,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         scanned,
         directory_lock,
         shards,
+        shard_packed,
         pool_joined: _,
         pool,
         timings: _,
@@ -960,6 +966,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
                 scanned,
                 transport,
             )?;
+            store.set_shard_packed(shard_packed);
             store.index_mut().max_age = max_age;
             store.share_budget(disk_budget.clone());
             Ok::<_, crate::Error>(store)
