@@ -177,10 +177,10 @@ def inspect_indexed_checkpoint(snapshot: str | Path) -> IndexedCheckpoint:
     container = snapshot / "manifest.json"
     if container.is_file():
         description = _parse_json(container.read_bytes(), "manifest.json")
-        if description.get("schema") == "lil-mxfp4-csf-checkpoint/1":
-            from .csf_checkpoint import inspect_mxfp4_csf
+        from .csf_checkpoint import csf_format, inspect_csf
 
-            return inspect_mxfp4_csf(snapshot, description)
+        if csf_format(description) is not None:
+            return inspect_csf(snapshot, description)
     single = snapshot / "model.safetensors"
     if not (snapshot / "model.safetensors.index.json").exists() and _file_size_or_none(single, remote) is not None:
         shard, tensors = _read_header(single, "model.safetensors")

@@ -266,7 +266,7 @@ class Recipe:
     can inspect alternate weight container metadata and return an adjusted
     `Checkpoint` (or `None` to keep the default scaled estimate).
     `metadata_dir` is the directory holding `config.json`: the checkpoint root
-    for plain checkpoints, `metadata/` for MXFP4-CSF containers, and
+    for plain checkpoints, `metadata/` for CSF containers, and
     `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
     for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
     """
