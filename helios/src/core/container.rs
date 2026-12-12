@@ -1549,6 +1549,42 @@ pub fn write_payload_companion_with(
     Ok(())
 }
 
+/// Write one payload slice as a canonical companion at `relative`, computing
+/// the SHA-256 digest of the payload bytes in the same streaming pass.
+pub fn write_payload_companion_and_digest(
+    root: &Path,
+    relative: &str,
+    payload: &Slice,
+) -> Result<PayloadId> {
+    validate_relative_path(relative)?;
+    let (_, mut file) = create_relative(root, relative)?;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    {
+        let mut reader = |offset: u64, buffer: &mut [u8]| -> Result<()> {
+            payload.read_at(offset, buffer)?;
+            hasher.update(buffer);
+            Ok(())
+        };
+        let mut writer = Writer::new(&mut file, PAYLOAD_FORMAT)?;
+        writer.add(
+            COMPANION_TENSOR,
+            payload.len(),
+            Source::Reader(Box::new(&mut reader)),
+        )?;
+        writer.finish()?;
+    }
+    file.sync_all()
+        .map_err(|e| io("sync core companion", e))?;
+    #[cfg(not(windows))]
+    crate::os::release_page_cache(&file);
+    let digest = hasher.finish();
+    let raw: [u8; 32] = digest
+        .as_ref()
+        .try_into()
+        .map_err(|_| invalid("sha256 digest length"))?;
+    Ok(PayloadId::from_bytes(raw))
+}
+
 /// Write one payload slice as a canonical companion at `relative`.
 pub fn write_payload_companion(root: &Path, relative: &str, payload: &Slice) -> Result<()> {
     write_payload_companion_with(root, relative, payload, &mut |_| {})

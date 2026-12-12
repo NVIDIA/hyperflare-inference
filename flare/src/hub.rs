@@ -812,10 +812,9 @@ impl Drop for AcquisitionReport {
         let snapshot = self.progress.snapshot();
         let state = if self.success { "completed" } else { "failed" };
         log::info!(
-            "Acquisition {state}: network {} bytes, local source {} bytes, materialized {} bytes, verification {} bytes, elapsed {:.3}s",
+            "Acquisition {state}: network {} bytes, local source {} bytes, verification {} bytes, elapsed {:.3}s",
             snapshot.network_bytes,
             snapshot.local_source_bytes,
-            snapshot.materialized_bytes(),
             snapshot.verification_bytes,
             snapshot.elapsed.as_secs_f64()
         );
@@ -3255,7 +3254,7 @@ fn plan_payload_acquisition<'a>(
 
         let candidate = acquisition_candidate(platform.as_deref(), &signed_sizes, options.rank)?;
         let staging = store.stage_named(&model_key, &candidate)?;
-        let plan = store.plan_acquisition_for_model(source, Some(&model_key), progress)?;
+        let plan = store.plan_acquisition_with(source, progress)?;
         Ok(PayloadAcquisition::Planned { plan, staging })
     })();
     if let Some(tree) = cleanup {
@@ -4112,8 +4111,7 @@ fn dependency_files(
         .map(|location| (location.payload_id.clone(), location.file.clone()))
         .collect();
     // The shared cache closure decides which payload identities this selection
-    // needs: its required payloads plus the derivation sources they depend on,
-    // authorized only by the selected deployments' catalogs.
+    // needs, authorized only by the selected deployments' catalogs.
     let needed = flare_helios::core::cache::selected_payload_closure(
         source.metadata(),
         source.verified(),
@@ -8064,7 +8062,6 @@ pub(crate) mod tests {
     fn rewrite_payload_primary(
         directory: &Path,
         locations: Vec<flare_helios::core::schema::wire::PayloadLocation>,
-        derivations: Option<&flare_helios::core::schema::wire::DerivationSet>,
         tensors: &[(&str, &[u8])],
     ) {
         use flare_helios::core::{container, reader, schema::wire};
@@ -8108,20 +8105,10 @@ pub(crate) mod tests {
                 container::Source::Bytes(encoded),
             )
             .unwrap();
-        if let Some(derivations) = derivations {
-            let encoded = derivations.encode_to_vec();
-            writer
-                .add(
-                    "flare.derivations",
-                    encoded.len() as u64,
-                    container::Source::Bytes(encoded),
-                )
-                .unwrap();
-        }
         for name in metadata.primary().tensor_names() {
             if name == reader::MANIFEST
                 || name == reader::LOCATIONS
-                || name == "flare.derivations"
+                || name == reader::LEGACY_DERIVATIONS
                 || name.starts_with(container::ALIGNMENT_PREFIX)
                 || tensors.iter().any(|(replacement, _)| *replacement == name)
             {
@@ -8243,7 +8230,6 @@ pub(crate) mod tests {
         rewrite_payload_primary(
             entry.directory(),
             locations,
-            None,
             &[("frontend.tokenizer", b"corrupt embedded frontend")],
         );
         drop(entry);
@@ -8609,7 +8595,6 @@ pub(crate) mod tests {
                     rewrite_payload_primary(
                         &entry_directory,
                         locations,
-                        None,
                         &[("frontend.tokenizer", b"tampered")],
                     );
                 }
@@ -8642,7 +8627,7 @@ pub(crate) mod tests {
                         })
                         .expect("external required location");
                     location.tensor = "other".into();
-                    rewrite_payload_primary(&entry_directory, locations, None, &[]);
+                    rewrite_payload_primary(&entry_directory, locations, &[]);
                 }
                 "envelope" => {
                     std::fs::remove_file(entry_directory.join("model.safetensors")).unwrap();

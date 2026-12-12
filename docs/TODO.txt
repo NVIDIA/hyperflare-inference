@@ -114,15 +114,6 @@
     request p99, and complete-round latency under active and idle workloads.
     See helios/src/execution/parallel.rs and performance-work.md.
 
-[ ] Qualify TP resharding for full-model use. Export compressed Qwen TP1 and
-    native TP2 cores, complete combine and clean-cache acquisition, compare
-    materialized weights byte-for-byte against native TP2, and validate native
-    replay. Combine fails on these cores with a derivation cycle. Measure
-    complete combine and acquisition costs against a successful baseline; the
-    required 10x speed improvement is unmeasured. Fixture tests cover
-    derivation replay and signed multi-host distribution only. See
-    core-format-design.md.
-
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
 

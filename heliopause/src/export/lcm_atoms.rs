@@ -1140,13 +1140,6 @@ fn resolve_source_payload(
     ))
 }
 
-fn is_reserved_primary_tensor(name: &str) -> bool {
-    name == reader::MANIFEST
-        || name == reader::LOCATIONS
-        || name == "flare.derivations"
-        || name.starts_with(reader::EXTERNAL_BODY_PREFIX)
-}
-
 fn engram_semantics_compatible(
     canonical: Option<&pwire::Engram>,
     source: Option<&pwire::Engram>,
@@ -2369,7 +2362,7 @@ fn assemble_lcm_deployments_with_options(
             resolve_source_payload(&canonical_source.metadata, location, descriptor.nbytes)?;
         let preferred_tensor = if location.file.is_empty()
             && !location.tensor.is_empty()
-            && !is_reserved_primary_tensor(&location.tensor)
+            && !reader::is_reserved_primary_tensor(&location.tensor)
             && location.tensor.starts_with("frontend.")
         {
             location.tensor.clone()
@@ -2380,7 +2373,9 @@ fn assemble_lcm_deployments_with_options(
         };
         let mut tensor = preferred_tensor.clone();
         let mut suffix = 0u32;
-        while is_reserved_primary_tensor(&tensor) || !used_primary_tensors.insert(tensor.clone()) {
+        while reader::is_reserved_primary_tensor(&tensor)
+            || !used_primary_tensors.insert(tensor.clone())
+        {
             suffix += 1;
             tensor = format!("{preferred_tensor}-{suffix}");
         }

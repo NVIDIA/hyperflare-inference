@@ -8,11 +8,7 @@ use super::*;
 const TEMPLATE: &str = "{{ reasoning_effort|default('xhigh') }}{%- mark -%}";
 const MEDIUM: &str = "{{ reasoning_effort|default('medium') }}{%- mark -%}";
 
-fn editable_fixture(
-    scratch: &Scratch,
-    key: &signature::Ed25519KeyPair,
-    _derived_template: bool,
-) -> Fixture {
+fn editable_fixture(scratch: &Scratch, key: &signature::Ed25519KeyPair) -> Fixture {
     let mut source = fixture(scratch);
     let meta = Metadata::open(&source.directory).unwrap();
     let envelope = protect::envelope(&meta.envelope).unwrap();
@@ -55,7 +51,7 @@ fn editable_fixture(
         if name.starts_with(container::ALIGNMENT_PREFIX)
             || name == reader::MANIFEST
             || name == reader::LOCATIONS
-            || name == "flare.derivations"
+            || name == reader::LEGACY_DERIVATIONS
         {
             continue;
         }
@@ -98,7 +94,7 @@ fn key() -> signature::Ed25519KeyPair {
 fn frontend_edits_preserve_payloads_and_source_and_verify_signatures() {
     let scratch = Scratch::new("edit");
     let signing = key();
-    let source = editable_fixture(&scratch, &signing, false);
+    let source = editable_fixture(&scratch, &signing);
     for (suffix, template) in [("alias", None), ("both", Some(MEDIUM.as_bytes()))] {
         let before = Metadata::open(&source.directory).unwrap();
         let original = fs::read(source.directory.join("model.safetensors")).unwrap();
@@ -173,7 +169,7 @@ fn frontend_edits_preserve_payloads_and_source_and_verify_signatures() {
 fn invalid_edits_and_untrusted_sources_leave_no_output() {
     let scratch = Scratch::new("edit-reject");
     let signing = key();
-    let source = editable_fixture(&scratch, &signing, false);
+    let source = editable_fixture(&scratch, &signing);
     for (name, alias, template, trusted) in [
         ("empty", None, None, true),
         ("bad-name", Some(""), None, true),
@@ -202,7 +198,7 @@ fn invalid_edits_and_untrusted_sources_leave_no_output() {
 fn packed_input_keeps_stored_executable_bytes() {
     let scratch = Scratch::new("edit-packed");
     let signing = key();
-    let source = editable_fixture(&scratch, &signing, false);
+    let source = editable_fixture(&scratch, &signing);
     let packed = scratch.join("input.safetensors");
     pack(&source.directory, &packed).unwrap();
     let output = scratch.join("edited");

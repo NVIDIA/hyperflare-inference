@@ -351,9 +351,9 @@ impl Drop for PlanPins {
 /// Resolved acquisition work for one authenticated core selection.
 ///
 /// The plan owns the verified source, one staging pin lease over reused cached
-/// objects, the selected catalog, ordered derivations, and the minimal remote
-/// payload locations. Fields are private so callers cannot present a plan built
-/// from different metadata.
+/// objects, the selected catalog, and the minimal remote payload locations.
+/// Fields are private so callers cannot present a plan built from different
+/// metadata.
 /// One remote companion file required by an acquisition plan, with its optional
 /// external Hugging Face repository locator from unsigned `flare.locations`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -471,8 +471,8 @@ impl AcquisitionPlan<'_> {
     }
 
     /// Rebind the plan to a transport copy whose primary and relative companion
-    /// layout were relocated. The signed envelope, unsigned locations, and
-    /// derivations must match exactly before the plan can be installed.
+    /// layout were relocated. The signed envelope and unsigned locations must
+    /// match exactly before the plan can be installed.
     pub fn relocate_source(&mut self, primary: &Path) -> Result<()> {
         let relocated = reader::Metadata::open(primary)?;
         if relocated.envelope != self.source.metadata.envelope
@@ -545,16 +545,6 @@ impl Root {
     pub fn plan_acquisition_with<'a>(
         &self,
         source: CoreSource<'a>,
-        progress: Option<&progress::AcquisitionProgress>,
-    ) -> Result<AcquisitionPlan<'a>> {
-        self.plan_acquisition_for_model(source, None, progress)
-    }
-
-    /// Resolve acquisition work with an optional caller-chosen cache model key.
-    pub fn plan_acquisition_for_model<'a>(
-        &self,
-        source: CoreSource<'a>,
-        _caller_model_key: Option<&str>,
         progress: Option<&progress::AcquisitionProgress>,
     ) -> Result<AcquisitionPlan<'a>> {
         let progress = progress.cloned();
@@ -6190,7 +6180,7 @@ mod tests {
             let bytes = Message::encode_to_vec(&derivations);
             writer
                 .add(
-                    "flare.derivations",
+                    reader::LEGACY_DERIVATIONS,
                     bytes.len() as u64,
                     crate::core::container::Source::Bytes(bytes),
                 )
@@ -6199,7 +6189,7 @@ mod tests {
         for name in metadata.primary().tensor_names() {
             if name == reader::MANIFEST
                 || name == reader::LOCATIONS
-                || name == "flare.derivations"
+                || name == reader::LEGACY_DERIVATIONS
                 || name.starts_with(crate::core::container::ALIGNMENT_PREFIX)
             {
                 continue;
@@ -6559,6 +6549,127 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
+    fn located_core_with_legacy_derivations_tensor_installs_and_unlocated_fails_cleanly() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let directory = temporary.0.join("legacy-derivations-core");
+        let source_bytes = b"SSSSSSSS";
+        let target_bytes = b"TTTTTTTT";
+        let source_id = PayloadId::of(source_bytes);
+        let target_id = PayloadId::of(target_bytes);
+        let publisher = publish_fixture(
+            &directory,
+            &[("source", source_bytes), ("target", target_bytes)],
+            &[(source_id, 0), (target_id, 8)],
+        );
+        let derivations = wire::DerivationSet {
+            version: schema::FORMAT_VERSION,
+            derivations: vec![wire::Derivation {
+                target_payload_id: target_id.as_bytes().to_vec(),
+                operations: vec![wire::DerivationOperation {
+                    operation: Some(wire::derivation_operation::Operation::Copy(
+                        wire::DerivationCopy {
+                            source_payload_id: source_id.as_bytes().to_vec(),
+                            source_offset: 0,
+                            destination_offset: 0,
+                            contiguous_bytes: target_bytes.len() as u64,
+                            extents: vec![],
+                            source_strides: vec![],
+                            destination_strides: vec![],
+                        },
+                    )),
+                }],
+            }],
+        };
+
+        // 1. Located legacy core carrying an actual `flare.derivations` tensor opens and installs cleanly.
+        rewrite_primary(&directory, vec![], Some(derivations.clone()), &[]);
+        let with_deriv = reader::Metadata::open(&directory).unwrap();
+        assert!(
+            with_deriv
+                .primary()
+                .tensor(reader::LEGACY_DERIVATIONS)
+                .is_ok(),
+            "test fixture must carry a real flare.derivations tensor"
+        );
+        let selection = protection::Selection::Deployment {
+            deployment: 0,
+            rank: None,
+        };
+        let core =
+            CoreSource::open(&directory, std::slice::from_ref(&publisher), selection).unwrap();
+        let entry = root.install_core(core, "legacy-located", "entry").unwrap();
+        let installed = reader::Metadata::open(entry.directory()).unwrap();
+        let target_loc = installed
+            .locations
+            .locations
+            .iter()
+            .find(|location| location.payload_id == target_id.as_bytes())
+            .unwrap();
+        let slice = entry.payload(&target_loc.file).unwrap();
+        let mut stored = vec![0u8; target_bytes.len()];
+        slice.read_at(0, &mut stored).unwrap();
+        assert_eq!(stored, target_bytes);
+
+        // 2. Unlocated derivation-only core fails acquisition cleanly with zero partial cache state.
+        let unlocated_root_dir = temporary.0.join("fresh-cache-unlocated");
+        let fresh_root = Root::open(&unlocated_root_dir).unwrap();
+        rewrite_primary(&directory, vec![], Some(derivations), &[target_id]);
+        let unlocated_meta = reader::Metadata::open(&directory).unwrap();
+        assert!(
+            unlocated_meta
+                .primary()
+                .tensor(reader::LEGACY_DERIVATIONS)
+                .is_ok()
+        );
+        let core_unlocated =
+            CoreSource::open(&directory, std::slice::from_ref(&publisher), selection).unwrap();
+        let closure_err = selected_payload_closure(
+            core_unlocated.metadata(),
+            core_unlocated.verified(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            closure_err.contains("not located in source core"),
+            "unexpected closure error: {closure_err}"
+        );
+        let plan_err = fresh_root
+            .plan_acquisition(core_unlocated)
+            .err()
+            .expect("unlocated derivation-only core must fail acquisition")
+            .to_string();
+        assert!(
+            plan_err.contains("neither cached nor located"),
+            "unexpected acquisition error: {plan_err}"
+        );
+        for subdir in [
+            "models",
+            "refs",
+            "blobs/legacy",
+            "staging/incoming",
+            "staging/wrapped",
+            "staging/trees",
+        ] {
+            assert!(
+                fs::read_dir(unlocated_root_dir.join(subdir))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+                "failed acquisition must leave {subdir}/ empty"
+            );
+        }
+        assert!(
+            fs::read_dir(unlocated_root_dir.join("blobs"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .all(|e| e.file_name() == "legacy"),
+            "failed acquisition must leave no payload blobs in blobs/"
+        );
+    }
+
+    #[test]
     fn companion_names_avoid_file_directory_ancestor() {
         use crate::core::container::{self, Writer};
         let temporary = Temporary::new();
@@ -6693,7 +6804,7 @@ mod tests {
         for name in metadata.primary().tensor_names() {
             if name == reader::MANIFEST
                 || name == reader::LOCATIONS
-                || name == "flare.derivations"
+                || name == reader::LEGACY_DERIVATIONS
                 || name.starts_with(container::ALIGNMENT_PREFIX)
             {
                 continue;
@@ -9101,5 +9212,4 @@ mod selection_tests {
         drop(inherited);
         let _ = fs::remove_dir_all(path);
     }
-
 }

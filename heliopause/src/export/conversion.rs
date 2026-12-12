@@ -527,7 +527,8 @@ fn export_payload_edit(
     .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-/// Re-sign one payload core under a fresh identity, recompressing executables.
+/// Re-sign one payload core under a fresh identity, authenticating executables
+/// without recompression.
 #[pyfunction]
 fn export_payload_promote(
     py: Python<'_>,

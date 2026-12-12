@@ -6,19 +6,20 @@
 
 //! Keyless conversion between the packed file and directory canonical forms.
 //!
-//! Conversion copies signed metadata, derivations, frontend assets and payload
-//! bytes exactly; only the unsigned `flare.locations` tensor is re-encoded. It
-//! checks body commitments, validates the descriptor closure and hashes every
-//! located payload against its signed identity. Signatures and compressed executables are
-//! preserved byte-for-byte but are not authenticated here: publisher trust
-//! belongs to `protection::verify`, which callers run before or after
-//! conversion.
+//! Conversion copies signed metadata, frontend assets, preserved legacy
+//! primary tensors, and payload bytes exactly; only the unsigned
+//! `flare.locations` tensor is re-encoded. It checks body commitments,
+//! validates the descriptor closure and hashes every located payload against
+//! its signed identity. Signatures and compressed executables are preserved
+//! byte-for-byte but are not authenticated here: publisher trust belongs to
+//! `protection::verify`, which callers run before or after conversion.
 
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use prost::Message;
@@ -670,13 +671,6 @@ impl Verified {
     }
 }
 
-/// How `combine` checks a source deployment's payloads before planning.
-#[derive(Clone, Copy)]
-enum SourceVerification<'a> {
-    /// Hash every payload, reporting progress under `label`; planning reads these bytes.
-    Hash(&'a str),
-}
-
 fn rank_consumers(body: &wire::RankBody, out: &mut BTreeSet<Vec<u8>>) {
     body.visit_payload_uses(|use_| {
         if let Some(slice) = use_.slice() {
@@ -732,40 +726,28 @@ pub struct PreparedRank {
     pub payloads: BTreeMap<PayloadId, container::Slice>,
 }
 
-/// Byte relation accepted for one owner of a derived rank.
+/// Reads and verifies one authenticated deployment's prepared weight owners and payload slices.
 pub fn prepared_ranks(
     source: &Path,
     authenticated: &protection::VerifiedCore,
 ) -> Result<Vec<PreparedRank>> {
-    combine_prepared_ranks(
-        source,
-        authenticated,
-        SourceVerification::Hash("Verify source payloads"),
-        &crate::startup::StartupProgress::silent(),
-    )
-}
-
-/// Reads one combine source deployment, hashing its payloads only when planning
-/// will read their bytes.
-fn combine_prepared_ranks(
-    source: &Path,
-    authenticated: &protection::VerifiedCore,
-    verification: SourceVerification<'_>,
-    progress: &crate::startup::StartupProgress,
-) -> Result<Vec<PreparedRank>> {
-    let protection::Selection::Deployment { deployment, rank: None } = authenticated.selection() else {
-        return Err(invalid("prepared weight owners require an authenticated complete deployment"));
+    let protection::Selection::Deployment {
+        deployment,
+        rank: None,
+    } = authenticated.selection()
+    else {
+        return Err(invalid(
+            "prepared weight owners require an authenticated complete deployment",
+        ));
     };
     let verified = Verified::open(source, Some(&[deployment]))?;
     if !authenticated.matches_envelope(&verified.metadata.envelope) {
-        return Err(invalid("prepared weight source differs from its authenticated metadata"));
+        return Err(invalid(
+            "prepared weight source differs from its authenticated metadata",
+        ));
     }
     let files = verified.payload_files()?;
-    let SourceVerification::Hash(label) = verification;
-    let total: u64 = files.iter().map(|(_, slice)| slice.len()).sum();
-    let phase = progress.phase(label, Some(total));
-    files.verify_with_progress(&|bytes| phase.advance_bytes(bytes))?;
-    phase.finish(format!("{total} source bytes verified"));
+    files.verify()?;
     prepared_rank_owners(authenticated.ranks(), files)
 }
 
@@ -1013,9 +995,10 @@ pub struct CombineRequest<'a> {
 
 /// Re-signs one payload core under a fresh core identity.
 ///
-/// Source publisher acceptance and target publisher identity are separate. Executables
-/// are authenticated, decoded, and recompressed; decoded bytes and execution semantics
-/// are preserved.
+/// Source publisher acceptance and target publisher identity are separate.
+/// Compressed executable companions are preserved verbatim without
+/// recompression while authenticating every `chunk_sha256` commitment and
+/// verifying single-frame zstd decodability and `decoded_nbytes`.
 pub fn promote(
     source: &Path,
     output: &Path,
@@ -1037,8 +1020,9 @@ pub fn promote(
     )
 }
 
-/// Re-signs a payload core under a fresh identity, reporting verification,
-/// executable decoding, and publication phases to `progress`.
+/// Re-signs a payload core under a fresh identity, reporting source
+/// verification, payload installation/verification, and publication phases to
+/// `progress`.
 #[allow(clippy::too_many_arguments)]
 pub fn promote_with(
     source: &Path,
@@ -1231,11 +1215,37 @@ struct CompanionCandidate {
     location: wire::PayloadLocation,
 }
 
+struct ExecutableCheck {
+    offset: u64,
+    stored_nbytes: u64,
+    decoded_nbytes: u64,
+    chunk_sha256: Vec<Vec<u8>>,
+}
+
 struct PlannedCompanion {
     id: PayloadId,
     nbytes: u64,
     target_relative: String,
     source: CompanionSource,
+    executables: Vec<ExecutableCheck>,
+}
+
+enum CompanionWork {
+    Install(PlannedCompanion),
+    VerifyOnly {
+        id: PayloadId,
+        nbytes: u64,
+        source: CompanionSource,
+    },
+}
+
+impl CompanionWork {
+    fn nbytes(&self) -> u64 {
+        match self {
+            Self::Install(item) => item.nbytes,
+            Self::VerifyOnly { nbytes, .. } => *nbytes,
+        }
+    }
 }
 
 fn payload_id_from_bytes(bytes: &[u8]) -> Result<PayloadId> {
@@ -1243,14 +1253,6 @@ fn payload_id_from_bytes(bytes: &[u8]) -> Result<PayloadId> {
         .try_into()
         .map_err(|_| invalid("payload id must be 32 bytes"))?;
     Ok(PayloadId::from_bytes(raw))
-}
-
-fn is_reserved_primary_tensor(name: &str) -> bool {
-    name == reader::MANIFEST
-        || name == reader::LOCATIONS
-        || name == "flare.derivations"
-        || name.starts_with(reader::EXTERNAL_BODY_PREFIX)
-        || name.starts_with(container::ALIGNMENT_PREFIX)
 }
 
 fn companion_path_priority(relative: &str) -> u8 {
@@ -1310,7 +1312,9 @@ fn open_source_companion_or_slice(
     metadata: &Metadata,
     location: &wire::PayloadLocation,
     expected_nbytes: u64,
-) -> Result<CompanionSource> {
+    source_index: usize,
+    opened_companions: &mut BTreeMap<(usize, String), (PathBuf, Arc<container::Container>)>,
+) -> Result<(CompanionSource, Option<(u64, u64)>)> {
     if location.file.is_empty() {
         let slice = metadata.primary().tensor(&location.tensor)?;
         if slice.len() != expected_nbytes {
@@ -1318,27 +1322,38 @@ fn open_source_companion_or_slice(
                 "payload tensor length differs from its signed descriptor",
             ));
         }
-        return Ok(CompanionSource::Slice(slice));
+        return Ok((CompanionSource::Slice(slice), None));
     }
-    let root = metadata
-        .path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let (resolved, file) = container::open_relative(root, &location.file).map_err(|error| {
-        if location.external_repository_id != 0 {
-            invalid(format!(
-                "external payload companion {} (repository hint {}) is not materialized locally: {error}",
-                location.file, location.external_repository_id
-            ))
-        } else {
-            error
+    let key = (source_index, location.file.clone());
+    let (resolved, companion) = match opened_companions.entry(key) {
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            let (path, container) = entry.get();
+            (path.clone(), Arc::clone(container))
         }
-    })?;
-    let companion = container::Container::open_pinned(file)?;
-    if companion.format() != container::PAYLOAD_FORMAT {
-        return Err(invalid("invalid payload companion format"));
-    }
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            let root = metadata
+                .path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let (resolved, file) = container::open_relative(root, &location.file).map_err(|error| {
+                if location.external_repository_id != 0 {
+                    invalid(format!(
+                        "external payload companion {} (repository hint {}) is not materialized locally: {error}",
+                        location.file, location.external_repository_id
+                    ))
+                } else {
+                    error
+                }
+            })?;
+            let companion = Arc::new(container::Container::open_pinned(file)?);
+            if companion.format() != container::PAYLOAD_FORMAT {
+                return Err(invalid("invalid payload companion format"));
+            }
+            slot.insert((resolved.clone(), Arc::clone(&companion)));
+            (resolved, companion)
+        }
+    };
     let slice = companion.tensor(&location.tensor)?;
     if slice.len() != expected_nbytes {
         return Err(invalid(
@@ -1350,10 +1365,84 @@ fn open_source_companion_or_slice(
             name == COMPANION_TENSOR || name.starts_with(container::ALIGNMENT_PREFIX)
         });
     if standalone {
-        Ok(CompanionSource::DirectFile(resolved))
+        let identity = container::file_identity(companion.file());
+        Ok((CompanionSource::DirectFile(resolved), identity))
     } else {
-        Ok(CompanionSource::Slice(slice))
+        Ok((CompanionSource::Slice(slice), None))
     }
+}
+
+struct SliceReader<'a> {
+    slice: &'a container::Slice,
+    offset: u64,
+    remaining: u64,
+}
+
+impl std::io::Read for SliceReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 || output.is_empty() {
+            return Ok(0);
+        }
+        let count = usize::try_from(self.remaining.min(output.len() as u64)).unwrap_or(output.len());
+        self.slice
+            .read_at(self.offset, &mut output[..count])
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        self.offset += count as u64;
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+}
+
+fn verify_executable_slice(slice: &container::Slice, check: &ExecutableCheck) -> Result<()> {
+    let end = check
+        .offset
+        .checked_add(check.stored_nbytes)
+        .ok_or_else(|| invalid("executable slice overflow"))?;
+    if end > slice.len() {
+        return Err(invalid("executable slice exceeds its payload length"));
+    }
+    let source = SliceReader {
+        slice,
+        offset: check.offset,
+        remaining: check.stored_nbytes,
+    };
+    let mut reader = protection::open_compressed_reader(
+        source,
+        check.stored_nbytes,
+        check.decoded_nbytes,
+        &check.chunk_sha256,
+    )?;
+    let decoded = std::io::copy(&mut reader, &mut std::io::sink())
+        .map_err(|error| invalid(format!("verify executable resource: {error}")))?;
+    if decoded != check.decoded_nbytes {
+        return Err(invalid("executable decoded length is inconsistent"));
+    }
+    Ok(())
+}
+
+fn verify_executable_bytes(bytes: &[u8], check: &ExecutableCheck) -> Result<()> {
+    let start = usize::try_from(check.offset)
+        .map_err(|_| invalid("executable slice offset exceeds host address space"))?;
+    let len = usize::try_from(check.stored_nbytes)
+        .map_err(|_| invalid("executable slice length exceeds host address space"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| invalid("executable slice overflow"))?;
+    let stored = bytes
+        .get(start..end)
+        .ok_or_else(|| invalid("executable slice exceeds its payload length"))?;
+    let mut reader = protection::open_compressed_reader(
+        std::io::Cursor::new(stored),
+        check.stored_nbytes,
+        check.decoded_nbytes,
+        &check.chunk_sha256,
+    )?;
+    let decoded = std::io::copy(&mut reader, &mut std::io::sink())
+        .map_err(|error| invalid(format!("verify executable resource: {error}")))?;
+    if decoded != check.decoded_nbytes {
+        return Err(invalid("executable decoded length is inconsistent"));
+    }
+    Ok(())
 }
 
 fn read_source_slice(
@@ -1400,53 +1489,119 @@ fn read_source_slice(
 
 fn install_one_companion(staging: &Path, item: &PlannedCompanion) -> Result<()> {
     let destination = staging.join(&item.target_relative);
-    match &item.source {
+    let (digest, verified_slice) = match &item.source {
         CompanionSource::DirectFile(source_path) => {
-            if fs::hard_link(source_path, &destination).is_err() {
-                crate::core::cache::copy_file(source_path, &destination)
-                    .map_err(|e| invalid(format!("copy payload companion: {e}")))?;
+            if fs::hard_link(source_path, &destination).is_ok() {
+                let container = container::Container::open(&destination)?;
+                if container.format() != container::PAYLOAD_FORMAT {
+                    return Err(invalid("invalid payload companion format"));
+                }
+                let staged_slice = container.tensor(COMPANION_TENSOR)?;
+                if staged_slice.len() != item.nbytes {
+                    return Err(invalid(
+                        "payload tensor length differs from its signed descriptor",
+                    ));
+                }
+                let digest = staged_slice.digest()?;
+                (digest, staged_slice)
+            } else {
+                // Cross-filesystem copy: stream-copy and SHA-256 hash in one pass
+                // without re-reading the destination after sync.
+                let container = container::Container::open(source_path)?;
+                if container.format() != container::PAYLOAD_FORMAT {
+                    return Err(invalid("invalid payload companion format"));
+                }
+                let source_slice = container.tensor(COMPANION_TENSOR)?;
+                if source_slice.len() != item.nbytes {
+                    return Err(invalid(
+                        "payload tensor length differs from its signed descriptor",
+                    ));
+                }
+                let digest = container::write_payload_companion_and_digest(
+                    staging,
+                    &item.target_relative,
+                    &source_slice,
+                )?;
+                (digest, source_slice)
             }
         }
         CompanionSource::Slice(slice) => {
-            container::write_payload_companion_with(
+            if slice.len() != item.nbytes {
+                return Err(invalid(
+                    "payload tensor length differs from its signed descriptor",
+                ));
+            }
+            let digest = container::write_payload_companion_and_digest(
                 staging,
                 &item.target_relative,
                 slice,
-                &mut |_| {},
             )?;
+            (digest, slice.clone())
         }
-    }
-    let container = container::Container::open(&destination)?;
-    if container.format() != container::PAYLOAD_FORMAT {
-        return Err(invalid("invalid payload companion format"));
-    }
-    let staged_slice = container.tensor(COMPANION_TENSOR)?;
-    if staged_slice.len() != item.nbytes {
-        return Err(invalid(
-            "payload tensor length differs from its signed descriptor",
-        ));
-    }
-    if staged_slice.digest()? != item.id {
+    };
+    if digest != item.id {
         return Err(invalid(format!(
             "payload {} content does not match its signed identity",
             item.id
         )));
     }
+    for check in &item.executables {
+        verify_executable_slice(&verified_slice, check)?;
+    }
     Ok(())
+}
+
+fn verify_one_extra_occurrence(
+    id: PayloadId,
+    nbytes: u64,
+    source: &CompanionSource,
+) -> Result<()> {
+    let slice = match source {
+        CompanionSource::DirectFile(path) => {
+            let container = container::Container::open(path)?;
+            if container.format() != container::PAYLOAD_FORMAT {
+                return Err(invalid("invalid payload companion format"));
+            }
+            container.tensor(COMPANION_TENSOR)?
+        }
+        CompanionSource::Slice(slice) => slice.clone(),
+    };
+    if slice.len() != nbytes {
+        return Err(invalid(
+            "payload tensor length differs from its signed descriptor",
+        ));
+    }
+    if slice.digest()? != id {
+        return Err(invalid(format!(
+            "payload content does not match its signed identity ({id})"
+        )));
+    }
+    Ok(())
+}
+
+fn run_one_companion_work(staging: &Path, item: &CompanionWork) -> Result<()> {
+    match item {
+        CompanionWork::Install(planned) => install_one_companion(staging, planned),
+        CompanionWork::VerifyOnly { id, nbytes, source } => {
+            verify_one_extra_occurrence(*id, *nbytes, source)
+        }
+    }
 }
 
 fn install_and_verify_companions(
     staging: &Path,
-    items: &[PlannedCompanion],
+    items: &[CompanionWork],
     progress: &StartupProgress,
 ) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
-    let total_bytes: u64 = items.iter().map(|item| item.nbytes).sum();
+    let total_bytes: u64 = items.iter().map(CompanionWork::nbytes).sum();
     let phase = progress.phase("Install and verify payloads", Some(total_bytes));
     for item in items {
-        if let Some(parent) = staging.join(&item.target_relative).parent() {
+        if let CompanionWork::Install(planned) = item
+            && let Some(parent) = staging.join(&planned.target_relative).parent()
+        {
             fs::create_dir_all(parent)
                 .map_err(|e| invalid(format!("create payload directory: {e}")))?;
         }
@@ -1457,8 +1612,8 @@ fn install_and_verify_companions(
         .min(items.len());
     if workers <= 1 {
         for item in items {
-            install_one_companion(staging, item)?;
-            phase.advance(item.nbytes);
+            run_one_companion_work(staging, item)?;
+            phase.advance(item.nbytes());
         }
         phase.finish(format!("{total_bytes} bytes verified"));
         return Ok(());
@@ -1483,9 +1638,9 @@ fn install_and_verify_companions(
                     let Some(item) = items.get(index) else {
                         break;
                     };
-                    let outcome = install_one_companion(staging, item);
+                    let outcome = run_one_companion_work(staging, item);
                     if outcome.is_ok() {
-                        phase.advance(item.nbytes);
+                        phase.advance(item.nbytes());
                     } else {
                         failed.store(true, Ordering::Release);
                     }
@@ -1503,25 +1658,15 @@ fn install_and_verify_companions(
         return Err(invalid(format!("spawn companion installer: {error}")));
     }
     let mut first_error = None;
-    let mut all_completed = true;
     for outcome in results.into_inner().expect("companion install mutex") {
-        match outcome {
-            Some(Ok(())) => {}
-            Some(Err(err)) => {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
-            None => all_completed = false,
+        if let Some(Err(err)) = outcome
+            && first_error.is_none()
+        {
+            first_error = Some(err);
         }
     }
     if let Some(err) = first_error {
         return Err(err);
-    }
-    if !all_completed {
-        return Err(invalid(
-            "companion installation ended before completing all payloads",
-        ));
     }
     phase.finish(format!("{total_bytes} bytes verified"));
     Ok(())
@@ -1530,12 +1675,14 @@ fn install_and_verify_companions(
 /// Assembles independently prepared deployments into one signed directory core
 /// by deduplicating shared companion payloads directly by `PayloadId` SHA-256.
 ///
-/// Validates the same cross-deployment compatibility invariants as [`combine`]
-/// and re-signs `CoreBody`, `DeploymentBody`, and `RankBody` records under a
-/// fresh core identity without running derivation planning, weight inversion,
-/// local synthesis, executable recompression, or emitting `flare.derivations`.
-/// Each unique companion payload is linked or copied once and its SHA-256
-/// digest is verified once on publication.
+/// Validates cross-deployment compatibility invariants and re-signs
+/// `CoreBody`, `DeploymentBody`, and `RankBody` records under a fresh core
+/// identity without running derivation planning, weight inversion, local
+/// synthesis, executable recompression, or emitting `flare.derivations`. Each
+/// unique companion payload is linked or copied once, every distinct source
+/// occurrence's SHA-256 digest is verified in parallel, and every executable
+/// resource's `chunk_sha256` commitments and zstd frame decodability are
+/// authenticated before publication.
 pub fn assemble_deployments(
     request: &CombineRequest<'_>,
 ) -> Result<crate::core::export::Published> {
@@ -1772,7 +1919,7 @@ pub fn assemble_deployments_with(
             }
             let preferred_tensor = if location.file.is_empty()
                 && !location.tensor.is_empty()
-                && !is_reserved_primary_tensor(&location.tensor)
+                && !reader::is_reserved_primary_tensor(&location.tensor)
                 && primary_payload(&location.tensor)
             {
                 location.tensor.clone()
@@ -1783,7 +1930,8 @@ pub fn assemble_deployments_with(
             };
             let mut tensor = preferred_tensor.clone();
             let mut suffix = 0u32;
-            while is_reserved_primary_tensor(&tensor) || !used_primary_tensors.insert(tensor.clone())
+            while reader::is_reserved_primary_tensor(&tensor)
+                || !used_primary_tensors.insert(tensor.clone())
             {
                 suffix += 1;
                 tensor = format!("{preferred_tensor}-{suffix}");
@@ -1832,6 +1980,7 @@ pub fn assemble_deployments_with(
     let mut available_deployments: Vec<String> = Vec::with_capacity(entries.len());
 
     let mut extra_occurrences: BTreeMap<(usize, PayloadId), wire::PayloadLocation> = BTreeMap::new();
+    let mut executables_by_payload: BTreeMap<PayloadId, Vec<ExecutableCheck>> = BTreeMap::new();
     let mut record_companion = |source_index: usize,
                                 id: PayloadId,
                                 role: Option<i32>,
@@ -1870,19 +2019,19 @@ pub fn assemble_deployments_with(
                 slot.insert(candidate);
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
-                if candidate.source_index != slot.get().source_index {
-                    extra_occurrences
-                        .entry((candidate.source_index, id))
-                        .or_insert_with(|| candidate.location.clone());
-                }
                 if (candidate.priority, candidate.order) < (slot.get().priority, slot.get().order)
                 {
                     let prev = slot.insert(candidate);
+                    extra_occurrences.remove(&(slot.get().source_index, id));
                     if prev.source_index != slot.get().source_index {
                         extra_occurrences
                             .entry((prev.source_index, id))
                             .or_insert(prev.location);
                     }
+                } else if candidate.source_index != slot.get().source_index {
+                    extra_occurrences
+                        .entry((candidate.source_index, id))
+                        .or_insert_with(|| candidate.location.clone());
                 }
             }
         }
@@ -1941,6 +2090,12 @@ pub fn assemble_deployments_with(
                             _ => return Err(invalid("executable resource has no kind")),
                         };
                         let id = payload_id_from_bytes(&slice.payload_id)?;
+                        executables_by_payload.entry(id).or_default().push(ExecutableCheck {
+                            offset: slice.offset,
+                            stored_nbytes: slice.nbytes,
+                            decoded_nbytes: resource.decoded_nbytes,
+                            chunk_sha256: resource.chunk_sha256.clone(),
+                        });
                         record_companion(
                             source_index,
                             id,
@@ -2035,7 +2190,10 @@ pub fn assemble_deployments_with(
     });
 
     let mut used_paths = BTreeSet::from(["model.safetensors".to_owned()]);
-    let mut planned_companions = Vec::with_capacity(ordered_candidates.len());
+    let mut companion_work = Vec::with_capacity(ordered_candidates.len() + extra_occurrences.len());
+    let mut verified_direct_identities: BTreeSet<(PayloadId, (u64, u64))> = BTreeSet::new();
+    let mut opened_companions: BTreeMap<(usize, String), (PathBuf, Arc<container::Container>)> =
+        BTreeMap::new();
     let mut locations = primary_locations;
     for (id, candidate) in ordered_candidates {
         let nbytes = global_catalog.length(id.as_bytes())?;
@@ -2043,11 +2201,16 @@ pub fn assemble_deployments_with(
             .get(&id)
             .copied()
             .unwrap_or(wire::PayloadRole::Weights as i32);
-        let source = open_source_companion_or_slice(
+        let (source, identity) = open_source_companion_or_slice(
             &sources[candidate.source_index].metadata,
             &candidate.location,
             nbytes,
+            candidate.source_index,
+            &mut opened_companions,
         )?;
+        if let Some(identity) = identity {
+            verified_direct_identities.insert((id, identity));
+        }
         let target_relative = unique_companion_relative(
             &mut used_paths,
             candidate.preferred_relative,
@@ -2071,12 +2234,51 @@ pub fn assemble_deployments_with(
                 tensor: None,
             },
         );
-        planned_companions.push(PlannedCompanion {
+        let executables = executables_by_payload.remove(&id).unwrap_or_default();
+        companion_work.push(CompanionWork::Install(PlannedCompanion {
             id,
             nbytes,
             target_relative,
             source,
-        });
+            executables,
+        }));
+    }
+    for ((source_index, id), location) in extra_occurrences {
+        let nbytes = global_catalog.length(id.as_bytes())?;
+        let (source, identity) = open_source_companion_or_slice(
+            &sources[source_index].metadata,
+            &location,
+            nbytes,
+            source_index,
+            &mut opened_companions,
+        )?;
+        // Skip re-hashing an extra occurrence when it points at the exact same
+        // immutable standalone companion inode already queued for this payload id.
+        if let Some(identity) = identity
+            && !verified_direct_identities.insert((id, identity))
+        {
+            continue;
+        }
+        companion_work.push(CompanionWork::VerifyOnly { id, nbytes, source });
+    }
+    drop(opened_companions);
+    if !executables_by_payload.is_empty() {
+        let primary_by_tensor: BTreeMap<&str, &[u8]> = primary_tensors
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        for (id, checks) in executables_by_payload {
+            let loc = locations
+                .iter()
+                .find(|loc| loc.file.is_empty() && loc.payload_id == id.as_bytes())
+                .ok_or_else(|| invalid(format!("executable payload {id} has no primary location")))?;
+            let bytes = primary_by_tensor
+                .get(loc.tensor.as_str())
+                .ok_or_else(|| invalid(format!("executable payload {id} primary tensor missing")))?;
+            for check in &checks {
+                verify_executable_bytes(bytes, check)?;
+            }
+        }
     }
 
     let mut core = canonical_source.core.clone();
@@ -2163,20 +2365,7 @@ pub fn assemble_deployments_with(
     let staging = unique_staging(request.output, "assembled")?;
     fs::create_dir(&staging).map_err(|e| invalid(format!("create assemble staging: {e}")))?;
     let result = (|| {
-        for ((source_index, id), location) in extra_occurrences {
-            let nbytes = global_catalog.length(id.as_bytes())?;
-            let slice = match open_source_companion_or_slice(&sources[source_index].metadata, &location, nbytes)? {
-                CompanionSource::DirectFile(path) => {
-                    let container = container::Container::open(&path)?;
-                    container.tensor(COMPANION_TENSOR)?
-                }
-                CompanionSource::Slice(slice) => slice,
-            };
-            if slice.len() != nbytes || slice.digest()? != id {
-                return Err(invalid("payload content does not match its signed identity"));
-            }
-        }
-        install_and_verify_companions(&staging, &planned_companions, progress)?;
+        install_and_verify_companions(&staging, &companion_work, progress)?;
         let publish_phase = progress.phase("Publish core", None);
         let primary = staging.join("model.safetensors");
         let file = OpenOptions::new()
@@ -2500,7 +2689,6 @@ mod tests {
         publishers: Vec<Publisher>,
         payload: Vec<u8>,
         stored: Vec<u8>,
-        derived: Vec<u8>,
     }
 
     fn authenticated_prepared_ranks(
@@ -2787,13 +2975,13 @@ mod tests {
             )
             .unwrap();
         primary.finish().unwrap();
+        let _ = derived;
         Fixture {
             directory,
             envelope,
             publishers: vec![publisher],
             payload,
             stored,
-            derived,
         }
     }
 
@@ -3349,7 +3537,7 @@ mod tests {
         let graphs =
             Container::open(&out.join("deployments/sm120-tp1/rank-0/graphs.safetensors")).unwrap();
         assert_eq!(tensor_bytes(&graphs, COMPANION_TENSOR), fixture.stored);
-        // Source-complete derivation: the target has no companion.
+        // Unlocated descriptors in the fixture have no companion files written.
         assert!(!out.join("weights/stable-weight.safetensors").exists());
         assert!(!out.join("weights").read_dir().unwrap().any(|entry| {
             entry
@@ -3396,29 +3584,6 @@ mod tests {
             )
             .unwrap();
         writer.finish().unwrap();
-    }
-
-    fn catalog_with(fixture: &Fixture) -> Catalog {
-        let mut catalog = Catalog::new();
-        for (bytes, id) in [
-            (fixture.payload.as_slice(), PayloadId::of(&fixture.payload)),
-            (fixture.derived.as_slice(), PayloadId::of(&fixture.derived)),
-        ] {
-            catalog
-                .insert(&wire::PayloadDescriptor {
-                    id: id.as_bytes().to_vec(),
-                    nbytes: bytes.len() as u64,
-                })
-                .unwrap();
-        }
-        catalog
-    }
-
-    fn entries(directory: &Path, relative: &str) -> Slice {
-        Container::open(&directory.join(relative))
-            .unwrap()
-            .tensor(COMPANION_TENSOR)
-            .unwrap()
     }
 
     fn publish_source(
@@ -4290,7 +4455,7 @@ mod tests {
             .read_at(0, &mut bytes)
             .unwrap();
         assert_eq!(bytes, full);
-        // Executables are re-compressed under the fresh identity and still decode.
+        // Executables are preserved verbatim, authenticated against chunk commitments, and still decode.
         let mut before_ids = Vec::new();
         {
             let before_verified = protect::verify(
@@ -4308,8 +4473,9 @@ mod tests {
         }
         let rank = &authorized.verified().ranks()[0];
         assert_eq!(rank.resources.len(), before_ids.len());
-        for (resource, _before_id) in rank.resources.iter().zip(before_ids) {
+        for (resource, before_id) in rank.resources.iter().zip(before_ids) {
             let slice = resource.stored.as_ref().unwrap();
+            assert_eq!(slice.payload_id, before_id);
             let payloads = after
                 .payloads(&catalog, [slice.payload_id.as_slice()])
                 .unwrap();
@@ -4322,7 +4488,7 @@ mod tests {
     }
 
     #[test]
-    fn promote_with_reports_verification_executable_decode_and_publication_phases() {
+    fn promote_with_reports_verification_install_and_publication_phases() {
         let scratch = Scratch::new("promote-progress");
         let rng = SystemRandom::new();
         let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -4349,26 +4515,6 @@ mod tests {
             "model",
             false,
         );
-        let source_meta = Metadata::open(&source).unwrap();
-        let source_verified = protect::verify(
-            &source_meta.envelope,
-            std::slice::from_ref(&publisher),
-            Selection::Deployment {
-                deployment: 0,
-                rank: None,
-            },
-        )
-        .unwrap();
-        let expected_exec_bytes: Vec<u64> = source_verified
-            .ranks()
-            .iter()
-            .map(|rank| {
-                rank.resources
-                    .iter()
-                    .map(|resource| resource.decoded_nbytes)
-                    .sum()
-            })
-            .collect();
 
         let (progress, observation) = StartupProgress::observed();
         let output = scratch.join("promoted");
@@ -4395,7 +4541,6 @@ mod tests {
             ]
         );
         assert_eq!(phases[0].detail, "1 deployments");
-        let _ = expected_exec_bytes;
         assert_eq!(
             phases.last().unwrap().detail,
             format!("{} payloads", published.payloads.len())
@@ -4403,7 +4548,7 @@ mod tests {
     }
 
     #[test]
-    fn combine_with_reports_multi_deployment_planning_and_publication_phases() {
+    fn combine_with_reports_verification_install_and_publication_phases() {
         let scratch = Scratch::new("combine-progress");
         let rng = SystemRandom::new();
         let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -5949,14 +6094,14 @@ mod tests {
         .unwrap();
         assert_eq!(tp2_view.deployment().unwrap().deployment_id, "sm120-tp2");
         assert_eq!(tp2_view.ranks().len(), 2);
-        // Derived ranks keep their signed target payload ids; the combined
-        // core omits those payloads and carries derivation recipes instead.
+        // Non-canonical ranks keep their signed payload ids and direct companion locations
+        // without emitting a legacy `flare.derivations` tensor.
         let catalog = tp2_view.catalog().clone();
         assert!(
             !metadata
                 .primary()
                 .tensor_names()
-                .any(|name| name == "flare.derivations")
+                .any(|name| name == reader::LEGACY_DERIVATIONS)
         );
         for rank in tp2_view.ranks() {
             let initializer = &rank.initializers[1];
@@ -5976,7 +6121,7 @@ mod tests {
             !metadata
                 .primary()
                 .tensor_names()
-                .any(|name| name == "flare.derivations")
+                .any(|name| name == reader::LEGACY_DERIVATIONS)
         );
         for rank in tp2_view.ranks() {
             for (index, expected) in [
@@ -6136,7 +6281,7 @@ mod tests {
         assert!(pack(&tampered.directory, &scratch.join("bad.safetensors")).is_err());
         assert!(!scratch.join("bad.safetensors").exists());
 
-        // Drop the weights location but keep the derivation source needing it.
+        // Drop the required weights location so the selected closure is incomplete.
         let closure_scratch = Scratch::new("closure");
         let clean = fixture(&closure_scratch);
         let primary_path = clean.directory.join("model.safetensors");
@@ -7207,7 +7352,7 @@ mod tests {
             !metadata
                 .primary()
                 .tensor_names()
-                .any(|name| name == "flare.derivations")
+                .any(|name| name == reader::LEGACY_DERIVATIONS)
         );
         assert!(metadata.locations.external_repositories.is_empty());
         assert_eq!(
@@ -7751,9 +7896,14 @@ mod tests {
         );
         assert!(!thinner_dir.join("weights/local-keep.safetensors").exists());
 
-        // Fixture containing `flare.derivations` preserves derivations byte-for-byte as well.
+        // Fixture actually carrying a `flare.derivations` tensor preserves it byte-for-byte.
         let base = fixture(&scratch);
+        let expected_derivations = attach_legacy_derivations(&base.directory, &base.payload);
         let base_meta = Metadata::open(&base.directory).unwrap();
+        assert_eq!(
+            tensor_bytes(base_meta.primary(), reader::LEGACY_DERIVATIONS),
+            expected_derivations
+        );
         let weight_id = PayloadId::of(&base.payload);
         let deriv_out = scratch.join("deriv-relocated");
         let hint = wire::ExternalRepositoryHint {
@@ -7772,6 +7922,10 @@ mod tests {
         .unwrap();
         let deriv_meta = Metadata::open(&deriv_out).unwrap();
         assert_eq!(deriv_meta.envelope, base_meta.envelope);
+        assert_eq!(
+            tensor_bytes(deriv_meta.primary(), reader::LEGACY_DERIVATIONS),
+            expected_derivations
+        );
         assert!(!deriv_out.join("weights/layer-000.safetensors").exists());
         assert!(
             deriv_out
@@ -8414,8 +8568,14 @@ mod tests {
         );
         assert!(!bad_prep_out.exists());
 
-        // 5. Source core containing `flare.derivations` is assembled without emitting `flare.derivations`.
+        // 5. Source core actually carrying a `flare.derivations` tensor is assembled without emitting `flare.derivations`.
         let deriv_base = fixture(&scratch);
+        let deriv_bytes = attach_legacy_derivations(&deriv_base.directory, &deriv_base.payload);
+        let deriv_src_meta = Metadata::open(&deriv_base.directory).unwrap();
+        assert_eq!(
+            tensor_bytes(deriv_src_meta.primary(), reader::LEGACY_DERIVATIONS),
+            deriv_bytes
+        );
         let deriv_assembled = scratch.join("deriv-assembled");
         let deriv_pub = assemble_deployments(&CombineRequest {
             sources: &[deriv_base.directory.clone()],
@@ -8432,7 +8592,7 @@ mod tests {
             !deriv_out_meta
                 .primary()
                 .tensor_names()
-                .any(|name| name == "flare.derivations")
+                .any(|name| name == reader::LEGACY_DERIVATIONS)
         );
 
         // 6. Conflicting PayloadDescriptor.nbytes for the same PayloadId across sources is rejected.
@@ -8498,7 +8658,7 @@ mod tests {
                     }],
                     graphs: vec![wire::Graph {
                         name: "decode".into(),
-                        resource: 1,
+                        resource: 0,
                         node_count: 1,
                         ..Default::default()
                     }],
@@ -8548,7 +8708,7 @@ mod tests {
                     hardware_identity: "sm120".into(),
                     publisher: Some(wire::PublisherMetadata {
                         namespace: "example".into(),
-                        official_source: "https://example.invalid/conflict".into(),
+                        official_source: "https://huggingface.co/example/conflict".into(),
                         license_name: "Example".into(),
                         ..Default::default()
                     }),
@@ -8602,20 +8762,434 @@ mod tests {
             make_signed_with_extra_descriptor("conflict-a", "sm120-tp1-a", conflict_id, 128);
         let conflict_b =
             make_signed_with_extra_descriptor("conflict-b", "sm120-tp1-b", conflict_id, 256);
+        for single in [&conflict_a, &conflict_b] {
+            let meta = Metadata::open(single).unwrap();
+            protect::verify(
+                &meta.envelope,
+                std::slice::from_ref(&publisher),
+                Selection::Deployment {
+                    deployment: 0,
+                    rank: None,
+                },
+            )
+            .expect("each source core must verify independently before cross-source conflict check");
+        }
         let conflict_out = scratch.join("conflict-out");
+        let err = assemble_deployments(&CombineRequest {
+            sources: &[conflict_a, conflict_b],
+            output: &conflict_out,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap_err()
+        .to_string();
         assert!(
-            assemble_deployments(&CombineRequest {
-                sources: &[conflict_a, conflict_b],
-                output: &conflict_out,
-                publishers: std::slice::from_ref(&publisher),
-                accepted: "example",
-                target_accepted: "example",
-                target_publisher: None,
-                key: &key,
-            })
-            .is_err(),
-            "conflicting PayloadDescriptor.nbytes for one PayloadId must be rejected"
+            err.contains("conflicting payload lengths for one digest"),
+            "unexpected conflict error: {err}"
         );
         assert!(!conflict_out.exists());
+    }
+
+    #[allow(deprecated)]
+    fn attach_legacy_derivations(directory: &Path, source_payload: &[u8]) -> Vec<u8> {
+        let source_id = PayloadId::of(source_payload);
+        let target_id = PayloadId::of(b"legacy-derived-target-bytes");
+        let set = wire::DerivationSet {
+            version: schema::FORMAT_VERSION,
+            derivations: vec![wire::Derivation {
+                target_payload_id: target_id.as_bytes().to_vec(),
+                operations: vec![wire::DerivationOperation {
+                    operation: Some(wire::derivation_operation::Operation::Copy(
+                        wire::DerivationCopy {
+                            source_payload_id: source_id.as_bytes().to_vec(),
+                            source_offset: 0,
+                            destination_offset: 0,
+                            contiguous_bytes: source_payload.len().min(16) as u64,
+                            extents: vec![],
+                            source_strides: vec![],
+                            destination_strides: vec![],
+                        },
+                    )),
+                }],
+            }],
+        };
+        let encoded = set.encode_to_vec();
+        let primary_path = directory.join("model.safetensors");
+        let container = Container::open(&primary_path).unwrap();
+        let mut tensors: Vec<(String, Vec<u8>)> = Vec::new();
+        for name in container.tensor_names() {
+            if !name.starts_with(container::ALIGNMENT_PREFIX)
+                && name != reader::LEGACY_DERIVATIONS
+            {
+                tensors.push((name.to_owned(), tensor_bytes(&container, name)));
+            }
+        }
+        drop(container);
+        let temp = directory.join("model.with-derivations.tmp");
+        let mut writer = Writer::new(File::create(&temp).unwrap(), container::PAYLOAD_FORMAT)
+            .unwrap();
+        for (name, bytes) in tensors {
+            writer
+                .add(&name, bytes.len() as u64, Source::Bytes(bytes))
+                .unwrap();
+        }
+        writer
+            .add(
+                reader::LEGACY_DERIVATIONS,
+                encoded.len() as u64,
+                Source::Bytes(encoded.clone()),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        fs::rename(&temp, &primary_path).unwrap();
+        encoded
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn assemble_deployments_hashes_priority_promoted_winner_once_and_verifies_losing_source() {
+        let scratch = Scratch::new("assemble-priority-hash-once");
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let shared_weights: Vec<u8> = (0..4096u32).map(|i| ((i * 19 + 3) & 0xff) as u8).collect();
+        let tokenizer = b"{\"version\":\"1.0\"}".to_vec();
+        // Put the lower-priority path (`weights/tp2/...`) first and the higher-priority path
+        // (`weights/shared/...`) second so `record_companion` promotes the second candidate.
+        let tp2 = publish_multirank_core_for_assemble(
+            &scratch,
+            "tp2-first",
+            "sm120-tp2",
+            "example/priority-model",
+            2,
+            &shared_weights,
+            "weights/tp2/layer-000.safetensors",
+            &tokenizer,
+            11,
+            &key,
+        );
+        let tp4 = publish_multirank_core_for_assemble(
+            &scratch,
+            "tp4-second",
+            "sm120-tp4",
+            "example/priority-model",
+            4,
+            &shared_weights,
+            "weights/shared/layer-000.safetensors",
+            &tokenizer,
+            22,
+            &key,
+        );
+        let winner_file = tp4.join("weights/shared/layer-000.safetensors");
+        let loser_file = tp2.join("weights/tp2/layer-000.safetensors");
+
+        let out = scratch.join("assembled");
+        let (res, winner_reads) =
+            container::count_payload_reads(std::slice::from_ref(&winner_file), || {
+                assemble_deployments(&CombineRequest {
+                    sources: &[tp2.clone(), tp4.clone()],
+                    output: &out,
+                    publishers: std::slice::from_ref(&publisher),
+                    accepted: "example",
+                    target_accepted: "example",
+                    target_publisher: None,
+                    key: &key,
+                })
+            });
+        res.unwrap();
+        assert_eq!(
+            winner_reads,
+            shared_weights.len() as u64,
+            "priority-promoted winning companion must be hashed once, not twice"
+        );
+
+        // When both sources hardlink the same companion inode, the shared file is hashed once total.
+        fs::remove_file(&loser_file).unwrap();
+        fs::hard_link(&winner_file, &loser_file).unwrap();
+        let out_linked = scratch.join("assembled-linked");
+        let (res_linked, linked_reads) =
+            container::count_payload_reads(std::slice::from_ref(&winner_file), || {
+                assemble_deployments(&CombineRequest {
+                    sources: &[tp2.clone(), tp4.clone()],
+                    output: &out_linked,
+                    publishers: std::slice::from_ref(&publisher),
+                    accepted: "example",
+                    target_accepted: "example",
+                    target_publisher: None,
+                    key: &key,
+                })
+            });
+        res_linked.unwrap();
+        assert_eq!(
+            linked_reads,
+            shared_weights.len() as u64,
+            "hardlinked duplicate companion inode should be hashed once"
+        );
+
+        // Replace losing companion with a corrupted copy; assembly must reject it.
+        fs::remove_file(&loser_file).unwrap();
+        let mut corrupt = shared_weights.clone();
+        corrupt[0] ^= 0xff;
+        write_companion_file(&tp2, "weights/tp2/layer-000.safetensors", &corrupt);
+        let out_bad = scratch.join("assembled-bad-loser");
+        let err = assemble_deployments(&CombineRequest {
+            sources: &[tp2, tp4],
+            output: &out_bad,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("does not match its signed identity"),
+            "unexpected error for corrupted losing occurrence: {err}"
+        );
+        assert!(!out_bad.exists());
+    }
+
+    #[test]
+    fn promote_rejects_corrupted_executable_chunk_commitment_and_invalid_zstd() {
+        let scratch = Scratch::new("promote-bad-exec");
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+
+        let build_bad_exec_core = |name: &str, bad_zstd: bool| -> PathBuf {
+            let dir = scratch.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let w = vec![0x55u8; 64];
+            let w_id = PayloadId::of(&w);
+            let (g_stored, g_chunk_sha256, decoded_nbytes) = if bad_zstd {
+                let raw = b"not-a-valid-zstd-frame-at-all".to_vec();
+                let chunk = protect::sha256(&raw).to_vec();
+                (raw, vec![chunk], 16u64)
+            } else {
+                let plain = b"valid-graph-plaintext".to_vec();
+                let (stored, mut meta) = protect::compress(&plain).unwrap();
+                meta.chunk_sha256[0][0] ^= 0xff;
+                (stored, meta.chunk_sha256, plain.len() as u64)
+            };
+            let g_id = PayloadId::of(&g_stored);
+            write_companion_file(&dir, "weights/w.safetensors", &w);
+            write_companion_file(
+                &dir,
+                "deployments/sm120-tp1/rank-0/graphs.safetensors",
+                &g_stored,
+            );
+            let rank = wire::RankBody {
+                rank: 0,
+                deployment_id: "sm120-tp1".into(),
+                context: Some(runtime::Context::default()),
+                allocations: vec![wire::Allocation {
+                    name: "w".into(),
+                    nbytes: 64,
+                    alignment: 256,
+                    address: Some(0x1000),
+                    memory: runtime::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                }],
+                initializers: vec![wire::Initializer {
+                    allocation: "w".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: w_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: 64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                }],
+                resources: vec![wire::ExecutableResource {
+                    resource_id: 1,
+                    kind: wire::ExecutableKind::Graph as i32,
+                    stored: Some(wire::PayloadSlice {
+                        payload_id: g_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: g_stored.len() as u64,
+                    }),
+                    decoded_nbytes,
+                    chunk_nbytes: schema::MAX_CHUNK as u32,
+                    chunk_sha256: g_chunk_sha256,
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 0,
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                payloads: vec![
+                    wire::PayloadDescriptor {
+                        id: w_id.as_bytes().to_vec(),
+                        nbytes: 64,
+                    },
+                    wire::PayloadDescriptor {
+                        id: g_id.as_bytes().to_vec(),
+                        nbytes: g_stored.len() as u64,
+                    },
+                ],
+                ..Default::default()
+            };
+            let rank_bytes = rank.encode_to_vec();
+            let dep = wire::DeploymentBody {
+                deployment_id: "sm120-tp1".into(),
+                architecture: vec![12, 0],
+                tensor_parallel: 1,
+                contract: Some(runtime::ServingContract::default()),
+                ranks: vec![wire::RankCommitment {
+                    rank: 0,
+                    body_digest: protect::sha256(&rank_bytes).to_vec(),
+                }],
+                payloads: vec![
+                    wire::PayloadDescriptor {
+                        id: w_id.as_bytes().to_vec(),
+                        nbytes: 64,
+                    },
+                    wire::PayloadDescriptor {
+                        id: g_id.as_bytes().to_vec(),
+                        nbytes: g_stored.len() as u64,
+                    },
+                ],
+                ..Default::default()
+            };
+            let dep_bytes = dep.encode_to_vec();
+            let core = wire::CoreBody {
+                format_version: schema::FORMAT_VERSION,
+                core_id: vec![0x88; 32],
+                model_identity: "example/bad-exec".into(),
+                hardware_identity: "sm120".into(),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/bad-exec".into(),
+                    license_name: "Example".into(),
+                    ..Default::default()
+                }),
+                frontend: Some(Default::default()),
+                sampling_defaults: Some(Default::default()),
+                deployments: vec![wire::DeploymentCommitment {
+                    deployment_id: "sm120-tp1".into(),
+                    body_digest: protect::sha256(&dep_bytes).to_vec(),
+                }],
+                ..Default::default()
+            };
+            let mut builder =
+                protect::EnvelopeBuilder::new(core.encode_to_vec(), public_key, [0x88; 32])
+                    .unwrap();
+            builder.deployment(0, dep_bytes).unwrap();
+            builder.rank(0, 0, rank_bytes).unwrap();
+            let envelope = builder.sign(&key).unwrap();
+            let locs = wire::LocationSet {
+                version: schema::FORMAT_VERSION,
+                locations: vec![
+                    wire::PayloadLocation {
+                        payload_id: w_id.as_bytes().to_vec(),
+                        file: "weights/w.safetensors".into(),
+                        tensor: COMPANION_TENSOR.into(),
+                        external_repository_id: 0,
+                    },
+                    wire::PayloadLocation {
+                        payload_id: g_id.as_bytes().to_vec(),
+                        file: "deployments/sm120-tp1/rank-0/graphs.safetensors".into(),
+                        tensor: COMPANION_TENSOR.into(),
+                        external_repository_id: 0,
+                    },
+                ],
+                available_deployments: vec!["sm120-tp1".into()],
+                external_repositories: vec![],
+            }
+            .encode_to_vec();
+            let mut out = File::create(dir.join("model.safetensors")).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
+                .unwrap();
+            writer
+                .add(reader::LOCATIONS, locs.len() as u64, Source::Bytes(locs))
+                .unwrap();
+            writer.finish().unwrap();
+            dir
+        };
+
+        let bad_chunk_dir = build_bad_exec_core("bad-chunk", false);
+        let bad_chunk_out = scratch.join("bad-chunk-out");
+        let err = promote(
+            &bad_chunk_dir,
+            &bad_chunk_out,
+            std::slice::from_ref(&publisher),
+            "example",
+            "example",
+            None,
+            &key,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("chunk content verification failed"),
+            "unexpected error for corrupted chunk_sha256: {err}"
+        );
+        assert!(!bad_chunk_out.exists());
+
+        let bad_zstd_dir = build_bad_exec_core("bad-zstd", true);
+        let bad_zstd_out = scratch.join("bad-zstd-out");
+        let err = promote(
+            &bad_zstd_dir,
+            &bad_zstd_out,
+            std::slice::from_ref(&publisher),
+            "example",
+            "example",
+            None,
+            &key,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("verify executable resource"),
+            "unexpected error for undecodable zstd frame: {err}"
+        );
+        assert!(!bad_zstd_out.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_payload_companion_and_digest_streams_slice_in_one_pass() {
+        let scratch = Scratch::new("companion-digest-one-pass");
+        let base = fixture(&scratch);
+        let packed = scratch.join("packed.safetensors");
+        pack(&base.directory, &packed).unwrap();
+        let container = Container::open(&packed).unwrap();
+        let weight_slice = container.tensor("weights.layer-000").unwrap();
+        let expected_id = PayloadId::of(&base.payload);
+        let out_dir = scratch.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let (digest, reads) = container::count_payload_reads(std::slice::from_ref(&packed), || {
+            container::write_payload_companion_and_digest(
+                &out_dir,
+                "weights/layer-000.safetensors",
+                &weight_slice,
+            )
+        });
+        assert_eq!(digest.unwrap(), expected_id);
+        assert_eq!(reads, base.payload.len() as u64);
+        let written = Container::open(&out_dir.join("weights/layer-000.safetensors")).unwrap();
+        assert_eq!(written.tensor(COMPANION_TENSOR).unwrap().digest().unwrap(), expected_id);
     }
 }

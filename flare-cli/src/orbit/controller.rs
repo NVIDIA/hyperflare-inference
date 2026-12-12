@@ -3275,7 +3275,11 @@ fn mirrored_ranges(header: &Value, size: u64, start: u64) -> Result<Vec<(u64, u6
         }
         Some(flare_helios::core::container::PAYLOAD_FORMAT) => {
             let mut ranges = Vec::new();
-            for name in ["flare.manifest", "flare.locations", "flare.derivations"] {
+            for name in [
+                flare_helios::core::reader::MANIFEST,
+                flare_helios::core::reader::LOCATIONS,
+                flare_helios::core::reader::LEGACY_DERIVATIONS,
+            ] {
                 if let Some(range) = bounded(name)? {
                     ranges.push(range);
                 }
