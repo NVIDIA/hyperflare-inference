@@ -46,23 +46,41 @@ pub struct Binding {
     inner: flare_selene::offload::Binding,
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
+    offload_hub: std::sync::Arc<transfer::RankHub>,
 }
 
 impl Binding {
+    #[cfg(test)]
     pub(crate) fn new(
         inner: flare_selene::offload::Binding,
         gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
         copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
     ) -> Self {
+        Self::with_hub(inner, gpu_cubins, copy_gate, Default::default())
+    }
+
+    #[cfg(any(test, feature = "runtime-core"))]
+    pub(crate) fn with_hub(
+        inner: flare_selene::offload::Binding,
+        gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+        copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
+        offload_hub: std::sync::Arc<transfer::RankHub>,
+    ) -> Self {
         Self {
             inner,
             gpu_cubins,
             copy_gate,
+            offload_hub,
         }
     }
 
     pub(crate) fn copy_gate(&self) -> Option<std::sync::Arc<CopyEngineGate>> {
         self.copy_gate.clone()
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn offload_hub(&self) -> std::sync::Arc<transfer::RankHub> {
+        self.offload_hub.clone()
     }
 
     pub fn inputs(&self) -> Option<flare_selene::input::InputStore> {
@@ -175,10 +193,11 @@ pub fn open(
     prepared: Prepared,
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
+    hub: std::sync::Arc<transfer::RankHub>,
 ) -> Result<Box<dyn HostStore>> {
     Ok(flare_selene::offload::open(
         prepared,
-        &transfer::Copiers::with_gate(gpu_cubins, copy_gate),
+        &transfer::Copiers::with_gate_and_hub(gpu_cubins, copy_gate, hub),
     )?)
 }
 

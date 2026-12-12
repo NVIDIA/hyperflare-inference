@@ -1363,11 +1363,12 @@ impl ModelRuntime {
                     .as_ref()
                     .and_then(|binding| {
                         let copy_gate = binding.copy_gate();
-                        binding
-                            .take()
-                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate))
+                        let offload_hub = binding.offload_hub();
+                        binding.take().map(|(prepared, gpu_cubins)| {
+                            (prepared, gpu_cubins, copy_gate, offload_hub)
+                        })
                     })
-                    .map(|(prepared, gpu_cubins, copy_gate)| {
+                    .map(|(prepared, gpu_cubins, copy_gate, offload_hub)| {
                         if let Some(rank) = prepared.geometry.first() {
                             worker_metrics.codec_placement(rank.placement);
                         }
@@ -1376,7 +1377,7 @@ impl ModelRuntime {
                                 eprintln!("warning: {warning}");
                             }
                         }
-                        crate::offload::open(prepared, gpu_cubins, copy_gate)
+                        crate::offload::open(prepared, gpu_cubins, copy_gate, offload_hub)
                     })
                     .transpose()?;
                 // SAFETY: start's caller retains all prepared resources through
