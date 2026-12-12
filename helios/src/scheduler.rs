@@ -175,6 +175,13 @@ pub struct SchedulerStats {
     pub snapshot_backing_pages: usize,
     pub cached_checkpoints: usize,
     pub cached_pages: usize,
+    /// Cached checkpoint pages whose checkpoint has at least one active pin.
+    pub cached_pages_pinned: usize,
+    /// Cached checkpoint pages whose checkpoint currently has zero pins.
+    pub cached_pages_idle: usize,
+    /// Distinct KV pages referenced by active requests (private, reserved, and
+    /// deduplicated shared prefix pages), matching vLLM active-block accounting.
+    pub request_kv_pages: usize,
     pub host_lookups: u64,
     pub host_hits: u64,
     pub host_reused_tokens: u64,
@@ -829,6 +836,11 @@ pub struct RequestScheduler {
     page_snapshot_refs: Vec<u32>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
+    visited_checkpoints_scratch: std::cell::RefCell<std::collections::HashSet<CheckpointId>>,
+    /// Incremented whenever active requests or live inbound tickets change their
+    /// checkpoint prefix set, keeping `active_request_kv_pages` O(1) across decode steps.
+    prefix_topology_epoch: u64,
+    cached_shared_pages: std::cell::Cell<(u64, usize)>,
     retired: Vec<RetiredRequest>,
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
@@ -937,6 +949,11 @@ impl RequestScheduler {
             projection_scratch: std::cell::RefCell::new(
                 cache_memory::ProjectionScratch::default(),
             ),
+            visited_checkpoints_scratch: std::cell::RefCell::new(
+                std::collections::HashSet::with_capacity(limits.request_slots as usize),
+            ),
+            prefix_topology_epoch: 0,
+            cached_shared_pages: std::cell::Cell::new((0, 0)),
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
@@ -1563,10 +1580,130 @@ impl RequestScheduler {
     pub fn cache(&self) -> &PrefixCheckpointCache {
         &self.cache
     }
+    fn bump_prefix_topology(&mut self) {
+        self.prefix_topology_epoch = self.prefix_topology_epoch.wrapping_add(1);
+    }
+
+    fn compute_active_shared_pages(&self) -> usize {
+        let mut first_prefix: Option<(CheckpointId, Option<usize>)> = None;
+        let mut multi_prefix = false;
+        for slot in &self.slots {
+            let Some(request) = slot.request.as_ref() else {
+                continue;
+            };
+            let Some(prefix) = request.prefix else {
+                continue;
+            };
+            match first_prefix {
+                None => first_prefix = Some((prefix, Some(request.shared_pages.len()))),
+                Some((first_id, _)) if first_id != prefix => multi_prefix = true,
+                Some(_) => {}
+            }
+        }
+        for ticket in self.tickets.values() {
+            if ticket.waiters.is_empty() {
+                continue;
+            }
+            if let Some(parent) = ticket.parent {
+                match first_prefix {
+                    None => first_prefix = Some((parent, None)),
+                    Some((first_id, _)) if first_id != parent => multi_prefix = true,
+                    Some(_) => {}
+                }
+            }
+        }
+        match first_prefix {
+            None => 0,
+            Some((_, Some(shared_len))) if !multi_prefix => shared_len,
+            Some(_) => {
+                let mut visited = self.visited_checkpoints_scratch.borrow_mut();
+                visited.clear();
+                let mut total = 0usize;
+                let mut add_chain = |mut cur: CheckpointId| {
+                    while visited.insert(cur) {
+                        let Ok(node) = self.cache.checkpoint(cur) else {
+                            break;
+                        };
+                        total += node.tail_pages().len();
+                        match node.parent() {
+                            Some(parent) => cur = parent,
+                            None => break,
+                        }
+                    }
+                };
+                for slot in &self.slots {
+                    if let Some(prefix) = slot.request.as_ref().and_then(|req| req.prefix) {
+                        add_chain(prefix);
+                    }
+                }
+                for ticket in self.tickets.values() {
+                    if !ticket.waiters.is_empty()
+                        && let Some(parent) = ticket.parent
+                    {
+                        add_chain(parent);
+                    }
+                }
+                total
+            }
+        }
+    }
+
+    fn active_request_kv_pages(&self) -> usize {
+        let mut exclusive_pages = 0usize;
+        for slot in &self.slots {
+            if let Some(request) = slot.request.as_ref() {
+                exclusive_pages += request.private_pages.len() + request.reserved_pages.len();
+            }
+        }
+        for ticket in self.tickets.values() {
+            if !ticket.waiters.is_empty() {
+                exclusive_pages += ticket.pages.len();
+            }
+        }
+        let (cached_epoch, cached_shared) = self.cached_shared_pages.get();
+        let shared_distinct = if cached_epoch == self.prefix_topology_epoch {
+            cached_shared
+        } else {
+            let computed = self.compute_active_shared_pages();
+            self.cached_shared_pages
+                .set((self.prefix_topology_epoch, computed));
+            computed
+        };
+        #[cfg(debug_assertions)]
+        {
+            let mut exact_shared = std::collections::HashSet::new();
+            let mut exact_all = std::collections::HashSet::new();
+            for slot in &self.slots {
+                if let Some(request) = slot.request.as_ref() {
+                    exact_shared.extend(request.shared_pages.iter().copied());
+                    exact_all.extend(request.shared_pages.iter().copied());
+                    exact_all.extend(request.private_pages.iter().copied());
+                    exact_all.extend(request.reserved_pages.iter().copied());
+                }
+            }
+            for ticket in self.tickets.values() {
+                if !ticket.waiters.is_empty() {
+                    exact_all.extend(ticket.pages.iter().copied());
+                    if let Some(parent) = ticket.parent {
+                        for page in self.cache.page_chain(parent).unwrap() {
+                            exact_shared.insert(page);
+                            exact_all.insert(page);
+                        }
+                    }
+                }
+            }
+            debug_assert_eq!(shared_distinct, exact_shared.len());
+            debug_assert_eq!(exclusive_pages + shared_distinct, exact_all.len());
+            debug_assert!(exclusive_pages + shared_distinct <= self.limits.pages as usize);
+        }
+        exclusive_pages + shared_distinct
+    }
+
     pub fn stats(&self) -> SchedulerStats {
         let cache = self.cache.stats();
         let free_device_pages = self.free_device_page_count();
         debug_assert!(free_device_pages <= self.free_pages.len());
+        let request_kv_pages = self.active_request_kv_pages();
         SchedulerStats {
             active_requests: self
                 .slots
@@ -1583,6 +1720,9 @@ impl RequestScheduler {
             snapshot_capacity: self.limits.snapshots as usize,
             cached_checkpoints: cache.published_checkpoints,
             cached_pages: cache.cached_pages,
+            cached_pages_pinned: cache.pinned_cached_pages,
+            cached_pages_idle: cache.idle_cached_pages,
+            request_kv_pages,
             inbound_waiting: if self.tickets.is_empty() {
                 0
             } else {
@@ -2764,6 +2904,9 @@ impl RequestScheduler {
         {
             self.record_publication(id);
         }
+        if prefix.is_some() || inbound.is_some() {
+            self.bump_prefix_topology();
+        }
         Ok(Admitted { handle, ticket })
     }
 
@@ -2782,6 +2925,7 @@ impl RequestScheduler {
             .tickets
             .remove(&key)
             .ok_or("no inbound restore is in flight for the supplied prefix key")?;
+        self.bump_prefix_topology();
         if !success {
             return self.fail_ticket(ticket);
         }
@@ -2862,6 +3006,7 @@ impl RequestScheduler {
     }
 
     fn fail_ticket(&mut self, ticket: Ticket) -> Result<Vec<RequestHandle>> {
+        self.bump_prefix_topology();
         self.extend_free_pages(ticket.pages);
         self.release_snapshot(ticket.snapshot);
         if let Some(parent) = ticket.parent {
@@ -4294,6 +4439,7 @@ impl RequestScheduler {
             request.prefix_tokens = capture.consumed_tokens;
             request.prefix_snapshot = Some(capture.snapshot);
             self.stats.snapshot_publications += 1;
+            self.bump_prefix_topology();
         } else {
             if let PublishResult::Existing { id, ready: true } = result {
                 self.reoffer_publication(id);
@@ -4311,6 +4457,7 @@ impl RequestScheduler {
                 request.prefix_tokens = capture.consumed_tokens;
                 request.prefix_snapshot = Some(snapshot);
                 request.shared_pages = shared_pages;
+                self.bump_prefix_topology();
             }
         }
         match capture.role {
@@ -4575,6 +4722,9 @@ impl RequestScheduler {
             }
         }
         let mut request = self.slots[handle.slot as usize].request.take().unwrap();
+        if request.prefix.is_some() || request.phase == RequestPhase::Inbound {
+            self.bump_prefix_topology();
+        }
         if let Some(guard) = request.anchor_guard.take() { self.release_snapshot(guard); }
         let mut snapshot = request.terminal_snapshot;
         if matches!(result, Some(PublishResult::Created { .. })) {

@@ -193,6 +193,24 @@ offload, and async-transfer series. Key invariants:
   `flare_device_kv_pages_demoted_total` and
   `flare_device_kv_pages_promoted_total` count checkpoint KV pages migrated
   between tiers.
+- **Active KV cache usage and checkpoint pin breakdown.**
+  `flare_request_kv_pages` reports distinct KV pages currently referenced by
+  active requests (private, reserved, in-flight inbound restore ticket pages
+  with active waiters, and deduplicated shared prefix pages, each physical page
+  counted once); `flare_kv_cache_usage_ratio` reports
+  `flare_request_kv_pages / flare_total_kv_pages` in `[0, 1]` across the full
+  configured KV pool (including host-backed VMM pages when enabled; 0 when
+  `flare_total_kv_pages` is 0, and derivable identically from JSON
+  `request_kv_pages / total_pages`), matching vLLM `kv_cache_usage_perc`
+  active-block semantics where idle unreferenced prefix-cache pages count as
+  free (and retiring-slot or snapshot backing pages are excluded, so this ratio
+  is not `1 - flare_free_kv_pages / flare_total_kv_pages`).
+  `flare_cached_kv_pages_pinned` and `flare_cached_kv_pages_idle` atomically
+  partition `flare_cached_kv_pages` into pages of checkpoints with at least one
+  pin vs zero pins ("idle" means unpinned; descendants, unready fences, or
+  pending GPU reads can still delay reclamation). Shared prefix pages
+  referenced by active requests appear in both `flare_request_kv_pages` and
+  `flare_cached_kv_pages_pinned`.
 
 ## Administration: VMM sleep, wake, and cache reset
 

@@ -2221,12 +2221,36 @@ impl Drop for ImagePreparation {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CopyoutResources {
     completed: crate::cache::Fence,
     scheduler: crate::scheduler::SchedulerStats,
     exports: usize,
     next: Option<(usize, u32, bool)>,
+}
+
+impl CopyoutResources {
+    fn capture(
+        scheduler: &RequestScheduler,
+        exports: usize,
+        parked: &VecDeque<(Incoming, Parked<'_>)>,
+        pending: &VecDeque<Incoming>,
+    ) -> Self {
+        let mut stats = scheduler.stats();
+        // Exclude observational pin/usage gauges that mutate when service_store
+        // pins a queued checkpoint, so queuing one copy-out does not force a
+        // spurious retry of deferred_copyouts on the next service_store pass.
+        stats.cached_pages_pinned = 0;
+        stats.cached_pages_idle = 0;
+        stats.request_kv_pages = 0;
+        Self {
+            completed: scheduler.completed(),
+            scheduler: stats,
+            exports,
+            next: next_admission(scheduler, parked, pending)
+                .map(|next| (next.prompt_tokens, next.max_new_tokens, next.growable)),
+        }
+    }
 }
 
 struct Worker<'a> {
@@ -5393,13 +5417,12 @@ impl<'a> Worker<'a> {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-        let resources = CopyoutResources {
-            completed: self.scheduler.completed(),
-            scheduler: self.scheduler.stats(),
-            exports: self.exports.len(),
-            next: next_admission(&self.scheduler, &self.parked, &self.pending)
-                .map(|next| (next.prompt_tokens, next.max_new_tokens, next.growable)),
-        };
+        let resources = CopyoutResources::capture(
+            &self.scheduler,
+            self.exports.len(),
+            &self.parked,
+            &self.pending,
+        );
         let retry_copyouts = retry || progress || self.copyout_resources != Some(resources);
         self.copyout_resources = Some(resources);
         let deferred_copyouts = std::mem::take(&mut self.deferred_copyouts);
