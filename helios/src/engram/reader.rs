@@ -6,7 +6,7 @@
 
 //! Bounded, direct-I/O row gathering into the same buffers used by resident tables.
 
-use super::{Stats, cache::RowCache};
+use super::{GatherOutcome, Stats, cache::RowCache};
 use crate::{Result, os::ThpAdvice, startup::Phase};
 #[cfg(unix)]
 use io_uring::{EnterFlags, IoUring, opcode, types};
@@ -1471,6 +1471,42 @@ fn locate_lane_row(offsets: &[usize], flat_row: usize) -> (usize, usize) {
     unreachable!("flat_row out of lane offset bounds")
 }
 
+/// The first miss starts a serial disk phase after all cache hits are staged.
+/// Keep one timestamp for the batch, not the sum of parallel reader durations.
+#[derive(Default)]
+struct CachedGatherTiming {
+    fetch: Option<(Instant, bool)>,
+}
+
+impl CachedGatherTiming {
+    fn start_fetch(&mut self, mixed: bool) {
+        self.fetch = Some((Instant::now(), mixed));
+    }
+
+    fn record(self, stats: &Stats, count: u64, begin: Instant, succeeded: bool) {
+        if !succeeded && self.fetch.is_none() {
+            return;
+        }
+        let elapsed = duration_ns_u64(begin.elapsed());
+        if let Some((start, mixed)) = self.fetch {
+            let outcome = if mixed {
+                GatherOutcome::Mixed
+            } else {
+                GatherOutcome::Disk
+            };
+            let cache = duration_ns_u64(start.saturating_duration_since(begin)).min(elapsed);
+            stats.record_gather(count, outcome, 0, cache, elapsed - cache);
+        } else {
+            stats.record_gather(count, GatherOutcome::Cache, 0, elapsed, 0);
+        }
+    }
+}
+
+#[inline]
+fn duration_ns_u64(duration: std::time::Duration) -> u64 {
+    duration.as_nanos().min(u64::MAX as u128) as u64
+}
+
 struct CachedReader {
     disk: DiskReader,
     cache: RowCache,
@@ -1628,6 +1664,7 @@ impl CachedReader {
         output: &mut [u8],
         priority: GatherPriority,
         preemptible: bool,
+        timing: &mut CachedGatherTiming,
     ) -> Result<bool> {
         self.clear_pending_commit();
         if ids.len() > self.max_rows {
@@ -1681,6 +1718,7 @@ impl CachedReader {
         if self.miss_ids.is_empty() {
             return Ok(false);
         }
+        timing.start_fetch(hits > 0);
         let count = self.miss_ids.len();
         if let Err(error) = self.disk.gather(
             planes,
@@ -1719,6 +1757,7 @@ impl CachedReader {
         lane_outputs: &mut [LaneOutput<'_>],
         priority: GatherPriority,
         preemptible: bool,
+        timing: &mut CachedGatherTiming,
     ) -> Result<bool> {
         self.clear_pending_commit();
         if lane_ids.len() != lane_outputs.len()
@@ -1822,6 +1861,7 @@ impl CachedReader {
         if self.miss_ids.is_empty() {
             return Ok(false);
         }
+        timing.start_fetch(hits > 0);
         let count = self.miss_ids.len();
         if let Err(error) = self.disk.gather(
             planes,
@@ -3011,12 +3051,29 @@ impl Reader {
             sequence,
             layer: self.priority_layer,
         };
-        let result = match &mut self.data {
-            Data::Disk(reader) => reader
-                .gather(planes, ids, output, priority, self.preemptible)
-                .map(|()| false),
+        match &mut self.data {
+            Data::Disk(reader) => {
+                let result = reader
+                    .gather(planes, ids, output, priority, self.preemptible)
+                    .map(|()| false);
+                let has_disk_rows = !reader.fragments.is_empty();
+                let elapsed = duration_ns_u64(begin.elapsed());
+                if has_disk_rows {
+                    self.stats
+                        .record_gather(1, GatherOutcome::Disk, 0, 0, elapsed);
+                } else {
+                    self.stats
+                        .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0);
+                }
+                result
+            }
             Data::Cached(reader) => {
-                reader.gather_into_output(planes, ids, output, priority, self.preemptible)
+                let mut timing = CachedGatherTiming::default();
+                let result = reader.gather_into_output(
+                    planes, ids, output, priority, self.preemptible, &mut timing,
+                );
+                timing.record(&self.stats, 1, begin, result.is_ok());
+                result
             }
             Data::Ram(weights, scales) => {
                 if planes.scales.is_some() != scales.is_some() {
@@ -3045,15 +3102,12 @@ impl Reader {
                         self.preemptible,
                     );
                 }
+                let elapsed = duration_ns_u64(begin.elapsed());
+                self.stats
+                    .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0);
                 Ok(false)
             }
-        };
-        self.stats.gathers.fetch_add(1, Ordering::Relaxed);
-        self.stats.gather_ns.fetch_add(
-            begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
-        result
+        }
     }
 
     /// Gather RAM-resident rows directly into separate `(out_weights, out_scales)` destinations
@@ -3120,11 +3174,9 @@ impl Reader {
                 return Err("Engram scale plane differs from resident storage".into());
             }
         }
-        self.stats.gathers.fetch_add(1, Ordering::Relaxed);
-        self.stats.gather_ns.fetch_add(
-            begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
+        let elapsed = duration_ns_u64(begin.elapsed());
+        self.stats
+            .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0);
         Ok(false)
     }
 
@@ -3148,19 +3200,21 @@ impl Reader {
         for ids in lane_ids {
             validate_row_ids(planes, ids)?;
         }
+        let lanes = lane_ids.len() as u64;
         let begin = Instant::now();
         let priority = GatherPriority {
             sequence,
             layer: self.priority_layer,
         };
-        let result = match &mut self.data {
-            Data::Cached(reader) => reader.gather_batch_into_lanes(
-                planes,
-                lane_ids,
-                lane_outputs,
-                priority,
-                self.preemptible,
-            ),
+        match &mut self.data {
+            Data::Cached(reader) => {
+                let mut timing = CachedGatherTiming::default();
+                let result = reader.gather_batch_into_lanes(
+                    planes, lane_ids, lane_outputs, priority, self.preemptible, &mut timing,
+                );
+                timing.record(&self.stats, lanes, begin, result.is_ok());
+                result
+            }
             Data::Disk(disk) => {
                 let weights = planes.weights.row_bytes;
                 let scales = planes.scale_row_bytes();
@@ -3214,7 +3268,8 @@ impl Reader {
                         }
                     }
                 }
-                if !disk.batch_reqs.is_empty() {
+                let has_disk_rows = !disk.batch_reqs.is_empty();
+                let result = if has_disk_rows {
                     disk.batch_reqs.sort_unstable_by_key(|&(id, _)| id);
                     disk.batch_unique_ids.clear();
                     disk.batch_groups.clear();
@@ -3260,9 +3315,19 @@ impl Reader {
                         }
                     });
                     disk.batch_scratch = scratch;
-                    res?;
+                    res.map(|()| false)
+                } else {
+                    Ok(false)
+                };
+                let elapsed = duration_ns_u64(begin.elapsed());
+                if has_disk_rows {
+                    self.stats
+                        .record_gather(lanes, GatherOutcome::Disk, 0, 0, elapsed);
+                } else {
+                    self.stats
+                        .record_gather(lanes, GatherOutcome::Ram, elapsed, 0, 0);
                 }
-                Ok(false)
+                result
             }
             Data::Ram(weights_data, scales_data) => {
                 if planes.scales.is_some() != scales_data.is_some() {
@@ -3315,17 +3380,12 @@ impl Reader {
                         }
                     }
                 }
+                let elapsed = duration_ns_u64(begin.elapsed());
+                self.stats
+                    .record_gather(lanes, GatherOutcome::Ram, elapsed, 0, 0);
                 Ok(false)
             }
-        };
-        self.stats
-            .gathers
-            .fetch_add(lane_ids.len() as u64, Ordering::Relaxed);
-        self.stats.gather_ns.fetch_add(
-            begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
-        result
+        }
     }
 
     /// Fetch missing advisory row IDs into the host row cache without staging GPU output.

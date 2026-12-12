@@ -208,7 +208,7 @@ consumer fences, protected by approximate usage counts with recency tie-breaks
 and periodic decay. Each server start creates an empty cache: demand gathers
 stage cache hits and direct-I/O misses into the pinned frame, signal
 `engram_ready`, and then insert misses into the cache with no persistent files.
-`/metrics` exposes `flare_engram_gather_nanoseconds_total` (pre-signal gather
+`/metrics` exposes `flare_engram_gather_nanoseconds_total`, `flare_engram_gather_source_nanoseconds_total`, `flare_engram_gather_outcomes_total` (pre-signal gather
 time excluding deferred insertion), disk traffic, hits, misses, evictions,
 occupancy, capacity, bytes, `flare_engram_prefetch_rows_loaded_total`, and
 `flare_engram_prefetch_errors_total` (on single-process multi-rank deployments

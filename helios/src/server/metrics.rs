@@ -1867,6 +1867,44 @@ mod tests {
     }
 
     #[test]
+    fn engram_gather_breakdown_renders_with_unlabeled_replay_readiness_wait() {
+        let mut metrics = Metrics::new(0, 0, 0, 16);
+        let mut timing = crate::execution::ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(12_000);
+        let bytes = [1000u64, 3000, 3100]
+            .into_iter()
+            .flat_map(u64::to_ne_bytes)
+            .collect::<Vec<_>>();
+        timing.readiness = Some(crate::execution::ReadinessIntervals::decode(&bytes).unwrap());
+        metrics.replay_completed(0, timing, 0);
+
+        let store_a = std::sync::Arc::new(crate::engram::Stats::default());
+        store_a.record_gather_breakdown_for_test([2, 5, 1, 3], [1_000, 4_000, 15_000]);
+        let store_b = std::sync::Arc::new(crate::engram::Stats::default());
+        store_b.record_gather_breakdown_for_test([1, 4, 2, 1], [500, 3_500, 25_000]);
+        metrics.engram = vec![store_a, store_b];
+
+        let text = metrics.render();
+        assert!(text.contains("flare_replay_readiness_wait_nanoseconds_total 2000\n"));
+        assert!(!text.contains("flare_replay_readiness_wait_nanoseconds_total{"));
+        assert!(text.contains("flare_engram_gathers_total 19\n"));
+        assert!(text.contains("flare_engram_gather_nanoseconds_total 49000\n"));
+        assert!(
+            text.contains("flare_engram_gather_source_nanoseconds_total{source=\"ram\"} 1500\n")
+        );
+        assert!(
+            text.contains("flare_engram_gather_source_nanoseconds_total{source=\"cache\"} 7500\n")
+        );
+        assert!(
+            text.contains("flare_engram_gather_source_nanoseconds_total{source=\"disk\"} 40000\n")
+        );
+        assert!(text.contains("flare_engram_gather_outcomes_total{outcome=\"ram\"} 3\n"));
+        assert!(text.contains("flare_engram_gather_outcomes_total{outcome=\"cache\"} 9\n"));
+        assert!(text.contains("flare_engram_gather_outcomes_total{outcome=\"disk\"} 3\n"));
+        assert!(text.contains("flare_engram_gather_outcomes_total{outcome=\"mixed\"} 4\n"));
+    }
+
+    #[test]
     fn speculative_metrics_preserve_depth_and_clipped_progress() {
         let metrics = Metrics::new(0, 0, 0, 16);
         let mut records = vec![CompletionRecord::default(); 4];
