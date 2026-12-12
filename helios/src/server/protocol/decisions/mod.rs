@@ -7,7 +7,9 @@
 
 mod adapter;
 
-use crate::server::{GenerationEvent, HttpState, Prompt, http, inference, protocol, request};
+use crate::server::{
+    Generation, GenerationEvent, HttpState, Prompt, http, inference, protocol, request,
+};
 use crate::{AdmissionError, Error, ExecutionError, Result};
 use axum::{
     Extension, Json,
@@ -16,9 +18,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine;
+use futures_util::{TryStreamExt, stream::FuturesOrdered};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Arc,
+};
 use tokio::sync::OwnedSemaphorePermit;
 
 #[derive(Debug)]
@@ -227,7 +233,7 @@ pub(in crate::server) async fn generate(
                     protocol::Protocol::Chat.failure(&error),
                 )
             })?;
-        for prompt in &mut prompts {
+        for (prompt, _) in &mut prompts {
             prompt.cache_write_policy = cache_write_policy;
         }
         Ok::<_, (StatusCode, Value)>((response_questions, prompts))
@@ -245,7 +251,12 @@ pub(in crate::server) async fn generate(
         }
     };
     let _ingress = ingress;
-    match score(&state, prompts).await {
+    let parallelism = if decisions {
+        state.runtime.config().limits.max_active
+    } else {
+        1
+    };
+    match score(&state, prompts, parallelism).await {
         Ok((scores, usage)) => {
             let answers = if decisions {
                 Value::Array(
@@ -721,7 +732,7 @@ fn prepare_questions(
     input: &Value,
     questions: &[Question],
     assets: &Map<String, Value>,
-) -> Result<Vec<Prompt>> {
+) -> Result<Vec<(Prompt, Vec<u32>)>> {
     let (model, grammar) = state.text_runtime()?;
     let config = model.config();
     if config.logprob_token_id_capacity == 0 {
@@ -736,7 +747,7 @@ fn prepare_questions(
         .clone();
     let candidates = candidates();
     let added_vocabulary = state.frontend.tokenizer().get_added_vocabulary();
-    let mut prompts = Vec::new();
+    let mut prompts = Vec::with_capacity(questions.len());
     let mut used = HashSet::new();
     for question in questions {
         if question.options.len() > config.logprob_token_id_capacity {
@@ -826,7 +837,10 @@ fn prepare_questions(
                 );
             }
             crate::model::admission::validate_prompt(config, &prepared.prompt)?;
-            prompts.push(prepared.prompt);
+            prompts.push((
+                prepared.prompt,
+                decoded.request.options.logprobs.unwrap().ids,
+            ));
         }
     }
     if used.len() != assets.len() {
@@ -835,72 +849,123 @@ fn prepare_questions(
     Ok(prompts)
 }
 
+type LabelScores = (Vec<f64>, f64);
+
 async fn score(
     state: &HttpState,
-    prompts: Vec<Prompt>,
-) -> Result<(Vec<(Vec<f64>, f64)>, [u64; 3])> {
+    prompts: Vec<(Prompt, Vec<u32>)>,
+    parallelism: usize,
+) -> Result<(Vec<LabelScores>, [u64; 3])> {
     let (model, _) = state.text_runtime()?;
-    let mut answers = Vec::new();
+    let mut answers = Vec::with_capacity(prompts.len());
     let mut usage = [0; 3];
-    for prompt in prompts {
-        let ids = prompt.logprob_token_ids.clone();
-        let mut generation = model
-            .generate_for_output(vec![prompt], None)?
-            .remove(0);
-        let mut scores = None;
-        loop {
-            let Some(event) = generation.events.recv().await else {
-                generation.fail_output();
-                return Err(generation.failure());
+    let mut remaining: VecDeque<(Prompt, Vec<u32>)> = prompts.into();
+    let mut first_wave = true;
+    while !remaining.is_empty() {
+        // Wave 0 runs question 0 alone (non-blocking) to seed the shared State
+        // prefix cache before fanning out questions 1..N-1 concurrently, avoiding
+        // duplicate cold-prefix prefill and KV-page amplification. Continuation
+        // waves wait for one capacity permit (without holding extra ingress slots)
+        // so they cannot race Worker::publish()'s emit_finished -> clear_active_slot
+        // window and fail mid-request with a spurious 503.
+        let (seed, mut extra) = if first_wave {
+            (None, None)
+        } else {
+            let seed = model.wait_for_generation_slot().await?;
+            // The handler owns one ingress slot. Only borrow spare slots, never wait
+            // for another request holding its own slot.
+            let extra = if parallelism > 1 && remaining.len() > 1 {
+                let limit = parallelism.min(remaining.len());
+                crate::server::runtime::try_acquire_up_to(
+                    &state.ingress_slots,
+                    limit.saturating_sub(1),
+                )
+            } else {
+                None
             };
-            match event {
-                GenerationEvent::LogprobToken(value) if scores.is_none() => {
-                    match probabilities(&ids, &value) {
-                        Ok(score) => scores = Some(score),
-                        Err(error) => {
-                            generation.fail_output();
-                            return Err(error);
-                        }
-                    }
-                }
-                GenerationEvent::Finished {
-                    prompt_tokens,
-                    generated_tokens,
-                    reused_prompt_tokens,
-                    ..
-                } => {
-                    if generated_tokens != 1 || scores.is_none() {
-                        generation.fail_output();
-                        return Err(Error::execution(
-                            ExecutionError::Completion,
-                            "decision read must return exactly one scored token",
-                        ));
-                    }
-                    generation.complete_output();
-                    usage[0] += prompt_tokens as u64;
-                    usage[1] += reused_prompt_tokens;
-                    usage[2] += u64::from(generated_tokens);
-                    answers.push(scores.unwrap());
-                    break;
-                }
-                GenerationEvent::AdmissionRejected(error) | GenerationEvent::Error(error) => {
-                    generation.fail_output();
-                    return Err(error);
-                }
-                _ => {
-                    generation.fail_output();
-                    return Err(Error::execution(
-                        ExecutionError::Completion,
-                        "unexpected decision scoring event",
-                    ));
-                }
+            (Some(seed), extra)
+        };
+        let count = 1 + extra.as_ref().map_or(0, |permit| permit.num_permits());
+        let (batch, mut labels): (Vec<_>, Vec<_>) = remaining.drain(..count).unzip();
+        // Atomically reserve 1..=count native slots so concurrent capacity consumption
+        // shrinks the wave cleanly and returns unused extra ingress permits immediately.
+        let (generations, unused) = model.generate_for_output_up_to(batch, seed, None)?;
+        first_wave = false;
+        let taken = generations.len();
+        if taken < count {
+            extra = if taken > 1 {
+                extra.and_then(|mut permit| permit.split(taken - 1))
+            } else {
+                None
+            };
+            let unused_labels = labels.split_off(taken);
+            for item in unused.into_iter().zip(unused_labels).rev() {
+                remaining.push_front(item);
+            }
+        }
+        let _extra = extra;
+        // A native group shares its reservation through the last producer and reader.
+        // Poll all readers, but return answers and failures in question order. Dropping
+        // the HTTP future or returning an error drops every outstanding Generation.
+        let mut reads: FuturesOrdered<_> = generations
+            .into_iter()
+            .zip(labels)
+            .map(|(generation, ids)| read_score(generation, ids))
+            .collect();
+        while let Some((answer, tokens)) = reads.try_next().await? {
+            answers.push(answer);
+            for (total, count) in usage.iter_mut().zip(tokens) {
+                *total += count;
             }
         }
     }
     Ok((answers, usage))
 }
 
-fn probabilities(ids: &[u32], value: &crate::execution::TokenLogprobs) -> Result<(Vec<f64>, f64)> {
+async fn read_score(mut generation: Generation, ids: Vec<u32>) -> Result<(LabelScores, [u64; 3])> {
+    let mut scores = None;
+    let error = loop {
+        let Some(event) = generation.events.recv().await else {
+            break generation.failure();
+        };
+        match event {
+            GenerationEvent::LogprobToken(value) if scores.is_none() => {
+                match probabilities(&ids, &value) {
+                    Ok(score) => scores = Some(score),
+                    Err(error) => break error,
+                }
+            }
+            GenerationEvent::Finished {
+                prompt_tokens,
+                generated_tokens,
+                reused_prompt_tokens,
+                ..
+            } => {
+                let Some(score) = scores.filter(|_| generated_tokens == 1) else {
+                    break Error::execution(
+                        ExecutionError::Completion,
+                        "decision read must return exactly one scored token",
+                    );
+                };
+                generation.complete_output();
+                return Ok((score, [prompt_tokens as u64, reused_prompt_tokens, 1]));
+            }
+            GenerationEvent::AdmissionRejected(error) | GenerationEvent::Error(error) => {
+                break error;
+            }
+            _ => {
+                break Error::execution(
+                    ExecutionError::Completion,
+                    "unexpected decision scoring event",
+                );
+            }
+        }
+    };
+    generation.fail_output();
+    Err(error)
+}
+
+fn probabilities(ids: &[u32], value: &crate::execution::TokenLogprobs) -> Result<LabelScores> {
     if ids.is_empty() {
         return Err(Error::execution(
             ExecutionError::Completion,
