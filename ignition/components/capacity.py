@@ -92,6 +92,22 @@ def speculative_token_capacity(concurrency, width, capacity=None):
     return capacity
 
 
+def bounded_speculative_token_capacity(concurrency: int, width: int, *, max_tokens: int = 96) -> int:
+    """Cap high-concurrency packed verification tokens while preserving full low-concurrency depth.
+
+    For small batches (B * width <= max_tokens, e.g. C <= 8 at W = 8), every request keeps full
+    speculative verification width. At higher concurrency (C = 16..32), capping total packed
+    verification tokens at ``max_tokens`` prevents MoE expert-dispatch inflation while keeping
+    every request above width-1.
+    """
+    if type(width) is not int or width < 1:
+        raise ValueError("verification width must be a positive integer")
+    if type(max_tokens) is not int or max_tokens < width:
+        raise ValueError("max_tokens must cover the maximum verification width")
+    unbounded = request_capacity(concurrency) * width
+    return min(unbounded, max_tokens)
+
+
 def speculative_shapes(concurrency, widths, token_capacity=None):
     """Cover every prefix inside the target-token envelope and every decode batch."""
     batches = batch_capacities(concurrency)
@@ -279,3 +295,45 @@ def parallel_speculative_shapes(concurrency, widths, token_capacity=None, graph_
         rounds.extend((batch, width, packed) for batch, packed in packed_speculative_shapes(
             concurrency, width, token_capacity, graph_budget))
     return tuple(rounds)
+
+
+RAGGED_PACKED_PREFILL_COVER: tuple[tuple[int, int, int], ...] = (
+    (4, 1024, 1024),
+    (8, 1536, 1536),
+    (8, 2048, 2048),
+    (16, 2048, 4096),
+)
+
+
+def ragged_packed_prefill_shapes(
+    max_active: int,
+    prefill_chunk_size: int,
+    *,
+    max_request_capacity: int | None = None,
+    candidates: tuple[tuple[int, int, int], ...] = RAGGED_PACKED_PREFILL_COVER,
+) -> tuple[tuple[int, int, int], ...]:
+    """Return a 4-graph ragged-dominant packed ``terminal_prefill`` `(B, W_req, P_cap)` cover.
+
+    Decouples the per-request width ceiling ``W_req = min(P_cap, 2048)`` from ``P_cap / B`` so
+    heterogeneous multi-request prompts up to 2,048 tokens coalesce without falling back to
+    serial ``B = 1`` prefill or over-padding 2-request bursts, while keeping the total packed
+    prefill catalog compact (4 static graphs).
+    """
+    if type(max_active) is not int or max_active < 1:
+        raise ValueError("max_active must be a positive integer")
+    if type(prefill_chunk_size) is not int or prefill_chunk_size < 64 or prefill_chunk_size % 64:
+        raise ValueError("prefill_chunk_size must be a 64-aligned integer >= 64")
+    if max_active < 2:
+        return ()
+    batch_limit = max_active if max_request_capacity is None else min(max_active, max_request_capacity)
+    selected: list[tuple[int, int, int]] = []
+    for batch, width, packed in candidates:
+        if (
+            2 <= batch <= batch_limit
+            and 0 < width <= packed <= prefill_chunk_size
+            and batch <= packed <= batch * width
+            and packed >= 64
+            and packed % 64 == 0
+        ):
+            selected.append((batch, width, packed))
+    return tuple(selected)
