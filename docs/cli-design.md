@@ -536,10 +536,13 @@ declarations: local directories check MXFP4-CSF `manifest.json` before overlay
 manifests; remote declared overlay repos at non-pinned revisions check their
 declared overlay manifest filenames first and match parsed manifests against
 every declared overlay sharing that filename, while undeclared repos probe root
-`config.json` and `model.safetensors.index.json` first and check overlays only
-when root metadata is absent, matches an architecture whose recipes declare
-overlays, or names an architecture no plain recipe supports (so supported plain
-architectures make no extra Hub requests). Missing repositories or revisions
+`config.json` and `model.safetensors.index.json` first (falling back to root
+`model_index.json` for plain Diffusers checkpoints only when `config.json` is
+absent; a root `config.json` always takes precedence and disables Diffusers
+component aggregation) and check overlays only when root metadata is absent,
+matches an architecture whose recipes declare overlays, or names an
+architecture no plain recipe supports (so supported plain architectures make no
+extra Hub requests). Missing repositories or revisions
 fail immediately without overlay probes; when an unpinned or mutable revision
 resolves its first metadata file to a 40-hex commit SHA, subsequent metadata
 downloads in that resolution pin to that commit. Matching overlay manifests
@@ -552,6 +555,16 @@ the overlay root holding `overlay.manifest`), and conflicting `assets_subdir`,
 omitted `files`, or missing carrier metadata raises a usage error. Pre-download
 verifies manifest and carrier index metadata, while local/post-download checks
 verify every required file, declared file size, and non-empty carrier shard.
+Plain Diffusers checkpoints resolved via `model_index.json` match `_class_name`
+against declared recipe architectures, derive component subdirectories
+dynamically from `model_index.json` (rejecting invalid or multi-segment names),
+aggregate indexed and single-file `model`/`diffusion_pytorch_model` safetensors
+weights once per component directory without downloading tensor payloads (and
+with zero Hub size queries on warm local snapshots), validate `model_index.json`
+and any present component indexes/shards pre-download, and verify all declared
+component directories and weight-bearing shards on local or post-download
+completeness checks (overlays and MXFP4-CSF containers never fall back to
+`model_index.json`).
 Core Ignition passes the checkpoint root to preparation for sidecars, provides
 `read_overlay_manifest` for speculative probing, and exposes fail-closed
 carrier/frontend asset lookup through `ResolvedModel.assets(hub_cache)`,
