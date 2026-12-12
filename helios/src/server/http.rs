@@ -820,9 +820,7 @@ pub(super) async fn start_generation(
                                 reused_prompt_tokens,
                                 stop_sequence,
                             )?;
-                            if protocol == Protocol::Chat
-                                && (observation.token_ids || observation.timestamps)
-                            {
+                            if protocol == Protocol::Chat && observation.writes_finish() {
                                 for frame in &mut final_frames {
                                     if !frame.done
                                         && frame.data["choices"][0]["finish_reason"].is_string()

@@ -174,26 +174,22 @@ pub(crate) struct Frame {
 
 impl Frame {
     pub(crate) fn json(data: Value) -> Self {
-        let has_stream_text = crate::server::latency::stream_text(&data);
-        let sequence_number = data.get("sequence_number").and_then(Value::as_u64);
         Self {
             event: None,
             data: FrameData::from_value(data),
             done: false,
-            has_stream_text,
-            sequence_number,
+            has_stream_text: false,
+            sequence_number: None,
         }
     }
 
     fn named(name: &'static str, data: Value) -> Self {
-        let has_stream_text = crate::server::latency::stream_text(&data);
-        let sequence_number = data.get("sequence_number").and_then(Value::as_u64);
         Self {
             event: Some(name),
             data: FrameData::from_value(data),
             done: false,
-            has_stream_text,
-            sequence_number,
+            has_stream_text: false,
+            sequence_number: None,
         }
     }
 
@@ -490,7 +486,7 @@ struct ResponsesItemId<'a>(&'a str, usize);
 
 impl Serialize for ResponsesItemId<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.collect_str(&format_args!("{}_{}", self.0, self.1))
+        serializer.collect_str(&format_args!("item_{}_{}", self.0, self.1))
     }
 }
 
@@ -1964,7 +1960,7 @@ mod zero_dom_tests {
             text_delta,
             Some("response.output_text.delta"),
             &json!({
-                "item_id": "req_test_42_1",
+                "item_id": "item_req_test_42_1",
                 "output_index": 1,
                 "delta": "c1",
                 "content_index": 0,
@@ -1974,6 +1970,48 @@ mod zero_dom_tests {
         );
         let fin_resp = resp.finish(0, Termination::Eos, 3, 8, None).unwrap();
         assert!(fin_resp.last().unwrap().is_responses_terminal());
+
+        // Cross-frame Responses item_id correlation: every delta frame must carry the exact
+        // "item_..." identifier announced by response.output_item.added / done for its output_index.
+        let mut announced: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        for f in resp_frames.iter().chain(&fin_resp) {
+            if f.event == Some("response.output_item.added") {
+                let idx = f.data["output_index"].as_u64().unwrap();
+                let id = f.data["item"]["id"].as_str().unwrap().to_owned();
+                assert!(id.starts_with("item_"), "announced item id must carry item_ prefix: {id}");
+                announced.insert(idx, id);
+            }
+        }
+        assert_eq!(announced.len(), 3, "expected reasoning, message, and function_call items");
+        let mut checked_delta_events = std::collections::HashSet::new();
+        let mut checked_done_indices = std::collections::HashSet::new();
+        for f in resp_frames.iter().chain(&fin_resp) {
+            match f.event {
+                Some(
+                    ev @ ("response.output_text.delta"
+                        | "response.reasoning_text.delta"
+                        | "response.function_call_arguments.delta"),
+                ) => {
+                    let idx = f.data["output_index"].as_u64().unwrap();
+                    let delta_item_id = f.data["item_id"].as_str().unwrap();
+                    assert_eq!(
+                        Some(delta_item_id),
+                        announced.get(&idx).map(String::as_str),
+                        "delta item_id must match output_item.added for output_index {idx}"
+                    );
+                    checked_delta_events.insert(ev);
+                }
+                Some("response.output_item.done") => {
+                    let idx = f.data["output_index"].as_u64().unwrap();
+                    let done_id = f.data["item"]["id"].as_str().unwrap();
+                    assert_eq!(Some(done_id), announced.get(&idx).map(String::as_str));
+                    checked_done_indices.insert(idx);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(checked_delta_events.len(), 3);
+        assert_eq!(checked_done_indices.len(), 3);
     }
 
     #[test]
@@ -2100,7 +2138,7 @@ mod zero_dom_tests {
         let t0 = Instant::now();
         for i in 0..n {
             let text = deltas[i % deltas.len()];
-            let mut data = json!({"item_id": format!("{}_{}", "req_test_42", 0), "output_index": 0, "delta": text});
+            let mut data = json!({"item_id": format!("item_{}_{}", "req_test_42", 0), "output_index": 0, "delta": text});
             data["content_index"] = json!(0);
             data["type"] = json!("response.output_text.delta");
             data["sequence_number"] = json!(i as u64 + 2);

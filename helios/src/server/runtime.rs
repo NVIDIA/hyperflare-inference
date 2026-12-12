@@ -789,6 +789,7 @@ struct Active<'a> {
     selected_images: Vec<crate::frontend::images::PreparedImageInput>,
     prepared_image: Option<crate::frontend::images::ProcessedImages>,
     stops: super::stops::TokenStops,
+    stop_scratch: Vec<u32>,
     text_stops: Option<super::stops::TextStops<'a>>,
     carried: Carried,
     checkpoint_accounting: crate::scheduler::CheckpointAccounting,
@@ -928,8 +929,9 @@ impl Active<'_> {
             if self.incoming.prompt.logprobs {
                 self.held_logprobs.push_back(logprob);
             }
-            let (visible, matched) = self.stops.push(token);
-            for token in visible {
+            self.stop_scratch.clear();
+            let matched = self.stops.push_into(token, &mut self.stop_scratch);
+            for token in self.stop_scratch.drain(..) {
                 let value = self.held_logprobs.pop_front().flatten();
                 self.incoming.emit(match value {
                     Some(value) => GenerationEvent::LogprobToken(value),
@@ -3581,6 +3583,7 @@ impl<'a> Worker<'a> {
                 next_image: 0,
                 selected_images,
                 prepared_image: None,
+                stop_scratch: Vec::new(),
                 carried: parked.carried,
                 checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
                 held_logprobs: parked.held_logprobs,
@@ -7074,6 +7077,7 @@ mod tests {
             selected_images: vec![],
             prepared_image: None,
             stops: super::super::stops::TokenStops::new(vec![], 6).unwrap(),
+            stop_scratch: Vec::new(),
             text_stops: None,
             held_logprobs: VecDeque::new(),
             carried: Carried::default(),
@@ -7268,6 +7272,7 @@ mod tests {
             selected_images: vec![],
             prepared_image: None,
             stops: super::super::stops::TokenStops::new(vec![], 248320).unwrap(),
+            stop_scratch: Vec::new(),
             held_logprobs: VecDeque::new(),
             text_stops: Some(
                 super::super::stops::TextStops::new(&frontend, vec!["END".into()]).unwrap(),

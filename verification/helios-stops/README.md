@@ -1,7 +1,9 @@
 # Streaming Stop-Sequence Automaton Verification
 
-Bounded TLA+ models for the failure-link streaming stop matcher in
-`helios/src/server/stops.rs`.
+Bounded TLA+ models for `StringStops` (sticky earliest-end byte-matching
+semantics) in `helios/src/server/stops.rs`. Non-sticky `TokenStops` reset and
+head-pointer compaction semantics are covered by exhaustive and randomized Rust
+differential tests in `helios/src/server/stops.rs`.
 
 ## Models
 
@@ -22,6 +24,14 @@ Bounded TLA+ models for the failure-link streaming stop matcher in
   diverges from Helios earliest-end streaming semantics on `<<1, 2, 3, 2>>`.
 
 ## Running TLC
+
+Executed in CI via `.github/workflows/formal-verification.yml`:
+
+```bash
+python3 verification/helios-stops/check.py --tlc-jar /path/to/tla2tools.jar
+```
+
+Or invoke TLC directly:
 
 ```bash
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -workers auto -deadlock \
