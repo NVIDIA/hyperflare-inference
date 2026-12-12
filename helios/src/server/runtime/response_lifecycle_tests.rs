@@ -408,3 +408,51 @@ async fn terminal_stream_frames_retain_http_admission_after_native_retirement() 
         }
     }
 }
+
+#[tokio::test]
+async fn generate_for_output_up_to_and_continuation_permit_preserve_admission_ownership() {
+    let fixture = Fixture::new();
+    let (mut runtime, receiver) = group_runtime(&fixture, CAPACITY);
+    runtime.event_capacity = 2;
+
+    // Partial shrink: request 3 prompts with capacity 2 -> takes 2, returns 1 remainder.
+    let prompts = vec![Responses::prompt(), Responses::prompt(), Responses::prompt()];
+    let (mut readers, remainder) = runtime.generate_for_output_up_to(prompts, None, None).unwrap();
+    assert_eq!(readers.len(), CAPACITY);
+    assert_eq!(remainder.len(), 1);
+    assert_eq!(runtime.capacity.available_permits(), 0);
+    let mut producers = receiver.try_recv().unwrap().into_text();
+    assert_eq!(producers.len(), CAPACITY);
+
+    // Dropping only one reader/producer retains the entire group reservation until the last handle drops.
+    readers.pop();
+    producers.pop();
+    assert_eq!(runtime.capacity.available_permits(), 0);
+    readers.clear();
+    assert_eq!(runtime.capacity.available_permits(), 0);
+    producers.clear();
+    assert_eq!(runtime.capacity.available_permits(), CAPACITY);
+
+    // Continuation seed permit + top-up + shrink preserves exact admission ownership.
+    let held = runtime.capacity.try_acquire_many(1).unwrap();
+    let seed = runtime.wait_for_generation_slot().await.unwrap();
+    assert_eq!(runtime.capacity.available_permits(), 0);
+    let (cont_readers, cont_rem) = runtime
+        .generate_for_output_up_to(
+            vec![Responses::prompt(), Responses::prompt()],
+            Some(seed),
+            None,
+        )
+        .unwrap();
+    assert_eq!(cont_readers.len(), 1);
+    assert_eq!(cont_rem.len(), 1);
+    assert_eq!(runtime.capacity.available_permits(), 0);
+    let cont_producers = receiver.try_recv().unwrap().into_text();
+    assert_eq!(cont_producers.len(), 1);
+    drop(cont_readers);
+    assert_eq!(runtime.capacity.available_permits(), 0);
+    drop(cont_producers);
+    assert_eq!(runtime.capacity.available_permits(), 1);
+    drop(held);
+    assert_eq!(runtime.capacity.available_permits(), CAPACITY);
+}
