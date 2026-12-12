@@ -999,8 +999,8 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
 
     let handle = s
         .admit(RequestSpec {
-            prompt: vec![3; 1024],
-            message_boundaries: vec![768, 1024],
+            prompt: vec![3; 896],
+            message_boundaries: vec![640, 896],
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: false,
@@ -1062,12 +1062,12 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
     edge(before, [18, req_id, 0], after);
     before = after;
 
-    // Because deferred_prefill is set, the 256-token cut at 768 must run TerminalPrefill(512),
-    // arming the boundary capture and clearing deferred_prefill upon completion before Snapshot.
+    // Because deferred_prefill is set, the 128-token cut at 640 (<= 128 SWA window) must run
+    // TerminalPrefill(512), arming the boundary capture and clearing deferred_prefill before Snapshot.
     let second = s.plan().unwrap();
     assert_eq!(
         (second.kind, second.token_capacity, second.lanes[0].tokens),
-        (GraphKind::TerminalPrefill, 512, 256),
+        (GraphKind::TerminalPrefill, 512, 128),
         "deferred prefill must schedule TerminalPrefill before capturing a boundary checkpoint"
     );
     s.commit(&second, Fence(3)).unwrap();

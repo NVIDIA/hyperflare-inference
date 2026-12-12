@@ -47,6 +47,7 @@ mod payload;
 mod peer_access;
 mod persistent_worker;
 pub use persistent_worker::WorkerState;
+pub mod plan;
 pub mod preparation;
 mod protection;
 mod protobuf;
