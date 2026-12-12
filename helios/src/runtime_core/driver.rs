@@ -69,6 +69,41 @@ pub struct CopyParams {
     pub depth: usize,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StreamMemOpValueParams {
+    pub operation: c_int,
+    pub _pad0: c_uint,
+    pub address: u64,
+    pub value: u64,
+    pub flags: c_uint,
+    pub _pad1: c_uint,
+    pub alias: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StreamMemOpBarrierParams {
+    pub operation: c_int,
+    pub flags: c_uint,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union BatchMemOpParam {
+    pub value_op: StreamMemOpValueParams,
+    pub barrier: StreamMemOpBarrierParams,
+    pub pad: [u64; 6],
+}
+
+#[repr(C)]
+pub struct BatchMemOpNodeParams {
+    pub ctx: Handle,
+    pub count: c_uint,
+    pub param_array: *mut BatchMemOpParam,
+    pub flags: c_uint,
+}
+
 /// `CUDA_MEMCPY2D_v2`: 2D memory copy descriptor for `cuMemcpy2DAsync_v2`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -449,6 +484,7 @@ driver! {
     graph_empty: "cuGraphAddEmptyNode"(*mut Handle, Handle, *const Handle, usize);
     graph_child: "cuGraphAddChildGraphNode"(*mut Handle, Handle, *const Handle, usize, Handle);
     graph_event_wait: "cuGraphAddEventWaitNode"(*mut Handle, Handle, *const Handle, usize, Handle);
+    graph_batch_mem_op: "cuGraphAddBatchMemOpNode"(*mut Handle, Handle, *const Handle, usize, *const BatchMemOpNodeParams);
     graph_attribute: "cuGraphKernelNodeSetAttribute"(Handle, c_int, *const c_void);
     graph_edges: "cuGraphAddDependencies_v2"(Handle, *const Handle, *const Handle, *const [u8; 8], usize);
     graph_instantiate: "cuGraphInstantiateWithFlags"(*mut Handle, Handle, u64);
@@ -600,5 +636,186 @@ mod tests {
         assert_eq!(std::mem::offset_of!(LaunchConfig, stream), 32);
         assert_eq!(std::mem::offset_of!(LaunchConfig, attrs), 40);
         assert_eq!(std::mem::offset_of!(LaunchConfig, num_attrs), 48);
+    }
+
+    #[test]
+    fn batch_mem_op_layout_matches_cuda_abi() {
+        assert_eq!(std::mem::size_of::<BatchMemOpParam>(), 48);
+        assert_eq!(std::mem::align_of::<BatchMemOpParam>(), 8);
+        assert_eq!(std::mem::size_of::<BatchMemOpNodeParams>(), 32);
+        assert_eq!(std::mem::offset_of!(StreamMemOpValueParams, operation), 0);
+        assert_eq!(std::mem::offset_of!(StreamMemOpValueParams, address), 8);
+        assert_eq!(std::mem::offset_of!(StreamMemOpValueParams, value), 16);
+        assert_eq!(std::mem::offset_of!(StreamMemOpValueParams, flags), 24);
+        assert_eq!(std::mem::offset_of!(StreamMemOpValueParams, alias), 32);
+        assert_eq!(std::mem::offset_of!(StreamMemOpBarrierParams, operation), 0);
+        assert_eq!(std::mem::offset_of!(StreamMemOpBarrierParams, flags), 4);
+        assert_eq!(std::mem::offset_of!(BatchMemOpNodeParams, ctx), 0);
+        assert_eq!(std::mem::offset_of!(BatchMemOpNodeParams, count), 8);
+        assert_eq!(std::mem::offset_of!(BatchMemOpNodeParams, param_array), 16);
+        assert_eq!(std::mem::offset_of!(BatchMemOpNodeParams, flags), 24);
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA GPU supporting stream memory operations"]
+    fn batch_mem_op_graph_executes_on_gpu() {
+        struct Cleanup<'a> {
+            driver: &'a Driver,
+            ctx: Handle,
+            buf: u64,
+            graph: Handle,
+            exec: Handle,
+            stream: Handle,
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.exec.is_null() {
+                        (self.driver.executable_destroy)(self.exec);
+                    }
+                    if !self.graph.is_null() {
+                        (self.driver.graph_destroy)(self.graph);
+                    }
+                    if !self.stream.is_null() {
+                        (self.driver.stream_destroy)(self.stream);
+                    }
+                    if self.buf != 0 {
+                        (self.driver.free)(self.buf);
+                    }
+                    if !self.ctx.is_null() {
+                        (self.driver.context_destroy)(self.ctx);
+                    }
+                }
+            }
+        }
+
+        let driver = Driver::load().expect("load CUDA driver");
+        let mut guard = Cleanup {
+            driver: &driver,
+            ctx: std::ptr::null_mut(),
+            buf: 0,
+            graph: std::ptr::null_mut(),
+            exec: std::ptr::null_mut(),
+            stream: std::ptr::null_mut(),
+        };
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut dev = 0;
+            driver.check("cuDeviceGet", (driver.device)(&mut dev, 0)).unwrap();
+            driver
+                .check("cuCtxCreate_v2", (driver.context_create)(&mut guard.ctx, 0, dev))
+                .unwrap();
+            driver.check("cuMemAlloc_v2", (driver.allocate)(&mut guard.buf, 16)).unwrap();
+            driver.check("cuMemsetD8_v2", (driver.zero)(guard.buf, 0, 16)).unwrap();
+
+            // Check optional CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES (98).
+            let mut can_flush = 0;
+            let _ = (driver.device_attribute)(&mut can_flush, 98, dev);
+
+            let make_barrier = |operation: c_int, flags: u32| {
+                let mut param = BatchMemOpParam { pad: [0; 6] };
+                param.barrier = StreamMemOpBarrierParams { operation, flags };
+                param
+            };
+            let mut ops = vec![
+                BatchMemOpParam {
+                    value_op: StreamMemOpValueParams {
+                        operation: 2, // CU_STREAM_MEM_OP_WRITE_VALUE_32
+                        _pad0: 0,
+                        address: guard.buf,
+                        value: 0xCAFE_BABEu64,
+                        flags: 0,
+                        _pad1: 0,
+                        alias: 0,
+                    },
+                },
+                make_barrier(6, 0), // CU_STREAM_MEM_OP_BARRIER (SYS)
+                make_barrier(6, 1), // CU_STREAM_MEM_OP_BARRIER (GPU)
+                BatchMemOpParam {
+                    value_op: StreamMemOpValueParams {
+                        operation: 1, // CU_STREAM_MEM_OP_WAIT_VALUE_32
+                        _pad0: 0,
+                        address: guard.buf,
+                        value: 0xCAFE_BABEu64,
+                        flags: 1, // CU_STREAM_WAIT_VALUE_EQ
+                        _pad1: 0,
+                        alias: 0,
+                    },
+                },
+                BatchMemOpParam {
+                    value_op: StreamMemOpValueParams {
+                        operation: 5, // CU_STREAM_MEM_OP_WRITE_VALUE_64
+                        _pad0: 0,
+                        address: guard.buf + 8,
+                        value: 0x0123_4567_89AB_CDEFu64,
+                        flags: 0, // CU_STREAM_WRITE_VALUE_DEFAULT (v2 API)
+                        _pad1: 0,
+                        alias: 0,
+                    },
+                },
+                BatchMemOpParam {
+                    value_op: StreamMemOpValueParams {
+                        operation: 4, // CU_STREAM_MEM_OP_WAIT_VALUE_64
+                        _pad0: 0,
+                        address: guard.buf + 8,
+                        value: 0x0123_4567_89AB_CDEFu64,
+                        flags: 1, // CU_STREAM_WAIT_VALUE_EQ
+                        _pad1: 0,
+                        alias: 0,
+                    },
+                },
+            ];
+            if can_flush != 0 {
+                ops.push(make_barrier(3, 0)); // CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES
+            }
+            driver
+                .check("cuGraphCreate", (driver.graph_create)(&mut guard.graph, 0))
+                .unwrap();
+            let params = BatchMemOpNodeParams {
+                ctx: guard.ctx,
+                count: ops.len() as c_uint,
+                param_array: ops.as_mut_ptr(),
+                flags: 0,
+            };
+            let mut node = std::ptr::null_mut();
+            driver
+                .check(
+                    "cuGraphAddBatchMemOpNode",
+                    (driver.graph_batch_mem_op)(&mut node, guard.graph, std::ptr::null(), 0, &params),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (driver.graph_instantiate)(&mut guard.exec, guard.graph, 0),
+                )
+                .unwrap();
+            driver
+                .check("cuStreamCreate", (driver.stream_create)(&mut guard.stream, 0))
+                .unwrap();
+            driver
+                .check("cuGraphLaunch", (driver.graph_launch)(guard.exec, guard.stream))
+                .unwrap();
+            driver
+                .check("cuStreamSynchronize", (driver.stream_sync)(guard.stream))
+                .unwrap();
+
+            let mut out32 = 0u32;
+            let mut out64 = 0u64;
+            driver
+                .check(
+                    "cuMemcpyDtoH_v2(32)",
+                    (driver.download)((&mut out32 as *mut u32).cast(), guard.buf, 4),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuMemcpyDtoH_v2(64)",
+                    (driver.download)((&mut out64 as *mut u64).cast(), guard.buf + 8, 8),
+                )
+                .unwrap();
+            assert_eq!(out32, 0xCAFE_BABE);
+            assert_eq!(out64, 0x0123_4567_89AB_CDEF);
+        }
     }
 }

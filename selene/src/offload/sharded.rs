@@ -27,8 +27,8 @@ use crate::{
     geometry::invalid,
     record,
     shard::{
-        AGREED, HANDSHAKE_TIMEOUT, HELLO, IDLE, Link, Peer, Reader, SUMMARY, Writer, agree,
-        decode_agreed, decode_summary, encode_agreed, nonce, serve, summary,
+        AGREED, HANDSHAKE_TIMEOUT, HELLO, IDLE, Link, Peer, Reader, SUMMARY, Writer,
+        agree_with_packed, decode_agreed, decode_summary, encode_agreed, nonce, serve, summary,
     },
 };
 use std::{
@@ -367,13 +367,14 @@ pub fn join_rank_zero(
         })
         .cloned()
         .collect();
-    let agreed = agree(&readable, &summaries)?;
+    let (agreed, shard_packed) = agree_with_packed(&readable, &summaries)?;
     let frame = encode_agreed(&agreed);
     for link in &mut links {
         link.send(&frame)?;
     }
     let scanned = prepared.scanned.len();
     retain(prepared, &agreed)?;
+    prepared.shard_packed = shard_packed;
     prepared.shards = links;
     Ok(Some(format!(
         "{} of {scanned} records on every rank, limit {}",
@@ -505,7 +506,15 @@ pub fn join_peer(
         transfers,
         DiskThread::start("flare-offload-disk")?,
     );
-    link.send(&summary(&prepared.scanned)?)?;
+    let readable: Vec<_> = prepared
+        .scanned
+        .iter()
+        .filter(|record| {
+            record.header.packed.is_none() || compression != super::KvCompression::Off
+        })
+        .cloned()
+        .collect();
+    link.send(&summary(&readable)?)?;
     let agreed = decode_agreed(&link.expect(AGREED, REPLY_TIMEOUT)?)?;
     retain(&mut prepared, &agreed)?;
     let summary = format!(

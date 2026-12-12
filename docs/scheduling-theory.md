@@ -49,7 +49,12 @@ Maximizing immediate useful value per time (`sum_i w_i*(P_i + beta*D_i) / T(a)`)
 alone does not establish makespan optimality, starvation freedom, or fair
 sharing: `tests/test_scheduling_sim.py` encodes executable counterexamples for
 greedy 129-token prefill-tail splitting, continuous-decode starvation of
-prefill, and five-stream batch-four entitlement skew.
+prefill, and five-stream batch-four entitlement skew. Both `UtilityScheduler`
+(`scripts/scheduling_sim/utility.py`) and Helios (`helios/src/scheduler/policy.rs`)
+address solo prefill-tail splitting by capping non-finishing measured solo
+prefill launches off the cheapest measured cover of the remaining segment to
+the sequence value over sequence duration (charging decoder-age waiting only
+for the launch itself).
 
 For a frozen backlogged set, `analysis.py::fair_allocation` solves the concave
 rate-utility optimum `maximize sum_i [v_i * x_i + f_i * log(x_i)]` over

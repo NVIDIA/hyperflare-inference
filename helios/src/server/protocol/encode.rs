@@ -11,6 +11,7 @@ use crate::{
     server::{
         inference::{Tool, ToolChoice},
         output::{Accumulator, Block, Change, ResponseOutput, drops_unfinished_call},
+        runtime::RequestTimings,
     },
 };
 use serde_json::{Value, json};
@@ -119,6 +120,22 @@ pub(crate) struct PromptUsage {
     pub tokens: usize,
     pub image_tokens: usize,
 }
+
+pub(super) fn duration_ms(start: Option<u64>, end: Option<u64>) -> f64 {
+    match (start, end) {
+        (Some(start), Some(end)) if end >= start => (end - start) as f64 / 1_000_000.0,
+        _ => 0.0,
+    }
+}
+
+pub(super) fn finite_ratio(numerator: f64, denominator: f64) -> f64 {
+    if !numerator.is_finite() || !denominator.is_finite() || denominator <= 0.0 {
+        return 0.0;
+    }
+    let value = numerator / denominator;
+    if value.is_finite() { value } else { 0.0 }
+}
+
 pub(crate) struct Encoder {
     logprob_format: Option<(crate::server::inference::LogprobOptions, std::sync::Arc<crate::frontend::Frontend>)>,
     logprob_entries: Vec<Vec<crate::server::logprobs::Formatted>>,
@@ -149,6 +166,8 @@ pub(crate) struct Encoder {
     prompts: Vec<PromptUsage>,
     choices_per_prompt: usize,
     usage: Vec<Usage>,
+    timings: Vec<RequestTimings>,
+    suppress_timings: bool,
     reasons: Vec<Option<&'static str>>,
     stop: Option<String>,
     sequence: u64,
@@ -196,6 +215,8 @@ impl Encoder {
                 .collect(),
             outputs: (0..choices).map(|_| ResponseOutput::default()).collect(),
             usage: vec![Usage::default(); choices],
+            timings: vec![RequestTimings::default(); choices],
+            suppress_timings: false,
             reasons: vec![None; choices],
             id,
             model,
@@ -328,6 +349,10 @@ impl Encoder {
     pub fn report_cached_tokens(&mut self, index: usize, cached: u64) {
         self.usage[index].cached = cached;
     }
+    pub fn report_timings(&mut self, index: usize, timings: RequestTimings) {
+        self.timings[index] = timings;
+    }
+
     /// Record how many of a choice's generated tokens the output pipeline
     /// published as reasoning. The count is absolute, so streaming usage can
     /// refresh it with the decoder's running total on every chunk.
@@ -719,7 +744,11 @@ impl Encoder {
         cached: u64,
         stop: Option<String>,
     ) -> Result<Vec<Frame>> {
+        let execution_error = cause == Termination::ExecutionError;
         let cause = if self.tool_limit_reached { Termination::Cancelled } else { cause };
+        if execution_error || (!self.tool_limit_reached && cause == Termination::Cancelled) {
+            self.suppress_timings = true;
+        }
         if let Some((_, name, _, _)) = self.pending_strict_calls[index].take()
             && cause == Termination::Eos
         {
@@ -816,23 +845,70 @@ impl Encoder {
                     ));
                 }
             }
+            // The final payload precedes [DONE] or message_stop. Responses has no sentinel.
+            if let Some(timings) = self.timings_value()
+                && let Some(frame) = frames.iter_mut().rev().find(|frame| {
+                    !frame.done && frame.event.as_deref() != Some("message_stop")
+                })
+            {
+                frame.data["timings"] = timings;
+            }
         }
         Ok(frames)
     }
+
+    fn cached_tokens(&self) -> u64 {
+        // Prompt usage counts each input once even with n > 1. Use its first
+        // choice's admission lookup, independent of completion order or reuse
+        // by later siblings after that choice has published a checkpoint.
+        self.usage
+            .iter()
+            .step_by(self.choices_per_prompt)
+            .map(|u| u.cached)
+            .sum()
+    }
+
+    fn timings_value(&self) -> Option<Value> {
+        if self.suppress_timings || self.prompts.len() != 1 || self.usage.len() != 1 {
+            return None;
+        }
+        let timing = self.timings[0];
+        if timing.first_step_ns.is_none() || timing.first_token_ns.is_none() {
+            return None;
+        }
+        let prompt_tokens = self.prompts[0].tokens as u64;
+        let cache_n = self.usage[0].cached;
+        let prompt_n = prompt_tokens.saturating_sub(cache_n);
+        let predicted_n = u64::from(self.usage[0].generated);
+        let intervals = predicted_n.saturating_sub(1);
+        let prompt_ms = duration_ms(timing.first_step_ns, timing.first_token_ns);
+        let predicted_ms = duration_ms(timing.first_token_ns, timing.last_token_ns);
+        let offered = timing.offered_drafts;
+        let accepted = timing.accepted_drafts;
+        let mut value = json!({
+            "cache_n": cache_n,
+            "prompt_n": prompt_n,
+            "prompt_ms": prompt_ms,
+            "prompt_per_token_ms": finite_ratio(prompt_ms, prompt_n as f64),
+            "prompt_per_second": finite_ratio(prompt_n as f64 * 1000.0, prompt_ms),
+            "predicted_n": predicted_n,
+            "predicted_ms": predicted_ms,
+            "predicted_per_token_ms": finite_ratio(predicted_ms, intervals as f64),
+            "predicted_per_second": finite_ratio(intervals as f64 * 1000.0, predicted_ms),
+        });
+        if offered > 0 {
+            value["draft_n"] = json!(offered);
+            value["draft_n_accepted"] = json!(accepted);
+        }
+        Some(value)
+    }
+
     pub fn usage_value(&self) -> Value {
         let prompt_tokens: usize = self.prompts.iter().map(|p| p.tokens).sum();
         let image_tokens: usize = self.prompts.iter().map(|p| p.image_tokens).sum();
         let generated: u64 = self.usage.iter().map(|u| u.generated as u64).sum();
         let reasoning: u64 = self.usage.iter().map(|u| u.reasoning as u64).sum();
-        // Prompt usage counts each input once even with n > 1. Use its first
-        // choice's admission lookup, independent of completion order or reuse
-        // by later siblings after that choice has published a checkpoint.
-        let cached: u64 = self
-            .usage
-            .iter()
-            .step_by(self.choices_per_prompt)
-            .map(|u| u.cached)
-            .sum();
+        let cached = self.cached_tokens();
         match self.protocol {
             Protocol::Chat | Protocol::Completions => {
                 let mut details = json!({"cached_tokens":cached});
@@ -901,7 +977,16 @@ impl Encoder {
             }
         }
     }
+    pub fn complete_response(&self) -> Value {
+        let mut response = self.response();
+        if let Some(timings) = self.timings_value() {
+            response["timings"] = timings;
+        }
+        response
+    }
+
     pub fn failure(&mut self, error: &crate::Error) -> Frame {
+        self.suppress_timings = true;
         let body = self.protocol.failure(error);
         match self.protocol {
             Protocol::Messages => Frame::named("error", body),

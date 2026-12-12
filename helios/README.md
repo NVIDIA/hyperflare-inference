@@ -174,7 +174,11 @@ SHA-256-guarded insertion patches in `helios/src/frontend/templates.rs`
 
 The Jinja renderer tracks which output bytes originate from request strings and
 object keys (`RenderedPrompt::ordinary`), propagating ordinary ranges through
-captures, namespaces, and string operations while treating template literals
+captures, namespaces, and string operations (including the `str.format` subset
+supporting automatic `{}` positional, unsigned-digit `{0}` numbered, `{name}`
+keyword, and `{{`/`}}` escaped-brace placeholders while preserving receiver and
+argument provenance and argument checkpoint hints, and rejecting format specs,
+conversions, or attribute/item indexing) while treating template literals
 and unoverridden template defaults as controls. After whole-prompt encoding,
 controls include special tokens, template/default-named added tokens, contract
 markers (reasoning delimiters/terminals, tool parser markers, image feature and

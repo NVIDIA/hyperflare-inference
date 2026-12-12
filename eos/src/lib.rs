@@ -5,6 +5,8 @@
  */
 
 //! Host operating-system operations used by native serving.
+//!
+//! Unix directory-descriptor helpers support Linux, Android, macOS, iOS, and FreeBSD.
 
 #[cfg(unix)]
 mod unix;

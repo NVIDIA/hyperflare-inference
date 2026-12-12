@@ -114,15 +114,6 @@
     request p99, and complete-round latency under active and idle workloads.
     See helios/src/execution/parallel.rs and performance-work.md.
 
-[ ] Qualify TP resharding for full-model use. Export compressed Qwen TP1 and
-    native TP2 cores, complete combine and clean-cache acquisition, compare
-    materialized weights byte-for-byte against native TP2, and validate native
-    replay. Combine fails on these cores with a derivation cycle. Measure
-    complete combine and acquisition costs against a successful baseline; the
-    required 10x speed improvement is unmeasured. Fixture tests cover
-    derivation replay and signed multi-host distribution only. See
-    core-format-design.md.
-
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
 
@@ -160,10 +151,11 @@
     prepared b12x kernel loads that path. See runtime-core-design.md.
 
 [x] Deduplicate received CX7 peer rank companions into the shared model cache
-    blob store (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`).
-    Remaining Orbit pre-staging unification: allow peer serving receivers to
-    read rank data staged by `flare orbit push` through `helios/src/core/cache.rs`
-    instead of `flare-cli/src/core_cache.rs`. See core-format-design.md and orbit.md.
+    blob store and unify Orbit pre-staging reuse so peer serving receivers read
+    Orbit-staged entries and verified `blobs/` companions through
+    `helios/src/core/cache.rs` instead of `flare-cli/src/core_cache.rs`
+    (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`). See
+    core-format-design.md and orbit.md.
 
 [ ] Implement the recipe importer that validates a prepared-weight catalog and
     the core rebuild command designed in runtime-core-design.md.
@@ -174,16 +166,13 @@
     prefix-cache-offload.md section 4 must hold before derived host-store
     defaults are implemented.
 
-[ ] Support `--lossless-kv-compression cpu|gpu` with multi-host `--rank` +
-    `--prefix-cache-pool` by building world-wide packed offers and teaching
-    `selene/src/pool/records.rs` v4 headers, directories, and packed slicing
-    (currently rejected at startup in `selene/src/offload.rs`).
-
-[ ] Decide whether durable Selene manager records are isolated by pool name. A
-    manager started with a different --name on the same --root recovers the
-    records under its own name (selene-manager/src/disk.rs). Close when the
-    name is bound into the stored scope with a recovery test, or the behavior
-    is specified as intended.
+[ ] Qualify multi-host `--rank` + `--prefix-cache-pool` with
+    `--lossless-kv-compression cpu|gpu` (both pool-only and combined with local
+    `--prefix-cache-disk`) on live multi-host GPUs; in-process CPU tests cover
+    multi-process ZKV1 envelopes over shared memory and per-rank TCP (and
+    single-process tests cover mixed ZKV1/GKV1 profiles), while spawned-process
+    packed pool runs and physical multi-host CUDA GKV1 encode/decode require
+    separate qualification.
 
 [ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 (CPU proxy) and
     Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on four DGX Sparks:

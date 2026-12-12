@@ -22,7 +22,8 @@ DEFAULT_PATH = Path("~/.config/flare/config.toml")
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
     "server": {"host": str, "port": int, "api_key": str, "advertise": bool, "thinking_token_budget": int,
-               "scheduler_checkpoint_extra_work_fraction": (int, float)},
+               "scheduler_checkpoint_extra_work_fraction": (int, float),
+               "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool},
     "defaults": {"model": str, "max_concurrency": int},
     "memory": {"reserve": str, "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
     "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str},
@@ -41,6 +42,9 @@ _BUILT_IN = {
     "server.advertise": True,
     "server.thinking_token_budget": None,
     "server.scheduler_checkpoint_extra_work_fraction": 0.05,
+    "server.sleep_on_idle": "off",
+    "server.sleep_on_idle_level": "auto",
+    "server.wake_on_request": False,
     "memory.reserve": "0",
     "memory.pool_vram": "",
     "memory.pool_ram": "",
@@ -200,6 +204,23 @@ class Configuration:
                 raise UsageError(f"{path}: {key} in [{section}] must be {name}")
             if key == "scheduler_checkpoint_extra_work_fraction" and not (0 <= value <= 1 and math.isfinite(value)):
                 raise UsageError(f"{path}: {key} in [{section}] must be finite and between zero and one")
+            if key == "sleep_on_idle":
+                text = value.strip()
+                if text in ("", "off"):
+                    continue
+                match = re.fullmatch(r"([0-9.eE+\-]+)(s|m|h)?", text)
+                try:
+                    raw = float(match[1]) if match else float("nan")
+                    seconds = raw * {None: 1, "s": 1, "m": 60, "h": 3600}[match[2]] if match else float("nan")
+                except ValueError:
+                    raw = float("nan")
+                    seconds = float("nan")
+                if not (math.isfinite(raw) and raw > 0 and math.isfinite(seconds) and 1 <= seconds < 2**63 and seconds.is_integer()):
+                    raise UsageError(
+                        f"{path}: sleep_on_idle in [{section}] must be off or a positive whole-second duration of at least 1s (such as 5m or 300s)"
+                    )
+            if key == "sleep_on_idle_level" and value.strip().lower() not in ("", "auto", "1", "2"):
+                raise UsageError(f"{path}: sleep_on_idle_level in [{section}] must be 1, 2, or auto")
             if key in ("drain_on_shutdown", "max_age"):
                 text = value.strip()
                 if text in (("", "on", "off", "0") if key == "drain_on_shutdown" else ("", "off")):

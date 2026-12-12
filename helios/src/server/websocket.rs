@@ -7,7 +7,7 @@
 //! Persistent WebSocket transport for `GET /v1/responses` with connection-local
 //! continuation state (`previous_response_id`) dropped on disconnect.
 
-use super::{HttpState, admit_generation, http, inference, protocol::Protocol};
+use super::{HttpState, admit_generation_with_wake, http, inference, protocol::Protocol};
 use crate::frontend::RenderedPrefix;
 use axum::{
     extract::{
@@ -304,12 +304,19 @@ async fn handle_text_frame(
         )
         .await;
     }
-    let ingress = match admit_generation(state) {
+    let ingress = match admit_generation_with_wake(state).await {
         Ok(permit) => permit,
         Err((status, message)) => {
             return send_ws_error(socket, status, Protocol::Responses.error(status, message)).await;
         }
     };
+    struct TouchActivityOnDrop<'a>(&'a HttpState);
+    impl Drop for TouchActivityOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.touch_activity();
+        }
+    }
+    let _activity_guard = TouchActivityOnDrop(state);
     state.runtime.metrics().http_requests[Protocol::Responses.request_metric(false)]
         .fetch_add(1, Ordering::Relaxed);
     let mut first_response = state.first_response.observe(Instant::now());

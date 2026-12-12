@@ -1220,6 +1220,270 @@ pub fn total_host_memory() -> Option<u64> {
     Some(clamp_cgroup_memory(physical, physical).1)
 }
 
+fn cstring_entry_name(name: &str) -> io::Result<std::ffi::CString> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid directory entry name: {name:?}"),
+        ));
+    }
+    std::ffi::CString::new(name).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory entry name contains interior NUL",
+        )
+    })
+}
+
+fn clear_errno() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    compile_error!("unsupported unix target for clear_errno");
+}
+
+/// `fstatat(..., AT_SYMLINK_NOFOLLOW)` relative to an open directory descriptor.
+pub fn dirfd_fstatat_nofollow(dir: &File, name: &str) -> io::Result<libc::stat> {
+    let c_name = cstring_entry_name(name)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+/// Open an existing entry read-only relative to `dir` without following symlinks or blocking on FIFOs.
+pub fn dirfd_open_read_nofollow_nonblock(dir: &File, name: &str) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let c_name = cstring_entry_name(name)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Atomically create a new regular file relative to `dir` (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`).
+pub fn dirfd_create_new_nofollow(dir: &File, name: &str, mode: u32) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let c_name = cstring_entry_name(name)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Open an existing child directory relative to `parent` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+pub fn dirfd_open_dir(parent: &File, name: &str) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let c_name = cstring_entry_name(name)?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Open an existing entry relative to `dir` with `O_DIRECT | O_NOFOLLOW | O_CLOEXEC`.
+#[cfg(target_os = "linux")]
+pub fn dirfd_open_direct(dir: &File, name: &str, write: bool) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let c_name = cstring_entry_name(name)?;
+    let access = if write { libc::O_WRONLY } else { libc::O_RDONLY };
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            access | libc::O_DIRECT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Unlink a non-directory entry relative to `dir`.
+pub fn dirfd_unlink_file(dir: &File, name: &str) -> io::Result<()> {
+    let c_name = cstring_entry_name(name)?;
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), c_name.as_ptr(), 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Remove an empty child directory relative to `dir` (`unlinkat(..., AT_REMOVEDIR)`).
+pub fn dirfd_unlink_dir(dir: &File, name: &str) -> io::Result<()> {
+    let c_name = cstring_entry_name(name)?;
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Create a child directory relative to `dir` (`mkdirat`).
+pub fn dirfd_mkdir(dir: &File, name: &str, mode: u32) -> io::Result<()> {
+    let c_name = cstring_entry_name(name)?;
+    let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), c_name.as_ptr(), mode as libc::mode_t) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Create a hard link `new` to `old` within `dir` without replacing an existing target (`linkat`).
+pub fn dirfd_link_no_replace(dir: &File, old: &str, new: &str) -> io::Result<()> {
+    let c_old = cstring_entry_name(old)?;
+    let c_new = cstring_entry_name(new)?;
+    let rc = unsafe {
+        libc::linkat(
+            dir.as_raw_fd(),
+            c_old.as_ptr(),
+            dir.as_raw_fd(),
+            c_new.as_ptr(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Atomically rename `from` to `to` within `dir` (`renameat`).
+pub fn dirfd_rename(dir: &File, from: &str, to: &str) -> io::Result<()> {
+    let c_from = cstring_entry_name(from)?;
+    let c_to = cstring_entry_name(to)?;
+    let rc = unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            c_from.as_ptr(),
+            dir.as_raw_fd(),
+            c_to.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Reopen an open directory descriptor as a fresh open file description pinned to the same
+/// directory inode (`openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)`). Because the
+/// returned `File` has its own open file description, any `flock` held on `dir` is not shared
+/// with the returned descriptor.
+pub fn dirfd_reopen_dir(dir: &File) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Visit `(d_ino, name)` for UTF-8 entries (excluding `.` and `..`) of an open directory
+/// descriptor without allocating per-entry strings. Stops early when `visit` returns
+/// `Ok(ControlFlow::Break(()))`.
+pub fn dirfd_for_each_entry(
+    dir: &File,
+    mut visit: impl FnMut(u64, &str) -> io::Result<std::ops::ControlFlow<()>>,
+) -> io::Result<()> {
+    use std::{ffi::CStr, os::fd::IntoRawFd};
+    let dup_fd = dirfd_reopen_dir(dir)?.into_raw_fd();
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        return Err(err);
+    }
+    struct DirClose(*mut libc::DIR);
+    impl Drop for DirClose {
+        fn drop(&mut self) {
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+    let _close = DirClose(dirp);
+    loop {
+        clear_errno();
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(err);
+            }
+            break;
+        }
+        let ino = unsafe { (*entry).d_ino as u64 };
+        let cstr = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if let Ok(text) = cstr.to_str()
+            && text != "."
+            && text != ".."
+            && visit(ino, text)?.is_break()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// List `(d_ino, name)` for UTF-8 entries (excluding `.` and `..`) of an open directory descriptor.
+pub fn dirfd_read_entries(dir: &File) -> io::Result<Vec<(u64, String)>> {
+    let mut entries = Vec::new();
+    dirfd_for_each_entry(dir, |ino, name| {
+        entries.push((ino, name.to_owned()));
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    Ok(entries)
+}
+
 #[cfg(target_os = "linux")]
 fn online_cpus() -> usize {
     let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
@@ -1444,6 +1708,37 @@ pub fn unpin_current_thread() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dirfd_for_each_entry_supports_early_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "eos-dirfd-early-exit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..8 {
+            std::fs::write(dir.join(format!("entry-{i}.txt")), b"x").unwrap();
+        }
+        let fd = File::open(&dir).unwrap();
+        let mut visited = 0usize;
+        dirfd_for_each_entry(&fd, |_ino, _name| {
+            visited += 1;
+            if visited == 2 {
+                Ok(std::ops::ControlFlow::Break(()))
+            } else {
+                Ok(std::ops::ControlFlow::Continue(()))
+            }
+        })
+        .unwrap();
+        assert_eq!(visited, 2, "visitor must stop immediately on ControlFlow::Break");
+        let all = dirfd_read_entries(&fd).unwrap();
+        assert_eq!(all.len(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn select_high_capacity_cpus_splits_asymmetric_tiers() {
@@ -2595,5 +2890,61 @@ VmFlags: rd wr mr mw me ac hg sd
         assert!(live > 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dirfd_helpers_validate_names_and_round_trip() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!("flare-eos-dirfd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&base)
+            .unwrap();
+
+        for bad in ["", ".", "..", "a/b", "a\0b"] {
+            assert_eq!(
+                dirfd_fstatat_nofollow(&dir, bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+
+        let mut f = dirfd_create_new_nofollow(&dir, "a.tmp", 0o600).unwrap();
+        f.write_all(b"ok").unwrap();
+        drop(f);
+        assert_eq!(
+            dirfd_create_new_nofollow(&dir, "a.tmp", 0o600).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+
+        dirfd_link_no_replace(&dir, "a.tmp", "b.txt").unwrap();
+        assert_eq!(
+            dirfd_link_no_replace(&dir, "a.tmp", "b.txt").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        dirfd_unlink_file(&dir, "a.tmp").unwrap();
+        dirfd_rename(&dir, "b.txt", "c.txt").unwrap();
+        let st = dirfd_fstatat_nofollow(&dir, "c.txt").unwrap();
+        assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFREG);
+        assert_eq!(st.st_size, 2);
+
+        dirfd_mkdir(&dir, "sub", 0o755).unwrap();
+        let sub = dirfd_open_dir(&dir, "sub").unwrap();
+        drop(sub);
+        let names: Vec<String> = dirfd_read_entries(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert!(names.contains(&"c.txt".to_string()));
+        assert!(names.contains(&"sub".to_string()));
+
+        dirfd_unlink_dir(&dir, "sub").unwrap();
+        dirfd_unlink_file(&dir, "c.txt").unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

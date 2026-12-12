@@ -164,6 +164,20 @@ pub(super) struct DeviceLoadPlan {
 }
 
 impl DeviceLoadPlan {
+    #[cfg(test)]
+    pub(super) fn empty() -> Self {
+        Self {
+            chunks: Vec::new(),
+            plan: IoPlan {
+                chunk_bytes: MIN_CHUNK,
+                scratch_chunk_bytes: MIN_CHUNK,
+                readers: 1,
+                slots: 1,
+                per_rank_budget: MIN_CHUNK,
+            },
+        }
+    }
+
     pub(super) fn planned_bytes(&self) -> u64 {
         planned_bytes(&self.chunks)
     }

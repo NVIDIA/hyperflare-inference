@@ -136,7 +136,8 @@ impl DiskBudget {
     pub fn checkpoint_pressure(&self) -> u64 {
         self.usage.lock().unwrap().checkpoint_pressure
     }
-    fn reserve_input(&self, bytes: u64) -> bool {
+    // pub(crate) for the deterministic shared-budget release test in composite.rs.
+    pub(crate) fn reserve_input(&self, bytes: u64) -> bool {
         let mut u = self.usage.lock().unwrap();
         if u.checkpoint.saturating_add(u.input).saturating_add(bytes) > self.limit() {
             u.checkpoint_pressure = u.checkpoint_pressure.max(bytes);
@@ -152,7 +153,8 @@ impl DiskBudget {
     pub fn progress(&self) -> u64 {
         self.usage.lock().unwrap().progress
     }
-    fn release_input(&self, bytes: u64) {
+    // pub(crate) for the deterministic shared-budget release test in composite.rs.
+    pub(crate) fn release_input(&self, bytes: u64) {
         let mut u = self.usage.lock().unwrap();
         u.input = u.input.saturating_sub(bytes);
         u.progress += 1;

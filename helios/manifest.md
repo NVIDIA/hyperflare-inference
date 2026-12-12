@@ -441,5 +441,14 @@ protoc --proto_path=helios/proto --python_out=ignition/preparation helios/proto/
 ```
 
 Supported CUDA graph nodes are kernels, empty nodes, memset operations, named
-external event waits, and contiguous device-to-device copies; other node types
-and device-updatable kernels reject export.
+external event waits, contiguous device-to-device copies, and batch memory
+operations (`cuGraphAddBatchMemOpNode` / `cuGraphBatchMemOpNodeGetParams`,
+node type 12); other node types and device-updatable kernels reject export.
+`BatchMemOp` nodes require `flags == 0`, at least one entry, and opcodes
+`1..=6` (`WAIT_VALUE_32`, `WRITE_VALUE_32`, `FLUSH_REMOTE_WRITES`,
+`WAIT_VALUE_64`, `WRITE_VALUE_64`, `BARRIER`): value ops (`1|2|4|5`) require
+an in-bounds 4- or 8-byte aligned target (`allocation.alignment`, `offset`, and
+any recorded base address) with `value <= u32::MAX` for 32-bit ops (`1|2`),
+wait flags `(flags & !(1 << 30)) <= 3`, and write flags `flags <= 1`;
+`FLUSH_REMOTE_WRITES` (`3`) and `BARRIER` (`6`) forbid `address` and nonzero
+`value`, with `flags == 0` for flush and `flags <= 1` for barrier.

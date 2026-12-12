@@ -474,13 +474,7 @@ impl EncodeThreadBudget {
     }
 }
 
-fn floor_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
+use crate::floor_char_boundary;
 
 fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index = index.min(text.len());
@@ -545,11 +539,12 @@ fn tokenizer_is_parallel_eligible(tokenizer: &Tokenizer, add_special_tokens: boo
 /// offsets to sequential encoding over a straddling window.
 ///
 /// The window extends past any contiguous Unicode whitespace run touching `cut`
-/// on either side (up to `PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES`) plus
-/// `straddle_half` bytes beyond the whitespace run, so added tokens with
-/// `lstrip`/`rstrip` or whitespace-spanning pre-tokenizers cannot interact
-/// across `cut` outside the verified slice. Cuts touching a whitespace run
-/// longer than that bound are rejected.
+/// on either side plus `straddle_half` bytes beyond it, and then expands both
+/// window edges past any straddled contiguous non-whitespace run (each bounded by
+/// `PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES`). This prevents added tokens
+/// with `lstrip`/`rstrip`, whitespace-spanning pre-tokenizers, or long (`>256` B)
+/// pre-tokens from interacting across `cut` outside the verified slice. Cuts
+/// whose whitespace or non-whitespace extension exceeds that bound are rejected.
 fn verify_split_boundary(
     tokenizer: &Tokenizer,
     text: &str,
@@ -558,6 +553,90 @@ fn verify_split_boundary(
     straddle_half: usize,
 ) -> bool {
     verify_split_boundary_detail(tokenizer, text, cut, prev_cut, straddle_half).is_some()
+}
+
+fn expand_verify_window_edges(
+    text: &str,
+    mut win_start: usize,
+    mut win_end: usize,
+    min_start: usize,
+    max_end: usize,
+) -> Option<(usize, usize)> {
+    if text[win_start..max_end]
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_whitespace())
+    {
+        let win_start_base = win_start;
+        for ch in text[min_start..win_start].chars().rev() {
+            if ch.is_whitespace() {
+                break;
+            }
+            win_start -= ch.len_utf8();
+            if win_start_base - win_start > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+                return None;
+            }
+        }
+        if min_start > 0
+            && win_start == min_start
+            && text[..min_start]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_whitespace())
+        {
+            return None;
+        }
+        // Include a single preceding non-newline whitespace character (e.g. `' '`) so
+        // regexes such as `[^\r\n\p{L}\p{N}]?\p{L}+` see the same leading separator.
+        if let Some(ch) = text[min_start..win_start]
+            .chars()
+            .next_back()
+            .filter(|ch| ch.is_whitespace() && *ch != '\n' && *ch != '\r')
+        {
+            win_start -= ch.len_utf8();
+        }
+    }
+    if text[min_start..win_end]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| !ch.is_whitespace())
+    {
+        let win_end_base = win_end;
+        for ch in text[win_end..max_end].chars() {
+            if ch.is_whitespace() {
+                break;
+            }
+            win_end += ch.len_utf8();
+            if win_end - win_end_base > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+                return None;
+            }
+        }
+        if max_end < text.len()
+            && win_end == max_end
+            && text[max_end..]
+                .chars()
+                .next()
+                .is_some_and(|ch| !ch.is_whitespace())
+        {
+            return None;
+        }
+        for ch in text[win_end..max_end].chars() {
+            if ch != '\r' && ch != '\n' {
+                break;
+            }
+            win_end += ch.len_utf8();
+            if win_end - win_end_base > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+                return None;
+            }
+        }
+        if max_end < text.len()
+            && win_end == max_end
+            && text[max_end..].starts_with(['\r', '\n'])
+        {
+            return None;
+        }
+    }
+    Some((win_start, win_end))
 }
 
 fn verify_split_boundary_detail(
@@ -593,11 +672,13 @@ fn verify_split_boundary_detail(
             return None;
         }
     }
-    let win_start = floor_char_boundary(text, left_ws_start.saturating_sub(straddle_half));
-    let win_end = ceil_char_boundary(
+    let raw_start = floor_char_boundary(text, left_ws_start.saturating_sub(straddle_half));
+    let raw_end = ceil_char_boundary(
         text,
         right_ws_end.saturating_add(straddle_half).min(text.len()),
     );
+    let (win_start, win_end) =
+        expand_verify_window_edges(text, raw_start, raw_end, prev_cut, text.len())?;
     if win_start >= cut || win_end <= cut {
         return None;
     }
@@ -683,8 +764,10 @@ fn verify_gap_cut(
     if right_ws_end.saturating_add(straddle_half) > gap_bytes.end {
         return None;
     }
-    let win_start = floor_char_boundary(text, left_ws_start - straddle_half).max(min_win_start);
-    let win_end = ceil_char_boundary(text, right_ws_end + straddle_half).min(gap_bytes.end);
+    let raw_start = floor_char_boundary(text, left_ws_start - straddle_half).max(min_win_start);
+    let raw_end = ceil_char_boundary(text, right_ws_end + straddle_half).min(gap_bytes.end);
+    let (win_start, win_end) =
+        expand_verify_window_edges(text, raw_start, raw_end, min_win_start, gap_bytes.end)?;
     if win_start >= cut || win_end <= cut {
         return None;
     }
@@ -852,18 +935,7 @@ fn find_parallel_chunks_with_threads(
     if threads < 2 {
         return None;
     }
-    let max_added_len = tokenizer
-        .get_added_vocabulary()
-        .get_vocab()
-        .keys()
-        .map(String::len)
-        .max()
-        .unwrap_or(0);
-    // Reserve space beyond the longest added token so single-word boundary checks
-    // (one character before/after the match) also fit inside the verified window.
-    let straddle_half = max_added_len
-        .saturating_add(16)
-        .max(PARALLEL_ENCODE_MIN_STRADDLE_BYTES);
+    let straddle_half = tokenizer_straddle_half(tokenizer);
     let bytes = text.as_bytes();
     let mut cuts = Vec::with_capacity(threads - 1);
     let mut prev_cut = 0usize;
@@ -917,6 +989,20 @@ fn find_parallel_chunks_with_threads(
     }
     ranges.push(start..text.len());
     Some(ranges)
+}
+
+fn tokenizer_straddle_half(tokenizer: &Tokenizer) -> usize {
+    // Reserve space beyond the longest added token so single-word boundary checks
+    // (one character before/after the match) also fit inside the verified window.
+    tokenizer
+        .get_added_vocabulary()
+        .get_vocab()
+        .keys()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(16)
+        .max(PARALLEL_ENCODE_MIN_STRADDLE_BYTES)
 }
 
 fn map_tokenizer_error(error: tokenizers::Error) -> Error {
@@ -1003,6 +1089,9 @@ pub struct Frontend {
     prompt_encoder: PromptEncoder,
     image_placeholder_token_id: Option<u32>,
     tokenizer: Tokenizer,
+    /// Half-width in bytes of the longest added-vocabulary token, used to size split-boundary
+    /// verification windows without rescanning the added vocabulary on each request.
+    straddle_half: usize,
     /// The tokenizer without its added vocabulary, for text that must not spell controls.
     ordinary_tokenizer: Tokenizer,
     /// The added tokens that request text may not spell: the special tokens, the ones the chat
@@ -1021,6 +1110,22 @@ pub struct Frontend {
     inline_system_messages: std::sync::OnceLock<bool>,
     defaults: Map<String, Json>,
     encode_threads: EncodeThreadBudget,
+}
+
+pub(super) struct EncodedSpans {
+    unique: Vec<(Vec<u32>, Vec<(usize, usize)>)>,
+    index: Vec<usize>,
+}
+
+impl EncodedSpans {
+    pub(super) fn get(&self, span_idx: usize) -> (&[u32], &[(usize, usize)]) {
+        let (ids, offsets) = &self.unique[self.index[span_idx]];
+        (ids, offsets)
+    }
+
+    pub(super) fn total_tokens(&self) -> usize {
+        self.index.iter().map(|&u| self.unique[u].0.len()).sum()
+    }
 }
 
 impl Frontend {
@@ -1364,6 +1469,7 @@ impl Frontend {
             .map(|(&id, _)| id)
             .chain(image_placeholder_token_id)
             .collect();
+        let straddle_half = tokenizer_straddle_half(&tokenizer);
         let frontend = Self {
             prompt_encoder,
             image_placeholder_token_id,
@@ -1372,6 +1478,7 @@ impl Frontend {
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
             tokenizer,
+            straddle_half,
             ordinary_tokenizer,
             controls,
             spelled_image_placeholder: None,
@@ -1737,36 +1844,52 @@ impl Frontend {
                 ));
             }
         }
-        let mut remaining = text.len();
         let mut token_ids = Vec::new();
         let mut offsets = Vec::new();
-        let mut byte_start = 0;
         let mut text_cuts = Vec::new();
         let mut dirty_tokens = Vec::new();
         let mut seg_meta = Vec::new();
+        let mut remaining = text.len();
+        let mut byte_start = 0usize;
+        let mut active = Vec::with_capacity(segments.len());
         for segment in &mut segments {
             segment.text.truncate(remaining.min(segment.text.len()));
-            remaining -= segment.text.len();
-            let tokenizer = if segment.allow_special {
-                &self.tokenizer
-            } else {
-                &self.ordinary_tokenizer
-            };
-            let (seg_ids, seg_offsets) = encode_with_budget(
-                tokenizer,
-                &segment.text,
-                false,
-                &self.encode_threads,
-            )?;
-            let first = token_ids.len();
-            if segmented {
-                token_ids.extend_from_slice(&seg_ids);
-                offsets.extend_from_slice(&seg_offsets);
-            } else {
+            let len = segment.text.len();
+            remaining -= len;
+            active.push((byte_start, segment.text.as_str(), segment.allow_special));
+            byte_start += len;
+            if remaining == 0 {
+                break;
+            }
+        }
+        if segmented {
+            let inputs: Vec<_> = active.iter().map(|&(_, s, allow)| (s, allow)).collect();
+            let encoded = self.encode_spans(&inputs)?;
+            let total = encoded.total_tokens();
+            token_ids.reserve(total);
+            offsets.reserve(total);
+            for (span_idx, (start, seg_text, allow_special)) in active.into_iter().enumerate() {
+                let (seg_ids, seg_offsets) = encoded.get(span_idx);
+                token_ids.extend_from_slice(seg_ids);
+                offsets.extend(seg_offsets.iter().map(|&(a, b)| (start + a, start + b)));
+                if build_prefix {
+                    seg_meta.push((start + seg_text.len(), token_ids.len(), allow_special));
+                }
+            }
+        } else {
+            for (start, seg_text, allow_special) in active {
+                let tokenizer = if allow_special {
+                    &self.tokenizer
+                } else {
+                    &self.ordinary_tokenizer
+                };
+                let (seg_ids, seg_offsets) =
+                    encode_with_budget(tokenizer, seg_text, false, &self.encode_threads)?;
+                let first = token_ids.len();
                 token_ids.reserve(seg_ids.len().saturating_add(64));
                 offsets.reserve(seg_offsets.len().saturating_add(64));
                 self.push_segment(
-                    &segment.text,
+                    seg_text,
                     &ordinary,
                     &seg_ids,
                     &seg_offsets,
@@ -1776,16 +1899,9 @@ impl Frontend {
                     build_prefix.then_some(&mut text_cuts),
                     build_prefix.then_some(&mut dirty_tokens),
                 )?;
-            }
-            for span in &mut offsets[first..] {
-                *span = (byte_start + span.0, byte_start + span.1);
-            }
-            byte_start += segment.text.len();
-            if segmented && build_prefix {
-                seg_meta.push((byte_start, token_ids.len(), segment.allow_special));
-            }
-            if remaining == 0 {
-                break;
+                for span in &mut offsets[first..] {
+                    *span = (start + span.0, start + span.1);
+                }
             }
         }
         let message_boundaries =
@@ -1862,7 +1978,7 @@ impl Frontend {
                 text,
                 cut.byte_end,
                 0,
-                PARALLEL_ENCODE_MIN_STRADDLE_BYTES,
+                self.straddle_half,
             ) else {
                 continue;
             };
@@ -2014,28 +2130,28 @@ impl Frontend {
         {
             return Ok(None);
         }
-        let mut suffix_ids = Vec::new();
-        let mut suffix_offsets = Vec::new();
+        let suffix_inputs: Vec<_> = segments[matched..]
+            .iter()
+            .map(|segment| (segment.text.as_str(), segment.allow_special))
+            .collect();
+        let encoded_suffix = self.encode_spans(&suffix_inputs)?;
+        let suffix_total = encoded_suffix.total_tokens();
+        let mut suffix_ids = Vec::with_capacity(suffix_total);
+        let mut suffix_offsets = Vec::with_capacity(suffix_total);
         let mut suffix_byte_start = 0usize;
         let mut seg_meta = if build_prefix {
             prev_segs[..matched].to_vec()
         } else {
             Vec::new()
         };
-        for segment in &segments[matched..] {
-            let tokenizer = if segment.allow_special {
-                &self.tokenizer
-            } else {
-                &self.ordinary_tokenizer
-            };
-            let (seg_ids, seg_offsets) =
-                encode_with_budget(tokenizer, &segment.text, false, &self.encode_threads)?;
-            let first = suffix_offsets.len();
-            suffix_ids.extend_from_slice(&seg_ids);
-            suffix_offsets.extend_from_slice(&seg_offsets);
-            for span in &mut suffix_offsets[first..] {
-                *span = (suffix_byte_start + span.0, suffix_byte_start + span.1);
-            }
+        for (span_idx, segment) in segments[matched..].iter().enumerate() {
+            let (seg_ids, seg_offsets) = encoded_suffix.get(span_idx);
+            suffix_ids.extend_from_slice(seg_ids);
+            suffix_offsets.extend(
+                seg_offsets
+                    .iter()
+                    .map(|&(a, b)| (suffix_byte_start + a, suffix_byte_start + b)),
+            );
             suffix_byte_start += segment.text.len();
             if build_prefix {
                 seg_meta.push((
@@ -2358,6 +2474,133 @@ impl Frontend {
         self.push_ordinary(text, open_dirty..region_bytes.end, ids_out, offsets_out)
     }
 
+    /// Statelessly batch-encodes independent prompt spans `(text, allow_special)`,
+    /// deduplicating identical spans within the call and partitioning work by byte weight
+    /// across `encode_threads` without retaining cross-request cache state.
+    pub(super) fn encode_spans(&self, spans: &[(&str, bool)]) -> Result<EncodedSpans> {
+        if spans.is_empty() {
+            return Ok(EncodedSpans {
+                unique: Vec::new(),
+                index: Vec::new(),
+            });
+        }
+        let mut unique: Vec<(Vec<u32>, Vec<(usize, usize)>)> = Vec::new();
+        let mut index = Vec::with_capacity(spans.len());
+        let mut to_encode = Vec::new();
+        let mut empty_slot: Option<usize> = None;
+        let mut seen: std::collections::HashMap<(&str, bool), usize> = Default::default();
+        for (span_idx, &(text, allow_special)) in spans.iter().enumerate() {
+            if text.is_empty() {
+                let slot = *empty_slot.get_or_insert_with(|| {
+                    let s = unique.len();
+                    unique.push((Vec::new(), Vec::new()));
+                    s
+                });
+                index.push(slot);
+                continue;
+            }
+            if let Some(&slot) = seen.get(&(text, allow_special)) {
+                index.push(slot);
+                continue;
+            }
+            let slot = unique.len();
+            unique.push((Vec::new(), Vec::new()));
+            seen.insert((text, allow_special), slot);
+            index.push(slot);
+            to_encode.push((slot, span_idx, text.len()));
+        }
+        if to_encode.is_empty() {
+            return Ok(EncodedSpans { unique, index });
+        }
+        let encode_one = |span_idx: usize, parallel_single: bool| -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+            let (text, allow_special) = spans[span_idx];
+            let tok = if allow_special {
+                &self.tokenizer
+            } else {
+                &self.ordinary_tokenizer
+            };
+            if parallel_single {
+                encode_with_budget(tok, text, false, &self.encode_threads)
+            } else {
+                let enc = tok.encode(text, false).map_err(map_tokenizer_error)?;
+                Ok((enc.get_ids().to_vec(), enc.get_offsets().to_vec()))
+            }
+        };
+        let total_bytes: usize = to_encode.iter().map(|&(_, _, len)| len).sum();
+        let max_threads = self.encode_threads.max_threads();
+        let large_cut = (total_bytes / max_threads.max(1)).max(PARALLEL_ENCODE_MIN_BYTES);
+        let mut small = Vec::new();
+        let mut small_bytes = 0usize;
+        for (slot, span_idx, len) in to_encode {
+            let tok = if spans[span_idx].1 {
+                &self.tokenizer
+            } else {
+                &self.ordinary_tokenizer
+            };
+            if max_threads >= 2 && len > large_cut && tokenizer_is_parallel_eligible(tok, false) {
+                unique[slot] = encode_one(span_idx, true)?;
+            } else {
+                small_bytes += len;
+                small.push((slot, span_idx, len));
+            }
+        }
+        if small.len() >= 2 && small_bytes >= PARALLEL_ENCODE_MIN_BYTES && max_threads >= 2 {
+            let desired = (small_bytes / PARALLEL_ENCODE_TARGET_CHUNK_BYTES).clamp(2, small.len());
+            let mut permit = self.encode_threads.acquire(desired);
+            let threads = permit.threads().min(small.len());
+            if threads >= 2 {
+                small.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+                let mut buckets: Vec<(usize, Vec<(usize, usize)>)> =
+                    (0..threads).map(|_| (0, Vec::new())).collect();
+                for (slot, span_idx, len) in small {
+                    let bucket = buckets.iter_mut().min_by_key(|(w, _)| *w).unwrap();
+                    bucket.0 += len;
+                    bucket.1.push((slot, span_idx));
+                }
+                buckets.retain(|(_, items)| !items.is_empty());
+                permit.shrink_to(buckets.len());
+                let run = |items: &[(usize, usize)]| {
+                    items
+                        .iter()
+                        .map(|&(slot, span_idx)| {
+                            encode_one(span_idx, false).map(|(ids, o)| (slot, ids, o))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                };
+                let parts = std::thread::scope(|scope| {
+                    let handles: Vec<_> = buckets[1..]
+                        .iter()
+                        .map(|(_, items)| {
+                            scope.spawn(move || {
+                                #[cfg(test)]
+                                let _helper = self.encode_threads.enter_helper();
+                                run(items)
+                            })
+                        })
+                        .collect();
+                    let mut out = Vec::with_capacity(buckets.len());
+                    out.push(run(&buckets[0].1));
+                    out.extend(handles.into_iter().map(|h| h.join().unwrap()));
+                    out
+                });
+                for part in parts {
+                    for (slot, ids, offs) in part? {
+                        unique[slot] = (ids, offs);
+                    }
+                }
+            } else {
+                for (slot, span_idx, _) in small {
+                    unique[slot] = encode_one(span_idx, false)?;
+                }
+            }
+        } else {
+            for (slot, span_idx, _) in small {
+                unique[slot] = encode_one(span_idx, true)?;
+            }
+        }
+        Ok(EncodedSpans { unique, index })
+    }
+
     /// Appends the encoding of `text[range]` without the added vocabulary, with byte spans
     /// relative to `text`.
     fn push_ordinary(
@@ -2533,6 +2776,7 @@ mod tests {
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
             tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+            straddle_half: 0,
             template,
             template_source: source,
             bos_token_id: None,
@@ -2636,6 +2880,7 @@ mod tests {
                 spelled_image_placeholder: None,
                 template_encoding: TemplateEncoding::Text,
                 tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+                straddle_half: 0,
                 template,
                 template_source: source,
                 bos_token_id: None,
@@ -2701,6 +2946,7 @@ mod tests {
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
             tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+            straddle_half: 0,
             template,
             template_source: source.to_owned(),
             defaults: Map::new(),
@@ -3705,5 +3951,238 @@ mod tests {
             jinja.render_prompt("").unwrap(),
             jinja.encode("PROMPT:|END", false).unwrap()
         );
+    }
+
+    #[test]
+    fn verify_split_boundary_expands_past_long_non_whitespace_runs() {
+        use tokenizers::SplitDelimiterBehavior;
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+        use tokenizers::pre_tokenizers::sequence::Sequence;
+        use tokenizers::pre_tokenizers::split::Split;
+
+        // 1. GPT-4 / Qwen2.5 regex + ByteLevel with merges `(">", ">")` and `(">", "\n")`:
+        //    301 '>' chars followed by '\n' merges the odd trailing '>' with '\n', whereas a
+        //    fixed 256-byte window sees 256 (even) '>' chars and would falsely accept the cut.
+        let mut qwen_gt_tok = byte_level_bpe_tokenizer(&[(">", ">"), (">", "Ċ")]);
+        qwen_gt_tok.with_pre_tokenizer(Some(Sequence::new(vec![
+            Split::new(
+                r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                SplitDelimiterBehavior::Isolated,
+                false,
+            )
+            .unwrap()
+            .into(),
+            ByteLevel::new(false, false, false).into(),
+        ])));
+        let prefix = "hello world 123\n".repeat(20);
+        let gt_text = format!("{prefix}a{}\nbar\n", ">".repeat(301));
+        let gt_cut = prefix.len() + 1 + 301;
+        let straddle = tokenizer_straddle_half(&qwen_gt_tok);
+        assert!(
+            !verify_split_boundary(&qwen_gt_tok, &gt_text, gt_cut, 0, straddle),
+            "must reject cut after odd >256 B punctuation run that merges with trailing newline"
+        );
+
+        // verify_gap_cut must reject the same >256 B straddle inside a clean gap.
+        let enc = qwen_gt_tok.encode(gt_text.as_str(), false).unwrap();
+        assert!(
+            verify_gap_cut(
+                &qwen_gt_tok,
+                &gt_text,
+                0..gt_text.len(),
+                0..enc.get_ids().len(),
+                enc.get_ids(),
+                enc.get_offsets(),
+                gt_cut,
+                0,
+                straddle,
+            )
+            .is_none(),
+            "verify_gap_cut must reject cut after odd >256 B punctuation run"
+        );
+
+        // 2. Long >256 B word run `"a" * 301 + "b"` with merges `("a", "a")` and `("a", "b")`.
+        let word_tok = byte_level_bpe_tokenizer(&[("a", "a"), ("a", "b")]);
+        let word_text = format!("{prefix} {}b hello\n", "a".repeat(301));
+        let word_cut = prefix.len() + 1 + 301;
+        assert!(
+            !verify_split_boundary(
+                &word_tok,
+                &word_text,
+                word_cut,
+                0,
+                tokenizer_straddle_half(&word_tok),
+            ),
+            "must reject mid-word cut after odd >256 B alphabetic run"
+        );
+    }
+
+    #[test]
+    fn parallel_span_tokenization_matches_sequential_across_multi_span_encoders() {
+        // 1. DeepSeek V4.1: >64 KiB prompt split into dozens of <32 KiB spans (cold + incremental).
+        let ds_par = build_prefix_test_frontend(
+            PromptEncoder::DeepseekV41,
+            None,
+            TemplateEncoding::Text,
+            &[],
+        )
+        .with_max_encode_threads(4);
+        let mut ds_msgs = vec![serde_json::json!({
+            "role": "system",
+            "content": format!("Policy café 🚀.\n{}", "rule 123 the fox.\n".repeat(40))
+        })];
+        for turn in 0..24 {
+            ds_msgs.push(serde_json::json!({
+                "role": "user",
+                "content": format!(
+                    "Turn {turn}: literal `<｜User｜>` and 日本語 café 😀\n{}",
+                    "The quick brown fox jumps over 123 lazy dogs!\n".repeat(45)
+                )
+            }));
+            ds_msgs.push(serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": format!("Thinking {turn}: {}", "checking 123.\n".repeat(25)),
+                "content": "",
+                "tool_calls": [{
+                    "id": format!("call_{turn}"),
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": format!("{{\"path\":\"src/f{turn}.rs\"}}")}
+                }]
+            }));
+            ds_msgs.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": format!("call_{turn}"),
+                "content": format!("fn f{turn}() {{ /* {} */ }}\n", "the 123 code ".repeat(60))
+            }));
+        }
+        ds_msgs.push(serde_json::json!({"role": "user", "content": "Final question."}));
+        let mut ds_opts = Map::new();
+        ds_opts.insert("add_generation_prompt".into(), serde_json::json!(true));
+        let (ds_p1, ds_pref, _) = ds_par
+            .render_chat_with_prefix(&ds_msgs, &ds_opts, None)
+            .unwrap();
+        assert!(ds_p1.text.len() > PARALLEL_ENCODE_MIN_BYTES * 2);
+        // Append multi-span turn and verify warm prefix reuse parity.
+        let mut ds_msgs2 = ds_msgs.clone();
+        for extra in 24..36 {
+            ds_msgs2.push(serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": format!("Delta think {extra}: {}", "step 123.\n".repeat(30)),
+                "content": format!("Answer {extra}: {}", "the fox 123.\n".repeat(50))
+            }));
+            ds_msgs2.push(serde_json::json!({
+                "role": "user",
+                "content": format!("Follow-up {extra}: {}", "check café 😀.\n".repeat(50))
+            }));
+        }
+        let (ds_p2, _, ds_reused) = ds_par
+            .render_chat_with_prefix(&ds_msgs2, &ds_opts, ds_pref.as_ref())
+            .unwrap();
+        assert!(ds_reused > 0);
+        assert_eq!(ds_par.encode_threads.active_threads(), 0);
+        assert!(ds_par.encode_threads.peak_helpers() <= 3);
+        let ds_seq = ds_par.with_max_encode_threads(1);
+        let ds_s1 = ds_seq.render_chat(&ds_msgs, &ds_opts).unwrap();
+        let ds_s2 = ds_seq.render_chat(&ds_msgs2, &ds_opts).unwrap();
+        assert_eq!(ds_p1.text, ds_s1.text);
+        assert_eq!(ds_p1.token_ids, ds_s1.token_ids);
+        assert_eq!(ds_p1.message_boundaries, ds_s1.message_boundaries);
+        assert_eq!(ds_p2.token_ids, ds_s2.token_ids);
+        assert_eq!(ds_p2.message_boundaries, ds_s2.message_boundaries);
+
+        // 2. TMLv0: multi-turn tool calls, prefix reuse, and continue_final_message parity.
+        let tml_par = build_prefix_test_frontend(
+            PromptEncoder::TmlV0,
+            None,
+            TemplateEncoding::Text,
+            &[],
+        )
+        .with_max_encode_threads(4);
+        let (tml_p1, tml_pref, _) = tml_par
+            .render_chat_with_prefix(&ds_msgs2[..30], &Map::new(), None)
+            .unwrap();
+        assert!(tml_p1.text.len() > PARALLEL_ENCODE_MIN_BYTES);
+        let (tml_p2, _, tml_reused) = tml_par
+            .render_chat_with_prefix(&ds_msgs2[..60], &Map::new(), tml_pref.as_ref())
+            .unwrap();
+        assert!(tml_reused > 0);
+        let mut tml_cont = ds_msgs2[..20].to_vec();
+        tml_cont.push(serde_json::json!({
+            "role": "assistant",
+            "content": "Continuing partial answer café",
+            "_checkpoint_hints": [1]
+        }));
+        let mut cont_opts = Map::new();
+        cont_opts.insert("add_generation_prompt".into(), serde_json::json!(false));
+        cont_opts.insert("continue_final_message".into(), serde_json::json!(true));
+        let tml_cp = tml_par.render_chat(&tml_cont, &cont_opts).unwrap();
+        assert_eq!(tml_par.encode_threads.active_threads(), 0);
+        assert!(tml_par.encode_threads.peak_helpers() <= 3);
+        let tml_seq = tml_par.with_max_encode_threads(1);
+        let tml_s1 = tml_seq.render_chat(&ds_msgs2[..30], &Map::new()).unwrap();
+        let tml_s2 = tml_seq.render_chat(&ds_msgs2[..60], &Map::new()).unwrap();
+        let tml_cs = tml_seq.render_chat(&tml_cont, &cont_opts).unwrap();
+        assert_eq!(tml_p1.text, tml_s1.text);
+        assert_eq!(tml_p1.token_ids, tml_s1.token_ids);
+        assert_eq!(tml_p1.message_boundaries, tml_s1.message_boundaries);
+        assert_eq!(tml_p2.token_ids, tml_s2.token_ids);
+        assert_eq!(tml_p2.message_boundaries, tml_s2.message_boundaries);
+        assert_eq!(tml_cp.text, tml_cs.text);
+        assert_eq!(tml_cp.token_ids, tml_cs.token_ids);
+        assert_eq!(tml_cp.message_boundaries, tml_cs.message_boundaries);
+
+        // 3. Jinja TokenSegments: cold + warm prefix reuse parity including duplicate spans.
+        let seg_template = concat!(
+            "{%- set ns = namespace(segments=[]) -%}",
+            "{%- for m in messages -%}",
+            "{%- set ns.segments = ns.segments + [{'text': '<|im_start|>' ~ m.role ~ '\\n', 'allow_special': true}, {'text': m.content, 'allow_special': false}, {'text': '<|im_end|>\\n', 'allow_special': true}] -%}",
+            "{%- mark ns.segments | length -%}",
+            "{%- endfor -%}",
+            "{{ ns.segments | tojson }}"
+        );
+        let seg_par = build_prefix_test_frontend(
+            PromptEncoder::Jinja,
+            Some(seg_template),
+            TemplateEncoding::TokenSegments,
+            &[],
+        )
+        .with_max_encode_threads(4);
+        let seg_msgs: Vec<Json> = (0..40)
+            .map(|i| {
+                // Repeat identical content on even turns to exercise in-batch span deduplication
+                // while keeping unique span bytes well above PARALLEL_ENCODE_MIN_BYTES.
+                let body = if i % 2 == 0 {
+                    format!("Repeated segment body café 😀.\n{}", "the 123 fox.\n".repeat(180))
+                } else {
+                    format!("Unique turn {i} body <|im_end|> literal.\n{}", "the 123 fox.\n".repeat(180))
+                };
+                serde_json::json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": body})
+            })
+            .collect();
+        let (seg_p1, seg_pref, _) = seg_par
+            .render_chat_with_prefix(&seg_msgs, &Map::new(), None)
+            .unwrap();
+        assert!(seg_p1.text.len() > PARALLEL_ENCODE_MIN_BYTES * 2);
+        let mut seg_msgs2 = seg_msgs.clone();
+        for extra in 40..56 {
+            seg_msgs2.push(serde_json::json!({
+                "role": if extra % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("Extra turn {extra} payload.\n{}", "the 123 fox.\n".repeat(180))
+            }));
+        }
+        let (seg_p2, _, seg_reused) = seg_par
+            .render_chat_with_prefix(&seg_msgs2, &Map::new(), seg_pref.as_ref())
+            .unwrap();
+        assert!(seg_reused > 0);
+        assert_eq!(seg_par.encode_threads.active_threads(), 0);
+        assert!(seg_par.encode_threads.peak_helpers() <= 3);
+        let seg_seq = seg_par.with_max_encode_threads(1);
+        let seg_s1 = seg_seq.render_chat(&seg_msgs, &Map::new()).unwrap();
+        let seg_s2 = seg_seq.render_chat(&seg_msgs2, &Map::new()).unwrap();
+        assert_eq!(seg_p1.text, seg_s1.text);
+        assert_eq!(seg_p1.token_ids, seg_s1.token_ids);
+        assert_eq!(seg_p1.message_boundaries, seg_s1.message_boundaries);
+        assert_eq!(seg_p2.token_ids, seg_s2.token_ids);
+        assert_eq!(seg_p2.message_boundaries, seg_s2.message_boundaries);
     }
 }

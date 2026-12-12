@@ -527,7 +527,8 @@ fn export_payload_edit(
     .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-/// Re-sign one payload core under a fresh identity, recompressing executables.
+/// Re-sign one payload core under a fresh identity, authenticating executables
+/// without recompression.
 #[pyfunction]
 fn export_payload_promote(
     py: Python<'_>,
@@ -658,10 +659,7 @@ fn convert_cache_at(
     // through commit, so same-minute conversions receive numeric suffixes rather
     // than racing a caller-chosen entry string.
     let staging = root.stage_named(&model, &candidate)?;
-    let mut plan = root.plan_acquisition(
-        core_source,
-        &helios_core::core::derivation::Limits::default(),
-    )?;
+    let mut plan = root.plan_acquisition(core_source)?;
     if adopt_source {
         plan = plan.adopt_companions();
     }

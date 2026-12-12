@@ -287,10 +287,11 @@ pub fn peer(
         rendezvous::report_connected(&mut stream)?;
         phase.finish(connected(&transport));
         let phase = progress.phase("Join host prefix stores", None);
-        let records = flare_helios::offload::shard::join_peer(
+        let records = flare_helios::offload::shard::join_peer_with_codecs(
             owner.offload(),
             owner.gpu_codec_cubins().to_vec(),
             owner.copy_gate(),
+            Some(&owner.gpu_codecs()),
             &mut stream,
             cluster.rank,
             cluster.world,

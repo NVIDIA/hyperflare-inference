@@ -45,3 +45,12 @@ pub use replay::{BufferSpan, Completion, GraphBundle, ReplayWorker, Shutdown};
 
 pub use error::{AdmissionError, CudaError, Error, ExecutionError, Failure, FrontendError};
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(any(feature = "frontend", feature = "server", all(kani, feature = "runtime-core")))]
+pub(crate) fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}

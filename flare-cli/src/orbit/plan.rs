@@ -745,6 +745,7 @@ mod tests {
             memory_free: free_gib * GIBIBYTE,
             integrated: None,
             group: holder.map(Into::into),
+            sleeping_groups: Vec::new(),
         }
     }
 

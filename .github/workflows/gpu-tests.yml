@@ -127,7 +127,9 @@ jobs:
           cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
             --test-threads=1 \
             async_transfer::worker::cuda_tests \
-            runtime_core::payload::tests
+            runtime_core::payload::tests \
+            runtime_core::sleep::tests \
+            offload::transfer::gpu_codec::imp::tests::live_cuda_gpu_codec_sleep_release_and_wake_reallocate_round_trips_bit_exact
           cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
             --ignored --exact --test-threads=1 \
             cuda::tests::host_registration_unregisters_when_dropped_on_another_thread \

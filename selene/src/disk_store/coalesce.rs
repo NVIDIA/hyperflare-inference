@@ -181,6 +181,7 @@ struct SharedWindow {
 struct DeviceActiveWindow {
     plan_index: usize,
     shared: SharedWindowId,
+    copier_wait_started: bool,
     upload_submitted: bool,
     upload_done: bool,
 }
@@ -631,6 +632,7 @@ impl DeviceCoalescer {
             record.active.push(DeviceActiveWindow {
                 plan_index,
                 shared: win_id,
+                copier_wait_started: false,
                 upload_submitted: false,
                 upload_done: false,
             });
@@ -963,6 +965,7 @@ impl DeviceCoalescer {
         record.active.push(DeviceActiveWindow {
             plan_index,
             shared: win_id,
+            copier_wait_started: false,
             upload_submitted: false,
             upload_done: false,
         });
@@ -1229,8 +1232,13 @@ impl DeviceCoalescer {
                 if !ready {
                     continue;
                 }
+                if !active.copier_wait_started {
+                    let record = self.device_inbound.get_mut(&id).unwrap();
+                    record.active[index].copier_wait_started = true;
+                    record.copier_wait.on_submit();
+                }
                 if !resources.transfer_space() {
-                    break;
+                    continue;
                 }
                 match self
                     .build_upload_job(id, active)
@@ -1239,7 +1247,6 @@ impl DeviceCoalescer {
                     Ok(()) => {
                         let record = self.device_inbound.get_mut(&id).unwrap();
                         record.active[index].upload_submitted = true;
-                        record.copier_wait.on_submit();
                         self.shared_windows
                             .get_mut(&active.shared)
                             .unwrap()

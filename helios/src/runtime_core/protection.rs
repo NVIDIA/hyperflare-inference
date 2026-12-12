@@ -1177,12 +1177,30 @@ impl VerifiedCore {
         &self,
         phase: Option<&crate::startup::Phase>,
     ) -> Result<crate::core::cache::VerifiedStagedPayloads> {
+        self.verify_stored_data_with_preverified(
+            phase,
+            &crate::core::cache::VerifiedStagedPayloads::new(),
+        )
+    }
+
+    /// Verify stored data inside an exclusively-owned staging tree while reusing crate-sealed
+    /// immutable inode evidence from [`crate::core::cache::Root::prestage_cached_companions`].
+    ///
+    /// Companions whose read-only inode metadata still matches `preverified` skip redundant
+    /// cold-disk SHA-256 hashing and are carried forward into the returned evidence so subsequent
+    /// staged deduplication also skips re-hashing. Every other required payload is hashed and
+    /// sealed as in [`Self::verify_stored_data_with_evidence`].
+    pub fn verify_stored_data_with_preverified(
+        &self,
+        phase: Option<&crate::startup::Phase>,
+        preverified: &crate::core::cache::VerifiedStagedPayloads,
+    ) -> Result<crate::core::cache::VerifiedStagedPayloads> {
         match self {
             Self::Legacy(core) => {
                 core.verify_stored_data()?;
                 Ok(crate::core::cache::VerifiedStagedPayloads::new())
             }
-            Self::Payload(core) => core.verify_stored_data_with_evidence(phase),
+            Self::Payload(core) => core.verify_stored_data_with_preverified(phase, preverified),
         }
     }
     pub fn authorize(self, accepted: &str, verify_weights: bool) -> Result<AuthorizedCore> {
@@ -2810,11 +2828,17 @@ impl PayloadVerifiedCore {
     /// identical `(dev, ino, len, mtime, ctime, nlink == 1, read-only)` metadata before and after
     /// hashing so evidence is emitted only for immutable, exclusively-held inodes whose exact
     /// bytes were hashed.
-    pub(crate) fn verify_stored_data_with_evidence(
+    pub(crate) fn verify_stored_data_with_preverified(
         &self,
         phase: Option<&crate::startup::Phase>,
+        preverified: &crate::core::cache::VerifiedStagedPayloads,
     ) -> Result<crate::core::cache::VerifiedStagedPayloads> {
         let ids = payload_reader::required_payloads(&self.verified)?;
+        #[cfg(unix)]
+        let mut carried_over: std::collections::BTreeSet<Vec<u8>> =
+            std::collections::BTreeSet::new();
+        #[cfg(not(unix))]
+        let _ = preverified;
         #[cfg(unix)]
         let pre_snapshots: BTreeMap<Vec<u8>, (u64, u64, u64, i64, i64, i64, i64)> = {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -2828,6 +2852,19 @@ impl PayloadVerifiedCore {
                     continue;
                 };
                 if Arc::ptr_eq(&file.file, primary) {
+                    continue;
+                }
+                if let Ok(raw) = <[u8; 32]>::try_from(id.as_slice())
+                    && preverified
+                        .matches_immutable_file(
+                            crate::core::PayloadId::from_bytes(raw),
+                            &file.file,
+                            file.start,
+                            placement.nbytes,
+                        )
+                        .is_some()
+                {
+                    carried_over.insert(id.clone());
                     continue;
                 }
                 let Ok(meta) = file.file.metadata() else {
@@ -2866,8 +2903,24 @@ impl PayloadVerifiedCore {
             }
             snapshots
         };
+        #[cfg(unix)]
+        let mut to_hash = std::collections::BTreeSet::new();
+        #[cfg(unix)]
+        for id in &ids {
+            if carried_over.contains(id) {
+                if let Some(phase) = phase
+                    && let Some(placement) = self.placements.get(id)
+                {
+                    phase.advance_bytes(placement.nbytes);
+                }
+            } else {
+                to_hash.insert(id.clone());
+            }
+        }
+        #[cfg(not(unix))]
+        let to_hash = ids;
         verify_payload_ids(
-            ids.clone(),
+            to_hash,
             |id| {
                 let placement = self
                     .placements
@@ -2882,6 +2935,41 @@ impl PayloadVerifiedCore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            for id in &carried_over {
+                let Ok(raw) = <[u8; 32]>::try_from(id.as_slice()) else {
+                    continue;
+                };
+                let Some(placement) = self.placements.get(id) else {
+                    continue;
+                };
+                let Some(file) = self.files.get(&placement.token) else {
+                    continue;
+                };
+                let payload_id = crate::core::PayloadId::from_bytes(raw);
+                if let Some(pv) = preverified.matches_immutable_file(
+                    payload_id,
+                    &file.file,
+                    file.start,
+                    placement.nbytes,
+                ) && let Ok(meta) = file.file.metadata()
+                {
+                    evidence.record(
+                        payload_id,
+                        pv.dev,
+                        pv.ino,
+                        file.start,
+                        placement.nbytes,
+                        meta.len(),
+                        pv.mtime_sec,
+                        pv.mtime_nsec,
+                        pv.ctime_sec,
+                        pv.ctime_nsec,
+                    );
+                } else {
+                    // Fail closed if a pre-staged immutable companion changed mid-verification.
+                    self.hash_payload(id)?;
+                }
+            }
             for (id, pre) in pre_snapshots {
                 let Ok(raw) = <[u8; 32]>::try_from(id.as_slice()) else {
                     continue;
@@ -2912,6 +3000,7 @@ impl PayloadVerifiedCore {
                         post.ino(),
                         file.start,
                         placement.nbytes,
+                        post.len(),
                         post.mtime(),
                         post.mtime_nsec(),
                         post.ctime(),

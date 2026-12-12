@@ -113,6 +113,10 @@ pub struct HostHit {
     /// True when the restore will be served from a remote/shared pool candidate
     /// rather than this instance's local host store.
     pub pooled: bool,
+    /// Estimated active transfer duration in seconds (bytes divided by the
+    /// tier's active inbound rate, excluding copier queue, execution-gate, and
+    /// host poll wait so admission compares uncontended restore service time
+    /// against uncontended GPU prefill time).
     pub estimated_seconds: f64,
     pub chain: index::Match,
 }
@@ -262,9 +266,17 @@ pub struct StoreStats {
     /// Disk cache budget bytes reserved for uncommitted checkpoint records.
     pub disk_reserved_bytes: u64,
     pub outbound_rate: f64,
+    /// Wall-clock end-to-end restore rate in bytes per second (includes copier
+    /// queue wait, execution-gate wait, and host poll delay; exposed to metrics).
     pub inbound_rate: f64,
-    /// Pool restore rate estimates used for source ranking by source level:
-    /// `[NeighbourGpu, HostDram, HostNvme, RemoteNvme]`. `None` for non-pooled stores.
+    /// Active restore transfer rate in bytes per second (excludes copier queue
+    /// wait, execution-gate wait, and host poll delay; matches the service-time
+    /// basis of [`HostHit::estimated_seconds`]).
+    pub active_inbound_rate: f64,
+    /// Wall-clock end-to-end pool restore rate estimates in bytes per second by
+    /// source level: `[NeighbourGpu, HostDram, HostNvme, RemoteNvme]` (exposed
+    /// to metrics; pool-vs-local degradation ranking uses active transfer rates).
+    /// `None` for non-pooled stores.
     pub pool_inbound_rates: Option<[f64; 4]>,
     /// Spill writes skipped because standalone restore latency exceeds the profitability
     /// threshold, by destination tier `[local_nvme, pool]`.

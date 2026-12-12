@@ -80,11 +80,39 @@ const MAINTENANCE_DEFER_LIMIT: usize = 8;
 pub struct DiskRecord {
     pub path: PathBuf,
     pub header: Header,
+    /// Shard-wide packed summary across every rank holding this record (default when
+    /// single-process or all ranks hold raw v3 files).
+    pub shard_packed: crate::shared::packed::ShardPacked,
     /// Reserved or committed file length. Unreserved DRAM records and
     /// discarded writes consume zero disk bytes.
     pub bytes: u64,
     /// A failed record remains indexed while its children refer to it.
     failed: bool,
+}
+
+impl DiskRecord {
+    pub(crate) fn is_packed(&self) -> bool {
+        self.header.packed.is_some() || self.shard_packed.packed
+    }
+
+    pub(crate) fn announced_packed(&self, row: bool, raw_bytes: u64) -> Option<(u64, Vec<Vec<u8>>)> {
+        let mut merged = crate::shared::packed::ShardPacked::from_header(&self.header);
+        merged.merge(&self.shard_packed);
+        if !merged.packed {
+            return None;
+        }
+        let bytes = match &self.header.packed {
+            Some(layout) => {
+                if row {
+                    layout.physical_bytes()
+                } else {
+                    layout.page_offset(layout.page_count())
+                }
+            }
+            None => raw_bytes,
+        };
+        Some((bytes, merged.required_profiles(row)))
+    }
 }
 
 /// Completion the transport reports to the disk store.
@@ -168,6 +196,9 @@ pub trait DiskTransport {
         Vec::new()
     }
     fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
+        None
+    }
+    fn take_shard_packed(&mut self, _id: super::JobId) -> Option<crate::shared::packed::ShardPacked> {
         None
     }
 }
@@ -2200,6 +2231,18 @@ struct Replacement {
     row: bool,
 }
 
+/// Recency-bounded reclamation window active only during
+/// `CompositeStore::drain_on_shutdown`.
+///
+/// Only committed records strictly older than `cutoff_accessed` and absent from
+/// `protected` (drain-generation writes) may be row-thinned or evicted to make
+/// room for a warmer incoming DRAM record.
+#[derive(Default)]
+pub(crate) struct DrainEviction {
+    pub(crate) cutoff_accessed: u64,
+    pub(crate) protected: HashSet<PrefixKey>,
+}
+
 pub struct DiskStore {
     index: Index<DiskRecord>,
     identity: [u8; 32],
@@ -2220,6 +2263,10 @@ pub struct DiskStore {
     inbound: HashMap<JobId, Inbound>,
     /// Unlink and truncate jobs whose replies are awaited.
     maintenance: HashMap<JobId, Reclaim>,
+    /// Count of in-flight maintenance jobs per prefix key for O(1) pending-reclaim lookups.
+    pending_reclaims: HashMap<PrefixKey, usize>,
+    /// Monotonic counter incremented whenever `pending_reclaims` changes.
+    reclaim_epoch: u64,
     replacements: HashMap<PrefixKey, Replacement>,
     /// Keys whose files were unlinked since the last `take_evicted`.
     evicted: Vec<PrefixKey>,
@@ -2230,6 +2277,7 @@ pub struct DiskStore {
     /// Eviction hands records to the pool's manager instead of unlinking them.
     spill: bool,
     pub(crate) preserve_committed: bool,
+    pub(crate) drain_eviction: Option<DrainEviction>,
     /// Records chosen for the manager and not yet taken by the pool store.
     retiring: Vec<Retiring>,
     /// Records held in place until their move ends, with the bytes freed when
@@ -2376,6 +2424,7 @@ impl DiskStore {
                 true,
                 DiskRecord {
                     path: record.path.clone(),
+                    shard_packed: crate::shared::packed::ShardPacked::from_header(&record.header),
                     header: record.header.clone(),
                     bytes: record.bytes,
                     failed: false,
@@ -2409,6 +2458,8 @@ impl DiskStore {
             outbound: HashMap::new(),
             inbound: HashMap::new(),
             maintenance: HashMap::new(),
+            pending_reclaims: HashMap::new(),
+            reclaim_epoch: 0,
             replacements: HashMap::new(),
             evicted: Vec::new(),
             outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
@@ -2417,6 +2468,7 @@ impl DiskStore {
             announce: None,
             spill: false,
             preserve_committed: false,
+            drain_eviction: None,
             retiring: Vec::new(),
             held: HashMap::new(),
             finishing: Vec::new(),
@@ -2447,6 +2499,28 @@ impl DiskStore {
         self.flush_announcements();
     }
 
+    /// Merge shard-wide packed summaries gathered during multi-process startup agreement
+    /// onto scanned records before pool announcements begin.
+    pub fn set_shard_packed(
+        &mut self,
+        packed: HashMap<PrefixKey, crate::shared::packed::ShardPacked>,
+    ) {
+        for (key, summary) in packed {
+            if summary.packed
+                && let Some(node) = self.index.node_mut(&key)
+            {
+                node.location.shard_packed.merge(&summary);
+            }
+        }
+    }
+
+    pub(crate) fn take_shard_packed(
+        &mut self,
+        id: JobId,
+    ) -> Option<crate::shared::packed::ShardPacked> {
+        self.transport.take_shard_packed(id)
+    }
+
     /// What this tier announced for a complete record, as the next tier below
     /// memory: the entry a record spilled here is announced as.
     pub fn announced_entry(&self, key: &PrefixKey) -> Option<IndexEntry> {
@@ -2454,27 +2528,17 @@ impl DiskStore {
         if !self.announce.as_ref()?.view.contains(key) {
             return None;
         }
-        let (bytes, packed, required_profiles) = match &node.location.header.packed {
-            Some(layout) => (
-                if node.row {
-                    layout.physical_bytes()
-                } else {
-                    layout.page_offset(layout.page_count())
-                },
-                true,
-                layout.required_profiles(node.row),
-            ),
-            None => (
-                node.tail_pages as u64 * self.layout.page_record_bytes
-                    + if node.row {
-                        self.layout.row_record_bytes
-                    } else {
-                        0
-                    },
-                false,
-                Vec::new(),
-            ),
-        };
+        let raw_bytes = node.tail_pages as u64 * self.layout.page_record_bytes
+            + if node.row {
+                self.layout.row_record_bytes
+            } else {
+                0
+            };
+        let (bytes, packed, required_profiles) =
+            match node.location.announced_packed(node.row, raw_bytes) {
+                Some((bytes, profiles)) => (bytes, true, profiles),
+                None => (raw_bytes, false, Vec::new()),
+            };
         Some(IndexEntry {
             key: *key,
             parent: node.parent,
@@ -2494,8 +2558,11 @@ impl DiskStore {
             return;
         };
         for key in a.releases.drain() {
-            let _ = self.index.unpin(&key);
-            self.stats.progress += 1;
+            if self.index.unpin(&key).is_ok()
+                && self.index.node(&key).is_none_or(|node| !node.pinned())
+            {
+                self.stats.progress += 1;
+            }
         }
         for notice in a.view.drain() {
             match notice.event {
@@ -2505,14 +2572,13 @@ impl DiskStore {
                         .node(&notice.key)
                         .filter(|n| !n.location.header.replicated())
                     {
-                        let packed = node.location.header.packed.as_ref().map(|layout| {
-                            let bytes = if notice.row {
-                                layout.physical_bytes()
+                        let raw_bytes = node.tail_pages as u64 * self.layout.page_record_bytes
+                            + if notice.row {
+                                self.layout.row_record_bytes
                             } else {
-                                layout.page_offset(layout.page_count())
+                                0
                             };
-                            (bytes, layout.required_profiles(notice.row))
-                        });
+                        let packed = node.location.announced_packed(notice.row, raw_bytes);
                         a.view.announce_packed(&notice, notice.parent, packed);
                     }
                 }
@@ -2669,8 +2735,92 @@ impl DiskStore {
         self.outbound.get(&id).map(|job| job.key)
     }
 
+    fn insert_maintenance(&mut self, id: JobId, reclaim: Reclaim) {
+        let key = reclaim.key;
+        let replaced = self.maintenance.insert(id, reclaim);
+        debug_assert!(replaced.is_none());
+        let entry = self.pending_reclaims.entry(key).or_insert(0);
+        if *entry == 0 {
+            self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+        }
+        *entry += 1;
+    }
+
+    fn remove_maintenance(&mut self, id: &JobId) -> Option<Reclaim> {
+        let reclaim = self.maintenance.remove(id)?;
+        let count = self.pending_reclaims.get_mut(&reclaim.key);
+        debug_assert!(
+            count.is_some(),
+            "pending_reclaims missing key for removed maintenance job"
+        );
+        if let Some(count) = count {
+            *count -= 1;
+            if *count == 0 {
+                self.pending_reclaims.remove(&reclaim.key);
+                self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+            }
+        }
+        Some(reclaim)
+    }
+
     pub(crate) fn has_pending_reclaim(&self, key: PrefixKey) -> bool {
-        self.maintenance.values().any(|job| job.key == key)
+        self.pending_reclaims.contains_key(&key)
+    }
+
+    pub(crate) fn reclaim_epoch(&self) -> u64 {
+        self.reclaim_epoch
+    }
+
+    /// Monotonic progress counter (local + shared budget) without running
+    /// debug-only `stats()` accounting scans.
+    pub(crate) fn progress(&self) -> u64 {
+        self.stats.progress
+            + self.budget.as_ref().map_or(0, |budget| budget.progress())
+    }
+
+    /// Release an external pin on a disk record and advance `stats.progress`
+    /// once its pin count reaches zero so deferred spill/reservation retries
+    /// reconsider newly evictable disk space without waking on non-final unpins.
+    pub(crate) fn unpin_record(&mut self, key: &PrefixKey) -> Result<()> {
+        self.index.unpin(key)?;
+        if self.index.node(key).is_none_or(|node| !node.pinned()) {
+            self.stats.progress += 1;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_pending_reclaim_for_test(&mut self, key: PrefixKey) -> JobId {
+        let id = self.next_job();
+        self.insert_maintenance(
+            id,
+            Reclaim {
+                key,
+                bytes: 0,
+                kind: ReclaimKind::Unlink {
+                    truncate: None,
+                    failed_truncate_bytes: 0,
+                },
+            },
+        );
+        id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_maintenance_for_test(&mut self, id: &JobId) {
+        let _ = self.remove_maintenance(id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_pending_reclaim_for_test(&mut self, id: JobId) {
+        let mut events = Vec::new();
+        self.apply(
+            TransportEvent::Unlinked {
+                id,
+                result: Ok(()),
+            },
+            &mut events,
+        );
     }
 
     pub(crate) fn has_held_spills(&self) -> bool {
@@ -2701,6 +2851,7 @@ impl DiskStore {
                 || root.pinned()
                 || root.children() == 0
                 || protected_chain.contains(&root.key)
+                || !self.drain_node_reclaimable(root)
             {
                 continue;
             }
@@ -3056,6 +3207,7 @@ impl DiskStore {
         let temporary = self.directory().join(record::temporary_name(&key));
         let location = DiskRecord {
             path: path.clone(),
+            shard_packed: crate::shared::packed::ShardPacked::from_header(&header),
             header: header.clone(),
             bytes,
             failed: false,
@@ -3105,7 +3257,17 @@ impl DiskStore {
         result: Result<u64>,
         header: Option<Header>,
     ) -> Result<()> {
-        self.finish_record(key, result, header, true)
+        self.finish_record(key, result, header, None, true)
+    }
+
+    pub(crate) fn commit_record_with_packed(
+        &mut self,
+        key: PrefixKey,
+        result: Result<u64>,
+        header: Option<Header>,
+        shard_packed: Option<crate::shared::packed::ShardPacked>,
+    ) -> Result<()> {
+        self.finish_record(key, result, header, shard_packed, true)
     }
 
     fn finish_record(
@@ -3113,6 +3275,7 @@ impl DiskStore {
         key: PrefixKey,
         result: Result<u64>,
         header: Option<Header>,
+        shard_packed: Option<crate::shared::packed::ShardPacked>,
         prior_readable: bool,
     ) -> Result<()> {
         self.stats.progress += 1;
@@ -3123,6 +3286,11 @@ impl DiskStore {
                 .ok_or_else(|| invalid("cannot commit an unindexed host record"))?;
             if let Some(header) = header {
                 node.location.header = header;
+            }
+            node.location.shard_packed =
+                crate::shared::packed::ShardPacked::from_header(&node.location.header);
+            if let Some(summary) = shard_packed {
+                node.location.shard_packed.merge(&summary);
             }
             if node.location.header.replicated() {
                 self.stats.packed_records[1] += 1;
@@ -3217,6 +3385,99 @@ impl DiskStore {
         Ok(())
     }
 
+    pub(crate) fn preserves_all_committed(&self) -> bool {
+        self.preserve_committed
+            && self
+                .drain_eviction
+                .as_ref()
+                .is_none_or(|drain| drain.cutoff_accessed == 0)
+    }
+
+    fn drain_node_reclaimable(&self, node: &Node<DiskRecord>) -> bool {
+        let Some(drain) = &self.drain_eviction else {
+            return !self.preserve_committed;
+        };
+        node.accessed() < drain.cutoff_accessed && !drain.protected.contains(&node.key)
+    }
+
+    /// Report whether free retention bytes plus committed records strictly colder than
+    /// the active drain cutoff (and not written during this drain) can cover `bytes`
+    /// without mutating warmer or drain-protected records.
+    fn drain_can_reclaim(&self, bytes: u64) -> bool {
+        let Some(drain) = &self.drain_eviction else {
+            return false;
+        };
+        if drain.cutoff_accessed == 0 {
+            return false;
+        }
+        let effective_limit = self
+            .budget
+            .as_ref()
+            .map_or(self.limit, |budget| budget.checkpoint_limit())
+            .min(self.limit);
+        if bytes > effective_limit {
+            return false;
+        }
+        let needed = self
+            .used
+            .saturating_add(bytes)
+            .saturating_sub(effective_limit);
+        if needed == 0 {
+            return true;
+        }
+        let mut eligible: Vec<&Node<DiskRecord>> = self
+            .index
+            .ordered()
+            .take_while(|node| node.accessed() < drain.cutoff_accessed)
+            .filter(|node| node.ready && !node.pinned() && !drain.protected.contains(&node.key))
+            .collect();
+        if eligible.is_empty() {
+            return false;
+        }
+        // Visit deeper descendants before their parents so subtree evictability
+        // propagates bottom-up in one pass.
+        eligible.sort_unstable_by(|a, b| b.key.consumed_tokens.cmp(&a.key.consumed_tokens));
+        let mut whole_evictable: HashSet<PrefixKey> = HashSet::with_capacity(eligible.len());
+        let mut reclaimed = 0u64;
+        for node in &eligible {
+            if node
+                .child_keys()
+                .iter()
+                .all(|child| whole_evictable.contains(child))
+            {
+                whole_evictable.insert(node.key);
+                reclaimed = reclaimed.saturating_add(node.location.bytes);
+                if reclaimed >= needed {
+                    return true;
+                }
+            }
+        }
+        // Surviving cold ancestors with a redundant row can still be row-thinned if
+        // a surviving ready descendant retains a row below them.
+        for node in &eligible {
+            if whole_evictable.contains(&node.key) {
+                continue;
+            }
+            let can_thin = node.row
+                && node.location.header.capture_role() == crate::CaptureRole::Endpoint
+                && node.parent.is_some()
+                && self.index.has_row_below(&node.key, |desc| {
+                    desc.ready && desc.row && !whole_evictable.contains(&desc.key)
+                });
+            if can_thin {
+                let freed = node
+                    .location
+                    .bytes
+                    .saturating_sub(node.location.header.row_segment);
+                reclaimed = reclaimed.saturating_add(freed);
+                if reclaimed >= needed {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn thin_rows(&mut self) {
         if !self.preserve_committed {
             self.thin_rows_for(self.layout.row_record_bytes.saturating_mul(2));
@@ -3251,7 +3512,7 @@ impl DiskStore {
                 self.thinning.insert(key);
                 continue;
             }
-            if !node.ready || node.pinned() {
+            if !node.ready || node.pinned() || !self.drain_node_reclaimable(node) {
                 self.thinning.insert(key);
             } else if self.compact(&key).is_ok() {
                 self.index.drop_row(&key);
@@ -3275,14 +3536,17 @@ impl DiskStore {
         if bytes > self.limit {
             return Ok(false);
         }
-        if !self.preserve_committed && self.free_retention_bytes() < bytes {
+        if self.free_retention_bytes() < bytes {
+            if self.preserve_committed && !self.drain_can_reclaim(bytes) {
+                return Ok(false);
+            }
             self.thin_rows_for(bytes);
         }
         while self.free_retention_bytes() < bytes {
-            if self.preserve_committed {
+            if self.preserves_all_committed() {
                 return Ok(false);
             }
-            if self.spill && self.retire_for(bytes) {
+            if self.drain_eviction.is_none() && self.spill && self.retire_for(bytes) {
                 return Ok(false);
             }
             // At the truncate cap, whole-record eviction can precede further row reclaim.
@@ -3290,22 +3554,28 @@ impl DiskStore {
             let announce = self.announce.as_ref();
             let layout = &self.layout;
             let policy = self.pool_spill_policy;
+            let drain = self.drain_eviction.as_ref();
             match self.index.evict(
                 true,
                 |node| {
-                    node.children() == 0
+                    drain.is_none_or(|d| {
+                        node.accessed() < d.cutoff_accessed && !d.protected.contains(&node.key)
+                    }) && (node.children() == 0
                         || (node.parent.is_some()
-                            && node.location.header.capture_role() == crate::CaptureRole::Endpoint)
+                            && node.location.header.capture_role()
+                                == crate::CaptureRole::Endpoint))
                 },
                 |node| {
-                    spill
+                    drain.is_some_and(|d| {
+                        node.accessed() >= d.cutoff_accessed || d.protected.contains(&node.key)
+                    }) || (spill
                         && announce.is_some_and(|a| a.view.contains(&node.key))
                         && policy.is_none_or(|p| {
                             p.standalone_profitable(
                                 disk_pool_chain_bytes_for_node(layout, node),
                                 node.prefill_saved_ns,
                             )
-                        })
+                        }))
                 },
             ) {
                 Some(Eviction::Leaves(nodes)) => {
@@ -3358,7 +3628,7 @@ impl DiskStore {
                     .min(self.limit))
     }
 
-    fn pending_bytes(&self) -> u64 {
+    pub(crate) fn pending_bytes(&self) -> u64 {
         self.maintenance
             .values()
             .map(|reclaim| match reclaim.kind {
@@ -3522,7 +3792,7 @@ impl DiskStore {
                 break;
             }
         }
-        self.maintenance.insert(
+        self.insert_maintenance(
             id,
             Reclaim {
                 key: node.key,
@@ -3778,7 +4048,7 @@ impl DiskStore {
         self.used = self.used.saturating_sub(freed);
         self.adjust_node_bytes(ready, failed, freed, false);
         let id = self.next_job();
-        self.maintenance.insert(
+        self.insert_maintenance(
             id,
             Reclaim {
                 key: *key,
@@ -3889,7 +4159,7 @@ impl DiskStore {
         Ok(plan)
     }
 
-    /// A hit for `chain` priced at this store's measured inbound rate.
+    /// A hit for `chain` priced at this store's measured active inbound rate.
     pub fn hit(&self, chain: Match) -> HostHit {
         let bytes = self.layout.record_bytes(chain.pages as u64);
         HostHit {
@@ -3900,7 +4170,7 @@ impl DiskStore {
             bytes,
             tier: Tier::Nvme,
             pooled: false,
-            estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
+            estimated_seconds: bytes as f64 / self.active_inbound_rate.get().max(1.0),
             chain,
         }
     }
@@ -3910,6 +4180,7 @@ impl DiskStore {
         self.stats.progress += 1;
         match event {
             TransportEvent::Stored { id, result, header } => {
+                let shard_packed = self.transport.take_shard_packed(id);
                 if self.outbound.contains_key(&id)
                     && result.as_ref().err().is_some_and(|e| {
                         e.carried().is_some_and(|e| e.is::<disk::ReplicaMismatch>())
@@ -3917,10 +4188,11 @@ impl DiskStore {
                 {
                     self.stats.abandoned_stores += 1;
                 }
-                self.finish_outbound(id, result, header.map(|h| *h), true, events);
+                self.finish_outbound(id, result, header.map(|h| *h), shard_packed, true, events);
             }
             TransportEvent::StoreInvalidated { id, error } => {
-                self.finish_outbound(id, Err(error), None, false, events);
+                let _ = self.transport.take_shard_packed(id);
+                self.finish_outbound(id, Err(error), None, None, false, events);
             }
             TransportEvent::Fetched {
                 id,
@@ -3980,7 +4252,7 @@ impl DiskStore {
                 });
             }
             TransportEvent::Truncated { id, result } | TransportEvent::Unlinked { id, result } => {
-                let Some(reclaim) = self.maintenance.remove(&id) else {
+                let Some(reclaim) = self.remove_maintenance(&id) else {
                     return;
                 };
                 match reclaim.kind {
@@ -4060,6 +4332,7 @@ impl DiskStore {
         id: JobId,
         result: Result<u64>,
         header: Option<Header>,
+        shard_packed: Option<crate::shared::packed::ShardPacked>,
         prior_readable: bool,
         events: &mut Vec<StoreEvent>,
     ) {
@@ -4070,7 +4343,13 @@ impl DiskStore {
             self.outbound_rate.observe(*bytes, job.started.elapsed());
         }
         let pressure = result.as_ref().err().is_some_and(Error::no_space);
-        let result = match self.finish_record(job.key, result.clone(), header, prior_readable) {
+        let result = match self.finish_record(
+            job.key,
+            result.clone(),
+            header,
+            shard_packed,
+            prior_readable,
+        ) {
             Ok(()) => result,
             Err(error) => Err(error),
         };
@@ -4109,6 +4388,11 @@ impl DiskStore {
         assert_eq!(self.committed_bytes, committed_bytes);
         assert_eq!(self.reserved_records, reserved_records);
         assert_eq!(self.reserved_bytes, reserved_bytes);
+        let mut expected_reclaims: HashMap<PrefixKey, usize> = HashMap::new();
+        for reclaim in self.maintenance.values() {
+            *expected_reclaims.entry(reclaim.key).or_insert(0) += 1;
+        }
+        assert_eq!(self.pending_reclaims, expected_reclaims);
     }
 }
 
@@ -4256,10 +4540,10 @@ impl HostStore for DiskStore {
             disk_bytes: self.committed_bytes,
             disk_reserved_records: self.reserved_records,
             disk_reserved_bytes: self.reserved_bytes,
-            progress: self.stats.progress
-                + self.budget.as_ref().map_or(0, |budget| budget.progress()),
+            progress: self.progress(),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
+            active_inbound_rate: self.active_inbound_rate.get(),
             ..self.stats
         }
     }
@@ -4314,7 +4598,7 @@ impl crate::store::TierStore for DiskStore {
     fn record_is_packed(&self, key: PrefixKey) -> bool {
         self.index
             .node(&key)
-            .is_some_and(|node| node.location.header.packed.is_some())
+            .is_some_and(|node| node.location.is_packed())
     }
     fn retirement_predecessor(&self, key: PrefixKey, candidates: bool) -> Option<Retiring> {
         let node = self.index.node(&key)?;
@@ -10653,6 +10937,7 @@ mod tests {
                 true,
                 DiskRecord {
                     header: p_side.clone(),
+                    shard_packed: crate::shared::packed::ShardPacked::default(),
                     path: p_side_path,
                     bytes: p_side.length_with_row(),
                     failed: false,
@@ -10744,7 +11029,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_disk_spill_uses_active_inbound_rate_while_hit_keeps_wall_rate() {
+    fn standalone_disk_admission_and_spill_use_active_inbound_rate_while_stats_keep_wall_rate() {
         let full = history(500);
         let rec_header = header(&geometry(), &full, 2 * PAGE_TOKENS, None);
         let (mut store, log) = store_with(
@@ -10780,13 +11065,22 @@ mod tests {
             &mut store,
         );
 
-        // Online restore admission (`DiskStore::hit` and `StoreStats::inbound_rate`) retains wall clock.
+        // `StoreStats::inbound_rate` preserves contended wall-clock throughput for observability,
+        // while `DiskStore::hit` uses `active_inbound_rate` to match uncontended prefill pricing.
+        let stats = store.stats();
+        let wall_seconds = bytes as f64 / stats.inbound_rate.max(1.0);
+        assert!(
+            !crate::worth_restore(wall_seconds, 0.100),
+            "StoreStats::inbound_rate lost wall-clock wait: wall_seconds={wall_seconds}s (inbound_rate={})",
+            stats.inbound_rate
+        );
         let contended_hit = store.lookup(&full, 0, u64::MAX).unwrap();
         assert!(
-            !crate::worth_restore(contended_hit.estimated_seconds, 0.100),
-            "DiskStore::hit lost wall-clock wait: estimated={}s (inbound_rate={})",
+            crate::worth_restore(contended_hit.estimated_seconds, 0.100),
+            "DiskStore::hit must price with active_inbound_rate: estimated={}s (active_rate={}, wall_rate={})",
             contended_hit.estimated_seconds,
-            store.stats().inbound_rate
+            stats.active_inbound_rate,
+            stats.inbound_rate
         );
 
         // Standalone write-side NVMe spill profitability uses active_inbound_rate.
@@ -10808,7 +11102,8 @@ mod tests {
             store.stats().inbound_rate
         );
 
-        // Genuine slow NVMe (zero excluded_wait) still degrades active_inbound_rate and rejects spills.
+        // Genuine slow NVMe (zero excluded_wait) still degrades active_inbound_rate and rejects
+        // both online restores and spills.
         for seq in 0..3u32 {
             let h = store.lookup(&full, 0, u64::MAX).unwrap();
             let b = h.bytes;
@@ -10835,6 +11130,13 @@ mod tests {
                 &mut store,
             );
         }
+        let slow_hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(
+            !crate::worth_restore(slow_hit.estimated_seconds, 0.100),
+            "genuine slow NVMe must reject online restores: estimated={}s (active_rate={})",
+            slow_hit.estimated_seconds,
+            store.active_inbound_rate.get()
+        );
         assert!(
             !store.spill_eligible_nvme_with_rates(&candidate, true, None).0,
             "genuine slow NVMe must degrade active_inbound_rate ({}) and skip unprofitable spills",

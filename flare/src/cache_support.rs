@@ -252,11 +252,7 @@ fn select_verified_deployments(
             verified
         }
     };
-    flare_helios::core::cache::Root::validate_ready_closure(
-        metadata,
-        &verified,
-        &flare_helios::core::derivation::Limits::default(),
-    )
+    flare_helios::core::cache::Root::validate_ready_closure(metadata, &verified)
     .map_err(|error| error.to_string())?;
     Ok((selected, verified))
 }

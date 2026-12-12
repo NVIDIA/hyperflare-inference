@@ -813,6 +813,9 @@ pub(super) async fn start_generation(
                         .finish(if encoder.tool_limit_reached { crate::output::Termination::Cancelled } else { termination })
                         .and_then(|events| encoder.apply(index, events))
                         .and_then(|mut frames| {
+                            if let Some(generation) = &generations[index] {
+                                encoder.report_timings(index, generation.request_timings());
+                            }
                             encoder.report_reasoning_tokens(
                                 index,
                                 decoders[index].reasoning_tokens(),
@@ -886,7 +889,7 @@ pub(super) async fn start_generation(
                 }
             }
         }
-        let mut response = encoder.response();
+        let mut response = encoder.complete_response();
         if protocol == Protocol::Chat {
             if let Some(ids) = prompt_ids {
                 response["prompt_token_ids"] = json!(ids);

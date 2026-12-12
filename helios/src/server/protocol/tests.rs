@@ -5,9 +5,10 @@
  */
 
 use super::*;
+use super::encode::{duration_ms, finite_ratio};
 use crate::{
     output::{Event, Termination},
-    server::inference::{Input, Part, RawPrompt, ToolChoice, template_messages},
+    server::{inference::{Input, Part, RawPrompt, ToolChoice, template_messages}, runtime::RequestTimings},
 };
 use serde_json::{Value, json};
 
@@ -86,6 +87,36 @@ fn custom_tool_encoder(tool_choice: ToolChoice) -> Encoder {
     )]));
     encoder
 }
+fn request_timings(
+    first_step_ns: Option<u64>,
+    first_token_ns: Option<u64>,
+    last_token_ns: Option<u64>,
+    offered_drafts: u64,
+    accepted_drafts: u64,
+) -> RequestTimings {
+    RequestTimings {
+        first_step_ns,
+        first_token_ns,
+        last_token_ns,
+        offered_drafts,
+        accepted_drafts,
+    }
+}
+
+fn assert_finite_numbers(value: &Value) {
+    for key in [
+        "prompt_ms",
+        "prompt_per_token_ms",
+        "prompt_per_second",
+        "predicted_ms",
+        "predicted_per_token_ms",
+        "predicted_per_second",
+    ] {
+        assert!(value[key].is_number(), "{key}: {}", value[key]);
+        assert!(value[key].as_f64().is_some_and(f64::is_finite), "{key}: {}", value[key]);
+    }
+}
+
 fn events() -> Vec<Event> {
     vec![
         Event::Reasoning("考え".into()),
@@ -1319,6 +1350,240 @@ fn thinking_markers_round_trip_and_foreign_opaque_history_is_rejected() {
         .is_err()
     );
 }
+#[test]
+fn final_timings_report_counts_rates_and_protocol_placement() {
+    for protocol in [
+        Protocol::Chat,
+        Protocol::Completions,
+        Protocol::Messages,
+        Protocol::Responses,
+    ] {
+        let mut enc = encoder(protocol);
+        enc.report_timings(0, request_timings(Some(1_000_000), Some(11_000_000), Some(31_000_000), 7, 5));
+        let frames = enc.finish(0, Termination::Eos, 5, 9, None).unwrap();
+        let expected = json!({
+            "cache_n": 9,
+            "prompt_n": 8,
+            "prompt_ms": 10.0,
+            "prompt_per_token_ms": 1.25,
+            "prompt_per_second": 800.0,
+            "predicted_n": 5,
+            "predicted_ms": 20.0,
+            "predicted_per_token_ms": 5.0,
+            "predicted_per_second": 200.0,
+            "draft_n": 7,
+            "draft_n_accepted": 5,
+        });
+        assert_eq!(enc.complete_response()["timings"], expected);
+        match protocol {
+            Protocol::Chat | Protocol::Completions => {
+                assert_eq!(frames[frames.len() - 2].data["timings"], expected);
+                assert_eq!(frames[frames.len() - 2].data["choices"], json!([]));
+                assert!(frames.last().unwrap().done);
+                assert!(frames.last().unwrap().data.get("timings").is_none());
+            }
+            Protocol::Messages => {
+                let delta = frames.iter().find(|frame| frame.data["type"] == "message_delta").unwrap();
+                assert_eq!(delta.data["timings"], expected);
+            }
+            Protocol::Responses => {
+                let terminal = frames.last().unwrap();
+                assert_eq!(terminal.data["timings"], expected);
+                assert!(terminal.data["response"].get("timings").is_none());
+                let mut incomplete = encoder(protocol);
+                incomplete.report_timings(0, request_timings(Some(1_000_000), Some(11_000_000), Some(31_000_000), 7, 5));
+                let frames = incomplete.finish(0, Termination::OutputLimit, 5, 9, None).unwrap();
+                let terminal = frames.last().unwrap();
+                assert_eq!(terminal.data["type"], "response.incomplete");
+                assert_eq!(terminal.data["timings"], expected);
+                assert!(terminal.data["response"].get("timings").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn final_choice_carries_timings_when_stream_usage_is_not_requested() {
+    for protocol in [Protocol::Chat, Protocol::Completions] {
+        let mut enc = encoder(protocol);
+        enc.include_usage = false;
+        enc.report_timings(0, request_timings(Some(1), Some(2), Some(3), 0, 0));
+        let frames = enc.finish(0, Termination::Eos, 2, 4, None).unwrap();
+        assert_eq!(frames[0].data["timings"]["cache_n"], 4);
+        assert_eq!(frames[0].data["choices"][0]["finish_reason"], "stop");
+        assert!(frames[0].data.get("usage").is_none());
+        assert!(frames.last().unwrap().done);
+        assert!(frames.last().unwrap().data.get("timings").is_none());
+    }
+}
+
+#[test]
+fn multi_choice_and_multi_prompt_completions_omit_timings() {
+    // n = 2 (including max_tokens = 1 zero-decode case) omits timings.
+    let mut multi_choice = Encoder::new(
+        Protocol::Completions,
+        "test".into(),
+        "model".into(),
+        1,
+        2,
+        vec![PromptUsage { tokens: 17, image_tokens: 0 }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    multi_choice.report_timings(0, request_timings(Some(1_000_000), Some(10_000_000), Some(10_000_000), 2, 1));
+    multi_choice.report_timings(1, request_timings(Some(2_000_000), Some(20_000_000), Some(20_000_000), 5, 3));
+    let f0 = multi_choice.finish(0, Termination::OutputLimit, 1, 4, None).unwrap();
+    let f1 = multi_choice.finish(1, Termination::OutputLimit, 1, 4, None).unwrap();
+    assert!(f0.iter().chain(&f1).all(|frame| frame.data.get("timings").is_none()));
+    assert!(multi_choice.complete_response().get("timings").is_none());
+
+    // Batched prompts (prompts.len() = 2, n = 1) omits timings.
+    let mut multi_prompt = Encoder::new(
+        Protocol::Completions,
+        "test".into(),
+        "model".into(),
+        1,
+        1,
+        vec![
+            PromptUsage { tokens: 10, image_tokens: 0 },
+            PromptUsage { tokens: 10_000, image_tokens: 0 },
+        ],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    multi_prompt.report_timings(0, request_timings(Some(0), Some(1_000_000), Some(2_000_000), 0, 0));
+    multi_prompt.report_timings(1, request_timings(Some(1_000_000), Some(501_000_000), Some(510_000_000), 0, 0));
+    let p0 = multi_prompt.finish(0, Termination::Eos, 2, 0, None).unwrap();
+    let p1 = multi_prompt.finish(1, Termination::Eos, 2, 0, None).unwrap();
+    assert!(p0.iter().chain(&p1).all(|frame| frame.data.get("timings").is_none()));
+    assert!(multi_prompt.complete_response().get("timings").is_none());
+}
+
+#[test]
+fn parallel_tool_limit_preserves_timings_while_ordinary_cancel_omits_it() {
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        let mut tool_stopped = encoder(protocol);
+        tool_stopped.tool_limit_reached = true;
+        tool_stopped.report_timings(
+            0,
+            request_timings(Some(1_000_000), Some(11_000_000), Some(31_000_000), 4, 3),
+        );
+        let frames = tool_stopped
+            .finish(0, Termination::Cancelled, 5, 9, None)
+            .unwrap();
+        let response = tool_stopped.complete_response();
+        assert_eq!(response["timings"]["cache_n"], 9);
+        assert_eq!(response["timings"]["prompt_n"], 8);
+        assert_eq!(response["timings"]["predicted_n"], 5);
+        assert_eq!(response["timings"]["draft_n"], 4);
+        assert_eq!(response["timings"]["draft_n_accepted"], 3);
+        let terminal = frames
+            .iter()
+            .rev()
+            .find(|frame| !frame.done && frame.event.as_deref() != Some("message_stop"))
+            .unwrap();
+        assert_eq!(terminal.data["timings"], response["timings"]);
+
+        let mut tool_errored = encoder(protocol);
+        tool_errored.tool_limit_reached = true;
+        tool_errored.report_timings(
+            0,
+            request_timings(Some(1_000_000), Some(11_000_000), Some(31_000_000), 4, 3),
+        );
+        let err_frames = tool_errored
+            .finish(0, Termination::ExecutionError, 5, 9, None)
+            .unwrap();
+        assert!(tool_errored.complete_response().get("timings").is_none());
+        assert!(err_frames.iter().all(|frame| frame.data.get("timings").is_none()));
+    }
+}
+
+#[test]
+fn zero_decode_and_missing_endpoint_responses_omit_timings() {
+    for (first_step, first_token, last_token, generated, cached) in [
+        // Score-only prefill / token-1 guard termination with prompt_n > 0 must not fabricate prompt_ms = 0.0.
+        (Some(1_000_000), None, None, 0, 0),
+        (Some(1_000_000), None, None, 0, 17),
+        // Missing first_step_ns also lacks both endpoints of prompt_ms.
+        (None, Some(11_000_000), Some(11_000_000), 1, 0),
+    ] {
+        for protocol in [
+            Protocol::Chat,
+            Protocol::Completions,
+            Protocol::Messages,
+            Protocol::Responses,
+        ] {
+            let mut enc = encoder(protocol);
+            enc.report_timings(0, request_timings(first_step, first_token, last_token, 0, 0));
+            let frames = enc
+                .finish(0, Termination::OutputLimit, generated, cached, None)
+                .unwrap();
+            assert!(enc.complete_response().get("timings").is_none());
+            assert!(frames.iter().all(|frame| frame.data.get("timings").is_none()));
+        }
+    }
+}
+
+#[test]
+fn zero_decode_and_nonfinite_guards_emit_finite_zero_rates() {
+    for (first_token, last_token, generated) in [
+        (Some(11_000_000), Some(11_000_000), 1),
+        (Some(11_000_000), Some(9_000_000), 2),
+    ] {
+        let mut enc = encoder(Protocol::Chat);
+        enc.report_timings(0, request_timings(Some(1_000_000), first_token, last_token, 0, 0));
+        enc.finish(0, Termination::OutputLimit, generated, 17, None).unwrap();
+        let timings = enc.complete_response()["timings"].clone();
+        assert_eq!(timings["cache_n"], 17);
+        assert_eq!(timings["prompt_n"], 0);
+        assert_eq!(timings["prompt_per_token_ms"], 0.0);
+        assert_eq!(timings["prompt_per_second"], 0.0);
+        assert_eq!(timings["predicted_per_token_ms"], 0.0);
+        assert_eq!(timings["predicted_per_second"], 0.0);
+        assert!(timings.get("draft_n").is_none());
+        assert!(timings.get("draft_n_accepted").is_none());
+        assert_finite_numbers(&timings);
+    }
+    assert_eq!(duration_ms(Some(2), Some(1)), 0.0);
+    assert_eq!(finite_ratio(1.0, 0.0), 0.0);
+    assert_eq!(finite_ratio(f64::NAN, 1.0), 0.0);
+    assert_eq!(finite_ratio(f64::INFINITY, 1.0), 0.0);
+    assert_eq!(finite_ratio(f64::MAX, f64::MIN_POSITIVE), 0.0);
+}
+
+#[test]
+fn cancelled_failed_and_unobserved_responses_omit_timings() {
+    for protocol in [
+        Protocol::Chat,
+        Protocol::Completions,
+        Protocol::Messages,
+        Protocol::Responses,
+    ] {
+        let mut unobserved = encoder(protocol);
+        let frames = unobserved.finish(0, Termination::Eos, 1, 0, None).unwrap();
+        assert!(unobserved.complete_response().get("timings").is_none());
+        assert!(frames.iter().all(|frame| frame.data.get("timings").is_none()));
+
+        let mut cancelled = encoder(protocol);
+        cancelled.report_timings(0, request_timings(Some(1), Some(2), Some(3), 2, 1));
+        let frames = cancelled.finish(0, Termination::Cancelled, 1, 0, None).unwrap();
+        assert!(cancelled.complete_response().get("timings").is_none());
+        assert!(frames.iter().all(|frame| frame.data.get("timings").is_none()));
+
+        let mut failed = encoder(protocol);
+        failed.report_timings(0, request_timings(Some(1), Some(2), Some(3), 2, 1));
+        let failure = failed.failure(&crate::Error::from("test failure"));
+        assert!(failure.data.get("timings").is_none());
+        assert!(failure.data["response"].get("timings").is_none());
+    }
+}
+
 #[test]
 fn usage_reports_uncached_partial_and_full_prefix_reuse() {
     for protocol in [

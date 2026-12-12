@@ -19,7 +19,7 @@ specified in [prefix-cache-offload.md](../docs/prefix-cache-offload.md#215-shari
   manager-to-manager protocol; a load balancer splits the pool or breaks in-flight claims.
 - **Exclusive local NVMe root.** `--root` takes an exclusive `flock` on the directory and
   requires a local filesystem supporting 4,096-byte `O_DIRECT` reads and writes, `io_uring`,
-  rename, and file/directory sync. Do not use a network filesystem, share a root across
+  hard links, rename, and file/directory sync. Do not use a network filesystem, share a root across
   managers, or modify files under a running manager.
 - **Same-host identity and shared memory.** Local instances and the manager must share effective
   uid/gid, the socket directory (created `0770` if missing; existing mode/ownership preserved;
@@ -126,15 +126,22 @@ default is too small). Budgets cover record and window extents, not total proces
 
 **Startup sequence.** Configuration and TLS validation run before any store resource or listener
 opens. Startup then executes in order: pool-name lock (`/dev/shm/selene/<name>.lock`), 4
-`io_uring` write-back disk threads (with `--root`), exclusive `flock` on `--root`, a 4,096-byte
-`O_DIRECT` write/read probe on `--root` (removing its temporary `.selene-odirect-probe-*` file
-on success or failure, and exiting with `the filesystem refuses direct I/O (O_DIRECT)` on
-refusal), per-scope NVMe recovery, shared-memory open/reuse/reclaim and clear-on-read of
-`last-shutdown`, stale socket removal once confirmed unused, and binding the data, metrics,
-network (`--listen`), and Unix socket listeners. Because recovery finishes before listeners
-bind, an accepting manager is immediately `READY` (state `3`). When reused region files have
-previous-run holders, claims return `REGIONS_HELD` until those holders clear (visible-pid on
-reconnect or exit; pid-zero on nonce reconnect or 60 s after startup; see
+`io_uring` write-back disk threads (with `--root`), exclusive `flock` on `--root`, read-only
+`<root>/.pool-name` check, a 4,096-byte `O_DIRECT` write/read probe on `--root` (removing its
+temporary `.selene-odirect-probe-*` file on success or failure, and exiting with
+`the filesystem refuses direct I/O (O_DIRECT)` on refusal), per-scope NVMe recovery,
+shared-memory open/reuse/reclaim (failing closed on unreadable or malformed `holders`, or
+inaccessible `/proc/self/ns/pid`) and clear-on-read of `last-shutdown`, `<root>/.pool-name`
+binding, stale socket removal once confirmed unused, and binding the data, metrics, network
+(`--listen`), and Unix socket listeners. Because recovery finishes before listeners bind, an
+accepting manager is immediately `READY` (state `3`). When reused region files have previous-run
+holders, claims return `REGIONS_HELD` until those holders clear (same-namespace visible-pid on
+reconnect or observed exit; pid-zero and cross-namespace holders on nonce reconnect or 60 s after
+startup; legacy untagged rows for at least 60 s plus an unbounded local watch whenever local
+identity is not disproved. Every reattachment to a live watched process key requires proof of
+the same OS process, including channel-only opens and rank attachments. Visible peers use
+`SO_PEERPIDFD` when available or PID plus start time; PID-zero peers use `pidfs` on Linux 6.9+,
+and unprovable reattachments fail terminally on older kernels. See
 [PROTOCOL.md 8.6](PROTOCOL.md#86-persistent-shared-regions)).
 
 **Shutdown sequence.** On `SIGTERM` or `SIGINT`, the manager enters draining (`NOT_READY`,
@@ -147,16 +154,22 @@ across up to 4 write-back workers (parent-first per independent chain, prioritiz
 recorded for restart.
 
 **Disk layout, recovery, and faults.** `--root` holds one `<16 hex>-<32 hex>` directory per
-`(model_identity[..8], layout_fingerprint)`. Pool `--name` is not encoded in directory names or
-record headers, so changing `--name` on the same `--root` recovers existing records under the
-new name. Per-scope recovery removes leftover `.*.tmp` files, validates every `.ckpt`
+`(model_identity[..8], layout_fingerprint)` and is durably bound to its pool `--name` via
+`<root>/.pool-name`. Starting a manager with a different `--name` on an already-bound `--root`
+fails closed before probing or recovering records; pre-existing roots without `.pool-name` bind
+to the configured `--name` on first open after recovery and shared-memory reclaim succeed. To
+repurpose a stopped root for another pool, remove its record directories and `.pool-name` while
+the manager is stopped. Per-scope recovery removes leftover `.*.tmp` files, validates every `.ckpt`
 header, layout, filename, and length, sorts parents before children, and deletes
 detectably corrupt files and orphaned descendants. On Unix, each scope directory
 maintains a best-effort `.catalog` metadata sidecar (capped at 512 MiB per scope
 outside `--nvme` accounting, compacted via `.catalog.tmp`) so restarts verify
 cached headers against POSIX inode metadata without re-opening unchanged `.ckpt`
 files (silent media errors with unchanged inode metadata are deferred to read
-time). Unreadable I/O errors fail startup closed without deletion so an
+time). Recovered extents retain their scanned namespace directory descriptor for subsequent
+reads and retirement unlinks, and a restored record's decoded header must match the recovered
+header before its checksums are served. Unreadable I/O errors fail startup closed without
+deletion so an
 operator can inspect or move the affected file. On `ENOSPC`, non-durable DRAM copies stay
 retained and write-back retries every 100 ms while puts refuse `BUDGET`. Clear a model directory
 or root only while the manager is stopped. Arena puts acknowledge at `Stored` before write-back;
