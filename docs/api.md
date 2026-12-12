@@ -170,6 +170,11 @@ offload, and async-transfer series. Key invariants:
   `flare_host_cache_retirement_seconds`, `flare_host_cache_missing_tokens`,
   `flare_host_cache_estimated_transfer_ns`, and
   `flare_host_cache_estimated_prefill_ns`.
+- **Process metrics (Prometheus text only).** Linux scrapes export the standard
+  `process_cpu_seconds_total`, `process_resident_memory_bytes`,
+  `process_open_fds`, and `process_start_time_seconds` series. Open-descriptor
+  counts exclude the descriptor used to read procfs. Each series is omitted when
+  its source is unavailable; the JSON metrics snapshot has no process fields.
 - **Terminal counters.** Every request increments at most one of
   `flare_requests_completed_total`, `flare_requests_cancelled_total`, or
   `flare_requests_failed_total`.
