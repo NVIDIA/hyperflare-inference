@@ -193,12 +193,14 @@ impl PreparedImageInput {
 
     fn valid_processed(&self, images: &ProcessedImages) -> bool {
         use super::Profile;
+        // Every profile declares its packed patch width and whether it emits position taps;
+        // no default arm, so a new profile cannot inherit another's extents.
         let pixel_width = match &self.processor.profile {
             Profile::Qwen(profile) => profile.patches.pixel_width(),
             Profile::MiMo(profile) => profile.pixel_width(),
             Profile::PatchMerge(profile) => profile.patches.pixel_width(),
             Profile::Radio => 768,
-            Profile::Glm => 1176,
+            Profile::Glm | Profile::WindowedPatch(_) => 1176,
             Profile::PaddedGrid => super::padded_grid::FEATURES,
             Profile::DeepSeek4
             | Profile::DeepseekRowMajor(_)
@@ -206,10 +208,38 @@ impl PreparedImageInput {
             | Profile::Step => 588,
         };
         let patches = self.geometry.patches;
-        let interpolation = matches!(
-            self.processor.profile,
-            Profile::Qwen(_) | Profile::Moonvit | Profile::Step | Profile::Radio | Profile::PaddedGrid
-        );
+        let interpolation = match self.processor.profile {
+            Profile::Qwen(_)
+            | Profile::Moonvit
+            | Profile::Step
+            | Profile::Radio
+            | Profile::PaddedGrid
+            | Profile::WindowedPatch(_) => true,
+            Profile::MiMo(_)
+            | Profile::PatchMerge(_)
+            | Profile::DeepSeek4
+            | Profile::DeepseekRowMajor(_)
+            | Profile::Glm => false,
+        };
+        let window_plan_ok = match self.processor.profile {
+            Profile::WindowedPatch(_) => super::windowed_patch::matches_window_plan(
+                &self.geometry,
+                &images.cu_window_seqlens,
+                &images.reverse_index,
+            ),
+            Profile::Qwen(_)
+            | Profile::MiMo(_)
+            | Profile::PatchMerge(_)
+            | Profile::DeepSeek4
+            | Profile::DeepseekRowMajor(_)
+            | Profile::Moonvit
+            | Profile::Step
+            | Profile::Radio
+            | Profile::Glm
+            | Profile::PaddedGrid => {
+                images.cu_window_seqlens.is_empty() && images.reverse_index.is_empty()
+            }
+        };
         let sequences = if matches!(self.processor.profile, Profile::Step) {
             let local = self.geometry.grid_thw[1] * self.geometry.grid_thw[2];
             (0..=local)
@@ -235,6 +265,7 @@ impl PreparedImageInput {
             && images.interpolation_indices.len() == if interpolation { patches } else { 0 }
             && images.interpolation_weights.len() == if interpolation { patches } else { 0 }
             && images.cu_seqlens == sequences
+            && window_plan_ok
     }
 
     pub fn release_decoded(&self) {
@@ -343,11 +374,13 @@ mod tests {
     use super::*;
     use crate::frontend::images::{
         DeepseekRowMajorImageSettings, ImageLimits, ImageSettings, MimoImageSettings,
-        PatchMergeImageSettings, QwenImageSettings,
+        WindowedPatchImageSettings, PatchMergeImageSettings, QwenImageSettings,
     };
 
+    /// One of every `ImageSettings` variant; the match below fails to compile when a variant
+    /// is added without a row here.
     fn settings() -> Vec<ImageSettings> {
-        vec![
+        let settings = vec![
             ImageSettings::Qwen(QwenImageSettings {
                 min_pixels: 65536,
                 max_pixels: 16777216,
@@ -382,7 +415,32 @@ mod tests {
             ImageSettings::Radio {},
             ImageSettings::Glm {},
             ImageSettings::PaddedGrid {},
-        ]
+            ImageSettings::WindowedPatch(WindowedPatchImageSettings {
+                max_image_tokens: 4096,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+                start_token: Some("<|image_start|>".into()),
+                end_token: Some("<|image_end|>".into()),
+            }),
+        ];
+        let mut covered = [false; 11];
+        for variant in &settings {
+            covered[match variant {
+                ImageSettings::Qwen(_) => 0,
+                ImageSettings::Mimo(_) => 1,
+                ImageSettings::PatchMerge(_) => 2,
+                ImageSettings::Deepseek4 {} => 3,
+                ImageSettings::DeepseekRowMajor(_) => 4,
+                ImageSettings::Moonvit {} => 5,
+                ImageSettings::Step {} => 6,
+                ImageSettings::Radio {} => 7,
+                ImageSettings::Glm {} => 8,
+                ImageSettings::WindowedPatch(_) => 9,
+                ImageSettings::PaddedGrid {} => 10,
+            }] = true;
+        }
+        assert!(covered.iter().all(|c| *c));
+        settings
     }
 
     fn processor(settings: ImageSettings) -> Arc<ImageProcessor> {
@@ -517,7 +575,46 @@ mod tests {
                 "{settings:?}"
             );
             assert_eq!(actual.cu_seqlens, expected.cu_seqlens, "{settings:?}");
+            assert_eq!(actual.cu_window_seqlens, expected.cu_window_seqlens, "{settings:?}");
+            assert_eq!(actual.reverse_index, expected.reverse_index, "{settings:?}");
             assert_eq!(processor.preparation_counts().prepared_images, 2);
+        }
+    }
+
+    /// Every profile's declared width and taps accept its own output: a wildcard arm in
+    /// `valid_processed` once sized PatchMerge at 588 and rejected every materialization.
+    #[cfg(feature = "server")]
+    #[test]
+    fn every_image_settings_variant_materializes_through_the_cache_path() {
+        let store = flare_selene::input::InputStore::start(
+            64 << 20,
+            None,
+            flare_selene::input::DiskBudget::new(0, 0),
+        )
+        .unwrap();
+        for settings in settings() {
+            let processor = processor(settings.clone());
+            let source = image(91, 37, 7);
+            let description = processor.describe_image(&source).unwrap();
+            let prepared = input(
+                processor.clone(),
+                processor.encoded_source(ImageEncoding::Png, png(&source), None),
+                description,
+            );
+            let expected = processor.process(&[source]).unwrap();
+            let first = prepared.materialize_cached(Some(&store)).unwrap();
+            assert_eq!(first.encode().unwrap(), expected.encode().unwrap(), "{settings:?}");
+            assert_eq!(first.pixel_values.len(), prepared.geometry.patches * match settings {
+                ImageSettings::Qwen(_) | ImageSettings::Mimo(_) => 1536,
+                ImageSettings::Radio {} => 768,
+                ImageSettings::Glm {} | ImageSettings::PatchMerge(_) | ImageSettings::WindowedPatch(_) => 1176,
+                ImageSettings::PaddedGrid {} => super::super::padded_grid::FEATURES,
+                ImageSettings::Deepseek4 {} | ImageSettings::DeepseekRowMajor(_)
+                | ImageSettings::Moonvit {} | ImageSettings::Step {} => 588,
+            }, "{settings:?}");
+            let cached = prepared.materialize_cached(Some(&store)).unwrap();
+            assert_eq!(cached.encode().unwrap(), first.encode().unwrap(), "{settings:?}");
+            assert_eq!(processor.preparation_counts().prepared_images, 1, "{settings:?}");
         }
     }
 
@@ -807,9 +904,89 @@ mod tests {
         assert_eq!(processor.preparation_counts().prepared_images, 1);
     }
 
+    #[cfg(feature = "server")]
+    #[test]
+    fn cached_window_plan_values_are_validated_and_recomputed_on_mismatch() {
+        let store = flare_selene::input::InputStore::start(
+            64 << 20,
+            None,
+            flare_selene::input::DiskBudget::new(0, 0),
+        )
+        .unwrap();
+        let processor = processor(ImageSettings::WindowedPatch(WindowedPatchImageSettings {
+            max_image_tokens: 4096,
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+            start_token: Some("<|image_start|>".into()),
+            end_token: Some("<|image_end|>".into()),
+        }));
+        let source = image(532, 980, 7);
+        let description = processor.describe_image(&source).unwrap();
+        let prepared = input(
+            processor.clone(),
+            processor.encoded_source(ImageEncoding::Png, png(&source), None),
+            description,
+        );
+        let expected = processor.process(&[source]).unwrap();
+        assert!(expected.cu_window_seqlens.len() > 2);
+
+        let mut altered_windows = expected.clone();
+        let expected_window_len = altered_windows.cu_window_seqlens.len();
+        altered_windows.cu_window_seqlens[1] += 1;
+        assert_eq!(altered_windows.cu_window_seqlens.len(), expected_window_len);
+        store.insert(
+            prepared.identity,
+            Arc::new(flare_selene::input::PreparedInputRecord {
+                metadata: Arc::from(&b"flare-prepared-image-v1"[..]),
+                payload: Some(Arc::new(altered_windows.encode().unwrap())),
+            }),
+        );
+        let recomputed = prepared.materialize_cached(Some(&store)).unwrap();
+        assert_eq!(recomputed.cu_window_seqlens, expected.cu_window_seqlens);
+        assert_eq!(recomputed.reverse_index, expected.reverse_index);
+        assert_eq!(recomputed.encode().unwrap(), expected.encode().unwrap());
+        assert_eq!(processor.preparation_counts().decoded_images, 1);
+        assert_eq!(processor.preparation_counts().prepared_images, 1);
+        let cached = prepared.materialize_cached(Some(&store)).unwrap();
+        assert_eq!(cached.encode().unwrap(), expected.encode().unwrap());
+        assert_eq!(processor.preparation_counts().decoded_images, 1);
+        assert_eq!(processor.preparation_counts().prepared_images, 1);
+
+        let second_source = image(532, 980, 19);
+        let second_description = processor.describe_image(&second_source).unwrap();
+        let second_prepared = input(
+            processor.clone(),
+            processor.encoded_source(ImageEncoding::Png, png(&second_source), None),
+            second_description,
+        );
+        let second_expected = processor.process(&[second_source]).unwrap();
+        let mut altered_reverse = second_expected.clone();
+        let expected_reverse_len = altered_reverse.reverse_index.len();
+        altered_reverse.reverse_index.swap(0, 38);
+        assert_eq!(altered_reverse.reverse_index.len(), expected_reverse_len);
+        assert_ne!(altered_reverse.reverse_index, second_expected.reverse_index);
+        store.insert(
+            second_prepared.identity,
+            Arc::new(flare_selene::input::PreparedInputRecord {
+                metadata: Arc::from(&b"flare-prepared-image-v1"[..]),
+                payload: Some(Arc::new(altered_reverse.encode().unwrap())),
+            }),
+        );
+        let recomputed = second_prepared.materialize_cached(Some(&store)).unwrap();
+        assert_eq!(recomputed.cu_window_seqlens, second_expected.cu_window_seqlens);
+        assert_eq!(recomputed.reverse_index, second_expected.reverse_index);
+        assert_eq!(recomputed.encode().unwrap(), second_expected.encode().unwrap());
+        assert_eq!(processor.preparation_counts().decoded_images, 2);
+        assert_eq!(processor.preparation_counts().prepared_images, 2);
+        let cached = second_prepared.materialize_cached(Some(&store)).unwrap();
+        assert_eq!(cached.encode().unwrap(), second_expected.encode().unwrap());
+        assert_eq!(processor.preparation_counts().decoded_images, 2);
+        assert_eq!(processor.preparation_counts().prepared_images, 2);
+    }
+
     #[test]
     fn malformed_binary_records_cannot_allocate_from_unbounded_counts() {
-        let mut bytes = b"FLAREIMG\x01".to_vec();
+        let mut bytes = b"FLAREIMG\x02".to_vec();
         bytes.extend_from_slice(&u64::MAX.to_le_bytes());
         assert!(ProcessedImages::decode(&bytes).is_err());
         let valid = ProcessedImages::default().encode().unwrap();

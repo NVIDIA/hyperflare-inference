@@ -323,7 +323,7 @@ and readmission, and packing verifies bit-exact agreement on every upload.
 
 ## Frontend implementations
 
-Independent enums in `proto/runtime_core.proto` (lines 455–501) select tool
+Independent enums in `proto/runtime_core.proto` (lines 491–539) select tool
 parsers, reasoning parsers, image preparation, and image layouts as reusable
 algorithms. `TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
 `close` delimiters; `DSML` pairs only with fixed `<think>`/`</think>` or no
@@ -342,6 +342,10 @@ a trailing generation header and rejecting continuation), and the TML encoder
 (deciding from control token IDs and tokenizing request text as ordinary) record
 no ordinary ranges. Image layout data declares feature IDs and atomic spans;
 layout code produces positions, mappings, and vision tensors for generic packing.
+`WINDOWED_IMAGE_LAYOUT` pairs with bracketed prompt expansion (resolving envelope
+token IDs from `image_tokens.span` when declared, or from paired processor envelope
+markers when non-atomic) and stages per-capacity `vision_cu_window_seqlens` and
+`vision_reverse_index` tensors alongside `WINDOWED_PATCH_IMAGE_PREPARATION`.
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool

@@ -521,6 +521,7 @@ enum ImagePreparationKind {
   GLM_IMAGE_PREPARATION = 8;
   PATCH_MERGE_IMAGE_PREPARATION = 9;
   PADDED_GRID_IMAGE_PREPARATION = 10;
+  WINDOWED_PATCH_IMAGE_PREPARATION = 11;
 }
 enum ImageLayoutKind {
   IMAGE_LAYOUT_UNSPECIFIED = 0;
@@ -534,6 +535,7 @@ enum ImageLayoutKind {
   GLM_IMAGE_LAYOUT = 8;
   BRACKETED_IMAGE_LAYOUT = 9;
   CLASS_TOKEN_IMAGE_LAYOUT = 10;
+  WINDOWED_IMAGE_LAYOUT = 11;
 }
 message ToolParser {
   ToolParserKind kind = 1;
@@ -660,7 +662,15 @@ message ImageSettings {
     Empty glm = 8;
     PatchMergeImageSettings patch_merge = 9;
     Empty padded_grid = 10;
+    WindowedPatchImageSettings windowed_patch = 11;
   }
+}
+message WindowedPatchImageSettings {
+  uint64 max_image_tokens = 1;
+  repeated float image_mean = 2;
+  repeated float image_std = 3;
+  optional string start_token = 4;
+  optional string end_token = 5;
 }
 message PatchMergeImageSettings {
   uint32 patch_size = 1;
