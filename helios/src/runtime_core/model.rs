@@ -3087,6 +3087,7 @@ mod tests {
                                         unit_bytes: 2 << 20,
                                         minimum: 0,
                                         maximum: 4,
+                                        pin_in_device: false,
                                     }),
                                     ..Default::default()
                                 }
@@ -3183,6 +3184,7 @@ mod tests {
                     unit_bytes: 2 << 20,
                     minimum: 0,
                     maximum: 4,
+                    pin_in_device: false,
                 }),
                 ..Default::default()
             };
