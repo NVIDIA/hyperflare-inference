@@ -22,13 +22,17 @@ jobs:
     timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+      epoch: ${{ steps.version.outputs.epoch }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Require the tagged commit on the default branch
         if: github.event_name == 'push'
-        run: git merge-base --is-ancestor "$GITHUB_SHA" "origin/${{ github.event.repository.default_branch }}"
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"
       - name: Resolve the release version
         id: version
         env:
@@ -45,6 +49,8 @@ jobs:
           fi
           python3 scripts/set_release_version.py --check 0.0.0
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(git show -s --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
 
   linux:
     needs: version
@@ -63,7 +69,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      SOURCE_COMMIT: ${{ needs.version.outputs.commit }}
+      SOURCE_DATE_EPOCH: ${{ needs.version.outputs.epoch }}
       ARCHIVE: flare-linux-${{ matrix.arch }}.tgz
+      DEB_VERSION: ${{ needs.version.outputs.version }}-1
+      DEB_PACKAGE: flare-inference_${{ needs.version.outputs.version }}-1_${{ matrix.arch }}.deb
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
@@ -105,7 +115,8 @@ jobs:
               cargo build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare
               python3 packaging/archive.py --binary /tmp/target/release/flare \
                 --target "$TARGET" --output "$ARCHIVE"
-              chown "$HOST_UID:$HOST_GID" "$ARCHIVE"'
+              rustc --version > .release-rustc-version
+              chown "$HOST_UID:$HOST_GID" "$ARCHIVE" .release-rustc-version'
       - name: Verify ELF dependencies and check the archive in clean Ubuntu 22.04 and 24.04 containers
         run: |
           if ! command -v readelf >/dev/null 2>&1; then
@@ -155,10 +166,62 @@ jobs:
                   /opt/flare/flare "$command" --help > /dev/null
                 done'
           done
+      - name: Build and verify the Debian package
+        env:
+          FLARE_DEB_MAINTAINER: ${{ vars.FLARE_DEB_MAINTAINER }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ -n "${FLARE_DEB_MAINTAINER:-}" ]]; then
+            maintainer=$FLARE_DEB_MAINTAINER
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            echo "::error::vars.FLARE_DEB_MAINTAINER must be set for tag releases (for example 'Name <email>')."
+            exit 1
+          else
+            echo "::notice::vars.FLARE_DEB_MAINTAINER is unset; using non-routable dry-run placeholder for workflow_dispatch."
+            maintainer="Flare Dispatch Dry-Run <dry-run@example.invalid>"
+          fi
+          rustc_version=$(cat .release-rustc-version)
+          mkdir -p dist/debian
+          docker run --rm --volume "$PWD:/src" --workdir /src \
+            --env PACKAGE_VERSION="$DEB_VERSION" \
+            --env SOURCE_COMMIT \
+            --env SOURCE_DATE_EPOCH \
+            --env PACKAGE_MAINTAINER="$maintainer" \
+            --env FLARE_BINARY=/src/check/flare/flare \
+            --env THIRD_PARTY_DIR=/src/check/flare/third_party \
+            --env RUSTC_VERSION="$rustc_version" \
+            --env OUTPUT_DIR=/src/dist/debian \
+            --env DEB_PACKAGE \
+            --env HOST_UID="$(id -u)" \
+            --env HOST_GID="$(id -g)" \
+            ubuntu:24.04 bash -euc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends dpkg-dev
+              packaging/debian/package.sh
+              chown "$HOST_UID:$HOST_GID" "/src/dist/debian/$DEB_PACKAGE"'
+          docker run --rm --volume "$PWD/dist/debian:/work:ro" \
+            --env VERSION --env DEB_PACKAGE ubuntu:24.04 bash -euc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends "/work/$DEB_PACKAGE"
+              reported=$(/usr/bin/flare --version)
+              if [[ "$reported" != "flare $VERSION" ]]; then
+                echo "::error::installed /usr/bin/flare --version printed \"$reported\"; expected \"flare $VERSION\"."
+                exit 1
+              fi
+              for command in run agent orbit; do
+                /usr/bin/flare "$command" --help > /dev/null
+              done'
       - uses: actions/upload-artifact@v4
         with:
           name: flare-linux-${{ matrix.arch }}
           path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flare-deb-${{ matrix.arch }}
+          path: dist/debian/${{ env.DEB_PACKAGE }}
           if-no-files-found: error
 
   windows:
@@ -370,16 +433,83 @@ jobs:
           if ($desktop.HasExited) { throw 'flare-winui.exe exited within 15 seconds of opening its window.' }
           Stop-Process -Id $desktop.Id -Force
 
+  apt-repo:
+    needs: [version, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flare-deb-*
+          path: debs
+          merge-multiple: true
+      - name: Verify multi-arch APT repository build, signing, and apt-get install
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.version.outputs.epoch }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gpg_tmp=$(mktemp -d)
+          chmod 0700 "$gpg_tmp"
+          gpg_home="$gpg_tmp/ephemeral-gnupg"
+          mkdir -p "$gpg_home"
+          chmod 0700 "$gpg_home"
+          cleanup() {
+            gpgconf --homedir "$gpg_home" --kill gpg-agent 2>/dev/null || true
+            rm -rf -- "$gpg_tmp"
+          }
+          trap cleanup EXIT
+
+          GNUPGHOME="$gpg_home" gpg --batch --passphrase '' --quick-generate-key \
+            "Flare Ephemeral Verification <verify@invalid>" rsa3072 sign 1d
+          python3 packaging/apt_repo.py build \
+            --output dist/apt \
+            --suite noble \
+            --component main \
+            --architectures amd64,arm64 \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --gpg-homedir "$gpg_home" \
+            --gpg-key "verify@invalid" \
+            debs/*.deb
+          python3 packaging/apt_repo.py verify dist/apt --suite noble --component main
+
+          # Verify real apt-get signature validation and package installation in clean Ubuntu 24.04.
+          docker run --rm --volume "$PWD/dist/apt:/apt:ro" --env VERSION ubuntu:24.04 bash -euc '
+            export DEBIAN_FRONTEND=noninteractive
+            install -Dm644 /apt/flare-archive-keyring.gpg /etc/apt/keyrings/flare-archive-keyring.gpg
+            printf "deb [signed-by=/etc/apt/keyrings/flare-archive-keyring.gpg] file:///apt noble main\n" \
+              > /etc/apt/sources.list.d/flare.list
+            apt-get update
+            apt-cache policy flare-inference
+            apt-get install -y --no-install-recommends flare-inference
+            reported=$(/usr/bin/flare --version)
+            if [[ "$reported" != "flare $VERSION" ]]; then
+              echo "::error::APT-installed /usr/bin/flare --version printed \"$reported\"; expected \"flare $VERSION\"."
+              exit 1
+            fi'
+
   publish:
     if: github.event_name == 'push'
-    needs: [linux, windows, verify-windows-amd64-desktop]
+    needs: [version, linux, windows, verify-windows-amd64-desktop, apt-repo]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: flare-linux-*
+          path: assets
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flare-windows-*
+          path: assets
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flare-deb-*
           path: assets
           merge-multiple: true
       # The release stays a draft until every asset is attached.
@@ -390,5 +520,132 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes \
             assets/flare-linux-amd64.tgz assets/flare-linux-arm64.tgz \
-            assets/flare-windows-amd64.zip assets/flare-windows-arm64.zip
+            assets/flare-windows-amd64.zip assets/flare-windows-arm64.zip \
+            "assets/flare-inference_${VERSION}-1_amd64.deb" \
+            "assets/flare-inference_${VERSION}-1_arm64.deb"
           gh release edit "$GITHUB_REF_NAME" --draft=false
+
+  publish-apt:
+    if: github.event_name == 'push'
+    needs: [version, apt-repo, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: apt-repo-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flare-deb-*
+          path: debs
+          merge-multiple: true
+      - name: Update and publish the signed APT repository branch
+        env:
+          APT_BRANCH: ${{ vars.FLARE_APT_BRANCH }}
+          APT_VALID_DAYS: ${{ vars.FLARE_APT_VALID_DAYS }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+          APT_GPG_KEY_ID: ${{ vars.FLARE_APT_GPG_KEY_ID }}
+          VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ -z "${APT_GPG_PRIVATE_KEY:-}" || -z "${APT_BRANCH:-}" ]]; then
+            echo "::notice::APT_GPG_PRIVATE_KEY and vars.FLARE_APT_BRANCH must both be configured; skipping signed APT repository publication."
+            exit 0
+          fi
+          apt_branch=$APT_BRANCH
+          if [[ "$apt_branch" == refs/* || "$apt_branch" == *".."* || "$apt_branch" =~ [[:space:]] ]]; then
+            echo "::error::vars.FLARE_APT_BRANCH must be a plain branch name, got '$apt_branch'."
+            exit 1
+          fi
+          gpg_tmp=$(mktemp -d)
+          work_branch=$(mktemp -d)
+          chmod 0700 "$gpg_tmp"
+          chmod 0755 "$work_branch"
+          key_file="$gpg_tmp/signing.key"
+          cleanup() {
+            if [[ -f "$key_file" ]]; then
+              dd if=/dev/zero of="$key_file" bs=1 count="$(wc -c < "$key_file")" conv=notrunc 2>/dev/null || true
+            fi
+            rm -rf -- "$gpg_tmp" "$work_branch"
+          }
+          trap cleanup EXIT
+
+          (umask 077 && printf '%s\n' "$APT_GPG_PRIVATE_KEY" > "$key_file")
+          unset APT_GPG_PRIVATE_KEY
+
+          basic_auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git_with_auth() {
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic_auth" \
+              git -C "$work_branch" "$@"
+          }
+
+          git init -q "$work_branch"
+          git -C "$work_branch" remote add origin "https://github.com/${GH_REPO}.git"
+          git -C "$work_branch" config user.name "github-actions[bot]"
+          git -C "$work_branch" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          ls_rc=0
+          git_with_auth ls-remote --exit-code --heads origin "refs/heads/$apt_branch" >/dev/null || ls_rc=$?
+          if ((ls_rc == 0)); then
+            git_with_auth fetch --depth=1 origin "refs/heads/$apt_branch"
+            git -C "$work_branch" checkout -q -B "$apt_branch" FETCH_HEAD
+          elif ((ls_rc == 2)); then
+            git -C "$work_branch" checkout -q --orphan "$apt_branch"
+          else
+            echo "::error::git ls-remote failed with exit code $ls_rc while inspecting $apt_branch."
+            exit "$ls_rc"
+          fi
+
+          # Omit --source-date-epoch so Release Date and Valid-Until use live signing/publication
+          # time, preventing APT rollback protection from ignoring a newly signed index when an
+          # older commit is tagged or re-published.
+          build_args=(
+            packaging/apt_repo.py build
+            --output "$work_branch/apt"
+            --suite noble
+            --component main
+            --architectures amd64,arm64
+            --gpg-private-key-file "$key_file"
+          )
+          if [[ -e "$work_branch/apt" ]]; then
+            # Authenticates the existing repository against the active production signing key
+            # and rejects tampered or unindexed pool files before merging historical packages.
+            build_args+=(--existing "$work_branch/apt")
+          fi
+          if [[ -n "${APT_VALID_DAYS:-}" ]]; then
+            build_args+=(--valid-days "$APT_VALID_DAYS")
+          fi
+          if [[ -n "${APT_GPG_KEY_ID:-}" ]]; then
+            build_args+=(--gpg-key "$APT_GPG_KEY_ID")
+          fi
+          if [[ -n "${APT_GPG_PASSPHRASE:-}" ]]; then
+            build_args+=(--gpg-passphrase-env APT_GPG_PASSPHRASE)
+          fi
+
+          python3 "${build_args[@]}" debs/*.deb
+          unset APT_GPG_PASSPHRASE
+
+          # Re-verify real apt-get update and exact version indexing on the merged repository before pushing.
+          docker run --rm -e VERSION="$VERSION" --volume "$work_branch/apt:/apt:ro" ubuntu:24.04 bash -euc '
+            export DEBIAN_FRONTEND=noninteractive
+            install -Dm644 /apt/flare-archive-keyring.gpg /etc/apt/keyrings/flare-archive-keyring.gpg
+            printf "deb [signed-by=/etc/apt/keyrings/flare-archive-keyring.gpg] file:///apt noble main\n" \
+              > /etc/apt/sources.list.d/flare.list
+            apt-get -o Acquire::AllowInsecureRepositories=false \
+              -o Acquire::AllowDowngradeToInsecureRepositories=false update
+            policy=$(apt-cache policy flare-inference)
+            printf "%s\n" "$policy"
+            printf "%s\n" "$policy" | grep -Fq " ${VERSION}-1 "'
+
+          touch "$work_branch/.nojekyll"
+          git -C "$work_branch" add -f apt .nojekyll
+          if ! git -C "$work_branch" diff --cached --quiet; then
+            git -C "$work_branch" commit -m "Publish APT repository for Flare $VERSION"
+            git_with_auth push origin "HEAD:refs/heads/$apt_branch"
+          fi

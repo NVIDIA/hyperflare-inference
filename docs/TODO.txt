@@ -240,9 +240,11 @@
     Windows desktop archive redistributes the Windows App SDK and Visual C++
     runtime files. Close when the project owner has approved the wording.
 
-[ ] Publish Debian packages with releases and update the APT repository from
-    them. release.yml builds no .deb, and no tracked tool builds or signs an
-    APT index. See packaging-and-release.md#debian-package.
+[ ] Provision `vars.FLARE_DEB_MAINTAINER`, `vars.FLARE_APT_BRANCH`,
+    `secrets.APT_GPG_PRIVATE_KEY`, and a hosting endpoint to enable signed APT
+    publication on release tags (hosted-runner `.deb`/`apt-repo` execution is
+    tracked in the `release.yml` `workflow_dispatch` item above). See
+    packaging-and-release.md#debian-package.
 
 [ ] Add a parser-start test in helios/tests/parser_start.rs for Muse Spark,
     whose Jinja prompt skips a marker spelled by request text, with the gated
