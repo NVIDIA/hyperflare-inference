@@ -2312,6 +2312,88 @@ fn vector_records(
     row[h.slot as usize].vector = Some(v);
     row
 }
+
+fn suffix_request(s: &mut RequestScheduler, budget: u32) -> RequestHandle {
+    let mut request = spec(23, budget);
+    request.prompt = (1..=16).chain(1..=7).collect();
+    let h = s.admit(request).unwrap();
+    assert!(s.request(h).unwrap().suffix_observation().is_none());
+    s.enable_suffix_probe(h, 64, 8).unwrap();
+    init(s, 1);
+    let prefill = s.plan().unwrap();
+    s.commit(&prefill, Fence(2)).unwrap();
+    s.complete(Fence(2), &records(h, 2, 23, 1, 8, 1), Default::default())
+        .unwrap();
+    retain_prompt(s, 3);
+    h
+}
+
+#[test]
+fn suffix_probe_rejects_invalid_bounds_without_invalidating_a_plan() {
+    let mut s = scheduler(1, 64, 4);
+    let h = s.admit(spec(3, 4)).unwrap();
+    let plan = s.plan().unwrap();
+    for (window, width) in [(3, 8), (usize::MAX, 8), (64, 1), (64, 17)] {
+        assert!(s.enable_suffix_probe(h, window, width).is_err());
+    }
+    assert!(s.request(h).unwrap().suffix_observation().is_none());
+    s.commit(&plan, Fence(1)).unwrap();
+    assert!(s.enable_suffix_probe(h, 64, 8).is_err());
+}
+
+#[test]
+fn suffix_probe_reserves_a_bonus_position_and_stops_at_eos_on_ordinary_decode() {
+    let mut s = scheduler(1, 64, 4);
+    let h = suffix_request(&mut s, 4);
+    assert_eq!(s.request(h).unwrap().suffix_observation().unwrap().draft, [9]);
+    let step = s.plan().unwrap();
+    assert_eq!(step.kind, GraphKind::Decode);
+    s.commit(&step, Fence(4)).unwrap();
+    let output = s
+        .complete(Fence(4), &records(h, 4, 24, 2, 9, 2), Default::default())
+        .unwrap();
+    assert_eq!(output.len(), 1);
+    assert!(output[0].finished);
+    let observation = s.request(h).unwrap().suffix_observation().unwrap();
+    assert!(observation.draft.is_empty());
+    assert_eq!((observation.matched, observation.divergences), (1, 0));
+}
+
+#[test]
+fn suffix_probe_scores_only_completed_ids_and_never_replaces_a_correction() {
+    let mut s = scheduler(1, 64, 4);
+    s.enable_speculation(&[1, 8]).unwrap();
+    s.fixed_speculative_width(Some(8)).unwrap();
+    let h = suffix_request(&mut s, 32);
+    assert!(s.enable_suffix_probe(h, 64, 8).is_err());
+    let before = s.request(h).unwrap().suffix_observation().unwrap();
+    assert_eq!(before.draft, [9, 10, 11, 12]);
+    assert_eq!((before.matched, before.divergences), (0, 0));
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Speculative);
+    s.commit(&plan, Fence(4)).unwrap();
+    let mut completion = vector_records(h, 4, 25, 3, &[9, 42], 8, 1);
+    completion[0].vector.as_mut().unwrap().accepted_drafts = 1;
+    let mut bad = completion.clone();
+    bad[0].generation += 1;
+    assert!(s.complete(Fence(4), &bad, Default::default()).is_err());
+    let pending = s.request(h).unwrap().suffix_observation().unwrap();
+    assert!(pending.draft.is_empty());
+    assert_eq!((pending.matched, pending.divergences), (0, 0));
+    let output = s.complete(Fence(4), &completion, Default::default()).unwrap();
+    assert_eq!(output.iter().map(|t| t.token).collect::<Vec<_>>(), [9, 42]);
+    let live = s.request(h).unwrap();
+    assert_eq!(&live.tokens()[23..], [8, 9, 42]);
+    let after = live.suffix_observation().unwrap();
+    assert_eq!((after.matched, after.divergences), (1, 1));
+    assert_eq!(live.acceptance().rounds(), 1);
+    s.cancel(h).unwrap();
+    let next = s.admit(spec(3, 1)).unwrap();
+    assert_eq!(next.slot, h.slot);
+    assert!(s.enable_suffix_probe(h, 64, 8).is_err());
+    assert!(s.request(next).unwrap().suffix_observation().is_none());
+}
+
 #[test]
 fn speculative_every_committed_prefix_updates_counts_and_tokens_once() {
     for count in 1..=8 {

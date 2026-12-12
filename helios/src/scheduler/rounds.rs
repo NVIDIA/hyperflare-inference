@@ -478,6 +478,26 @@ fn rank_prefixes(positions: &mut [(f64, usize, usize)]) {
 }
 
 impl RequestScheduler {
+    /// Enable read-only suffix comparisons after admission and before planning.
+    /// The hypothetical width includes the pending token, not just the draft.
+    pub fn enable_suffix_probe(
+        &mut self,
+        handle: RequestHandle,
+        history_tokens: usize,
+        width: usize,
+    ) -> Result<()> {
+        let request = self.request(handle)?;
+        if request.pending != 0 || request.generated_tokens != 0 || request.suffix_probe.is_some() {
+            return Err("enable suffix probing once, before sampling and with no queued work".into());
+        }
+        if !(2..=self.capabilities.completion_token_capacity).contains(&width) {
+            return Err("suffix probe width must exceed one and fit completion capacity".into());
+        }
+        let probe = suffix_spec::SuffixProbe::new(request.tokens(), history_tokens, width - 1)?;
+        self.request_mut(handle)?.suffix_probe = Some(Box::new(probe));
+        Ok(())
+    }
+
     pub(super) fn pending_ceiling(&self, request: &LiveRequest) -> usize {
         // Completion reconciles the scheduled cursor with the remaining submissions.
         let pending = (request.scheduled_consumed - request.consumed_tokens) as usize;

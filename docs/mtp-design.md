@@ -58,6 +58,35 @@ and visible counts are distinct. Device terminal flags suppress later queued
 rounds on that slot, and resource retirement waits for all referencing graphs
 and transfers.
 
+## Host suffix comparisons
+
+`RequestScheduler::enable_suffix_probe(handle, history_tokens, width)` enables
+read-only comparisons for one admitted request before planning. The probe is
+off by default. It indexes a window of 4 to 65,536 prompt and sampled token IDs
+in `LiveRequest` using two machine words per position plus fixed metadata.
+It looks up the last three tokens, checks up to 16 prior occurrences in their
+hash bucket by exact comparison, and prefers the deepest match up to 64 tokens.
+The draft length scales with match depth and an exponential moving average of
+matching prefix fractions (initially 0.5, weight 0.25 per resolved draft).
+The hypothetical width includes the pending token
+and cannot exceed completion capacity. The probe reserves one output position
+for a correction or bonus and does not select or resize a graph.
+
+`LiveRequest::suffix_observation()` exposes an unverified continuation and
+cumulative prefix matches and divergences. Only successful completions supply
+comparison tokens. A mismatch ends the comparison even if later IDs agree.
+Grammar-constrained samples extend history without scoring or proposing.
+These measurements concern sampled IDs before host stops or presentation,
+not stochastic acceptance or delivered tokens. The index retires with its
+request and is not checkpoint state.
+
+There is no serving switch for host drafts. `SPECULATIVE` generates its own
+proposals. `QUERY_LENGTH` and `SPECULATIVE_PREFIX_LIMIT` control lengths, not
+IDs. Core selection excludes `COPY_DRAFT`, and the input packer writes inactive
+sentinels for legacy copy bindings (see [serving metadata](../helios/model-contract.md#serving-metadata)).
+A suffix match cannot force a grammar token or supply the verifier's proposal
+distribution. Only captured graph output advances generation.
+
 ## Target state and checkpoint alignment
 
 Verification keeps candidate histories (recurrent checkpoints/corrections,

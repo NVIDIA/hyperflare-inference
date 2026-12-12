@@ -27,6 +27,7 @@ pub(crate) use cost::observed_duration_ns;
 pub use policy::{PolicyConfig, RequestAccounting};
 type PlanOrigin = refresh::PlanOrigin<cost::Key>;
 pub use sharing::{EvictedCheckpoint, NextAdmission};
+pub mod suffix_spec;
 pub mod speculation;
 mod rounds;
 #[cfg(test)]
@@ -283,6 +284,7 @@ pub struct LiveRequest {
     execution_limit: u64,
     history: PrefixHistory,
     tokens: Vec<u32>,
+    suffix_probe: Option<Box<suffix_spec::SuffixProbe>>,
     prefix: Option<CheckpointId>,
     prefix_tokens: u64,
     admission_reused_tokens: u64,
@@ -2708,6 +2710,7 @@ impl RequestScheduler {
             error_code: None,
             history,
             tokens: spec.prompt,
+            suffix_probe: None,
             prefix,
             prefix_tokens: consumed,
             admission_reused_tokens: consumed,
@@ -4094,6 +4097,10 @@ impl RequestScheduler {
                         token,
                         finished: finished && index + 1 == count,
                     });
+                }
+                if let Some(probe) = &mut request.suffix_probe && record.status != 3 {
+                    let remaining = if finished { 0 } else { request.max_new_tokens - request.generated_tokens };
+                    probe.observe(&request.tokens, count, remaining as usize, request.grammar_constrained);
                 }
             }
             request.phase = if finished {
