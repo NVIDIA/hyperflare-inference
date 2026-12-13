@@ -130,8 +130,8 @@ pub struct ServerConfig {
     pub event_capacity: usize,
     pub frontend_workers: usize,
     pub max_body_bytes: usize,
-    /// Serving key; Messages also accepts `x-api-key`. `/health` and `/metrics`
-    /// are unauthenticated.
+    /// Serving key; every authenticated route also accepts `x-api-key`.
+    /// `/health` and `/metrics` are unauthenticated.
     pub api_key: Option<String>,
     /// Names requests may use for the model in addition to its identifier.
     pub served_names: Vec<String>,
@@ -1747,17 +1747,14 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: 
     if let Some(key) = &state.api_key {
         let authorization = request.headers().get(axum::http::header::AUTHORIZATION);
         let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
-        let anthropic = (protocol == protocol::Protocol::Messages)
-            .then(|| request.headers().get("x-api-key"))
-            .flatten()
-            .map(|v| v.as_bytes());
+        let x_api_key = request.headers().get("x-api-key").map(|v| v.as_bytes());
         let valid = (authorization.is_none() || bearer.is_some())
             && bearer
-                .or(anthropic)
+                .or(x_api_key)
                 .is_some_and(|v| constant_time_eq(v, key.as_bytes()))
             && bearer
                 .into_iter()
-                .chain(anthropic)
+                .chain(x_api_key)
                 .all(|v| constant_time_eq(v, key.as_bytes()));
         if !valid {
             return http::error(

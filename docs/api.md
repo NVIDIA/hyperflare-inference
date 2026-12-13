@@ -115,8 +115,8 @@ Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
 `invalid_request_error`; background execution, `conversation`, and hosted tools
 are unsupported. Anthropic requires `anthropic-version: 2023-06-01`.
 When a serving key is configured (`--api-key-file` overrides `[server]
-api_key`), OpenAI routes require `Authorization: Bearer KEY`; Anthropic accepts
-Bearer and/or `x-api-key: KEY` (if both are present, both must match).
+api_key`), authenticated routes accept `Authorization: Bearer KEY` and/or `x-api-key: KEY`
+(if both are present, both must match).
 `/health`, `/metrics`, and `/v1/worker` are unauthenticated.
 
 Generation bodies accept `identity`, `gzip`, `deflate`, `br`, and `zstd`

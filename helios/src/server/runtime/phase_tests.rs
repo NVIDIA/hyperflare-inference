@@ -6470,8 +6470,12 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
             for (auth, expected) in [
                 ("", 401),
                 ("Authorization: Bearer wrong-key\r\n", 401),
-                ("x-api-key: serving-key\r\n", 401),
+                ("x-api-key: serving-key\r\n", 200),
                 ("Authorization: Bearer serving-key\r\n", 200),
+                ("Authorization: Basic serving-key\r\n", 401),
+                ("Authorization: Bearer wrong-key\r\nx-api-key: serving-key\r\n", 401),
+                ("Authorization: Bearer serving-key\r\nx-api-key: wrong-key\r\n", 401),
+                ("Authorization: Bearer serving-key\r\nx-api-key: serving-key\r\n", 200),
             ] {
                 let mut stream = std::net::TcpStream::connect(address).unwrap();
                 stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
