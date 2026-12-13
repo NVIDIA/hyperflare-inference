@@ -12474,6 +12474,83 @@ async fn send_http_generate(
     ))
 }
 
+#[tokio::test]
+async fn tokenize_matches_prepared_chat_prompt() {
+    use crate::model::contract::{ToolParser, ToolParserKind};
+    use axum::{
+        Extension,
+        body::{Body, to_bytes},
+        extract::State,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+
+    let mut fixture = Fixture::with_template(
+        br#"{%- for m in messages -%}
+            {%- if 'JSON schema:' in m.content -%}cccccc{%- else -%}a{%- endif -%}{%- mark -%}
+        {%- endfor -%}
+        {%- if tools -%}bbb{%- endif -%}
+        {%- if enable_thinking == false -%}dd{%- endif -%}"#,
+        &["<eos>", "<tool_call>", "</tool_call>", "</function>"],
+        &["{", "}", "\"", ":", "1"],
+    );
+    fixture.config.contract.frontend.tools = Some(ToolParser {
+        kind: ToolParserKind::QwenCoder,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
+    });
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, sender, None, &[]);
+    let (model, grammar) = state.text_runtime().unwrap();
+    let messages = json!([{"role":"user","content":"a"}]);
+    let tools = json!([{
+        "type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}
+    }]);
+    let response_format = json!({
+        "type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "object"}}
+    });
+    let cases = [
+        (json!({"messages":messages}), 1),
+        (json!({"messages":messages,"response_format":response_format}), 7),
+        (json!({"messages":messages,"tools":tools}), 4),
+        (json!({"messages":messages,"tools":tools,"tool_choice":"none"}), 1),
+        (json!({"messages":messages,"reasoning_effort":"none"}), 3),
+    ];
+    for (body, expected_count) in cases {
+        let response = super::super::tokenize::handle(
+            State(state.clone()),
+            Extension(Arc::from([model.config().model_id.clone()])),
+            Request::post("/tokenize")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}: {actual}");
+        let decoded =
+            super::super::protocol::decode(super::super::protocol::Protocol::Chat, body.clone(), false)
+                .unwrap();
+        let chat = super::super::request::prepare_inference_cached(
+            &state.frontend,
+            None,
+            grammar,
+            model.config(),
+            &decoded.request,
+            0,
+            true,
+            model.input_store(),
+        )
+        .unwrap_or_else(|error| panic!("chat preparation failed for {body}: {error}"));
+        assert_eq!(actual["tokens"], json!(chat.prompt.tokens), "{body}");
+        assert_eq!(actual["count"], json!(expected_count), "{body}");
+    }
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
 async fn wait_for_admitted(worker: &mut Worker<'_>, count: usize) {
     for _ in 0..1000 {
         let _ = worker.admit().unwrap();

@@ -9,6 +9,7 @@ in subsequent turns.
 | Route | Input | Output |
 | --- | --- | --- |
 | `POST /v1/chat/completions` | Chat messages | Assistant message or chat SSE chunks |
+| `POST /tokenize` | Raw text or chat messages | Token IDs, count, model context limit, optional vocabulary strings |
 | `POST /v1/completions` | Raw text or token IDs (optionally batched) | Text choices or completion SSE chunks |
 | `POST /v1/messages` | Anthropic messages and system blocks | Content blocks or named SSE events |
 | `POST /v1/messages/count_tokens` | Anthropic message request | Exact prepared input token count |
@@ -17,6 +18,19 @@ in subsequent turns.
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
 | `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
 | `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format; rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
+
+## Tokenization
+
+`POST /tokenize` accepts a string `prompt` or chat `messages`, an optional
+`model`, and `return_token_strs` (default false). The response contains
+`tokens`, `count`, `max_model_len`, and `token_strs` (null unless requested).
+Raw text defaults to `add_special_tokens: true`. Chat defaults to
+`add_special_tokens: false` and uses the loaded core's prompt encoder. Pass the
+same prompt options as Chat Completions, including `tools`, `tool_choice`,
+`reasoning_effort`, and `response_format`, to include their effect on the input.
+Chat uses the loaded template and image processor. Per-request replacement
+templates and multimodal processor overrides are unsupported. The route uses
+server authentication and bounded frontend work. It submits no generation.
 
 ## Model discovery
 

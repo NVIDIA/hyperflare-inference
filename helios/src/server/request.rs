@@ -1344,7 +1344,7 @@ mod tests {
     }
 }
 
-fn describe_images(
+pub(super) fn describe_images(
     sources: &[String],
     processor: Option<&ImageProcessor>,
     input_store: Option<&flare_selene::input::InputStore>,
