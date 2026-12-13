@@ -1163,9 +1163,9 @@ pub fn path_conflicts(candidate: &str, used: &BTreeSet<String>) -> bool {
 }
 
 /// Normalize one authenticated payload location to a deterministic companion
-/// candidate. Directory companions keep their path; packed tensors use their
-/// packed-to-path mapping when valid. Arbitrary packed tensor names normalize
-/// under `packed/` without failing installation.
+/// candidate. The path fits the location schema and never names the primary.
+/// Directory companions keep valid paths; packed tensors use their packed-to-path
+/// mapping or a sanitized leaf under `packed/`.
 pub fn normalized_payload_companion(file: &str, tensor: &str, identity: PayloadId) -> String {
     let leaf = |tensor: &str| {
         let mut leaf: String = tensor
@@ -1190,14 +1190,23 @@ pub fn normalized_payload_companion(file: &str, tensor: &str, identity: PayloadI
         leaf.truncate(96);
         leaf
     };
+    // Splitting a tensor name or adding a leaf can exceed the location schema's
+    // component limits even when the source name and filesystem path are valid.
+    let location = |path: String| {
+        if path != "model.safetensors" && super::schema::location_path(&path).is_ok() {
+            path
+        } else {
+            format!("companions/{}", identity.file_name())
+        }
+    };
     if file.is_empty() {
         if let Ok(path) = companion_path(tensor) {
-            return path;
+            return location(path);
         }
         return format!("packed/{}.safetensors", leaf(tensor));
     }
     if tensor == COMPANION_TENSOR && file.ends_with(".safetensors") {
-        return file.to_owned();
+        return location(file.to_owned());
     }
     if tensor == COMPANION_TENSOR {
         return format!("companions/{}", identity.file_name());
@@ -1212,11 +1221,7 @@ pub fn normalized_payload_companion(file: &str, tensor: &str, identity: PayloadI
     } else {
         format!("{parent}/{stem}/{}.safetensors", leaf(tensor))
     };
-    if path != "model.safetensors" && validate_relative_path(&path).is_ok() {
-        path
-    } else {
-        format!("companions/{}", identity.file_name())
-    }
+    location(path)
 }
 
 fn validate_format(format: &str) -> Result<()> {
@@ -2109,6 +2114,42 @@ mod tests {
             );
             assert!(!outside.join("layer-000.safetensors").exists());
         }
+    }
+
+    #[test]
+    fn packed_companion_leaf_fits_with_the_safetensors_suffix() {
+        let id = PayloadId::of(b"layer weights");
+        let stem = "a".repeat(128 - ".safetensors".len());
+        let normalize = |name: &str| normalized_payload_companion("", name, id);
+        assert_eq!(
+            normalize(&format!("weights.{stem}")),
+            format!("weights/{stem}.safetensors")
+        );
+        let long_leaf = normalize(&format!("weights.{stem}b"));
+        assert_eq!(long_leaf, format!("companions/{id}.safetensors"));
+        crate::core::schema::location_path(&long_leaf).unwrap();
+    }
+
+    #[test]
+    fn extracting_a_tensor_from_a_deep_companion_fits_the_location_schema() {
+        let id = PayloadId::of(b"projection weights");
+        let file = format!("{}layer.safetensors", "group/".repeat(15));
+        crate::core::schema::location_path(&file).unwrap();
+        let extracted = normalized_payload_companion(&file, "projection", id);
+        assert_eq!(extracted, format!("companions/{id}.safetensors"));
+        crate::core::schema::location_path(&extracted).unwrap();
+    }
+
+    #[test]
+    fn single_tensor_companions_keep_only_valid_non_primary_paths() {
+        let id = PayloadId::of(b"weights");
+        let normalize = |file: &str| normalized_payload_companion(file, COMPANION_TENSOR, id);
+        let valid = "weights/layer.safetensors";
+        assert_eq!(normalize(valid), valid);
+        let fallback = format!("companions/{id}.safetensors");
+        assert_eq!(normalize("model.safetensors"), fallback);
+        let deep = format!("{}layer.safetensors", "group/".repeat(16));
+        assert_eq!(normalize(&deep), fallback);
     }
 
     #[test]

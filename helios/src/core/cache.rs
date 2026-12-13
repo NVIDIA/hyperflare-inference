@@ -265,8 +265,8 @@ fn core_asset_payloads(verified: &protection::VerifiedCore) -> BTreeSet<Vec<u8>>
 /// Directory cores normally place one payload per companion. A size-sharded
 /// container may place several payload tensors in one file; those locations keep
 /// the container directory and name but gain a tensor-derived leaf. Packed
-/// locations use their packed tensor mapping. Collisions append the payload
-/// identity, so different payloads never target one entry path.
+/// locations use their packed tensor mapping. On collision, append the payload
+/// identity if it fits the manifest limits, otherwise use an identity-only leaf.
 fn companion_name(
     file: &str,
     tensor: &str,
@@ -276,7 +276,7 @@ fn companion_name(
     let primary = "model.safetensors";
     let candidate = crate::core::container::normalized_payload_companion(file, tensor, identity);
     if candidate != primary
-        && crate::core::container::validate_relative_path(&candidate).is_ok()
+        && schema::location_path(&candidate).is_ok()
         && !crate::core::container::path_conflicts(&candidate, used)
     {
         used.insert(candidate.clone());
@@ -293,16 +293,20 @@ fn companion_name(
         format!("{parent}/{stem}-{}.safetensors", identity.to_hex())
     };
     if fallback != primary
-        && crate::core::container::validate_relative_path(&fallback).is_ok()
+        && schema::location_path(&fallback).is_ok()
         && !crate::core::container::path_conflicts(&fallback, used)
     {
         used.insert(fallback.clone());
         return Ok(fallback);
     }
-    let fallback = format!("companions/{}", identity.file_name());
-    if !crate::core::container::path_conflicts(&fallback, used) {
-        used.insert(fallback.clone());
-        return Ok(fallback);
+    // A source companion can already occupy the identity-only path.
+    let name = identity.file_name();
+    for parent in ["companions", "packed"] {
+        let fallback = format!("{parent}/{name}");
+        if !crate::core::container::path_conflicts(&fallback, used) {
+            used.insert(fallback.clone());
+            return Ok(fallback);
+        }
     }
     Err(format!("cannot assign a unique companion path to payload {identity}").into())
 }
@@ -3966,6 +3970,16 @@ fn write_primary(
 ) -> Result<()> {
     use prost::Message;
     let metadata = &source.metadata;
+    let encoded = {
+        let set = wire::LocationSet {
+            version: metadata.locations.version,
+            locations,
+            available_deployments: source.deployments.clone(),
+            external_repositories: Vec::new(),
+        };
+        schema::validate_locations(&set)?;
+        set.encode_to_vec()
+    };
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -3994,13 +4008,6 @@ fn write_primary(
         }
         writer.add(&name, stored_nbytes, Source::Slice(tensor))?;
     }
-    let encoded = wire::LocationSet {
-        version: metadata.locations.version,
-        locations,
-        available_deployments: source.deployments.clone(),
-        external_repositories: Vec::new(),
-    }
-    .encode_to_vec();
     writer.add(
         reader::LOCATIONS,
         encoded.len() as u64,
@@ -8065,6 +8072,83 @@ mod tests {
             assert_eq!(&stored, bytes);
         }
     }
+
+    #[test]
+    fn colliding_truncated_tensor_names_reopen_after_install() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let directory = temporary.0.join("colliding-tensors");
+        let first = b"11111111";
+        let second = b"22222222";
+        let publisher = publish_fixture(
+            &directory,
+            &[("first", first), ("second", second)],
+            &[(PayloadId::of(first), 0), (PayloadId::of(second), 8)],
+        );
+        let stem = "a".repeat(96);
+        let tensors: [(&str, &[u8]); 2] =
+            [(&format!("{stem}0"), first), (&format!("{stem}1"), second)];
+        let locations = tensors
+            .iter()
+            .map(|&(name, bytes)| wire::PayloadLocation {
+                payload_id: PayloadId::of(bytes).as_bytes().to_vec(),
+                tensor: name.into(),
+                ..Default::default()
+            })
+            .collect();
+        rewrite_primary_tensors(&directory, locations, &tensors);
+
+        let open = || core_source(&directory, &publisher);
+        let entry = root.install_core(open(), "collision", "entry").unwrap();
+        root.verify_ready(&entry, &open()).unwrap();
+        let installed = reader::Metadata::open(entry.directory()).unwrap();
+        let shared = format!("packed/{stem}.safetensors");
+        let mut shared_count = 0;
+        for bytes in [first, second] {
+            let id = PayloadId::of(bytes);
+            let location = installed
+                .locations
+                .locations
+                .iter()
+                .find(|loc| loc.payload_id == id.as_bytes().as_slice())
+                .unwrap();
+            if location.file == shared {
+                shared_count += 1;
+            } else {
+                assert_eq!(location.file, format!("companions/{id}.safetensors"));
+            }
+        }
+        assert_eq!(shared_count, 1);
+    }
+
+    #[test]
+    fn collision_suffix_must_fit_the_whole_location_path() {
+        let id = PayloadId::of(b"weights");
+        let parent = format!("{}/", "a".repeat(100)).repeat(4);
+        for len in [447, 448, 512] {
+            let stem = "b".repeat(len - parent.len() - ".safetensors".len());
+            let file = format!("{parent}{stem}.safetensors");
+            let mut used = BTreeSet::from([file.clone()]);
+            let name = companion_name(&file, COMPANION_TENSOR, id, &mut used).unwrap();
+            if len == 447 {
+                assert_eq!(name, format!("{parent}{stem}-{id}.safetensors"));
+            } else {
+                assert_eq!(name, format!("companions/{id}.safetensors"));
+            }
+        }
+    }
+
+    #[test]
+    fn occupied_identity_companion_uses_a_distinct_path() {
+        let id = PayloadId::of(b"weights");
+        let file = format!("companions/{id}.safetensors");
+        let mut used = BTreeSet::from([file.clone()]);
+        assert_eq!(
+            companion_name(&file, COMPANION_TENSOR, id, &mut used).unwrap(),
+            format!("packed/{id}.safetensors")
+        );
+    }
+
     #[test]
     fn sharded_container_payloads_get_distinct_companions() {
         use crate::core::container::{self, Writer};
