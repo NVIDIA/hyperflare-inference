@@ -55,7 +55,7 @@ def wait_for_readiness(source, event, timings, frame, interval, barrier_input, b
 
 
 class ReadinessTimings:
-    def __init__(self, frame, intervals, *, enabled: bool = True):
+    def __init__(self, frame, intervals, *, enabled: bool = False):
         if (frame.shape != (1,) or frame.dtype != torch.int32 or frame.device.type != "cuda"
                 or type(intervals) is not int or not 0 < intervals <= 64):
             raise ValueError("readiness timings require a CUDA int32 frame index and 1 to 64 intervals")
@@ -69,7 +69,7 @@ class ReadinessTimings:
             self.timestamps = torch.empty((0, 0), dtype=torch.int64, device=frame.device)
 
     @classmethod
-    def allocate(cls, frame, intervals, *, enabled: bool = True):
+    def allocate(cls, frame, intervals, *, enabled: bool = False):
         return cls(frame, intervals, enabled=enabled)
 
     def buffers(self):

@@ -123,7 +123,7 @@ def prepare(root, shard_size=64 << 30, table_world=1):
         torch.mm(warmup, warmup)
         torch.cuda.synchronize()
         frame = torch.zeros(1, dtype=torch.int32, device=device)
-        inputs = EngramInputs.allocate(4, device, timings=ReadinessTimings.allocate(frame, 1))
+        inputs = EngramInputs.allocate(4, device, timings=ReadinessTimings.allocate(frame, 1, enabled=True))
         output = torch.empty((4, 6144), dtype=torch.bfloat16, device=device)
         count = torch.full((1,), 4, dtype=torch.int32, device=device)
         source = torch.zeros(1, dtype=torch.int32, device=device)

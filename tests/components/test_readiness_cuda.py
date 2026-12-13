@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
 @torch.no_grad()
 def test_captured_wait_separates_readiness_from_graph_work_and_preserves_frames():
     frame = torch.zeros(1, dtype=torch.int32, device="cuda:0")
-    timings = ReadinessTimings.allocate(frame, 1)
+    timings = ReadinessTimings.allocate(frame, 1, enabled=True)
     flag = MappedHostAllocation((1,), torch.int32, frame.device)
     flag.host_view.zero_()
     compute, delivery = torch.cuda.Stream(), torch.cuda.Stream()
@@ -74,3 +74,38 @@ def test_captured_wait_separates_readiness_from_graph_work_and_preserves_frames(
         torch.cuda.synchronize()
         graph.reset()
         flag.close()
+
+
+@torch.no_grad()
+def test_captured_wait_emits_zero_timestamp_kernels_by_default():
+    frame = torch.zeros(1, dtype=torch.int32, device="cuda:0")
+    timings = ReadinessTimings.allocate(frame, 1)
+    assert timings.enabled is False
+    assert timings.timestamps.numel() == 0
+    assert timings.buffers() == {}
+
+    compute = torch.cuda.Stream()
+    ready = torch.cuda.Event(external=True)
+    ready.record()
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph, stream=compute):
+        wait_for_readiness(frame, ready.cuda_event, timings.timestamps, frame, 0,
+                           frame, frame, 0)
+    torch.cuda.synchronize()
+    try:
+        cu_graph = driver.CUgraph(int(graph.raw_cuda_graph()))
+        status, _, count = driver.cuGraphGetNodes(cu_graph, 0)
+        assert int(status) == 0
+        status, nodes, actual = driver.cuGraphGetNodes(cu_graph, int(count))
+        assert int(status) == 0
+        node_types = []
+        for node in nodes[:int(actual)]:
+            status, node_type = driver.cuGraphNodeGetType(node)
+            assert int(status) == 0
+            node_types.append(node_type)
+        assert driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL not in node_types
+        assert driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_WAIT_EVENT in node_types
+    finally:
+        graph.reset()

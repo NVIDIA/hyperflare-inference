@@ -45,7 +45,7 @@ def test_compiled_disk_lookup_waits_at_consumer(tmp_path, tokens):
     for path, tensor in zip(paths, (weight, scales), strict=True):
         path.write_bytes(bytes(4093) + tensor.view(torch.uint8).numpy().tobytes())
     frame = torch.zeros(1, dtype=torch.int32, device=device)
-    inputs = EngramInputs.allocate(tokens, device, timings=ReadinessTimings.allocate(frame, 1))
+    inputs = EngramInputs.allocate(tokens, device, timings=ReadinessTimings.allocate(frame, 1, enabled=True))
     output = torch.empty((tokens, 6144), dtype=torch.bfloat16, device=device)
     count = torch.tensor([tokens], dtype=torch.int32, device=device)
     ready = MappedHostAllocation((1,), torch.int32, device)

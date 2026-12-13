@@ -81,7 +81,7 @@ def _rank(rank, world, rendezvous):
                         workload_schema="readiness-intervals", numerical_policy="default",
                         coordinator=coordinator, compile_workers=4) as session:
                     frame = torch.zeros(1, dtype=torch.int32, device=device)
-                    timings = ReadinessTimings.allocate(frame, 1)
+                    timings = ReadinessTimings.allocate(frame, 1, enabled=True)
                     origin = torch.zeros((2, 1), dtype=torch.int64, device=device)
                     b_in, b_out = PreparedReadinessWait.barrier_operands(device)
                     barrier = _DirectAllReduceBarrier(b_in, b_out, runtime=runtime, session=session,
