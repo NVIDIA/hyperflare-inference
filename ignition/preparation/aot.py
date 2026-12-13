@@ -41,6 +41,7 @@ from .compilation import (DEFAULT_CACHE_ROOT, _INVOCATIONS, _OPTIONS, _Invocatio
                           _byte_storage, _compile_options, _storage_region, _lower_storage, _compiler_recursion)
 from .device_binding import (_filter_static_autotuners, _needs_relocate_or_freeze,
                              bind_device, relocate_inductor, restore_device, restore_prepared_device)
+from .forward_metadata import _apply_view_flags, _stage_spec_args, _stage_tensor
 from .host_memory import release_unused
 
 _GUARD_LOCK = RLock()
@@ -225,7 +226,10 @@ class _GuardPickler(GuardsStatePickler):
     """Exclude unguarded kernel resources from prepared Python objects."""
 
     @classmethod
-    def _unpickle_tensor(cls, meta_tensor, device, pytype, dispatch_keys_raw, grad, deferred=False):
+    def _unpickle_tensor(cls, meta_tensor, device, pytype, dispatch_keys_raw, grad, deferred=False,
+                         is_conj=False, is_neg=False):
+        # PyTorch's meta tensor reducer saves layout but not lazy view flags.
+        _apply_view_flags(meta_tensor, is_conj, is_neg)
         if deferred and _DEFERRED_BINDINGS.get():
             pytype = torch._subclasses.FakeTensor
         mode = _GUARD_TENSOR_MODE.get()
@@ -254,6 +258,7 @@ class _GuardPickler(GuardsStatePickler):
             with torch._C._DisableTorchDispatch():
                 meta = torch.empty_strided(obj.shape, obj.stride(), dtype=obj.dtype,
                                           device="meta", requires_grad=obj.requires_grad)
+                _apply_view_flags(meta, obj.is_conj(), obj.is_neg())
             from .forward_metadata import _TENSOR_KINDS, _set_state, _tensor_user_attributes
             if isinstance(obj, torch._subclasses.FakeTensor):
                 kinds = _TENSOR_KINDS.get()
@@ -264,7 +269,7 @@ class _GuardPickler(GuardsStatePickler):
                 deferred = False
                 pytype = type(obj)
             args = (meta, obj.device, pytype,
-                    torch._C._dispatch_keys(obj).raw_repr(), obj.grad, deferred)
+                    torch._C._dispatch_keys(obj).raw_repr(), obj.grad, deferred, meta.is_conj(), meta.is_neg())
             user_attrs = _tensor_user_attributes(obj)
             if user_attrs:
                 state = {key: value if id(value) in self.guard_tree_values
@@ -362,7 +367,8 @@ def _signature(inputs):
                 storage = value.untyped_storage()
                 alias = aliases.setdefault(storage._cdata, len(aliases))
             result.append((tuple(map(int, value.shape)), tuple(map(int, value.stride())),
-                           int(value.storage_offset()), value.dtype, value.device, alias))
+                           int(value.storage_offset()), value.dtype, value.device,
+                           value.is_conj(), value.is_neg(), alias))
         elif isinstance(value, (int, torch.SymInt)):
             result.append(int)
         else:
@@ -562,7 +568,8 @@ class StorageBackend(SerializableCallable):
         self._bound = None
 
     def __call__(self, *args):
-        identity = tuple((id(value), value.untyped_storage()._cdata, value.storage_offset())
+        identity = tuple((id(value), value.untyped_storage()._cdata, value.storage_offset(),
+                          value.is_conj(), value.is_neg())
                          if isinstance(value, torch.Tensor) else value for value in args)
         if self._bound is None or identity != self._bound[0]:
             signature = _signature(args)
@@ -656,7 +663,7 @@ class StorageBackend(SerializableCallable):
         if len(devices) != 1:
             raise ValueError("compiled forwards require exactly one CUDA device")
         original_device = devices.pop()
-        fn.signature = tuple((*item[:4], restore_device(item[4].type, item[4].index), item[5])
+        fn.signature = tuple((*item[:4], restore_device(item[4].type, item[4].index), *item[5:])
                              if isinstance(item, tuple) else item for item in fn.signature)
         fn.signature = _share_storage_descriptors(fn.inputs, fn.signature, calls)
         if _CHECK_ONLY.get() and fn._cuda_allocation_sizes is not None:
@@ -698,7 +705,7 @@ def _tensor_storage_span(tensor):
     return offset_bytes, (max_index + 1) * element_size
 
 
-def rebase_view(tensor):
+def rebase_view(tensor, *, _memo=None):
     """Return a zero-offset view over ``tensor``'s exact storage span without copying data."""
     if not isinstance(tensor, torch.Tensor):
         return tensor
@@ -706,33 +713,34 @@ def rebase_view(tensor):
     storage = tensor.untyped_storage()
     if offset_bytes == 0 and int(storage.nbytes()) == span_bytes:
         return tensor
-    if isinstance(tensor, torch._subclasses.FakeTensor):
+    fake = isinstance(tensor, torch._subclasses.FakeTensor)
+    sub = None
+    if _memo is not None:
+        key = (storage._cdata, offset_bytes, span_bytes)
+        sub = _memo.get(key)
+    if sub is None:
+        sub = (torch.UntypedStorage(span_bytes, device="meta") if fake
+               else storage[offset_bytes : offset_bytes + span_bytes])
+        if _memo is not None:
+            _memo[key] = sub
+    if fake:
         with torch._C._DisableTorchDispatch():
-            sub = torch.UntypedStorage(span_bytes, device="meta")
             meta = torch.empty(0, dtype=tensor.dtype, device="meta").set_(sub, 0, tensor.shape, tensor.stride())
             meta.requires_grad_(tensor.requires_grad)
+            _apply_view_flags(meta, tensor.is_conj(), tensor.is_neg())
         out = torch._subclasses.FakeTensor(tensor.fake_mode, meta, tensor.device)
         if getattr(tensor, "_is_param", False):
             out._is_param = True
         return out
-    sub = storage[offset_bytes : offset_bytes + span_bytes]
-    return tensor.new_empty(0, dtype=tensor.dtype).set_(sub, 0, tensor.shape, tensor.stride())
+    out = tensor.new_empty(0, dtype=tensor.dtype).set_(sub, 0, tensor.shape, tensor.stride())
+    _apply_view_flags(out, tensor.is_conj(), tensor.is_neg())
+    return out
 
 
 def _rebase_carry(value, _memo=None):
     """Rebase inter-stage carry tensors to storage_offset=0 while preserving exact aliases."""
     if isinstance(value, torch.Tensor):
-        offset_bytes, span_bytes = _tensor_storage_span(value)
-        storage = value.untyped_storage()
-        if offset_bytes == 0 and int(storage.nbytes()) == span_bytes:
-            return value
-        if _memo is not None and not isinstance(value, torch._subclasses.FakeTensor):
-            key = (storage._cdata, offset_bytes, span_bytes)
-            sub = _memo.get(key)
-            if sub is None:
-                sub = _memo[key] = storage[offset_bytes : offset_bytes + span_bytes]
-            return value.new_empty(0, dtype=value.dtype).set_(sub, 0, value.shape, value.stride())
-        return rebase_view(value)
+        return rebase_view(value, _memo=_memo)
     if isinstance(value, tuple):
         memo = {} if _memo is None else _memo
         return tuple(_rebase_carry(item, memo) for item in value)
@@ -748,6 +756,8 @@ class StageTensorSpec:
     device: torch.device
     stride: tuple[int, ...] | None = None
     requires_grad: bool = False
+    is_conj: bool = False
+    is_neg: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "shape", tuple(int(dim) for dim in self.shape))
@@ -756,13 +766,7 @@ class StageTensorSpec:
             object.__setattr__(self, "stride", tuple(int(step) for step in self.stride))
 
     def to_fake(self, mode):
-        with torch._C._DisableTorchDispatch():
-            if self.stride is None:
-                meta = torch.empty(self.shape, dtype=self.dtype, device="meta")
-            else:
-                meta = torch.empty_strided(self.shape, self.stride, dtype=self.dtype, device="meta")
-            meta.requires_grad_(self.requires_grad)
-        return torch._subclasses.FakeTensor(mode, meta, self.device)
+        return _stage_tensor(mode, *_stage_spec_args(self))
 
 
 @dataclass(frozen=True)
@@ -2809,7 +2813,7 @@ class ForwardCache:
                  before_run=None):
         def report(operation):
             if progress is not None:
-                progress.update(f"{name} · {operation}")
+                progress.update(f"{name} \xb7 {operation}")
         bound, path = self._restore(forward, name=name, signature=signature, deferred=deferred,
                                     report=report, before_run=before_run)
         if bound is not None:
@@ -2823,7 +2827,7 @@ class ForwardCache:
               before_run=None):
         def report(operation):
             if progress is not None:
-                progress.update(f"{name} · {operation}")
+                progress.update(f"{name} \xb7 {operation}")
 
         from .inductor_tuning import InductorSelections
 
