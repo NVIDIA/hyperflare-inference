@@ -779,10 +779,11 @@ compatible GPU.
 Shared with `flare models inspect`. Existing, absolute, `./`, or `../` paths
 take precedence over `MODEL[@VERSION]` even with `@`. Verifies signed index and
 companion layout offline without weights, executables, CUDA, or consent prompts.
-Multi-deployment cores need `--deployment ID` or unique `--tensor-parallel N`
-(`flare run`, `flare orbit run`, and `flare orbit push` also accept
-`--deployment ID` on payload cores, omitting it to select automatically from
-hardware memory and serving flags); `--rank N` inspects one rank. Additive
+Multi-deployment cores need `--deployment ID` or a unique `--tensor-parallel N`.
+If both are supplied, `flare inspect` rejects a size that conflicts with the named
+deployment. `flare run`, `flare orbit run`, and `flare orbit push` also accept
+`--deployment ID` on payload cores and otherwise select automatically from
+hardware memory and serving flags. `--rank N` inspects one rank. Additive
 flags: `--memory-map`, `--graphs`, `--frontend`, `--all`, `--json`, `--plain`,
 `--unverified` (primary metadata only; conflicts with `--publisher-keys` /
 `--trust-store`). Declaring `DEVICE_POOL`, `async_transfers`, `external_extents`,

@@ -551,21 +551,16 @@ pub fn review(root: &Path, options: &ReviewOptions) -> Result<Review> {
         if !is_payload {
             return Err("--deployment applies only to payload-format cores".into());
         }
-        let verified =
-            VerifiedCore::open_deployment_id(root, &resolved.profiles, deployment_id, rank_u32)?;
-        if let Some(expected_tp) = options.tensor_parallel {
-            let actual_tp = verified
-                .identity()
-                .map_err(|e| e.to_string())?
-                .tensor_parallel;
-            if actual_tp > 0 && actual_tp != expected_tp {
-                return Err(format!(
-                    "deployment {deployment_id:?} has tensor-parallel size {actual_tp}, but --tensor-parallel requested {expected_tp}"
-                )
-                .into());
-            }
-        }
-        (verified, None)
+        (
+            VerifiedCore::open_deployment_id_with_tensor_parallel(
+                root,
+                &resolved.profiles,
+                deployment_id,
+                options.tensor_parallel,
+                rank_u32,
+            )?,
+            None,
+        )
     } else if let Some(selection) = &options.capability_selection {
         VerifiedCore::open_for_capabilities(
             root,

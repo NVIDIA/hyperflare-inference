@@ -994,6 +994,17 @@ impl VerifiedCore {
         deployment_id: &str,
         rank: Option<u32>,
     ) -> Result<Self> {
+        Self::open_deployment_id_with_tensor_parallel(path, publishers, deployment_id, None, rank)
+    }
+
+    /// Check the named deployment's authenticated size before opening ranks or companions.
+    pub fn open_deployment_id_with_tensor_parallel(
+        path: &Path,
+        publishers: &[Publisher],
+        deployment_id: &str,
+        expected_tensor_parallel: Option<u32>,
+        rank: Option<u32>,
+    ) -> Result<Self> {
         let profiles = payload_publisher_profiles(publishers)?;
         let metadata = payload_reader::Metadata::open(path)?;
         let verified = payload_auth::verify_metadata(
@@ -1006,6 +1017,15 @@ impl VerifiedCore {
         for index in 0..verified.deployment_count() {
             let body = verified.deployment_body(index)?;
             if body.deployment_id == deployment_id {
+                if let Some(expected) = expected_tensor_parallel {
+                    let actual = crate::core::schema::effective_tensor_parallel(&body)
+                        .ok_or_else(|| invalid("deployment has no ranks"))?;
+                    if actual != expected {
+                        return Err(invalid(format!(
+                            "deployment {deployment_id:?} has tensor-parallel size {actual}, not {expected}"
+                        )));
+                    }
+                }
                 found = Some(index);
                 break;
             }

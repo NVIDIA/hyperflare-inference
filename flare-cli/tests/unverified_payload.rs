@@ -55,6 +55,14 @@ fn publish_configured(
     root: &Path,
     deployments: &[(u32, u64, u64, Option<u64>, Option<u64>)],
 ) -> Publisher {
+    publish_deployments(root, deployments, None)
+}
+
+fn publish_deployments(
+    root: &Path,
+    deployments: &[(u32, u64, u64, Option<u64>, Option<u64>)],
+    implicit_tp: Option<u32>,
+) -> Publisher {
     let weights = b"payload weights".repeat(8);
     let tokenizer = b"tokenizer-json".repeat(4);
     let graph = root.join("graph.bin");
@@ -225,7 +233,11 @@ fn publish_configured(
             body: wire::DeploymentBody {
                 deployment_id: format!("sm120-tp{tensor_parallel}"),
                 architecture: vec![12, 0],
-                tensor_parallel,
+                tensor_parallel: if implicit_tp == Some(tensor_parallel) {
+                    0
+                } else {
+                    tensor_parallel
+                },
                 contract: Some(contract_for(
                     max_sequence_tokens,
                     prefill_chunk_size,
@@ -750,6 +762,77 @@ fn inspect_selects_a_tensor_parallel_deployment_for_payload_cores() {
     assert!(!missing.status.success());
     let error = String::from_utf8_lossy(&missing.stderr);
     assert!(error.contains("available: [2, 4]"), "{error}");
+}
+
+#[test]
+fn inspect_checks_tensor_parallel_against_the_named_deployment() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("core");
+    fs::create_dir(&directory).unwrap();
+    let profile = temp.path().join("publisher.json");
+    let publisher = publish_deployments(
+        &directory,
+        &[(2, 32, 4, Some(7), Some(7)), (4, 32, 4, Some(7), Some(7))],
+        Some(4),
+    );
+    write_profile(&profile, &publisher);
+    let config = temp.path().join("config.toml");
+    fs::write(&config, "").unwrap();
+    let inspect = |deployment: &str, tp: &str, rank: &str| {
+        flare(&[
+            "inspect",
+            directory.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--core-cache",
+            temp.path().join("cache").to_str().unwrap(),
+            "--publisher-keys",
+            profile.to_str().unwrap(),
+            "--trust-store",
+            temp.path().join("trust.toml").to_str().unwrap(),
+            "--deployment",
+            deployment,
+            "--tensor-parallel",
+            tp,
+            "--rank",
+            rank,
+            "--json",
+        ])
+    };
+
+    let matching = inspect("sm120-tp2", "2", "1");
+    assert!(matching.status.success(), "{matching:?}");
+    let value: serde_json::Value = serde_json::from_slice(&matching.stdout).unwrap();
+    assert_eq!(value["core"]["tensor_parallel"], 2);
+    assert_eq!(value["ranks"][0]["rank"], 1);
+
+    for rank in ["1", "3"] {
+        let conflict = inspect("sm120-tp2", "4", rank);
+        assert!(!conflict.status.success(), "accepted TP 4 for sm120-tp2");
+        assert!(conflict.stdout.is_empty());
+        let error = String::from_utf8_lossy(&conflict.stderr);
+        assert!(
+            error.contains("sm120-tp2")
+                && error.contains("tensor-parallel")
+                && error.contains("size 2, not 4"),
+            "rank {rank}: {error}"
+        );
+    }
+
+    // A zero size in the signed body means all four ranks, not just the inspected rank.
+    let implicit = inspect("sm120-tp4", "4", "3");
+    assert!(implicit.status.success(), "{implicit:?}");
+    let value: serde_json::Value = serde_json::from_slice(&implicit.stdout).unwrap();
+    assert_eq!(value["ranks"][0]["rank"], 3);
+
+    let conflict = inspect("sm120-tp4", "2", "1");
+    assert!(!conflict.status.success());
+    assert!(conflict.stdout.is_empty());
+    let error = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        error.contains("sm120-tp4") && error.contains("tensor-parallel size 4, not 2"),
+        "{error}"
+    );
 }
 
 #[test]
