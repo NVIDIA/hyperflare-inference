@@ -8,7 +8,7 @@ admission, commit, completion, and request resources; its submodules in
 
 | Module | Responsibility |
 |---|---|
-| `policy.rs`, `utility.rs`, `service.rs` | Candidate selection, padding dominance, `ServicePrice`/`LaneValue`/`ValueRate`, exact cohort solvers, rate normalizers, and delivery references |
+| `policy.rs`, `priority.rs`, `utility.rs`, `service.rs` | Candidate selection, request priority/aging gating, padding dominance, `ServicePrice`/`LaneValue`/`ValueRate`, exact cohort solvers, rate normalizers, and delivery references |
 | `cost.rs`, `refresh.rs`, `learning.rs` | Retained duration estimates, prefill NNLS/interpolation, timing-refresh and acceptance-learning ledgers, and acceptance probes |
 | `rounds.rs`, `speculation.rs` | Packed speculative pricing, hierarchical drafter calibration, allocation surplus, and per-request acceptance estimates |
 | `checkpoints.rs`, `cache_memory.rs`, `sharing.rs` | Exact-prefix cut selection and work accounting, snapshot-alias/KV-page quoting, and shared-pool eviction notices, export chains, and headroom checks |
@@ -532,6 +532,52 @@ queueing until feedback without disqualifying the graph). A queued speculative
 lane advances at most `min(lane ceiling, P)` tokens; page reservations cover
 full ceiling and draft storage through the last submitted fence.
 
+## Prompt priority and aging
+
+`priority.rs` orders requests before capacity reservation and again when selecting
+prompt work, including initialization, restore and checkpoint prerequisites.
+The [service tier](api.md#transport-and-admission) orders priority, standard,
+then flex requests. Ties use queue order before admission and
+admission sequence afterward, not the slot index. Packed prompts and mixed
+prefill steps select only the active leader (and equal-priority peers for packed
+prefill), including during cold-seed discovery, packed prefill resize and
+TTFT-forced rounds: an overdue prompt outside the active turn waits for its turn
+instead of forcing the round. Decode,
+speculative verification, resume, and terminal cleanup always retain their
+utility prices without priority overrides. Standard-only traffic retains ordinary
+admission, batching and selection.
+
+Only flex requests are bulk work. When active
+text requests are all bulk and concurrency exceeds one, bulk admission leaves
+one request slot free for late interactive arrivals (including on bulk aging
+turns). Bulk admission waits behind runnable interactive prompts except on an
+aging turn. No KV pages are preallocated for future arrivals.
+
+`flare run <CORE>` uses the scheduler policy defaults without optional flags.
+All text presets inherit `PolicyConfig::default().priority.max_interactive_burst`
+(`8`). Helios server JSON accepts `scheduler_max_interactive_burst` as a
+positive 32-bit unsigned integer. Diffusion-only cores reject the override.
+
+For a burst of `N`, admission and prompt scheduling each give the oldest
+eligible waiter precedence every `N + 1` ticks if it has waited at least `N`
+ticks. The two clocks count successful text admissions and committed prompt
+steps independently. Decode, resume, and terminal cleanup do not advance the
+prompt clock.
+
+Admission age starts at initial queue entry and is preserved across parking and
+readmission. Only activation advances this clock. Failed setup, rejected store
+fetches and capacity probes spend no turns. A due reservation short of pages,
+image slots or window snapshots stops smaller requests from
+backfilling released capacity while export headroom checks still account for
+that due waiter. Prompt age starts at admission and resets on each dispatch.
+New arrivals cannot overtake an older eligible waiter on an aging turn, and
+optimistic acceptance probes do not preempt an aged prompt that won ordinary
+utility selection. After reaching the age threshold, a waiter with `k` older
+eligible prompt peers receives prompt-work precedence within at most `k + 1`
+aging turns if capacity becomes available and its graph competes on utility.
+External transfers, unavailable resources, already submitted work, decode utility
+competition, and other modalities preclude a wall-clock latency bound.
+
 ## Page growth, preemption, and readmission
 
 Context limit bounds one request; aggregate page capacity bounds all active and
@@ -648,6 +694,7 @@ Correctness relies on read-side KV masking:
 | `output_token_value` | 64 | Prompt-value units per output token |
 | `token_fairness` | 16 | Token-rate log-utility coefficient, value/ms |
 | `delivery_fairness` | 4 | Delivery-share log-utility coefficient, value/ms |
+| `priority.max_interactive_burst` | 8 | Minimum wait for an aging turn, in successful admissions or committed prompt steps (`scheduler_max_interactive_burst` in Helios server JSON) |
 | `decode_age_price` | 0.1 | Linear output-age cost coefficient, value/ms² |
 | `terminal_value` | 256 | Value per terminal retirement, in prompt-token units |
 | `terminal_age_price` | 1 | Linear terminal-wait cost coefficient, value/ms² |

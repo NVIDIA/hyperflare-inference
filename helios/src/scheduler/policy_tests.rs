@@ -513,6 +513,665 @@ fn ready(s: &mut RequestScheduler, handles: &[RequestHandle]) {
 }
 
 #[test]
+fn priority_standard_tier_preserves_batched_plans_and_native_value_order() {
+    for speculative in [false, true] {
+        let mut original = engine(4, speculative);
+        let mut explicit = engine(4, speculative);
+        explicit.configure_policy(PolicyConfig {
+            priority: PriorityConfig { max_interactive_burst: 1 },
+            ..Default::default()
+        }).unwrap();
+        for (id, tokens) in [(1, 2048), (2, 7), (3, 128), (4, 1)] {
+            add(&mut original, id, tokens, 64);
+            let handle = add(&mut explicit, id, tokens, 64);
+            explicit.set_service_tier(handle, ServiceTier::Standard).unwrap();
+        }
+        for index in 0..16 {
+            let a = step(&mut original, 1);
+            let b = step(&mut explicit, 1);
+            if index == 0 {
+                assert_eq!(a.lanes.len(), 4);
+            }
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.batch_capacity, b.batch_capacity);
+            assert_eq!(a.token_capacity, b.token_capacity);
+            assert!(a.lanes.iter().map(|l| (l.request, l.tokens)).eq(b.lanes.iter().map(|l| (l.request, l.tokens))));
+            assert_eq!(a.selection_value_rate(), b.selection_value_rate());
+        }
+    }
+}
+
+#[test]
+fn priority_ties_use_admission_order_not_recycled_slot_numbers() {
+    let mut s = engine(4, false);
+    let released = add(&mut s, 1, 64, 1);
+    let earlier = add(&mut s, 2, 5, 1);
+    s.cancel(released).unwrap();
+    let later = add(&mut s, 3, 512, 1);
+    assert_eq!(later.slot, released.slot);
+    for handle in [earlier, later] {
+        s.set_service_tier(handle, ServiceTier::Priority).unwrap();
+    }
+    let ordinary = add(&mut s, 4, 512, 1);
+    assert!(s.set_service_tier(released, ServiceTier::Flex).is_err());
+    // Equal-priority peers batch together in Init (excluding ordinary).
+    let init_plan = step(&mut s, 0);
+    assert_eq!(init_plan.kind, GraphKind::Init);
+    assert!(init_plan.lanes.iter().any(|l| l.request == earlier));
+    assert!(init_plan.lanes.iter().any(|l| l.request == later));
+    assert!(init_plan.lanes.iter().all(|l| l.request != ordinary));
+    assert!(s.set_service_tier(earlier, ServiceTier::Flex).is_err());
+    // In solo Prefill, admission_order breaks the tie (earlier beats recycled slot 0 later).
+    for _ in 0..12 {
+        assert_eq!(s.plan().unwrap().lanes[0].request, earlier);
+    }
+    assert_eq!(step(&mut s, 0).lanes[0].request, earlier);
+    assert_eq!(s.request(ordinary).unwrap().consumed_tokens, 0);
+}
+
+#[test]
+fn priority_aging_counts_commits_not_plans_or_fence_numbers() {
+    let mut s = engine(2, false);
+    s.configure_policy(PolicyConfig {
+        priority: PriorityConfig { max_interactive_burst: 2 },
+        ..Default::default()
+    }).unwrap();
+    let bulk = add(&mut s, 1, 4096, 1);
+    s.set_service_tier(bulk, ServiceTier::Flex).unwrap();
+    let chat = add(&mut s, 2, 4096, 1);
+    s.set_service_tier(chat, ServiceTier::Priority).unwrap();
+    for (index, expected) in [chat, chat, bulk, chat, chat, bulk].into_iter().enumerate() {
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.lanes[0].request, expected);
+        let fence = Fence(10 * (index as u64 + 1));
+        s.commit(&plan, fence).unwrap();
+        complete(&mut s, &plan, fence, 0, true);
+    }
+    assert!(s.request(bulk).unwrap().consumed_tokens > 0);
+}
+
+fn packed_priority_engine(
+    packed_shapes: &[(GraphKind, usize, usize, usize)],
+    measure_prefill: bool,
+) -> RequestScheduler {
+    let mut s = engine(4, false);
+    let caps = [64usize, 128, 256, 512];
+    s.prefill_graphs(&caps).unwrap();
+    s.terminal_prefill_graphs(&caps).unwrap();
+    s.packed_prefill_graphs(packed_shapes).unwrap();
+    let mut graphs = super::tests::duration_graphs(4);
+    for g in &mut graphs {
+        g.estimated_duration_ns = if !measure_prefill && g.kind.is_prefill() {
+            0
+        } else {
+            s.costs
+                .duration(g.kind, g.batch_capacity, g.token_capacity)
+                .unwrap_or(100)
+        };
+    }
+    for &cap in &caps {
+        graphs.push(crate::execution::GraphDescriptor {
+            name: format!("terminal-prefill-{cap}"),
+            kind: GraphKind::TerminalPrefill,
+            sampling_mode: SamplingMode::General,
+            handle: graphs.len() + 1,
+            batch_capacity: 1,
+            token_capacity: cap,
+            prefill_capacity: 0,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            grammar_delivery: false,
+            estimated_duration_ns: if measure_prefill { 100 } else { 0 },
+            input_bindings: vec![],
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+    }
+    for &(kind, batch, width, packed) in packed_shapes {
+        graphs.push(crate::execution::GraphDescriptor {
+            name: format!("packed-{kind:?}-{batch}-{width}-{packed}"),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: graphs.len() + 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            prefill_capacity: 0,
+            packed_token_capacity: packed,
+            draft_tokens: 0,
+            confidence_width: 0,
+            grammar_delivery: false,
+            estimated_duration_ns: if measure_prefill { 100 } else { 0 },
+            input_bindings: vec![],
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    if measure_prefill {
+        for &(kind, batch, width, packed) in packed_shapes {
+            let step = ScheduledStep {
+                draft_tokens: 0,
+                kind,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: true,
+            };
+            s.costs.set_measured(&step, 100);
+        }
+    } else {
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 100);
+        set_cost(&mut s, GraphKind::Init, 1, 1, 100);
+    }
+    s
+}
+
+#[test]
+fn priority_mixed_and_packed_prefill_keep_leader_and_peers_ahead_of_bulk() {
+    // Mixed: a higher-value bulk prompt must not suppress a Mixed step for the interactive leader.
+    let mut mixed = mixed_engine(4, false, &[(2, 1, 64, 100), (2, 1, 128, 150)]);
+    let dec = add(&mut mixed, 1, 64, 64);
+    ready(&mut mixed, &[dec]);
+    let bulk = add(&mut mixed, 2, 128, 4);
+    mixed.set_service_tier(bulk, ServiceTier::Flex).unwrap();
+    let chat = add(&mut mixed, 3, 256, 4);
+    mixed.set_service_tier(chat, ServiceTier::Standard).unwrap();
+    // Move both bulk and chat through Init into Prefill so both compete for Mixed prefill_slot.
+    initialize(&mut mixed, bulk);
+    initialize(&mut mixed, chat);
+    let (values, age_price, _) = mixed.lane_values(mixed.window_remaining().unwrap());
+    let mut cands = Vec::new();
+    mixed.candidates(&mut cands, &values, age_price);
+    let mixed_prefill: Vec<_> = cands
+        .iter()
+        .filter(|c| c.kind == GraphKind::Mixed && c.prefill_slot.is_some())
+        .collect();
+    assert!(!mixed_prefill.is_empty(), "Mixed prefill candidate for interactive leader must be emitted");
+    assert!(
+        mixed_prefill.iter().all(|c| c.prefill_slot == Some(chat.slot as usize)),
+        "Mixed prefill candidates must select the interactive leader, never bulk"
+    );
+
+    // Packed prefill: two equal-priority interactive peers pack together even when a bulk prompt
+    // has higher token density/value, and the cohort always includes the leader.
+    let mut s = packed_priority_engine(
+        &[
+            (GraphKind::Prefill, 2, 128, 256),
+            (GraphKind::TerminalPrefill, 2, 128, 256),
+        ],
+        true,
+    );
+    let bulk_hi = add(&mut s, 10, 128, 4);
+    s.set_service_tier(bulk_hi, ServiceTier::Flex).unwrap();
+    let peer_a = add(&mut s, 11, 64, 4);
+    let peer_b = add(&mut s, 12, 64, 4);
+    s.set_service_tier(peer_a, ServiceTier::Standard).unwrap();
+    s.set_service_tier(peer_b, ServiceTier::Standard).unwrap();
+    // Move bulk_hi and both interactive peers through Init into Prefill so all three compete.
+    initialize(&mut s, bulk_hi);
+    initialize(&mut s, peer_a);
+    initialize(&mut s, peer_b);
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut cands = Vec::new();
+    s.candidates(&mut cands, &values, age_price);
+    let packed_cands: Vec<_> = cands
+        .iter()
+        .filter(|c| c.kind.is_prefill() && c.batch >= 2)
+        .collect();
+    assert!(!packed_cands.is_empty(), "equal-priority peers must form a packed prefill candidate");
+    let expected_mask = (1u64 << peer_a.slot) | (1u64 << peer_b.slot);
+    assert!(
+        packed_cands.iter().all(|c| c.mask == expected_mask),
+        "packed prefill must pack equal-priority peers and exclude bulk"
+    );
+}
+
+#[test]
+fn priority_cold_seed_discovery_does_not_wipe_out_leader_prefill() {
+    let mut s = packed_priority_engine(
+        &[
+            (GraphKind::Prefill, 2, 64, 128),
+            (GraphKind::TerminalPrefill, 2, 64, 128),
+        ],
+        false,
+    );
+    // Decode is measured while solo & packed prefill remain unmeasured (cold-seed discovery).
+    let bulk1 = add(&mut s, 2, 64, 4);
+    let bulk2 = add(&mut s, 3, 64, 4);
+    s.set_service_tier(bulk1, ServiceTier::Flex).unwrap();
+    s.set_service_tier(bulk2, ServiceTier::Flex).unwrap();
+    let chat = add(&mut s, 4, 256, 4);
+    s.set_service_tier(chat, ServiceTier::Standard).unwrap();
+    let init_plan = s.plan().unwrap();
+    assert_eq!(init_plan.kind, GraphKind::Init);
+    assert_eq!(init_plan.lanes[0].request, chat);
+    let f = Fence(500);
+    s.commit(&init_plan, f).unwrap();
+    complete(&mut s, &init_plan, f, 100, false);
+
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut cands = Vec::new();
+    s.candidates(&mut cands, &values, age_price);
+    assert!(
+        cands.iter().any(|c| c.kind.is_prefill() && (c.mask & (1u64 << chat.slot)) != 0),
+        "cold-seed discovery must preserve prefill candidate for interactive leader"
+    );
+    assert!(
+        cands
+            .iter()
+            .filter(|c| c.kind.is_prefill())
+            .all(|c| (c.mask & ((1u64 << bulk1.slot) | (1u64 << bulk2.slot))) == 0),
+        "bulk non-peer prompts must never appear in leader prefill candidates"
+    );
+}
+
+#[test]
+fn priority_resize_packed_prefill_never_substitutes_bulk_for_leader() {
+    let mut s = packed_priority_engine(
+        &[
+            (GraphKind::Prefill, 2, 128, 256),
+            (GraphKind::TerminalPrefill, 2, 128, 256),
+        ],
+        true,
+    );
+    let bulk_a = add(&mut s, 20, 128, 4);
+    let bulk_b = add(&mut s, 21, 128, 4);
+    s.set_service_tier(bulk_a, ServiceTier::Flex).unwrap();
+    s.set_service_tier(bulk_b, ServiceTier::Flex).unwrap();
+    let chat = add(&mut s, 22, 64, 4);
+    s.set_service_tier(chat, ServiceTier::Standard).unwrap();
+    let p_init = s.plan().unwrap();
+    assert_eq!(p_init.kind, GraphKind::Init);
+    assert_eq!(p_init.lanes[0].request, chat);
+    let f = Fence(700);
+    s.commit(&p_init, f).unwrap();
+    complete(&mut s, &p_init, f, 100, false);
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    let turn = s.priority_turn();
+    let mut lengths = [0usize; REQUEST_LANES];
+    lengths[chat.slot as usize] = 64;
+    let fake_packed = super::policy::Candidate {
+        host_lengths: Some(lengths),
+        draft_tokens: 0,
+        packed_token_capacity: 256,
+        kind: GraphKind::Prefill,
+        mask: (1u64 << chat.slot) | (1u64 << bulk_a.slot),
+        batch: 2,
+        capacity: 128,
+        prefill_capacity: 0,
+        prefill_slot: None,
+        work: 64,
+        duration_ns: 100,
+        rate: ValueRate::new(100, 64.0, age_price),
+        feedback: true,
+        cold_seed_prefill: false,
+    };
+    let resized = s
+        .resize_packed_prefill(fake_packed, &values, age_price, turn)
+        .expect("resize must fall back to solo leader when no equal-priority peer exists");
+    assert_eq!(resized.mask, 1u64 << chat.slot);
+    assert!(turn.allows(&resized));
+}
+
+#[test]
+fn priority_aged_turn_preserves_terminal_cleanup_snapshot_and_decode_candidates() {
+    let mut s = engine(4, false);
+    s.configure_policy(PolicyConfig {
+        priority: PriorityConfig {
+            max_interactive_burst: 2,
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    // Put term into terminal_cleanup Snapshot first.
+    let term = add(&mut s, 2, 64, 1);
+    loop {
+        let p = s.plan().unwrap();
+        let f = Fence(200 + s.text_steps);
+        s.commit(&p, f).unwrap();
+        let finishes = p.kind.is_prefill() && p.lanes.iter().any(|l| l.request == term);
+        complete(&mut s, &p, f, 100, finishes);
+        if s.request(term).unwrap().phase == RequestPhase::Snapshot {
+            break;
+        }
+    }
+    assert!(super::policy::terminal_cleanup(s.request(term).unwrap()));
+    // Always verify Decode survives on an aged turn using a clean engine with dec in Decode.
+    {
+        let mut s2 = engine(4, false);
+        s2.configure_policy(PolicyConfig {
+            priority: PriorityConfig {
+                max_interactive_burst: 2,
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let dec2 = add(&mut s2, 1, 64, 64);
+        ready(&mut s2, &[dec2]);
+        let bulk2 = add(&mut s2, 3, 2048, 1);
+        s2.set_service_tier(bulk2, ServiceTier::Flex).unwrap();
+        let chat2 = add(&mut s2, 4, 2048, 1);
+        s2.set_service_tier(chat2, ServiceTier::Standard).unwrap();
+        s2.text_steps = 8; // 8 % 3 == 2
+        s2.request_mut(bulk2).unwrap().accounting.last_dispatch = 0;
+        s2.request_mut(chat2).unwrap().accounting.last_dispatch = 7;
+        let (values, age_price, _) = s2.lane_values(s2.window_remaining().unwrap());
+        let mut cands = Vec::new();
+        let turn = s2.candidates(&mut cands, &values, age_price);
+        assert!(turn.active());
+        assert!(
+            cands.iter().any(|c| c.kind == GraphKind::Decode && (c.mask & (1u64 << dec2.slot)) != 0),
+            "aged turn must never discard Decode candidates"
+        );
+        assert!(
+            cands.iter().any(|c| c.kind == GraphKind::Init && (c.mask & (1u64 << bulk2.slot)) != 0),
+            "aged turn must emit prompt work for aged bulk leader"
+        );
+        assert!(
+            cands.iter().all(|c| c.kind != GraphKind::Init || (c.mask & (1u64 << chat2.slot)) == 0),
+            "aged turn must withhold prompt work for non-aged chat prompt"
+        );
+    }
+    // Now verify terminal_cleanup Snapshot is preserved on an aged turn!
+    let bulk = add(&mut s, 3, 2048, 1);
+    s.set_service_tier(bulk, ServiceTier::Flex).unwrap();
+    let chat = add(&mut s, 4, 2048, 1);
+    s.set_service_tier(chat, ServiceTier::Standard).unwrap();
+    s.text_steps = 8; // 8 % 3 == 2
+    s.request_mut(bulk).unwrap().accounting.last_dispatch = 0;
+    s.request_mut(chat).unwrap().accounting.last_dispatch = 7;
+
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut cands = Vec::new();
+    let turn = s.candidates(&mut cands, &values, age_price);
+    assert!(turn.active());
+    assert!(
+        cands.iter().any(|c| c.kind == GraphKind::Snapshot && (c.mask & (1u64 << term.slot)) != 0),
+        "aged turn must never discard terminal_cleanup Snapshot candidates"
+    );
+    assert!(
+        cands.iter().any(|c| c.kind == GraphKind::Init && (c.mask & (1u64 << bulk.slot)) != 0),
+        "aged turn must emit prompt work for the aged bulk leader"
+    );
+}
+
+#[test]
+fn priority_excludes_resume_from_prompt_work_batching_and_aging_clock() {
+    let mut s = engine(4, false);
+    let bulk_res = add(&mut s, 1, 64, 16);
+    s.set_service_tier(bulk_res, ServiceTier::Flex).unwrap();
+    let chat_res = add(&mut s, 2, 64, 16);
+    s.set_service_tier(chat_res, ServiceTier::Standard).unwrap();
+    let chat_prompt = add(&mut s, 3, 256, 4);
+    s.set_service_tier(chat_prompt, ServiceTier::Standard).unwrap();
+
+    initialize(&mut s, chat_prompt);
+    s.request_mut(bulk_res).unwrap().phase = RequestPhase::Resume;
+    s.request_mut(bulk_res).unwrap().consumed_tokens = 64;
+    s.request_mut(bulk_res).unwrap().scheduled_consumed = 64;
+    s.request_mut(chat_res).unwrap().phase = RequestPhase::Resume;
+    s.request_mut(chat_res).unwrap().consumed_tokens = 64;
+    s.request_mut(chat_res).unwrap().scheduled_consumed = 64;
+
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut cands = Vec::new();
+    let turn = s.candidates(&mut cands, &values, age_price);
+    assert!(turn.active());
+    let resume_both_mask = (1u64 << bulk_res.slot) | (1u64 << chat_res.slot);
+    assert!(
+        cands.iter().any(|c| c.kind == GraphKind::Resume && c.mask == resume_both_mask),
+        "GraphKind::Resume must retain multi-lane batching across bulk and interactive priorities"
+    );
+    assert!(
+        cands.iter().any(|c| c.kind.is_prefill() && (c.mask & (1u64 << chat_prompt.slot)) != 0),
+        "an earlier interactive Resume request must never block Prefill for an interactive prompt"
+    );
+
+    s.cancel(chat_prompt).unwrap();
+    let steps_before = s.text_steps;
+    let resume_plan = s.plan().unwrap();
+    assert_eq!(resume_plan.kind, GraphKind::Resume);
+    assert_eq!(resume_plan.lanes.len(), 2);
+    let f = Fence(500);
+    s.commit(&resume_plan, f).unwrap();
+    assert_eq!(
+        s.text_steps, steps_before,
+        "committing GraphKind::Resume must not advance the prompt-aging clock"
+    );
+}
+
+#[test]
+fn priority_batches_equal_priority_init_and_packs_prefill_via_plan() {
+    let mut s = packed_priority_engine(
+        &[
+            (GraphKind::Prefill, 2, 128, 256),
+            (GraphKind::TerminalPrefill, 2, 128, 256),
+        ],
+        true,
+    );
+    let bulk = add(&mut s, 1, 128, 4);
+    s.set_service_tier(bulk, ServiceTier::Flex).unwrap();
+    ready(&mut s, &[bulk]);
+    let chat0 = add(&mut s, 2, 128, 4);
+    let chat1 = add(&mut s, 3, 128, 4);
+    s.set_service_tier(chat0, ServiceTier::Standard).unwrap();
+    s.set_service_tier(chat1, ServiceTier::Standard).unwrap();
+
+    let mut saw_batched_init = false;
+    let mut saw_packed_prefill = false;
+    let peers_mask = (1u64 << chat0.slot) | (1u64 << chat1.slot);
+    for step_idx in 0..8 {
+        let p = s.plan().unwrap();
+        let lane_mask = p.lanes.iter().fold(0u64, |m, l| m | (1u64 << l.request.slot));
+        if p.kind == GraphKind::Init && lane_mask == peers_mask {
+            saw_batched_init = true;
+        }
+        if p.kind.is_prefill() && p.lanes.len() == 2 && lane_mask == peers_mask {
+            saw_packed_prefill = true;
+        }
+        let f = Fence(600 + step_idx);
+        s.commit(&p, f).unwrap();
+        complete(&mut s, &p, f, 100, false);
+        if saw_batched_init && saw_packed_prefill {
+            break;
+        }
+    }
+    assert!(saw_batched_init, "equal-priority peers arriving together must batch in GraphKind::Init");
+    assert!(saw_packed_prefill, "equal-priority peers must reach packed prefill together after batched Init");
+}
+
+#[test]
+fn priority_continuation_candidate_ignores_disallowed_bulk_packed_prefill_partners() {
+    let mut s = packed_priority_engine(
+        &[
+            (GraphKind::Prefill, 2, 128, 256),
+            (GraphKind::TerminalPrefill, 2, 128, 256),
+        ],
+        true,
+    );
+    let bulk_ready = add(&mut s, 1, 128, 4);
+    s.set_service_tier(bulk_ready, ServiceTier::Flex).unwrap();
+    initialize(&mut s, bulk_ready);
+    let chat_init = add(&mut s, 2, 128, 4);
+    s.set_service_tier(chat_init, ServiceTier::Standard).unwrap();
+
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut cands_with_bulk = Vec::new();
+    s.candidates(&mut cands_with_bulk, &values, age_price);
+    let init_with_bulk = cands_with_bulk
+        .iter()
+        .find(|c| c.kind == GraphKind::Init && c.mask == (1u64 << chat_init.slot))
+        .expect("interactive Init candidate must be emitted");
+
+    // Compare against an identical engine with the same bulk_ready + chat_init (identical values & age_price)
+    // but NO packed prefill catalog: if continuation_candidate ignored bulk_ready, Init rates are equal.
+    let mut s_no_packed = packed_priority_engine(&[], true);
+    let bulk_np = add(&mut s_no_packed, 1, 128, 4);
+    s_no_packed.set_service_tier(bulk_np, ServiceTier::Flex).unwrap();
+    initialize(&mut s_no_packed, bulk_np);
+    let chat_np = add(&mut s_no_packed, 2, 128, 4);
+    s_no_packed.set_service_tier(chat_np, ServiceTier::Standard).unwrap();
+    let (values_np, age_price_np, _) = s_no_packed.lane_values(s_no_packed.window_remaining().unwrap());
+    let mut cands_np = Vec::new();
+    s_no_packed.candidates(&mut cands_np, &values_np, age_price_np);
+    let init_no_packed = cands_np
+        .iter()
+        .find(|c| c.kind == GraphKind::Init && c.mask == (1u64 << chat_np.slot))
+        .expect("solo Init candidate must be emitted without packed catalog");
+
+    assert_eq!(
+        init_with_bulk.rate.compare(init_no_packed.rate),
+        std::cmp::Ordering::Equal,
+        "continuation_candidate must not inflate interactive Init value using a disallowed bulk Prefill partner"
+    );
+}
+
+#[test]
+fn priority_select_packed_prefill_cohort_required_enforces_promoted_limit() {
+    // Ready required leader + ready peer with promoted_limit=Some(1) has zero promoted lanes -> None.
+    let no_promoted = [(0usize, 64usize, 10.0f64, false), (1, 64, 9.0, false)];
+    assert!(
+        RequestScheduler::select_packed_prefill_cohort_required(
+            &no_promoted,
+            2,
+            128,
+            Some(1),
+            1u64 << 0,
+        )
+        .is_none(),
+        "required_mask must not bypass promoted_limit when no promoted lane is available"
+    );
+
+    // Ready required leader + higher-value ready peer + lower-value promoted peer with batch=2
+    // must still pair the required leader with the promoted peer.
+    let mixed = [
+        (0usize, 64usize, 10.0f64, false),
+        (1, 64, 9.0, false),
+        (2, 64, 5.0, true),
+    ];
+    let choice = RequestScheduler::select_packed_prefill_cohort_required(
+        &mixed,
+        2,
+        128,
+        Some(1),
+        1u64 << 0,
+    )
+    .expect("required ready leader must pair with fitting promoted peer");
+    assert_eq!(choice.mask, (1u64 << 0) | (1u64 << 2));
+    assert_eq!(choice.promoted_mask, 1u64 << 2);
+
+    // Promoted required leader with promoted_limit=Some(1) cannot pair with another promoted lane.
+    let both_promoted = [(0usize, 64usize, 10.0f64, true), (1, 64, 9.0, true)];
+    assert!(
+        RequestScheduler::select_packed_prefill_cohort_required(
+            &both_promoted,
+            2,
+            128,
+            Some(1),
+            1u64 << 0,
+        )
+        .is_none(),
+        "promoted required leader at promoted_limit=Some(1) must require a ready partner"
+    );
+    let promoted_plus_ready = [
+        (0usize, 64usize, 10.0f64, true),
+        (1, 64, 9.0, true),
+        (2, 64, 4.0, false),
+    ];
+    let choice2 = RequestScheduler::select_packed_prefill_cohort_required(
+        &promoted_plus_ready,
+        2,
+        128,
+        Some(1),
+        1u64 << 0,
+    )
+    .expect("promoted required leader must pair with fitting ready peer");
+    assert_eq!(choice2.mask, (1u64 << 0) | (1u64 << 2));
+    assert_eq!(choice2.promoted_mask, 1u64 << 0);
+}
+
+#[test]
+fn priority_terminal_cleanup_snapshot_never_inherits_packed_prefill_value() {
+    for measure_prefill in [false, true] {
+        let setup = |packed_shapes: &[(GraphKind, usize, usize, usize)]| {
+            let mut s = packed_priority_engine(packed_shapes, measure_prefill);
+            // Put `term` into terminal_cleanup Snapshot first while no other requests exist.
+            let term = add(&mut s, 1, 64, 1);
+            loop {
+                let p = s.plan().unwrap();
+                let f = Fence(700 + s.text_steps);
+                s.commit(&p, f).unwrap();
+                let finishes = p.kind.is_prefill() && p.lanes.iter().any(|l| l.request == term);
+                complete(&mut s, &p, f, 100, finishes);
+                if s.request(term).unwrap().phase == RequestPhase::Snapshot {
+                    break;
+                }
+            }
+            assert!(super::policy::terminal_cleanup(s.request(term).unwrap()));
+            set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS);
+
+            // Add two equal-priority interactive Prefill peers plus a nonzero-priority bulk request
+            // so `turn.active() == true`, `turn.leader == {chat0}`, `turn.peers == {chat0, chat1}`.
+            let chat0 = add(&mut s, 2, 128, 4);
+            let chat1 = add(&mut s, 3, 128, 4);
+            let bulk = add(&mut s, 4, 128, 4);
+            s.set_service_tier(chat0, ServiceTier::Standard).unwrap();
+            s.set_service_tier(chat1, ServiceTier::Standard).unwrap();
+            s.set_service_tier(bulk, ServiceTier::Flex).unwrap();
+            initialize(&mut s, chat0);
+            initialize(&mut s, chat1);
+            initialize(&mut s, bulk);
+            (s, term)
+        };
+
+        let (s, term) = setup(&[
+            (GraphKind::Prefill, 2, 128, 256),
+            (GraphKind::TerminalPrefill, 2, 128, 256),
+        ]);
+        let (s_no_packed, term_np) = setup(&[]);
+
+        let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+        let mut cands = Vec::new();
+        let turn = s.candidates(&mut cands, &values, age_price);
+        assert!(turn.active());
+        let snap = cands
+            .iter()
+            .find(|c| c.kind == GraphKind::Snapshot && c.mask == (1u64 << term.slot))
+            .expect("terminal_cleanup Snapshot candidate must be emitted");
+
+        let (values_np, age_price_np, _) =
+            s_no_packed.lane_values(s_no_packed.window_remaining().unwrap());
+        let mut cands_np = Vec::new();
+        s_no_packed.candidates(&mut cands_np, &values_np, age_price_np);
+        let snap_np = cands_np
+            .iter()
+            .find(|c| c.kind == GraphKind::Snapshot && c.mask == (1u64 << term_np.slot))
+            .expect("standalone Snapshot candidate must be emitted");
+
+        assert!(
+            snap.rate.duration_ns > 0,
+            "measured terminal_cleanup Snapshot must never inherit unmeasured packed-prefill duration_ns=0 (measure_prefill={measure_prefill})"
+        );
+        assert_eq!(
+            snap.rate.compare(snap_np.rate),
+            std::cmp::Ordering::Equal,
+            "terminal_cleanup Snapshot must retain its standalone rate when equal-priority Prefill peers are ready (measure_prefill={measure_prefill})"
+        );
+        if !measure_prefill {
+            let plan = s.plan().unwrap();
+            assert_ne!(
+                plan.kind,
+                GraphKind::Snapshot,
+                "measured terminal_cleanup Snapshot must not beat unmeasured packed Prefill discovery"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_speculative_burst_counts_one_published_delivery() {
     let mut s = engine(1, true);
     s.fixed_speculative_width(Some(8)).unwrap();
@@ -14295,10 +14954,12 @@ fn mixed_shallow_and_deep_speculative_cohorts_price_each_bin_consistently_and_al
         1,
         2,
         mixed_mask,
+        0,
         &direct_values,
         direct_age,
         super::cost::PrefillDiscoveryAvailability::default(),
         &mut direct_curves,
+        super::priority::Turn::default(),
     );
     assert_eq!(direct_out.len(), 2);
     let shallow_cand = direct_out
@@ -14987,12 +15648,14 @@ fn audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion() {
     let (values, age_price, _) = scheduler.lane_values(0);
     let mut ttft = Vec::new();
     let mut curves = policy::CurveCache::new(false);
+    let turn = scheduler.priority_turn();
     scheduler.ttft_candidates(
         &mut ttft,
         scheduler.request(audio_req).unwrap(),
         &values,
         age_price,
         &mut curves,
+        turn,
     );
     assert!(
         ttft.iter().any(|c| c.kind == GraphKind::AudioEncode),

@@ -1163,6 +1163,36 @@ mod tests {
     use super::*;
     use std::io::Write;
     #[test]
+    fn service_tier_requires_a_string_when_present() {
+        for (protocol, body) in [
+            (Protocol::Chat, r#"{"messages":[{"role":"user","content":"x"}],"service_tier":null,"priority":null}"#),
+            (Protocol::Messages, r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":4,"service_tier":null,"priority":null}"#),
+            (Protocol::Responses, r#"{"input":"x","service_tier":null,"priority":null}"#),
+            (Protocol::Completions, r#"{"prompt":"x","service_tier":null,"priority":null}"#),
+        ] {
+            let Ok(decoded) = decode_request(protocol, body.as_bytes(), "identity", 1024, false) else {
+                panic!("null service_tier/priority must default to Standard for {protocol:?}");
+            };
+            assert_eq!(decoded.request.options.service_tier, crate::scheduler::ServiceTier::Standard);
+        }
+        for value in ["true", "[]", "{}", "1", "1.5"] {
+            let body = format!(r#"{{"prompt":"x","service_tier":{value}}}"#);
+            assert!(matches!(
+                decode_request(Protocol::Completions, body.as_bytes(), "identity", 1024, false),
+                Err(PreparationError::Http(StatusCode::BAD_REQUEST, message)) if message.to_string().contains("service_tier")
+            ), "{value}");
+        }
+        for value in ["0", "1", "false", r#""high""#] {
+            let body = format!(r#"{{"prompt":"x","priority":{value}}}"#);
+            assert!(matches!(
+                decode_request(Protocol::Completions, body.as_bytes(), "identity", 1024, false),
+                Err(PreparationError::Failure(Error::Admission(AdmissionError::Feature(message))))
+                    if message.to_string().contains("service_tier")
+            ), "{value}");
+        }
+    }
+
+    #[test]
     fn failure_logs_include_utc_time_request_stage_and_typed_code() {
         let error = Error::admission(AdmissionError::Capacity, "full\nretry");
         assert_eq!(

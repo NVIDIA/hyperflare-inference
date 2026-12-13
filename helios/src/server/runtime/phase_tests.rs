@@ -20,6 +20,8 @@ use std::sync::atomic::AtomicUsize;
 #[path = "capture_pressure_tests.rs"]
 mod capture_pressure_tests;
 
+#[path = "priority_tests.rs"]
+mod priority_tests;
 #[path = "response_lifecycle_tests.rs"]
 mod response_lifecycle_tests;
 #[path = "responses_websocket_tests.rs"]
@@ -223,6 +225,7 @@ impl Fixture {
     fn prompt_for(tokens: Vec<u32>, limit: u32, data: PromptData) -> Prompt {
         Prompt {
             tokens,
+            service_tier: Default::default(),
             message_boundaries: vec![],
             data,
             conditioned_inputs: vec![],
@@ -261,6 +264,7 @@ impl Fixture {
         (
             Incoming {
                 _capacity: None,
+                queued_at: 0,
                 arrival_ns: super::super::observation::monotonic_ns(),
                 publications: Default::default(),
                 prompt,
@@ -3612,6 +3616,7 @@ fn failed_restores_readmit_the_request_without_the_host_store() {
         let free_pages = worker.scheduler.free_page_count();
         let free_snapshots = worker.scheduler.free_snapshot_count();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.scheduler.admission_clock(), 1);
         if !reject_at_fetch {
             let handle = worker.active[0].as_ref().unwrap().request;
             assert_eq!(
@@ -3630,6 +3635,7 @@ fn failed_restores_readmit_the_request_without_the_host_store() {
             assert_eq!(worker.parked.len(), 1);
             assert!(!worker.parked[0].0.host_lookup);
             assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+            assert_eq!(worker.scheduler.admission_clock(), 2);
         }
         let handle = worker.active[0].as_ref().unwrap().request;
         let live = worker.scheduler.request(handle).unwrap();

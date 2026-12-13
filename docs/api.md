@@ -156,6 +156,20 @@ and Messages reject `prompt_logprobs`.
 
 ## Transport and admission
 
+`flare run <CORE>` honors `service_tier` without optional flags. This request
+field controls local admission and prompt scheduling, not billing or a latency
+guarantee. For Chat Completions, Completions and Responses, `"priority"`
+takes precedence over `"default"` and `"auto"` (the same as omitting the field
+or passing `null`). Use `"flex"` for background work. Messages accepts `"auto"`
+and `"standard_only"`, both at ordinary precedence. `/v1/messages/count_tokens`
+validates the Messages values but schedules no inference. Unknown tiers,
+non-string non-null values, a non-null top-level `priority` field on text
+requests, and `service_tier` on image generation or edits return HTTP 400.
+
+When every request has ordinary precedence, admission and graph selection use
+the ordinary policy. Tiers do not bypass ingress limits, interrupt submitted
+work, or reorder decoding or terminal cleanup. See [prompt priority and aging](scheduling-runtime-design.md#prompt-priority-and-aging).
+
 Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
 `GET /v1/responses`. Non-WebSocket `GET /v1/responses` returns HTTP 400
 `invalid_request_error`; background execution, `conversation`, and hosted tools
