@@ -641,9 +641,13 @@ impl ScheduledPlan {
     pub fn estimated_duration_ns(&self) -> u64 {
         self.estimated_duration_ns
     }
+    /// Selection value rate that won scheduling arbitration (pre-tail-balance when
+    /// `prefill_tail_balance` resizes a penultimate prefill step).
     pub fn value_rate(&self) -> ValueRate {
         self.rate
     }
+    /// Scalar selection value rate that won scheduling arbitration (pre-tail-balance when
+    /// `prefill_tail_balance` resizes a penultimate prefill step).
     pub fn selection_value_rate(&self) -> f64 {
         self.selection_value_rate
     }
@@ -1538,8 +1542,8 @@ impl RequestScheduler {
         // true) without stalling 2-frame pipelining. Warm already-measured `Speculative`
         // `RefreshStart` and `AcceptanceStart` probes likewise stay 2-frame pipelined while
         // `refresh.active` gates duplicate probes; cold unmeasured `Discovery` probes drain
-        // the pipeline (`requires_feedback = true`) so cold lazy graph instantiation never
-        // overlaps a live in-flight collective graph on `resources.model`.
+        // the pipeline (`requires_feedback = true`) so an unmeasured shape executes alone
+        // without overlapping a live in-flight collective graph on `resources.model`.
         let step_duration = self.costs.duration_for_step(plan, key);
         let pipeline_spec_probe = plan.kind == GraphKind::Speculative
             && !matches!(plan.origin, PlanOrigin::Discovery)
@@ -3520,6 +3524,8 @@ impl RequestScheduler {
         balanced.step.lanes[0].tokens = balanced_cap;
         let key = cost::Key::from_step(&balanced.step);
         balanced.selected_cost = self.selected_cost(key);
+        // Keep `balanced.rate` and `balanced.selection_value_rate` as the pre-balance
+        // arbitration score while updating `estimated_duration_ns` for the resized step.
         balanced.estimated_duration_ns = duration_ns;
         balanced.origin = if duration_ns == 0 {
             PlanOrigin::Discovery

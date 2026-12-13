@@ -1784,7 +1784,7 @@ pub(super) fn capacities(
 }
 
 /// Cache geometry and non-cache headroom derived from the selected cores and serving options
-/// for the offline memory dry run.
+/// for offline memory planning (`--plan-memory`).
 pub(super) struct CacheSizingSummary {
     /// Core serving reserve plus [`HEADROOM_BYTES`], subtracted from each rank's free memory.
     pub reserve: u64,

@@ -178,12 +178,12 @@ pub(super) struct EmbeddingAccounting {
 fn refuse_unmodelled_options(options: &LoadOptions) -> Result<()> {
     if options.prefix_cache.pool.is_some() {
         return Err(invalid(
-            "the memory dry run does not model a prefix cache pool; its device charges are known only at registration",
+            "memory planning (--plan-memory) does not model a prefix cache pool; its device charges are known only at registration",
         ));
     }
     if options.kv_cache_extend != KvCacheExtend::Off {
         return Err(invalid(
-            "the memory dry run does not model --kv-cache-extend; two-tier host KV extension depends on host RAM and live VMM sizing",
+            "memory planning (--plan-memory) does not model --kv-cache-extend; two-tier host KV extension depends on host RAM and live VMM sizing",
         ));
     }
     Ok(())
@@ -202,7 +202,7 @@ pub fn plan_memory(
     options: &LoadOptions,
 ) -> Result<MemoryPlan> {
     if devices.is_empty() {
-        return Err(invalid("the memory dry run requires at least one device"));
+        return Err(invalid("memory planning (--plan-memory) requires at least one device"));
     }
     let options = LoadOptions {
         device_labels: Some(devices.iter().map(|device| device.label).collect()),
@@ -212,7 +212,7 @@ pub fn plan_memory(
     let staged = Staged::prepare(authorized, &ordinals, &options, &StartupProgress::silent())?;
     if staged.cluster.is_some() {
         return Err(invalid(
-            "the memory dry run plans a single-host core; multi-host ranks agree on capacity at rendezvous",
+            "memory planning (--plan-memory) plans a single-host core; multi-host ranks agree on capacity at rendezvous",
         ));
     }
     let engram_weight_bytes = staged
@@ -290,7 +290,7 @@ pub(super) fn plan_ranks(
         })
     }) {
         return Err(invalid(
-            "the memory dry run does not model cores declaring Capacity::DEVICE_POOL allocations (--pool-vram)",
+            "memory planning (--plan-memory) does not model cores declaring Capacity::DEVICE_POOL allocations (--pool-vram)",
         ));
     }
     if cores.iter().any(|core| {
@@ -299,7 +299,7 @@ pub(super) fn plan_ranks(
             .is_some_and(|execution| !execution.async_transfers.is_empty())
     }) {
         return Err(invalid(
-            "the memory dry run does not model cores declaring Execution.async_transfers channels (--pool-ram)",
+            "memory planning (--plan-memory) does not model cores declaring Execution.async_transfers channels (--pool-ram)",
         ));
     }
     for device in devices {

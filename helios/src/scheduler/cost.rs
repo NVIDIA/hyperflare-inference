@@ -1354,14 +1354,14 @@ impl ActionCosts {
                 if nanos != 0 {
                     estimate.nanos = nanos;
                     estimate.spec_bin_nanos[0] = nanos;
-                    estimate.spec_bin_state[0] = ObservationState::StaleSingleSample;
+                    estimate.spec_bin_state[0] = ObservationState::Unmeasured;
                     estimate.spec_bin_seeded[0] = true;
-                    estimate.state = ObservationState::StaleSingleSample;
+                    estimate.state = ObservationState::Unmeasured;
                     estimate.seeded = true;
                 }
                 if deep_ns != 0 {
                     estimate.spec_bin_nanos[1] = deep_ns;
-                    estimate.spec_bin_state[1] = ObservationState::StaleSingleSample;
+                    estimate.spec_bin_state[1] = ObservationState::Unmeasured;
                     estimate.spec_bin_seeded[1] = true;
                     restored_deep_spec = true;
                 }
@@ -2353,8 +2353,15 @@ impl ActionCosts {
                     let bin_fresh = fresh;
                     let bin_state = estimate.spec_bin_state[bin];
                     let bin_prev = estimate.spec_bin_nanos[bin];
+                    let within_ttl = self
+                        .now_ns
+                        .saturating_sub(estimate.spec_bin_observed_at_ns[bin])
+                        < self.ttl_ns;
                     let (keep_window, next_state) =
-                        if bin_state == ObservationState::StaleSingleSample {
+                        if bin_state == ObservationState::StaleSingleSample
+                            && !estimate.spec_bin_seeded[bin]
+                            && within_ttl
+                        {
                             (false, ObservationState::Confirmed)
                         } else if !bin_fresh {
                             (false, ObservationState::SingleSample)
@@ -2438,14 +2445,23 @@ impl ActionCosts {
                 && (other_key.tokens < warm_key.tokens || other_key.packed < warm_key.packed);
             if !other.spec_bin_fresh(bin, now_ns, ttl_ns) {
                 if strictly_narrower && other.spec_nanos_for_bin(bin) > warm_nanos {
-                    if other.spec_bin_nanos[bin] == 0 {
-                        other.spec_bin_seeded[bin] = true;
-                    }
+                    let live_stale_recheck = other.spec_bin_state[bin]
+                        == ObservationState::StaleSingleSample
+                        && !other.spec_bin_seeded[bin]
+                        && now_ns.saturating_sub(other.spec_bin_observed_at_ns[bin]) < ttl_ns;
                     other.spec_bin_nanos[bin] = warm_nanos;
-                    other.spec_bin_state[bin] = ObservationState::StaleSingleSample;
+                    if !live_stale_recheck {
+                        other.spec_bin_seeded[bin] = true;
+                        other.spec_bin_state[bin] = ObservationState::Unmeasured;
+                        other.spec_bin_observed_at_ns[bin] = 0;
+                    }
                     if bin == 0 {
                         other.nanos = warm_nanos;
-                        other.state = ObservationState::StaleSingleSample;
+                        if !live_stale_recheck {
+                            other.seeded = true;
+                            other.state = ObservationState::Unmeasured;
+                            other.observed_at_ns = 0;
+                        }
                     } else {
                         touched_deep = true;
                     }
@@ -4351,5 +4367,267 @@ mod tests {
             );
         }
         assert_eq!(dst.retained_durations(), saved);
+    }
+
+    #[test]
+    fn restored_speculative_priors_enter_single_sample_and_discard_cold_start_spike() {
+        const MS: u64 = 1_000_000;
+        let make = |name: &str, drafts, width| GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: drafts,
+            draft_tokens: drafts,
+            handle: 1,
+            batch_capacity: 8,
+            token_capacity: width,
+            packed_token_capacity: 8 * width,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+        };
+        let graphs = vec![make("w2", 1, 2), make("w4", 3, 4)];
+        let step = |drafts, width, pos| ScheduledStep {
+            draft_tokens: drafts,
+            kind: GraphKind::Speculative,
+            batch_capacity: 8,
+            token_capacity: width,
+            packed_token_capacity: 8 * width,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: pos,
+                tokens: width,
+            }],
+            requires_feedback: false,
+        };
+
+        let mut src = ActionCosts::prepared(&graphs, 8).unwrap();
+        src.advance_to(1_000, 30_000_000_000);
+        // Shallow (bin 0): w2 = 20ms, w4 = 25ms. Deep (bin 1): w2 = 30ms, w4 = 40ms.
+        for (drafts, width, pos, ns) in [
+            (1, 2, 1_024, 20 * MS),
+            (3, 4, 1_024, 25 * MS),
+            (1, 2, 80_000, 30 * MS),
+            (3, 4, 80_000, 40 * MS),
+        ] {
+            src.observe(&step(drafts, width, pos), make_test_timing(ns));
+            src.observe(&step(drafts, width, pos), make_test_timing(ns));
+        }
+        let saved = src.retained_durations();
+
+        let mut dst = ActionCosts::prepared(&graphs, 8).unwrap();
+        assert_eq!(dst.restore_durations(&saved).unwrap(), 2);
+        dst.advance_to(1_000, 30_000_000_000);
+
+        let w2_shallow = step(1, 2, 1_024);
+        let w4_shallow = step(3, 4, 1_024);
+        let w4_deep = step(3, 4, 80_000);
+        let w2_key = super::Key::from_step(&w2_shallow);
+        let w4_key = super::Key::from_step(&w4_shallow);
+
+        // Restored priors stay Unmeasured + seeded (not StaleSingleSample) and stale.
+        for key in [w2_key, w4_key] {
+            let entry = dst.entry(key).unwrap();
+            assert_eq!(entry.state, super::ObservationState::Unmeasured);
+            assert_eq!(entry.spec_bin_state, [super::ObservationState::Unmeasured; 2]);
+            assert!(entry.seeded);
+            assert_eq!(entry.spec_bin_seeded, [true, true]);
+            assert!(!dst.is_fresh_for_spec_bin(key, 0));
+            assert!(!dst.is_fresh_for_spec_bin(key, 1));
+        }
+
+        // Shallow bin 0: first live replay of w4 has a 15ms cold-start spike (faster than restored w2's 20ms).
+        // Must enter SingleSample, NOT Confirmed, and must NOT clamp w2 prematurely.
+        dst.observe(&w4_shallow, make_test_timing(15 * MS));
+        assert_eq!(dst.entry(w4_key).unwrap().spec_bin_state[0], super::ObservationState::SingleSample);
+        assert_eq!(dst.entry(w4_key).unwrap().state, super::ObservationState::SingleSample);
+        assert_eq!(dst.speculative_duration_for_bin(0, 8, 4), Some(15 * MS));
+        assert_eq!(
+            dst.speculative_duration_for_bin(0, 8, 2),
+            Some(20 * MS),
+            "SingleSample first replay after restore must not fire mark_cold_siblings_stale prematurely"
+        );
+        // Follow-up replay at steady 5ms (5*4 < 15*3) must discard the 15ms cold spike, confirm at 5ms,
+        // and only now clamp restored narrower sibling w2 down to 5ms.
+        dst.observe(&w4_shallow, make_test_timing(5 * MS));
+        assert_eq!(dst.entry(w4_key).unwrap().spec_bin_state[0], super::ObservationState::Confirmed);
+        assert_eq!(
+            dst.speculative_duration_for_bin(0, 8, 4),
+            Some(5 * MS),
+            "cold-start first replay >25% slower than sample 2 must be discarded instead of averaged into median"
+        );
+        assert_eq!(dst.speculative_duration_for_bin(0, 8, 2), Some(5 * MS));
+        assert_eq!(dst.observation_for_spec_bin(w2_key, 0), Some((5 * MS, None, false)));
+
+        // Deep bin 1: identical protection on restored deep prior (w4=40ms, w2=30ms).
+        dst.observe(&w4_deep, make_test_timing(24 * MS));
+        assert_eq!(dst.entry(w4_key).unwrap().spec_bin_state[1], super::ObservationState::SingleSample);
+        assert_eq!(dst.speculative_duration_for_bin(1, 8, 4), Some(24 * MS));
+        assert_eq!(
+            dst.speculative_duration_for_bin(1, 8, 2),
+            Some(30 * MS),
+            "deep SingleSample first replay after restore must not clamp w2 prematurely"
+        );
+        dst.observe(&w4_deep, make_test_timing(8 * MS));
+        assert_eq!(dst.entry(w4_key).unwrap().spec_bin_state[1], super::ObservationState::Confirmed);
+        assert_eq!(dst.speculative_duration_for_bin(1, 8, 4), Some(8 * MS));
+        assert_eq!(dst.speculative_duration_for_bin(1, 8, 2), Some(8 * MS));
+        assert_eq!(dst.observation_for_spec_bin(w2_key, 1), Some((8 * MS, None, false)));
+
+        // Also verify a slow live SingleSample replay of restored w2 gets marked StaleSingleSample
+        // once wider w4 confirms faster (instead of being promoted to Confirmed and dodging staleness).
+        let mut dst2 = ActionCosts::prepared(&graphs, 8).unwrap();
+        assert_eq!(dst2.restore_durations(&saved).unwrap(), 2);
+        dst2.advance_to(1_000, 30_000_000_000);
+        dst2.observe(&w2_shallow, make_test_timing(18 * MS));
+        assert_eq!(dst2.entry(w2_key).unwrap().spec_bin_state[0], super::ObservationState::SingleSample);
+        dst2.observe(&w4_shallow, make_test_timing(5 * MS));
+        dst2.observe(&w4_shallow, make_test_timing(5 * MS));
+        assert_eq!(
+            dst2.entry(w2_key).unwrap().spec_bin_state[0],
+            super::ObservationState::StaleSingleSample
+        );
+        assert!(!dst2.is_fresh_for_spec_bin(w2_key, 0));
+        assert_eq!(dst2.speculative_duration_for_bin(0, 8, 2), Some(5 * MS));
+    }
+
+    #[test]
+    fn sibling_clamped_unmeasured_and_expired_bins_preserve_single_sample_cold_spike_guard() {
+        const MS: u64 = 1_000_000;
+        const TTL: u64 = 30_000_000_000;
+        let make = |name: &str, drafts, width| GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: drafts,
+            draft_tokens: drafts,
+            handle: 1,
+            batch_capacity: 8,
+            token_capacity: width,
+            packed_token_capacity: 8 * width,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+        };
+        let graphs = vec![make("w2", 1, 2), make("w4", 3, 4), make("w6", 5, 6)];
+        let step = |drafts, width, pos| ScheduledStep {
+            draft_tokens: drafts,
+            kind: GraphKind::Speculative,
+            batch_capacity: 8,
+            token_capacity: width,
+            packed_token_capacity: 8 * width,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: pos,
+                tokens: width,
+            }],
+            requires_feedback: false,
+        };
+        let w2_shallow = step(1, 2, 1_024);
+        let w4_shallow = step(3, 4, 1_024);
+        let w6_shallow = step(5, 6, 1_024);
+        let w4_deep = step(3, 4, 80_000);
+        let w6_deep = step(5, 6, 80_000);
+        let w2_key = super::Key::from_step(&w2_shallow);
+        let w4_key = super::Key::from_step(&w4_shallow);
+
+        // 1. Unmeasured deep bin (bin 1) clamped by a faster confirmed wider sibling (w6).
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.advance_to(1_000, TTL);
+        costs.observe(&w2_shallow, make_test_timing(20 * MS));
+        costs.observe(&w2_shallow, make_test_timing(20 * MS));
+        costs.observe(&w4_shallow, make_test_timing(22 * MS));
+        costs.observe(&w4_shallow, make_test_timing(22 * MS));
+        // Confirm w6 in deep bin 1 at 18ms -> clamps unmeasured deep bins of w2 and w4 to 18ms.
+        costs.observe(&w6_deep, make_test_timing(18 * MS));
+        costs.observe(&w6_deep, make_test_timing(18 * MS));
+        assert_eq!(costs.observation_for_spec_bin(w4_key, 1), Some((18 * MS, None, false)));
+        assert_eq!(costs.entry(w4_key).unwrap().spec_bin_state[1], super::ObservationState::Unmeasured);
+        assert!(costs.entry(w4_key).unwrap().spec_bin_seeded[1]);
+
+        // Slow first live deep replay of w4 at 16ms enters SingleSample and does NOT clamp w2 (18ms).
+        costs.observe(&w4_deep, make_test_timing(16 * MS));
+        assert_eq!(costs.entry(w4_key).unwrap().spec_bin_state[1], super::ObservationState::SingleSample);
+        assert_eq!(costs.speculative_duration_for_bin(1, 8, 2), Some(18 * MS));
+        // Faster follow-up replay at 6ms (6*4 < 16*3) discards 16ms spike -> 6ms Confirmed, clamps w2.
+        costs.observe(&w4_deep, make_test_timing(6 * MS));
+        assert_eq!(costs.entry(w4_key).unwrap().spec_bin_state[1], super::ObservationState::Confirmed);
+        assert_eq!(costs.speculative_duration_for_bin(1, 8, 4), Some(6 * MS));
+        assert_eq!(costs.speculative_duration_for_bin(1, 8, 2), Some(6 * MS));
+
+        // 2. TTL-expired shallow bin (bin 0) clamped by a faster confirmed wider sibling (w6).
+        let mut expired = ActionCosts::prepared(&graphs, 8).unwrap();
+        expired.advance_to(1_000, TTL);
+        expired.observe(&w2_shallow, make_test_timing(25 * MS));
+        expired.observe(&w2_shallow, make_test_timing(25 * MS));
+        expired.observe(&w4_shallow, make_test_timing(28 * MS));
+        expired.observe(&w4_shallow, make_test_timing(28 * MS));
+
+        // Expire w2 and w4 past TTL, then confirm w6 at 20ms.
+        expired.advance_to(TTL + 10_000, TTL);
+        expired.observe(&w6_shallow, make_test_timing(20 * MS));
+        expired.observe(&w6_shallow, make_test_timing(20 * MS));
+        // Clamping an expired bin must mark it seeded (observed_at_ns = None, NOT old 1_000) and Unmeasured.
+        assert_eq!(expired.observation_for_spec_bin(w4_key, 0), Some((20 * MS, None, false)));
+        assert_eq!(expired.entry(w4_key).unwrap().spec_bin_state[0], super::ObservationState::Unmeasured);
+        assert!(expired.entry(w4_key).unwrap().spec_bin_seeded[0]);
+        assert!(expired.entry(w4_key).unwrap().seeded);
+
+        // Slow first live replay after TTL-expired clamp enters SingleSample without clamping w2 (20ms).
+        expired.observe(&w4_shallow, make_test_timing(16 * MS));
+        assert_eq!(expired.entry(w4_key).unwrap().spec_bin_state[0], super::ObservationState::SingleSample);
+        assert_eq!(expired.speculative_duration_for_bin(0, 8, 2), Some(20 * MS));
+        // Faster follow-up replay at 6ms discards 16ms spike -> 6ms Confirmed and clamps w2 to 6ms.
+        expired.observe(&w4_shallow, make_test_timing(6 * MS));
+        assert_eq!(expired.entry(w4_key).unwrap().spec_bin_state[0], super::ObservationState::Confirmed);
+        assert_eq!(expired.speculative_duration_for_bin(0, 8, 4), Some(6 * MS));
+        assert_eq!(expired.speculative_duration_for_bin(0, 8, 2), Some(6 * MS));
+
+        // 3. Live in-TTL StaleSingleSample promotes on recheck within TTL, but NOT after TTL expiry.
+        let mut stale_ttl = ActionCosts::prepared(&graphs, 8).unwrap();
+        stale_ttl.advance_to(1_000, TTL);
+        stale_ttl.observe(&w2_shallow, make_test_timing(20 * MS));
+        stale_ttl.observe(&w4_shallow, make_test_timing(12 * MS));
+        stale_ttl.observe(&w4_shallow, make_test_timing(12 * MS));
+        assert_eq!(
+            stale_ttl.entry(w2_key).unwrap().spec_bin_state[0],
+            super::ObservationState::StaleSingleSample
+        );
+        // Immediate recheck within TTL promotes directly to Confirmed and drops old 20ms sample.
+        stale_ttl.observe(&w2_shallow, make_test_timing(10 * MS));
+        assert_eq!(
+            stale_ttl.entry(w2_key).unwrap().spec_bin_state[0],
+            super::ObservationState::Confirmed
+        );
+        assert_eq!(stale_ttl.speculative_duration_for_bin(0, 8, 2), Some(10 * MS));
+
+        // Repeat, but let TTL expire before re-observing: must start fresh as SingleSample.
+        let mut stale_expired = ActionCosts::prepared(&graphs, 8).unwrap();
+        stale_expired.advance_to(1_000, TTL);
+        stale_expired.observe(&w2_shallow, make_test_timing(20 * MS));
+        stale_expired.observe(&w4_shallow, make_test_timing(12 * MS));
+        stale_expired.observe(&w4_shallow, make_test_timing(12 * MS));
+        assert_eq!(
+            stale_expired.entry(w2_key).unwrap().spec_bin_state[0],
+            super::ObservationState::StaleSingleSample
+        );
+        stale_expired.advance_to(TTL + 10_000, TTL);
+        stale_expired.observe(&w2_shallow, make_test_timing(16 * MS));
+        assert_eq!(
+            stale_expired.entry(w2_key).unwrap().spec_bin_state[0],
+            super::ObservationState::SingleSample
+        );
+        stale_expired.observe(&w2_shallow, make_test_timing(5 * MS));
+        assert_eq!(
+            stale_expired.entry(w2_key).unwrap().spec_bin_state[0],
+            super::ObservationState::Confirmed
+        );
+        assert_eq!(stale_expired.speculative_duration_for_bin(0, 8, 2), Some(5 * MS));
     }
 }

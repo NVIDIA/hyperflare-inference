@@ -1078,12 +1078,6 @@ impl CurveCache {
     pub(super) fn is_cached(&self, slot: usize) -> bool {
         self.raw[slot].is_some()
     }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(super) fn has_powered(&self, slot: usize, alpha: f64) -> bool {
-        self.powered.contains_key(&(alpha.to_bits(), slot))
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -4264,8 +4258,16 @@ impl RequestScheduler {
         let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
         let mut cover_cache = PrefillCoverCache::default();
         if kind.is_prefill() {
+            let max_chunk = if self.policy.ttft_max_chunk == 0 {
+                usize::MAX
+            } else {
+                self.policy.ttft_max_chunk
+            };
             self.mixed_candidates_with_curves(output, values, age_price, false, Some(slot), curves);
             for &capacity in self.prefill_catalog(kind) {
+                if capacity > max_chunk {
+                    continue;
+                }
                 self.add_prefill_candidate(
                     output,
                     kind,
@@ -4280,6 +4282,9 @@ impl RequestScheduler {
             }
             if kind == GraphKind::Prefill {
                 for &capacity in &self.terminal_prefill_catalog {
+                    if capacity > max_chunk {
+                        continue;
+                    }
                     self.add_prefill_candidate(
                         output,
                         GraphKind::TerminalPrefill,
