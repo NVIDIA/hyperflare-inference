@@ -1163,6 +1163,13 @@ fn extract_engram_profile(
     };
     let rank_max_tokens: Vec<u64> = ranks.iter().map(rank_engram_max_tokens).collect();
     let max_tokens_all_ranks = rank_max_tokens.iter().copied().max().unwrap_or(0);
+    // In a mixed catalog (at least one partitioned table + at least one unpartitioned table),
+    // every rank's `engram::Index` carries a distinct `Table.partition = Some(rank)`, so
+    // `push_engram_delivery` creates N separate `Shared` delivery groups even on TP; each
+    // group allocates its own staging frames and prefetch queue while resident weight/scale
+    // planes for unpartitioned tables remain deduplicated 1x via `ResidentPlanes`.
+    let per_rank_staging =
+        per_rank_delivery || catalog.tables.iter().any(|t| !t.shards.is_empty());
 
     for table in &catalog.tables {
         let (weight_row_bytes, scale_row_bytes) =
@@ -1199,7 +1206,7 @@ fn extract_engram_profile(
                 .shared_scale_bytes
                 .checked_add(unpartitioned_scale)
                 .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
-            if per_rank_delivery {
+            if per_rank_staging {
                 for ((rank, &max_tokens), rank_profile) in ranks
                     .iter()
                     .zip(&rank_max_tokens)
@@ -4658,7 +4665,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .tables
-            .push(partitioned_table);
+            .push(partitioned_table.clone());
         let mixed_caps =
             DeploymentCapabilities::from_bodies(0, "gb202", &mixed_dep, &ranks).unwrap();
         assert_eq!(
@@ -4675,6 +4682,39 @@ mod tests {
         for rank in &mixed_caps.ranks {
             assert_eq!(rank.engram.weight_bytes, expected_shard_weight);
             assert_eq!(rank.engram.scale_bytes, expected_shard_scale);
+        }
+
+        // 4. Mixed partitioned + unpartitioned TP catalogs share the unpartitioned table's
+        //    resident weight/scale planes 1x while budgeting staging/prefetch per rank (Nx)
+        //    to match `Shared::with_readers` and load-time `check_memory_limit`.
+        let mut mixed_tp_dep = base_dep(None);
+        mixed_tp_dep
+            .engram
+            .as_mut()
+            .unwrap()
+            .tables
+            .push(partitioned_table);
+        let mixed_tp_caps =
+            DeploymentCapabilities::from_bodies(0, "gb202", &mixed_tp_dep, &ranks).unwrap();
+        assert_eq!(
+            mixed_tp_caps.engram.shared_weight_bytes,
+            tp_caps.engram.shared_weight_bytes
+        );
+        assert_eq!(
+            mixed_tp_caps.engram.shared_scale_bytes,
+            tp_caps.engram.shared_scale_bytes
+        );
+        assert_eq!(mixed_tp_caps.engram.shared_staging_bytes, 0);
+        assert_eq!(mixed_tp_caps.engram.shared_prefetch_queue_bytes, 0);
+        let expected_mixed_tp_staging = mixed_caps.ranks[0].engram.staging_bytes;
+        let expected_mixed_tp_prefetch = mixed_caps.ranks[0].engram.prefetch_queue_bytes;
+        assert!(expected_mixed_tp_staging > tp_caps.engram.shared_staging_bytes);
+        assert!(expected_mixed_tp_prefetch > tp_caps.engram.shared_prefetch_queue_bytes);
+        for rank in &mixed_tp_caps.ranks {
+            assert_eq!(rank.engram.weight_bytes, expected_shard_weight);
+            assert_eq!(rank.engram.scale_bytes, expected_shard_scale);
+            assert_eq!(rank.engram.staging_bytes, expected_mixed_tp_staging);
+            assert_eq!(rank.engram.prefetch_queue_bytes, expected_mixed_tp_prefetch);
         }
     }
 }

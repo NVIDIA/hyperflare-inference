@@ -2156,32 +2156,6 @@ impl StateFile {
 /// groups are deployment/rank scoped. Every other retained byte — unclassified
 /// captures, residual state, module globals — is appended to one per-rank
 /// initial-state payload with signed slices.
-#[allow(dead_code)]
-fn rank_plan(
-    rank: &RankOutput,
-    rank_index: u32,
-    tensor_parallel: u32,
-    peers: &[wire::PeerMemory],
-    staging: &Path,
-    deployment_id: &str,
-    cache: Option<&helios_core::core::cache::Root>,
-    leases: &mut LeaseMap,
-) -> Result<helios_core::core::export::PublishRank> {
-    let mut atom_sources = BTreeMap::new();
-    rank_plan_with_atoms(
-        rank,
-        rank_index,
-        tensor_parallel,
-        false,
-        peers,
-        staging,
-        deployment_id,
-        cache,
-        leases,
-        &mut atom_sources,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn rank_plan_with_atoms(
     rank: &RankOutput,
@@ -7311,15 +7285,18 @@ mod payload_export_tests {
         let replan_staging = directory.path().join("replan-stage");
         fs::create_dir_all(&replan_staging)?;
         let mut leases = LeaseMap::new();
-        let plan = rank_plan(
+        let mut atom_sources = BTreeMap::new();
+        let plan = rank_plan_with_atoms(
             &with_extents,
             0,
             1,
+            false,
             &[],
             &replan_staging,
             "sm120-tp1",
             Some(&root),
             &mut leases,
+            &mut atom_sources,
         )?;
         assert!(leases.contains_key(&dir_id));
         assert!(leases.contains_key(&seg0_id));

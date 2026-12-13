@@ -139,10 +139,12 @@ std::wstring cache_added_date(std::wstring_view version) {
     }
     if (suffix.size() != 12 || !digits(suffix)) return {};
     const auto build = version.substr(0, separator);
-    if (build.find(L"-tp") == std::wstring_view::npos) {
-        const auto dp = build.rfind(L"-dp");
-        if (dp == std::wstring_view::npos || dp == 0) return {};
-        const auto sizes = build.substr(dp + 3);
+    const auto layout_sep = build.rfind(L'-');
+    if (layout_sep == std::wstring_view::npos || layout_sep == 0) return {};
+    const auto layout = build.substr(layout_sep + 1);
+    if (!layout.starts_with(L"tp")) {
+        if (!layout.starts_with(L"dp")) return {};
+        const auto sizes = layout.substr(2);
         const auto ep = sizes.find(L"ep");
         if (ep == std::wstring_view::npos) return {};
         const auto width = sizes.substr(0, ep);
