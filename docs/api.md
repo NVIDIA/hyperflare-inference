@@ -1,10 +1,10 @@
 # Native inference APIs
 
-Helios serves the loaded runtime core through four generation protocols, two
-classification/decision routes, and OpenAI/Ollama discovery endpoints sharing
-one tokenizer, prompt encoder, image processor, sampling contract, scheduler,
-prefix cache, and CUDA graph catalog. Clients execute tools and return results
-in subsequent turns.
+Helios serves the loaded runtime core through generation, tokenization,
+classification, and discovery endpoints. The endpoints share the core's
+tokenizer, prompt encoder, and image processor. Generation also uses the
+core's sampling contract, scheduler, prefix cache, and CUDA graph catalog.
+Clients execute tools and return results in subsequent turns.
 
 | Route | Input | Output |
 | --- | --- | --- |
@@ -21,16 +21,40 @@ in subsequent turns.
 
 ## Tokenization
 
-`POST /tokenize` accepts a string `prompt` or chat `messages`, an optional
-`model`, and `return_token_strs` (default false). The response contains
-`tokens`, `count`, `max_model_len`, and `token_strs` (null unless requested).
-Raw text defaults to `add_special_tokens: true`. Chat defaults to
-`add_special_tokens: false` and uses the loaded core's prompt encoder. Pass the
-same prompt options as Chat Completions, including `tools`, `tool_choice`,
-`reasoning_effort`, and `response_format`, to include their effect on the input.
-Chat uses the loaded template and image processor. Per-request replacement
-templates and multimodal processor overrides are unsupported. The route uses
-server authentication and bounded frontend work. It submits no generation.
+`POST /tokenize` accepts exactly one non-null `prompt` (string) or `messages`
+(chat array), an optional `model`, and `return_token_strs` (default false).
+The response contains `tokens`, `count`, `max_model_len`, and `token_strs`
+(null unless requested). `max_model_len` is the combined prompt and generation
+context limit. The route can count longer inputs than generation admits so
+clients can decide how much to trim, rejecting counts strictly greater than
+four times the context limit. `token_strs` entries are null for input-only
+vision IDs that have no vocabulary string.
+Raw text defaults to `add_special_tokens: true`. An empty raw prompt returns
+the IDs produced by the tokenizer for an empty string. Chat rejects
+`add_special_tokens: true`: the loaded core's prompt encoder owns chat special
+tokens and Chat Completions never runs the tokenizer post-processor, so a
+second pass could only diverge from what generation would submit. Chat
+defaults to `add_special_tokens: false` and uses the loaded core's prompt
+encoder. Pass the same prompt options as Chat Completions, including `tools`,
+`tool_choice`, `reasoning_effort`, `response_format`, `max_tokens` or
+`max_completion_tokens`, template-context keys (`documents`,
+`enable_thinking`), and continuation options, to include their effect on the
+input; fields the pipeline parses but only echoes in the response, such
+as `metadata`, are accepted and never change the count. Chat uses the loaded
+template and image processor. Fields outside the honoured set are rejected by
+name on both input shapes, including prompt truncation (`truncation` values
+other than `false`, non-null `max_length`, `truncate_prompt_tokens`, or
+`truncation_side`), vLLM tokenization options the route cannot honour
+(`tokenization_kwargs`, `return_offsets_mapping`,
+`chat_template_content_format`, `tools_in_user_message`), request-supplied
+templates, non-empty overrides for multimodal processing or media loading
+(an empty map counts as omitted), response- and sampling-side fields that
+cannot affect the input (`logprobs`, `top_logprobs`, `logprob_token_ids`),
+and fields belonging to the other API protocols (`thinking`, `include`,
+`max_output_tokens`); explicit `null` values for omitted fields are accepted
+as absent. The route follows the generation routes' authentication, wake, and
+admission rules, counts every request that reaches it toward
+`flare_http_requests_total{api="tokenize"}`, and submits no generation.
 
 ## Model discovery
 
