@@ -364,7 +364,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
                             buffer: "tokens", offset: 8 + index * 80 * 1024 * 1024 / parts, bytes,
                         }).collect();
                     let mut packets = 0;
-                    wire::prepare(&manifest, Fence(7), 0, true, true, &uploads, |tag, data| {
+                    wire::prepare_into(&mut Vec::new(), &manifest, Fence(7), 0, true, true, &uploads, |tag, data| {
                         assert!(data.len() <= 64 * 1024 * 1024);
                         assert_eq!(tag, if packets == 0 { PREPARE_MORE } else { PREPARE });
                         packets += 1;
@@ -409,7 +409,7 @@ fn small_prepare_preserves_one_packet_and_upload_extents() {
     let (sender, receiver) = crate::execution::rank_stream::test_pair().unwrap();
     let mut sender = Channel::new(sender).unwrap();
     let mut receiver = Channel::new(receiver).unwrap();
-    wire::prepare(&manifest, Fence(3), 0, false, false, &input, |tag, data| {
+    wire::prepare_into(&mut Vec::new(), &manifest, Fence(3), 0, false, false, &input, |tag, data| {
         assert_eq!(tag, PREPARE);
         sender.send(tag, data)
     }).unwrap();
@@ -720,7 +720,7 @@ fn logprob_uploads_budget_count_and_prefix_wire_bytes_separately() {
     let manifest = super::super::tests::with_logprobs(crate::execution::MAX_LOGPROB_TOKEN_IDS);
     let measure = |uploads: &[Upload<'_>]| {
         let mut size = 0;
-        wire::prepare(&manifest, Fence(1), 0, false, false, uploads, |_, bytes| {
+        wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, uploads, |_, bytes| {
             size += bytes.len();
             Ok(())
         })
@@ -980,7 +980,7 @@ fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
         receive_prepare(&mut rx, &rx_manifest, tag, bytes).unwrap()
     });
     let mut packet_count = 0usize;
-    wire::prepare(&manifest, Fence(1), 0, false, false, &uploads, |tag, packet| {
+    wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &uploads, |tag, packet| {
         packet_count += 1;
         tx.send(tag, packet)
     })
@@ -3149,7 +3149,7 @@ mod handoff_perf_tests {
             offset: 0,
             bytes: &step_bytes,
         }];
-        wire::prepare(&manifest, Fence(1), 0, false, false, &uploads, |tag, data| {
+        wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &uploads, |tag, data| {
             chan.send(tag, data)
         })
         .unwrap();

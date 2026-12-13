@@ -731,14 +731,9 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        let requires_empty_queue = grammar
-            || !self
-                .local
-                .manifest()
-                .graphs
-                .get(graph)
-                .is_some_and(super::GraphDescriptor::can_pipeline);
-        self.submit_step(graph, uploads, requires_empty_queue, grammar)
+        let (requires_empty_queue, blocks_following) =
+            protocol::single_flag_step_barriers(self.local.manifest(), graph, grammar);
+        self.submit_step(graph, uploads, requires_empty_queue, blocks_following)
     }
 
     fn submit_step(

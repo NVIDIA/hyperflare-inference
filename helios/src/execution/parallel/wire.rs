@@ -549,31 +549,8 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     bytes
 }
 
-/// Split validated uploads into bounded packets while preserving element alignment.
-#[cfg(test)]
-pub(super) fn prepare(
-    manifest: &ExecutionManifest,
-    fence: Fence,
-    graph: usize,
-    requires_empty_queue: bool,
-    blocks_following: bool,
-    uploads: &[Upload<'_>],
-    send: impl FnMut(u8, &[u8]) -> Result<()>,
-) -> Result<()> {
-    let mut packet = Vec::new();
-    prepare_into(
-        &mut packet,
-        manifest,
-        fence,
-        graph,
-        requires_empty_queue,
-        blocks_following,
-        uploads,
-        send,
-    )
-}
-
-/// Split validated uploads into bounded packets, reusing `packet` across steps.
+/// Split validated uploads into bounded packets while preserving element alignment,
+/// reusing `packet` across steps.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_into(
     packet: &mut Vec<u8>,
