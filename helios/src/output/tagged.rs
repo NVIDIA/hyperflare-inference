@@ -241,6 +241,7 @@ pub struct TaggedTools<D: ToolDialect> {
     open: String,
     close: String,
     structured: bool,
+    has_strict_tools: bool,
     envelope_start: usize,
     search_from: usize,
     in_json_string: bool,
@@ -334,13 +335,8 @@ impl<D: ToolDialect> TaggedTools<D> {
         message.push_str(" tool call");
         message.into()
     }
-    fn has_strict_tools(&self) -> bool {
-        self.tools
-            .iter()
-            .any(|tool| tool["function"]["strict"].as_bool() == Some(true))
-    }
     fn fallback_eligible(&self) -> bool {
-        D::FALLBACK_MALFORMED && !self.structured && !self.has_strict_tools()
+        D::FALLBACK_MALFORMED && !self.structured && !self.has_strict_tools
     }
     fn reset_after_candidate(&mut self, outer_closed: bool) {
         self.buffer.drain(..self.search_from);
@@ -512,6 +508,7 @@ pub struct TaggedOutput<D: ToolDialect> {
     initial_close: bool,
     mode: Mode,
     structured: bool,
+    has_strict_tools: bool,
     outer_tool_pending: bool,
     buffer: String,
     trim_newlines: usize,
@@ -578,6 +575,10 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
     type Config = OutputConfig;
     fn new(config: OutputConfig) -> Self {
         let tools = !config.tools.is_empty();
+        let has_strict_tools = config
+            .tools
+            .iter()
+            .any(|tool| tool["function"]["strict"].as_bool() == Some(true));
         let definitions: Arc<[Value]> = config.tools.into();
         Self {
             received: 0,
@@ -592,6 +593,7 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
                 OutputStart::ToolBody => Mode::Tool,
             },
             structured: config.structured,
+            has_strict_tools,
             outer_tool_pending: false,
             buffer: String::new(),
             trim_newlines: 0,
@@ -621,6 +623,7 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
                 open: D::OPEN.to_owned(),
                 close: D::CLOSE.to_owned(),
                 structured: config.structured,
+                has_strict_tools,
                 envelope_start: 0,
                 search_from: 0,
                 in_json_string: false,
@@ -978,6 +981,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                                 open: self.tool_open.clone(),
                                 close: self.tool_close.clone(),
                                 structured: self.structured,
+                                has_strict_tools: self.has_strict_tools,
                                 envelope_start,
                                 search_from: 0,
                                 in_json_string: false,
@@ -1375,6 +1379,7 @@ mod tests {
             open: MultiCallDialect::OPEN.into(),
             close: MultiCallDialect::CLOSE.into(),
             structured: false,
+            has_strict_tools: false,
             envelope_start: 0,
             search_from: 0,
             in_json_string: true,
@@ -1422,6 +1427,7 @@ mod tests {
             open: FunctionTags::<true>::OPEN.into(),
             close: FunctionTags::<true>::CLOSE.into(),
             structured: false,
+            has_strict_tools: false,
             envelope_start: 0,
             search_from: 0,
             in_json_string: false,
@@ -1441,6 +1447,7 @@ mod tests {
             open: FunctionTags::<true>::OPEN.into(),
             close: FunctionTags::<true>::CLOSE.into(),
             structured: false,
+            has_strict_tools: false,
             envelope_start: 0,
             search_from: 0,
             in_json_string: false,
@@ -1563,6 +1570,7 @@ mod tests {
             open: "<tool_call>".into(),
             close: "</tool_call>".into(),
             structured: false,
+            has_strict_tools: false,
             envelope_start: 0,
             search_from: 0,
             in_json_string: false,
