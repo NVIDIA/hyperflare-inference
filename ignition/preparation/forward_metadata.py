@@ -148,10 +148,14 @@ class _Storage:
         return _storage, (self.nbytes,)
 
 
-def _tensor(storage, shape, stride, offset, dtype, device, requires_grad, kind):
+def _tensor(storage, shape, stride, offset, dtype, device, requires_grad, kind, is_conj, is_neg):
     with torch._C._DisableTorchDispatch():
         meta = torch.empty(0, dtype=dtype, device='meta').set_(storage, offset, shape, stride)
         meta.requires_grad_(requires_grad)
+        if is_conj:
+            torch._C._set_conj(meta, True)
+        if is_neg:
+            torch._C._set_neg(meta, True)
     value = FakeTensor(_MODE.get(), meta, device)
     if kind is torch.nn.Parameter:
         value._is_param = True
@@ -246,7 +250,7 @@ class _ForwardPickler(pickle.Pickler):
             storage = value.untyped_storage()
             owner = self.storages.setdefault(storage._cdata, _Storage(storage.nbytes()))
             args = (owner, tuple(value.shape), value.stride(), value.storage_offset(),
-                    value.dtype, value.device, value.requires_grad, type(value))
+                    value.dtype, value.device, value.requires_grad, type(value), value.is_conj(), value.is_neg())
             user_attrs = _tensor_user_attributes(value)
             if user_attrs:
                 return _tensor, args, user_attrs, None, None, _set_state

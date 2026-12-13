@@ -58,6 +58,18 @@ def test_metadata_preserves_tensor_aliases_and_offsets():
     assert restored.storage.untyped_storage()._cdata != restored.independent.untyped_storage()._cdata
 
 
+def test_metadata_preserves_lazy_conjugate_and_negative_views():
+    values = torch.tensor([1 + 2j, 3 - 4j])
+    conjugate = values.conj()
+    base, restored, imaginary = loads(dumps((values, conjugate, conjugate.imag)))
+
+    assert (base.is_conj(), restored.is_conj(), imaginary.is_neg()) == (False, True, True)
+    storage = base.untyped_storage()._cdata
+    assert restored.untyped_storage()._cdata == imaginary.untyped_storage()._cdata == storage
+    assert restored.resolve_conj().untyped_storage()._cdata != storage
+    assert imaginary.resolve_neg().untyped_storage()._cdata != storage
+
+
 def test_metadata_size_is_independent_of_storage_size():
     small = torch.empty(16, device='meta')
     large = torch.empty(1 << 35, device='meta')
