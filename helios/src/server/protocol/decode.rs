@@ -7,6 +7,7 @@
 use super::{Decoded, Protocol};
 use crate::{
     Result,
+    scheduler::ServiceTier,
     server::{inference::*, observation::ObservationOptions},
 };
 use serde_json::{Value, json};
@@ -611,8 +612,25 @@ fn responses_text_format(body: &Value) -> Result<Option<(Option<Constraint>, Val
     }
 }
 
-fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)> {
+fn options(
+    body: &Value,
+    protocol: Protocol,
+    request_priority: bool,
+) -> Result<(Options, Option<Value>)> {
     let mut options = Options::default();
+    if request_priority && present(body, "priority") {
+        return Err(unsupported("priority is not supported; use service_tier"));
+    }
+    if request_priority && present(body, "service_tier") {
+        options.service_tier = match (protocol, field(body, "service_tier")?) {
+            (_, "auto") | (Protocol::Messages, "standard_only") => ServiceTier::Standard,
+            (Protocol::Messages, _) => return Err(unsupported("service_tier must be auto or standard_only")),
+            (_, "default") => ServiceTier::Standard,
+            (_, "priority") => ServiceTier::Priority,
+            (_, "flex") => ServiceTier::Flex,
+            _ => return Err(unsupported("service_tier must be auto, default, priority or flex")),
+        };
+    }
     options.sampling = serde_json::from_value(body.clone())
         .map_err(|e| format!("invalid sampling options: {e}"))?;
     if let Some(budget) = body.get("thinking_token_budget").filter(|v| !v.is_null()) {
@@ -915,6 +933,15 @@ fn generation_logprobs(protocol: Protocol, body: &Value) -> Result<Option<Logpro
 }
 
 pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Decoded> {
+    decode_with_priority(protocol, body, count, false)
+}
+
+pub(crate) fn decode_with_priority(
+    protocol: Protocol,
+    body: Value,
+    count: bool,
+    request_priority: bool,
+) -> Result<Decoded> {
     body.as_object().ok_or("request must be a JSON object")?;
     reject(
         &body,
@@ -934,7 +961,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         if present(&body, "truncation") && body["truncation"] != "disabled" {
             return Err(unsupported("automatic truncation is not supported"));
         }
-        if present(&body, "service_tier")
+        if !request_priority && present(&body, "service_tier")
             && body["service_tier"] != "auto"
             && body["service_tier"] != "default"
         {
@@ -1061,7 +1088,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             }
         }
     }
-    let (mut options, text_format) = options(&body, protocol)?;
+    let (mut options, text_format) = options(&body, protocol, request_priority)?;
     if protocol == Protocol::Messages && !count && options.output_limit.is_none() {
         return Err("max_tokens is required".into());
     }
@@ -1835,6 +1862,74 @@ mod native_prompt_tests {
             let plain = decode(protocol, plain, false).unwrap();
             assert!(decoded.request.checkpoint_hints.is_empty());
             assert_eq!(decoded.request, plain.request);
+        }
+    }
+
+    #[test]
+    fn service_tier_reaches_admission_without_changing_prompt_tokens() {
+        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV4);
+        for (protocol, mut body) in [
+            (Protocol::Chat, json!({"messages":[{"role":"user","content":"hello"}]})),
+            (Protocol::Messages, json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":4})),
+            (Protocol::Responses, json!({"input":"hello"})),
+            (Protocol::Completions, json!({"prompt":"hello"})),
+        ] {
+            // Without the experiment only Responses validates service_tier.
+            for tier in [json!("auto"), json!("default"), json!("flex"), json!("priority"),
+                         json!("standard_only"), json!(false), Value::Null] {
+                let mut legacy = body.clone();
+                legacy["priority"] = json!(1);
+                legacy["service_tier"] = tier.clone();
+                let decoded = decode(protocol, legacy.clone(), false);
+                if protocol == Protocol::Responses && !tier.is_null() && tier != "auto" && tier != "default" {
+                    assert!(matches!(decoded, Err(crate::Error::Admission(crate::AdmissionError::Feature(_)))));
+                } else {
+                    assert_eq!(decoded.unwrap().request.options.service_tier, ServiceTier::Standard);
+                }
+                if protocol == Protocol::Messages {
+                    assert!(decode(protocol, legacy, true).is_ok());
+                }
+            }
+            let prepare = |body| {
+                let decoded = decode_with_priority(protocol, body, false, true).unwrap();
+                crate::server::request::prepare_inference(
+                    &frontend, None, &compiler, &config, &decoded.request, 0, false,
+                ).unwrap().prompt
+            };
+            let baseline = prepare(body.clone());
+            assert_eq!(baseline.service_tier, ServiceTier::Standard);
+            for (name, tier) in [
+                ("auto", ServiceTier::Standard),
+                ("standard_only", ServiceTier::Standard),
+                ("default", ServiceTier::Standard),
+                ("priority", ServiceTier::Priority),
+                ("flex", ServiceTier::Flex),
+            ] {
+                body["service_tier"] = name.into();
+                let valid = name == "auto" || (protocol == Protocol::Messages) == (name == "standard_only");
+                if protocol == Protocol::Messages {
+                    assert_eq!(decode_with_priority(protocol, body.clone(), true, true).is_ok(), valid);
+                }
+                if valid {
+                    let prompt = prepare(body.clone());
+                    assert_eq!(prompt.service_tier, tier);
+                    assert_eq!(prompt.tokens, baseline.tokens);
+                } else {
+                    assert!(matches!(decode_with_priority(protocol, body.clone(), false, true),
+                        Err(crate::Error::Admission(crate::AdmissionError::Feature(_)))));
+                }
+            }
+            body["service_tier"] = Value::Null;
+            let null_tier = prepare(body.clone());
+            assert_eq!(null_tier.service_tier, ServiceTier::Standard);
+            assert_eq!(null_tier.tokens, baseline.tokens);
+            body["priority"] = Value::Null;
+            let null_priority = prepare(body.clone());
+            assert_eq!(null_priority.service_tier, ServiceTier::Standard);
+            assert_eq!(null_priority.tokens, baseline.tokens);
+            body["priority"] = 1.into();
+            body["service_tier"] = "auto".into();
+            assert!(decode_with_priority(protocol, body, false, true).is_err());
         }
     }
 

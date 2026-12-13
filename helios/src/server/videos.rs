@@ -2366,6 +2366,7 @@ mod tests {
         let response_model =
             super::models::response_name(runtime.config(), &served_names).to_owned();
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: super::super::ServingRuntime::Diffusion(runtime.clone()),
@@ -3118,6 +3119,7 @@ mod tests {
             super::models::response_name(runtime.config(), &served_names).to_owned();
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let state = Arc::new(HttpState {
+            request_priority: false,
             first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: super::super::ServingRuntime::Diffusion(runtime.clone()),

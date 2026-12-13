@@ -158,10 +158,12 @@ fn decode_request(
     encoding: &str,
     limit: usize,
     count: bool,
+    request_priority: bool,
 ) -> std::result::Result<protocol::Decoded, PreparationError> {
     let (body, decoded_bytes) = decode_json_body(bytes, encoding, limit)
         .map_err(|(status, message)| PreparationError::Http(status, message))?;
-    let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
+    let mut decoded = protocol::decode_with_priority(protocol, body, count, request_priority)
+        .map_err(preparation_error)?;
     if decoded.request.tools.iter().any(|tool| tool.strict) {
         protocol::attach_raw_strict_tool_parameters(
             protocol,
@@ -423,8 +425,10 @@ pub(super) async fn start_generation(
     let preparation = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
-        let mut decoded =
-            decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        let mut decoded = decode_request(
+            protocol, &bytes, &encoding, prepare_state.max_body_bytes, count,
+            prepare_state.request_priority,
+        )?;
         decoded.request.options.cache_write_policy = cache_write_policy;
         if is_websocket {
             decoded.stream = true;
@@ -1327,6 +1331,36 @@ mod tests {
     use super::*;
     use std::io::Write;
     #[test]
+    fn service_tier_requires_a_string_when_present() {
+        for (protocol, body) in [
+            (Protocol::Chat, r#"{"messages":[{"role":"user","content":"x"}],"service_tier":null,"priority":null}"#),
+            (Protocol::Messages, r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":4,"service_tier":null,"priority":null}"#),
+            (Protocol::Responses, r#"{"input":"x","service_tier":null,"priority":null}"#),
+            (Protocol::Completions, r#"{"prompt":"x","service_tier":null,"priority":null}"#),
+        ] {
+            let Ok(decoded) = decode_request(protocol, body.as_bytes(), "identity", 1024, false, true) else {
+                panic!("null service_tier/priority must default to Standard for {protocol:?}");
+            };
+            assert_eq!(decoded.request.options.service_tier, crate::scheduler::ServiceTier::Standard);
+        }
+        for value in ["true", "[]", "{}", "1", "1.5"] {
+            let body = format!(r#"{{"prompt":"x","service_tier":{value}}}"#);
+            assert!(matches!(
+                decode_request(Protocol::Completions, body.as_bytes(), "identity", 1024, false, true),
+                Err(PreparationError::Http(StatusCode::BAD_REQUEST, message)) if message.to_string().contains("service_tier")
+            ), "{value}");
+        }
+        for value in ["0", "1", "false", r#""high""#] {
+            let body = format!(r#"{{"prompt":"x","priority":{value}}}"#);
+            assert!(matches!(
+                decode_request(Protocol::Completions, body.as_bytes(), "identity", 1024, false, true),
+                Err(PreparationError::Failure(Error::Admission(AdmissionError::Feature(message))))
+                    if message.to_string().contains("service_tier")
+            ), "{value}");
+        }
+    }
+
+    #[test]
     fn failure_logs_include_utc_time_request_stage_and_typed_code() {
         let error = Error::admission(AdmissionError::Capacity, "full\nretry");
         assert_eq!(
@@ -1520,7 +1554,7 @@ mod tests {
         let admit = |protocol: Protocol,
                      raw_body: &str|
          -> std::result::Result<_, PreparationError> {
-            let decoded = decode_request(protocol, raw_body.as_bytes(), "identity", 65_536, false)?;
+            let decoded = decode_request(protocol, raw_body.as_bytes(), "identity", 65_536, false, false)?;
             request::compile_strict_validators_requiring_raw(&compiler, &decoded.request)
                 .map_err(preparation_error)
         };
@@ -1640,6 +1674,7 @@ mod tests {
             chat_ok.as_bytes(),
             "identity",
             65_536,
+            false,
             false,
         )
         .ok()
