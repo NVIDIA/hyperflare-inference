@@ -415,9 +415,6 @@ fn is_multi_host_run(args: &cli::Run) -> bool {
         || !args.hosts.is_empty()
         || args.roce_ring
         || args.roce_chain
-        || args.roce_proxy
-        || args.roce_hairpin
-        || args.prestaged
 }
 
 fn configure_core_devices(
@@ -425,9 +422,9 @@ fn configure_core_devices(
     core: &flare_helios::runtime_core::AuthorizedCore,
     progress: &mut StartupProgress,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cluster = flare_helios::runtime_core::core_cluster(core).is_some();
-    let multi_rank = cluster || is_multi_host_run(args);
     if args.gpus.is_empty() {
+        let cluster = flare_helios::runtime_core::core_cluster(core).is_some();
+        let multi_rank = cluster || is_multi_host_run(args);
         let local_ranks = if cluster {
             1
         } else {
@@ -435,8 +432,6 @@ fn configure_core_devices(
         };
         args.serving.select_gpus(local_ranks);
         progress.with_animation_paused(|| environment::configure(&args.gpus, multi_rank))?;
-    } else if multi_rank {
-        environment::ensure_multi_rank_max_connections();
     }
     Ok(())
 }
@@ -562,15 +557,9 @@ fn load_core_with_config(
     };
     if let Ok(names) = flare::trust::catalog_model_names(&root, &review_options) {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let had_gpus = !args.gpus.is_empty();
         configuration
             .apply_model(&mut args.serving, &refs)
             .map_err(|error| error.to_string())?;
-        if !had_gpus && !args.gpus.is_empty() {
-            progress.with_animation_paused(|| {
-                environment::configure(&args.gpus, is_multi_host_run(args))
-            })?;
-        }
     }
     let (authorized, publisher, rank0_capability) =
         trust::load_for_run(&root, args, progress, origin.as_deref())?;
@@ -1154,8 +1143,5 @@ mod tests {
             "--rendezvous",
             "10.0.0.1:29500"
         ])));
-        let mut only_prestaged = parse(&[]);
-        only_prestaged.prestaged = true;
-        assert!(super::is_multi_host_run(&only_prestaged));
     }
 }

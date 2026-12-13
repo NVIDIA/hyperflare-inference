@@ -13,7 +13,10 @@ collective rendezvous across all three launch modes:
 
 All modes share the same native core receiver and ConnectX-7 (CX7) transport; see
 [Orbit](orbit.md) for placement, persistent groups, detached supervision, and metrics
-(controllers need no GPU and may use a different CPU architecture).
+(controllers need no GPU and may use a different CPU architecture). Before CUDA
+initialization, each serving rank applies the launcher environment policy in
+[CLI design](cli-design.md#1-principles), including defaulting
+`CUDA_DEVICE_MAX_CONNECTIONS=32` unless a non-empty value is already set.
 
 Graph input uploads use rank-control packets of at most 64 MiB. Larger input sets split on
 tensor-element boundaries within the prepared input-frame extent; small inputs fit in one
