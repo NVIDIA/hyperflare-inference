@@ -17,6 +17,9 @@ use std::{
 
 pub(super) mod scheduler;
 
+/// `http_requests` slot counting Gemini `generateContent` requests.
+pub(super) const GEMINI_REQUESTS: usize = 9;
+
 pub(super) fn input_metrics(
     stats: flare_selene::input::InputStats,
     preparation: crate::frontend::images::ImagePreparationCounts,
@@ -515,7 +518,7 @@ pub(super) struct Metrics {
     speculative_draft_tokens: u64,
     pub(super) finished: [AtomicU64; FinishReason::LABELS.len()],
     pub admitted: AtomicU64,
-    pub http_requests: [AtomicU64; 9],
+    pub http_requests: [AtomicU64; 10],
     pub completed: AtomicU64,
     request_e2e: Histogram<21>,
     request_choices: Histogram<6>,
@@ -1543,6 +1546,7 @@ impl Metrics {
             "images_edits",
             "tokenize",
             "videos",
+            "gemini",
         ]
         .into_iter()
         .zip(&self.http_requests)

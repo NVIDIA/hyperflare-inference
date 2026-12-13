@@ -141,8 +141,8 @@ pub struct ServerConfig {
     pub event_capacity: usize,
     pub frontend_workers: usize,
     pub max_body_bytes: usize,
-    /// Serving key; every authenticated route also accepts `x-api-key`.
-    /// `/health` and `/metrics` are unauthenticated.
+    /// Serving key; every authenticated route also accepts `x-api-key` and
+    /// `x-goog-api-key`. `/health` and `/metrics` are unauthenticated.
     pub api_key: Option<String>,
     /// Exact browser origins (`http://host[:port]` or `https://host[:port]`) allowed
     /// for cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests.
@@ -1476,6 +1476,7 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         )
         .route("/v1/systemone", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/decisions", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1beta/models/{*method}", post(http::gemini_generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/sleep", get(sleep_status_handler).post(sleep_handler))
         .route("/v1/wake_up", post(wake_up_handler))
         .route("/v1/cache/reset", post(cache_reset_handler))
@@ -2311,18 +2312,20 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: Next) -> Response {
-    let protocol = protocol::Protocol::from_path(request.uri().path());
     if let Some(key) = &state.api_key {
         let authorization = request.headers().get(axum::http::header::AUTHORIZATION);
         let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
         let x_api_key = request.headers().get("x-api-key").map(|v| v.as_bytes());
+        let x_goog_api_key = request.headers().get("x-goog-api-key").map(|v| v.as_bytes());
         let valid = (authorization.is_none() || bearer.is_some())
             && bearer
                 .or(x_api_key)
+                .or(x_goog_api_key)
                 .is_some_and(|v| constant_time_eq(v, key.as_bytes()))
             && bearer
                 .into_iter()
                 .chain(x_api_key)
+                .chain(x_goog_api_key)
                 .all(|v| constant_time_eq(v, key.as_bytes()));
         if !valid {
             if request
@@ -2334,8 +2337,8 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: 
                 return tonic::Status::unauthenticated("missing or invalid API key")
                     .into_http::<axum::body::Body>();
             }
-            return http::error(
-                protocol,
+            return http::route_error(
+                request.uri().path(),
                 StatusCode::UNAUTHORIZED,
                 "missing or invalid API key",
             );

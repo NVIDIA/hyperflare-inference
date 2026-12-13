@@ -13164,6 +13164,8 @@ async fn http_final_responses_carry_request_timings_for_every_protocol() {
                 reason: "stop",
                 stop_sequence: None,
                 termination: crate::output::Termination::Eos,
+                arrival_ns: incoming[0].arrival_ns,
+                times: incoming[0].record.times,
             });
             let response = response_task.await.unwrap();
             assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");

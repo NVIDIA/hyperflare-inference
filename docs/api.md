@@ -1,9 +1,10 @@
 # Native inference APIs
 
 Helios serves the loaded runtime core through generation, tokenization,
-classification, and discovery endpoints. The endpoints share the core's
-tokenizer, prompt encoder, and image processor. Generation also uses the
-core's sampling contract, scheduler, prefix cache, and CUDA graph catalog.
+classification, and discovery endpoints, plus a Gemini `generateContent`
+adapter. The endpoints share the core's tokenizer, prompt encoder, and image
+processor. Generation also uses the core's sampling contract, scheduler,
+prefix cache, and CUDA graph catalog.
 Clients execute tools and return results in subsequent turns.
 
 | Route | Input | Output |
@@ -17,6 +18,9 @@ Clients execute tools and return results in subsequent turns.
 | `GET /v1/responses/{id}` / `DELETE /v1/responses/{id}` | Stored response ID (`store: true`) | Stored `response` object or `response.deleted` confirmation |
 | `GET /v1/responses` | WebSocket upgrade (`response.create`, `response.cancel`) | Named Responses JSON events over the persistent socket |
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
+| `GET /v1beta/models` | — | Gemini model resources |
+| `POST /v1beta/models/{model}:generateContent` | Gemini `contents`, `tools`, `generationConfig` | Gemini response; `:streamGenerateContent?alt=sse` streams Gemini chunks |
+| `POST /v1beta/models/{model}:countTokens` | Gemini `contents` | `{"totalTokens": exact prepared input token count}` |
 | `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
 | `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format; rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
 | `POST /v1/videos` | JSON or multipart text prompt, optional `input_reference` image (I2V), `size` (`WxH` or `auto`), `seconds`, steps, seed, `core_parameters` | Asynchronous `video` job object (`queued`) |
@@ -92,6 +96,11 @@ admission rules, counts every request that reaches it toward
   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
   `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
   `/api/chat` and `/api/generate` are unsupported.
+- **Gemini (`GET /v1beta/models`).** Authenticated like the other discovery
+  routes. Lists one resource per name the loaded model answers to (`models/`
+  plus the alias, `version` and `displayName` equal to the alias), the
+  advertised name first, each declaring `generateContent`, `streamGenerateContent`,
+  and `countTokens`.
 
 ## Generation log probabilities
 
@@ -1220,3 +1229,52 @@ missing credentials) and advertising `"continuations-grpc"` in mDNS discovery.
 See [transactional-continuations.md](transactional-continuations.md) for the
 service contract, zero-decode `Append` anchoring, and `flare-code` client
 behavior.
+
+## Gemini generateContent
+
+`POST /v1beta/models/{model}:generateContent` lowers a Gemini
+[`generateContent`](https://ai.google.dev/api/generate-content) request to Chat
+Completions and raises the reply, so it shares admission, scheduling, prefix
+caching, tools, and usage accounting with `/v1/chat/completions`. The model in
+the path is not resolved: generation runs on the loaded model and
+`modelVersion` carries its advertised ID.
+
+- **Request.** `contents` holds `user` and `model` turns of `text` parts (a
+  `thought` part replays as assistant reasoning), `inlineData` images,
+  `functionCall` parts, and `functionResponse` parts (`response.output`, or
+  `response.error` as a failed result; an `id` binds a result to its call, and
+  a result without one pairs with the pending call of the same name, else the
+  oldest unmatched call; `parts` carries inline images). `systemInstruction`
+  is text or a Content.
+  `tools` accepts `functionDeclarations` only, with `parameters` or
+  `parametersJsonSchema` (upper-case Gemini `type` names lower to JSON
+  Schema). `toolConfig.functionCallingConfig` maps `AUTO`, `NONE`, `ANY`, and
+  `VALIDATED`; one `allowedFunctionNames` entry selects that function.
+  `generationConfig` maps `temperature`, `topP`, `topK`, `seed`,
+  `presencePenalty`, `frequencyPenalty`, `maxOutputTokens`, `stopSequences`,
+  and `responseMimeType: application/json` with or without `responseSchema`.
+  `thinkingConfig.thinkingLevel` maps to `reasoning_effort`, `thinkingBudget: 0`
+  to effort `none`, and a positive budget to `thinking_token_budget`;
+  `includeThoughts` decides whether reasoning is returned as `thought` parts.
+  `cachedContent`, built-in tools, `candidateCount` other than 1, non-text
+  `responseModalities`, and logprobs return HTTP 400.
+- **Reply.** `candidates[0].content.parts` holds `thought` parts, `text`, and
+  `functionCall` parts (`name`, `args`, `id`); `finishReason` is `STOP`,
+  `MAX_TOKENS`, or `SAFETY`. `usageMetadata` reports `promptTokenCount`,
+  `candidatesTokenCount` (output without reasoning), `thoughtsTokenCount`,
+  `cachedContentTokenCount`, and `totalTokenCount`.
+- **Streaming.** `:streamGenerateContent?alt=sse` emits one
+  `GenerateContentResponse` per `data:` line and no sentinel: text and thought
+  deltas as they arrive, whole `functionCall` parts with the `finishReason`,
+  then `usageMetadata`. Without `alt=sse` the same chunks return as one JSON
+  array. A failure after the first chunk arrives as a final
+  `{"error": {"code", "message", "status"}}` event.
+- **Token counting.** `POST /v1beta/models/{model}:countTokens` lowers its
+  `contents` the same way and answers `{"totalTokens"}`, the exact size of the
+  rendered prompt.
+- **Authentication and errors.** The serving key is read from `x-goog-api-key`,
+  `x-api-key`, or `Authorization: Bearer`. Every rejection on a `/v1beta/`
+  path uses Google's envelope: `error.code`, `error.message`, and
+  `error.status` such as `UNAUTHENTICATED`, `INVALID_ARGUMENT`, or
+  `RESOURCE_EXHAUSTED`. `flare_http_requests_total{api="gemini"}` counts these
+  requests.
