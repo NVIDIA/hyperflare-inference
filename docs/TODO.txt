@@ -266,12 +266,14 @@
     exports have run on four-GPU and eight-GPU hardware and the per-rank
     counts and printed per-kernel examples have been reviewed.
 
-[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`, `flare orbit sleep`,
-    `flare orbit wake`) on a two-host physical RoCE RDMA deployment (verifying
-    that RDMA memory-region-backed allocations stay mapped across peer sleep
-    and wake and that post-wake collectives match pre-sleep output) and on
-    TP4 Level-1 sleep on a host with enough free DRAM to back up all four
-    ranks. Close when both configurations pass end-to-end on hardware.
+[ ] Qualify discrete-GPU level-1 GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`,
+    `flare orbit sleep`, `flare orbit wake`) on a two-host physical RoCE RDMA
+    deployment (host RAM weight backup and H2D restore across RoCE peers) and
+    on single-host TP4 with enough free host DRAM to back up all four ranks.
+    Two-host physical ConnectX-7 RoCEv2 level-2 sleep and wake (direct HTTP
+    and Orbit) is qualified on unified-memory GB10 hosts, where level-1 sleep
+    is rejected with HTTP 400 by design; see multi-host.md. Close when both
+    discrete level-1 configurations pass end-to-end on hardware.
 
 [ ] Qualify cluster placement on a count-split GB10 partition that reports
     co-scheduled alignment 2; record actual SM geometry and confirm cluster-4
