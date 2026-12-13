@@ -118,7 +118,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         cli::Command::HardwareRevision { gpu_count } => {
             let devices: Vec<_> = (0..gpu_count).collect();
-            environment::configure(&devices)?;
+            environment::configure(&devices, false)?;
             println!("{}", hardware::detect(gpu_count as usize)?);
             return Ok(std::process::ExitCode::SUCCESS);
         }
@@ -194,13 +194,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
     };
     #[cfg(windows)]
-    if args.rank.is_some()
-        || args.rendezvous.is_some()
-        || !args.hosts.is_empty()
-        || args.roce_ring
-        || args.roce_chain
-        || args.prestaged
-    {
+    if is_multi_host_run(&args) {
         return Err("multi-host serving is not supported on Windows".into());
     }
     #[cfg(unix)]
@@ -213,11 +207,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     }
     let bind = args.bind_address();
     let advertise = !args.no_advertise;
+    let multi_host = is_multi_host_run(&args);
     if args.rank.is_some_and(|rank| rank != 0) {
         args.serving.select_gpus(1);
     }
     if !args.gpus.is_empty() {
-        environment::configure(&args.gpus)?;
+        environment::configure(&args.gpus, multi_host)?;
     }
     let key = configuration
         .api_key(args.api_key_file.as_deref())
@@ -414,19 +409,34 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     Ok(std::process::ExitCode::SUCCESS)
 }
 
+fn is_multi_host_run(args: &cli::Run) -> bool {
+    args.rank.is_some()
+        || args.rendezvous.is_some()
+        || !args.hosts.is_empty()
+        || args.roce_ring
+        || args.roce_chain
+        || args.roce_proxy
+        || args.roce_hairpin
+        || args.prestaged
+}
+
 fn configure_core_devices(
     args: &mut cli::Run,
     core: &flare_helios::runtime_core::AuthorizedCore,
     progress: &mut StartupProgress,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let cluster = flare_helios::runtime_core::core_cluster(core).is_some();
+    let multi_rank = cluster || is_multi_host_run(args);
     if args.gpus.is_empty() {
-        let local_ranks = if flare_helios::runtime_core::core_cluster(core).is_some() {
+        let local_ranks = if cluster {
             1
         } else {
             flare_helios::runtime_core::rank_needs(core).len()
         };
         args.serving.select_gpus(local_ranks);
-        progress.with_animation_paused(|| environment::configure(&args.gpus))?;
+        progress.with_animation_paused(|| environment::configure(&args.gpus, multi_rank))?;
+    } else if multi_rank {
+        environment::ensure_multi_rank_max_connections();
     }
     Ok(())
 }
@@ -557,7 +567,9 @@ fn load_core_with_config(
             .apply_model(&mut args.serving, &refs)
             .map_err(|error| error.to_string())?;
         if !had_gpus && !args.gpus.is_empty() {
-            progress.with_animation_paused(|| environment::configure(&args.gpus))?;
+            progress.with_animation_paused(|| {
+                environment::configure(&args.gpus, is_multi_host_run(args))
+            })?;
         }
     }
     let (authorized, publisher, rank0_capability) =
@@ -1103,5 +1115,47 @@ mod tests {
         );
         // The failed load dropped its entry lease, so eviction is possible.
         store.evict(&key, &entry_id).unwrap();
+    }
+
+    #[test]
+    fn is_multi_host_run_detects_single_host_and_multi_host_flags() {
+        let parse = |extra: &[&str]| -> crate::cli::Run {
+            let mut argv = vec!["flare", "run", "core"];
+            argv.extend_from_slice(extra);
+            match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+                crate::cli::Command::Run(run) => *run,
+                _ => panic!("expected run command"),
+            }
+        };
+
+        assert!(!super::is_multi_host_run(&parse(&[])));
+        assert!(!super::is_multi_host_run(&parse(&["--gpus", "0"])));
+        assert!(super::is_multi_host_run(&parse(&["--rank", "0"])));
+        assert!(super::is_multi_host_run(&parse(&["--rank", "1"])));
+        assert!(super::is_multi_host_run(&parse(&[
+            "--rendezvous",
+            "10.0.0.1:29500"
+        ])));
+        assert!(super::is_multi_host_run(&parse(&["--hosts", "peer1"])));
+        assert!(super::is_multi_host_run(&parse(&["--roce-ring"])));
+        assert!(super::is_multi_host_run(&parse(&["--roce-chain"])));
+        assert!(super::is_multi_host_run(&parse(&[
+            "--roce-ring",
+            "--roce-proxy"
+        ])));
+        assert!(super::is_multi_host_run(&parse(&[
+            "--roce-ring",
+            "--roce-hairpin"
+        ])));
+        assert!(super::is_multi_host_run(&parse(&[
+            "--prestaged",
+            "--rank",
+            "0",
+            "--rendezvous",
+            "10.0.0.1:29500"
+        ])));
+        let mut only_prestaged = parse(&[]);
+        only_prestaged.prestaged = true;
+        assert!(super::is_multi_host_run(&only_prestaged));
     }
 }

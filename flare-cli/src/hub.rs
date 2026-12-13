@@ -11,7 +11,7 @@ pub fn token(options: &HubOptions) -> Result<Option<String>> {
 }
 pub fn run_download(args: crate::cli::Download) -> Result<()> {
     if !args.gpus.is_empty() {
-        crate::environment::configure(&args.gpus)?;
+        crate::environment::configure(&args.gpus, false)?;
     }
     let startup = flare_helios::startup::StartupProgress::stderr_rows();
     let entry = download(
