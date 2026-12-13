@@ -445,7 +445,9 @@ RoCEv2 (HTTP 400 level-1 rejection on integrated GB10, physical unified-DRAM
 reclamation on both hosts while retaining RDMA memory-region-backed allocations
 and RoCE device counters, HTTP 503 generation rejection and Orbit `sleeping L2`
 reporting across both ranks while sleeping, and repeated post-wake collective
-serving matching pre-sleep deterministic output). Not qualified: other recipes,
+serving matching pre-sleep greedy output across two sleep/wake cycles (2/2 Orbit
+prompts token-exact; 2/3 HTTP prompts bit-exact, with the third diverging after
+>160 characters at a single TP2 BF16 tie-break)). Not qualified: other recipes,
 other rank counts, discrete-GPU multi-host physical RoCE level-1 sleep and wake
 (host RAM weight backup and H2D restore), live physical
 `--roce-chain` (`Shape::HairpinChain` is covered by route-planning unit tests),
