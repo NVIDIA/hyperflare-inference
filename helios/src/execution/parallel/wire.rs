@@ -555,7 +555,8 @@ pub(super) fn prepare(
     manifest: &ExecutionManifest,
     fence: Fence,
     graph: usize,
-    grammar: bool,
+    requires_empty_queue: bool,
+    blocks_following: bool,
     uploads: &[Upload<'_>],
     send: impl FnMut(u8, &[u8]) -> Result<()>,
 ) -> Result<()> {
@@ -565,8 +566,8 @@ pub(super) fn prepare(
         manifest,
         fence,
         graph,
-        grammar,
-        grammar,
+        requires_empty_queue,
+        blocks_following,
         uploads,
         send,
     )

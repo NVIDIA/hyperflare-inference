@@ -164,33 +164,17 @@ trait ParallelRankEngine {
     fn can_submit(&self, grammar: bool) -> bool;
     fn can_submit_step(
         &self,
-        _graph: usize,
+        graph: usize,
         requires_empty_queue: bool,
         blocks_following: bool,
-    ) -> bool {
-        self.can_submit(requires_empty_queue || blocks_following)
-    }
+    ) -> bool;
     fn next_fence(&self) -> Result<Fence>;
-    fn validate_submission(
-        &mut self,
-        graph: usize,
-        uploads: &[Upload<'_>],
-        grammar: bool,
-    ) -> Result<Option<Fence>>;
     fn validate_submission_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
-    ) -> Result<Option<Fence>> {
-        self.validate_submission(graph, uploads, requires_empty_queue || blocks_following)
-    }
-    fn submit(
-        &mut self,
-        graph: usize,
-        uploads: &[Upload<'_>],
-        grammar: bool,
     ) -> Result<Option<Fence>>;
     fn submit_step(
         &mut self,
@@ -198,9 +182,7 @@ trait ParallelRankEngine {
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
-    ) -> Result<Option<Fence>> {
-        self.submit(graph, uploads, requires_empty_queue || blocks_following)
-    }
+    ) -> Result<Option<Fence>>;
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
         Ok(())
@@ -257,14 +239,6 @@ impl ParallelRankEngine for GraphExecutor {
     fn next_fence(&self) -> Result<Fence> {
         GraphExecutor::next_fence(self)
     }
-    fn validate_submission(
-        &mut self,
-        graph: usize,
-        uploads: &[Upload<'_>],
-        grammar: bool,
-    ) -> Result<Option<Fence>> {
-        GraphExecutor::validate_submission(self, graph, uploads, grammar)
-    }
     fn validate_submission_step(
         &mut self,
         graph: usize,
@@ -279,14 +253,6 @@ impl ParallelRankEngine for GraphExecutor {
             requires_empty_queue,
             blocks_following,
         )
-    }
-    fn submit(
-        &mut self,
-        graph: usize,
-        uploads: &[Upload<'_>],
-        grammar: bool,
-    ) -> Result<Option<Fence>> {
-        GraphExecutor::submit(self, graph, uploads, grammar)
     }
     fn submit_step(
         &mut self,
@@ -404,7 +370,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             let mut reader = Reader(&hello);
             if reader.number()? != index + 1 || reader.number()? != world || reader.0 != expected {
                 return Err(invalid(
-                    "tensor-parallel rank identity, graph I/O schema, or cache ownership layout differs",
+                    "tensor-parallel rank identity, protocol version, graph I/O schema, or cache ownership layout differs",
                 ));
             }
             peers.push(Peer {
@@ -765,7 +731,14 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        self.submit_step(graph, uploads, grammar, grammar)
+        let requires_empty_queue = grammar
+            || !self
+                .local
+                .manifest()
+                .graphs
+                .get(graph)
+                .is_some_and(super::GraphDescriptor::can_pipeline);
+        self.submit_step(graph, uploads, requires_empty_queue, grammar)
     }
 
     fn submit_step(
@@ -784,10 +757,10 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         let mut wd_guard =
             WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
         let Some(descriptor) = self.local.manifest().graphs.get(graph) else {
-            if !self.can_submit(true) {
-                return Ok(None);
-            }
-            return self.local.validate_submission_step(graph, uploads, true, true);
+            return Err(Error::execution(
+                crate::ExecutionError::Upload,
+                "graph index out of range",
+            ));
         };
         let (requires_empty_queue, blocks_following) =
             protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);

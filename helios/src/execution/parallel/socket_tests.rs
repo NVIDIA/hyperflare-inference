@@ -103,7 +103,7 @@ impl TimedBarrier {
 struct EngineState {
     next_fence: u64,
     outstanding: usize,
-    outstanding_frames: VecDeque<(usize, bool)>,
+    outstanding_frames: VecDeque<(Fence, usize, bool)>,
     submitted: Vec<SubmittedFrame>,
     ready_completions: VecDeque<FrameCompletion>,
     tuning_runs: Vec<usize>,
@@ -290,7 +290,7 @@ impl ParallelRankEngine for MockEngine {
         let state = self.control.state.lock().unwrap();
         state.shutdown.is_none()
             && state.outstanding < 2
-            && !state.outstanding_frames.iter().any(|&(_, blocks)| blocks)
+            && !state.outstanding_frames.iter().any(|&(_, _, blocks)| blocks)
             && (!grammar || state.outstanding == 0)
     }
 
@@ -311,7 +311,7 @@ impl ParallelRankEngine for MockEngine {
                 state
                     .outstanding_frames
                     .iter()
-                    .all(|&(g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
+                    .all(|&(_, g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
             });
         let must_be_empty = protocol::step_requires_empty_queue(
             descriptor.kind,
@@ -321,28 +321,13 @@ impl ParallelRankEngine for MockEngine {
         );
         state.shutdown.is_none()
             && state.outstanding < 2
-            && !state.outstanding_frames.iter().any(|&(_, blocks)| blocks)
+            && !state.outstanding_frames.iter().any(|&(_, _, blocks)| blocks)
             && (!must_be_empty || state.outstanding == 0)
     }
 
     fn next_fence(&self) -> Result<Fence> {
         let state = self.control.state.lock().unwrap();
         Ok(Fence(state.next_fence))
-    }
-
-    fn validate_submission(
-        &mut self,
-        graph: usize,
-        uploads: &[Upload<'_>],
-        grammar: bool,
-    ) -> Result<Option<Fence>> {
-        let requires_empty_queue = grammar
-            || !self
-                .manifest
-                .graphs
-                .get(graph)
-                .is_some_and(super::super::GraphDescriptor::can_pipeline);
-        self.validate_submission_step(graph, uploads, requires_empty_queue, grammar)
     }
 
     fn validate_submission_step(
@@ -377,7 +362,7 @@ impl ParallelRankEngine for MockEngine {
                     state
                         .outstanding_frames
                         .iter()
-                        .all(|&(g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
+                        .all(|&(_, g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
                 },
             );
         let must_be_empty = protocol::step_requires_empty_queue(
@@ -387,27 +372,12 @@ impl ParallelRankEngine for MockEngine {
             pending_matches_predecessor,
         );
         if state.outstanding >= 2
-            || state.outstanding_frames.iter().any(|&(_, blocks)| blocks)
+            || state.outstanding_frames.iter().any(|&(_, _, blocks)| blocks)
             || (must_be_empty && state.outstanding != 0)
         {
             return Ok(None);
         }
         Ok(Some(Fence(state.next_fence)))
-    }
-
-    fn submit(
-        &mut self,
-        graph: usize,
-        uploads: &[Upload<'_>],
-        grammar: bool,
-    ) -> Result<Option<Fence>> {
-        let requires_empty_queue = grammar
-            || !self
-                .manifest
-                .graphs
-                .get(graph)
-                .is_some_and(super::super::GraphDescriptor::can_pipeline);
-        self.submit_step(graph, uploads, requires_empty_queue, grammar)
     }
 
     fn submit_step(
@@ -417,8 +387,11 @@ impl ParallelRankEngine for MockEngine {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        if graph >= self.manifest.graphs.len() {
+            return Err(invalid("mock graph out of bounds"));
+        }
         self.manifest.check_async_transfers()?;
-        let (_, blocks_following) = protocol::effective_step_barriers(
+        let (requires_empty_queue, blocks_following) = protocol::effective_step_barriers(
             &self.manifest.graphs[graph],
             requires_empty_queue,
             blocks_following,
@@ -431,11 +404,32 @@ impl ParallelRankEngine for MockEngine {
             {
                 return result.clone();
             }
+            let pending_matches_predecessor =
+                protocol::trailing_barrier_predecessor(self.manifest.graphs[graph].kind)
+                    .is_some_and(|pred| {
+                        state
+                            .outstanding_frames
+                            .iter()
+                            .all(|&(_, g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
+                    });
+            let must_be_empty = protocol::step_requires_empty_queue(
+                self.manifest.graphs[graph].kind,
+                requires_empty_queue,
+                blocks_following,
+                pending_matches_predecessor,
+            );
+            if state.shutdown.is_some()
+                || state.outstanding >= 2
+                || state.outstanding_frames.iter().any(|&(_, _, blocks)| blocks)
+                || (must_be_empty && state.outstanding != 0)
+            {
+                return Ok(None);
+            }
             state.commit_barrier.clone()
         };
         if let Some(barrier) = barrier {
             // Simulate a blocking multi-GPU collective inside cuGraphLaunch: rank 0 must
-            // publish COMMIT to every peer before entering local.submit(), otherwise this
+            // publish COMMIT to every peer before entering local.submit_step(), otherwise this
             // bounded cross-rank barrier returns Err within 10s so ParallelCoordinator poisons cleanly.
             barrier.wait()?;
         }
@@ -443,7 +437,9 @@ impl ParallelRankEngine for MockEngine {
         let fence = Fence(state.next_fence);
         state.next_fence += 1;
         state.outstanding += 1;
-        state.outstanding_frames.push_back((graph, blocks_following));
+        state
+            .outstanding_frames
+            .push_back((fence, graph, blocks_following));
         state.submitted.push(SubmittedFrame {
             fence,
             graph,
@@ -470,7 +466,15 @@ impl ParallelRankEngine for MockEngine {
         self.manifest.check_async_transfers()?;
         let mut state = self.control.state.lock().unwrap();
         state.outstanding = state.outstanding.saturating_sub(1);
-        state.outstanding_frames.pop_front();
+        if let Some(pos) = state
+            .outstanding_frames
+            .iter()
+            .position(|&(fence, graph, _)| {
+                fence == completion.fence && graph == completion.graph_index
+            })
+        {
+            state.outstanding_frames.remove(pos);
+        }
         self.control.changed.notify_all();
         Ok(Some(completion))
     }
@@ -964,7 +968,7 @@ fn pipelined_commit_services_the_socket_without_a_local_fence_wake() {
         channel.receive(STARTED).unwrap();
         for seq in 1..=2 {
             let fence = Fence(seq);
-            wire::prepare(&manifest, fence, 0, false, &[], |tag, bytes| channel.send(tag, bytes)).unwrap();
+            wire::prepare(&manifest, fence, 0, false, false, &[], |tag, bytes| channel.send(tag, bytes)).unwrap();
             assert_eq!(read_identity(&channel.receive(READY).unwrap()).unwrap(), (fence, 0));
             if seq == 2 {
                 // Two decisions after READY distinguish skipping the first fence-only park
@@ -1021,7 +1025,7 @@ fn assert_ready_withheld_for_offload((root_stream, peer_stream): (RankStream, Ra
     assert!(root_chan.receive(STARTED).unwrap().is_empty());
 
     // Prepare and commit frame 1 so the peer holds an active CopyEngineGate lease.
-    wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+    wire::prepare(&manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1054,7 +1058,7 @@ fn assert_ready_withheld_for_offload((root_stream, peer_stream): (RankStream, Ra
     // Send PREPARE for frame 2: wait until the peer has validated frame 2, passed the
     // should_drain_for_offload() check, and parked in the active loop, then verify READY
     // was held rather than emitted while frame 1 remains active.
-    wire::prepare(&manifest, Fence(2), 0, false, &[], |tag, bytes| {
+    wire::prepare(&manifest, Fence(2), 0, false, false, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1113,7 +1117,7 @@ fn peer_control_loop_rejects_protocol_violations() {
     assert_eq!(wait_channel_message(&mut root_chan).unwrap().0, HELLO);
     root_chan.send(READY, &[]).unwrap();
     assert!(root_chan.receive(STARTED).unwrap().is_empty());
-    wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+    wire::prepare(&manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1135,7 +1139,7 @@ fn peer_control_loop_rejects_protocol_violations() {
         let _guard = gate.enter_peer_graph().unwrap();
     }
     assert!(gate.should_yield_to_offload());
-    wire::prepare(&manifest, Fence(2), 0, false, &[], |tag, bytes| {
+    wire::prepare(&manifest, Fence(2), 0, false, false, &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1172,7 +1176,7 @@ fn peer_control_loop_rejects_protocol_violations() {
         assert!(root_chan.receive(STARTED).unwrap().is_empty());
         let expected = match case {
             "bad-prepare-graph" => {
-                wire::prepare(&manifest, Fence(1), 99, false, &[], |tag, bytes| {
+                wire::prepare(&manifest, Fence(1), 99, false, false, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1183,7 +1187,7 @@ fn peer_control_loop_rejects_protocol_violations() {
                 "commit arrived without preparation"
             }
             "commit-mismatch" => {
-                wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+                wire::prepare(&manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1195,7 +1199,7 @@ fn peer_control_loop_rejects_protocol_violations() {
                 "commit identity differs"
             }
             "double-prepare" => {
-                wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+                wire::prepare(&manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1203,7 +1207,7 @@ fn peer_control_loop_rejects_protocol_violations() {
                     read_identity(&root_chan.receive(READY).unwrap()).unwrap(),
                     (Fence(1), 0)
                 );
-                wire::prepare(&manifest, Fence(2), 0, false, &[], |tag, bytes| {
+                wire::prepare(&manifest, Fence(2), 0, false, false, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1687,7 +1691,7 @@ fn drain_and_release_invariants_across_normal_inflight_and_failure_shutdowns() {
         assert!(root_chan.receive(STARTED).unwrap().is_empty());
         match case {
             "drain-prepared" => {
-                wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+                wire::prepare(&manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1703,7 +1707,7 @@ fn drain_and_release_invariants_across_normal_inflight_and_failure_shutdowns() {
                 );
             }
             "drain-active" => {
-                wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+                wire::prepare(&manifest, Fence(1), 0, false, false, &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1837,7 +1841,7 @@ fn startup_handshake_tuning_and_peer_failed_propagation_over_socket() {
         .expect("HELLO mismatch must fail")
         .to_string();
         assert!(
-            err.contains("identity, graph I/O schema, or cache ownership layout differs"),
+            err.contains("identity, protocol version, graph I/O schema, or cache ownership layout differs"),
             "{err}"
         );
         peer_thread.join().unwrap();
@@ -2726,7 +2730,17 @@ fn submit_step_chains_trailing_barrier_behind_prefill_with_commit_barrier_and_pa
     poll_until_submitted(&mut coord, &local_ctrl, 1);
     assert_eq!(commit_barrier.arrivals(), 3);
 
-    // 2. Chain TerminalPrefill (graph 1, trailing barrier) directly behind running Prefill.
+    // 2. Single-flag submit() on non-pipelining TerminalPrefill drains the queue instead of chaining,
+    // and out-of-bounds submit_step() fails immediately even while a frame is in flight.
+    assert_eq!(coord.submit(1, &[], false).unwrap(), None);
+    let oob_err = coord.submit_step(99, &[], false, false).unwrap_err();
+    assert!(
+        oob_err.to_string().contains("graph index out of range"),
+        "{oob_err}"
+    );
+    assert_eq!(coord.outstanding(), 1);
+
+    // Chain TerminalPrefill (graph 1, trailing barrier) directly behind running Prefill.
     // Trailing-barrier Prefill (graph 0) also chains; Decode trailing barrier and explicit
     // requires_empty_queue=true do not.
     assert!(coord.can_submit_step(0, false, true));
