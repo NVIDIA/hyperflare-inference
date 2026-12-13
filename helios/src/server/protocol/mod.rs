@@ -9,6 +9,7 @@
 mod decode;
 pub(in crate::server) mod decisions;
 mod encode;
+pub(in crate::server) mod gemini;
 use super::{inference, observation::ObservationOptions};
 pub(super) use decode::{attach_raw_strict_tool_parameters, decode};
 pub(super) use encode::{Encoder, Frame, PromptUsage};

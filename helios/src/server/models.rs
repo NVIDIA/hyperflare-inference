@@ -325,6 +325,7 @@ where
 {
     Router::new()
         .route("/v1/models", get(list))
+        .route("/v1beta/models", get(gemini_list))
         // A wildcard also accepts repository IDs such as organization/model.
         .route("/v1/models/{*model}", get(retrieve))
         .route("/v1/model/info", get(model_info))
@@ -387,6 +388,33 @@ async fn ollama_show(
 
 async fn list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
     Json(json!({"object": "list", "data": [&catalog.card]}))
+}
+
+/// Gemini model listing: one resource per name the loaded model answers to,
+/// the advertised name first.
+async fn gemini_list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
+    let id = catalog.card["id"].as_str().unwrap_or_default();
+    let mut aliases: Vec<&str> = catalog
+        .names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| *name != id)
+        .collect();
+    aliases.sort_unstable();
+    let models = std::iter::once(id)
+        .chain(aliases)
+        .map(|name| {
+            json!({
+                "name": format!("models/{name}"),
+                "version": name,
+                "displayName": name,
+                "inputTokenLimit": catalog.card["max_model_len"],
+                "outputTokenLimit": catalog.card["flare"]["default_max_tokens"],
+                "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({"models": models}))
 }
 
 async fn model_info(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
@@ -769,6 +797,40 @@ mod tests {
         .await;
         serving.abort();
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gemini_listing_names_the_advertised_model_first() {
+        let aliases = ["z-alias".to_owned(), "alias with space".to_owned()];
+        let model = config();
+        let router = router::<()>(&model, &capabilities_for(&model), &aliases, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let (status, listed) = get(address, "/v1beta/models");
+            assert_eq!(status, 200);
+            let models = listed["models"].as_array().unwrap();
+            let names: Vec<&str> = models
+                .iter()
+                .map(|model| model["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                names,
+                ["models/z-alias", "models/alias with space", "models/organization/model"]
+            );
+            for model in models {
+                assert_eq!(model["version"], model["displayName"]);
+                assert_eq!(model["inputTokenLimit"], 8192);
+                assert_eq!(model["outputTokenLimit"], 2048);
+                assert_eq!(
+                    model["supportedGenerationMethods"],
+                    json!(["generateContent", "streamGenerateContent", "countTokens"])
+                );
+            }
+        })
+        .await;
+        serving.abort();
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use super::protocol::{Encoder, Frame, PromptUsage, Protocol};
+use super::protocol::{Encoder, Frame, PromptUsage, Protocol, gemini};
 use super::websocket::CachedResponse;
 use super::*;
 use futures_util::{Stream, StreamExt};
@@ -16,6 +16,22 @@ pub(super) fn error(
     message: impl std::fmt::Display,
 ) -> Response {
     (status, Json(protocol.error(status, message))).into_response()
+}
+/// Formats a rejection for the route that raised it: Gemini paths take Google's
+/// error envelope, every other path its protocol's.
+pub(super) fn route_error(
+    path: &str,
+    status: StatusCode,
+    message: impl std::fmt::Display,
+) -> Response {
+    if gemini::route(path) {
+        gemini_error(status, message)
+    } else {
+        error(Protocol::from_path(path), status, message)
+    }
+}
+fn gemini_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
+    (status, Json(gemini::error_body(status, message))).into_response()
 }
 pub(super) fn previous_response_not_found_body(id: &str) -> Value {
     json!({
@@ -1054,6 +1070,212 @@ pub(super) async fn generate(
             "generation ended without a response",
         )
     }
+}
+
+/// Serves Gemini `generateContent` on the Chat pipeline: the body lowers before
+/// `start_generation` and each reply raises back on the way out; `countTokens`
+/// lowers alike and answers the prompt size. The path's model is not resolved;
+/// generation runs on the loaded model and `modelVersion` carries its
+/// advertised ID, as on every route.
+pub(super) async fn gemini_generate(
+    State(state): State<Arc<HttpState>>,
+    Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
+    request: Request,
+) -> Response {
+    use axum::response::sse::Event as SseEvent;
+    let admitted_at = request
+        .extensions()
+        .get::<super::AdmittedAt>()
+        .map(|at| at.0)
+        .unwrap_or_else(Instant::now);
+    let mut first_response = state.first_response.observe(admitted_at);
+    let ingress_ns = observation::monotonic_ns();
+    let uri = request.uri().clone();
+    state.runtime.metrics().http_requests[metrics::GEMINI_REQUESTS]
+        .fetch_add(1, Ordering::Relaxed);
+    let Some(method) = gemini::method(uri.path()) else {
+        return gemini_error(
+            StatusCode::NOT_FOUND,
+            "unsupported Gemini method; use generateContent, streamGenerateContent, or countTokens",
+        );
+    };
+    let streaming = method == gemini::Method::Stream;
+    if let Err(failure) = state.text_runtime() {
+        let id = format!(
+            "err-{:016x}-{}",
+            state.run,
+            state.ids.fetch_add(1, Ordering::Relaxed)
+        );
+        if state.log_to_stderr {
+            log_failure(&id, "admission", &failure);
+        }
+        let (status, message) = rejection_details(&state, failure);
+        return with_request_id(gemini_error(status, message), &id);
+    }
+    let encoding = request
+        .headers()
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("identity")
+        .to_owned();
+    let bytes = match tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        axum::body::to_bytes(request.into_body(), state.max_body_bytes),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => return gemini_error(StatusCode::PAYLOAD_TOO_LARGE, e),
+        Err(_) => {
+            return gemini_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out",
+            );
+        }
+    };
+    let (chat, reply) = match decode_body(&bytes, &encoding, state.max_body_bytes).and_then(|body| {
+        gemini::chat_request(&state.response_model, streaming, &body)
+            .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    }) {
+        Ok(lowered) => lowered,
+        Err((status, message)) => return gemini_error(status, message),
+    };
+    let started = match start_generation(
+        state.clone(),
+        Protocol::Chat,
+        if method == gemini::Method::Count {
+            StartMode::CountTokens
+        } else {
+            StartMode::Http
+        },
+        serde_json::to_vec(&chat).unwrap_or_default(),
+        "identity".to_owned(),
+        ingress,
+        None,
+        ingress_ns,
+    )
+    .await
+    {
+        StartGenerationResult::Error {
+            status,
+            body,
+            request_id,
+        } => {
+            let message = body["error"]["message"]
+                .as_str()
+                .unwrap_or("request failed")
+                .to_owned();
+            let response = gemini_error(status, message);
+            return match request_id {
+                Some(id) => with_request_id(response, &id),
+                None => response,
+            };
+        }
+        StartGenerationResult::Count(tokens) if method == gemini::Method::Count => {
+            return Json(json!({"totalTokens": tokens})).into_response();
+        }
+        StartGenerationResult::Started(started) => started,
+        StartGenerationResult::Count(_) => {
+            return gemini_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unexpected token count",
+            );
+        }
+    };
+    let StartedGeneration {
+        id,
+        mut delivery,
+        ..
+    } = started;
+    let mut mirror = gemini::Stream::new(&state.response_model, &id, reply);
+    if !streaming || !gemini::sse(uri.query()) {
+        let mut chunks = Vec::new();
+        while let Some(event) = delivery.next().await {
+            match event {
+                Delivery::Complete(body) => {
+                    if !streaming {
+                        if super::latency::response_text(&body) {
+                            first_response.output();
+                        }
+                        let response = Json(gemini::Stream::response(
+                            &state.response_model,
+                            &id,
+                            reply,
+                            &body,
+                        ))
+                        .into_response();
+                        return with_request_id(response, &id);
+                    }
+                    // A streamed generation closes with the assembled response
+                    // after its deltas; the array keeps the deltas and takes the
+                    // assembled form only when no delta produced a chunk.
+                    if chunks.is_empty() {
+                        chunks.push(gemini::Stream::response(
+                            &state.response_model,
+                            &id,
+                            reply,
+                            &body,
+                        ));
+                    }
+                }
+                Delivery::Failed(error, _) => {
+                    if state.log_to_stderr {
+                        log_failure(&id, "generation", &error);
+                    }
+                    let (status, message) = rejection_details(&state, error);
+                    return with_request_id(gemini_error(status, message), &id);
+                }
+                Delivery::Frame(frame) => {
+                    if super::latency::stream_text(&frame.data) {
+                        first_response.output();
+                    }
+                    chunks.extend(mirror.push(&frame.data));
+                }
+                Delivery::Cached(_) => {}
+            }
+        }
+        if streaming {
+            return with_request_id(Json(Value::Array(chunks)).into_response(), &id);
+        }
+        return gemini_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "generation ended without a response",
+        );
+    }
+    let request_id = id.clone();
+    let log_to_stderr = state.log_to_stderr;
+    let stream_state = state.clone();
+    let events = delivery.flat_map(move |event| {
+        let events: Vec<std::result::Result<SseEvent, Infallible>> = match event {
+            Delivery::Frame(frame) => {
+                if super::latency::stream_text(&frame.data) {
+                    first_response.output();
+                }
+                mirror
+                    .push(&frame.data)
+                    .into_iter()
+                    .map(|chunk| Ok(SseEvent::default().data(chunk.to_string())))
+                    .collect()
+            }
+            Delivery::Failed(error, _) => {
+                if log_to_stderr {
+                    log_failure(&request_id, "stream", &error);
+                }
+                let (status, message) = rejection_details(&stream_state, error);
+                vec![Ok(SseEvent::default().data(
+                    gemini::error_body(status, message).to_string(),
+                ))]
+            }
+            Delivery::Cached(_) | Delivery::Complete(_) => vec![],
+        };
+        futures_util::stream::iter(events)
+    });
+    with_request_id(
+        Sse::new(events)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response(),
+        &id,
+    )
 }
 
 #[cfg(test)]
