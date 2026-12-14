@@ -37,7 +37,7 @@ learned proposals), per-request target capacity `W` (including the pending
 token), and aggregate target capacity `P` (`P = B * W` for rectangular shapes;
 `W` and `P` do not imply `D`). Width-one programs (`D = 0`) maintain draft
 context to resume wider rounds and compete at every captured request capacity.
-Ignition prepares request buckets `(1, 2, 4, 6, 8, 16, 32, 64)` through padded
+Ignition prepares request buckets `(1, 2, 4, 6, 8, 16, 32, 64, 128, 256, 512)` through padded
 concurrency (`ignition/components/capacity.py`); Helios enumerates valid batch
 capacities (`1..=request_slots`) from core metadata without hardcoded bucket
 lists. `--speculative-token-capacity R` bounds wider shapes (`B * W <= R`
@@ -203,7 +203,7 @@ initial_prefill` while token credit stays proportional to chunk tokens.
 
 Decisions share one positive scaling factor (`ScheduledPlan::selection_value_rate()`,
 `selection_log_scale()`); unknown duration (`0`) scores optimistically by value.
-Selection is bounded to 64 slots without exponential subset search, hardcoded
+Selection is bounded to 512 slots without exponential subset search, hardcoded
 batch buckets, duration ceilings, or oldest-request filters. Unconstrained
 shapes take top additive lanes (`best_cohort`), host ragged fits `B` and `P`,
 and adaptive GPU ragged checks cohort prefixes under three orderings (total
@@ -541,7 +541,7 @@ and `--mtp-adaptive-verification-alpha` override those fields ([CLI design](cli-
 
 ## Mixed execution contract
 
-Mixed graphs declare `batch_capacity` in `2..=request_slots` (`<= 64`,
+Mixed graphs declare `batch_capacity` in `2..=request_slots` (`<= 512`,
 enumerated from core metadata), decode `token_capacity` in
 `1..=completion_token_capacity` (`8` when omitted), and positive 64-aligned
 `prefill_capacity` (`0` on non-mixed families). Core selection retains the

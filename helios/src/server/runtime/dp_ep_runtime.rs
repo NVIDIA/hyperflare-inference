@@ -781,17 +781,16 @@ pub(super) unsafe fn start_dp_ep_runtime(
     manifests.push(rank0_manifest);
     manifests.extend(peer_manifests);
     let catalog = validate_dp_ep_rank_manifests(&config, &manifests)?;
-    let fleet_slots = config
-        .limits
-        .max_active
-        .checked_mul(world_size)
-        .ok_or("DP-EP fleet active slot capacity overflow")?;
     let dual_catalog = catalog.is_dual_catalog();
     let coordinator = Arc::new(DpEpCoordinator::new(catalog));
     let router = Arc::new(DpRouter::new(world_size, config.limits.max_active));
-    let dual_queue_cap = queue_capacity.saturating_add(fleet_slots);
-    let dual_ingress =
-        dual_catalog.then(|| Arc::new(DualModeIngress::new(router.clone(), world_size, dual_queue_cap)));
+    let ingress_capacity = super::super::http_ingress_capacity(
+        queue_capacity,
+        config.limits.max_active,
+        config.parallelism,
+    )?;
+    let dual_ingress = dual_catalog
+        .then(|| Arc::new(DualModeIngress::new(router.clone(), world_size, ingress_capacity)));
     let fleet_pages = config
         .limits
         .pages
@@ -802,11 +801,6 @@ pub(super) unsafe fn start_dp_ep_runtime(
         .unwrap_or(config.limits.pages)
         .checked_mul(world_size as u32)
         .ok_or("DP-EP fleet device KV page capacity overflow")?;
-    let ingress_capacity = super::super::http_ingress_capacity(
-        queue_capacity,
-        config.limits.max_active,
-        config.parallelism,
-    )?;
     let capacity = Arc::new(tokio::sync::Semaphore::new(ingress_capacity));
     let mut metrics = super::super::metrics::Metrics::with_request_capacity(
         fleet_pages,
@@ -828,6 +822,8 @@ pub(super) unsafe fn start_dp_ep_runtime(
     let finished = Arc::new((Mutex::new(false), Condvar::new()));
     let finished_ranks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
+    // Intentionally per-rank (queue_capacity + max_active); fleet-wide admission is bounded
+    // above by `ingress_capacity` (`queue_capacity + max_active * world_size`).
     let channel_cap = queue_capacity.saturating_add(config.limits.max_active);
     let (ready_tx, ready_rx) = mpsc::channel::<(usize, Result<()>)>();
     let mut senders = Vec::with_capacity(world_size);

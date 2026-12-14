@@ -874,8 +874,15 @@ impl RequestScheduler {
         let mut forecasts = HashMap::new();
         let mut fixed_prefixes = HashMap::new();
         let mut host_rankings = HashMap::new();
+        let lane_slots = self.slots.len();
         let mut order = Vec::with_capacity(available.len());
         let mut frontier = std::collections::BinaryHeap::new();
+        let mut base = vec![0.0; lane_slots];
+        let mut full = vec![0.0; lane_slots];
+        let mut limits = vec![0; lane_slots];
+        let mut host_lengths = Vec::new();
+        let mut lane_terms = Vec::new();
+        let mut best_host_lengths = Vec::new();
         for shape in self.costs.packed_round_shapes() {
             if shape.batch > self.limits.request_slots
                 || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
@@ -942,10 +949,6 @@ impl RequestScheduler {
                     self.host_prefix_ranking(&available, shape.drafts, shape.width, values, optimistic)))
             };
             let nanos = shape.nanos;
-            let lane_slots = self.slots.len();
-            let mut base = vec![0.0; lane_slots];
-            let mut full = vec![0.0; lane_slots];
-            let mut limits = vec![0; lane_slots];
             for &slot in &available {
                 let request = self.slots[slot].request.as_ref().unwrap();
                 base[slot] = values[slot].decode(1.0, nanos as f64 / 1e6);
@@ -953,7 +956,12 @@ impl RequestScheduler {
                     .map(|&rank| gains[rank]).sum::<f64>();
                 limits[slot] = self.speculative_tokens(request, (shape.drafts + 1).min(shape.width));
             }
-            let mut best: Option<(LaneMask, f64, Option<Vec<usize>>)> = None;
+            if host_ranking.is_some() && host_lengths.is_empty() {
+                host_lengths.resize(lane_slots, 0);
+                lane_terms.resize(lane_slots, (0, 0.0));
+                best_host_lengths.resize(lane_slots, 0);
+            }
+            let mut best: Option<(LaneMask, f64)> = None;
             // Alternate bounded orderings expose long useful prefixes, delivery
             // fairness, and short tails. Every cohort is priced by its causal
             // prefix allocation and the full measured physical B/D/W/P round.
@@ -970,9 +978,11 @@ impl RequestScheduler {
                 }
                 order.sort_unstable_by(rank);
                 frontier.clear();
-                let mut host_lengths = vec![0; lane_slots];
-                // A lane's value changes only when its host prefix length does.
-                let mut lane_terms = vec![(0, 0.0); lane_slots];
+                if host_ranking.is_some() {
+                    host_lengths.fill(0);
+                    // A lane's value changes only when its host prefix length does.
+                    lane_terms.fill((0, 0.0));
+                }
                 let (mut mask, mut pending_value, mut draft_value, mut draft_cap, mut total_ceiling_drafts) =
                     (LaneMask::EMPTY, 0., 0., 0., 0usize);
                 for (count, &(slot, _)) in order.iter().take(shape.batch.min(shape.tokens)).enumerate() {
@@ -1014,15 +1024,19 @@ impl RequestScheduler {
                         };
                         pending_value + effective_draft
                     };
-                    if best.as_ref().is_none_or(|(old_mask, old_value, _)|
+                    if best.as_ref().is_none_or(|(old_mask, old_value)|
                         value > *old_value || (value == *old_value &&
                             (mask.count_ones(), std::cmp::Reverse(mask)) >
                             (old_mask.count_ones(), std::cmp::Reverse(*old_mask)))) {
-                        best = Some((mask, value, host_ranking.as_ref().map(|_| host_lengths.clone())));
+                        best = Some((mask, value));
+                        if host_ranking.is_some() {
+                            best_host_lengths.copy_from_slice(&host_lengths);
+                        }
                     }
                 }
             }
-            if let Some((mask, value, host_lengths)) = best {
+            if let Some((mask, value)) = best {
+                let host_lengths = host_ranking.as_ref().map(|_| best_host_lengths.clone());
                 output.push(Candidate { host_lengths, draft_tokens: shape.drafts, kind: GraphKind::Speculative,
                     mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
                     prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: nanos,

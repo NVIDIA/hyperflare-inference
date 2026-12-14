@@ -42,7 +42,7 @@ impl LaneMask {
         Self(words)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     pub const fn from_u64(low: u64) -> Self {
         let mut words = [0; LANE_WORDS];

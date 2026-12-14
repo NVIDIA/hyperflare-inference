@@ -208,8 +208,22 @@ impl Candidate {
 impl RequestScheduler {
     #[cfg(test)]
     pub(super) fn dominates_padding(&self, smaller: Candidate, larger: Candidate) -> bool {
-        self.dominates_padding_with(&smaller, &larger,
-            || self.candidate_round_lengths(&smaller), || self.candidate_round_lengths(&larger))
+        let short_cell = std::cell::OnceCell::new();
+        let long_cell = std::cell::OnceCell::new();
+        self.dominates_padding_with(
+            &smaller,
+            &larger,
+            || {
+                short_cell
+                    .get_or_init(|| self.candidate_round_lengths(&smaller))
+                    .as_slice()
+            },
+            || {
+                long_cell
+                    .get_or_init(|| self.candidate_round_lengths(&larger))
+                    .as_slice()
+            },
+        )
     }
 
     fn candidate_round_lengths(&self, candidate: &Candidate) -> Vec<usize> {
@@ -218,8 +232,8 @@ impl RequestScheduler {
                 candidate.capacity, candidate.packed_token_capacity))
     }
 
-    fn dominates_padding_with(&self, smaller: &Candidate, larger: &Candidate,
-        short: impl FnOnce() -> Vec<usize>, long: impl FnOnce() -> Vec<usize>) -> bool {
+    fn dominates_padding_with<'a>(&self, smaller: &Candidate, larger: &Candidate,
+        short: impl FnOnce() -> &'a [usize], long: impl FnOnce() -> &'a [usize]) -> bool {
         let rows = |candidate: &Candidate| {
             if candidate.packed_token_capacity != 0 {
                 candidate.packed_token_capacity
@@ -289,7 +303,11 @@ impl RequestScheduler {
             order.sort_unstable_by_key(group);
             let lengths: Vec<std::cell::OnceCell<Vec<usize>>> =
                 candidates.iter().map(|_| Default::default()).collect();
-            let length = |index: usize| lengths[index].get_or_init(|| self.candidate_round_lengths(&candidates[index])).clone();
+            let length = |index: usize| {
+                lengths[index]
+                    .get_or_init(|| self.candidate_round_lengths(&candidates[index]))
+                    .as_slice()
+            };
             let mut dominated = vec![false; candidates.len()];
             for peers in order.chunk_by(|a, b| group(a) == group(b)) {
                 for &index in peers {
@@ -2061,7 +2079,7 @@ impl RequestScheduler {
     fn packed_prefill_offers(
         &self,
         kind: GraphKind,
-        width: usize,
+        lane_limit: usize,
         non_terminal: bool,
         values: &[LaneValue],
         age_price: f64,
@@ -2102,7 +2120,7 @@ impl RequestScheduler {
             };
             let (cut, terminal_only) =
                 self.prefill_slot_state(&mut prefill_plans[slot], request, age_price);
-            let work = self.prefill_work_through(request, width, cut);
+            let work = self.prefill_work_through(request, lane_limit, cut);
             if work == 0
                 || !self.packed_prefill_lane_compatible(
                     request,
