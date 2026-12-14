@@ -228,6 +228,7 @@ impl Fixture {
             grammar: None,
             grammar_reasoning: None,
             tml_guard: None,
+            dsml_guard: None,
         }
     }
 
