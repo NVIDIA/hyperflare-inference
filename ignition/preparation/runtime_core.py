@@ -181,7 +181,16 @@ class RuntimeCore:
             cubin_bytes=sum(len(image) for image in self.modules.values() if isinstance(image, bytes)))
 
     def write(self, path, graphs, *, execution=None, server=None, progress=None, core_data=None,
-              publisher=None, sources=False, rebuild_weights=None, zero_ranges=()):
+              publisher=None, sources=False, rebuild_weights=None, zero_ranges=(), roots=None):
+        """Export the captured graphs and allocations as a native core at ``path``.
+
+        ``roots`` names allocations that the export retains and lists as reachable from every
+        graph whether or not a graph references them. ``None`` roots every allocation in
+        ``self.allocations``, so each graph's reachability covers all of them and load-time
+        allocation pruning keeps every allocation. With a narrower set, each graph lists only
+        the roots and what its captured pointers and module globals reach, and the export omits
+        allocations that no root, graph, module global, or execution contract reference reaches.
+        """
         import flare_heliopause
         from .core_snapshot import _OPTIONS
         from .rebuild_manifest import rebuild_weights_metadata, weight_payload_request
@@ -198,7 +207,7 @@ class RuntimeCore:
         request = dict(path=str(path), context=context, graphs=_graphs(graphs, recorder=self.recorder),
             allocations=[asdict(a) for a in self.allocations], kernels=[asdict(k) for k in self.kernels],
             modules={name: str(path) for name,path in self.modules.items()},
-            roots=[a.name for a in self.allocations],
+            roots=[a.name for a in self.allocations] if roots is None else list(roots),
             cupti_path=_cupti_path(), publisher=_publisher_metadata(publisher),
             reservations=[(r["address"], r["nbytes"]) for r in self.reservations], events=self.events,
             transports=self.transports, device_address_floor=self.device_address_floor, execution=execution,

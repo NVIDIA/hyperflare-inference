@@ -2855,6 +2855,7 @@ mod tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             ..Default::default()
         };
@@ -8159,6 +8160,7 @@ mod tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             ..Default::default()
         };

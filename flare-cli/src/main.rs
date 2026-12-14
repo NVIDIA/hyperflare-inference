@@ -628,8 +628,10 @@ fn placement_min_per_gpu_bytes(
     load_options: &flare_helios::runtime_core::LoadOptions,
     integrated: bool,
     host_snap: flare_helios::runtime_core::MemorySnapshot,
-    fallback_fixed_bytes: u64,
 ) -> Result<u64, Box<dyn std::error::Error>> {
+    if let Some(reason) = &caps.option_incompatibility {
+        return Err(format!("{}: {reason}", caps.deployment_id).into());
+    }
     // Match `DeploymentCapabilities::check_feasibility`: when `--max-concurrency` is omitted,
     // the loader fits automatic concurrency progressively against live memory, so placement
     // requires only the single-request footprint unless the operator requested an explicit
@@ -648,7 +650,7 @@ fn placement_min_per_gpu_bytes(
         .fold(0u64, |acc, r| acc.saturating_add(r.fixed_mapped_host_bytes));
     caps.ranks
         .iter()
-        .try_fold(fallback_fixed_bytes, |acc, rank| {
+        .try_fold(0u64, |acc, rank| {
             caps.min_rank_device_bytes(
                 rank,
                 &placement_options,
@@ -674,8 +676,9 @@ fn configure_core_devices(
         let local_ranks = if is_cluster { 1 } else { needs.len() };
         let candidate = if !is_cluster && !needs.is_empty() {
             let load_options = args.load_options();
-            let fallback_fixed_bytes = needs.iter().map(|n| n.device_bytes).max().unwrap_or(0);
-            let (resident, min_per_gpu_bytes) = match core.deployment_capabilities()? {
+            // Raw rank needs include storage omitted by load-time graph selection.
+            let capabilities = core.deployment_capabilities_with_options(Some(&load_options))?;
+            let (resident, min_per_gpu_bytes) = match capabilities {
                 Some(caps) => {
                     let integrated = probed_topology.is_some_and(|topo| {
                         topo.gpus
@@ -690,12 +693,11 @@ fn configure_core_devices(
                         &load_options,
                         integrated,
                         host_snap,
-                        fallback_fixed_bytes,
                     )?;
                     let is_resident = !caps.has_device_pool && !caps.has_async_transfers;
                     (is_resident, min_bytes)
                 }
-                None => (true, fallback_fixed_bytes),
+                None => (true, needs.iter().map(|n| n.device_bytes).max().unwrap_or(0)),
             };
             Some(flare_helios::runtime_core::policy::DeploymentCandidate {
                 id: core.deployment_id().unwrap_or("default").to_owned(),
@@ -1572,6 +1574,8 @@ mod tests {
             source_window_bytes: 0,
             has_codec_layout: false,
             has_gpu_codec_module: false,
+            option_incompatibility: None,
+            speculation_enabled: None,
             ranks: vec![RankMemoryProfile {
                 rank: 0,
                 fixed_device_bytes: 54 * gib,
@@ -1615,7 +1619,7 @@ mod tests {
         // Omitting `--max-concurrency` evaluates single-request minimum so loader step-down runs.
         let auto_opts = LoadOptions::default();
         let auto_min =
-            super::placement_min_per_gpu_bytes(&caps, &auto_opts, true, host, 54 * gib).unwrap();
+            super::placement_min_per_gpu_bytes(&caps, &auto_opts, true, host).unwrap();
         assert!(auto_min < 60 * gib, "auto_min={auto_min}");
         let auto_cand = DeploymentCandidate {
             id: caps.deployment_id.clone(),
@@ -1635,7 +1639,7 @@ mod tests {
             ..LoadOptions::default()
         };
         let explicit_min =
-            super::placement_min_per_gpu_bytes(&caps, &explicit_opts, true, host, 54 * gib)
+            super::placement_min_per_gpu_bytes(&caps, &explicit_opts, true, host)
                 .unwrap();
         assert!(explicit_min > 60 * gib, "explicit_min={explicit_min}");
         let explicit_cand = DeploymentCandidate {
@@ -1672,7 +1676,7 @@ mod tests {
             ..LoadOptions::default()
         };
         let kv_err =
-            super::placement_min_per_gpu_bytes(&mtp_caps, &bad_tokens_opts, true, host, 54 * gib)
+            super::placement_min_per_gpu_bytes(&mtp_caps, &bad_tokens_opts, true, host)
                 .unwrap_err()
                 .to_string();
         assert!(kv_err.contains("KV cache limit"), "{kv_err}");
@@ -1685,7 +1689,7 @@ mod tests {
             ..LoadOptions::default()
         };
         let ctx_err =
-            super::placement_min_per_gpu_bytes(&short_ctx_caps, &bad_ctx_opts, true, host, 54 * gib)
+            super::placement_min_per_gpu_bytes(&short_ctx_caps, &bad_ctx_opts, true, host)
                 .unwrap_err()
                 .to_string();
         assert!(ctx_err.contains("KV cache limit"), "{ctx_err}");

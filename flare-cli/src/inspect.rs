@@ -2225,6 +2225,8 @@ mod tests {
             source_window_bytes: 0,
             has_codec_layout: false,
             has_gpu_codec_module: false,
+            option_incompatibility: None,
+            speculation_enabled: None,
             ranks: vec![],
         }
     }
