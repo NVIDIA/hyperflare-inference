@@ -917,6 +917,62 @@ fn merge_namespace_tools(existing: &mut Value, declared: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Tool outputs at the input tail scanned for the aborted-tool storm guard.
+const ABORTED_WINDOW: usize = 12;
+/// Aborted tool outputs inside the window that trigger the guard.
+const ABORTED_MIN: usize = 3;
+/// Marker used to recognise an already injected stop notice.
+const ABORTED_NOTICE_MARKER: &str = "Client-side notice:";
+const ABORTED_STOP_TEXT: &str = "Client-side notice: the desktop client keeps aborting every tool call (the last tool outputs are \"aborted\"). Do not call any tools now (no exec, no apply_patch, no wait or sleep, no retries). Reply immediately with a final plain-text summary of the current state and what is left to do, then end your turn.";
+
+fn is_aborted_tool_output(item: &Value) -> bool {
+    let kind = item.get("type").and_then(Value::as_str);
+    if kind != Some("function_call_output") && kind != Some("custom_tool_call_output") {
+        return false;
+    }
+    item.get("output")
+        .and_then(Value::as_str)
+        .is_some_and(|output| output.trim().eq_ignore_ascii_case("aborted"))
+}
+
+/// Codex desktop can abort every tool execution, resend the whole history and
+/// repeat forever; it interleaves time reminders, so the aborted outputs are not
+/// adjacent. When the tail of a Responses input carries at least three aborted
+/// tool outputs, append a plain stop instruction so the model answers with text
+/// instead of calling another tool.
+fn break_aborted_loop(body: &mut Value) -> usize {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    if items.is_empty() {
+        return 0;
+    }
+    if items
+        .last()
+        .is_some_and(|item| item.to_string().contains(ABORTED_NOTICE_MARKER))
+    {
+        return 0;
+    }
+    let start = items.len().saturating_sub(ABORTED_WINDOW);
+    let aborted: Vec<usize> = (start..items.len())
+        .filter(|index| is_aborted_tool_output(&items[*index]))
+        .collect();
+    if aborted.len() < ABORTED_MIN {
+        return 0;
+    }
+    // Only a live storm qualifies: the newest aborted output must sit at the
+    // tail (at most two reminder items may follow it).
+    if items.len() - 1 - aborted[aborted.len() - 1] > 2 {
+        return 0;
+    }
+    items.push(json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": ABORTED_STOP_TEXT}],
+    }));
+    aborted.len()
+}
+
 pub(crate) fn decode(protocol: Protocol, mut body: Value, count: bool) -> Result<Decoded> {
     body.as_object().ok_or("request must be a JSON object")?;
     reject(
@@ -944,6 +1000,10 @@ pub(crate) fn decode(protocol: Protocol, mut body: Value, count: bool) -> Result
             return Err(unsupported("service tiers are not supported"));
         }
         hoist_additional_tools(&mut body)?;
+        let aborted = break_aborted_loop(&mut body);
+        if aborted > 0 {
+            eprintln!("LOOPBREAK fired n={aborted}");
+        }
     }
     if protocol == Protocol::Completions {
         reject(&body, &["suffix"])?;
@@ -1251,6 +1311,51 @@ pub(crate) fn attach_raw_strict_tool_parameters(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aborted_tool_storm_appends_one_stop_notice() {
+        let mut body = json!({"input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "keep going"}]},
+            {"type": "custom_tool_call", "call_id": "c1", "name": "clock", "input": "{}"},
+            {"type": "custom_tool_call_output", "call_id": "c1", "output": "aborted"},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<current_time_reminder>"}]},
+            {"type": "custom_tool_call", "call_id": "c2", "name": "clock", "input": "{}"},
+            {"type": "custom_tool_call_output", "call_id": "c2", "output": "aborted"}
+        ]});
+        assert_eq!(
+            break_aborted_loop(&mut body),
+            0,
+            "two aborted outputs do not fire"
+        );
+        body["input"].as_array_mut().unwrap().push(
+            json!({"type": "function_call_output", "call_id": "c3", "output": "aborted"}),
+        );
+        assert_eq!(break_aborted_loop(&mut body), 3);
+        let items = body["input"].as_array().unwrap();
+        assert_eq!(items.len(), 8);
+        assert!(items[7]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(ABORTED_NOTICE_MARKER));
+        assert_eq!(
+            break_aborted_loop(&mut body),
+            0,
+            "the notice is not repeated"
+        );
+    }
+
+    #[test]
+    fn aborted_outputs_far_from_the_tail_do_not_fire() {
+        let mut body = json!({"input": [
+            {"type": "function_call_output", "call_id": "c1", "output": "aborted"},
+            {"type": "function_call_output", "call_id": "c2", "output": "aborted"},
+            {"type": "function_call_output", "call_id": "c3", "output": "aborted"},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "new task"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "still here"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+        ]});
+        assert_eq!(break_aborted_loop(&mut body), 0);
+    }
     fn string_stops(value: Option<&Value>) -> Result<Vec<String>> {
         let decoded = decode(
             Protocol::Chat,
