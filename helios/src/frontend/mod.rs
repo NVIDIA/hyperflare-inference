@@ -996,6 +996,112 @@ fn encode_with_budget(
     Ok((ids, offsets))
 }
 
+const TOKEN_NORMAL: u8 = 0;
+const TOKEN_ADDED_LEXICAL: u8 = 1;
+const TOKEN_ADDED_CONTROL: u8 = 2;
+const TOKEN_CLASS_DENSE_SPAN_LIMIT: u64 = 524_288;
+
+/// Immutable added-token and control-token classifier precomputed from a
+/// `Tokenizer`'s added vocabulary and `Frontend::controls`.
+///
+/// Ordinary vocabulary tokens outside `min_added..=max_added` resolve in a
+/// single unsigned range check with zero memory accesses; tokens inside the
+/// added-ID span use a compact 2-bit-per-token bitset (falling back to binary
+/// search on a sorted sparse table only when added IDs span more than
+/// `TOKEN_CLASS_DENSE_SPAN_LIMIT`).
+#[derive(Clone, Debug)]
+struct TokenClassTable {
+    min_added: u32,
+    max_added: u32,
+    dense_bits: Vec<u64>,
+    sparse: Vec<(u32, u8)>,
+}
+
+impl TokenClassTable {
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self {
+            min_added: 1,
+            max_added: 0,
+            dense_bits: Vec::new(),
+            sparse: Vec::new(),
+        }
+    }
+
+    fn from_added_and_controls(
+        added_ids: impl IntoIterator<Item = u32>,
+        controls: &std::collections::HashSet<u32>,
+    ) -> Self {
+        let mut entries: Vec<(u32, u8)> = Vec::new();
+        let mut min_id = u32::MAX;
+        let mut max_id = 0u32;
+        for id in added_ids {
+            let class = if controls.contains(&id) {
+                TOKEN_ADDED_CONTROL
+            } else {
+                TOKEN_ADDED_LEXICAL
+            };
+            min_id = min_id.min(id);
+            max_id = max_id.max(id);
+            entries.push((id, class));
+        }
+        if entries.is_empty() {
+            return Self {
+                min_added: 1,
+                max_added: 0,
+                dense_bits: Vec::new(),
+                sparse: Vec::new(),
+            };
+        }
+        let span = u64::from(max_id) - u64::from(min_id) + 1;
+        if span <= TOKEN_CLASS_DENSE_SPAN_LIMIT {
+            let words = (span as usize).div_ceil(32);
+            let mut dense_bits = vec![0u64; words];
+            for (id, class) in entries {
+                let off = (id - min_id) as usize;
+                let word = &mut dense_bits[off >> 5];
+                let shift = (off & 31) << 1;
+                *word = (*word & !(3u64 << shift)) | (u64::from(class) << shift);
+            }
+            Self {
+                min_added: min_id,
+                max_added: max_id,
+                dense_bits,
+                sparse: Vec::new(),
+            }
+        } else {
+            entries.sort_unstable_by_key(|&(id, _)| id);
+            entries.dedup_by_key(|entry| entry.0);
+            Self {
+                min_added: min_id,
+                max_added: max_id,
+                dense_bits: Vec::new(),
+                sparse: entries,
+            }
+        }
+    }
+
+    fn build(tokenizer: &Tokenizer, controls: &std::collections::HashSet<u32>) -> Self {
+        let added = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
+        Self::from_added_and_controls(added.keys().copied(), controls)
+    }
+
+    #[inline]
+    fn classify(&self, id: u32) -> u8 {
+        if id < self.min_added || id > self.max_added {
+            return TOKEN_NORMAL;
+        }
+        if !self.dense_bits.is_empty() {
+            let off = (id - self.min_added) as usize;
+            ((self.dense_bits[off >> 5] >> ((off & 31) << 1)) & 3) as u8
+        } else {
+            self.sparse
+                .binary_search_by_key(&id, |&(k, _)| k)
+                .map_or(TOKEN_NORMAL, |idx| self.sparse[idx].1)
+        }
+    }
+}
+
 pub struct Frontend {
     prompt_encoder: PromptEncoder,
     image_placeholder_token_id: Option<u32>,
@@ -1007,6 +1113,8 @@ pub struct Frontend {
     /// `with_controls`). Other added tokens, such as `/nothink`, are lexical: request text that
     /// spells one tokenizes to that token.
     controls: std::collections::HashSet<u32>,
+    /// Precomputed classifier synchronizing `tokenizer`'s added vocabulary and `controls`.
+    token_classes: TokenClassTable,
     /// The control that request text positions images with, when the image layout allows it.
     spelled_image_placeholder: Option<u32>,
     template_encoding: TemplateEncoding,
@@ -1015,6 +1123,7 @@ pub struct Frontend {
     bos_token_id: Option<u32>,
     effort_levels: std::sync::OnceLock<Vec<String>>,
     vocabulary_bytes: std::sync::OnceLock<Result<vocabulary::VocabularyBytes>>,
+    byte_level_decoder: std::sync::OnceLock<Option<vocabulary::ByteLevelDecoderTable>>,
     inline_system_messages: std::sync::OnceLock<bool>,
     defaults: Map<String, Json>,
     encode_threads: EncodeThreadBudget,
@@ -1221,6 +1330,7 @@ impl Frontend {
         };
         self.spelled_image_placeholder = text.and_then(|text| self.tokenizer.token_to_id(text));
         self.controls.extend(self.spelled_image_placeholder);
+        self.token_classes = TokenClassTable::build(&self.tokenizer, &self.controls);
         self
     }
 
@@ -1235,6 +1345,7 @@ impl Frontend {
                 .into_iter()
                 .filter(|id| added.get(id).is_some_and(|token| !token.content.trim().is_empty())),
         );
+        self.token_classes = TokenClassTable::build(&self.tokenizer, &self.controls);
         self
     }
 
@@ -1335,16 +1446,19 @@ impl Frontend {
             .map(|(&id, _)| id)
             .chain(image_placeholder_token_id)
             .collect();
+        let token_classes = TokenClassTable::build(&tokenizer, &controls);
         let frontend = Self {
             prompt_encoder,
             image_placeholder_token_id,
             bos_token_id,
             vocabulary_bytes: Default::default(),
+            byte_level_decoder: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
             tokenizer,
             ordinary_tokenizer,
             controls,
+            token_classes,
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
             template,
@@ -1357,6 +1471,9 @@ impl Frontend {
             PromptEncoder::TmlV0 => tml::validate_defaults(&frontend)?,
             PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => deepseek::validate_defaults(&frontend)?,
         }
+        // Pre-warm the compact ByteLevel decode table at startup so the first
+        // streaming request pays zero table-construction latency.
+        let _ = frontend.byte_level_decoder();
         Ok(frontend)
     }
 
@@ -1370,6 +1487,9 @@ impl Frontend {
     }
 
     pub fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
+        if let Some(table) = self.byte_level_decoder() {
+            return Ok(table.decode_batch(token_ids, skip_special_tokens));
+        }
         self.tokenizer
             .decode(token_ids, skip_special_tokens)
             .map_err(|error| {
@@ -1378,6 +1498,12 @@ impl Frontend {
                     error,
                 )))
             })
+    }
+
+    fn byte_level_decoder(&self) -> Option<&vocabulary::ByteLevelDecoderTable> {
+        self.byte_level_decoder
+            .get_or_init(|| vocabulary::ByteLevelDecoderTable::from_tokenizer(&self.tokenizer))
+            .as_ref()
     }
 
     pub fn render_chat(
@@ -1479,6 +1605,7 @@ impl Frontend {
             if !message.is_object() {
                 return Err(deepseek::invalid("messages must contain objects"));
             }
+            let msg_hints_start = checkpoint_hints.len();
             if let Some(Json::Array(hints)) =
                 message.as_object_mut().unwrap().remove("_checkpoint_hints")
             {
@@ -1501,7 +1628,9 @@ impl Frontend {
                         let url = part["image_url"]["url"]
                             .as_str()
                             .ok_or_else(|| deepseek::invalid("image_url.url must be a string"))?;
-                        if checkpoint_hints.contains(&(index, part_index + 1)) {
+                        if checkpoint_hints[msg_hints_start..]
+                            .contains(&(index, part_index + 1))
+                        {
                             image_checkpoint_hints.push(image_sources.len());
                         }
                         let image_index = image_sources.len();
@@ -1543,49 +1672,59 @@ impl Frontend {
             })
             .collect();
         let segmented = matches!(self.template_encoding, TemplateEncoding::TokenSegments);
-        let mut segments: Vec<TokenSegment> = if segmented {
-            token_segments(&rendered, &mut hint_bytes).map_err(|error| {
+        let (mut segments, mut text, byte_boundaries) = if segmented {
+            let segments = token_segments(&rendered, &mut hint_bytes).map_err(|error| {
                 Error::frontend(FrontendError::Template(Failure::caused_by(
                     "chat template must render an array of text and allow_special segments",
                     error,
                 )))
-            })?
-        } else {
-            vec![TokenSegment {
-                text: rendered,
-                allow_special: true,
-                image_index: None,
-            }]
-        };
-        order_segment_images(&segments, &mut image_sources, &mut image_checkpoint_hints)?;
-        let mut segment_ends = Vec::with_capacity(segments.len() + 1);
-        segment_ends.push(0usize);
-        for segment in &segments {
-            segment_ends.push(segment_ends.last().unwrap() + segment.text.len());
-        }
-        let mut byte_boundaries = Vec::new();
-        for mark in marks {
-            match mark {
-                jinja::Mark::Hint(_) => {}
-                jinja::Mark::Byte(byte) if !segmented && byte <= *segment_ends.last().unwrap() => {
-                    byte_boundaries.push(byte);
-                }
-                jinja::Mark::Position(count) if segmented => {
-                    byte_boundaries.push(*segment_ends.get(count).ok_or_else(|| {
-                        deepseek::invalid("mark position exceeds the rendered segment count")
-                    })?);
-                }
-                _ => {
-                    return Err(deepseek::invalid(
-                        "text templates require byte marks; segmented templates require segment-count marks",
-                    ));
+            })?;
+            order_segment_images(&segments, &mut image_sources, &mut image_checkpoint_hints)?;
+            let mut segment_ends = Vec::with_capacity(segments.len() + 1);
+            segment_ends.push(0usize);
+            for segment in &segments {
+                segment_ends.push(segment_ends.last().unwrap() + segment.text.len());
+            }
+            let total_bytes = *segment_ends.last().unwrap();
+            let mut byte_boundaries = Vec::with_capacity(marks.len());
+            for mark in marks {
+                match mark {
+                    jinja::Mark::Hint(_) => {}
+                    jinja::Mark::Position(count) => {
+                        byte_boundaries.push(*segment_ends.get(count).ok_or_else(|| {
+                            deepseek::invalid("mark position exceeds the rendered segment count")
+                        })?);
+                    }
+                    _ => {
+                        return Err(deepseek::invalid(
+                            "text templates require byte marks; segmented templates require segment-count marks",
+                        ));
+                    }
                 }
             }
-        }
-        let mut text: String = segments
-            .iter()
-            .map(|segment| segment.text.as_str())
-            .collect();
+            let mut text = String::with_capacity(total_bytes);
+            for segment in &segments {
+                text.push_str(&segment.text);
+            }
+            (segments, text, byte_boundaries)
+        } else {
+            let total_bytes = rendered.len();
+            let mut byte_boundaries = Vec::with_capacity(marks.len());
+            for mark in marks {
+                match mark {
+                    jinja::Mark::Hint(_) => {}
+                    jinja::Mark::Byte(byte) if byte <= total_bytes => {
+                        byte_boundaries.push(byte);
+                    }
+                    _ => {
+                        return Err(deepseek::invalid(
+                            "text templates require byte marks; segmented templates require segment-count marks",
+                        ));
+                    }
+                }
+            }
+            (Vec::new(), rendered, byte_boundaries)
+        };
         let continued = final_text.is_some();
         if let Some(final_text) = final_text {
             let marker = "CONTINUE_FINAL_MESSAGE_TAG";
@@ -1678,56 +1817,64 @@ impl Frontend {
                 ));
             }
         }
-        let mut remaining = text.len();
         let mut token_ids = Vec::new();
         let mut offsets = Vec::new();
-        let mut byte_start = 0;
         let mut text_cuts = Vec::new();
         let mut dirty_tokens = Vec::new();
         let mut seg_meta = Vec::new();
-        for segment in &mut segments {
-            segment.text.truncate(remaining.min(segment.text.len()));
-            remaining -= segment.text.len();
-            let tokenizer = if segment.allow_special {
-                &self.tokenizer
-            } else {
-                &self.ordinary_tokenizer
-            };
+        if segmented {
+            let mut remaining = text.len();
+            let mut byte_start = 0usize;
+            for segment in &mut segments {
+                segment.text.truncate(remaining.min(segment.text.len()));
+                remaining -= segment.text.len();
+                let tokenizer = if segment.allow_special {
+                    &self.tokenizer
+                } else {
+                    &self.ordinary_tokenizer
+                };
+                let (seg_ids, seg_offsets) = encode_with_budget(
+                    tokenizer,
+                    &segment.text,
+                    false,
+                    &self.encode_threads,
+                )?;
+                let first = token_ids.len();
+                token_ids.extend_from_slice(&seg_ids);
+                offsets.extend_from_slice(&seg_offsets);
+                if byte_start != 0 {
+                    for span in &mut offsets[first..] {
+                        *span = (byte_start + span.0, byte_start + span.1);
+                    }
+                }
+                byte_start += segment.text.len();
+                if build_prefix {
+                    seg_meta.push((byte_start, token_ids.len(), segment.allow_special));
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+        } else {
             let (seg_ids, seg_offsets) = encode_with_budget(
-                tokenizer,
-                &segment.text,
+                &self.tokenizer,
+                &text,
                 false,
                 &self.encode_threads,
             )?;
-            let first = token_ids.len();
-            if segmented {
-                token_ids.extend_from_slice(&seg_ids);
-                offsets.extend_from_slice(&seg_offsets);
-            } else {
-                token_ids.reserve(seg_ids.len().saturating_add(64));
-                offsets.reserve(seg_offsets.len().saturating_add(64));
-                self.push_segment(
-                    &segment.text,
-                    &ordinary,
-                    &seg_ids,
-                    &seg_offsets,
-                    image_sources.len(),
-                    &mut token_ids,
-                    &mut offsets,
-                    build_prefix.then_some(&mut text_cuts),
-                    build_prefix.then_some(&mut dirty_tokens),
-                )?;
-            }
-            for span in &mut offsets[first..] {
-                *span = (byte_start + span.0, byte_start + span.1);
-            }
-            byte_start += segment.text.len();
-            if segmented && build_prefix {
-                seg_meta.push((byte_start, token_ids.len(), segment.allow_special));
-            }
-            if remaining == 0 {
-                break;
-            }
+            token_ids.reserve(seg_ids.len().saturating_add(64));
+            offsets.reserve(seg_offsets.len().saturating_add(64));
+            self.push_segment(
+                &text,
+                &ordinary,
+                &seg_ids,
+                &seg_offsets,
+                image_sources.len(),
+                &mut token_ids,
+                &mut offsets,
+                build_prefix.then_some(&mut text_cuts),
+                build_prefix.then_some(&mut dirty_tokens),
+            )?;
         }
         let message_boundaries =
             boundaries::token_ends(&byte_boundaries, &hint_bytes, &offsets, text.len())?;
@@ -1786,7 +1933,17 @@ impl Frontend {
         build_prefix: bool,
     ) -> Result<Option<(Vec<u32>, Vec<usize>, Option<RenderedPrefix>, usize)>> {
         let lcp = prefix::longest_common_prefix(text.as_bytes(), prev_text.as_bytes());
-        for cut in prev_cuts.iter().rev().filter(|c| c.byte_end <= lcp) {
+        let cuts_sorted = prev_cuts.windows(2).all(|w| w[0].byte_end <= w[1].byte_end);
+        let candidate_slice = if cuts_sorted {
+            let end = prev_cuts.partition_point(|c| c.byte_end <= lcp);
+            &prev_cuts[..end]
+        } else {
+            prev_cuts
+        };
+        for cut in candidate_slice.iter().rev() {
+            if !cuts_sorted && cut.byte_end > lcp {
+                continue;
+            }
             if cut.byte_end == 0
                 || cut.byte_end >= text.len()
                 || cut.byte_end > prev_text.len()
@@ -1811,11 +1968,21 @@ impl Frontend {
                 continue;
             }
             // Verify every byte mark strictly inside the prefix is known before encoding suffix.
-            if byte_boundaries
-                .iter()
-                .filter(|&&b| b < cut.byte_end)
-                .any(|&b| prev_marks.binary_search_by_key(&b, |(m, _)| *m).is_err())
-            {
+            // Callers guarantee `byte_boundaries` is monotonic (`marks_monotonic`) and `prev_marks`
+            // is sorted ascending by byte position, so a two-pointer scan is `O(prefix + marks)`.
+            let prefix_bounds = byte_boundaries.partition_point(|&b| b < cut.byte_end);
+            let mut mark_cursor = 0usize;
+            let mut missing_mark = false;
+            for &b in &byte_boundaries[..prefix_bounds] {
+                while mark_cursor < prev_marks.len() && prev_marks[mark_cursor].0 < b {
+                    mark_cursor += 1;
+                }
+                if mark_cursor >= prev_marks.len() || prev_marks[mark_cursor].0 != b {
+                    missing_mark = true;
+                    break;
+                }
+            }
+            if missing_mark {
                 continue;
             }
             let suffix = &text[cut.byte_end..];
@@ -1871,11 +2038,18 @@ impl Frontend {
                     &suffix_offsets,
                     &suffix_dirty,
                 );
-                let mut cuts: Vec<prefix::TextCut> = prev_cuts
-                    .iter()
-                    .filter(|c| c.byte_end <= cut.byte_end)
-                    .cloned()
-                    .collect();
+                let mut cuts = if cuts_sorted {
+                    let keep = prev_cuts.partition_point(|c| c.byte_end <= cut.byte_end);
+                    let mut out = Vec::with_capacity(keep + suffix_cuts.len());
+                    out.extend_from_slice(&prev_cuts[..keep]);
+                    out
+                } else {
+                    prev_cuts
+                        .iter()
+                        .filter(|c| c.byte_end <= cut.byte_end)
+                        .cloned()
+                        .collect()
+                };
                 for mut sc in suffix_cuts {
                     sc.byte_end += cut.byte_end;
                     sc.token_end += cut.token_end;
@@ -1887,12 +2061,12 @@ impl Frontend {
                         cuts.push(sc);
                     }
                 }
-                let mut mark_ends: Vec<(usize, Option<usize>)> = prev_marks
-                    .iter()
-                    .copied()
-                    .filter(|&(b, _)| b < cut.byte_end)
-                    .collect();
-                if byte_boundaries.contains(&cut.byte_end) {
+                let keep_marks = prev_marks.partition_point(|&(b, _)| b < cut.byte_end);
+                let has_cut_boundary = byte_boundaries.binary_search(&cut.byte_end).is_ok();
+                let mut mark_ends =
+                    Vec::with_capacity(keep_marks + usize::from(has_cut_boundary) + suffix_marks.len());
+                mark_ends.extend_from_slice(&prev_marks[..keep_marks]);
+                if has_cut_boundary {
                     mark_ends.push((cut.byte_end, Some(cut.token_end)));
                 }
                 for (b, tok) in suffix_marks {
@@ -2011,12 +2185,12 @@ impl Frontend {
         let next_prefix = build_prefix.then(|| {
             let suffix_marks =
                 prefix::record_mark_ends(&suffix_byte_marks, &suffix_offsets, suffix_len);
-            let mut mark_ends: Vec<(usize, Option<usize>)> = prev_marks
-                .iter()
-                .copied()
-                .filter(|&(b, _)| b < cut_byte)
-                .collect();
-            if byte_boundaries.contains(&cut_byte) {
+            let keep_marks = prev_marks.partition_point(|&(b, _)| b < cut_byte);
+            let has_cut_boundary = byte_boundaries.binary_search(&cut_byte).is_ok();
+            let mut mark_ends =
+                Vec::with_capacity(keep_marks + usize::from(has_cut_boundary) + suffix_marks.len());
+            mark_ends.extend_from_slice(&prev_marks[..keep_marks]);
+            if has_cut_boundary {
                 mark_ends.push((cut_byte, Some(cut_tok)));
             }
             for (b, tok) in suffix_marks {
@@ -2077,25 +2251,43 @@ impl Frontend {
         };
         // The request positions images by spelling their placeholder when the spelled and
         // template-written placeholders together account for every attached image.
-        let positional = self.spelled_image_placeholder.filter(|id| {
-            let requested = (0..ids.len()).filter(|&at| ids[at] == *id && spelled(at)).count();
-            let written = ids.iter().filter(|token| *token == id).count() - requested;
-            requested > 0 && written + requested == images
-        });
-        // A token ends a region when it is a template control or a lexical added token, or the
-        // image placeholder that positions an attached image.
-        let closes = |at: usize| {
-            let id = ids[at];
-            (added.contains_key(&id) && !(self.controls.contains(&id) && spelled(at)))
-                || positional == Some(id)
+        // Skip the token scan entirely when `images == 0` (`requested > 0 && total == 0` is
+        // impossible), and fuse total + spelled counts into one pass when `images > 0`.
+        let positional = if images == 0 {
+            None
+        } else {
+            self.spelled_image_placeholder.filter(|&id| {
+                let mut total = 0usize;
+                let mut requested = 0usize;
+                for (at, &tok) in ids.iter().enumerate() {
+                    if tok == id {
+                        total += 1;
+                        if spelled(at) {
+                            requested += 1;
+                        }
+                    }
+                }
+                requested > 0 && total == images
+            })
         };
         let (mut from, mut from_byte, mut dirty) = (0, 0, false);
         let mut first_region = true;
         let mut first_region_dirty = false;
+        let classes = &self.token_classes;
         for at in 0..=ids.len() {
-            if at < ids.len() && !closes(at) {
-                dirty |= self.controls.contains(&ids[at]) && added.contains_key(&ids[at]);
-                continue;
+            if at < ids.len() {
+                let id = ids[at];
+                let class = classes.classify(id);
+                let is_pos = positional == Some(id);
+                if class == TOKEN_NORMAL && !is_pos {
+                    continue;
+                }
+                if class == TOKEN_ADDED_CONTROL && !is_pos && spelled(at) {
+                    dirty = true;
+                    continue;
+                }
+                // Otherwise: `TOKEN_ADDED_LEXICAL`, unspelled `TOKEN_ADDED_CONTROL`,
+                // or `positional == Some(id)` — closes the current region.
             }
             if first_region {
                 first_region_dirty = dirty;
@@ -2110,7 +2302,7 @@ impl Frontend {
                     offsets,
                     from..at,
                     from_byte..end,
-                    |idx| self.controls.contains(&ids[idx]) && added.contains_key(&ids[idx]),
+                    |idx| classes.classify(ids[idx]) == TOKEN_ADDED_CONTROL,
                     ids_out,
                     offsets_out,
                 )?;
@@ -2308,6 +2500,19 @@ impl Frontend {
         ids: &mut Vec<u32>,
         offsets: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
+        if range.start > range.end || range.end > text.len() {
+            return Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
+                format!(
+                    "invalid ordinary text span {}..{} for length {}",
+                    range.start,
+                    range.end,
+                    text.len()
+                ),
+            ))));
+        }
+        if range.start == range.end {
+            return Ok(());
+        }
         let (part_ids, part_offsets) = encode_with_budget(
             &self.ordinary_tokenizer,
             &text[range.clone()],
@@ -2321,6 +2526,151 @@ impl Frontend {
                 .map(|(a, b)| (range.start + a, range.start + b)),
         );
         Ok(())
+    }
+
+    /// Encodes independent ordinary text slices of `text` without the added vocabulary,
+    /// returning one `(ids, offsets)` pair per input span with offsets relative to `text`.
+    ///
+    /// Empty spans skip tokenizer invocation immediately. When a multi-turn prompt splits
+    /// `>= PARALLEL_ENCODE_MIN_BYTES` of ordinary text across multiple segments (each
+    /// individually below the intra-span parallel threshold), non-empty spans are
+    /// load-balanced across helper threads within `self.encode_threads`.
+    ///
+    /// Unlike `encode_with_budget`, this path intentionally does not gate on
+    /// `tokenizer_is_parallel_eligible`: that predicate checks whether an arbitrary
+    /// byte cut inside a single ordinary span is safe against normalizer/pre-tokenizer
+    /// cross-boundary effects, whereas each span passed here is already a pre-delimited
+    /// whole segment between special tokens that sequential `push_ordinary` encodes via
+    /// an independent `self.ordinary_tokenizer.encode(&text[span], false)` call.
+    fn encode_ordinary_spans(
+        &self,
+        text: &str,
+        spans: &[std::ops::Range<usize>],
+    ) -> Result<Vec<(Vec<u32>, Vec<(usize, usize)>)>> {
+        let mut results: Vec<(Vec<u32>, Vec<(usize, usize)>)> =
+            vec![(Vec::new(), Vec::new()); spans.len()];
+        let mut non_empty: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut max_span_bytes = 0usize;
+        for (idx, span) in spans.iter().enumerate() {
+            if span.start > span.end || span.end > text.len() {
+                return Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
+                    format!(
+                        "invalid ordinary span {}..{} for length {}",
+                        span.start,
+                        span.end,
+                        text.len()
+                    ),
+                ))));
+            }
+            if span.start != span.end {
+                let len = span.end - span.start;
+                non_empty.push((idx, span.clone()));
+                total_bytes += len;
+                max_span_bytes = max_span_bytes.max(len);
+            }
+        }
+        if non_empty.is_empty() {
+            return Ok(results);
+        }
+
+        // Only fan out across segments when multiple spans carry meaningful work and no
+        // single giant span dominates the prompt; when one span is >= PARALLEL_ENCODE_MIN_BYTES
+        // and exceeds half of `total_bytes`, let sequential `encode_with_budget` give that
+        // span intra-span chunk parallelism across the full thread budget.
+        let use_inter_span_parallel = non_empty.len() >= 2
+            && total_bytes >= PARALLEL_ENCODE_MIN_BYTES
+            && total_bytes.saturating_sub(max_span_bytes) >= PARALLEL_ENCODE_MIN_CHUNK_BYTES
+            && (max_span_bytes < PARALLEL_ENCODE_MIN_BYTES
+                || max_span_bytes.saturating_mul(2) <= total_bytes)
+            && self.encode_threads.max_threads() >= 2;
+
+        if use_inter_span_parallel {
+            let desired = (total_bytes / PARALLEL_ENCODE_TARGET_CHUNK_BYTES)
+                .max(2)
+                .min(non_empty.len());
+            let mut permit = self.encode_threads.acquire(desired);
+            let workers = permit.threads().min(non_empty.len());
+            permit.shrink_to(workers);
+            if workers >= 2 {
+                // Longest-processing-time-first greedy assignment balances skewed turn sizes.
+                non_empty.sort_unstable_by_key(|&(_, ref r)| std::cmp::Reverse(r.len()));
+                let mut buckets: Vec<Vec<(usize, std::ops::Range<usize>)>> =
+                    (0..workers).map(|_| Vec::new()).collect();
+                let mut loads = vec![0usize; workers];
+                for item in non_empty {
+                    let target = loads
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|&(_, &load)| load)
+                        .map_or(0, |(i, _)| i);
+                    loads[target] += item.1.len();
+                    buckets[target].push(item);
+                }
+
+                let encode_bucket = |bucket: Vec<(usize, std::ops::Range<usize>)>| -> Result<
+                    Vec<(usize, Vec<u32>, Vec<(usize, usize)>)>,
+                > {
+                    let mut out = Vec::with_capacity(bucket.len());
+                    for (idx, range) in bucket {
+                        let start = range.start;
+                        let encoding = self
+                            .ordinary_tokenizer
+                            .encode(&text[range], false)
+                            .map_err(map_tokenizer_error)?;
+                        let ids = encoding.get_ids().to_vec();
+                        let offsets = encoding
+                            .get_offsets()
+                            .iter()
+                            .map(|&(a, b)| (start + a, start + b))
+                            .collect();
+                        out.push((idx, ids, offsets));
+                    }
+                    Ok(out)
+                };
+
+                let mut bucket_iter = buckets.into_iter();
+                let first_bucket = bucket_iter.next().unwrap();
+                let worker_results = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers - 1);
+                    for bucket in bucket_iter {
+                        handles.push(scope.spawn(move || {
+                            #[cfg(test)]
+                            let _helper = self.encode_threads.enter_helper();
+                            encode_bucket(bucket)
+                        }));
+                    }
+                    let mut all = Vec::with_capacity(workers);
+                    all.push(encode_bucket(first_bucket));
+                    for handle in handles {
+                        all.push(handle.join().unwrap());
+                    }
+                    all
+                });
+                for part in worker_results {
+                    for (idx, ids, offsets) in part? {
+                        results[idx] = (ids, offsets);
+                    }
+                }
+                return Ok(results);
+            }
+        }
+
+        for (idx, range) in non_empty {
+            let start = range.start;
+            let (part_ids, mut part_offsets) = encode_with_budget(
+                &self.ordinary_tokenizer,
+                &text[range],
+                false,
+                &self.encode_threads,
+            )?;
+            for (a, b) in &mut part_offsets {
+                *a += start;
+                *b += start;
+            }
+            results[idx] = (part_ids, part_offsets);
+        }
+        Ok(results)
     }
 
     fn mark_continuation(&self, messages: &mut [Json], field: &str) -> Result<String> {
@@ -2373,23 +2723,49 @@ impl Frontend {
     }
 
     pub fn incremental_decoder(&self, skip_special_tokens: bool) -> IncrementalDecoder<'_> {
+        let backend = match self.byte_level_decoder() {
+            Some(table) => IncrementalDecoderBackend::ByteLevel {
+                table,
+                pending: Vec::new(),
+            },
+            None => IncrementalDecoderBackend::Tokenizer {
+                tokenizer: &self.tokenizer,
+                ids: Vec::new(),
+                prefix: String::new(),
+                prefix_index: 0,
+            },
+        };
         IncrementalDecoder {
-            tokenizer: &self.tokenizer,
+            backend,
             skip_special_tokens,
-            ids: Vec::new(),
-            prefix: String::new(),
-            prefix_index: 0,
             finished: false,
         }
     }
 }
 
+enum IncrementalDecoderBackend<'a> {
+    ByteLevel {
+        table: &'a vocabulary::ByteLevelDecoderTable,
+        pending: Vec<u8>,
+    },
+    Tokenizer {
+        tokenizer: &'a Tokenizer,
+        ids: Vec<u32>,
+        prefix: String,
+        prefix_index: usize,
+    },
+}
+
+/// Incremental UTF-8 token decoder backed either by [`vocabulary::ByteLevelDecoderTable`]
+/// (for pure `ByteLevel` decoders) or the generic `tokenizers::Tokenizer` stream decoder.
+///
+/// On the `ByteLevel` backend, decoding is strictly byte-concatenative and cannot produce
+/// the `DecodeStreamError::InvalidPrefix` or final-prefix mismatch errors that the generic
+/// backend may raise on non-monotonic decoders; `push` still returns an error if called
+/// after `finish`.
 pub struct IncrementalDecoder<'a> {
-    tokenizer: &'a Tokenizer,
+    backend: IncrementalDecoderBackend<'a>,
     skip_special_tokens: bool,
-    ids: Vec<u32>,
-    prefix: String,
-    prefix_index: usize,
     finished: bool,
 }
 
@@ -2403,49 +2779,128 @@ impl IncrementalDecoder<'_> {
         if token_ids.is_empty() {
             return Ok(None);
         }
-        tokenizers::tokenizer::step_decode_stream(
-            self.tokenizer,
-            token_ids.to_vec(),
-            self.skip_special_tokens,
-            &mut self.ids,
-            &mut self.prefix,
-            &mut self.prefix_index,
-        )
-        .map_err(|error| {
-            Error::frontend(FrontendError::Tokenizer(Failure::boxed(
-                error.to_string(),
-                error,
-            )))
-        })
+        match &mut self.backend {
+            IncrementalDecoderBackend::ByteLevel { table, pending } => {
+                if token_ids.len() == 1 && pending.is_empty() {
+                    let slice = table.token_bytes(token_ids[0], self.skip_special_tokens);
+                    if slice.is_empty() {
+                        return Ok(None);
+                    }
+                    if let Ok(text) = std::str::from_utf8(slice)
+                        && !text.ends_with('\u{FFFD}')
+                    {
+                        return Ok(Some(text.to_owned()));
+                    }
+                    pending.extend_from_slice(slice);
+                } else {
+                    for &id in token_ids {
+                        pending.extend_from_slice(table.token_bytes(id, self.skip_special_tokens));
+                    }
+                }
+                if pending.is_empty() {
+                    return Ok(None);
+                }
+                match std::str::from_utf8(pending) {
+                    Ok(text) => {
+                        if text.ends_with('\u{FFFD}') {
+                            Ok(None)
+                        } else {
+                            let bytes = std::mem::take(pending);
+                            Ok(Some(
+                                String::from_utf8(bytes)
+                                    .expect("bytes were just validated as UTF-8"),
+                            ))
+                        }
+                    }
+                    Err(_) => {
+                        let decoded = String::from_utf8_lossy(pending);
+                        if decoded.is_empty() || decoded.ends_with('\u{FFFD}') {
+                            Ok(None)
+                        } else {
+                            let emitted = decoded.into_owned();
+                            pending.clear();
+                            Ok(Some(emitted))
+                        }
+                    }
+                }
+            }
+            IncrementalDecoderBackend::Tokenizer {
+                tokenizer,
+                ids,
+                prefix,
+                prefix_index,
+            } => tokenizers::tokenizer::step_decode_stream(
+                tokenizer,
+                token_ids.to_vec(),
+                self.skip_special_tokens,
+                ids,
+                prefix,
+                prefix_index,
+            )
+            .map_err(|error| {
+                Error::frontend(FrontendError::Tokenizer(Failure::boxed(
+                    error.to_string(),
+                    error,
+                )))
+            }),
+        }
     }
 
     #[cfg(feature = "server")]
     pub(crate) fn pending_text(&self) -> Result<String> {
-        let text = self.tokenizer.decode(&self.ids, self.skip_special_tokens).map_err(|e| e.to_string())?;
-        Ok(text.strip_prefix(&self.prefix).ok_or("decoder changed its emitted prefix")?.to_owned())
+        match &self.backend {
+            IncrementalDecoderBackend::ByteLevel { pending, .. } => {
+                Ok(String::from_utf8_lossy(pending).into_owned())
+            }
+            IncrementalDecoderBackend::Tokenizer {
+                tokenizer,
+                ids,
+                prefix,
+                ..
+            } => {
+                let text = tokenizer
+                    .decode(ids, self.skip_special_tokens)
+                    .map_err(|e| e.to_string())?;
+                Ok(text
+                    .strip_prefix(prefix)
+                    .ok_or("decoder changed its emitted prefix")?
+                    .to_owned())
+            }
+        }
     }
 
     pub fn finish(&mut self) -> Result<String> {
         if self.finished {
             return Ok(String::new());
         }
-        let remainder = self
-            .tokenizer
-            .decode(&self.ids, self.skip_special_tokens)
-            .map_err(|error| {
-                Error::frontend(FrontendError::Tokenizer(Failure::boxed(
-                    error.to_string(),
-                    error,
-                )))
-            })?;
-        let suffix = remainder
-            .strip_prefix(&self.prefix)
-            .ok_or_else(|| {
-                Error::frontend(FrontendError::Tokenizer(Failure::new(
-                    "incremental decoder final text changed its emitted prefix",
-                )))
-            })?
-            .to_owned();
+        let suffix = match &mut self.backend {
+            IncrementalDecoderBackend::ByteLevel { pending, .. } => {
+                String::from_utf8_lossy(pending).into_owned()
+            }
+            IncrementalDecoderBackend::Tokenizer {
+                tokenizer,
+                ids,
+                prefix,
+                ..
+            } => {
+                let remainder = tokenizer
+                    .decode(ids, self.skip_special_tokens)
+                    .map_err(|error| {
+                        Error::frontend(FrontendError::Tokenizer(Failure::boxed(
+                            error.to_string(),
+                            error,
+                        )))
+                    })?;
+                remainder
+                    .strip_prefix(prefix.as_str())
+                    .ok_or_else(|| {
+                        Error::frontend(FrontendError::Tokenizer(Failure::new(
+                            "incremental decoder final text changed its emitted prefix",
+                        )))
+                    })?
+                    .to_owned()
+            }
+        };
         self.finished = true;
         Ok(suffix)
     }
@@ -2471,6 +2926,7 @@ mod tests {
             image_placeholder_token_id: None,
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
             controls: Default::default(),
+            token_classes: TokenClassTable::empty(),
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
             tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
@@ -2478,6 +2934,7 @@ mod tests {
             template_source: source,
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
+            byte_level_decoder: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
             defaults: Map::new(),
@@ -2574,6 +3031,7 @@ mod tests {
                 image_placeholder_token_id: None,
                 ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
                 controls: Default::default(),
+                token_classes: TokenClassTable::empty(),
                 spelled_image_placeholder: None,
                 template_encoding: TemplateEncoding::Text,
                 tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
@@ -2581,6 +3039,7 @@ mod tests {
                 template_source: source,
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
+                byte_level_decoder: Default::default(),
                 effort_levels: Default::default(),
                 inline_system_messages: Default::default(),
                 defaults: Map::new(),
@@ -2635,10 +3094,12 @@ mod tests {
             image_placeholder_token_id: None,
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
+            byte_level_decoder: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
             controls: Default::default(),
+            token_classes: TokenClassTable::empty(),
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
             tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
@@ -3605,5 +4066,1174 @@ mod tests {
         assert_eq!(inc_tml2.token_ids, cold_tml2.token_ids);
         assert_eq!(inc_tml2.text, cold_tml2.text);
         assert_eq!(inc_tml2.message_boundaries, cold_tml2.message_boundaries);
+    }
+
+    #[test]
+    fn fast_byte_level_incremental_and_batch_decoder_matches_tokenizers_bit_for_bit() {
+        use tokenizers::AddedToken;
+        use tokenizers::decoders::{
+            DecoderWrapper, byte_level::ByteLevel as ByteLevelDecoder, fuse::Fuse,
+            metaspace::Metaspace, sequence::Sequence as SeqDecoder,
+        };
+        use tokenizers::models::bpe::{BPE, Vocab};
+
+        // Helper matching GPT-2 byte-to-char mapping so we can construct tokens with
+        // arbitrary single/multi-byte UTF-8 fragments, invalid bytes, and literal U+FFFD.
+        let mut byte_to_char = ['\0'; 256];
+        let mut ext = 256u32;
+        for b in 0..=255u32 {
+            let visible = matches!(b, 33..=126 | 161..=172 | 174..=255);
+            let cp = if visible {
+                b
+            } else {
+                let c = ext;
+                ext += 1;
+                c
+            };
+            byte_to_char[b as usize] = char::from_u32(cp).unwrap();
+        }
+        let enc_bytes = |bs: &[u8]| -> String { bs.iter().map(|&b| byte_to_char[b as usize]).collect() };
+
+        let pieces: Vec<String> = vec![
+            enc_bytes(b"hello"),                     // 0: plain ASCII
+            enc_bytes(b" world"),                    // 1: leading space
+            enc_bytes(b""),                          // 2: empty piece
+            enc_bytes(&[0xC3]),                      // 3: 2-byte UTF-8 lead ('é' = C3 A9)
+            enc_bytes(&[0xA9]),                      // 4: 2-byte UTF-8 cont
+            enc_bytes(&[0xE4]),                      // 5: 3-byte UTF-8 lead ('中' = E4 B8 AD)
+            enc_bytes(&[0xB8]),                      // 6: 3-byte UTF-8 mid
+            enc_bytes(&[0xAD]),                      // 7: 3-byte UTF-8 tail
+            enc_bytes(&[0xF0, 0x9F]),                // 8: 4-byte emoji lead ('🚀' = F0 9F 9A 80)
+            enc_bytes(&[0x9A]),                      // 9: 4-byte emoji mid
+            enc_bytes(&[0x80]),                      // 10: 4-byte emoji tail
+            enc_bytes(&[0xFF]),                      // 11: invalid UTF-8 byte
+            enc_bytes(b"hi\xE4"),                    // 12: valid prefix + dangling lead byte
+            enc_bytes(&[0xB8, 0xAD, b'!']),          // 13: completion + trailing ASCII
+            enc_bytes("\u{FFFD}".as_bytes()),        // 14: literal U+FFFD
+            enc_bytes("ok\u{FFFD}".as_bytes()),      // 15: text ending with literal U+FFFD
+            enc_bytes(b"\n\t\"json\": 1"),           // 16: whitespace + JSON
+        ];
+        let vocab: Vocab = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.clone(), i as u32))
+            .collect();
+
+        let make_frontend = |decoder: Option<DecoderWrapper>| {
+            let mut tokenizer =
+                Tokenizer::new(BPE::builder().vocab_and_merges(vocab.clone(), vec![]).build().unwrap());
+            tokenizer.with_decoder(decoder);
+            // Add both special and non-special added tokens containing non-alphabet Unicode chars
+            // (like DeepSeek's fullwidth vertical bars `<｜begin▁of▁sentence｜>`).
+            tokenizer
+                .add_special_tokens([
+                    AddedToken::from("<｜begin▁of▁sentence｜>", true), // 17: special non-alphabet
+                    AddedToken::from("<|eot|>", true),                 // 18: special ASCII alphabet
+                ])
+                .unwrap();
+            tokenizer
+                .add_tokens([
+                    AddedToken::from("<｜DSML｜call>", false), // 19: non-special non-alphabet
+                ])
+                .unwrap();
+            Frontend {
+                prompt_encoder: PromptEncoder::Jinja,
+                image_placeholder_token_id: None,
+                ordinary_tokenizer: tokenizer.clone(),
+                controls: Default::default(),
+                token_classes: TokenClassTable::build(&tokenizer, &Default::default()),
+                spelled_image_placeholder: None,
+                template_encoding: TemplateEncoding::Text,
+                tokenizer,
+                template: None,
+                template_source: String::new(),
+                bos_token_id: None,
+                vocabulary_bytes: Default::default(),
+                byte_level_decoder: Default::default(),
+                effort_levels: Default::default(),
+                inline_system_messages: Default::default(),
+                defaults: Map::new(),
+                encode_threads: EncodeThreadBudget::new(1),
+            }
+        };
+
+        let streams: &[&[&[u32]]] = &[
+            &[&[0], &[1], &[16]],
+            &[&[3], &[4], &[5], &[6], &[7], &[8], &[9], &[10]],
+            &[&[11], &[0], &[11], &[11], &[1]],
+            &[&[12], &[13], &[14], &[0], &[15], &[1]],
+            &[&[17], &[0], &[18], &[19], &[2], &[999], &[1]],
+            &[&[5], &[11], &[6], &[7]], // invalid mid-sequence, truncated at finish
+            &[&[5], &[6]],              // dangling incomplete UTF-8 at finish
+            &[&[14]],                   // dangling literal U+FFFD at finish
+            &[&[0, 3], &[4, 5, 6], &[7, 17, 19, 1]], // multi-token push batches
+            &[&[17], &[18]],            // special-only stream
+            &[&[2], &[999]],            // empty + OOV only
+        ];
+
+        for decoder in [
+            Some(DecoderWrapper::ByteLevel(ByteLevelDecoder::default())),
+            Some(DecoderWrapper::Sequence(SeqDecoder::new(vec![
+                DecoderWrapper::ByteLevel(ByteLevelDecoder::default()),
+            ]))),
+            Some(DecoderWrapper::Sequence(SeqDecoder::new(vec![
+                DecoderWrapper::ByteLevel(ByteLevelDecoder::default()),
+                DecoderWrapper::Fuse(Fuse::default()),
+            ]))),
+        ] {
+            let frontend = make_frontend(decoder);
+            assert!(
+                frontend.byte_level_decoder().is_some(),
+                "pure ByteLevel decoder must engage fast table"
+            );
+
+            for skip_special in [false, true] {
+                for &chunks in streams {
+                    let flat: Vec<u32> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+                    let ref_batch = frontend.tokenizer.decode(&flat, skip_special).unwrap();
+                    let fast_batch = frontend.decode(&flat, skip_special).unwrap();
+                    assert_eq!(fast_batch, ref_batch, "batch mismatch for {flat:?} skip={skip_special}");
+
+                    let mut fast = frontend.incremental_decoder(skip_special);
+                    let mut ref_dec = IncrementalDecoder {
+                        backend: IncrementalDecoderBackend::Tokenizer {
+                            tokenizer: &frontend.tokenizer,
+                            ids: Vec::new(),
+                            prefix: String::new(),
+                            prefix_index: 0,
+                        },
+                        skip_special_tokens: skip_special,
+                        finished: false,
+                    };
+                    for &chunk in chunks {
+                        let got = fast.push(chunk).unwrap();
+                        let exp = ref_dec.push(chunk).unwrap();
+                        assert_eq!(
+                            got, exp,
+                            "step mismatch on chunk {chunk:?} in stream {chunks:?} skip={skip_special}"
+                        );
+                        #[cfg(feature = "server")]
+                        assert_eq!(
+                            fast.pending_text().unwrap(),
+                            ref_dec.pending_text().unwrap(),
+                            "pending_text mismatch on chunk {chunk:?} in stream {chunks:?} skip={skip_special}"
+                        );
+                    }
+                    assert_eq!(
+                        fast.finish().unwrap(),
+                        ref_dec.finish().unwrap(),
+                        "finish mismatch on stream {chunks:?} skip={skip_special}"
+                    );
+                    assert_eq!(fast.finish().unwrap(), "");
+                    assert!(fast.push(&[0]).is_err());
+                }
+            }
+        }
+
+        // Non-ByteLevel decoders (Metaspace, None) must transparently stay on the generic backend.
+        let meta_fe = make_frontend(Some(DecoderWrapper::Metaspace(Metaspace::default())));
+        assert!(meta_fe.byte_level_decoder().is_none());
+        let none_fe = make_frontend(None);
+        assert!(none_fe.byte_level_decoder().is_none());
+    }
+
+    #[test]
+    fn byte_level_decoder_matches_reference_for_normalized_added_and_special_tokens() {
+        use tokenizers::AddedToken;
+        use tokenizers::decoders::{DecoderWrapper, byte_level::ByteLevel as ByteLevelDecoder};
+        use tokenizers::models::bpe::{BPE, Vocab};
+        use tokenizers::normalizers::{ByteLevel as ByteLevelNormalizer, Lowercase, Sequence as NormSeq};
+
+        let build = |normalizer: tokenizers::NormalizerWrapper| -> (Frontend, Vec<u32>) {
+            let mut vocab: Vocab = Vocab::new();
+            vocab.insert("hello".to_owned(), 0);
+            vocab.insert("Ġworld".to_owned(), 1);
+            let mut tokenizer =
+                Tokenizer::new(BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap());
+            tokenizer.with_normalizer(Some(normalizer)).unwrap();
+            tokenizer.with_decoder(Some(DecoderWrapper::ByteLevel(ByteLevelDecoder::default())));
+            tokenizer
+                .add_tokens([
+                    AddedToken::from("café", false).normalized(true),
+                    AddedToken::from("Ġ", false).normalized(true),
+                    AddedToken::from("raw_unnorm", false).normalized(false),
+                ])
+                .unwrap();
+            tokenizer
+                .add_special_tokens([
+                    AddedToken::from("CAFÉ_SPEC", true).normalized(true),
+                    AddedToken::from("<|eos|>", true).normalized(false),
+                ])
+                .unwrap();
+            let ids: Vec<u32> = (0..=6).collect();
+            let frontend = Frontend {
+                prompt_encoder: PromptEncoder::Jinja,
+                image_placeholder_token_id: None,
+                ordinary_tokenizer: tokenizer.clone(),
+                controls: Default::default(),
+                token_classes: TokenClassTable::build(&tokenizer, &Default::default()),
+                spelled_image_placeholder: None,
+                template_encoding: TemplateEncoding::Text,
+                tokenizer,
+                template: None,
+                template_source: String::new(),
+                bos_token_id: None,
+                vocabulary_bytes: Default::default(),
+                byte_level_decoder: Default::default(),
+                effort_levels: Default::default(),
+                inline_system_messages: Default::default(),
+                defaults: Map::new(),
+                encode_threads: EncodeThreadBudget::new(1),
+            };
+            (frontend, ids)
+        };
+
+        for normalizer in [
+            tokenizers::NormalizerWrapper::ByteLevel(ByteLevelNormalizer::default()),
+            tokenizers::NormalizerWrapper::Sequence(NormSeq::new(vec![
+                Lowercase.into(),
+                ByteLevelNormalizer::default().into(),
+            ])),
+        ] {
+            let (frontend, ids) = build(normalizer);
+            assert!(
+                frontend.byte_level_decoder().is_some(),
+                "pure ByteLevel decoder with normalizer must engage fast table"
+            );
+            for skip_special in [false, true] {
+                // Single-ID exact parity (specifically catches normalized `café`, `Ġ`, and
+                // normalized special token `CAFÉ_SPEC`).
+                for &id in &ids {
+                    let ref_single = frontend.tokenizer.decode(&[id], skip_special).unwrap();
+                    let fast_single = frontend.decode(&[id], skip_special).unwrap();
+                    assert_eq!(
+                        fast_single, ref_single,
+                        "single-id mismatch for id={id} skip_special={skip_special}"
+                    );
+                }
+                // Full batch + incremental parity.
+                let ref_batch = frontend.tokenizer.decode(&ids, skip_special).unwrap();
+                let fast_batch = frontend.decode(&ids, skip_special).unwrap();
+                assert_eq!(fast_batch, ref_batch, "batch mismatch skip={skip_special}");
+
+                let mut fast = frontend.incremental_decoder(skip_special);
+                let mut ref_dec = IncrementalDecoder {
+                    backend: IncrementalDecoderBackend::Tokenizer {
+                        tokenizer: &frontend.tokenizer,
+                        ids: Vec::new(),
+                        prefix: String::new(),
+                        prefix_index: 0,
+                    },
+                    skip_special_tokens: skip_special,
+                    finished: false,
+                };
+                for &id in &ids {
+                    assert_eq!(
+                        fast.push(&[id]).unwrap(),
+                        ref_dec.push(&[id]).unwrap(),
+                        "incremental push mismatch id={id} skip={skip_special}"
+                    );
+                    #[cfg(feature = "server")]
+                    assert_eq!(
+                        fast.pending_text().unwrap(),
+                        ref_dec.pending_text().unwrap(),
+                        "pending_text mismatch id={id} skip={skip_special}"
+                    );
+                }
+                assert_eq!(fast.finish().unwrap(), ref_dec.finish().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_byte_level_129k_incremental_and_batch_decode() {
+        use std::time::Instant;
+        use tokenizers::AddedToken;
+        use tokenizers::decoders::{DecoderWrapper, byte_level::ByteLevel as ByteLevelDecoder};
+        use tokenizers::models::bpe::{BPE, Vocab};
+
+        let vocab_size = 129_280usize;
+        let mut vocab: Vocab = Vocab::with_capacity(vocab_size);
+        for i in 0..vocab_size {
+            let tok = if i % 4 == 0 {
+                format!("Ġtok{i}")
+            } else {
+                format!("w{i}")
+            };
+            vocab.insert(tok, i as u32);
+        }
+        let mut tokenizer =
+            Tokenizer::new(BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap());
+        tokenizer.with_decoder(Some(DecoderWrapper::ByteLevel(ByteLevelDecoder::default())));
+        tokenizer
+            .add_special_tokens([
+                AddedToken::from("<｜begin▁of▁sentence｜>", true),
+                AddedToken::from("<｜end▁of▁sentence｜>", true),
+            ])
+            .unwrap();
+        let frontend = Frontend {
+            prompt_encoder: PromptEncoder::Jinja,
+            image_placeholder_token_id: None,
+            ordinary_tokenizer: tokenizer.clone(),
+            controls: Default::default(),
+            token_classes: TokenClassTable::build(&tokenizer, &Default::default()),
+            spelled_image_placeholder: None,
+            template_encoding: TemplateEncoding::Text,
+            tokenizer,
+            template: None,
+            template_source: String::new(),
+            bos_token_id: None,
+            vocabulary_bytes: Default::default(),
+            byte_level_decoder: Default::default(),
+            effort_levels: Default::default(),
+            inline_system_messages: Default::default(),
+            defaults: Map::new(),
+            encode_threads: EncodeThreadBudget::new(1),
+        };
+
+        let t_build = Instant::now();
+        assert!(frontend.byte_level_decoder().is_some());
+        let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+        let n_tokens = 100_000usize;
+        let stream: Vec<u32> = (0..n_tokens).map(|i| ((i * 7919) % vocab_size) as u32).collect();
+
+        // Incremental 1-token-at-a-time streaming decode: baseline vs fast.
+        let t_ref = Instant::now();
+        let mut ref_dec = IncrementalDecoder {
+            backend: IncrementalDecoderBackend::Tokenizer {
+                tokenizer: &frontend.tokenizer,
+                ids: Vec::new(),
+                prefix: String::new(),
+                prefix_index: 0,
+            },
+            skip_special_tokens: false,
+            finished: false,
+        };
+        let mut ref_bytes = 0usize;
+        for &id in &stream {
+            if let Some(s) = ref_dec.push(&[id]).unwrap() {
+                ref_bytes += s.len();
+            }
+        }
+        ref_bytes += ref_dec.finish().unwrap().len();
+        let ref_s = t_ref.elapsed().as_secs_f64();
+
+        let t_fast = Instant::now();
+        let mut fast_dec = frontend.incremental_decoder(false);
+        let mut fast_bytes = 0usize;
+        for &id in &stream {
+            if let Some(s) = fast_dec.push(&[id]).unwrap() {
+                fast_bytes += s.len();
+            }
+        }
+        fast_bytes += fast_dec.finish().unwrap().len();
+        let fast_s = t_fast.elapsed().as_secs_f64();
+        assert_eq!(fast_bytes, ref_bytes);
+
+        // Batch decode (20 x 4096 tokens): baseline vs fast.
+        let batch = &stream[..4096];
+        let t_bref = Instant::now();
+        let mut bref_bytes = 0usize;
+        for _ in 0..20 {
+            bref_bytes += frontend.tokenizer.decode(batch, false).unwrap().len();
+        }
+        let bref_s = t_bref.elapsed().as_secs_f64();
+
+        let t_bfast = Instant::now();
+        let mut bfast_bytes = 0usize;
+        for _ in 0..20 {
+            bfast_bytes += frontend.decode(batch, false).unwrap().len();
+        }
+        let bfast_s = t_bfast.elapsed().as_secs_f64();
+        assert_eq!(bfast_bytes, bref_bytes);
+
+        println!(
+            "BYTE_LEVEL_129K_BENCH build_ms={build_ms:.2} inc_ref_ns={:.1} inc_fast_ns={:.1} inc_speedup={:.2}x batch_ref_us={:.1} batch_fast_us={:.1} batch_speedup={:.2}x",
+            ref_s * 1e9 / n_tokens as f64,
+            fast_s * 1e9 / n_tokens as f64,
+            ref_s / fast_s,
+            bref_s * 1e6 / 20.0,
+            bfast_s * 1e6 / 20.0,
+            bref_s / bfast_s,
+        );
+    }
+
+    fn build_deepseek_v41_multiturn_messages(turns: usize) -> Vec<Json> {
+        use serde_json::json;
+        let mut messages = Vec::with_capacity(turns * 2 + 2);
+        messages.push(json!({
+            "role": "system",
+            "content": "You are a precise coding assistant. Follow instructions carefully and keep responses concise."
+        }));
+        for turn in 0..turns {
+            let user_body = format!(
+                "Turn {turn}: analyze module_{turn}.rs with café/世界 UTF-8 markers and explain why the scheduler loop at line {} allocates buffers. {}",
+                100 + turn * 7,
+                "context payload token sequence ".repeat(48)
+            );
+            messages.push(json!({"role": "user", "content": user_body}));
+            if turn + 1 < turns {
+                let reasoning = format!(
+                    "Checking turn {turn} invariants across {} entries. {}",
+                    turn + 1,
+                    "reasoning step detail ".repeat(24)
+                );
+                let answer = format!(
+                    "Turn {turn} summary: verified path_{turn} with zero regressions. {}",
+                    "assistant explanation sentence ".repeat(24)
+                );
+                messages.push(json!({
+                    "role": "assistant",
+                    "reasoning_content": reasoning,
+                    "content": answer
+                }));
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn deepseek_parallel_ordinary_spans_match_sequential_and_engage_helpers() {
+        use serde_json::json;
+        let extra = ["<｜reasoning_effort｜>"];
+        let mut fe = build_prefix_test_frontend(
+            PromptEncoder::DeepseekV41,
+            None,
+            TemplateEncoding::Text,
+            &extra,
+        )
+        .with_max_encode_threads(1);
+
+        let mut opts = Map::new();
+        opts.insert("add_generation_prompt".into(), json!(true));
+        opts.insert("thinking_mode".into(), json!("thinking"));
+
+        // 1. Cold 36-turn conversation (~120 KiB split across ~70 segments, each < 32 KiB).
+        let messages = build_deepseek_v41_multiturn_messages(36);
+        let (seq_prompt, seq_prefix, seq_reused) =
+            fe.render_chat_with_prefix(&messages, &opts, None).unwrap();
+        fe = fe.with_max_encode_threads(8);
+        let (par_prompt, par_prefix, par_reused) =
+            fe.render_chat_with_prefix(&messages, &opts, None).unwrap();
+        assert_eq!(seq_reused, 0);
+        assert_eq!(par_reused, 0);
+        assert_eq!(par_prompt.text, seq_prompt.text);
+        assert_eq!(par_prompt.token_ids, seq_prompt.token_ids);
+        assert_eq!(par_prompt.message_boundaries, seq_prompt.message_boundaries);
+        assert!(
+            fe.encode_threads
+                .peak_helpers
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1,
+            "expected multi-turn DeepSeek tokenization to engage parallel helper threads"
+        );
+
+        // 2. Incremental suffix with 16 newly appended turns (> 32 KiB suffix across many spans).
+        let mut extended = messages;
+        extended.push(json!({
+            "role": "assistant",
+            "reasoning_content": "Extending session.",
+            "content": "Ready for the next batch."
+        }));
+        for extra_turn in 36..52 {
+            extended.push(json!({
+                "role": "user",
+                "content": format!("Follow-up {extra_turn}: {}", "suffix payload text ".repeat(56))
+            }));
+            if extra_turn + 1 < 52 {
+                extended.push(json!({
+                    "role": "assistant",
+                    "reasoning_content": format!("Plan {extra_turn}. {}", "step ".repeat(20)),
+                    "content": format!("Done {extra_turn}. {}", "result ".repeat(20))
+                }));
+            }
+        }
+        fe = fe.with_max_encode_threads(1);
+        let (seq_ext, _, seq_ext_reused) = fe
+            .render_chat_with_prefix(&extended, &opts, seq_prefix.as_ref())
+            .unwrap();
+        fe = fe.with_max_encode_threads(8);
+        let (par_ext, _, par_ext_reused) = fe
+            .render_chat_with_prefix(&extended, &opts, par_prefix.as_ref())
+            .unwrap();
+        assert!(seq_ext_reused > 1000, "expected DeepSeek prefix reuse");
+        assert_eq!(par_ext_reused, seq_ext_reused);
+        assert_eq!(par_ext.token_ids, seq_ext.token_ids);
+        assert_eq!(par_ext.message_boundaries, seq_ext.message_boundaries);
+
+        // 3. Dominant single-span prompt (one 48 KiB user turn + > 4 KiB across small turns)
+        //    falls through to sequential `encode_with_budget` so the giant span keeps full
+        //    intra-span parallelism instead of being serialized on one inter-span worker.
+        let mut single_big = vec![
+            json!({"role": "system", "content": "System rules. ".repeat(180)}),
+            json!({"role": "user", "content": "Prior small turn. ".repeat(180)}),
+            json!({"role": "assistant", "content": "Acknowledged. ".repeat(180)}),
+            json!({"role": "user", "content": "large document segment ".repeat(2200)}),
+        ];
+        fe = fe.with_max_encode_threads(1);
+        let seq_big = fe.render_chat(&single_big, &opts).unwrap();
+        fe = fe.with_max_encode_threads(8);
+        let par_big = fe.render_chat(&single_big, &opts).unwrap();
+        assert_eq!(par_big.token_ids, seq_big.token_ids);
+        assert_eq!(par_big.message_boundaries, seq_big.message_boundaries);
+        // Also verify empty/adjacent-special spans (empty assistant content) stay bit-exact.
+        single_big.push(json!({"role": "assistant", "content": ""}));
+        single_big.push(json!({"role": "user", "content": "ok"}));
+        fe = fe.with_max_encode_threads(1);
+        let seq_empty = fe.render_chat(&single_big, &opts).unwrap();
+        fe = fe.with_max_encode_threads(8);
+        let par_empty = fe.render_chat(&single_big, &opts).unwrap();
+        assert_eq!(par_empty.token_ids, seq_empty.token_ids);
+        assert_eq!(par_empty.message_boundaries, seq_empty.message_boundaries);
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_deepseek_multiturn_cold_tokenization() {
+        use serde_json::json;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let extra = ["<｜reasoning_effort｜>"];
+        let mut fe = build_prefix_test_frontend(
+            PromptEncoder::DeepseekV41,
+            None,
+            TemplateEncoding::Text,
+            &extra,
+        )
+        .with_max_encode_threads(1);
+
+        let mut opts = Map::new();
+        opts.insert("add_generation_prompt".into(), json!(true));
+        opts.insert("thinking_mode".into(), json!("thinking"));
+
+        let messages = build_deepseek_v41_multiturn_messages(64);
+        let ref_out = fe.render_chat(&messages, &opts).unwrap();
+
+        const ITERS: usize = 10;
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            let out = fe.render_chat(&messages, &opts).unwrap();
+            black_box(out.token_ids.len());
+        }
+        let seq_ms = t0.elapsed().as_secs_f64() * 1e3 / ITERS as f64;
+
+        fe = fe.with_max_encode_threads(8);
+        let par_out = fe.render_chat(&messages, &opts).unwrap();
+        assert_eq!(par_out.token_ids, ref_out.token_ids);
+        assert_eq!(par_out.message_boundaries, ref_out.message_boundaries);
+
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            let out = fe.render_chat(&messages, &opts).unwrap();
+            black_box(out.token_ids.len());
+        }
+        let par_ms = t1.elapsed().as_secs_f64() * 1e3 / ITERS as f64;
+
+        eprintln!(
+            "BENCH deepseek_v41_64turn (bytes={} tokens={}): seq_1t={seq_ms:.2} ms par_8t={par_ms:.2} ms speedup={:.2}x",
+            ref_out.text.len(),
+            ref_out.token_ids.len(),
+            seq_ms / par_ms,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FLARE_DEEPSEEK_TEST_SNAPSHOT pointing to DeepSeek-V4.1-Flash-1017"]
+    fn deepseek_snapshot_parallel_ordinary_spans_match_sequential() {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let root = std::path::PathBuf::from(
+            std::env::var_os("FLARE_DEEPSEEK_TEST_SNAPSHOT")
+                .expect("FLARE_DEEPSEEK_TEST_SNAPSHOT is required"),
+        );
+        let tok_path = root.join("tokenizer.json");
+        let tok_bytes = std::fs::read(&tok_path).unwrap();
+        let cfg_bytes = std::fs::read(root.join("tokenizer_config.json")).unwrap();
+        let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_bytes).unwrap();
+        let content = |v: &serde_json::Value| v.get("content").unwrap_or(v).clone();
+        let mut tok_settings_map = serde_json::Map::new();
+        for name in [
+            "bos_token",
+            "eos_token",
+            "unk_token",
+            "sep_token",
+            "pad_token",
+            "cls_token",
+            "mask_token",
+        ] {
+            if let Some(value) = cfg_val.get(name).filter(|v| !v.is_null()) {
+                tok_settings_map.insert(name.into(), content(value));
+            }
+        }
+        if let Some(values) = cfg_val
+            .get("additional_special_tokens")
+            .and_then(serde_json::Value::as_array)
+        {
+            tok_settings_map.insert(
+                "additional_special_tokens".into(),
+                json!({"values": values.iter().map(content).collect::<Vec<_>>()}),
+            );
+        }
+        let tokens: TokenizerSettings =
+            serde_json::from_value(serde_json::Value::Object(tok_settings_map)).unwrap();
+        let settings = FrontendSettings {
+            prompt_encoder: PromptEncoder::DeepseekV41,
+            image_placeholder_token_id: None,
+            tokenizer: tokens.clone(),
+            eos_token_ids: vec![],
+            template_encoding: Default::default(),
+            #[cfg(feature = "images")]
+            image: None,
+        };
+        let mut fe = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: tok_path,
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                },
+                tokens,
+                chat_template: None,
+            },
+            Map::new(),
+            &settings,
+        )
+        .unwrap()
+        .with_max_encode_threads(1);
+
+        let mut opts = Map::new();
+        opts.insert("add_generation_prompt".into(), json!(true));
+        opts.insert("thinking_mode".into(), json!("thinking"));
+
+        let messages = build_deepseek_v41_multiturn_messages(36);
+        let (seq_prompt, seq_prefix, seq_reused) =
+            fe.render_chat_with_prefix(&messages, &opts, None).unwrap();
+        fe = fe.with_max_encode_threads(8);
+        let (par_prompt, par_prefix, par_reused) =
+            fe.render_chat_with_prefix(&messages, &opts, None).unwrap();
+        assert_eq!(seq_reused, 0);
+        assert_eq!(par_reused, 0);
+        assert_eq!(par_prompt.text, seq_prompt.text);
+        assert_eq!(par_prompt.token_ids, seq_prompt.token_ids);
+        assert_eq!(par_prompt.message_boundaries, seq_prompt.message_boundaries);
+        assert!(
+            fe.encode_threads
+                .peak_helpers
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1,
+            "expected multi-turn DeepSeek snapshot tokenization to engage parallel helpers"
+        );
+
+        let mut extended = messages;
+        for extra_turn in 36..52 {
+            extended.push(json!({
+                "role": "assistant",
+                "reasoning_content": format!("Plan {extra_turn}. {}", "step ".repeat(20)),
+                "content": format!("Done {extra_turn}. {}", "result ".repeat(20))
+            }));
+            extended.push(json!({
+                "role": "user",
+                "content": format!("Follow-up {extra_turn}: {}", "suffix payload text ".repeat(56))
+            }));
+        }
+        fe = fe.with_max_encode_threads(1);
+        let (seq_ext, _, seq_ext_reused) = fe
+            .render_chat_with_prefix(&extended, &opts, seq_prefix.as_ref())
+            .unwrap();
+        fe = fe.with_max_encode_threads(8);
+        let (par_ext, _, par_ext_reused) = fe
+            .render_chat_with_prefix(&extended, &opts, par_prefix.as_ref())
+            .unwrap();
+        assert!(
+            seq_ext_reused > 0,
+            "expected incremental snapshot render to reuse prior prefix"
+        );
+        assert_eq!(par_ext_reused, seq_ext_reused);
+        assert_eq!(par_ext.text, seq_ext.text);
+        assert_eq!(par_ext.token_ids, seq_ext.token_ids);
+        assert_eq!(par_ext.message_boundaries, seq_ext.message_boundaries);
+    }
+
+    #[test]
+    fn ordinary_span_helpers_reject_inverted_and_oob_ranges_without_panicking() {
+        let frontend = role_frontend("");
+        let mut ids = Vec::new();
+        let mut offsets = Vec::new();
+        assert!(frontend.push_ordinary("hello", 4..2, &mut ids, &mut offsets).is_err());
+        assert!(frontend.push_ordinary("hello", 0..9, &mut ids, &mut offsets).is_err());
+        assert!(frontend.encode_ordinary_spans("hello", &[4..2]).is_err());
+        assert!(frontend.encode_ordinary_spans("hello", &[0..9]).is_err());
+        assert!(ids.is_empty() && offsets.is_empty());
+    }
+
+    /// Verbatim pre-change reference `push_segment` for differential parity checks.
+    #[allow(clippy::too_many_arguments)]
+    fn legacy_push_segment(
+        frontend: &Frontend,
+        text: &str,
+        ordinary: &[std::ops::Range<usize>],
+        ids: &[u32],
+        offsets: &[(usize, usize)],
+        images: usize,
+        ids_out: &mut Vec<u32>,
+        offsets_out: &mut Vec<(usize, usize)>,
+        mut cuts_out: Option<&mut Vec<prefix::TextCut>>,
+        mut dirty_ranges_out: Option<&mut Vec<std::ops::Range<usize>>>,
+    ) -> Result<bool> {
+        let added = frontend
+            .tokenizer
+            .get_added_vocabulary()
+            .get_added_tokens_decoder();
+        let spelled = |at: usize| {
+            let (start, end) = offsets[at];
+            let own = added.get(&ids[at]).and_then(|token| {
+                let found = text.get(start..end)?.find(token.content.as_str())?;
+                Some(start + found..start + found + token.content.len())
+            });
+            let own = own.unwrap_or(start..end);
+            overlaps_ordinary(ordinary, own.start, own.end)
+        };
+        let positional = frontend.spelled_image_placeholder.filter(|id| {
+            let requested = (0..ids.len())
+                .filter(|&at| ids[at] == *id && spelled(at))
+                .count();
+            let written = ids.iter().filter(|token| *token == id).count() - requested;
+            requested > 0 && written + requested == images
+        });
+        let closes = |at: usize| {
+            let id = ids[at];
+            (added.contains_key(&id) && !(frontend.controls.contains(&id) && spelled(at)))
+                || positional == Some(id)
+        };
+        let (mut from, mut from_byte, mut dirty) = (0, 0, false);
+        let mut first_region = true;
+        let mut first_region_dirty = false;
+        for at in 0..=ids.len() {
+            if at < ids.len() && !closes(at) {
+                dirty |= frontend.controls.contains(&ids[at]) && added.contains_key(&ids[at]);
+                continue;
+            }
+            if first_region {
+                first_region_dirty = dirty;
+                first_region = false;
+            }
+            let out_start = ids_out.len();
+            if dirty {
+                let end = offsets.get(at).map_or(text.len(), |span| span.0);
+                frontend.push_dirty_region(
+                    text,
+                    ids,
+                    offsets,
+                    from..at,
+                    from_byte..end,
+                    |idx| frontend.controls.contains(&ids[idx]) && added.contains_key(&ids[idx]),
+                    ids_out,
+                    offsets_out,
+                )?;
+                if let Some(ranges) = dirty_ranges_out.as_deref_mut()
+                    && ids_out.len() > out_start
+                {
+                    ranges.push(out_start..ids_out.len());
+                }
+            } else {
+                ids_out.extend_from_slice(&ids[from..at]);
+                offsets_out.extend_from_slice(&offsets[from..at]);
+            }
+            if at < ids.len() {
+                ids_out.push(ids[at]);
+                offsets_out.push(offsets[at]);
+                from_byte = offsets[at].1;
+                if let Some(cuts) = cuts_out.as_deref_mut()
+                    && offsets[at].1 > 0
+                {
+                    cuts.push(prefix::TextCut {
+                        byte_end: offsets[at].1,
+                        token_end: ids_out.len(),
+                        last_token_id: ids[at],
+                        last_token_span: offsets[at],
+                        after_closing_token: true,
+                    });
+                }
+            }
+            from = at + 1;
+            dirty = false;
+        }
+        Ok(first_region_dirty)
+    }
+
+    fn build_jinja_parity_frontend(
+        vocab_size: usize,
+        with_placeholder: bool,
+        template: &str,
+    ) -> Frontend {
+        use tokenizers::AddedToken;
+
+        let mut tokenizer = byte_level_bpe_tokenizer(&[]);
+        if vocab_size > 256 {
+            let extra: Vec<AddedToken> = (0..vocab_size.min(64))
+                .map(|i| AddedToken::from(format!("<|extra_{i}|>"), false))
+                .collect();
+            let _ = tokenizer.add_tokens(extra);
+        }
+        let _ = tokenizer.add_special_tokens([
+            AddedToken::from("<|im_start|>", true),
+            AddedToken::from("<|im_end|>", true),
+            AddedToken::from("<|think|>", true),
+            AddedToken::from("<|img|>", true),
+        ]);
+        let _ = tokenizer.add_tokens([
+            AddedToken::from("/nothink", false),
+            AddedToken::from("<|lstrip_ctrl|>", true).lstrip(true).rstrip(true),
+        ]);
+        let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let tpl_bytes = template.as_bytes().to_vec();
+        let dir = std::env::temp_dir().join(format!(
+            "flare-frontend-parity-{}-{:?}-{vocab_size}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let tok_path = dir.join("tokenizer.json");
+        let tpl_path = dir.join("template.jinja");
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        std::fs::write(&tpl_path, &tpl_bytes).unwrap();
+        let assets = FrontendAssets {
+            tokenizer: Asset {
+                path: tok_path,
+                sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                range: None,
+            },
+            tokens: TokenizerSettings::default(),
+            chat_template: Some(Asset {
+                path: tpl_path,
+                sha256: format!("{:x}", Sha256::digest(&tpl_bytes)),
+                range: None,
+            }),
+        };
+        let mut fe = Frontend::load(assets, Map::new()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let lstrip_id = fe.tokenizer.token_to_id("<|lstrip_ctrl|>").unwrap();
+        fe = fe.with_controls([lstrip_id]);
+        if with_placeholder {
+            fe.spelled_image_placeholder = fe.tokenizer.token_to_id("<|img|>");
+            fe.controls.extend(fe.spelled_image_placeholder);
+            fe.token_classes = TokenClassTable::build(&fe.tokenizer, &fe.controls);
+        }
+        fe
+    }
+
+    #[test]
+    fn token_class_table_and_push_segment_match_legacy_reference_across_regimes() {
+        // 1. TokenClassTable dense (`span <= 524_288`) and sparse (`span > 524_288`) parity.
+        let mut controls = std::collections::HashSet::new();
+        controls.insert(128_001);
+        controls.insert(128_064);
+        controls.insert(999_999);
+        let dense_ids = [128_000u32, 128_001, 128_031, 128_032, 128_064, 128_511];
+        let dense = TokenClassTable::from_added_and_controls(dense_ids, &controls);
+        assert!(!dense.dense_bits.is_empty() && dense.sparse.is_empty());
+        for probe in [
+            0u32, 1, 127_999, 128_000, 128_001, 128_002, 128_031, 128_032, 128_064, 128_511,
+            128_512, 999_999, u32::MAX,
+        ] {
+            let expected = if !dense_ids.contains(&probe) {
+                TOKEN_NORMAL
+            } else if controls.contains(&probe) {
+                TOKEN_ADDED_CONTROL
+            } else {
+                TOKEN_ADDED_LEXICAL
+            };
+            assert_eq!(dense.classify(probe), expected, "dense mismatch for {probe}");
+        }
+
+        let sparse_ids = [5u32, 128_001, 2_000_000];
+        let sparse = TokenClassTable::from_added_and_controls(sparse_ids, &controls);
+        assert!(sparse.dense_bits.is_empty() && !sparse.sparse.is_empty());
+        for probe in [0u32, 4, 5, 6, 128_000, 128_001, 1_999_999, 2_000_000, 2_000_001] {
+            let expected = if !sparse_ids.contains(&probe) {
+                TOKEN_NORMAL
+            } else if controls.contains(&probe) {
+                TOKEN_ADDED_CONTROL
+            } else {
+                TOKEN_ADDED_LEXICAL
+            };
+            assert_eq!(sparse.classify(probe), expected, "sparse mismatch for {probe}");
+        }
+
+        let empty = TokenClassTable::from_added_and_controls(std::iter::empty(), &controls);
+        assert_eq!(empty.classify(0), TOKEN_NORMAL);
+        assert_eq!(empty.classify(128_001), TOKEN_NORMAL);
+
+        // 2. Differential parity of `push_segment` across clean, lexical added, template
+        // control, spelled control, lstrip/rstrip control, and positional image placeholder
+        // (`images == 0`, `images == 1`, `images == 2`, mismatching count).
+        let template = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% mark %}{% endfor %}";
+        let fe = build_jinja_parity_frontend(512, true, template);
+        let text = "<|im_start|>user\nhello /nothink world <|im_end|> spelled <|lstrip_ctrl|> <|img|> tail <|img|><|im_end|>\n";
+        let ordinary_ranges = vec![
+            17..text.len() - 10, // covers `/nothink`, spelled `<|im_end|>`, `<|lstrip_ctrl|>`, both `<|img|>`
+        ];
+        let (seg_ids, seg_offsets) =
+            encode_with_budget(&fe.tokenizer, text, false, &fe.encode_threads).unwrap();
+        for images in [0usize, 1, 2, 3] {
+            let (mut opt_ids, mut opt_off, mut opt_cuts, mut opt_dirty) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut ref_ids, mut ref_off, mut ref_cuts, mut ref_dirty) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let opt_first = fe
+                .push_segment(
+                    text,
+                    &ordinary_ranges,
+                    &seg_ids,
+                    &seg_offsets,
+                    images,
+                    &mut opt_ids,
+                    &mut opt_off,
+                    Some(&mut opt_cuts),
+                    Some(&mut opt_dirty),
+                )
+                .unwrap();
+            let ref_first = legacy_push_segment(
+                &fe,
+                text,
+                &ordinary_ranges,
+                &seg_ids,
+                &seg_offsets,
+                images,
+                &mut ref_ids,
+                &mut ref_off,
+                Some(&mut ref_cuts),
+                Some(&mut ref_dirty),
+            )
+            .unwrap();
+            assert_eq!(opt_first, ref_first, "first_region_dirty mismatch at images={images}");
+            assert_eq!(opt_ids, ref_ids, "ids mismatch at images={images}");
+            assert_eq!(opt_off, ref_off, "offsets mismatch at images={images}");
+            assert_eq!(opt_dirty, ref_dirty, "dirty ranges mismatch at images={images}");
+            assert_eq!(opt_cuts.len(), ref_cuts.len(), "cuts len mismatch at images={images}");
+            for (a, b) in opt_cuts.iter().zip(&ref_cuts) {
+                assert_eq!(
+                    (a.byte_end, a.token_end, a.last_token_id, a.last_token_span, a.after_closing_token),
+                    (b.byte_end, b.token_end, b.last_token_id, b.last_token_span, b.after_closing_token)
+                );
+            }
+        }
+
+        // 3. Multi-turn Jinja text prefix reuse parity against full cold render across 24 turns
+        // with checkpoint hints, spelled controls, and lexical added tokens.
+        let template_marked = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% mark %}{% endfor %}";
+        let fe_reuse = build_jinja_parity_frontend(512, false, template_marked);
+        let mut msgs = Vec::new();
+        let mut prev_prefix: Option<RenderedPrefix> = None;
+        for turn in 0..16usize {
+            msgs.push(serde_json::json!({
+                "role": if turn % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("Turn {turn}: alpha beta /nothink payload {}", "text ".repeat(24))
+            }));
+            let cold = fe_reuse.render_chat(&msgs, &Map::new()).unwrap();
+            let (warm, next_prefix, reused) = fe_reuse
+                .render_chat_with_prefix(&msgs, &Map::new(), prev_prefix.as_ref())
+                .unwrap();
+            if turn > 0 {
+                assert!(reused > 0, "expected prefix reuse at turn {turn}");
+            }
+            assert_eq!(warm.text, cold.text);
+            assert_eq!(warm.token_ids, cold.token_ids);
+            assert_eq!(warm.message_boundaries, cold.message_boundaries);
+            assert_eq!(warm.ordinary, cold.ordinary);
+            prev_prefix = next_prefix;
+        }
+    }
+
+    #[test]
+    #[ignore = "manual high-concurrency CPU A/B benchmark for frontend push_segment and prefix reuse"]
+    fn bench_frontend_push_segment_and_prefix_reuse_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let template = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% mark %}{% endfor %}";
+        let fe = build_jinja_parity_frontend(4096, true, template);
+        let im_start = fe.tokenizer.token_to_id("<|im_start|>").unwrap();
+        let im_end = fe.tokenizer.token_to_id("<|im_end|>").unwrap();
+        let nothink = fe.tokenizer.token_to_id("/nothink").unwrap();
+
+        // Synthesize realistic 16k, 64k, and 128k token segments (with periodic template controls
+        // and lexical tokens, matching high-concurrency agent prompts).
+        for &(label, tok_count, iters) in &[
+            ("push_segment_16k_vision_no_img", 16_384usize, 400usize),
+            ("push_segment_64k_vision_no_img", 65_536usize, 120usize),
+            ("push_segment_128k_vision_no_img", 131_072usize, 60usize),
+        ] {
+            let mut text = String::with_capacity(tok_count * 4);
+            let mut ids = Vec::with_capacity(tok_count);
+            let mut offsets = Vec::with_capacity(tok_count);
+            let mut ordinary = Vec::new();
+            for i in 0..tok_count {
+                let start = text.len();
+                let id = if i % 512 == 0 {
+                    text.push_str("<|im_start|>");
+                    im_start
+                } else if i % 512 == 511 {
+                    text.push_str("<|im_end|>");
+                    im_end
+                } else if i % 1024 == 10 {
+                    text.push_str("/nothink");
+                    nothink
+                } else {
+                    text.push_str("ab ");
+                    ((i % 80) + 1) as u32
+                };
+                let end = text.len();
+                if i % 512 == 1 {
+                    ordinary.push(start..start + 1);
+                } else if i % 512 > 1 && i % 512 < 511 {
+                    ordinary.last_mut().unwrap().end = end;
+                }
+                ids.push(id);
+                offsets.push((start, end));
+            }
+
+            // Pre-timing bit-exact parity assertion against verbatim legacy_push_segment.
+            let (mut opt_ids, mut opt_off, mut opt_cuts, mut opt_dirty) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut ref_ids, mut ref_off, mut ref_cuts, mut ref_dirty) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let opt_f = fe
+                .push_segment(
+                    &text,
+                    &ordinary,
+                    &ids,
+                    &offsets,
+                    0,
+                    &mut opt_ids,
+                    &mut opt_off,
+                    Some(&mut opt_cuts),
+                    Some(&mut opt_dirty),
+                )
+                .unwrap();
+            let ref_f = legacy_push_segment(
+                &fe,
+                &text,
+                &ordinary,
+                &ids,
+                &offsets,
+                0,
+                &mut ref_ids,
+                &mut ref_off,
+                Some(&mut ref_cuts),
+                Some(&mut ref_dirty),
+            )
+            .unwrap();
+            assert_eq!(opt_f, ref_f);
+            assert_eq!(opt_ids, ref_ids);
+            assert_eq!(opt_off, ref_off);
+            assert_eq!(opt_cuts.len(), ref_cuts.len());
+            assert_eq!(opt_dirty, ref_dirty);
+
+            let mut chk = 0u64;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                opt_ids.clear();
+                opt_off.clear();
+                opt_cuts.clear();
+                opt_dirty.clear();
+                let f = fe
+                    .push_segment(
+                        &text,
+                        &ordinary,
+                        &ids,
+                        &offsets,
+                        0,
+                        &mut opt_ids,
+                        &mut opt_off,
+                        Some(&mut opt_cuts),
+                        Some(&mut opt_dirty),
+                    )
+                    .unwrap();
+                chk = chk
+                    .wrapping_add(opt_ids.len() as u64)
+                    .wrapping_add(opt_cuts.len() as u64)
+                    .wrapping_add(u64::from(f));
+            }
+            let opt_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let mut ref_chk = 0u64;
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                ref_ids.clear();
+                ref_off.clear();
+                ref_cuts.clear();
+                ref_dirty.clear();
+                let f = legacy_push_segment(
+                    &fe,
+                    &text,
+                    &ordinary,
+                    &ids,
+                    &offsets,
+                    0,
+                    &mut ref_ids,
+                    &mut ref_off,
+                    Some(&mut ref_cuts),
+                    Some(&mut ref_dirty),
+                )
+                .unwrap();
+                ref_chk = ref_chk
+                    .wrapping_add(ref_ids.len() as u64)
+                    .wrapping_add(ref_cuts.len() as u64)
+                    .wrapping_add(u64::from(f));
+            }
+            let ref_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_eq!(chk, ref_chk);
+            black_box((chk, ref_chk));
+            println!(
+                "BENCH {label}: opt_us={opt_us:.3} inline_ref_us={ref_us:.3} ratio={:.2}x chk={chk}",
+                ref_us / opt_us
+            );
+        }
+
+        // Multi-turn Jinja text prefix reuse benchmark (120 turns -> turn 121 delta).
+        let fe_reuse = build_jinja_parity_frontend(512, false, template);
+        let mut msgs = Vec::with_capacity(122);
+        for t in 0..120usize {
+            msgs.push(serde_json::json!({
+                "role": if t % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("Turn {t}: {}", "context payload words ".repeat(16))
+            }));
+        }
+        let (_, base_prefix, _) = fe_reuse
+            .render_chat_with_prefix(&msgs, &Map::new(), None)
+            .unwrap();
+        let base_prefix = base_prefix.unwrap();
+        msgs.push(serde_json::json!({
+            "role": "user",
+            "content": "Final turn follow-up question for prefix reuse benchmark."
+        }));
+        let iters = 80usize;
+        let mut chk = 0u64;
+        let (first_prompt, _, first_reused) = fe_reuse
+            .render_chat_with_prefix(&msgs, &Map::new(), Some(&base_prefix))
+            .unwrap();
+        assert!(first_reused > 0, "expected real prefix reuse in benchmark");
+        assert_eq!(
+            first_prompt.token_ids,
+            fe_reuse.render_chat(&msgs, &Map::new()).unwrap().token_ids
+        );
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let (prompt, next_prefix, reused) = fe_reuse
+                .render_chat_with_prefix(&msgs, &Map::new(), Some(&base_prefix))
+                .unwrap();
+            chk = chk
+                .wrapping_add(prompt.token_ids.len() as u64)
+                .wrapping_add(reused as u64)
+                .wrapping_add(u64::from(next_prefix.is_some()));
+        }
+        let opt_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        black_box(chk);
+        println!("BENCH jinja_text_prefix_reuse_120_turns: opt_us={opt_us:.3} chk={chk}");
     }
 }

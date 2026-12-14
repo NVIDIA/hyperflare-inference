@@ -99,7 +99,10 @@ does not establish frontend correctness. Follow
   prefixes, searching rendered text, or injecting marker strings.
 - Record the completed preamble and every completed normalized message in
   rendered order (including merged user runs, reordered tool results, and
-  closing wrappers/separators; excluding the open assistant generation header).
+  closing wrappers/separators; excluding the open assistant generation header
+  and any leading BOS-only preamble boundary that maps solely to token 0, so a
+  1-token BOS prefix never forms a checkpoint boundary or produces false
+  `cached_tokens == 1` cache hits across unrelated prompts).
 - Text renderers report UTF-8 byte offsets (not character counts or token IDs);
   segmented Jinja reports segment counts. Shared boundary mapping uses full
   encoding untrimmed offsets and accepts an exact cut only when every preceding
@@ -136,6 +139,10 @@ does not establish frontend correctness. Follow
 - Load templates through the shared compiler without bypassing
   missing-annotation errors; compatibility substitutions apply only to exact
   template bytes of an existing supported core.
+- The Jinja VM bounds `range(...)` materialization to `65,536` elements
+  (preserving valid extreme `i64::MAX`/`i64::MIN` steps without post-increment
+  overflow) and bounds `tojson(indent=N)` integer widths to `1024` spaces to
+  prevent template-driven host OOM.
 
 ### Programmatic encoder integration
 

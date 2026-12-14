@@ -572,57 +572,25 @@ impl ImageProcessor {
                 .transpose()?
                 .unwrap_or(1)
         };
-        let mut rgb = Vec::with_capacity(output.width as usize * output.height as usize * 3);
-        let mut alpha = Vec::new();
-        let sixteen = output.bit_depth == png::BitDepth::Sixteen;
-        let sample_bytes = if sixteen { 2 } else { 1 };
-        let clamp_gray = sixteen && source_gray;
-        let sample = |pixel: &[u8], channel: usize| -> u8 {
-            if sixteen {
-                let value = u16::from_be_bytes([pixel[channel * 2], pixel[channel * 2 + 1]]);
-                if clamp_gray {
-                    value.min(255) as u8
-                } else {
-                    pixel[channel * 2]
-                }
-            } else {
-                pixel[channel]
-            }
-        };
-        for pixel in decoded[..output.buffer_size()]
-            .chunks_exact(output.color_type.samples() * sample_bytes)
-        {
-            if !drop_trns_alpha
-                && matches!(
-                    output.color_type,
-                    png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
-                )
-            {
-                let channel = output.color_type.samples() - 1;
-                alpha.push(if sixteen {
-                    pixel[channel * 2]
-                } else {
-                    pixel[channel]
-                });
-            }
-            match output.color_type {
-                png::ColorType::Rgb | png::ColorType::Rgba => {
-                    for channel in 0..3 {
-                        rgb.push(sample(pixel, channel));
-                    }
-                }
-                png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha => {
-                    rgb.extend_from_slice(&[sample(pixel, 0); 3]);
-                }
-                png::ColorType::Indexed => {
-                    return Err(Error::frontend(FrontendError::ImageDecode(Failure::new(
-                        "PNG palette was not expanded",
-                    ))));
-                }
-            }
-        }
+        let expected_pixels = output.width as usize * output.height as usize;
+        let frame_len = output.buffer_size();
+        let collect_alpha = retain_alpha
+            && !drop_trns_alpha
+            && matches!(
+                output.color_type,
+                png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
+            );
+        let (rgb, alpha) = convert_png_pixels(
+            decoded,
+            frame_len,
+            expected_pixels,
+            output.color_type,
+            output.bit_depth,
+            source_gray,
+            collect_alpha,
+        )?;
         let mut image = RgbImage::new(output.width as usize, output.height as usize, rgb)?;
-        image.alpha = (retain_alpha && !alpha.is_empty()).then_some(alpha);
+        image.alpha = (!alpha.is_empty()).then_some(alpha);
         if matches!(self.profile, Profile::Moonvit) {
             image.nearest_resize = nearest;
         }
@@ -690,15 +658,17 @@ impl ImageProcessor {
             .then(|| decoded.pixels.iter().map(|value| 255 - value).collect());
         let rgb = if cmyk {
             // JPEG CMYK samples are inverted; this matches Pillow's CMYK-to-RGB conversion.
-            decoded
-                .pixels
-                .chunks_exact(4)
-                .flat_map(|pixel| {
-                    pixel[..3].iter().map(|channel| {
-                        ((u32::from(*channel) * u32::from(pixel[3]) + 127) / 255) as u8
-                    })
-                })
-                .collect()
+            let mut rgb = vec![0u8; (decoded.pixels.len() / 4) * 3];
+            for (dst, pixel) in rgb
+                .chunks_exact_mut(3)
+                .zip(decoded.pixels.chunks_exact(4))
+            {
+                let k = u32::from(pixel[3]);
+                dst[0] = ((u32::from(pixel[0]) * k + 127) / 255) as u8;
+                dst[1] = ((u32::from(pixel[1]) * k + 127) / 255) as u8;
+                dst[2] = ((u32::from(pixel[2]) * k + 127) / 255) as u8;
+            }
+            rgb
         } else {
             decoded.pixels
         };
@@ -748,10 +718,9 @@ impl ImageProcessor {
         let mut decoded = vec![0; size];
         decoder.read_image(&mut decoded).map_err(error)?;
         let (rgb, alpha) = if decoder.has_alpha() {
-            let rgb = decoded.chunks_exact(4).flat_map(|pixel| pixel[..3].iter().copied()).collect();
-            let alpha = matches!(self.profile, Profile::Moonvit | Profile::PaddedGrid)
-                .then(|| decoded.chunks_exact(4).map(|pixel| pixel[3]).collect());
-            (rgb, alpha)
+            let retain_alpha = matches!(self.profile, Profile::Moonvit | Profile::PaddedGrid);
+            let (rgb, alpha) = strip_rgba_to_rgb(&decoded, retain_alpha);
+            (rgb, retain_alpha.then_some(alpha))
         } else {
             (decoded, None)
         };
@@ -942,6 +911,146 @@ impl ImageProcessor {
         }
     }
 }
+fn strip_rgba_to_rgb(raw: &[u8], retain_alpha: bool) -> (Vec<u8>, Vec<u8>) {
+    let count = raw.len() / 4;
+    let mut rgb = vec![0u8; count * 3];
+    if retain_alpha {
+        let mut alpha = vec![0u8; count];
+        for ((dst_rgb, dst_a), pixel) in rgb
+            .chunks_exact_mut(3)
+            .zip(alpha.iter_mut())
+            .zip(raw.chunks_exact(4))
+        {
+            dst_rgb.copy_from_slice(&pixel[..3]);
+            *dst_a = pixel[3];
+        }
+        (rgb, alpha)
+    } else {
+        for (dst_rgb, pixel) in rgb.chunks_exact_mut(3).zip(raw.chunks_exact(4)) {
+            dst_rgb.copy_from_slice(&pixel[..3]);
+        }
+        (rgb, Vec::new())
+    }
+}
+
+fn convert_png_pixels(
+    mut decoded: Vec<u8>,
+    frame_len: usize,
+    expected_pixels: usize,
+    color_type: png::ColorType,
+    bit_depth: png::BitDepth,
+    source_gray: bool,
+    collect_alpha: bool,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    if frame_len > decoded.len() {
+        return Err(Error::frontend(FrontendError::ImageDecode(Failure::new(
+            "PNG frame length exceeds decoded buffer",
+        ))));
+    }
+    if bit_depth != png::BitDepth::Sixteen {
+        match color_type {
+            png::ColorType::Rgb => {
+                let expected_bytes = expected_pixels.checked_mul(3).ok_or_else(|| {
+                    Error::frontend(FrontendError::ImageDecode(Failure::new(
+                        "PNG decoded extent overflow",
+                    )))
+                })?;
+                let rgb = if frame_len == expected_bytes && decoded.len() >= expected_bytes {
+                    decoded.truncate(expected_bytes);
+                    if decoded.capacity() > expected_bytes {
+                        decoded.shrink_to_fit();
+                    }
+                    decoded
+                } else {
+                    let valid = (frame_len / 3) * 3;
+                    decoded
+                        .get(..valid)
+                        .ok_or_else(|| {
+                            Error::frontend(FrontendError::ImageDecode(Failure::new(
+                                "PNG frame length exceeds decoded buffer",
+                            )))
+                        })?
+                        .to_vec()
+                };
+                Ok((rgb, Vec::new()))
+            }
+            png::ColorType::Rgba => Ok(strip_rgba_to_rgb(&decoded[..frame_len], collect_alpha)),
+            png::ColorType::Grayscale => {
+                let raw = &decoded[..frame_len];
+                let mut rgb = vec![0u8; raw.len() * 3];
+                for (dst_rgb, &g) in rgb.chunks_exact_mut(3).zip(raw) {
+                    dst_rgb.fill(g);
+                }
+                Ok((rgb, Vec::new()))
+            }
+            png::ColorType::GrayscaleAlpha => {
+                let raw = &decoded[..frame_len];
+                let count = raw.len() / 2;
+                let mut rgb = vec![0u8; count * 3];
+                if collect_alpha {
+                    let mut alpha = vec![0u8; count];
+                    for ((dst_rgb, dst_a), pixel) in rgb
+                        .chunks_exact_mut(3)
+                        .zip(alpha.iter_mut())
+                        .zip(raw.chunks_exact(2))
+                    {
+                        dst_rgb.fill(pixel[0]);
+                        *dst_a = pixel[1];
+                    }
+                    Ok((rgb, alpha))
+                } else {
+                    for (dst_rgb, pixel) in rgb.chunks_exact_mut(3).zip(raw.chunks_exact(2)) {
+                        dst_rgb.fill(pixel[0]);
+                    }
+                    Ok((rgb, Vec::new()))
+                }
+            }
+            png::ColorType::Indexed => Err(Error::frontend(FrontendError::ImageDecode(
+                Failure::new("PNG palette was not expanded"),
+            ))),
+        }
+    } else {
+        let mut rgb = Vec::with_capacity(expected_pixels * 3);
+        let mut alpha = if collect_alpha {
+            Vec::with_capacity(expected_pixels)
+        } else {
+            Vec::new()
+        };
+        let sample = |pixel: &[u8], channel: usize| -> u8 {
+            let value = u16::from_be_bytes([pixel[channel * 2], pixel[channel * 2 + 1]]);
+            if source_gray {
+                value.min(255) as u8
+            } else {
+                pixel[channel * 2]
+            }
+        };
+        for pixel in decoded[..frame_len].chunks_exact(color_type.samples() * 2) {
+            if collect_alpha {
+                let channel = color_type.samples() - 1;
+                alpha.push(pixel[channel * 2]);
+            }
+            match color_type {
+                png::ColorType::Rgb | png::ColorType::Rgba => {
+                    rgb.extend_from_slice(&[
+                        sample(pixel, 0),
+                        sample(pixel, 1),
+                        sample(pixel, 2),
+                    ]);
+                }
+                png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha => {
+                    rgb.extend_from_slice(&[sample(pixel, 0); 3]);
+                }
+                png::ColorType::Indexed => {
+                    return Err(Error::frontend(FrontendError::ImageDecode(Failure::new(
+                        "PNG palette was not expanded",
+                    ))));
+                }
+            }
+        }
+        Ok((rgb, alpha))
+    }
+}
+
 fn check_input_extent(limits: ImageLimits, width: usize, height: usize) -> Result<()> {
     if width == 0 || height == 0 {
         return Err(Error::frontend(FrontendError::Input(Failure::new(
@@ -1148,5 +1257,368 @@ mod tests {
             &[5, 6, 7, 8, 9, 10]
         );
         assert!(processor.decode_png(&bytes[..bytes.len() - 12]).is_err());
+    }
+
+    fn reference_png_convert(
+        decoded: &[u8],
+        color_type: png::ColorType,
+        bit_depth: png::BitDepth,
+        source_gray: bool,
+        drop_trns_alpha: bool,
+        retain_alpha: bool,
+    ) -> (Vec<u8>, Option<Vec<u8>>) {
+        let sixteen = bit_depth == png::BitDepth::Sixteen;
+        let sample_bytes = if sixteen { 2 } else { 1 };
+        let clamp_gray = sixteen && source_gray;
+        let sample = |pixel: &[u8], channel: usize| -> u8 {
+            if sixteen {
+                let value = u16::from_be_bytes([pixel[channel * 2], pixel[channel * 2 + 1]]);
+                if clamp_gray {
+                    value.min(255) as u8
+                } else {
+                    pixel[channel * 2]
+                }
+            } else {
+                pixel[channel]
+            }
+        };
+        let mut rgb = Vec::new();
+        let mut alpha = Vec::new();
+        for pixel in decoded.chunks_exact(color_type.samples() * sample_bytes) {
+            if !drop_trns_alpha
+                && matches!(
+                    color_type,
+                    png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
+                )
+            {
+                let channel = color_type.samples() - 1;
+                alpha.push(if sixteen {
+                    pixel[channel * 2]
+                } else {
+                    pixel[channel]
+                });
+            }
+            match color_type {
+                png::ColorType::Rgb | png::ColorType::Rgba => {
+                    for channel in 0..3 {
+                        rgb.push(sample(pixel, channel));
+                    }
+                }
+                png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha => {
+                    rgb.extend_from_slice(&[sample(pixel, 0); 3]);
+                }
+                png::ColorType::Indexed => unreachable!(),
+            }
+        }
+        (rgb, (retain_alpha && !alpha.is_empty()).then_some(alpha))
+    }
+
+    #[test]
+    fn fast_png_paths_match_reference_across_color_types_depths_and_alpha_policies() {
+        let deepseek = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let moonvit = ImageProcessor::load(ImageSettings::Moonvit {}, ImageLimits::default()).unwrap();
+        let (w, h) = (17u32, 13u32);
+        let px = (w * h) as usize;
+
+        for (color, depth) in [
+            (png::ColorType::Rgb, png::BitDepth::Eight),
+            (png::ColorType::Rgba, png::BitDepth::Eight),
+            (png::ColorType::Grayscale, png::BitDepth::Eight),
+            (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight),
+            (png::ColorType::Rgb, png::BitDepth::Sixteen),
+            (png::ColorType::Rgba, png::BitDepth::Sixteen),
+            (png::ColorType::Grayscale, png::BitDepth::Sixteen),
+            (png::ColorType::GrayscaleAlpha, png::BitDepth::Sixteen),
+        ] {
+            let bpp = color.samples() * if depth == png::BitDepth::Sixteen { 2 } else { 1 };
+            let raw: Vec<u8> = (0..px * bpp)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xff) as u8)
+                .collect();
+            let encoded = png(w, h, depth, color, &raw);
+
+            for (proc_ref, retain_alpha) in [(&deepseek, false), (&moonvit, true)] {
+                let got = proc_ref.decode_png(&encoded).unwrap();
+                let (exp_rgb, exp_alpha) = reference_png_convert(
+                    &raw,
+                    color,
+                    depth,
+                    color == png::ColorType::Grayscale,
+                    false,
+                    retain_alpha,
+                );
+                assert_eq!(got.pixels(), exp_rgb.as_slice(), "{color:?}/{depth:?}/{retain_alpha}");
+                assert_eq!(got.alpha, exp_alpha, "alpha {color:?}/{depth:?}/{retain_alpha}");
+                assert_eq!(got.pixels.capacity(), got.pixels.len());
+            }
+        }
+
+        // Direct pointer-identity proof that 8-bit RGB exact-extent conversion reuses the Vec zero-copy.
+        let rgb8_buf = vec![0x5au8; px * 3];
+        let orig_ptr = rgb8_buf.as_ptr();
+        let (reused, empty_alpha) = convert_png_pixels(
+            rgb8_buf,
+            px * 3,
+            px,
+            png::ColorType::Rgb,
+            png::BitDepth::Eight,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(reused.as_ptr(), orig_ptr, "8-bit RGB path must take ownership zero-copy");
+        assert!(empty_alpha.is_empty());
+
+        // Direct bounds-guard and Indexed-refusal checks without panicking.
+        assert!(
+            convert_png_pixels(
+                vec![0u8; 6],
+                9,
+                3,
+                png::ColorType::Rgb,
+                png::BitDepth::Eight,
+                false,
+                false
+            )
+            .is_err()
+        );
+        for depth in [png::BitDepth::Eight, png::BitDepth::Sixteen] {
+            let err = convert_png_pixels(
+                vec![0u8; 8],
+                8,
+                2,
+                png::ColorType::Indexed,
+                depth,
+                false,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("PNG palette was not expanded"), "{err}");
+        }
+
+        // tRNS fixtures: 8-bit & 16-bit RGB/Grayscale with tRNS key plus Indexed palette + tRNS,
+        // exercising `drop_trns_alpha = true` (`collect_alpha = false`) on 16-bit RGB/Grayscale
+        // and palette expansion under both DeepSeek and MoonViT alpha policies.
+        let encode_trns_png = |depth: png::BitDepth,
+                               color: png::ColorType,
+                               palette: Option<&[u8]>,
+                               trns: &[u8],
+                               data: &[u8]| {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 4, 2);
+                encoder.set_depth(depth);
+                encoder.set_color(color);
+                if let Some(p) = palette {
+                    encoder.set_palette(p);
+                }
+                encoder.set_trns(trns);
+                let mut writer = encoder.write_header().unwrap();
+                writer.write_image_data(data).unwrap();
+            }
+            bytes
+        };
+
+        // 16-bit RGB with tRNS key: MoonViT must drop synthesized tRNS alpha (Pillow 16-bit parity).
+        let rgb16_data: Vec<u8> = (0..8 * 6).map(|i| ((i * 29) & 0xff) as u8).collect();
+        let rgb16_trns = encode_trns_png(
+            png::BitDepth::Sixteen,
+            png::ColorType::Rgb,
+            None,
+            &[0, 1, 0, 2, 0, 3],
+            &rgb16_data,
+        );
+        for proc_ref in [&deepseek, &moonvit] {
+            let got = proc_ref.decode_png(&rgb16_trns).unwrap();
+            assert_eq!(got.alpha, None, "16-bit RGB tRNS must not retain synthesized alpha");
+            assert_eq!(got.pixels().len(), 8 * 3);
+        }
+
+        // 16-bit Grayscale with tRNS key: source_gray clamping + dropped tRNS alpha.
+        let gray16_data: Vec<u8> = [0u16, 10, 200, 255, 256, 300, 1000, 65535]
+            .into_iter()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let gray16_trns = encode_trns_png(
+            png::BitDepth::Sixteen,
+            png::ColorType::Grayscale,
+            None,
+            &[0, 10],
+            &gray16_data,
+        );
+        let expected_gray16: Vec<u8> = [0u8, 10, 200, 255, 255, 255, 255, 255]
+            .into_iter()
+            .flat_map(|g| [g, g, g])
+            .collect();
+        for proc_ref in [&deepseek, &moonvit] {
+            let got = proc_ref.decode_png(&gray16_trns).unwrap();
+            assert_eq!(got.alpha, None, "16-bit Grayscale tRNS must not retain synthesized alpha");
+            assert_eq!(got.pixels(), expected_gray16.as_slice());
+        }
+
+        // 8-bit Indexed palette with tRNS: MoonViT retains palette alpha, DeepSeek drops it.
+        let palette = [10u8, 20, 30, 40, 50, 60];
+        let pal_indices = [0u8, 1, 0, 1, 1, 0, 1, 0];
+        let pal_trns = encode_trns_png(
+            png::BitDepth::Eight,
+            png::ColorType::Indexed,
+            Some(&palette),
+            &[0, 200],
+            &pal_indices,
+        );
+        let ds_pal = deepseek.decode_png(&pal_trns).unwrap();
+        assert_eq!(ds_pal.alpha, None);
+        assert_eq!(&ds_pal.pixels()[..6], &[10, 20, 30, 40, 50, 60]);
+        let mv_pal = moonvit.decode_png(&pal_trns).unwrap();
+        assert_eq!(mv_pal.alpha.as_deref(), Some(&[0, 200, 0, 200, 200, 0, 200, 0][..]));
+        assert_eq!(mv_pal.pixels(), ds_pal.pixels());
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run with --release -- --ignored --nocapture"]
+    fn bench_vision_decode_png_rgb_and_rgba() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let deepseek = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        for &(res_label, w, h) in &[("1080p", 1920u32, 1080u32), ("4k", 3840u32, 2160u32)] {
+            let px = (w * h) as usize;
+            let rgb_raw: Vec<u8> = (0..px * 3).map(|i| ((i * 13) & 0xff) as u8).collect();
+            let rgba_raw: Vec<u8> = (0..px * 4).map(|i| ((i * 17) & 0xff) as u8).collect();
+
+            for &(fmt_label, color, raw) in &[
+                ("rgb8", png::ColorType::Rgb, &rgb_raw),
+                ("rgba8", png::ColorType::Rgba, &rgba_raw),
+            ] {
+                if res_label == "1080p" {
+                    let encoded = png(w, h, png::BitDepth::Eight, color, raw);
+                    let got = deepseek.decode_png(&encoded).unwrap();
+                    let (exp, _) = reference_png_convert(raw, color, png::BitDepth::Eight, false, false, false);
+                    assert_eq!(got.pixels(), exp.as_slice());
+                }
+
+                for _ in 0..2 {
+                    black_box(reference_png_convert(
+                        black_box(raw),
+                        color,
+                        png::BitDepth::Eight,
+                        false,
+                        false,
+                        false,
+                    ));
+                    black_box(
+                        convert_png_pixels(
+                            raw.clone(),
+                            raw.len(),
+                            px,
+                            color,
+                            png::BitDepth::Eight,
+                            false,
+                            false,
+                        )
+                        .unwrap(),
+                    );
+                }
+
+                let rounds = 8;
+                let (mut conv_base_ns, mut conv_new_ns) = (0u128, 0u128);
+                for r in 0..rounds {
+                    let run_base = || {
+                        let t = Instant::now();
+                        let res = black_box(reference_png_convert(
+                            black_box(raw),
+                            color,
+                            png::BitDepth::Eight,
+                            false,
+                            false,
+                            false,
+                        ));
+                        let dt = t.elapsed().as_nanos();
+                        drop(res);
+                        dt
+                    };
+                    let run_new = || {
+                        let owned = raw.clone();
+                        let len = owned.len();
+                        let t = Instant::now();
+                        let res = black_box(
+                            convert_png_pixels(
+                                black_box(owned),
+                                len,
+                                px,
+                                color,
+                                png::BitDepth::Eight,
+                                false,
+                                false,
+                            )
+                            .unwrap(),
+                        );
+                        let dt = t.elapsed().as_nanos();
+                        drop(res);
+                        dt
+                    };
+                    if r % 2 == 0 {
+                        conv_base_ns += run_base();
+                        conv_new_ns += run_new();
+                    } else {
+                        conv_new_ns += run_new();
+                        conv_base_ns += run_base();
+                    }
+                }
+                let cb = conv_base_ns as f64 / rounds as f64 / 1e6;
+                let cn = conv_new_ns as f64 / rounds as f64 / 1e6;
+                eprintln!(
+                    "BENCH png_convert_{res_label}_{fmt_label}: base={cb:.3} ms new={cn:.3} ms speedup={:.2}x",
+                    cb / cn.max(1e-6)
+                );
+            }
+
+            // WebP alpha strip: legacy flat_map().collect() vs strip_rgba_to_rgb.
+            let rounds = 8;
+            let (mut webp_base_ns, mut webp_new_ns) = (0u128, 0u128);
+            for _ in 0..2 {
+                let _: Vec<u8> = black_box(
+                    rgba_raw
+                        .chunks_exact(4)
+                        .flat_map(|p| p[..3].iter().copied())
+                        .collect(),
+                );
+                black_box(strip_rgba_to_rgb(black_box(&rgba_raw), false));
+            }
+            for r in 0..rounds {
+                let run_base = || {
+                    let t = Instant::now();
+                    let rgb: Vec<u8> = black_box(
+                        black_box(&rgba_raw)
+                            .chunks_exact(4)
+                            .flat_map(|p| p[..3].iter().copied())
+                            .collect(),
+                    );
+                    let dt = t.elapsed().as_nanos();
+                    drop(rgb);
+                    dt
+                };
+                let run_new = || {
+                    let t = Instant::now();
+                    let res = black_box(strip_rgba_to_rgb(black_box(&rgba_raw), false));
+                    let dt = t.elapsed().as_nanos();
+                    drop(res);
+                    dt
+                };
+                if r % 2 == 0 {
+                    webp_base_ns += run_base();
+                    webp_new_ns += run_new();
+                } else {
+                    webp_new_ns += run_new();
+                    webp_base_ns += run_base();
+                }
+            }
+            let wb = webp_base_ns as f64 / rounds as f64 / 1e6;
+            let wn = webp_new_ns as f64 / rounds as f64 / 1e6;
+            eprintln!(
+                "BENCH webp_strip_rgba_{res_label}: base={wb:.3} ms new={wn:.3} ms speedup={:.2}x",
+                wb / wn.max(1e-6)
+            );
+        }
     }
 }
