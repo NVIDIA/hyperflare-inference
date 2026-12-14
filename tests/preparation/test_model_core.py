@@ -83,6 +83,38 @@ def test_failed_rank_export_leaves_no_published_model(monkeypatch, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_export_core_forwards_staging_to_combine_and_cleans_up(monkeypatch, tmp_path):
+    staging = tmp_path / 'export-staging'
+    captured = {}
+
+    def export(prepared, images, storage, path, **kwargs):
+        assert path.parent.parent == staging
+        source = rank_source(path.parent / path.stem)
+        path.write_bytes(source.read_bytes())
+        return SimpleNamespace(memory_inventory={'rank': 0})
+
+    def assemble(*args, **kwargs):
+        captured['staging'] = kwargs.get('staging')
+        return combine(*args, **kwargs)
+
+    monkeypatch.setattr(model_core, 'export_model', export)
+    monkeypatch.setattr(model_core, 'combine', assemble)
+    monkeypatch.setattr(model_core, 'print_inventory', lambda *args, **kwargs: None)
+    prepared = SimpleNamespace(close=lambda: None)
+    storage = SimpleNamespace(world=1, host_regions=[])
+
+    result = model_core.export_core(
+        prepared, None, storage, None, options={}, publisher=publisher(), staging=staging,
+    )
+    assert captured['staging'] == staging
+    assert staging.is_dir()
+    assert list(staging.iterdir()) == []
+    assert (tmp_path / '.flare-cache').is_dir()
+    assert not [p for p in (tmp_path / '.flare-cache').iterdir() if p.name.startswith('.flare-')]
+    from pathlib import Path
+    assert len(manifest(Path(result.entry_path)).ranks) == 1
+
+
 def _write_host_rank(model, images, storage, path, **kwargs):
     source = rank_source(path.parent / path.stem)
     path.write_bytes(source.read_bytes())

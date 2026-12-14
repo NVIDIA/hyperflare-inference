@@ -486,7 +486,8 @@ fn decode_payload(value: &str) -> Result<Vec<FilePart>> {
         .collect())
 }
 #[pyfunction]
-#[pyo3(signature=(path,ranks,peer_memory,publisher,cluster,cache=None))]
+#[pyo3(signature=(path,ranks,peer_memory,publisher,cluster,cache=None,staging=None))]
+#[allow(clippy::too_many_arguments)]
 fn export_payload(
     py: Python<'_>,
     path: String,
@@ -495,6 +496,7 @@ fn export_payload(
     publisher: Option<String>,
     cluster: Option<String>,
     cache: Option<String>,
+    staging: Option<String>,
 ) -> PyResult<String> {
     py.detach(|| {
         let ranks: Result<Vec<_>> = ranks.iter().map(|p| read_sources(Path::new(p))).collect();
@@ -508,22 +510,25 @@ fn export_payload(
             .map(|p| p.publisher())
             .transpose()?
             .ok_or_else(|| invalid("payload export requires a publisher identity"))?;
-        let result = publish_payload(
+        let result = publish_payload_with_fd_limits(
             Path::new(&path),
             &ranks?,
             peers,
             cluster,
             &publisher,
             cache.map(PathBuf::from),
+            staging.map(PathBuf::from),
             false,
             "directory",
+            process_descriptor_limits(),
         )?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(serde_json::to_string(&result)?)
     })
     .map_err(py_error)
 }
 #[pyfunction]
-#[pyo3(signature=(path,ranks,peer_memory,publisher,cluster,cache,no_weights=false,form="directory"))]
+#[pyo3(signature=(path,ranks,peer_memory,publisher,cluster,cache,no_weights=false,form="directory",staging=None))]
+#[allow(clippy::too_many_arguments)]
 fn export_combine(
     py: Python<'_>,
     path: String,
@@ -534,6 +539,7 @@ fn export_combine(
     cache: Option<String>,
     no_weights: bool,
     form: &str,
+    staging: Option<String>,
 ) -> PyResult<String> {
     py.detach(|| {
         let sources: Result<Vec<_>> = ranks.iter().map(|p| read_sources(Path::new(p))).collect();
@@ -548,15 +554,17 @@ fn export_combine(
             .map(|p| p.publisher())
             .transpose()?;
         let publisher = publisher.ok_or_else(|| invalid("export requires a publisher identity"))?;
-        let result = publish_payload(
+        let result = publish_payload_with_fd_limits(
             Path::new(&path),
             &sources,
             peers,
             cluster,
             &publisher,
             cache.map(PathBuf::from),
+            staging.map(PathBuf::from),
             no_weights,
             form,
+            process_descriptor_limits(),
         )?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(serde_json::to_string(&result)?)
     })
@@ -627,6 +635,12 @@ fn export_read_sources(py: Python<'_>, path: String) -> PyResult<String> {
     })
     .map_err(py_error)
 }
+fn destination_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 /// Publish captured ranks of one tensor-parallel deployment in the payload
 /// core format. The directory canonical form is produced; packed form is a
 /// keyless container conversion of it.
@@ -648,6 +662,7 @@ pub(crate) fn publish_payload(
         cluster,
         publisher,
         cache,
+        None,
         no_weights,
         form,
         process_descriptor_limits(),
@@ -662,6 +677,7 @@ fn publish_payload_with_fd_limits(
     cluster: Option<wire::Cluster>,
     publisher: &protection::Publisher,
     cache: Option<PathBuf>,
+    staging_dir: Option<PathBuf>,
     no_weights: bool,
     form: &str,
     fd_limits: Option<DescriptorLimits>,
@@ -720,17 +736,15 @@ fn publish_payload_with_fd_limits(
         cache.is_some(),
         fd_limits,
     )?;
-    let parent = if cache_only {
-        cache.as_deref().unwrap_or(Path::new("."))
-    } else {
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
-    };
-    fs::create_dir_all(parent)?;
+    let payload_parent = super::binding::staging_parent(
+        (!cache_only).then_some(path),
+        staging_dir.as_deref(),
+        cache.as_deref(),
+    );
+    fs::create_dir_all(&payload_parent)?;
     let staging_directory = tempfile::Builder::new()
         .prefix(".flare-payload-")
-        .tempdir_in(parent)?;
+        .tempdir_in(&payload_parent)?;
     let staging = staging_directory.path().to_path_buf();
     let progress = helios_core::startup::StartupProgress::stderr_rows();
     let result = (|| -> Result<serde_json::Value> {
@@ -1053,7 +1067,14 @@ fn publish_payload_with_fd_limits(
                     if form == "packed" {
                         let directory = staging.join("packed");
                         root.export_entry(&committed, &directory)?;
-                        let packed = staging.join("model.safetensors");
+                        // `hard_link` into `path` requires the temporary packed container to
+                        // live on the destination filesystem even when payload staging is elsewhere.
+                        let dest_parent = destination_parent(path);
+                        fs::create_dir_all(dest_parent)?;
+                        let pack_staging = tempfile::Builder::new()
+                            .prefix(".flare-pack-")
+                            .tempdir_in(dest_parent)?;
+                        let packed = pack_staging.path().join("model.safetensors");
                         helios_core::core::conversion::pack(&directory, &packed)?;
                         fs::hard_link(&packed, path).map_err(|error| {
                             invalid(format!(
@@ -1108,9 +1129,19 @@ fn publish_payload_with_fd_limits(
         if cache_only {
             return Err(invalid("cache-only export requires the core cache"));
         }
-        // Without a configured cache the tree is built in the private staging
-        // workspace and published with the shared atomic no-replace rename.
-        let core_directory = staging.join("core");
+        // Without a configured cache, final directory rename or packed hard-link
+        // requires the published artifact to be staged on the destination filesystem
+        // even when payload staging lives elsewhere.
+        let dest_parent = destination_parent(path);
+        fs::create_dir_all(dest_parent)?;
+        let destination_staging = tempfile::Builder::new()
+            .prefix(".flare-publish-")
+            .tempdir_in(dest_parent)?;
+        let core_directory = if form == "packed" {
+            staging.join("core")
+        } else {
+            destination_staging.path().join("core")
+        };
         fs::create_dir_all(&core_directory)?;
         let published = payload_export::publish(
             &request,
@@ -1134,7 +1165,7 @@ fn publish_payload_with_fd_limits(
             })
             .collect();
         if form == "packed" {
-            let packed = staging.join("model.safetensors");
+            let packed = destination_staging.path().join("model.safetensors");
             helios_core::core::conversion::pack(&core_directory, &packed)?;
             fs::hard_link(&packed, path).map_err(|error| {
                 invalid(format!(
@@ -5129,6 +5160,7 @@ mod payload_export_tests {
         let out_parent = dir.path().join("uncreated-parent");
         let out_path = out_parent.join("core");
         let cache_dir = dir.path().join("uncreated-cache");
+        let stage_dir = dir.path().join("uncreated-staging");
         let signer = publisher();
 
         let err = publish_payload_with_fd_limits(
@@ -5138,6 +5170,7 @@ mod payload_export_tests {
             None,
             &signer,
             Some(cache_dir.clone()),
+            Some(stage_dir.clone()),
             false,
             "directory",
             Some(DescriptorLimits {
@@ -5158,6 +5191,10 @@ mod payload_export_tests {
         assert!(
             !out_parent.exists(),
             "preflight must reject before creating parent or staging directories"
+        );
+        assert!(
+            !stage_dir.exists(),
+            "preflight must reject before creating explicit staging directories"
         );
         assert!(
             !cache_dir.exists(),
@@ -7327,6 +7364,323 @@ mod payload_export_tests {
         assert!(err.contains("missing cached payload"), "{err}");
         Ok(())
     }
+
+    fn rank_with_fragmented_asset(root: &Path, seed: u8) -> (RankOutput, Vec<u8>) {
+        let mut rank = staged_rank_seeded(root, seed);
+        let part_a = b"{\"version\":\"1.0\",";
+        let part_b = b"\"model\":{\"type\":\"BPE\"}}";
+        let path_a = root.join("tok-a.bin");
+        let path_b = root.join("tok-b.bin");
+        fs::write(&path_a, part_a).unwrap();
+        fs::write(&path_b, part_b).unwrap();
+        let mut combined = Vec::with_capacity(part_a.len() + part_b.len());
+        combined.extend_from_slice(part_a);
+        combined.extend_from_slice(part_b);
+        let digest = helios_core::core::PayloadId::of(&combined).to_hex();
+        rank.payload.push(FilePart {
+            offset: 16384,
+            source: FileSource {
+                path: path_a,
+                offset: 0,
+                nbytes: part_a.len() as u64,
+            },
+        });
+        rank.payload.push(FilePart {
+            offset: 16384 + part_a.len() as u64,
+            source: FileSource {
+                path: path_b,
+                offset: 0,
+                nbytes: part_b.len() as u64,
+            },
+        });
+        rank.index.assets.push(wire::Asset {
+            name: "tokenizer".into(),
+            payload: Some(wire::Span {
+                offset: 16384,
+                nbytes: combined.len() as u64,
+                filename: String::new(),
+            }),
+            sha256: digest,
+        });
+        (rank, combined)
+    }
+
+    #[test]
+    fn publish_payload_cache_only_honors_explicit_staging_and_cleans_up() -> Result<()> {
+        use helios_core::core::cache::Root;
+        use helios_core::core::protection;
+        use helios_core::core::reader::Metadata;
+        use helios_core::runtime_core::Publisher as RuntimePublisher;
+
+        let dir = tempfile::tempdir()?;
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir)?;
+        let (rank, expected_asset) = rank_with_fragmented_asset(&src_dir, 0x31);
+        let cache_dir = dir.path().join("cache");
+        // Initialize every cache subdirectory up front so cache publication writes only
+        // under subdirectories, never directly inside `cache_dir`.
+        let _root = Root::open(&cache_dir)?;
+        let stage_dir = dir.path().join("export-staging/nested");
+        let signer = publisher();
+
+        #[cfg(unix)]
+        let can_restrict_parent = unsafe { libc::geteuid() != 0 };
+        #[cfg(not(unix))]
+        let can_restrict_parent = false;
+
+        #[cfg(unix)]
+        struct RestoreMode(PathBuf, u32);
+        #[cfg(unix)]
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let published = {
+            #[cfg(unix)]
+            let _guard = if can_restrict_parent {
+                use std::os::unix::fs::PermissionsExt;
+                let original = fs::metadata(&cache_dir)?.permissions().mode();
+                fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o555))?;
+                Some(RestoreMode(cache_dir.clone(), original))
+            } else {
+                None
+            };
+
+            if can_restrict_parent {
+                // Absent and empty staging fall back to the cache directory, where creating
+                // `.flare-payload-*` fails while top-level writes to `cache_dir` are denied.
+                assert!(
+                    publish_payload_with_fd_limits(
+                        Path::new(""),
+                        std::slice::from_ref(&rank),
+                        vec![],
+                        None,
+                        &signer,
+                        Some(cache_dir.clone()),
+                        None,
+                        false,
+                        "directory",
+                        process_descriptor_limits(),
+                    )
+                    .is_err()
+                );
+                assert!(
+                    publish_payload_with_fd_limits(
+                        Path::new(""),
+                        std::slice::from_ref(&rank),
+                        vec![],
+                        None,
+                        &signer,
+                        Some(cache_dir.clone()),
+                        Some(PathBuf::new()),
+                        false,
+                        "directory",
+                        process_descriptor_limits(),
+                    )
+                    .is_err()
+                );
+            }
+
+            // Explicit staging creates the nested staging directory, stages temporary
+            // payload files there, streams them into the cache, and removes `.flare-payload-*`.
+            publish_payload_with_fd_limits(
+                Path::new(""),
+                std::slice::from_ref(&rank),
+                vec![],
+                None,
+                &signer,
+                Some(cache_dir.clone()),
+                Some(stage_dir.clone()),
+                false,
+                "directory",
+                process_descriptor_limits(),
+            )?
+        };
+
+        assert!(stage_dir.is_dir());
+        assert_eq!(
+            fs::read_dir(&stage_dir)?.count(),
+            0,
+            "temporary payload staging directory must be removed after publication"
+        );
+        let entry_path = PathBuf::from(
+            published["entry_path"]
+                .as_str()
+                .expect("cache publication reports entry_path"),
+        );
+        let pub_info = RuntimePublisher {
+            name: signer.namespace.clone(),
+            namespace: signer.namespace.clone(),
+            public_key: signer.public_key().try_into().unwrap(),
+            development: signer.development,
+        };
+        let meta = Metadata::open(&entry_path)?;
+        let verified = protection::verify_metadata(
+            &meta,
+            std::slice::from_ref(&pub_info),
+            protection::Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )?;
+        let asset_use = verified
+            .core()
+            .assets
+            .iter()
+            .find(|asset| asset.name == "tokenizer")
+            .and_then(|asset| asset.payload.as_ref())
+            .and_then(|used| used.slice.as_ref())
+            .expect("published cache entry preserves fragmented tokenizer asset");
+        assert_eq!(asset_use.nbytes, expected_asset.len() as u64);
+
+        // Empty staging falls back cleanly to the cache directory when writable and cleans up.
+        let fallback = publish_payload_with_fd_limits(
+            Path::new(""),
+            std::slice::from_ref(&rank),
+            vec![],
+            None,
+            &signer,
+            Some(cache_dir.clone()),
+            Some(PathBuf::new()),
+            false,
+            "directory",
+            process_descriptor_limits(),
+        )?;
+        assert!(fallback["entry_path"].as_str().is_some());
+        let stray_in_cache: Vec<_> = fs::read_dir(&cache_dir)?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".flare-"))
+            .collect();
+        assert!(
+            stray_in_cache.is_empty(),
+            "fallback staging must not leave temporary directories in cache root"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn publish_payload_cleans_up_explicit_staging_on_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir)?;
+        let (mut rank, _) = rank_with_fragmented_asset(&src_dir, 0x42);
+        // Second asset points at a missing file so publication fails after the first
+        // multi-piece asset has materialized bytes inside `.flare-payload-*`.
+        rank.payload.push(FilePart {
+            offset: 32768,
+            source: FileSource {
+                path: dir.path().join("absent-chat-template.jinja"),
+                offset: 0,
+                nbytes: 12,
+            },
+        });
+        rank.index.assets.push(wire::Asset {
+            name: "chat_template".into(),
+            payload: Some(wire::Span {
+                offset: 32768,
+                nbytes: 12,
+                filename: String::new(),
+            }),
+            sha256: "00".repeat(32),
+        });
+        let cache_dir = dir.path().join("cache");
+        let stage_dir = dir.path().join("err-stage");
+        let signer = publisher();
+
+        let err = publish_payload_with_fd_limits(
+            Path::new(""),
+            std::slice::from_ref(&rank),
+            vec![],
+            None,
+            &signer,
+            Some(cache_dir),
+            Some(stage_dir.clone()),
+            false,
+            "directory",
+            process_descriptor_limits(),
+        );
+        assert!(err.is_err());
+        assert!(stage_dir.is_dir());
+        assert_eq!(
+            fs::read_dir(&stage_dir)?.count(),
+            0,
+            "failed publication must remove temporary payload staging directory"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn publish_payload_explicit_destination_honors_staging_and_cleans_both_parents() -> Result<()> {
+        use helios_core::core::protection;
+        use helios_core::core::reader::Metadata;
+        use helios_core::runtime_core::Publisher as RuntimePublisher;
+
+        let dir = tempfile::tempdir()?;
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir)?;
+        let (rank, _) = rank_with_fragmented_asset(&src_dir, 0x53);
+        let signer = publisher();
+        let pub_info = RuntimePublisher {
+            name: signer.namespace.clone(),
+            namespace: signer.namespace.clone(),
+            public_key: signer.public_key().try_into().unwrap(),
+            development: signer.development,
+        };
+
+        for (with_cache, form, name) in [
+            (false, "directory", "nocache-dir"),
+            (false, "packed", "nocache-packed.safetensors"),
+            (true, "directory", "cache-dir"),
+            (true, "packed", "cache-packed.safetensors"),
+        ] {
+            let case_dir = dir.path().join(format!("case-{with_cache}-{form}"));
+            let out_parent = case_dir.join("out");
+            let out_path = out_parent.join(name);
+            let stage_dir = case_dir.join("stage");
+            let cache = with_cache.then(|| case_dir.join("cache"));
+
+            publish_payload_with_fd_limits(
+                &out_path,
+                std::slice::from_ref(&rank),
+                vec![],
+                None,
+                &signer,
+                cache,
+                Some(stage_dir.clone()),
+                false,
+                form,
+                process_descriptor_limits(),
+            )?;
+
+            assert!(stage_dir.is_dir());
+            assert_eq!(
+                fs::read_dir(&stage_dir)?.count(),
+                0,
+                "explicit staging must be empty after {form} publication (with_cache={with_cache})"
+            );
+            let out_entries: Vec<String> = fs::read_dir(&out_parent)?
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                out_entries,
+                vec![name.to_string()],
+                "destination parent must retain only the published artifact"
+            );
+            let meta = Metadata::open(&out_path)?;
+            protection::verify_metadata(
+                &meta,
+                std::slice::from_ref(&pub_info),
+                protection::Selection::Deployment {
+                    deployment: 0,
+                    rank: None,
+                },
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -8320,6 +8674,7 @@ mod lcm_pipeline_tests {
             vec![],
             None,
             &signer,
+            None,
             None,
             false,
             "directory",

@@ -139,3 +139,22 @@ def test_cli_rejects_legacy_publication_without_creating_output(tmp_path, operat
         getattr(publishing, operation)(args)
     assert not output.exists()
     assert read_index(source)[0].version == 4
+
+
+def test_combine_cache_only_uses_explicit_staging_dir_and_cleans_up(tmp_path):
+    from pathlib import Path
+    from ignition.preparation.core_snapshot import export_options
+
+    signer = publisher()
+    source = rank_source(tmp_path / 'source')
+    cache = tmp_path / 'cache'
+    staging = tmp_path / 'explicit-staging' / 'nested'
+    with export_options(cache):
+        result = combine(None, [source], [], publisher=signer, cache_only=True, staging=staging)
+        assert staging.is_dir()
+        assert list(staging.iterdir()) == []
+        entry_path = Path(result.entry_path)
+        verify_signatures(entry_path, Ed25519PublicKey.from_public_bytes(signer.public_key))
+        fallback = combine(None, [source], [], publisher=signer, cache_only=True, staging='')
+        verify_signatures(Path(fallback.entry_path), Ed25519PublicKey.from_public_bytes(signer.public_key))
+    assert not [p for p in cache.iterdir() if p.name.startswith('.flare-')]

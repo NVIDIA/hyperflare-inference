@@ -73,7 +73,8 @@ def export_core(prepared, images, storage, path, *, options, publisher, progress
             for region in storage.host_regions:
                 region.close()
         result = combine(None if cache_only else path, roots, peers,
-                         publisher=publisher, form=form, cache_only=cache_only)
+                         publisher=publisher, form=form, cache_only=cache_only,
+                         staging=staging)
         print_inventory(inventories, console=console or getattr(progress, "console", None))
     finally:
         _OPTIONS.reset(token)

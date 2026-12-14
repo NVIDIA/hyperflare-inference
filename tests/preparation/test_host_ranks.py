@@ -314,6 +314,7 @@ def test_host_export_cache_only_uses_native_workspace_and_staging(tmp_path, monk
     destination, _roots, kwargs = calls['combine']
     assert destination is None
     assert kwargs['cache_only'] is True
+    assert kwargs['staging'] == staging
     assert result.model == 'm'
 
 
