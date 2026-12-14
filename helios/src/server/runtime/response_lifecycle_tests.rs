@@ -158,8 +158,7 @@ impl Responses {
                         reused_prompt_tokens: 0,
                         reason: "length",
                         stop_sequence: None,
-                        termination: crate::output::Termination::OutputLimit,
-                    });
+                        termination: crate::output::Termination::OutputLimit, continuation: None });
                 row.sent += 1;
                 row.terminal = 1;
             }
@@ -375,8 +374,7 @@ async fn terminal_stream_frames_retain_http_admission_after_native_retirement() 
                 reused_prompt_tokens: 0,
                 reason: "length",
                 stop_sequence: None,
-                termination: crate::output::Termination::OutputLimit,
-            });
+                termination: crate::output::Termination::OutputLimit, continuation: None });
             drop(incoming);
             let mut reader = response.into_body().into_data_stream();
             assert_eq!(state.runtime.as_text().unwrap().capacity.available_permits(), 3);

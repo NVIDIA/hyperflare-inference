@@ -22,7 +22,7 @@ runtime-core = ["dep:serde", "dep:serde_json", "dep:prost", "dep:prost-build", "
 frontend = ["dep:serde", "dep:tokenizers", "dep:serde_json", "dep:sha2", "dep:ryu", "dep:deepseek-recipe-core", "dep:deepseek-recipe-encoding"]
 images = ["frontend", "dep:png", "dep:turbojpeg", "dep:image-webp", "dep:gif"]
 grammar = ["frontend", "dep:llguidance"]
-server = ["dep:serde", "images", "grammar", "dep:axum", "dep:tokio", "dep:async-stream", "dep:base64", "dep:ratatui", "dep:crossterm", "dep:futures-util", "dep:flate2", "dep:zstd", "dep:brotli", "dep:httpdate", "dep:deepseek-recipe"]
+server = ["dep:serde", "images", "grammar", "dep:axum", "dep:tokio", "dep:async-stream", "dep:base64", "dep:ratatui", "dep:crossterm", "dep:futures-util", "dep:flate2", "dep:zstd", "dep:brotli", "dep:httpdate", "dep:deepseek-recipe", "dep:ring"]
 # RoCEnante's native Rust RDMA proxy for ranks on separate hosts; loads libibverbs.so.1 lazily at run time.
 roce = ["runtime-core"]
 # Lets the prefix cache pool's data channel use RDMA when its manager offers it (experimental);

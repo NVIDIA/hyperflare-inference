@@ -220,6 +220,24 @@ impl SchedulerStats {
     }
 }
 
+/// Verified continuation checkpoint anchor for stateless delta admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContinuationSpec {
+    pub key: PrefixKey,
+    pub bucket_digest: [u8; 16],
+    pub last_token_id: u32,
+}
+
+/// Checkpoint descriptor emitted upon turn completion for HMAC continuation signing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContinuationHandle {
+    pub prefix_key: PrefixKey,
+    pub bucket_digest: [u8; 16],
+    pub consumed_tokens: u64,
+    pub last_token_id: u32,
+    pub flags: u8,
+}
+
 #[derive(Clone)]
 pub struct RequestSpec {
     pub prompt: Vec<u32>,
@@ -320,6 +338,8 @@ pub struct LiveRequest {
     execution_limit: u64,
     history: PrefixHistory,
     tokens: Vec<u32>,
+    token_offset: u64,
+    continuation_last_token: Option<u32>,
     prefix: Option<CheckpointId>,
     prefix_tokens: u64,
     admission_reused_tokens: u64,
@@ -475,6 +495,30 @@ impl LiveRequest {
     }
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
+    }
+
+    /// Logical token position corresponding to `self.tokens()[0]` (`0` for normal requests,
+    /// `anchor.consumed_tokens` for delta continuation requests).
+    pub fn token_offset(&self) -> u64 {
+        self.token_offset
+    }
+
+    /// Look up the token at logical `position`, supporting delta-only continuation requests.
+    pub fn token_at(&self, position: u64) -> Option<u32> {
+        if position >= self.token_offset {
+            let local = usize::try_from(position - self.token_offset).ok()?;
+            if let Some(&token) = self.tokens.get(local) {
+                return Some(token);
+            }
+            if local == 0 && self.tokens.is_empty() {
+                return self.continuation_last_token;
+            }
+            return None;
+        }
+        if position + 1 == self.token_offset {
+            return self.continuation_last_token;
+        }
+        None
     }
     pub fn pages(&self) -> impl Iterator<Item = PageId> + '_ {
         self.shared_pages.iter().chain(&self.private_pages).copied()
@@ -818,6 +862,7 @@ pub struct AdmissionPlan {
     history: PrefixHistory,
     lookup: Lookup,
     core_parameters: crate::model::CoreParameters,
+    continuation: Option<ContinuationSpec>,
 }
 
 impl AdmissionPlan {
@@ -827,6 +872,10 @@ impl AdmissionPlan {
     /// Consumed count of the GPU checkpoint the lookup matched; zero on a miss.
     pub fn resident_tokens(&self) -> u64 {
         self.lookup.consumed_tokens
+    }
+    /// Continuation anchor when admitting from a verified stateless continuation token.
+    pub fn continuation(&self) -> Option<ContinuationSpec> {
+        self.continuation
     }
 }
 
@@ -2789,6 +2838,30 @@ impl RequestScheduler {
         core_parameters: &crate::model::CoreParameters,
         cache_salt: Option<&str>,
     ) -> Result<AdmissionPlan> {
+        self.plan_admission_with_continuation_and_salt(spec, core_parameters, cache_salt, None)
+    }
+
+    /// Validates the request, resolved core parameters, and optional verified stateless
+    /// continuation anchor, building either a full or continuation-anchored `PrefixHistory`
+    /// and querying the GPU/Host-VMM checkpoint cache without reserving anything.
+    pub fn plan_admission_with_continuation(
+        &mut self,
+        spec: &RequestSpec,
+        core_parameters: &crate::model::CoreParameters,
+        continuation: Option<ContinuationSpec>,
+    ) -> Result<AdmissionPlan> {
+        self.plan_admission_with_continuation_and_salt(spec, core_parameters, None, continuation)
+    }
+
+    /// Like [`Self::plan_admission_with_continuation`], isolating prefix-cache
+    /// identity under an optional request-provided `cache_salt`.
+    pub fn plan_admission_with_continuation_and_salt(
+        &mut self,
+        spec: &RequestSpec,
+        core_parameters: &crate::model::CoreParameters,
+        cache_salt: Option<&str>,
+        continuation: Option<ContinuationSpec>,
+    ) -> Result<AdmissionPlan> {
         if !self.text_enabled {
             return Err(crate::Error::admission(
                 crate::AdmissionError::Feature,
@@ -2796,14 +2869,35 @@ impl RequestScheduler {
             ));
         }
         let parameters = &self.capabilities.core_parameters;
+        let base_tokens = continuation
+            .map(|c| usize::try_from(c.key.consumed_tokens).ok())
+            .unwrap_or(Some(0));
+        let Some(base_tokens) = base_tokens else {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Invalid,
+                "continuation token length overflow",
+            ));
+        };
+        let Some(total_prompt_tokens) = base_tokens.checked_add(spec.prompt.len()) else {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Invalid,
+                "prompt token count overflow",
+            ));
+        };
         if spec.prompt.is_empty()
-            || spec.message_boundaries.first() == Some(&0)
-            || spec.message_boundaries.last().is_some_and(|n| *n > spec.prompt.len())
+            || (continuation.is_some() && base_tokens == 0)
+            || (continuation.is_some() && spec.prompt_logprobs)
+            || spec
+                .message_boundaries
+                .first()
+                .is_some_and(|n| *n <= base_tokens)
+            || spec
+                .message_boundaries
+                .last()
+                .is_some_and(|n| *n > total_prompt_tokens)
             || spec.message_boundaries.windows(2).any(|pair| pair[0] >= pair[1])
             || (spec.max_new_tokens == 0 && !spec.prompt_logprobs)
-            || spec
-                .prompt
-                .len()
+            || total_prompt_tokens
                 .checked_add(spec.max_new_tokens as usize)
                 .is_none_or(|count| count > self.limits.max_sequence_tokens)
             || crate::model::contract::validate_resolved_core_parameters(
@@ -2818,33 +2912,55 @@ impl RequestScheduler {
             ));
         }
         self.free_slot()?;
-        let parameter_values = parameters.iter().map(|parameter| {
-            (
-                parameter.name.as_str(),
-                core_parameters[parameter.name.as_str()],
-            )
-        });
-        let mut history =
-            PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt);
-        history.append(&spec.prompt, &spec.conditioning)?;
-        if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
-            return Err(crate::Error::admission(crate::AdmissionError::Invalid,
-                "prompt logprobs are not available in this model core"));
-        }
-        let lookup = if spec.prompt_logprobs {
-            Lookup::default()
-        } else { self.cache.lookup(&history)? };
+        let (history, lookup) = if let Some(cont) = continuation {
+            let mut history = PrefixHistory::from_continuation_with_core_parameters_and_salt(
+                self.identity,
+                self.capabilities
+                    .core_parameters
+                    .iter()
+                    .map(|p| (p.name.as_str(), core_parameters.get(&p.name).copied().unwrap_or(p.default_value))),
+                cache_salt,
+                cont.key,
+                cont.bucket_digest,
+            )?;
+            history.append(&spec.prompt, &spec.conditioning)?;
+            let lookup = self.cache.lookup(&history)?;
+            (history, lookup)
+        } else {
+            let parameter_values = parameters.iter().map(|parameter| {
+                (
+                    parameter.name.as_str(),
+                    core_parameters[parameter.name.as_str()],
+                )
+            });
+            let mut history =
+                PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt);
+            history.append(&spec.prompt, &spec.conditioning)?;
+            if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
+                return Err(crate::Error::admission(crate::AdmissionError::Invalid,
+                    "prompt logprobs are not available in this model core"));
+            }
+            let lookup = if spec.prompt_logprobs {
+                Lookup::default()
+            } else { self.cache.lookup(&history)? };
+            (history, lookup)
+        };
         Ok(AdmissionPlan {
             history,
             lookup,
             core_parameters: core_parameters.clone(),
+            continuation,
         })
     }
 
     /// Recheck GPU residency in place without cloning the queued history or core parameters.
     #[cfg(any(feature = "server", test))]
     pub(crate) fn refresh_admission_plan_in_place(&mut self, plan: &mut AdmissionPlan) -> Result<()> {
-        plan.lookup = self.cache.lookup(&plan.history)?;
+        plan.lookup = if let Some(cont) = plan.continuation {
+            self.cache.lookup_exact(cont.key)?
+        } else {
+            self.cache.lookup(&plan.history)?
+        };
         Ok(())
     }
 
@@ -2898,7 +3014,31 @@ impl RequestScheduler {
             history,
             lookup,
             core_parameters,
+            continuation,
         } = plan;
+        if let Some(cont) = continuation {
+            let matched_gpu = lookup.checkpoint.is_some()
+                && lookup.consumed_tokens == cont.key.consumed_tokens;
+            let matched_inbound = inbound
+                .as_ref()
+                .is_some_and(|inb| inb.key == cont.key && inb.consumed_tokens == cont.key.consumed_tokens);
+            if !matched_gpu && !matched_inbound {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::ContinuationEvicted,
+                    "continuation checkpoint has been evicted from all cache tiers",
+                ));
+            }
+        }
+        let token_offset = continuation.map_or(0u64, |c| c.key.consumed_tokens);
+        let total_prompt_tokens = usize::try_from(token_offset)
+            .ok()
+            .and_then(|off| off.checked_add(spec.prompt.len()))
+            .ok_or_else(|| {
+                crate::Error::admission(
+                    crate::AdmissionError::Invalid,
+                    "continuation prompt length overflow",
+                )
+            })?;
         // Lookups count once per admitted request, not per attempt of a waiting one.
         let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
         let page_tokens = self.capabilities.page_tokens as u64;
@@ -2931,9 +3071,9 @@ impl RequestScheduler {
         if let Some(id) = pinned {
             self.cache.pin(id)?;
         }
-        let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
+        let execution_limit = self.execution_limit(total_prompt_tokens, spec.max_new_tokens);
         let reserved_count = self.admission_pages(
-            spec.prompt.len(),
+            total_prompt_tokens,
             spec.max_new_tokens,
             spec.growable_output,
             consumed,
@@ -2966,10 +3106,11 @@ impl RequestScheduler {
                 // A short prefix can pin more shared KV storage than it saves.
                 // When no other work can release storage, try a cold reservation.
                 if inbound.is_none()
+                    && continuation.is_none()
                     && matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_)))
                     && !self.resources_in_flight()
                 {
-                    let cold = AdmissionPlan { history, lookup: Lookup::default(), core_parameters };
+                    let cold = AdmissionPlan { history, lookup: Lookup::default(), core_parameters, continuation: None };
                     return self.admit_planned_with_checkpoint_accounting(spec, cold, None, accounting);
                 }
             }
@@ -3034,7 +3175,7 @@ impl RequestScheduler {
         };
         let mut checkpoints = match accounting {
             Some(accounting) => accounting,
-            None => CheckpointAccounting::for_epoch(self.cache.new_use_epoch()?, consumed as usize, spec.prompt.len()),
+            None => CheckpointAccounting::for_epoch(self.cache.new_use_epoch()?, consumed as usize, total_prompt_tokens),
         };
         checkpoints.clear_reservations();
         let demand_epoch = checkpoints.demand_epoch;
@@ -3071,7 +3212,7 @@ impl RequestScheduler {
             phase,
             consumed_tokens: consumed,
             generated_tokens: 0,
-            prompt_tokens: spec.prompt.len(),
+            prompt_tokens: total_prompt_tokens,
             grammar_constrained: spec.grammar_constrained,
             async_grammar: false,
             preserve_message_anchor: spec.preserve_message_anchor,
@@ -3081,6 +3222,8 @@ impl RequestScheduler {
             error_code: None,
             history,
             tokens: spec.prompt,
+            token_offset,
+            continuation_last_token: continuation.map(|c| c.last_token_id),
             prefix,
             prefix_tokens: consumed,
             admission_reused_tokens: consumed,

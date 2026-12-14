@@ -47,6 +47,7 @@ impl Protocol {
             401 => "authentication_error",
             403 => "permission_error",
             404 => "not_found_error",
+            409 => "conflict_error",
             413 => "request_too_large",
             429 => "rate_limit_error",
             500..=599 if self == Self::Messages => "api_error",
@@ -78,6 +79,7 @@ pub(super) struct Decoded {
     pub metadata: Value,
     pub text_format: Option<Value>,
     pub previous_response_id: Option<String>,
+    pub continuation_token: Option<String>,
     pub generate: bool,
     pub instructions: Option<String>,
 }

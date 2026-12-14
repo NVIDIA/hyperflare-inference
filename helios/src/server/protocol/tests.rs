@@ -5037,3 +5037,133 @@ fn chat_multi_choice_decode_encoding_per_choice_tool_limit_and_streaming_headers
     assert_eq!(resp["usage"]["completion_tokens"], 10);
     assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
 }
+
+#[test]
+fn continuation_token_protocol_decode_encode_and_conflict_error() {
+    // /v1/responses: accepts continuation_token with empty or omitted input and preserves store: false.
+    let decoded = decode(
+        Protocol::Responses,
+        json!({
+            "model": "test",
+            "continuation_token": "abc123",
+            "input": [{"role": "user", "content": "next turn"}]
+        }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(decoded.continuation_token.as_deref(), Some("abc123"));
+
+    let decoded_empty = decode(
+        Protocol::Responses,
+        json!({"model": "test", "continuation_token": "abc123"}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(decoded_empty.continuation_token.as_deref(), Some("abc123"));
+    assert!(matches!(decoded_empty.request.input, Input::Conversation(ref m) if m.is_empty()));
+
+    // Reject empty token string, store: true, and combining with previous_response_id.
+    assert!(decode(
+        Protocol::Responses,
+        json!({"model": "test", "continuation_token": "", "input": "hi"}),
+        false,
+    )
+    .is_err());
+    assert!(decode(
+        Protocol::Responses,
+        json!({
+            "model": "test",
+            "continuation_token": "abc123",
+            "previous_response_id": "resp-1",
+            "input": "hi"
+        }),
+        false,
+    )
+    .is_err());
+    assert!(decode(
+        Protocol::Responses,
+        json!({"model": "test", "continuation_token": "abc123", "store": true}),
+        false,
+    )
+    .is_err());
+
+    // /v1/chat/completions: accepts continuation_token with omitted or delta messages.
+    let chat_decoded = decode(
+        Protocol::Chat,
+        json!({"model": "test", "continuation_token": "tok_chat"}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(chat_decoded.continuation_token.as_deref(), Some("tok_chat"));
+    assert!(matches!(chat_decoded.request.input, Input::Conversation(ref m) if m.is_empty()));
+
+    // Reject on unsupported protocols (/v1/completions, /v1/messages).
+    assert!(decode(
+        Protocol::Completions,
+        json!({"model": "test", "prompt": "hi", "continuation_token": "tok"}),
+        false,
+    )
+    .is_err());
+    assert!(decode(
+        Protocol::Messages,
+        json!({
+            "model": "test",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "continuation_token": "tok"
+        }),
+        false,
+    )
+    .is_err());
+
+    // Responses encoder emits continuation_token on completion alongside store: false.
+    let mut resp_enc = encoder(Protocol::Responses);
+    resp_enc.set_continuation_token(Some("tok_resp_95bytes".into()));
+    assert!(resp_enc.response().get("continuation_token").is_none());
+    let frames = resp_enc.finish(0, Termination::Eos, 4, 64, None).unwrap();
+    let body = resp_enc.response();
+    assert_eq!(body["store"], json!(false));
+    assert_eq!(body["continuation_token"], json!("tok_resp_95bytes"));
+    assert!(frames.iter().any(|f| f.event.as_deref() == Some("response.completed")
+        && f.data["response"]["continuation_token"] == json!("tok_resp_95bytes")));
+
+    // Chat encoder emits continuation_token in non-streaming body, final choice chunk,
+    // and final stream_options.include_usage chunk.
+    let mut chat_enc = Encoder::new(
+        Protocol::Chat,
+        "resp-test".into(),
+        "test-model".into(),
+        0,
+        1,
+        vec![PromptUsage {
+            tokens: 1,
+            image_tokens: 0,
+        }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        true,
+        serde_json::json!({}),
+    );
+    chat_enc.set_continuation_token(Some("tok_chat_95bytes".into()));
+    let chat_frames = chat_enc.finish(0, Termination::Eos, 3, 32, None).unwrap();
+    assert_eq!(chat_enc.response()["continuation_token"], json!("tok_chat_95bytes"));
+    assert!(chat_frames.iter().any(|f| !f.done
+        && f.data["choices"][0]["finish_reason"].is_string()
+        && f.data["continuation_token"] == json!("tok_chat_95bytes")));
+    assert!(chat_frames.iter().any(|f| !f.done
+        && f.data["choices"] == json!([])
+        && f.data["usage"].is_object()
+        && f.data["continuation_token"] == json!("tok_chat_95bytes")));
+
+    // AdmissionError::ContinuationEvicted maps to HTTP 409 conflict_error + code continuation_evicted.
+    let err = crate::Error::admission(
+        crate::AdmissionError::ContinuationEvicted,
+        "continuation checkpoint evicted",
+    );
+    assert_eq!(super::super::status(&err), axum::http::StatusCode::CONFLICT);
+    assert_eq!(super::super::error_code(&err), "continuation_evicted");
+    let err_body = Protocol::Responses.failure(&err);
+    assert_eq!(err_body["error"]["type"], json!("conflict_error"));
+    assert_eq!(err_body["error"]["code"], json!("continuation_evicted"));
+}

@@ -84,6 +84,9 @@ pub enum AdmissionError {
     Unavailable(Failure),
     #[error(transparent)]
     Conflict(Failure),
+    /// A verified stateless continuation handle refers to a checkpoint evicted from all tiers.
+    #[error(transparent)]
+    ContinuationEvicted(Failure),
 }
 
 #[derive(Debug, Clone, thiserror::Error)]

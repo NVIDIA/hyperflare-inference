@@ -154,8 +154,7 @@ fn feed_reply(incoming: Incoming, frontend: &Frontend, reply_text: &str) {
         reused_prompt_tokens: 0,
         reason: "stop",
         termination: crate::output::Termination::Eos,
-        stop_sequence: None,
-    });
+        stop_sequence: None, continuation: None });
 }
 
 fn decode_chunked(mut input: &[u8]) -> Vec<u8> {

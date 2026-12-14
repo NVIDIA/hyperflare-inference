@@ -232,23 +232,39 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
             return Err("invalid requested logprob token IDs or generation logprob gate".into());
         }
     }
-    if prompt
-        .tokens
-        .len()
-        .checked_add(prompt.max_new_tokens as usize)
+    let base_tokens = prompt
+        .continuation
+        .map_or(0usize, |c| c.key.consumed_tokens as usize);
+    let total_prompt_tokens = base_tokens.checked_add(prompt.tokens.len());
+    if total_prompt_tokens
+        .and_then(|total| total.checked_add(prompt.max_new_tokens as usize))
         .is_none_or(|end| end > config.limits.max_sequence_tokens)
     {
         return Err(crate::Error::admission(
             crate::AdmissionError::Context,
             format!(
                 "prompt of {} tokens plus an output limit of {} tokens exceeds this server's context of {} tokens",
-                prompt.tokens.len(),
+                total_prompt_tokens.unwrap_or(usize::MAX),
                 prompt.max_new_tokens,
                 config.limits.max_sequence_tokens
             ),
         ));
     }
+    if prompt.continuation.is_some()
+        && (prompt.sampling.repetition_penalty != 1.0
+            || prompt.sampling.presence_penalty != 0.0
+            || prompt.sampling.frequency_penalty != 0.0)
+    {
+        return Err(crate::Error::admission(
+            crate::AdmissionError::Invalid,
+            "continuation_token requires neutral repetition_penalty (1.0), presence_penalty (0.0), and frequency_penalty (0.0)",
+        ));
+    }
     if prompt.tokens.is_empty()
+        || (prompt.continuation.is_some()
+            && (prompt.prompt_logprobs
+                || !prompt.conditioned_inputs.is_empty()
+                || !prompt.conditioning.is_empty()))
         || prompt.message_boundaries.first() == Some(&0)
         || prompt.message_boundaries.last().is_some_and(|boundary| *boundary >= prompt.tokens.len())
         || prompt.message_boundaries.windows(2).any(|pair| pair[0] >= pair[1])

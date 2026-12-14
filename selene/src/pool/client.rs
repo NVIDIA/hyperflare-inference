@@ -249,11 +249,27 @@ impl PoolClient {
     /// lookup. The ticket has no answer when the pool is not ready.
     pub fn begin_lookup(&self, history: &dyn History, resident: u64) -> LookupTicket {
         let mut boundaries: Vec<_> = history.key_at(0).into_iter().collect();
-        boundaries.extend_from_slice(history.aligned_boundaries());
+        let before = if let Some(anchor) = history.anchor_tokens() {
+            // Continuation lookup targets only the exact authenticated anchor checkpoint;
+            // sending just root + anchor's aligned bucket avoids cap truncation and deeper hits.
+            let aligned = anchor - anchor % crate::HASH_BLOCK_TOKENS as u64;
+            if aligned > 0
+                && let Some(b) = history
+                    .aligned_boundaries()
+                    .iter()
+                    .find(|b| b.consumed_tokens == aligned)
+            {
+                boundaries.push(*b);
+            }
+            anchor.saturating_add(1)
+        } else {
+            boundaries.extend_from_slice(history.aligned_boundaries());
+            history.token_count().saturating_add(1)
+        };
         self.shared.begin_lookup(
             std::time::Instant::now(),
             boundaries,
-            history.token_count().saturating_add(1),
+            before,
             resident,
         )
     }

@@ -854,6 +854,19 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         &["logit_bias", "guided_json"],
     )?;
     let mut previous_response_id = None;
+    let continuation_token = if matches!(protocol, Protocol::Responses | Protocol::Chat) {
+        let token = optional_id(&body, "continuation_token")?;
+        if token.as_deref() == Some("") {
+            return Err("continuation_token must be a nonempty string".into());
+        }
+        token
+    } else if present(&body, "continuation_token") {
+        return Err(unsupported(
+            "continuation_token is supported only on /v1/responses and /v1/chat/completions",
+        ));
+    } else {
+        None
+    };
     let mut generate = true;
     if protocol == Protocol::Responses {
         reject(&body, &["conversation", "background", "store"])?;
@@ -861,6 +874,11 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         previous_response_id = optional_id(&body, "previous_response_id")?;
         if previous_response_id.as_deref() == Some("") {
             return Err("previous_response_id must be a nonempty string".into());
+        }
+        if previous_response_id.is_some() && continuation_token.is_some() {
+            return Err(
+                "continuation_token cannot be combined with previous_response_id".into(),
+            );
         }
         if present(&body, "truncation") && body["truncation"] != "disabled" {
             return Err(unsupported("automatic truncation is not supported"));
@@ -994,7 +1012,13 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     let mut checkpoint_hints = Vec::new();
     let mut instructions = None;
     let input = match protocol {
-        Protocol::Chat => Input::Conversation(chat_messages(&body)?),
+        Protocol::Chat => {
+            if continuation_token.is_some() && !present(&body, "messages") {
+                Input::Conversation(vec![])
+            } else {
+                Input::Conversation(chat_messages(&body)?)
+            }
+        }
         Protocol::Messages => {
             let messages = anthropic_messages(&body, &mut checkpoint_hints)?;
             if messages.last().is_some_and(|m| m.role == Role::Assistant) {
@@ -1006,9 +1030,12 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             Input::Conversation(messages)
         }
         Protocol::Responses => {
-            let (inst, mut messages) =
-                responses_messages(&body, previous_response_id.is_some())?;
+            let (inst, mut messages) = responses_messages(
+                &body,
+                previous_response_id.is_some() || continuation_token.is_some(),
+            )?;
             if previous_response_id.is_none()
+                && continuation_token.is_none()
                 && let Some(ref text) = inst
             {
                 messages.insert(
@@ -1061,6 +1088,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         metadata: body.get("metadata").cloned().unwrap_or_else(|| json!({})),
         text_format,
         previous_response_id,
+        continuation_token,
         generate,
         instructions,
     })

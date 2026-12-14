@@ -99,10 +99,12 @@ impl Plan {
             || part.end.consumed_tokens <= self.resident
             || history.key_at(part.end.consumed_tokens) != Some(part.end)
             || part.chain.last() != Some(&part.end)
-            || part
-                .chain
-                .iter()
-                .any(|key| history.key_at(key.consumed_tokens) != Some(*key))
+            || part.chain.iter().any(|key| {
+                history.key_at(key.consumed_tokens) != Some(*key)
+                    && !history
+                        .anchor_tokens()
+                        .is_some_and(|anchor| part.end.consumed_tokens == anchor && key.consumed_tokens < anchor)
+            })
         {
             return Err(Error::new("restore source is inconsistent"));
         }
@@ -165,9 +167,13 @@ fn valid(request: &Request, c: &Candidate) -> bool {
         && c.nodes
             .windows(2)
             .all(|w| w[0].key.consumed_tokens < w[1].key.consumed_tokens)
-        && c.nodes
-            .iter()
-            .all(|n| request.history.key_at(n.key.consumed_tokens) == Some(n.key))
+        && c.nodes.iter().all(|n| {
+            request.history.key_at(n.key.consumed_tokens) == Some(n.key)
+                || request
+                    .history
+                    .anchor_tokens()
+                    .is_some_and(|anchor| end == anchor && n.key.consumed_tokens < anchor)
+        })
         && starts[0] + c.skip_pages == (c.begin_tokens / pt) as usize
 }
 
@@ -334,5 +340,61 @@ mod tests {
         let mut bad = p;
         bad.part.pages += 1;
         assert!(bad.validate(&f.history, 16).is_err());
+    }
+
+    #[test]
+    fn continuation_anchor_accepts_multi_checkpoint_ancestor_chains_and_rejects_wrong_endpoints() {
+        struct AnchorHistory {
+            inner: TestHistory,
+            anchor: u64,
+        }
+        impl History for AnchorHistory {
+            fn token_count(&self) -> u64 {
+                self.inner.token_count()
+            }
+            fn key_at(&self, tokens: u64) -> Option<PrefixKey> {
+                if tokens == 0 || tokens >= self.anchor {
+                    self.inner.key_at(tokens)
+                } else {
+                    None
+                }
+            }
+            fn aligned_boundaries(&self) -> &[PrefixKey] {
+                &[]
+            }
+            fn anchor_tokens(&self) -> Option<u64> {
+                Some(self.anchor)
+            }
+        }
+
+        let f = Fixture::new();
+        let cont_history = AnchorHistory {
+            inner: f.history.clone(),
+            anchor: 800,
+        };
+        // Candidate spans two checkpoints [400, 800]; ancestor 400 is absent from cont_history.key_at.
+        let chain = f.candidate(Level::HostDram, 1, &[400, 800]);
+        let req = Request {
+            history: &cont_history,
+            identity: &f.identity,
+            page_tokens: 16,
+            resident: 0,
+            before: 801,
+        };
+        let planned = plan(&req, std::slice::from_ref(&chain))
+            .expect("multi-checkpoint chain ending at verified continuation anchor must plan");
+        planned.validate(&cont_history, 16).unwrap();
+        assert_eq!(planned.part.end, f.history.key_at(800).unwrap());
+        assert_eq!(planned.part.chain.len(), 2);
+
+        // Wrong endpoint key must still be rejected.
+        let mut bad_end = chain.clone();
+        bad_end.key.digest[0] ^= 0xFF;
+        bad_end.nodes[1].key.digest[0] ^= 0xFF;
+        assert!(plan(&req, &[bad_end]).is_none());
+
+        // Candidate ending below anchor (400 < 800) must be rejected.
+        let short = f.candidate(Level::HostDram, 1, &[400]);
+        assert!(plan(&req, &[short]).is_none());
     }
 }

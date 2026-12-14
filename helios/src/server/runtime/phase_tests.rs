@@ -241,6 +241,7 @@ impl Fixture {
             cache_salt: None,
             grammar: None,
             tml_guard: None,
+            continuation: None,
         }
     }
 
@@ -5160,6 +5161,7 @@ fn http_state_for_manifest(
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -5450,8 +5452,7 @@ async fn first_response_http_nonstream_records_only_when_completed_body_is_offer
         incoming[0].emit(GenerationEvent::Finished {
             prompt_tokens: incoming[0].prompt.tokens.len(), generated_tokens: 1,
             reused_prompt_tokens: 0, reason: "length", stop_sequence: None,
-            termination: crate::output::Termination::OutputLimit,
-        });
+            termination: crate::output::Termination::OutputLimit, continuation: None });
         let response = response.await.unwrap();
         assert_eq!(state.first_response.snapshot().samples, 0);
         if poll_body {
@@ -5489,8 +5490,7 @@ async fn unread_http_stream_preserves_all_tokens_and_its_terminal_event() {
             incoming[0].emit(GenerationEvent::Finished {
                 prompt_tokens: incoming[0].prompt.tokens.len(), generated_tokens: 100,
                 reused_prompt_tokens: 0, reason: "length", stop_sequence: None,
-                termination: crate::output::Termination::OutputLimit,
-            });
+                termination: crate::output::Termination::OutputLimit, continuation: None });
         }
         assert!(!incoming[0].cancelled.load(Ordering::Acquire));
         drop(incoming);
@@ -5828,8 +5828,7 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
                     reused_prompt_tokens: 0,
                     reason: "length",
                     stop_sequence: None,
-                    termination,
-                });
+                    termination, continuation: None });
             } else {
                 for tok in full_tokens {
                     incoming[0].emit_token(tok);
@@ -5840,8 +5839,7 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
                     reused_prompt_tokens: 0,
                     reason: "stop",
                     stop_sequence: None,
-                    termination,
-                });
+                    termination, continuation: None });
             }
             drop(incoming);
 
@@ -5963,8 +5961,7 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
             reused_prompt_tokens: 0,
             reason: "length",
             termination: crate::output::Termination::OutputLimit,
-            stop_sequence: None,
-        });
+            stop_sequence: None, continuation: None });
         assert!(!incoming.cancelled.load(Ordering::Acquire));
         assert_eq!(incoming.publications.get(), 3000);
         assert_eq!(incoming.metrics.failed.load(Ordering::Relaxed), 0);
@@ -6185,8 +6182,7 @@ async fn responses_carry_the_first_non_empty_served_name() {
     incoming[0].emit(GenerationEvent::Finished {
         prompt_tokens: incoming[0].prompt.tokens.len(), generated_tokens: 1,
         reused_prompt_tokens: 0, reason: "stop", stop_sequence: None,
-        termination: crate::output::Termination::OutputLimit,
-    });
+        termination: crate::output::Termination::OutputLimit, continuation: None });
     let bytes = axum::body::to_bytes(response.into_body(), 131072).await.unwrap();
     let body = std::str::from_utf8(&bytes).unwrap();
     let events = body
@@ -6215,8 +6211,7 @@ async fn responses_carry_the_first_non_empty_served_name() {
     incoming[0].emit(GenerationEvent::Finished {
         prompt_tokens: incoming[0].prompt.tokens.len(), generated_tokens: 1,
         reused_prompt_tokens: 0, reason: "length", stop_sequence: None,
-        termination: crate::output::Termination::OutputLimit,
-    });
+        termination: crate::output::Termination::OutputLimit, continuation: None });
     let response = response.await.unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -6233,8 +6228,7 @@ async fn responses_carry_the_first_non_empty_served_name() {
     incoming[0].emit(GenerationEvent::Finished {
         prompt_tokens: incoming[0].prompt.tokens.len(), generated_tokens: 1,
         reused_prompt_tokens: 0, reason: "length", stop_sequence: None,
-        termination: crate::output::Termination::OutputLimit,
-    });
+        termination: crate::output::Termination::OutputLimit, continuation: None });
     let response = response.await.unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -11768,8 +11762,7 @@ async fn http_final_responses_carry_request_timings_for_every_protocol() {
                 reused_prompt_tokens: 1,
                 reason: "stop",
                 stop_sequence: None,
-                termination: crate::output::Termination::Eos,
-            });
+                termination: crate::output::Termination::Eos, continuation: None });
             let response = response_task.await.unwrap();
             assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
             let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
@@ -12615,8 +12608,7 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
         reused_prompt_tokens: 0,
         reason: "stop",
         stop_sequence: None,
-        termination: crate::output::Termination::Eos,
-    });
+        termination: crate::output::Termination::Eos, continuation: None });
     drop(choice1);
     // Fail choice 0 on its first event (cursor starts at 0) while choice 1's
     // buffered Finished remains unread in `generations[1]`.
@@ -13073,8 +13065,7 @@ async fn completions_continuous_usage_tracks_staggered_first_choice_readiness() 
             reused_prompt_tokens: reused,
             reason: "stop",
             termination: crate::output::Termination::Eos,
-            stop_sequence: None,
-        });
+            stop_sequence: None, continuation: None });
     }
     let mut final_usage = None;
     use futures_util::StreamExt;
@@ -15091,6 +15082,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -15434,6 +15426,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -16001,6 +15994,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
             conditioned_images: &[],
             core_parameters: &Default::default(),
             cache_salt: None,
+            continuation: None,
             pool_lookup: None,
             queued_plan: None,
             plan_refreshed: false,
@@ -16259,6 +16253,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
     });
 
     let idle_state = state.clone();
@@ -16497,8 +16492,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                         reused_prompt_tokens: 0,
                         reason: "stop",
                         stop_sequence: None,
-                        termination: crate::output::Termination::Eos,
-                    });
+                        termination: crate::output::Termination::Eos, continuation: None });
                 }
                 break;
             }
@@ -16575,6 +16569,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
     });
 
     let router = super::super::router(state.clone(), &[], 65536);
@@ -16757,6 +16752,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         shutdown_tx,
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
     });
 
     tokio::time::timeout(
@@ -17060,6 +17056,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
     });
 
     let loop_task = tokio::spawn(super::super::idle_sleep_loop(state.clone(), idle_timeout));
@@ -17670,6 +17667,7 @@ impl ControlledWakeHarness {
             shutdown_tx: shutdown_tx.clone(),
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         });
 
         let router = super::super::router(state.clone(), &[], 65536);
@@ -18354,6 +18352,7 @@ async fn http_sampling_clamps_record_only_after_admission_and_once_per_request()
                 reason: "length",
                 stop_sequence: None,
                 termination: crate::output::Termination::OutputLimit,
+                continuation: None,
             });
         }
         let resp = response.await.unwrap();
@@ -18484,6 +18483,7 @@ async fn http_sampling_clamps_record_only_after_admission_and_once_per_request()
                 reason: "length",
                 stop_sequence: None,
                 termination: crate::output::Termination::OutputLimit,
+                continuation: None,
             });
         }
         let _ = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
@@ -18534,6 +18534,7 @@ async fn chat_multi_choice_http_buffered_streaming_observation_and_prompt_logpro
             reason: "stop",
             stop_sequence: None,
             termination: crate::output::Termination::Eos,
+            continuation: None,
         });
     }
     drop(incoming);
@@ -18594,6 +18595,7 @@ async fn chat_multi_choice_http_buffered_streaming_observation_and_prompt_logpro
         reason: "stop",
         stop_sequence: None,
         termination: crate::output::Termination::Eos,
+        continuation: None,
     });
     incoming[1].emit_finished(GenerationEvent::Finished {
         prompt_tokens: prompt_len,
@@ -18602,6 +18604,7 @@ async fn chat_multi_choice_http_buffered_streaming_observation_and_prompt_logpro
         reason: "stop",
         stop_sequence: None,
         termination: crate::output::Termination::Eos,
+        continuation: None,
     });
     drop(incoming);
     let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
@@ -18825,6 +18828,7 @@ async fn chat_multi_choice_http_buffered_streaming_observation_and_prompt_logpro
             reason: "stop",
             stop_sequence: None,
             termination: crate::output::Termination::Eos,
+            continuation: None,
         });
     }
     drop(incoming);
@@ -18949,6 +18953,7 @@ async fn chat_multi_choice_parallel_tool_limit_isolates_per_choice() {
             reason: "cancelled",
             stop_sequence: None,
             termination: crate::output::Termination::Cancelled,
+            continuation: None,
         });
         for &t in &c1_samples[..2] {
             incoming[1].emit_token(t);
@@ -18960,6 +18965,7 @@ async fn chat_multi_choice_parallel_tool_limit_isolates_per_choice() {
             reason: "stop",
             stop_sequence: None,
             termination: crate::output::Termination::Eos,
+            continuation: None,
         });
         drop(incoming);
         let (status, bytes) = response.await.unwrap();
@@ -19589,4 +19595,827 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
     assert!(lookup_hit(&mut store_worker, Some("tenant-a")));
     assert!(!lookup_hit(&mut store_worker, Some("tenant-b")));
     assert!(!lookup_hit(&mut store_worker, None));
+fn continuation_token_restores_from_gpu_and_selene_and_returns_409_when_evicted() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, receiver);
+    let store = two_prompt_store(fixture.config.identity);
+    worker.attach_store(Some(Box::new(store)));
+
+    // Turn 1: full 64-token prompt generates 1 token, publishes terminal checkpoint to GPU + Selene.
+    let (incoming1, mut gen1) = fixture.incoming(vec![7u32; 64], 1);
+    sender.send(WorkerMessage::Text(vec![incoming1])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let turn1_emitted = 42u32;
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(turn1_emitted));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    assert!(worker.publish().unwrap());
+    // Copy out terminal checkpoint to Selene MemoryStore.
+    assert!(worker.service_store().unwrap());
+    assert!(worker.service_store().unwrap());
+
+    let mut handle = None;
+    while let Ok(ev) = gen1.events.try_recv() {
+        if let GenerationEvent::Finished { continuation, .. } = ev {
+            handle = continuation;
+        }
+    }
+    let handle = handle.expect("Turn 1 completion must emit ContinuationHandle");
+    assert_eq!(handle.prefix_key.consumed_tokens, 64);
+    assert_eq!(handle.consumed_tokens, 64);
+    assert_eq!(handle.last_token_id, turn1_emitted);
+
+    // Encode + verify <96-byte HMAC-SHA256 continuation_token.
+    let key = crate::server::ContinuationKey::from_bytes([0xAB; 32]);
+    let params_hash =
+        crate::server::continuation::core_params_hash(&crate::model::CoreParameters::default());
+    let token_str = crate::server::continuation::encode_token(
+        &key,
+        &fixture.config.identity,
+        params_hash,
+        handle,
+    )
+    .unwrap();
+    assert!(token_str.len() < 96, "token len {} must be < 96 bytes", token_str.len());
+    let anchor = crate::server::continuation::decode_and_verify(
+        &token_str,
+        &key,
+        &fixture.config.identity,
+        params_hash,
+    )
+    .unwrap();
+    let spec = anchor.into_spec();
+
+    // Turn 2A-0: Empty prompt is rejected (continuation must always carry last_token_id).
+    let (mut inc2_empty, mut gen2_empty) = fixture.incoming(vec![], 1);
+    inc2_empty.prompt.continuation = Some(spec);
+    sender.send(WorkerMessage::Text(vec![inc2_empty])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(matches!(
+        gen2_empty.events.try_recv().unwrap(),
+        GenerationEvent::AdmissionRejected(_)
+    ));
+
+    // Turn 2A-1: GPU-resident 1-token boundary continuation (Restore -> Prefill -> Snapshot -> Decode).
+    let (mut inc2_one, mut gen2_one) = fixture.incoming(vec![turn1_emitted], 2);
+    inc2_one.prompt.continuation = Some(spec);
+    sender.send(WorkerMessage::Text(vec![inc2_one])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Restore, 4, None);
+    advance(&mut worker, GraphKind::Prefill, 5, Some(55));
+    advance(&mut worker, GraphKind::Snapshot, 6, None);
+    advance(&mut worker, GraphKind::Decode, 7, Some(56));
+    advance(&mut worker, GraphKind::Snapshot, 8, None);
+    assert!(worker.publish().unwrap());
+    let mut reused_one = None;
+    while let Ok(ev) = gen2_one.events.try_recv() {
+        if let GenerationEvent::Finished {
+            reused_prompt_tokens,
+            ..
+        } = ev
+        {
+            reused_one = Some(reused_prompt_tokens);
+        }
+    }
+    assert_eq!(reused_one, Some(64));
+
+    // Turn 2A-2: GPU-resident delta restore chains a fresh ContinuationHandle at consumed_tokens=66.
+    let (mut inc2, mut gen2) = fixture.incoming(vec![turn1_emitted, 10], 1);
+    inc2.prompt.continuation = Some(spec);
+    inc2.prompt.data.positions = (64..66i64).map(|i| [i, i, i]).collect();
+    sender.send(WorkerMessage::Text(vec![inc2])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Restore, 9, None);
+    advance(&mut worker, GraphKind::Prefill, 10, Some(57));
+    advance(&mut worker, GraphKind::Snapshot, 11, None);
+    assert!(worker.publish().unwrap());
+    let mut reused_gpu = None;
+    let mut turn2_handle = None;
+    while let Ok(ev) = gen2.events.try_recv() {
+        if let GenerationEvent::Finished {
+            reused_prompt_tokens,
+            continuation,
+            ..
+        } = ev
+        {
+            reused_gpu = Some(reused_prompt_tokens);
+            turn2_handle = continuation;
+        }
+    }
+    assert_eq!(reused_gpu, Some(64));
+    let turn2_handle = turn2_handle.expect("Turn 2 must chain a fresh ContinuationHandle");
+    assert_eq!(turn2_handle.prefix_key.consumed_tokens, 66);
+    assert_eq!(turn2_handle.last_token_id, 57);
+
+    // Turn 2B: Evict GPU PrefixCheckpointCache (keeping Selene MemoryStore), then restore from Selene!
+    worker.scheduler.reset_prefix_cache().unwrap();
+    assert!(worker.scheduler.prefix_cache_empty());
+    let (mut inc3, mut gen3) = fixture.incoming(vec![turn1_emitted, 11, 12], 1);
+    inc3.prompt.continuation = Some(spec);
+    sender.send(WorkerMessage::Text(vec![inc3])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    // Selene MemoryStore fetches exact checkpoint into GPU cache via InboundTicket.
+    assert!(worker.service_store().unwrap());
+    advance(&mut worker, GraphKind::Restore, 12, None);
+    advance(&mut worker, GraphKind::Prefill, 13, Some(77));
+    advance(&mut worker, GraphKind::Snapshot, 14, None);
+    assert!(worker.publish().unwrap());
+    let mut reused_selene = None;
+    while let Ok(ev) = gen3.events.try_recv() {
+        if let GenerationEvent::Finished {
+            reused_prompt_tokens,
+            ..
+        } = ev
+        {
+            reused_selene = Some(reused_prompt_tokens);
+        }
+    }
+    assert_eq!(reused_selene, Some(64));
+
+    // Turn 2C: Evict from BOTH GPU cache AND Selene store -> deterministic ContinuationEvicted (HTTP 409).
+    worker.scheduler.reset_prefix_cache().unwrap();
+    worker.attach_store(None);
+    let (mut inc4, mut gen4) = fixture.incoming(vec![turn1_emitted, 21, 22], 1);
+    inc4.prompt.continuation = Some(spec);
+    sender.send(WorkerMessage::Text(vec![inc4])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    match gen4.events.try_recv().unwrap() {
+        GenerationEvent::AdmissionRejected(err) => {
+            assert!(matches!(
+                err,
+                crate::Error::Admission(crate::AdmissionError::ContinuationEvicted(_))
+            ));
+            assert_eq!(
+                super::super::status(&err),
+                axum::http::StatusCode::CONFLICT
+            );
+            assert_eq!(super::super::error_code(&err), "continuation_evicted");
+        }
+        other => panic!("expected AdmissionRejected(ContinuationEvicted), got {other:?}"),
+    }
+}
+
+#[test]
+fn continuation_token_supports_sixteen_concurrent_forks_from_one_checkpoint() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 64;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, receiver);
+    let store = two_prompt_store(fixture.config.identity);
+    worker.attach_store(Some(Box::new(store)));
+
+    // Turn 1: create and publish shared parent checkpoint in GPU cache + Selene.
+    let (incoming1, mut gen1) = fixture.incoming(vec![9u32; 64], 1);
+    sender.send(WorkerMessage::Text(vec![incoming1])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(88));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    assert!(worker.publish().unwrap());
+    assert!(worker.service_store().unwrap());
+    assert!(worker.service_store().unwrap());
+
+    let mut handle = None;
+    while let Ok(ev) = gen1.events.try_recv() {
+        if let GenerationEvent::Finished { continuation, .. } = ev {
+            handle = continuation;
+        }
+    }
+    let handle = handle.unwrap();
+    let spec = crate::scheduler::ContinuationSpec {
+        key: handle.prefix_key,
+        bucket_digest: handle.bucket_digest,
+        last_token_id: handle.last_token_id,
+    };
+
+    // Evict GPU cache so concurrent forks restore from Selene and reuse the restored checkpoint!
+    worker.scheduler.reset_prefix_cache().unwrap();
+    let mut batch = Vec::with_capacity(16);
+    let mut gens = Vec::with_capacity(16);
+    for fork_id in 0..16u32 {
+        let (mut inc, g) = fixture.incoming(vec![handle.last_token_id, 100 + fork_id], 1);
+        inc.prompt.continuation = Some(spec);
+        inc.prompt.sampling.seed = 1000 + u64::from(fork_id);
+        batch.push(inc);
+        gens.push(g);
+    }
+    sender.send(WorkerMessage::Text(batch)).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    // Complete Selene inbound restore.
+    assert!(worker.service_store().unwrap());
+
+    let mut fence = 4u64;
+    let mut done = vec![false; 16];
+    let mut steps = 0usize;
+    while done.iter().any(|d| !d) && steps < 512 {
+        steps += 1;
+        let _ = worker.admit().unwrap();
+        let _ = worker.service_store().unwrap();
+        if let Some(plan) = worker.scheduler.plan() {
+            let kind = plan.kind;
+            let token = if matches!(
+                kind,
+                GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Resume | GraphKind::Decode
+            ) {
+                Some(200 + (fence as u32 % 16))
+            } else {
+                None
+            };
+            advance(&mut worker, kind, fence, token);
+            let _ = worker.publish().unwrap();
+            fence += 1;
+        }
+        for (i, g) in gens.iter_mut().enumerate() {
+            while let Ok(ev) = g.events.try_recv() {
+                if let GenerationEvent::Finished {
+                    reused_prompt_tokens,
+                    ..
+                } = ev
+                {
+                    assert_eq!(reused_prompt_tokens, 64);
+                    done[i] = true;
+                }
+            }
+        }
+    }
+    let completed = done.iter().filter(|&&d| d).count();
+    assert_eq!(completed, 16, "all 16 concurrent forks must complete with 64 reused prefix tokens");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_continuation_token_roundtrip_tamper_and_409_eviction() {
+    use serde_json::{Value, json};
+    let (sender, receiver) = mpsc::sync_channel(16);
+    let state = http_state(sender, None);
+    let model_name = state.response_model.clone();
+    let app = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let send_post = move |path: &'static str, body: String| async move {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "POST {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
+            let code: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (code, serde_json::from_str::<Value>(payload).unwrap())
+        })
+        .await
+        .unwrap()
+    };
+
+    let fake_handle = crate::scheduler::ContinuationHandle {
+        prefix_key: crate::cache::PrefixKey {
+            consumed_tokens: 64,
+            digest: [0x33; 16],
+        },
+        bucket_digest: [0x44; 16],
+        consumed_tokens: 64,
+        last_token_id: 1,
+        flags: 0,
+    };
+
+    let worker_task = tokio::task::spawn_blocking(move || {
+        // Req 1: /v1/responses Turn 1 stops at OutputLimit (non-EOS -> empty-input continuation allowed)
+        let WorkerMessage::Text(mut batch1) = receiver.recv().unwrap() else {
+            panic!("expected Text for turn 1");
+        };
+        assert_eq!(batch1.len(), 1);
+        let inc1 = batch1.pop().unwrap();
+        assert!(inc1.prompt.continuation.is_none());
+        inc1.notify_admission(Ok(()));
+        inc1.emit(GenerationEvent::Token(1));
+        inc1.emit_finished(GenerationEvent::Finished {
+            prompt_tokens: inc1.prompt.tokens.len(),
+            generated_tokens: 1,
+            reused_prompt_tokens: 0,
+            reason: "length",
+            termination: crate::output::Termination::OutputLimit,
+            stop_sequence: None,
+            continuation: Some(fake_handle),
+        });
+
+        // Req 2: /v1/responses Turn 2 resumes OutputLimit anchor with omitted input
+        let WorkerMessage::Text(mut batch2) = receiver.recv().unwrap() else {
+            panic!("expected Text for turn 2");
+        };
+        let inc2 = batch2.pop().unwrap();
+        let cont = inc2.prompt.continuation.expect("continuation spec must be attached");
+        assert_eq!(cont.key, fake_handle.prefix_key);
+        assert_eq!(cont.bucket_digest, fake_handle.bucket_digest);
+        assert_eq!(cont.last_token_id, fake_handle.last_token_id);
+        assert_eq!(
+            inc2.prompt.tokens,
+            vec![fake_handle.last_token_id],
+            "empty delta must skip prefix tokenization and carry only the unconsumed boundary token"
+        );
+        inc2.notify_admission(Ok(()));
+        inc2.emit(GenerationEvent::Token(2));
+        let next_handle = crate::scheduler::ContinuationHandle {
+            prefix_key: crate::cache::PrefixKey {
+                consumed_tokens: 65,
+                digest: [0x55; 16],
+            },
+            bucket_digest: [0x44; 16],
+            consumed_tokens: 65,
+            last_token_id: 2,
+            flags: 0,
+        };
+        inc2.emit_finished(GenerationEvent::Finished {
+            prompt_tokens: 64,
+            generated_tokens: 1,
+            reused_prompt_tokens: 64,
+            reason: "length",
+            termination: crate::output::Termination::OutputLimit,
+            stop_sequence: None,
+            continuation: Some(next_handle),
+        });
+
+        // Req 3: /v1/chat/completions with evicted checkpoint -> ContinuationEvicted -> HTTP 409
+        let WorkerMessage::Text(mut batch3) = receiver.recv().unwrap() else {
+            panic!("expected Text for evicted chat turn");
+        };
+        let inc3 = batch3.pop().unwrap();
+        assert!(inc3.prompt.continuation.is_some());
+        inc3.reject_admission(crate::Error::admission(
+            crate::AdmissionError::ContinuationEvicted,
+            "continuation checkpoint was evicted from all cache tiers",
+        ));
+    });
+
+    // 1. /v1/responses Turn 1 (OutputLimit -> non-EOS continuation token)
+    let (code1, body1) = send_post(
+        "/v1/responses",
+        json!({"model": model_name, "input": "a", "max_output_tokens": 4}).to_string(),
+    )
+    .await;
+    assert_eq!(code1, 200, "body1={body1}");
+    assert_eq!(body1["store"], json!(false));
+    let tok1 = body1["continuation_token"]
+        .as_str()
+        .expect("Turn 1 /v1/responses must emit continuation_token")
+        .to_owned();
+    assert!(tok1.len() < 96, "continuation_token len {} must be < 96", tok1.len());
+
+    // Tampered token must fail BEFORE worker admission with HTTP 400.
+    let mut bad_bytes = tok1.clone().into_bytes();
+    bad_bytes[0] = if bad_bytes[0] == b'A' { b'B' } else { b'A' };
+    let bad_tok = String::from_utf8(bad_bytes).unwrap();
+    let (code_bad, body_bad) = send_post(
+        "/v1/responses",
+        json!({"model": model_name, "continuation_token": bad_tok, "max_output_tokens": 4}).to_string(),
+    )
+    .await;
+    assert_eq!(code_bad, 400, "tampered token must return 400: {body_bad}");
+
+    // Non-empty delta on a non-EOS anchor must be rejected with HTTP 400.
+    let (code_non_eos, body_non_eos) = send_post(
+        "/v1/responses",
+        json!({"model": model_name, "continuation_token": tok1, "input": "b", "max_output_tokens": 4}).to_string(),
+    )
+    .await;
+    assert_eq!(code_non_eos, 400, "non-empty delta on non-EOS token must return 400: {body_non_eos}");
+
+    // generate=false with continuation_token must be rejected with HTTP 400.
+    let (code_warmup, body_warmup) = send_post(
+        "/v1/responses",
+        json!({"model": model_name, "continuation_token": tok1, "generate": false, "max_output_tokens": 4}).to_string(),
+    )
+    .await;
+    assert_eq!(code_warmup, 400, "generate=false with continuation_token must return 400: {body_warmup}");
+
+    // Empty delta on a valid EOS-flagged token must be rejected with HTTP 400.
+    let eos_tok = crate::server::continuation::encode_token(
+        &state.continuation_key,
+        &state.text_runtime().unwrap().0.config().identity,
+        crate::server::continuation::core_params_hash(&crate::model::CoreParameters::default()),
+        crate::scheduler::ContinuationHandle {
+            flags: crate::server::continuation::CONTINUATION_FLAG_ENDED_AT_EOS,
+            ..fake_handle
+        },
+    )
+    .unwrap();
+    let (code_eos_empty, body_eos_empty) = send_post(
+        "/v1/responses",
+        json!({"model": model_name, "continuation_token": eos_tok, "max_output_tokens": 4}).to_string(),
+    )
+    .await;
+    assert_eq!(code_eos_empty, 400, "empty input on EOS token must return 400: {body_eos_empty}");
+
+    // 2. /v1/responses Turn 2 with valid token and omitted input
+    let (code2, body2) = send_post(
+        "/v1/responses",
+        json!({"model": model_name, "continuation_token": tok1, "max_output_tokens": 4}).to_string(),
+    )
+    .await;
+    assert_eq!(code2, 200, "body2={body2}");
+    assert_eq!(body2["store"], json!(false));
+    assert_eq!(body2["usage"]["input_tokens_details"]["cached_tokens"], json!(64));
+    let tok2 = body2["continuation_token"]
+        .as_str()
+        .expect("Turn 2 must emit chained continuation_token");
+    assert!(tok2.len() < 96);
+    assert_ne!(tok2, tok1);
+
+    // 3. /v1/chat/completions with evicted checkpoint -> HTTP 409 continuation_evicted
+    let (code3, body3) = send_post(
+        "/v1/chat/completions",
+        json!({"model": model_name, "continuation_token": tok2, "max_tokens": 4}).to_string(),
+    )
+    .await;
+    assert_eq!(code3, 409, "evicted continuation must return HTTP 409: {body3}");
+    assert_eq!(body3["error"]["type"], json!("conflict_error"));
+    assert_eq!(body3["error"]["code"], json!("continuation_evicted"));
+
+    worker_task.await.unwrap();
+    serving.abort();
+}
+
+#[test]
+fn continuation_park_3d_positions_boundaries_and_multimodal_suppression() {
+    let mut fixture = Fixture::new();
+    fixture.config.contract.frontend.position_dimensions = 3;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, receiver);
+
+    // 1. Multimodal Turn 1 (non-1D 3D positions) must suppress continuation_token emission.
+    let (mut mm_inc, mut mm_gen) = fixture.incoming(vec![7u32; 64], 1);
+    mm_inc.prompt.data.positions = (0..64i64)
+        .map(|i| if i == 10 { [10, 11, 12] } else { [i, i, i] })
+        .collect();
+    sender.send(WorkerMessage::Text(vec![mm_inc])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(42));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    assert!(worker.publish().unwrap());
+    let mut mm_cont = None;
+    while let Ok(ev) = mm_gen.events.try_recv() {
+        if let GenerationEvent::Finished { continuation, .. } = ev {
+            mm_cont = continuation;
+        }
+    }
+    assert!(
+        mm_cont.is_none(),
+        "non-1D M-RoPE turn 1 must suppress continuation handle"
+    );
+
+    // 2. Plain 1D Turn 1 emits a continuation handle.
+    let (mut inc1, mut gen1) = fixture.incoming(vec![8u32; 64], 1);
+    inc1.prompt.data.positions = (0..64i64).map(|i| [i, i, i]).collect();
+    sender.send(WorkerMessage::Text(vec![inc1])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 4, None);
+    advance(&mut worker, GraphKind::Prefill, 5, Some(43));
+    advance(&mut worker, GraphKind::Snapshot, 6, None);
+    assert!(worker.publish().unwrap());
+    let mut handle = None;
+    while let Ok(ev) = gen1.events.try_recv() {
+        if let GenerationEvent::Finished { continuation, .. } = ev {
+            handle = continuation;
+        }
+    }
+    let handle = handle.expect("plain 1D Turn 1 must emit ContinuationHandle");
+    let spec = crate::scheduler::ContinuationSpec {
+        key: handle.prefix_key,
+        bucket_digest: handle.bucket_digest,
+        last_token_id: handle.last_token_id,
+    };
+
+    // 3. Delta continuation with delta-local message_boundaries and 3D positions:
+    //    - Incoming::spec() shifts delta-local boundary 2 -> logical 66 (accepted by scheduler)
+    //    - park_grammar_transition / park_with_tokens_and_mask never panics OOB on live.tokens()
+    //    - re-parked continuation retains non-empty [last_token_id] with monotonic 3D positions.
+    let (mut inc2, _gen2) = fixture.incoming(vec![43, 1, 2, 3], 4);
+    inc2.prompt.continuation = Some(spec);
+    inc2.prompt.message_boundaries = vec![2];
+    inc2.prompt.data.positions = (64..68i64).map(|i| [i, i, i]).collect();
+    let spec2 = inc2.spec(false);
+    assert_eq!(spec2.message_boundaries, vec![66]);
+    sender.send(WorkerMessage::Text(vec![inc2])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Restore, 7, None);
+    advance(&mut worker, GraphKind::Prefill, 8, Some(44));
+    // Park via grammar transition using logical exact_len = 64 + 4 + 1 = 69 (local_len = 5).
+    let park = GrammarPark {
+        exact_len: 69,
+        emitted: 1,
+        remaining: 3,
+        speculative_reasoning: false,
+        drop_reasoning: false,
+    };
+    worker.park_grammar_transition(0, &park).unwrap();
+    let (parked_inc, _) = worker.parked.pop_front().expect("parked request");
+    assert_eq!(parked_inc.prompt.tokens, vec![43, 1, 2, 3, 44]);
+    assert_eq!(
+        parked_inc.prompt.data.positions,
+        vec![[64, 64, 64], [65, 65, 65], [66, 66, 66], [67, 67, 67], [68, 68, 68]]
+    );
+}
+
+#[test]
+fn continuation_delta_chat_template_strips_turn0_preamble_preserves_separator_and_reasoning_open() {
+    let mut fixture = Fixture::with_template(
+        b"<|sys|>a<|im_end|>|{% for m in messages %}{% if m.role == 'user' %}<|usr|>{% else %}<|ast|>{% endif %}{% mark %}{{ m.content }}<|im_end|>|{% endfor %}{% if add_generation_prompt %}<|ast|>{% endif %}",
+        &["<eos>", "<|sys|>", "<|usr|>", "<|ast|>", "<|im_end|>", "<think>", "</think>"],
+        &["|"],
+    );
+    fixture.config.contract.frontend.assistant_marker = "<|ast|>".into();
+    fixture.config.contract.frontend.reasoning =
+        Some(crate::model::contract::ReasoningParser {
+            kind: crate::model::contract::ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+    for graph in &mut fixture.config.contract.graphs {
+        graph.inputs.retain(|binding| {
+            !matches!(
+                binding.source,
+                crate::model::contract::ValueSource::ImageFeatureIndex
+                    | crate::model::contract::ValueSource::ImageFeatureSlot
+            )
+        });
+    }
+    fixture.config.sampling_ranges.repetition_penalty =
+        Some(crate::model::SamplingRange { min: 0.5, max: 2.0 });
+    let eos_id = fixture.frontend.encode("<|im_end|>", false).unwrap()[0];
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+
+    // 1. EOS anchor + delta user message "b": must strip system preamble and keep <|im_end|>\n separator.
+    let eos_anchor = crate::server::continuation::ContinuationAnchor {
+        prefix_key: crate::cache::PrefixKey {
+            consumed_tokens: 64,
+            digest: [0x11; 16],
+        },
+        bucket_digest: [0x22; 16],
+        last_token_id: eos_id,
+        core_params_hash: [0; 6],
+        flags: crate::server::continuation::CONTINUATION_FLAG_ENDED_AT_EOS,
+    };
+    let req_delta = crate::server::protocol::decode(
+        crate::server::protocol::Protocol::Chat,
+        serde_json::json!({
+            "model": "test",
+            "continuation_token": "ignored-here",
+            "messages": [{"role": "user", "content": "b"}],
+            "chat_template_kwargs": {"add_generation_prompt": true},
+            "max_tokens": 4
+        }),
+        false,
+    )
+    .unwrap()
+    .request;
+    let prepared = super::super::request::prepare_validated_inference_with_continuation(
+        &fixture.frontend,
+        None,
+        &compiler,
+        &fixture.config,
+        &req_delta,
+        0,
+        false,
+        None,
+        None,
+        false,
+        Some(eos_anchor),
+    )
+    .unwrap();
+    let decoded_delta = fixture
+        .frontend
+        .decode(&prepared.prompt.tokens, false)
+        .unwrap();
+    assert!(
+        !decoded_delta.contains("<|sys|>"),
+        "delta turn must strip turn-0 system preamble, got: {decoded_delta:?}"
+    );
+    assert!(
+        decoded_delta.starts_with("<|im_end|>|<|usr|>b<|im_end|>|<|ast|>"),
+        "delta turn must preserve inter-turn separator and assistant prompt, got: {decoded_delta:?}"
+    );
+
+    // 2. Delta turn with role="system" must be rejected.
+    let req_sys = crate::server::protocol::decode(
+        crate::server::protocol::Protocol::Chat,
+        serde_json::json!({
+            "model": "test",
+            "continuation_token": "ignored-here",
+            "messages": [{"role": "system", "content": "c"}, {"role": "user", "content": "b"}],
+            "max_tokens": 4
+        }),
+        false,
+    )
+    .unwrap()
+    .request;
+    assert!(
+        super::super::request::prepare_validated_inference_with_continuation(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &req_sys,
+            0,
+            false,
+            None,
+            None,
+            false,
+            Some(eos_anchor),
+        )
+        .is_err()
+    );
+
+    // 3. Non-EOS anchor with REASONING_OPEN flag + empty delta restores OutputStart::Reasoning.
+    let reasoning_anchor = crate::server::continuation::ContinuationAnchor {
+        flags: crate::server::continuation::CONTINUATION_FLAG_REASONING_OPEN,
+        ..eos_anchor
+    };
+    let req_empty = crate::server::protocol::decode(
+        crate::server::protocol::Protocol::Chat,
+        serde_json::json!({
+            "model": "test",
+            "continuation_token": "ignored-here",
+            "max_tokens": 4
+        }),
+        false,
+    )
+    .unwrap()
+    .request;
+    let prepared_reasoning = super::super::request::prepare_validated_inference_with_continuation(
+        &fixture.frontend,
+        None,
+        &compiler,
+        &fixture.config,
+        &req_empty,
+        0,
+        false,
+        None,
+        None,
+        false,
+        Some(reasoning_anchor),
+    )
+    .unwrap();
+    assert_eq!(prepared_reasoning.prompt.tokens, vec![eos_id]);
+    assert_eq!(
+        prepared_reasoning.output.unwrap().content.start,
+        crate::output::tagged::OutputStart::Reasoning
+    );
+
+    // 4. Non-neutral repetition_penalty with continuation_token must be rejected.
+    let req_pen = crate::server::protocol::decode(
+        crate::server::protocol::Protocol::Chat,
+        serde_json::json!({
+            "model": "test",
+            "continuation_token": "ignored-here",
+            "repetition_penalty": 1.2,
+            "max_tokens": 4
+        }),
+        false,
+    )
+    .unwrap()
+    .request;
+    let err_pen = super::super::request::prepare_validated_inference_with_continuation(
+        &fixture.frontend,
+        None,
+        &compiler,
+        &fixture.config,
+        &req_pen,
+        0,
+        false,
+        None,
+        None,
+        false,
+        Some(reasoning_anchor),
+    )
+    .err()
+    .expect("non-neutral repetition_penalty must be rejected");
+    assert!(
+        err_pen.to_string().contains("repetition"),
+        "expected penalty rejection, got: {err_pen}"
+    );
+
+    // 5. Template whose synthetic assistant turn diverges before assistant EOS must be rejected
+    //    rather than walking backward into the synthetic user turn and replaying synthetic tokens.
+    let mut div_fixture = Fixture::with_template(
+        b"{% for m in messages %}{% if m.role == 'user' %}<|usr|>{% mark %}{{ m.content }}<|im_end|>{% else %}<|ast|>{% mark %}{{ m.content }}{% if loop.last %}<|im_end|>{% else %}<|alt|>{% endif %}{% endif %}{% endfor %}{% if add_generation_prompt %}<|ast|>{% endif %}",
+        &["<eos>", "<|usr|>", "<|ast|>", "<|im_end|>", "<|alt|>"],
+        &[],
+    );
+    div_fixture.config.contract.frontend.assistant_marker = "<|ast|>".into();
+    for graph in &mut div_fixture.config.contract.graphs {
+        graph.inputs.retain(|binding| {
+            !matches!(
+                binding.source,
+                crate::model::contract::ValueSource::ImageFeatureIndex
+                    | crate::model::contract::ValueSource::ImageFeatureSlot
+            )
+        });
+    }
+    let div_eos_id = div_fixture.frontend.encode("<|im_end|>", false).unwrap()[0];
+    let div_compiler = crate::grammar::GrammarCompiler::new(
+        div_fixture.frontend.tokenizer(),
+        div_fixture.config.contract.vocabulary,
+        &div_fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let div_anchor = crate::server::continuation::ContinuationAnchor {
+        last_token_id: div_eos_id,
+        ..eos_anchor
+    };
+    let div_err = super::super::request::prepare_validated_inference_with_continuation(
+        &div_fixture.frontend,
+        None,
+        &div_compiler,
+        &div_fixture.config,
+        &req_delta,
+        0,
+        false,
+        None,
+        None,
+        false,
+        Some(div_anchor),
+    )
+    .err()
+    .expect("divergent assistant EOS template must be rejected rather than replaying synthetic tokens");
+    assert!(
+        div_err.to_string().contains("not prefix-additive"),
+        "expected prefix-additive rejection, got: {div_err}"
+    );
+
+    // 6. Multi-EOS template where user and assistant have distinct delimiters: if anchor.last_token_id
+    //    matches the user delimiter, search must stay inside the assistant tail and NEVER replay
+    //    synthetic `assistant: "a"`.
+    let mut multi_eos_fixture = Fixture::with_template(
+        b"{% for m in messages %}{% if m.role == 'user' %}<|usr|>{% mark %}{{ m.content }}<|uend|>{% else %}<|ast|>{% mark %}{{ m.content }}<|aend|>{% endif %}{% endfor %}{% if add_generation_prompt %}<|ast|>{% endif %}",
+        &["<eos>", "<|usr|>", "<|ast|>", "<|uend|>", "<|aend|>"],
+        &[],
+    );
+    multi_eos_fixture.config.contract.frontend.assistant_marker = "<|ast|>".into();
+    for graph in &mut multi_eos_fixture.config.contract.graphs {
+        graph.inputs.retain(|binding| {
+            !matches!(
+                binding.source,
+                crate::model::contract::ValueSource::ImageFeatureIndex
+                    | crate::model::contract::ValueSource::ImageFeatureSlot
+            )
+        });
+    }
+    let uend_id = multi_eos_fixture.frontend.encode("<|uend|>", false).unwrap()[0];
+    let multi_compiler = crate::grammar::GrammarCompiler::new(
+        multi_eos_fixture.frontend.tokenizer(),
+        multi_eos_fixture.config.contract.vocabulary,
+        &multi_eos_fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let multi_anchor = crate::server::continuation::ContinuationAnchor {
+        last_token_id: uend_id,
+        ..eos_anchor
+    };
+    let prepared_multi = super::super::request::prepare_validated_inference_with_continuation(
+        &multi_eos_fixture.frontend,
+        None,
+        &multi_compiler,
+        &multi_eos_fixture.config,
+        &req_delta,
+        0,
+        false,
+        None,
+        None,
+        false,
+        Some(multi_anchor),
+    )
+    .unwrap();
+    let decoded_multi = multi_eos_fixture
+        .frontend
+        .decode(&prepared_multi.prompt.tokens, false)
+        .unwrap();
+    assert_eq!(
+        decoded_multi, "<|uend|><|usr|>b<|uend|><|ast|>",
+        "multi-EOS delta must never walk back into synthetic user turn or replay synthetic assistant content"
+    );
 }

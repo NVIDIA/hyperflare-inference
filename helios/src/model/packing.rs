@@ -678,6 +678,9 @@ impl Inputs {
                     continue;
                 }
                 let slot = lane.request.slot as usize;
+                let live = frame.scheduler.request(lane.request)?;
+                let prompt_offset = usize::try_from(live.token_offset())
+                    .map_err(|_| "prompt offset overflow")?;
                 let admission = frame.admissions[slot]
                     .as_ref()
                     .ok_or("missing packing admission")?;
@@ -685,13 +688,16 @@ impl Inputs {
                     .map_err(|_| "prompt offset overflow")?
                     .checked_add(lane.tokens)
                     .ok_or("prompt extent overflow")?;
-                let remaining = admission.prompt.len().saturating_sub(end);
+                let local_end = end
+                    .checked_sub(prompt_offset)
+                    .ok_or("prompt slice precedes continuation offset")?;
+                let remaining = admission.prompt.len().saturating_sub(local_end);
                 let take = if prefill_lanes == 1 {
                     remaining.min(budget)
                 } else {
                     remaining.min(lane.tokens).min(budget)
                 };
-                lookahead[row] = (end, take);
+                lookahead[row] = (local_end, take);
                 budget -= take;
             }
         }
@@ -943,8 +949,12 @@ impl Inputs {
                     }
                     PromptToken | PendingToken | PromptAndPendingToken => {
                         if lane_kind.is_prefill() && binding.source != PendingToken {
-                            let start = usize::try_from(lane.start_position)
+                            let prompt_offset = usize::try_from(live.token_offset())
                                 .map_err(|_| "prompt offset overflow")?;
+                            let start = usize::try_from(lane.start_position)
+                                .map_err(|_| "prompt offset overflow")?
+                                .checked_sub(prompt_offset)
+                                .ok_or("prompt slice precedes continuation offset")?;
                             let end = start
                                 .checked_add(lane.tokens)
                                 .ok_or("prompt extent overflow")?;
@@ -958,9 +968,7 @@ impl Inputs {
                             );
                         } else if !lane_kind.is_prefill() && binding.source != PromptToken {
                             values.push(
-                                *live
-                                    .tokens()
-                                    .get(live.consumed_tokens as usize)
+                                live.token_at(live.consumed_tokens)
                                     .ok_or("decode has no completed pending token")?
                                     as i64,
                             );
@@ -970,8 +978,12 @@ impl Inputs {
                         if !lane_kind.is_prefill() {
                             continue;
                         }
-                        let start = usize::try_from(lane.start_position)
+                        let prompt_offset = usize::try_from(live.token_offset())
                             .map_err(|_| "prompt offset overflow")?;
+                        let start = usize::try_from(lane.start_position)
+                            .map_err(|_| "prompt offset overflow")?
+                            .checked_sub(prompt_offset)
+                            .ok_or("prompt slice precedes continuation offset")?;
                         let end = start
                             .checked_add(lane.tokens)
                             .ok_or("prompt extent overflow")?;

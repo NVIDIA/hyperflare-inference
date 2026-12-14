@@ -7,6 +7,8 @@
 //! Native HTTP admission, bounded generation streams and direct graph scheduling.
 
 mod config;
+pub mod continuation;
+pub use continuation::ContinuationKey;
 mod dashboard;
 pub(crate) mod diffusion_runtime;
 mod http;
@@ -410,6 +412,8 @@ struct HttpState {
     /// Shared in-flight auto-wake handle so concurrent callers coalesce onto one
     /// detached wake task and cancelling any caller never drops admission restoration.
     in_flight_wake: Mutex<Option<AutoWakeReceiver>>,
+    /// Per-process ephemeral HMAC-SHA256 key authenticating stateless continuation tokens.
+    continuation_key: ContinuationKey,
 }
 
 type AutoWakeResult = std::result::Result<(), (StatusCode, String)>;
@@ -796,6 +800,7 @@ impl Server {
             shutdown_tx: shutdown_watch_tx,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            continuation_key: ContinuationKey::generate_random()?,
         });
         let server_state = state.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -1872,7 +1877,9 @@ fn status(failure: &Error) -> StatusCode {
         Error::Admission(AdmissionError::Capacity(_) | AdmissionError::Unavailable(_)) => {
             StatusCode::SERVICE_UNAVAILABLE
         }
-        Error::Admission(AdmissionError::Conflict(_)) => StatusCode::CONFLICT,
+        Error::Admission(
+            AdmissionError::Conflict(_) | AdmissionError::ContinuationEvicted(_),
+        ) => StatusCode::CONFLICT,
         Error::Admission(_) => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -1883,6 +1890,7 @@ fn error_code(failure: &Error) -> &'static str {
         Error::Admission(AdmissionError::Capacity(_)) => "capacity_exhausted",
         Error::Admission(AdmissionError::Unavailable(_)) => "server_unavailable",
         Error::Admission(AdmissionError::Conflict(_)) => "conflict",
+        Error::Admission(AdmissionError::ContinuationEvicted(_)) => "continuation_evicted",
         Error::Admission(AdmissionError::Context(_)) => "context_length_exceeded",
         Error::Admission(AdmissionError::Feature(_)) => "unsupported_feature",
         Error::Admission(AdmissionError::Grammar(_)) => "invalid_grammar",

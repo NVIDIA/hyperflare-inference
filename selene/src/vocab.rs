@@ -39,4 +39,9 @@ pub trait History {
     fn key_at(&self, consumed_tokens: u64) -> Option<PrefixKey>;
     /// Keys at every multiple of [`HASH_BLOCK_TOKENS`] up to the history's length.
     fn aligned_boundaries(&self) -> &[PrefixKey];
+    /// For continuation-anchored histories that omit tokens below an authenticated
+    /// checkpoint boundary, returns that anchor's consumed token count.
+    fn anchor_tokens(&self) -> Option<u64> {
+        None
+    }
 }
