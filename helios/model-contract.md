@@ -43,9 +43,11 @@ Single-strip heterogeneous collective wave eligibility is derived strictly from
 the declared `ep_max_local_tokens` metadata and fails closed to homogeneous
 waves when `ep_max_local_tokens` is absent or zero. Multi-rank DP-EP serving
 also rejects host-hashed Engram tables (tables lacking a device request
-mailbox), non-empty `persistent_workers`, and mismatched per-rank graph or
+mailbox), online KV cache tiering (`--kv-cache-extend` / `device_pages < pages`),
+non-empty `persistent_workers`, and mismatched per-rank graph or
 tuning-graph catalogs at startup, and rejects `prompt_logprobs`
-(`ScoredPrefill`) requests at admission.
+(`ScoredPrefill`), VMM sleep/wake (`POST /v1/sleep`, `POST /v1/wake_up`), and
+prefix-cache reset (`POST /v1/cache/reset`) requests fail-closed.
 
 Execution ABI, prepared model contract, and container payload format are
 independent version domains. ABI labels do not gate loading; Helios validates

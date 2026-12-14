@@ -19,8 +19,10 @@ pub struct DpEpReadySummary {
     pub ready_prefill_lanes: usize,
     pub ready_encoder_prefill_lanes: usize,
     pub ready_encoder_prefill_tokens: usize,
+    pub max_encoder_prefill_tokens: usize,
     pub ready_terminal_prefill_lanes: usize,
     pub ready_terminal_prefill_tokens: usize,
+    pub max_terminal_prefill_tokens: usize,
     pub ready_scored_prefill_lanes: usize,
     pub max_single_prefill_tokens: usize,
 }
@@ -3172,6 +3174,13 @@ impl RequestScheduler {
 
     /// Summarizes ready decode and prefill work on this rank for DP-EP wave proposals.
     pub fn dp_ep_ready_summary(&self) -> DpEpReadySummary {
+        // DP-EP synchronously awaits `poll_until_fence` on every step before proposing the next
+        // wave, so no in-flight submissions may remain when building the wave summary (otherwise
+        // returning an empty summary could cause `Idle` -> `assert_idle()` to abort the fleet).
+        debug_assert!(
+            self.submissions.is_empty(),
+            "DP-EP ready summary requires all in-flight submissions to complete before next wave"
+        );
         let mut summary = DpEpReadySummary::default();
         if !self.submissions.is_empty() {
             return summary;
@@ -3249,10 +3258,14 @@ impl RequestScheduler {
                         summary.ready_encoder_prefill_lanes += 1;
                         summary.ready_encoder_prefill_tokens =
                             summary.ready_encoder_prefill_tokens.saturating_add(work);
+                        summary.max_encoder_prefill_tokens =
+                            summary.max_encoder_prefill_tokens.max(work);
                     } else {
                         summary.ready_terminal_prefill_lanes += 1;
                         summary.ready_terminal_prefill_tokens =
                             summary.ready_terminal_prefill_tokens.saturating_add(work);
+                        summary.max_terminal_prefill_tokens =
+                            summary.max_terminal_prefill_tokens.max(work);
                     }
                 }
                 _ => {}

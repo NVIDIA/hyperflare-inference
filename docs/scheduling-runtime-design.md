@@ -509,7 +509,9 @@ concurrent decoders or mutate VRAM for rejected requests:
 - **Formal lifecycle verification:** `verification/helios-lifecycle/KvMigration.tla`
   and `helios/src/scheduler/kv_migration_lifecycle_tests.rs` check page
   ownership, pin/quiescence gating, snapshot-alias disjointness, and rollback
-  conservation across demotion, promotion, and abort paths.
+  conservation across demotion, promotion, and abort paths. Online KV tiering
+  (`device_pages < pages`) is rejected fail-closed at startup on DP-EP cores
+  until cross-rank barrier-safe per-rank page migration is wired.
 
 ## Policy preferences
 

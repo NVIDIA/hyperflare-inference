@@ -216,8 +216,9 @@ paused or sleeping server (`helios/src/server.rs`,
   backing and reloads from local core files on wake. Transitioning from level
   `1` to level `2` while sleeping drops the host backup without waking; level
   `2` to level `1` returns HTTP 400. Cores using non-VMM device allocations
-  (`cuMemAlloc_v2`) or declaring `Execution.async_transfers` channels reject
-  sleep with HTTP 400 (`unsupported_feature`). While sleeping, generation
+  (`cuMemAlloc_v2`), declaring `Execution.async_transfers` channels, or running
+  with `ParallelismContract::DpEp` reject sleep with HTTP 400
+  (`unsupported_feature`). While sleeping, generation
   routes return HTTP 503 (`server is sleeping`).
 - `POST /v1/wake_up`: recreates VMM physical handles across the retained fixed
   virtual addresses (preserving multi-VA physical aliasing in shared KV/state
@@ -228,10 +229,11 @@ paused or sleeping server (`helios/src/server.rs`,
   `Server::pause_admission()`). If CUDA memory allocation fails
   with OOM during wake, newly mapped ranges roll back cleanly and backups stay
   intact so `POST /v1/wake_up` can be retried once VRAM is free. Idempotent when
-  already awake.
+  already awake; DP-EP runtimes reject wake with HTTP 400 (`unsupported_feature`).
 - `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
   notifies any attached host store, and returns
-  `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
+  `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`
+  (DP-EP runtimes reject cache reset with HTTP 400 `unsupported_feature`).
 
 ## mDNS advertisement
 

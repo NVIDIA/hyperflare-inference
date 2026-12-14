@@ -198,7 +198,9 @@ provenance fields (`version`, `recipe`, `source_identity`,
 
 - `DEPLOYMENT`: deployment-local options (capacities, compiler, transport,
   tuning, speculative shapes, and optional signed DP-EP topology parameters
-  `dp_ep`, `ep_hetero_recv_tokens`, and `ep_max_local_tokens`); ignored by
+  `dp_ep`, `ep_hetero_recv_tokens`, and `ep_max_local_tokens`, emitted by
+  `local-inference-lab/hyperflare-recipes#257` with
+  `local-inference-lab/flashinfer#275`); ignored by
   combination and cached-weight reuse except that `dp_ep` parallelism mode
   (and rank count when combining DP-EP deployments) must match.
 - `COMBINE`: shared semantics (`language_model_only`, `mla_compute_mode`,

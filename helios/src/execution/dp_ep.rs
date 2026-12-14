@@ -54,7 +54,6 @@ pub(crate) struct DpEpGraphInfo {
 pub(crate) struct DpEpCatalog {
     pub world_size: usize,
     pub ep_hetero_recv_tokens: usize,
-    pub ep_max_local_tokens: usize,
     pub graphs: Vec<DpEpGraphInfo>,
     pub zero_live_full_main: Option<usize>,
     pub zero_live_encoder: Option<usize>,
@@ -185,7 +184,6 @@ impl DpEpCatalog {
         Ok(Self {
             world_size,
             ep_hetero_recv_tokens,
-            ep_max_local_tokens,
             graphs,
             zero_live_full_main,
             zero_live_encoder,
@@ -407,6 +405,37 @@ pub(crate) enum DpEpWaveDecision {
     Homogeneous { graph_index: usize },
 }
 
+/// Per-rank `Copy` projection of [`DpEpWaveDecision`] returned by [`DpEpCoordinator::agree_wave`]
+/// without cloning the fleet action `Vec` per waiting rank under the coordinator mutex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DpEpRankWave {
+    Stop,
+    Idle,
+    Hetero {
+        class: CollectiveClass,
+        action: DpEpRankAction,
+    },
+    Homogeneous {
+        graph_index: usize,
+    },
+}
+
+impl DpEpWaveDecision {
+    fn for_rank(&self, rank: usize) -> DpEpRankWave {
+        match self {
+            Self::Stop => DpEpRankWave::Stop,
+            Self::Idle => DpEpRankWave::Idle,
+            Self::Hetero { class, actions } => DpEpRankWave::Hetero {
+                class: *class,
+                action: actions[rank],
+            },
+            Self::Homogeneous { graph_index } => DpEpRankWave::Homogeneous {
+                graph_index: *graph_index,
+            },
+        }
+    }
+}
+
 /// Pure, deterministic fleet wave election across all `W` rank proposals.
 pub(crate) fn decide_dp_ep_wave(
     catalog: &DpEpCatalog,
@@ -469,7 +498,6 @@ pub(crate) fn decide_dp_ep_wave(
         let win_class = win_info.collective_class;
 
         if catalog.ep_hetero_recv_tokens > 0
-            && catalog.ep_max_local_tokens > 0
             && win_info.single_strip
             && matches!(
                 win_class,
@@ -550,6 +578,7 @@ struct CoordState {
     wave_generation: u64,
     wave_arrived: usize,
     wave_proposals: Vec<Option<DpEpRankProposal>>,
+    wave_scratch: Vec<DpEpRankProposal>,
     wave_decision: Option<(u64, DpEpWaveDecision)>,
 }
 
@@ -576,6 +605,7 @@ impl DpEpCoordinator {
                 wave_generation: 0,
                 wave_arrived: 0,
                 wave_proposals: vec![None; w],
+                wave_scratch: Vec::with_capacity(w),
                 wave_decision: None,
             }),
             condvar: Condvar::new(),
@@ -672,14 +702,14 @@ impl DpEpCoordinator {
         Ok(())
     }
 
-    /// Exchanges collective wave proposals across all `W` ranks and returns the identical
-    /// `(wake_epoch, DpEpWaveDecision)` to every rank.
+    /// Exchanges collective wave proposals across all `W` ranks and returns this rank's
+    /// `Copy` `(wake_epoch, DpEpRankWave)` projection without cloning the fleet action `Vec`.
     pub fn agree_wave(
         &self,
         rank: usize,
         proposal: DpEpRankProposal,
         stop: &AtomicBool,
-    ) -> Result<(u64, DpEpWaveDecision)> {
+    ) -> Result<(u64, DpEpRankWave)> {
         if rank >= self.catalog.world_size {
             return Err("DP-EP rank index out of range".into());
         }
@@ -694,19 +724,28 @@ impl DpEpCoordinator {
         state.wave_proposals[rank] = Some(proposal);
         state.wave_arrived += 1;
         if state.wave_arrived == self.catalog.world_size {
-            let proposals: Vec<DpEpRankProposal> = state
-                .wave_proposals
-                .iter_mut()
-                .map(|slot| slot.take().unwrap())
-                .collect();
+            let CoordState {
+                wave_proposals,
+                wave_scratch,
+                wave_decision,
+                wake_epoch,
+                wave_arrived,
+                wave_generation,
+                ..
+            } = &mut *state;
+            wave_scratch.clear();
+            for slot in wave_proposals.iter_mut() {
+                wave_scratch.push(slot.take().unwrap());
+            }
             let decision =
-                decide_dp_ep_wave(&self.catalog, &proposals, stop.load(Ordering::Acquire));
-            let epoch = state.wake_epoch;
-            state.wave_decision = Some((epoch, decision.clone()));
-            state.wave_arrived = 0;
-            state.wave_generation = generation.wrapping_add(1);
+                decide_dp_ep_wave(&self.catalog, wave_scratch, stop.load(Ordering::Acquire));
+            let epoch = *wake_epoch;
+            let rank_wave = decision.for_rank(rank);
+            *wave_decision = Some((epoch, decision));
+            *wave_arrived = 0;
+            *wave_generation = generation.wrapping_add(1);
             self.condvar.notify_all();
-            return Ok((epoch, decision));
+            return Ok((epoch, rank_wave));
         }
         self.wave_waiters.fetch_add(1, Ordering::Relaxed);
         let result = loop {
@@ -714,7 +753,8 @@ impl DpEpCoordinator {
                 break Err(err.clone());
             }
             if state.wave_generation != generation {
-                break Ok(state.wave_decision.clone().unwrap());
+                let (epoch, decision) = state.wave_decision.as_ref().unwrap();
+                break Ok((*epoch, decision.for_rank(rank)));
             }
             state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
         };

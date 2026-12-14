@@ -182,3 +182,17 @@ fn completions_meeting_token_and_cursor_requirements_are_accepted() {
     }
     assert!(validate_completion(&fixture.config, &fixture.graph, fixture.kind, record).is_ok());
 }
+
+#[kani::proof]
+fn parallelism_contract_validate_enforces_dp_ep_bounds() {
+    let world_size: usize = kani::any();
+    let ep_hetero_recv_tokens: usize = kani::any();
+    let ep_max_local_tokens: usize = kani::any();
+    let contract = crate::model::ParallelismContract::DpEp {
+        world_size,
+        ep_hetero_recv_tokens,
+        ep_max_local_tokens,
+    };
+    let res = contract.validate();
+    assert_eq!(res.is_ok(), world_size >= 2);
+}

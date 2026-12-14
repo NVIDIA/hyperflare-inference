@@ -321,8 +321,8 @@ impl Drop for Generation {
 
 struct Incoming {
     _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-    _rank_load: Option<crate::execution::dp_ep::RankLoadGuard>,
     arrival_ns: u64,
+    _rank_load: Option<crate::execution::dp_ep::RankLoadGuard>,
     publications: std::cell::Cell<u64>,
     prompt: Prompt,
     events: async_mpsc::Sender<GenerationEvent>,
@@ -1750,8 +1750,8 @@ impl ModelRuntime {
             let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
-                _rank_load: None,
                 arrival_ns: super::observation::monotonic_ns(),
+                _rank_load: None,
                 publications: Default::default(),
                 prompt_score_end: if prompt.prompt_logprobs { prompt.tokens.len() } else { 0 },
                 prompt_scored: 0,

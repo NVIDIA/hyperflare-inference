@@ -24,7 +24,7 @@ use crate::{
         ExecutionManifest, FrameCompletion, GraphExecutor, GraphKind, RankPeers, Upload,
         dp_ep::{
             DecodeProposal, DpEpCatalog, DpEpCoordinator, DpEpGraphInfo, DpEpRankAction,
-            DpEpRankProposal, DpEpWaveDecision, DpRouter, PrefillProposal,
+            DpEpRankProposal, DpEpRankWave, DpRouter, PrefillProposal,
         },
     },
     model::ModelConfig,
@@ -328,6 +328,15 @@ pub(super) unsafe fn start_dp_ep_runtime(
     policy: PolicyConfig,
 ) -> std::result::Result<ModelRuntime, crate::server::StartFailure> {
     let world_size = config.parallelism.world_size();
+    if config
+        .device_pages
+        .is_some_and(|device_pages| device_pages < config.limits.pages)
+    {
+        return Err(Error::from(
+            "online KV cache tiering (--kv-cache-extend) is not yet supported on DP-EP cores",
+        )
+        .into());
+    }
     let engram_stats = collect_engram_stats(&rank0_manifest, peers.as_ref());
     let async_transfer_health = collect_async_transfer_health(&rank0_manifest, peers.as_ref());
     let peer_manifests = match peers {
@@ -926,19 +935,18 @@ pub(super) fn run_dp_ep_rank<B: RankBackend>(
 
         let (wake_epoch, decision) = coordinator.agree_wave(rank, proposal, worker.stop)?;
         let (did_prefill, did_decode) = match decision {
-            DpEpWaveDecision::Stop => return Ok(()),
-            DpEpWaveDecision::Idle => {
+            DpEpRankWave::Stop => return Ok(()),
+            DpEpRankWave::Idle => {
                 worker.scheduler.assert_idle()?;
                 if worker.scheduler.plan_rank_local().is_none() {
                     coordinator.wait_idle(wake_epoch, worker.stop, Duration::from_millis(2))?;
                 }
                 (false, false)
             }
-            DpEpWaveDecision::Hetero { actions, .. } => {
-                let action = actions[rank];
+            DpEpRankWave::Hetero { action, .. } => {
                 execute_hetero_action(worker, backend, coordinator, action, cached_prefill_plan)?
             }
-            DpEpWaveDecision::Homogeneous { graph_index } => execute_homogeneous_wave(
+            DpEpRankWave::Homogeneous { graph_index } => execute_homogeneous_wave(
                 worker,
                 backend,
                 coordinator,
@@ -1169,15 +1177,23 @@ fn select_best_prefill_proposal(
             &[GraphKind::TerminalPrefill, GraphKind::Prefill]
         };
 
-    let target_tokens = summary.max_single_prefill_tokens;
     for &kind in kinds {
         let indices = catalog.single_prefill_indices_for(kind);
         if indices.is_empty() {
             continue;
         }
-        // Probe the first sorted bucket covering `target_tokens` (or the first largest bucket
-        // when `target_tokens` exceeds the catalog max) so the common case plans once instead
-        // of allocating a `ScheduledPlan` and checkpoints for every smaller/larger bucket.
+        let target_tokens = match kind {
+            GraphKind::TerminalPrefill if summary.max_terminal_prefill_tokens > 0 => {
+                summary.max_terminal_prefill_tokens
+            }
+            GraphKind::Prefill if summary.max_encoder_prefill_tokens > 0 => {
+                summary.max_encoder_prefill_tokens
+            }
+            _ => summary.max_single_prefill_tokens,
+        };
+        // Probe the first sorted bucket covering this kind's `target_tokens` (or the first largest
+        // bucket when `target_tokens` exceeds the catalog max) so mixed EncoderOnly + TerminalPrefill
+        // lanes do not fall through every bucket planning and discarding checkpoints on the barrier path.
         let raw_pos = indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < target_tokens);
         let probe_pos = if raw_pos < indices.len() {
             raw_pos
@@ -1558,6 +1574,7 @@ fn poll_until_fence<B: RankBackend>(
     coordinator: &DpEpCoordinator,
     metrics: &super::super::metrics::Metrics,
 ) -> Result<FrameCompletion> {
+    let mut spins = 0u32;
     loop {
         if let Some(completion) = backend.poll()? {
             if completion.fence != expected {
@@ -1568,7 +1585,10 @@ fn poll_until_fence<B: RankBackend>(
         if let Some(aborted) = coordinator.is_aborted() {
             return Err(aborted);
         }
-        check_async_transfers_health(metrics)?;
+        if spins & 63 == 0 {
+            check_async_transfers_health(metrics)?;
+        }
+        spins = spins.wrapping_add(1);
         if !backend.park() {
             std::hint::spin_loop();
         }
@@ -4696,7 +4716,6 @@ mod tests {
         let catalog = DpEpCatalog {
             world_size: 4,
             ep_hetero_recv_tokens: 1024,
-            ep_max_local_tokens: 1024,
             graphs: vec![
                 make_spec(0, 1, 1),
                 make_spec(1, 1, 2),
@@ -4955,5 +4974,35 @@ mod tests {
         fleet.clear_pending(0);
         fleet.clear_pending(99);
         assert_eq!(metrics.snapshot(true).pending, 0);
+    }
+
+    #[test]
+    fn dp4_ep4_start_rejects_online_kv_tiering_fail_closed() {
+        let (mut config, rank0, frontend) = dp_ep_test_config_and_manifest();
+        config.device_pages = Some(config.limits.pages.saturating_sub(1));
+        let peers = Some(RankPeers::Threads(vec![
+            rank0.clone(),
+            rank0.clone(),
+            rank0.clone(),
+        ]));
+        let err = match unsafe {
+            start_dp_ep_runtime(
+                rank0,
+                config,
+                16,
+                16,
+                Arc::new(frontend),
+                peers,
+                PolicyConfig::default(),
+            )
+        } {
+            Ok(_) => panic!("DP-EP must reject online KV tiering (device_pages < pages)"),
+            Err(err) => err,
+        };
+        assert!(
+            err.message.to_string().contains("--kv-cache-extend"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 }
