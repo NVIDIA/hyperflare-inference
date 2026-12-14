@@ -487,6 +487,29 @@ impl Bootstrap {
                         error,
                     ))
                 })?,
+            http_prefix_cache_bytes: match object.get("http_prefix_cache_bytes") {
+                None | Some(Value::Null) => 0,
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or("server configuration http_prefix_cache_bytes must be a nonnegative integer")?,
+            },
+            http_prefix_cache_entries: match object.get("http_prefix_cache_entries") {
+                None | Some(Value::Null) => super::http::DEFAULT_HTTP_PREFIX_CACHE_ENTRIES,
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .ok_or("server configuration http_prefix_cache_entries must be a positive integer")?,
+            },
+            http_prefix_cache_wait: match object.get("http_prefix_cache_wait_ms") {
+                None | Some(Value::Null) => super::http::DEFAULT_SINGLE_FLIGHT_WAIT_TIMEOUT,
+                Some(value) => std::time::Duration::from_millis(
+                    value
+                        .as_u64()
+                        .ok_or("server configuration http_prefix_cache_wait_ms must be a nonnegative integer")?,
+                ),
+            },
         };
         server.validate_thinking_budget(&frontend, &model)?;
         Ok(Self {
@@ -829,6 +852,39 @@ mod tests {
         legacy["assets"]["chat_template"] = template_asset.clone();
         let loaded = Bootstrap::load(&legacy.to_string(), &manifest).unwrap();
         assert_eq!(loaded.frontend.prompt_encoder(), PromptEncoder::Jinja);
+        assert_eq!(loaded.server.http_prefix_cache_bytes, 0);
+        assert_eq!(
+            loaded.server.http_prefix_cache_entries,
+            crate::server::http::DEFAULT_HTTP_PREFIX_CACHE_ENTRIES
+        );
+        assert_eq!(
+            loaded.server.http_prefix_cache_wait,
+            crate::server::http::DEFAULT_SINGLE_FLIGHT_WAIT_TIMEOUT
+        );
+        let mut with_prefix_cache = legacy.clone();
+        with_prefix_cache["http_prefix_cache_bytes"] = (64 * 1024 * 1024u64).into();
+        with_prefix_cache["http_prefix_cache_entries"] = 512u64.into();
+        with_prefix_cache["http_prefix_cache_wait_ms"] = 1_500u64.into();
+        let enabled = Bootstrap::load(&with_prefix_cache.to_string(), &manifest).unwrap();
+        assert_eq!(enabled.server.http_prefix_cache_bytes, 64 * 1024 * 1024);
+        assert_eq!(enabled.server.http_prefix_cache_entries, 512);
+        assert_eq!(
+            enabled.server.http_prefix_cache_wait,
+            std::time::Duration::from_millis(1_500)
+        );
+        for (field, invalid) in [
+            ("http_prefix_cache_bytes", json!(-1)),
+            ("http_prefix_cache_entries", json!(0)),
+            ("http_prefix_cache_wait_ms", json!("5000")),
+        ] {
+            let mut bad = legacy.clone();
+            bad[field] = invalid;
+            let err = Bootstrap::load(&bad.to_string(), &manifest)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains(field), "{err}");
+        }
         assert_eq!(loaded.server.scheduling_policy.adaptive_verification_alpha, 1.0);
         for preference in ["balanced", "throughput"] {
             let mut configured = legacy.clone();

@@ -4901,6 +4901,7 @@ fn http_state_for(
         response_model,
         started: std::time::Instant::now(),
         generated: Default::default(),
+        prefix_cache: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
         shutdown_tx: tokio::sync::watch::channel(false).0,
@@ -14351,6 +14352,9 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         response_model: "test-model".into(),
         started: std::time::Instant::now(),
         generated: Default::default(),
+        prefix_cache: Mutex::new(super::super::http::RenderedPrefixCache::with_limits(
+            16, 65_536,
+        )),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
         shutdown_tx: tokio::sync::watch::channel(false).0,
@@ -14410,7 +14414,21 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         assert_eq!(code, 401, "{method} {uri} must require auth");
     }
 
-    // 2. GET /v1/sleep reports awake state and POST /v1/cache/reset reports eviction counts.
+    // 2. GET /v1/sleep reports awake state and POST /v1/cache/reset reports eviction counts
+    //    and clears the HTTP rendered-prefix cache.
+    let seed_prefix = || {
+        let messages = [serde_json::json!({"role": "user", "content": "seed"})];
+        let options = serde_json::Map::new();
+        let (_, prefix, _) = state
+            .frontend
+            .render_chat_with_prefix(&messages, &options, None)
+            .unwrap();
+        let prefix = Arc::new(prefix.expect("captured prefix"));
+        let bytes = prefix.estimated_bytes();
+        state.prefix_cache.lock().unwrap().insert_sized(42, prefix, bytes);
+        assert_eq!(state.prefix_cache.lock().unwrap().len(), 1);
+    };
+    seed_prefix();
     let (code, body) = send("GET", "/v1/sleep", Some("secret-admin-key"), "").await;
     assert_eq!(code, 200);
     assert_eq!(body["is_sleeping"], false);
@@ -14424,6 +14442,11 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
     assert_eq!(body["evicted_checkpoints"], 3);
     assert_eq!(body["evicted_pages"], 12);
     assert_eq!(body["remaining_checkpoints"], 1);
+    assert_eq!(
+        state.prefix_cache.lock().unwrap().len(),
+        0,
+        "POST /v1/cache/reset must clear HttpState.prefix_cache"
+    );
 
     // 3. Active ingress permit causes POST /v1/sleep to time out with 409 and resume admission.
     let held_permit = state.ingress_slots.clone().try_acquire_owned().unwrap();
@@ -14442,7 +14465,8 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
     assert!(!state.model.sleep_status().is_sleeping);
     drop(held_permit);
 
-    // 4. POST /v1/sleep (level 1) succeeds, pauses admission, updates /health, and blocks completions with 503.
+    // 4. POST /v1/sleep (level 1) succeeds, pauses admission, clears prefix_cache, updates /health, and blocks completions with 503.
+    seed_prefix();
     let (code, body) = send(
         "POST",
         "/v1/sleep",
@@ -14455,6 +14479,11 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
     assert_eq!(body["level"], 1);
     assert_eq!(body["reclaimed_bytes"], 8u64 << 30);
     assert_eq!(body["host_backup_bytes"], 6u64 << 30);
+    assert_eq!(
+        state.prefix_cache.lock().unwrap().len(),
+        0,
+        "POST /v1/sleep must clear HttpState.prefix_cache"
+    );
 
     let (code, body) = send("GET", "/health", None, "").await;
     assert_eq!(code, 200);
@@ -14679,6 +14708,9 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         response_model: "test-model".into(),
         started: std::time::Instant::now(),
         generated: Default::default(),
+        prefix_cache: Mutex::new(super::super::http::RenderedPrefixCache::with_limits(
+            16, 65_536,
+        )),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
         shutdown_tx: tokio::sync::watch::channel(false).0,

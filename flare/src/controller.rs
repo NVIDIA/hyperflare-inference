@@ -2926,6 +2926,12 @@ impl Worker {
         if let Some(fraction) = self.settings.scheduler_checkpoint_extra_work_fraction {
             config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
         }
+        if let Some(bytes) = self.settings.http_prefix_cache_bytes {
+            config["http_prefix_cache_bytes"] = bytes.into();
+        }
+        if let Some(wait_ms) = self.settings.http_prefix_cache_wait_ms {
+            config["http_prefix_cache_wait_ms"] = wait_ms.into();
+        }
         let mut loaded = match LoadedSession::new(owner, config) {
             Ok(loaded) => loaded,
             Err(error) => {

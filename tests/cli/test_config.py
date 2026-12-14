@@ -340,6 +340,8 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "advertise"): "false",
         ("server", "thinking_token_budget"): "1024",
         ("server", "scheduler_checkpoint_extra_work_fraction"): "0.1",
+        ("server", "http_prefix_cache_bytes"): "67108864",
+        ("server", "http_prefix_cache_wait_ms"): "2500",
         ("defaults", "max_concurrency"): "4",
         ("models", "max_concurrency"): "2",
         ("memory", "reserve"): '"4G"',

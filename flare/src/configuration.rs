@@ -37,6 +37,8 @@ pub struct Server {
     pub advertise: Option<bool>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub http_prefix_cache_bytes: Option<u64>,
+    pub http_prefix_cache_wait_ms: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]

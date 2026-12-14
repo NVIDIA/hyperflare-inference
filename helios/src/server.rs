@@ -136,6 +136,12 @@ pub struct ServerConfig {
     /// Setting that raises request or page capacity, appended to capacity rejections.
     pub capacity_hint: String,
     pub scheduling_policy: crate::scheduler::PolicyConfig,
+    /// Host RAM byte ceiling for the process-wide HTTP rendered-prefix SLRU cache (`0` disables it).
+    pub http_prefix_cache_bytes: usize,
+    /// Maximum cached keys in the HTTP rendered-prefix SLRU cache when enabled.
+    pub http_prefix_cache_entries: usize,
+    /// Maximum wait for an in-flight `sys_key` pioneer before independent render (`0` disables waiting).
+    pub http_prefix_cache_wait: Duration,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -152,6 +158,9 @@ impl Default for ServerConfig {
             context_hint: String::new(),
             capacity_hint: String::new(),
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
+            http_prefix_cache_bytes: 0,
+            http_prefix_cache_entries: http::DEFAULT_HTTP_PREFIX_CACHE_ENTRIES,
+            http_prefix_cache_wait: http::DEFAULT_SINGLE_FLIGHT_WAIT_TIMEOUT,
         }
     }
 }
@@ -179,6 +188,7 @@ struct HttpState {
     response_model: String,
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
+    prefix_cache: Mutex<http::RenderedPrefixCache>,
     accepting: Mutex<bool>,
     /// True only when `sleep_handler` paused admission, so `wake_up_handler` never overrides
     /// an explicit operator `Server::pause_admission()`.
@@ -343,6 +353,11 @@ impl Server {
             response_model: models::response_name(model.config(), &config.served_names).to_owned(),
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
+            prefix_cache: Mutex::new(http::RenderedPrefixCache::with_config(
+                config.http_prefix_cache_entries,
+                config.http_prefix_cache_bytes,
+                config.http_prefix_cache_wait,
+            )),
             accepting: Mutex::new(true),
             sleep_paused_admission: AtomicBool::new(false),
             shutdown_tx: shutdown_watch_tx,
@@ -493,9 +508,16 @@ impl Server {
     pub fn sleep_status(&self) -> SleepStatus {
         self.model.sleep_status()
     }
-    /// Evict all unpinned GPU prefix-cache checkpoints and notify any attached host store.
+    /// Evict all unpinned GPU prefix-cache checkpoints, notify any attached host store,
+    /// and clear the HTTP rendered-prefix cache.
     pub fn reset_cache(&self) -> Result<CacheResetReport> {
-        self.model.reset_cache()
+        let report = self.model.reset_cache()?;
+        self.state
+            .prefix_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        Ok(report)
     }
     pub fn snapshot(&self) -> ServerSnapshot {
         let accepting = *self.state.accepting.lock().unwrap_or_else(|e| e.into_inner());
@@ -830,17 +852,24 @@ async fn sleep_handler(
     let model = state.model.clone();
     let result = tokio::task::spawn_blocking(move || model.sleep(level, remaining)).await;
     match result {
-        Ok(Ok(report)) => Json(json!({
-            "is_sleeping": true,
-            "level": report.level,
-            "reclaimed_bytes": report.reclaimed_bytes,
-            "kept_mapped_bytes": report.kept_mapped_bytes,
-            "host_backup_bytes": report.host_backup_bytes,
-            "evicted_checkpoints": report.evicted_checkpoints,
-            "evicted_pages": report.evicted_pages,
-            "elapsed_ms": started.elapsed().as_millis() as u64,
-        }))
-        .into_response(),
+        Ok(Ok(report)) => {
+            state
+                .prefix_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            Json(json!({
+                "is_sleeping": true,
+                "level": report.level,
+                "reclaimed_bytes": report.reclaimed_bytes,
+                "kept_mapped_bytes": report.kept_mapped_bytes,
+                "host_backup_bytes": report.host_backup_bytes,
+                "evicted_checkpoints": report.evicted_checkpoints,
+                "evicted_pages": report.evicted_pages,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+            }))
+            .into_response()
+        }
         Ok(Err(err)) => {
             if !state.model.sleep_status().is_sleeping {
                 restore_sleep_paused_admission(&state);
@@ -914,14 +943,21 @@ async fn cache_reset_handler(
     }
     let model = state.model.clone();
     match tokio::task::spawn_blocking(move || model.reset_cache()).await {
-        Ok(Ok(report)) => Json(json!({
-            "reset": true,
-            "evicted_checkpoints": report.evicted_checkpoints,
-            "evicted_pages": report.evicted_pages,
-            "evicted_snapshots": report.evicted_snapshots,
-            "remaining_checkpoints": report.remaining_checkpoints,
-        }))
-        .into_response(),
+        Ok(Ok(report)) => {
+            state
+                .prefix_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            Json(json!({
+                "reset": true,
+                "evicted_checkpoints": report.evicted_checkpoints,
+                "evicted_pages": report.evicted_pages,
+                "evicted_snapshots": report.evicted_snapshots,
+                "remaining_checkpoints": report.remaining_checkpoints,
+            }))
+            .into_response()
+        }
         Ok(Err(err)) => error(status(&err), err),
         Err(_) => error(
             StatusCode::INTERNAL_SERVER_ERROR,

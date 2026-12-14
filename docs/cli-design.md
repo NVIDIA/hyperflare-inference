@@ -186,6 +186,13 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   fraction > 0); zero snapshot capacity disables all cuts. A distinct terminal
   endpoint earns allowance from completed decode (at most one zero-priced
   discovery copy before snapshot cost is measured).
+- **HTTP rendered-prefix cache.** `--http-prefix-cache-bytes BYTES` (default
+  `0`, disabled; overrides `[server] http_prefix_cache_bytes`) enables and
+  bounds the host-RAM HTTP rendered-prefix SLRU cache (accounted explicitly so
+  unified-memory hosts commit zero extra RAM unless opted in), and
+  `--http-prefix-cache-wait-ms MS` (default `5000`; `0` disables single-flight
+  waiting; overrides `[server] http_prefix_cache_wait_ms`) bounds follower wait
+  on cold shared-prefix pioneers.
 - **Load-time capacity reductions.** `--max-concurrency` and `--mtp-draft-tokens`
   must fit prepared capacities (concurrency 3 uses batch-4). Actual `D` is
   never inferred from `W`; uncaptured draft reductions fail before GPU
@@ -412,7 +419,7 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_checkpoint_extra_work_fraction` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_checkpoint_extra_work_fraction`, `http_prefix_cache_bytes` (`0` disables), `http_prefix_cache_wait_ms` (`5000` ms default; `0` disables waiting) |
 | `[defaults]` | `model`, `max_concurrency` | — |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file` |
 | `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |

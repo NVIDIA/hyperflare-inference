@@ -32,6 +32,8 @@ pub struct Settings {
     pub publisher_keys: Vec<PathBuf>,
     pub thinking_token_budget: Option<u32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub http_prefix_cache_bytes: Option<u64>,
+    pub http_prefix_cache_wait_ms: Option<u64>,
     pub prefix_cache: PrefixCacheOffload,
     pub model_concurrency: std::collections::HashMap<String, usize>,
 }
@@ -221,6 +223,8 @@ impl Settings {
             publisher_keys: Vec::new(),
             thinking_token_budget,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
+            http_prefix_cache_bytes: configuration.server.http_prefix_cache_bytes,
+            http_prefix_cache_wait_ms: configuration.server.http_prefix_cache_wait_ms,
             prefix_cache,
             model_concurrency,
         })

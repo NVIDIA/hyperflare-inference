@@ -220,12 +220,14 @@ paused or sleeping server (`helios/src/server.rs`,
   `1`, direct-I/O core reload plus relocations and saved startup tuning outputs
   for level `2`), zeroes scratch/KV/state pools, restarts persistent workers,
   and resumes HTTP admission if sleep paused it (preserving any explicit
-  `Server::pause_admission()`). If CUDA memory allocation fails
+  `Server::pause_admission()`). Entering sleep also clears the in-memory HTTP
+  rendered-prefix cache. If CUDA memory allocation fails
   with OOM during wake, newly mapped ranges roll back cleanly and backups stay
   intact so `POST /v1/wake_up` can be retried once VRAM is free. Idempotent when
   already awake.
 - `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
-  notifies any attached host store, and returns
+  clears the HTTP rendered-prefix cache, notifies any attached host store, and
+  returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
 
 ## mDNS advertisement
@@ -415,6 +417,24 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 `store` defaults to `false`; `store: true`, `conversation`, background
 requests, and automatic truncation are rejected. On HTTP `POST /v1/responses`,
 `previous_response_id` is also rejected (`unsupported_feature`).
+
+**HTTP rendered-prefix cache (`http_prefix_cache_bytes`).** Disabled by default
+(`0`, zero host RAM and zero prefix-capture overhead). When configured to a
+non-zero byte ceiling (`[server] http_prefix_cache_bytes` or
+`--http-prefix-cache-bytes`, with default `1,024` entry cap), HTTP
+conversational generation requests (`POST /v1/chat/completions`,
+`POST /v1/messages`, and HTTP `POST /v1/responses`) reuse verified rendered
+prompt prefixes across turns via a process-wide two-tier SLRU cache. Requests
+using raw completion input (`Input::Raw`), `checkpoint_hints`, `count_tokens`
+endpoints, `generate: false` warmup turns, WebSocket `GET /v1/responses` turns
+(which remain strictly connection-local per below), and individual rendered
+prefixes larger than `max_bytes / 2` bypass the cache. Concurrent cold HTTP
+requests sharing the same system/root message key coalesce behind a single
+pioneer render, releasing `frontend_slots` while awaiting up to
+`http_prefix_cache_wait_ms` (default `5000` ms; `0` disables single-flight
+waiting) before falling back to independent rendering. `POST /v1/cache/reset`
+and `POST /v1/sleep` clear cached HTTP rendered prefixes while leaving in-flight
+waiters unaffected.
 
 `GET /v1/responses` accepts authenticated WebSocket upgrades (bounded by
 `max_body_bytes` per frame/message). Clients send `{"type": "response.create",

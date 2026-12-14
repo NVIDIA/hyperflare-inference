@@ -865,6 +865,8 @@ def debug_serve(args) -> int:
     options = _server_options(configuration, model, plan)
     options["thinking_token_budget"] = configuration.get("server.thinking_token_budget").value
     options["scheduler_checkpoint_extra_work_fraction"] = configuration.get("server.scheduler_checkpoint_extra_work_fraction").value
+    options["http_prefix_cache_bytes"] = configuration.get("server.http_prefix_cache_bytes").value
+    options["http_prefix_cache_wait_ms"] = configuration.get("server.http_prefix_cache_wait_ms").value
     print(json.dumps({"plan": plan.to_dict()}), file=sys.stderr, flush=True)
     preparation_options = {}
     storage = None

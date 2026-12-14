@@ -22,7 +22,8 @@ DEFAULT_PATH = Path("~/.config/flare/config.toml")
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
     "server": {"host": str, "port": int, "api_key": str, "advertise": bool, "thinking_token_budget": int,
-               "scheduler_checkpoint_extra_work_fraction": (int, float)},
+               "scheduler_checkpoint_extra_work_fraction": (int, float),
+               "http_prefix_cache_bytes": int, "http_prefix_cache_wait_ms": int},
     "defaults": {"model": str, "max_concurrency": int},
     "memory": {"reserve": str, "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
     "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str},
@@ -41,6 +42,8 @@ _BUILT_IN = {
     "server.advertise": True,
     "server.thinking_token_budget": None,
     "server.scheduler_checkpoint_extra_work_fraction": 0.05,
+    "server.http_prefix_cache_bytes": 0,
+    "server.http_prefix_cache_wait_ms": 5000,
     "memory.reserve": "0",
     "memory.pool_vram": "",
     "memory.pool_ram": "",
@@ -187,6 +190,8 @@ class Configuration:
                 raise UsageError(f"{path}: {key} in [{section}] must be {name}")
             if key == "scheduler_checkpoint_extra_work_fraction" and not (0 <= value <= 1 and math.isfinite(value)):
                 raise UsageError(f"{path}: {key} in [{section}] must be finite and between zero and one")
+            if key in ("http_prefix_cache_bytes", "http_prefix_cache_wait_ms") and value < 0:
+                raise UsageError(f"{path}: {key} in [{section}] must be a nonnegative integer")
             if key in ("drain_on_shutdown", "max_age"):
                 text = value.strip()
                 if text in (("", "on", "off", "0") if key == "drain_on_shutdown" else ("", "off")):

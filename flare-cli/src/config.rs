@@ -73,6 +73,12 @@ impl Configuration {
                 if run.scheduler_checkpoint_extra_work_fraction.is_none() {
                     run.scheduler_checkpoint_extra_work_fraction = self.server.scheduler_checkpoint_extra_work_fraction;
                 }
+                if run.http_prefix_cache_bytes.is_none() {
+                    run.http_prefix_cache_bytes = self.server.http_prefix_cache_bytes;
+                }
+                if run.http_prefix_cache_wait_ms.is_none() {
+                    run.http_prefix_cache_wait_ms = self.server.http_prefix_cache_wait_ms;
+                }
                 let serving = &mut run.serving;
                 if serving.memory_limit.is_none() {
                     serving.memory_limit = size(self.memory.reserve.as_deref(), "memory.reserve")?
@@ -179,6 +185,12 @@ impl Configuration {
             },
             cli::Command::Orbit(args) => match &mut args.command {
                 cli::OrbitCommand::Run(run) => {
+                    if run.http_prefix_cache_bytes.is_none() {
+                        run.http_prefix_cache_bytes = self.server.http_prefix_cache_bytes;
+                    }
+                    if run.http_prefix_cache_wait_ms.is_none() {
+                        run.http_prefix_cache_wait_ms = self.server.http_prefix_cache_wait_ms;
+                    }
                     if run.serving.memory_limit.is_none() {
                         run.config_memory_limit =
                             size(self.memory.reserve.as_deref(), "memory.reserve")?

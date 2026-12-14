@@ -684,6 +684,8 @@ impl OrbitPush {
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
+            http_prefix_cache_bytes: None,
+            http_prefix_cache_wait_ms: None,
             bypass_performance_check: false,
             serving: self.serving.clone(),
         }
@@ -803,6 +805,14 @@ pub struct OrbitRun {
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
 
+    /// Host RAM byte ceiling for the HTTP rendered-prefix cache [default: 0 (disabled)].
+    #[arg(long, value_name = "BYTES", help_heading = "Serving options")]
+    pub http_prefix_cache_bytes: Option<u64>,
+
+    /// Max wait in ms for an in-flight HTTP prefix render before rendering independently [default: 5000; 0 disables waiting].
+    #[arg(long, value_name = "MS", help_heading = "Serving options")]
+    pub http_prefix_cache_wait_ms: Option<u64>,
+
     /// File on rank zero's node containing the serving API key; overrides its [server].api_key.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
@@ -858,6 +868,12 @@ impl OrbitRun {
         if let Some(fraction) = self.scheduler_checkpoint_extra_work_fraction {
             options.extend(["--scheduler-checkpoint-extra-work-fraction".into(), fraction.to_string()]);
         }
+        if let Some(bytes) = self.http_prefix_cache_bytes {
+            options.extend(["--http-prefix-cache-bytes".into(), bytes.to_string()]);
+        }
+        if let Some(wait_ms) = self.http_prefix_cache_wait_ms {
+            options.extend(["--http-prefix-cache-wait-ms".into(), wait_ms.to_string()]);
+        }
         if let Some(path) = &self.api_key_file {
             options.extend(["--api-key-file".into(), path.display().to_string()]);
         }
@@ -892,6 +908,8 @@ impl OrbitRun {
             scheduler_terminal_value: self.scheduler_terminal_value,
             scheduler_terminal_age_price: self.scheduler_terminal_age_price,
             scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
+            http_prefix_cache_bytes: self.http_prefix_cache_bytes,
+            http_prefix_cache_wait_ms: self.http_prefix_cache_wait_ms,
             bypass_performance_check: false,
             serving: self.serving.clone(),
         }
@@ -1058,6 +1076,14 @@ pub struct Run {
     /// Terminal checkpoints also earn allowance from completed decode work.
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+
+    /// Host RAM byte ceiling for the HTTP rendered-prefix cache [default: 0 (disabled)].
+    #[arg(long, value_name = "BYTES", help_heading = "Serving options")]
+    pub http_prefix_cache_bytes: Option<u64>,
+
+    /// Max wait in ms for an in-flight HTTP prefix render before rendering independently [default: 5000; 0 disables waiting].
+    #[arg(long, value_name = "MS", help_heading = "Serving options")]
+    pub http_prefix_cache_wait_ms: Option<u64>,
 
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
     #[arg(long, help_heading = "Serving options")]

@@ -391,6 +391,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(fraction) = args.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
+    if let Some(bytes) = args.http_prefix_cache_bytes {
+        config["http_prefix_cache_bytes"] = bytes.into();
+    }
+    if let Some(wait_ms) = args.http_prefix_cache_wait_ms {
+        config["http_prefix_cache_wait_ms"] = wait_ms.into();
+    }
     if let Some(name) = args.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }
