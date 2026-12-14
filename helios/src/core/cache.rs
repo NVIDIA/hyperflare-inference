@@ -2991,13 +2991,31 @@ impl Root {
         for path in read_dir(&self.root.join("models"))? {
             if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
                 validate_name(name, "model key")?;
-                if path.is_dir() && !read_dir(&path)?.is_empty() {
+                if self.model_directory_has_entries(&path)? {
                     models.push(name.to_owned());
                 }
             }
         }
         models.sort();
         Ok(models)
+    }
+
+    fn model_directory_has_entries(&self, model_directory: &Path) -> Result<bool> {
+        match fs::symlink_metadata(model_directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(failure(error)),
+        }
+        match fs::read_dir(model_directory) {
+            Ok(mut entries) => entries
+                .next()
+                .transpose()
+                .map(|entry| entry.is_some())
+                .map_err(failure),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(failure(error)),
+        }
     }
 
     /// Entry ids published for one model, in sorted order.
@@ -5524,6 +5542,17 @@ mod tests {
         assert!(root.versions("../invalid").is_err());
         fs::write(root.path().join("models").join("broken"), b"not a directory").unwrap();
         assert!(root.versions("broken").is_err());
+    }
+
+    #[test]
+    fn models_ignores_empty_and_non_directory_entries() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let models = root.path().join("models");
+        fs::create_dir(models.join("empty")).unwrap();
+        fs::write(models.join("file"), b"not a directory").unwrap();
+        assert!(!root.model_directory_has_entries(&models.join("missing")).unwrap());
+        assert!(root.models().unwrap().is_empty());
     }
 
     #[test]
