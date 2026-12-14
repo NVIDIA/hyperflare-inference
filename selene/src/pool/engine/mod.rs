@@ -139,6 +139,7 @@ pub(crate) struct Engine {
     /// Background workers are declared before mapped regions and pins so normal
     /// drops (including unwinds) join them before releasing any mapping.
     filler: Option<hostfill::HostFiller>,
+    export_filler: Option<hostfill::HostFiller>,
     meta_worker: Option<hostfill::MetaWorker>,
     pub(crate) st: Arc<Settings>,
     pub(crate) shared: Arc<Shared>,
@@ -208,6 +209,7 @@ impl Engine {
             drain_started: None,
             closing: false,
             filler: None,
+            export_filler: None,
             meta_worker: None,
             net: None,
             attachment: None,
@@ -569,6 +571,9 @@ impl Engine {
         if let Some(filler) = self.filler.as_mut() {
             filler.abandon();
         }
+        if let Some(export_filler) = self.export_filler.as_mut() {
+            export_filler.abandon();
+        }
         if let Some(meta_worker) = self.meta_worker.as_mut() {
             meta_worker.abandon();
         }
@@ -870,22 +875,29 @@ impl Engine {
         self.pump(now);
     }
 
-    /// Run a window fill on the host copy thread, starting it on first use.
+    /// Keep peer restores independent of pool writes. Each transfer's windows
+    /// stay on one FIFO and own disjoint grants until their fills drain. Separate
+    /// rank processes share one worker to bound rank-zero scatter scratch to one window.
     pub(crate) fn submit_fill(&mut self, job: hostfill::FillJob) -> bool {
-        if self.filler.is_none() {
-            match hostfill::HostFiller::start(self.shared.wake.clone()) {
-                Ok(filler) => self.filler = Some(filler),
-                Err(_) => return false,
+        let (worker, name) = match job.owner {
+            hostfill::FillOwner::Export(_) if self.ranks.is_none() => {
+                (&mut self.export_filler, "selene-export-fill")
             }
+            _ => (&mut self.filler, "selene-host-fill"),
+        };
+        if worker.is_none() {
+            let Ok(filler) = hostfill::HostFiller::start_named(self.shared.wake.clone(), name)
+            else {
+                return false;
+            };
+            *worker = Some(filler);
         }
-        self.filler
-            .as_ref()
-            .is_some_and(|filler| filler.submit(job))
+        worker.as_ref().is_some_and(|filler| filler.submit(job))
     }
 
     pub(crate) fn collect_fills(&self) -> Vec<hostfill::FillDone> {
         let mut done = Vec::new();
-        if let Some(filler) = &self.filler {
+        for filler in [&self.export_filler, &self.filler].into_iter().flatten() {
             filler.collect(&mut done);
         }
         done
