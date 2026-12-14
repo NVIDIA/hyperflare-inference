@@ -848,7 +848,76 @@ fn generation_logprobs(protocol: Protocol, body: &Value) -> Result<Option<Logpro
     }))
 }
 
-pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Decoded> {
+/// Move the tools of `additional_tools` input items into the request tools.
+///
+/// Clients such as Codex declare their tool catalog through these items
+/// instead of the top-level `tools`; the items leave the input and their
+/// tools merge into the request tools (a repeated name replaces the earlier
+/// definition, an existing namespace gains only its new tools).
+fn hoist_additional_tools(body: &mut Value) -> Result<()> {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    let mut declared = Vec::new();
+    items.retain(|item| {
+        if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
+            if let Some(tools) = item.get("tools").and_then(Value::as_array) {
+                declared.extend(tools.iter().cloned());
+            }
+            false
+        } else {
+            true
+        }
+    });
+    if declared.is_empty() {
+        return Ok(());
+    }
+    let object = body.as_object_mut().ok_or("request must be a JSON object")?;
+    let tools = object.entry("tools").or_insert_with(|| json!([]));
+    let tools = tools.as_array_mut().ok_or("tools must be an array")?;
+    for tool in declared {
+        let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
+        let is_namespace = tool.get("type").and_then(Value::as_str) == Some("namespace");
+        let existing = tools.iter_mut().find(|entry| {
+            entry.get("name").and_then(Value::as_str) == Some(name)
+                && (entry.get("type").and_then(Value::as_str) == Some("namespace")) == is_namespace
+        });
+        match existing {
+            Some(entry) if is_namespace => merge_namespace_tools(entry, &tool)?,
+            Some(entry) => *entry = tool,
+            None => tools.push(tool),
+        }
+    }
+    Ok(())
+}
+
+/// Merge one declared namespace into an existing one: the description follows
+/// the latest declaration and each nested tool replaces its namesake in place.
+fn merge_namespace_tools(existing: &mut Value, declared: &Value) -> Result<()> {
+    if let Some(description) = declared.get("description").and_then(Value::as_str) {
+        existing["description"] = json!(description);
+    }
+    let Some(declared_tools) = declared.get("tools").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    if !existing.get("tools").is_some_and(Value::is_array) {
+        existing["tools"] = json!([]);
+    }
+    let tools = existing["tools"].as_array_mut().expect("tools array");
+    for tool in declared_tools {
+        let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
+        match tools
+            .iter_mut()
+            .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name))
+        {
+            Some(slot) => *slot = tool.clone(),
+            None => tools.push(tool.clone()),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn decode(protocol: Protocol, mut body: Value, count: bool) -> Result<Decoded> {
     body.as_object().ok_or("request must be a JSON object")?;
     reject(
         &body,
@@ -874,6 +943,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         {
             return Err(unsupported("service tiers are not supported"));
         }
+        hoist_additional_tools(&mut body)?;
     }
     if protocol == Protocol::Completions {
         reject(&body, &["suffix"])?;
