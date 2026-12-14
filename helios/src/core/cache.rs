@@ -2991,7 +2991,10 @@ impl Root {
         for path in read_dir(&self.root.join("models"))? {
             if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
                 validate_name(name, "model key")?;
-                if self.model_directory_has_entries(&path)? {
+                if self
+                    .model_directory_entries(&path)?
+                    .is_some_and(|entries| !entries.is_empty())
+                {
                     models.push(name.to_owned());
                 }
             }
@@ -3000,22 +3003,38 @@ impl Root {
         Ok(models)
     }
 
-    fn model_directory_has_entries(&self, model_directory: &Path) -> Result<bool> {
+    fn model_directory_entries(&self, model_directory: &Path) -> Result<Option<Vec<PathBuf>>> {
         match fs::symlink_metadata(model_directory) {
             Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Ok(_) => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
             Err(error) => return Err(failure(error)),
         }
-        match fs::read_dir(model_directory) {
-            Ok(mut entries) => entries
-                .next()
-                .transpose()
-                .map(|entry| entry.is_some())
-                .map_err(failure),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(failure(error)),
+        let entries = match fs::read_dir(model_directory) {
+            Ok(entries) => entries,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(failure(error)),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            paths.push(entry.map_err(failure)?.path());
         }
+        paths.sort();
+        Ok(Some(paths))
     }
 
     /// Entry ids published for one model, in sorted order.
@@ -3105,7 +3124,9 @@ impl Root {
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::DirectoryNotEmpty
                 ) =>
             {
                 Ok(false)
@@ -3285,7 +3306,9 @@ impl Root {
         let mut collected = Collected::default();
         let mut live = HashSet::new();
         for model in read_dir(&self.root.join("models"))? {
-            let entries = read_dir(&model)?;
+            let Some(entries) = self.model_directory_entries(&model)? else {
+                continue;
+            };
             if entries.is_empty() {
                 if self.remove_empty_model_dir(&model)? {
                     collected.empty_models += 1;
@@ -5551,8 +5574,26 @@ mod tests {
         let models = root.path().join("models");
         fs::create_dir(models.join("empty")).unwrap();
         fs::write(models.join("file"), b"not a directory").unwrap();
-        assert!(!root.model_directory_has_entries(&models.join("missing")).unwrap());
+        assert!(root.model_directory_entries(&models.join("missing")).unwrap().is_none());
+        root.evict("file", "v1").unwrap();
         assert!(root.models().unwrap().is_empty());
+        assert!(models.join("file").is_file());
+    }
+
+    #[test]
+    fn collect_skips_non_directory_entries_under_models() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let entry = root.stage("kept", "version").unwrap().commit().unwrap();
+        drop(entry);
+        let models = root.path().join("models");
+        fs::create_dir(models.join("ghost")).unwrap();
+        fs::write(models.join("file"), b"not a directory").unwrap();
+        let collected = root.collect().unwrap();
+        assert_eq!(collected.empty_models, 1);
+        assert!(!models.join("ghost").exists());
+        assert!(models.join("file").is_file());
+        assert_eq!(root.models().unwrap(), vec!["kept".to_string()]);
     }
 
     #[test]
