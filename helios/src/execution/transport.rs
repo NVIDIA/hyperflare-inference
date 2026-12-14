@@ -938,6 +938,7 @@ impl GraphExecutor {
     pub(crate) fn enable_host_snapshot_overflow(
         &mut self,
         plan: &super::host_snapshot_overflow::HostSnapshotPlan,
+        device_mapped: bool,
     ) -> Result<bool> {
         if self.next_sequence != 1 || self.completed != Fence(0) {
             return Err(Error::execution(
@@ -952,7 +953,7 @@ impl GraphExecutor {
         let allocated = super::host_snapshot_overflow::HostSnapshotOverflow::allocate(
             &resources.model,
             plan,
-            false,
+            device_mapped,
         )?;
         let active = super::host_snapshot_overflow::ensure_overflow_activated(
             plan,
@@ -971,6 +972,19 @@ impl GraphExecutor {
             .host_snapshots
             .as_ref()
             .map(|h| (h.usable_kv_pages(), h.host_rows(), h.max_scheduled_batch()))
+    }
+
+    /// Returns the shared CUDA UVA row-address resolver for device-mapped host-DRAM
+    /// snapshot overflow chunks, when active and enabled for offload transfers.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn host_snapshot_row_backing(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::offload::RowAddressResolver>> {
+        self.resources
+            .as_ref()?
+            .host_snapshots
+            .as_ref()?
+            .row_backing()
     }
 
     /// Copies KV page contents for `(source, destination)` page-ID pairs across every declared

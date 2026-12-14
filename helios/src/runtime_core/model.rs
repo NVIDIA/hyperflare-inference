@@ -255,6 +255,35 @@ fn copy_gate_policy(
     (gate_peer_access, enable_gate)
 }
 
+/// Number of independent per-rank [`crate::offload::PeerGraphLeases`] callers that acquire
+/// [`crate::offload::CopyEngineGate`] per collective wave (`local_ranks` under DP-EP, which
+/// equals `world_size` because multi-host DP-EP is rejected at model load; `1` under TP).
+fn copy_gate_peer_callers_per_wave(
+    parallelism: crate::model::ParallelismContract,
+    local_ranks: usize,
+) -> usize {
+    if parallelism.is_dp_ep() {
+        local_ranks.max(1)
+    } else {
+        1
+    }
+}
+
+/// Construct the model's shared [`crate::offload::CopyEngineGate`] when gating is enabled,
+/// scaling streak budgets by [`copy_gate_peer_callers_per_wave`].
+fn build_copy_gate(
+    enable_copy_gate: bool,
+    parallelism: crate::model::ParallelismContract,
+    local_ranks: usize,
+) -> Option<std::sync::Arc<crate::offload::CopyEngineGate>> {
+    enable_copy_gate.then(|| {
+        let callers_per_wave = copy_gate_peer_callers_per_wave(parallelism, local_ranks);
+        std::sync::Arc::new(crate::offload::CopyEngineGate::with_peer_callers_per_wave(
+            callers_per_wave,
+        ))
+    })
+}
+
 /// Reject cores that combine `Execution.async_transfers` with graphs containing Copy Engine
 /// peer-to-peer copy nodes (`Memory::Peer`). Captured in-graph demand waits cannot yield to
 /// `CopyEngineGate` without circular deadlock, and ungated concurrent Copy Engine H2D transfers
@@ -700,9 +729,9 @@ impl NativeModel {
                 "multi-host data-parallel expert-parallel serving is not supported",
             ));
         }
-        if parallelism.is_dp_ep() && options.prefix_cache.enabled() {
+        if parallelism.is_dp_ep() && options.prefix_cache.pool.is_some() {
             return Err(invalid(
-                "host prefix-cache offload is not supported with data-parallel expert-parallel serving",
+                "remote prefix-cache pools (--prefix-cache-pool) are not supported with data-parallel expert-parallel serving",
             ));
         }
         if parallelism.is_dp_ep() {
@@ -1632,8 +1661,8 @@ impl NativeModel {
                         rank.set_gate_peer_access(true);
                     }
                 }
-                model.copy_gate = enable_copy_gate
-                    .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
+                model.copy_gate =
+                    build_copy_gate(enable_copy_gate, parallelism, model.ranks.len());
                 Ok(())
             };
             let mut prepare_caches = |model: &mut Self,
@@ -1736,6 +1765,7 @@ impl NativeModel {
                 }
                 model.prepare_offload(
                     options,
+                    parallelism,
                     stage_progress,
                     slots,
                     planned.offload_host,
@@ -2292,6 +2322,7 @@ impl NativeModel {
     unsafe fn prepare_offload(
         &mut self,
         options: &LoadOptions,
+        parallelism: crate::model::ParallelismContract,
         progress: &StartupProgress,
         max_active: usize,
         planned_host_budget: Option<u64>,
@@ -2346,6 +2377,26 @@ impl NativeModel {
         }
         let reporter = phase.reporter();
         let scan_observer = std::sync::Arc::new(PhaseScanObserver(reporter.clone()));
+        if parallelism.is_dp_ep() {
+            let prepared = crate::offload::prepare_shared_dp_ep_with_scan_progress(
+                &options.prefix_cache,
+                identity,
+                geometry,
+                contexts,
+                crate::offload::PrepareInputs {
+                    max_active,
+                    input_staging: staging,
+                    shard: None,
+                    integrated,
+                    max_sequence_pages: Some(max_sequence_pages),
+                },
+                planned_host_budget,
+                |step| reporter.step(step),
+                Some(scan_observer),
+            )?;
+            phase.finish(self.attach_offload(prepared)?);
+            return Ok(());
+        }
         let prepared = crate::offload::prepare_with_inputs_budget_with_scan_progress(
             &options.prefix_cache,
             identity,
@@ -2424,11 +2475,17 @@ impl NativeModel {
             .map(|(index, rank)| {
                 let mut manifest = rank.execution_manifest()?;
                 manifest.offload = self.offload.binding(index).map(|b| {
-                    crate::offload::Binding::new(
-                        b,
-                        self.gpu_codec_cubins.clone(),
-                        self.copy_gate.clone(),
-                    )
+                    let cubins = if self.offload.is_per_rank() {
+                        self.gpu_codec_cubins
+                            .get(index)
+                            .or_else(|| self.gpu_codec_cubins.first())
+                            .cloned()
+                            .into_iter()
+                            .collect()
+                    } else {
+                        self.gpu_codec_cubins.clone()
+                    };
+                    crate::offload::Binding::new(b, cubins, self.copy_gate.clone())
                 });
                 if let Some((shared, delivery_rank)) = self.engram.get(index) {
                     let events = shared
@@ -2921,7 +2978,16 @@ mod tests {
                 ..Default::default()
             };
             unsafe {
-                model.prepare_offload(&options, &progress, 1, None, NonZeroU64::MIN).unwrap();
+                model
+                    .prepare_offload(
+                        &options,
+                        crate::model::ParallelismContract::Tp,
+                        &progress,
+                        1,
+                        None,
+                        NonZeroU64::MIN,
+                    )
+                    .unwrap();
             }
             assert!(model.offload.shared().is_none());
         }
@@ -2932,8 +2998,17 @@ mod tests {
             },
             ..Default::default()
         };
-        let error =
-            unsafe { model.prepare_offload(&options, &progress, 1, None, NonZeroU64::MIN) }.unwrap_err();
+        let error = unsafe {
+            model.prepare_offload(
+                &options,
+                crate::model::ParallelismContract::Tp,
+                &progress,
+                1,
+                None,
+                NonZeroU64::MIN,
+            )
+        }
+        .unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }
 
@@ -3048,6 +3123,35 @@ mod tests {
         assert_eq!(copy_gate_policy(4, true, true, true), (false, true));
         // Single-rank / multi-host RoCE rank does not enable PCIe peer-access gating.
         assert_eq!(copy_gate_policy(1, false, false, false), (false, false));
+    }
+
+    #[test]
+    fn copy_gate_peer_callers_per_wave_scales_only_dp_ep_ranks() {
+        let tp = crate::model::ParallelismContract::Tp;
+        let dp4 = crate::model::ParallelismContract::DpEp {
+            world_size: 4,
+            ep_max_local_tokens: 4096,
+            ep_hetero_recv_tokens: 8192,
+            dp_ep_narrow_max_fleet_concurrency: 32,
+        };
+        let dp8 = crate::model::ParallelismContract::DpEp {
+            world_size: 8,
+            ep_max_local_tokens: 4096,
+            ep_hetero_recv_tokens: 8192,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        assert_eq!(copy_gate_peer_callers_per_wave(tp, 1), 1);
+        assert_eq!(copy_gate_peer_callers_per_wave(tp, 4), 1);
+        assert_eq!(copy_gate_peer_callers_per_wave(dp4, 4), 4);
+        assert_eq!(copy_gate_peer_callers_per_wave(dp8, 8), 8);
+
+        assert!(build_copy_gate(false, dp4, 4).is_none());
+        let tp_gate = build_copy_gate(true, tp, 4).expect("TP gate enabled");
+        assert_eq!(tp_gate.streak_limits(), (4, 64));
+        let dp4_gate = build_copy_gate(true, dp4, 4).expect("DP4-EP4 gate enabled");
+        assert_eq!(dp4_gate.streak_limits(), (16, 256));
+        let dp8_gate = build_copy_gate(true, dp8, 8).expect("DP8-EP8 gate enabled");
+        assert_eq!(dp8_gate.streak_limits(), (32, 512));
     }
 
     #[test]
@@ -3682,7 +3786,10 @@ mod identity_tests {
                 &[0, 1],
                 &LoadOptions {
                     prefix_cache: crate::offload::PrefixCacheOffload {
-                        memory_bytes: Some(1 << 20),
+                        pool: Some(crate::offload::PoolOptions {
+                            address: "127.0.0.1:9001".into(),
+                            ca: None,
+                        }),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -3692,13 +3799,13 @@ mod identity_tests {
             )
         }
         .err()
-        .expect("DP-EP with host prefix-cache offload must fail")
+        .expect("DP-EP with remote prefix-cache pool must fail")
         .to_string();
         assert!(
             off_err.contains(
-                "host prefix-cache offload is not supported with data-parallel expert-parallel serving"
+                "remote prefix-cache pools (--prefix-cache-pool) are not supported with data-parallel expert-parallel serving"
             ),
-            "unexpected prefix-cache offload DP-EP diagnostic: {off_err}"
+            "unexpected prefix-cache pool DP-EP diagnostic: {off_err}"
         );
         let _ = std::fs::remove_dir_all(&off_dir);
     }

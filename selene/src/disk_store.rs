@@ -115,7 +115,10 @@ pub enum TransportEvent {
 }
 
 /// Moves whole records between GPU ids and record files.
-pub trait DiskTransport {
+pub trait DiskTransport: Send {
+    /// Selects a single target rank for subsequent `store` / `fetch` transfer jobs on a
+    /// shared data-parallel single-host store (`None` targets every local rank).
+    fn set_target_rank(&mut self, _rank: Option<usize>) {}
     /// Stream a published GPU checkpoint into a new record file at `temporary`,
     /// renamed to `path` on completion. The record's pages are the last
     /// `header.tail_pages` entries of the checkpoint's chain.
@@ -301,6 +304,7 @@ enum Source {
         pages: Vec<PageId>,
         slot: StateSlotId,
         detect: bool,
+        target_rank: Option<usize>,
     },
     /// Caller-owned registered buffers already holding every record, and their checksums if known.
     Host {
@@ -835,7 +839,12 @@ impl OutboundRecord {
         let count = (self.header.tail_pages as usize - first).min(WINDOW_PAGES);
         let last = index + 1 == self.windows;
         let (buffers, phase, referenced) = match &self.source {
-            Source::Device { pages, slot, .. } if self.packed => {
+            Source::Device {
+                pages,
+                slot,
+                target_rank,
+                ..
+            } if self.packed => {
                 if !resources.transfer_space() {
                     return Ok(false);
                 }
@@ -847,6 +856,7 @@ impl OutboundRecord {
                 let win = crate::codec_copy::Window::capture(first_logical);
                 let capture = win.capture.clone().unwrap();
                 let job = copier::Job {
+                    target_rank: *target_rank,
                     codec: Some(win),
                     replication: Default::default(),
                     id,
@@ -872,7 +882,12 @@ impl OutboundRecord {
                     1,
                 )
             }
-            Source::Device { pages, slot, .. } => {
+            Source::Device {
+                pages,
+                slot,
+                target_rank,
+                ..
+            } => {
                 if !resources.transfer_space() {
                     return Ok(false);
                 }
@@ -880,6 +895,7 @@ impl OutboundRecord {
                     return Ok(false);
                 };
                 let job = copier::Job {
+                    target_rank: *target_rank,
                     codec: None,
                     replication: Default::default(),
                     id,
@@ -1470,6 +1486,7 @@ pub struct Staged {
     /// Consecutive `pump_all` passes with disk space where queued maintenance won no slot.
     maintenance_deferred: usize,
     events: Vec<TransportEvent>,
+    target_rank: Option<usize>,
     closed: bool,
 }
 
@@ -1497,6 +1514,7 @@ impl Staged {
             maintenance: VecDeque::new(),
             maintenance_deferred: 0,
             events: Vec::new(),
+            target_rank: None,
             closed: false,
         }
     }
@@ -1704,6 +1722,7 @@ impl Staged {
             pages,
             slot,
             detect,
+            target_rank: self.target_rank,
         };
         self.start_outbound(id, header, temporary, path, source);
         Ok(())
@@ -1976,6 +1995,10 @@ impl DiskTransport for Staged {
         Some(self)
     }
 
+    fn set_target_rank(&mut self, rank: Option<usize>) {
+        self.target_rank = rank;
+    }
+
     fn store(
         &mut self,
         id: super::JobId,
@@ -2016,7 +2039,7 @@ impl DiskTransport for Staged {
                 "the staged transport has no slot pool; records move only through caller-owned buffers",
             ));
         }
-        self.device.start_fetch(id, plan, ticket)?;
+        self.device.start_fetch(id, plan, ticket, self.target_rank)?;
         self.pump_device_inbound();
         Ok(())
     }
@@ -2143,6 +2166,7 @@ struct Outbound {
 
 struct Inbound {
     key: PrefixKey,
+    target_rank: Option<usize>,
     nodes: Vec<PrefixKey>,
     /// Nodes whose record files contribute at least one page or row.
     read_nodes: Vec<PrefixKey>,
@@ -2212,6 +2236,10 @@ pub struct DiskStore {
     reserved_records: usize,
     reserved_bytes: u64,
     transport: Box<dyn DiskTransport>,
+    target_rank: Option<usize>,
+    /// Maximum concurrent inbound records allowed in flight (`RECORDS_IN_FLIGHT`
+    /// by default; scaled by `world_size` for shared single-host DP-EP stores).
+    max_inbound: usize,
     stats: StoreStats,
     next_job: u64,
     geometry: Vec<CacheGeometry>,
@@ -2402,6 +2430,8 @@ impl DiskStore {
             reserved_records: 0,
             reserved_bytes: 0,
             transport,
+            target_rank: None,
+            max_inbound: RECORDS_IN_FLIGHT,
             stats: StoreStats::default(),
             next_job: 1,
             geometry,
@@ -3903,8 +3933,28 @@ impl DiskStore {
         }
     }
 
+    pub fn max_inbound(&self) -> usize {
+        self.max_inbound
+    }
+
+    pub fn set_max_inbound(&mut self, limit: usize) {
+        self.max_inbound = limit.max(1);
+    }
+
     /// Apply one transport completion to the index, counters, and rates.
     pub fn apply(&mut self, event: TransportEvent, events: &mut Vec<StoreEvent>) {
+        let mut ranked = Vec::new();
+        self.apply_with_ranks(event, &mut ranked);
+        events.extend(ranked.into_iter().map(|(_, event)| event));
+    }
+
+    /// Like [`Self::apply`], pairing each [`StoreEvent::Fetched`] with the
+    /// optional DP-EP target rank that submitted the transfer.
+    pub fn apply_with_ranks(
+        &mut self,
+        event: TransportEvent,
+        events: &mut Vec<(Option<usize>, StoreEvent)>,
+    ) {
         self.stats.progress += 1;
         match event {
             TransportEvent::Stored { id, result, header } => {
@@ -3915,10 +3965,14 @@ impl DiskStore {
                 {
                     self.stats.abandoned_stores += 1;
                 }
-                self.finish_outbound(id, result, header.map(|h| *h), true, events);
+                let mut plain = Vec::new();
+                self.finish_outbound(id, result, header.map(|h| *h), true, &mut plain);
+                events.extend(plain.into_iter().map(|ev| (None, ev)));
             }
             TransportEvent::StoreInvalidated { id, error } => {
-                self.finish_outbound(id, Err(error), None, false, events);
+                let mut plain = Vec::new();
+                self.finish_outbound(id, Err(error), None, false, &mut plain);
+                events.extend(plain.into_iter().map(|ev| (None, ev)));
             }
             TransportEvent::Fetched {
                 id,
@@ -3972,10 +4026,13 @@ impl DiskStore {
                         }
                     }
                 }
-                events.push(StoreEvent::Fetched {
-                    key: job.key,
-                    result,
-                });
+                events.push((
+                    job.target_rank,
+                    StoreEvent::Fetched {
+                        key: job.key,
+                        result,
+                    },
+                ));
             }
             TransportEvent::Truncated { id, result } | TransportEvent::Unlinked { id, result } => {
                 let Some(reclaim) = self.maintenance.remove(&id) else {
@@ -4124,6 +4181,11 @@ fn observe_inbound_rate(
 }
 
 impl HostStore for DiskStore {
+    fn set_target_rank(&mut self, rank: Option<usize>) {
+        self.target_rank = rank;
+        self.transport.set_target_rank(rank);
+    }
+
     fn reused(&mut self, key: PrefixKey) {
         self.index.touch(&key);
     }
@@ -4142,11 +4204,19 @@ impl HostStore for DiskStore {
     }
 
     fn can_fetch(&self, _hit: &HostHit) -> bool {
-        self.inbound.len() < RECORDS_IN_FLIGHT
+        self.inbound.len() < self.max_inbound
+    }
+
+    fn can_fetch_ranks(&self, _hit: &HostHit, ranks: usize) -> bool {
+        ranks > 0 && self.inbound.len().saturating_add(ranks) <= self.max_inbound
     }
 
     fn inbound_in_flight(&self) -> usize {
         self.inbound.len()
+    }
+
+    fn has_records(&self) -> bool {
+        self.committed_records > 0
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
@@ -4155,9 +4225,10 @@ impl HostStore for DiskStore {
                 "inbound ticket names a different key than the host hit",
             ));
         }
-        if self.inbound.len() >= RECORDS_IN_FLIGHT {
+        if self.inbound.len() >= self.max_inbound {
             return Err(invalid(format!(
-                "disk store already has {RECORDS_IN_FLIGHT} inbound records in flight"
+                "disk store already has {} inbound records in flight",
+                self.max_inbound
             )));
         }
         let chain = hit.chain;
@@ -4206,6 +4277,7 @@ impl HostStore for DiskStore {
             id,
             Inbound {
                 key: hit.key,
+                target_rank: self.target_rank,
                 nodes: chain.nodes,
                 read_nodes,
                 logical_bytes: self.layout.record_bytes(chain.pages as u64),
@@ -4219,6 +4291,13 @@ impl HostStore for DiskStore {
     }
 
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
+        let mut ranked = Vec::new();
+        self.poll_with_ranks(&mut ranked)?;
+        events.extend(ranked.into_iter().map(|(_, event)| event));
+        Ok(())
+    }
+
+    fn poll_with_ranks(&mut self, events: &mut Vec<(Option<usize>, StoreEvent)>) -> Result<()> {
         for key in self.index.expired(|node| !node.pinned()) {
             self.expire(key)?;
         }
@@ -4226,7 +4305,7 @@ impl HostStore for DiskStore {
         let mut completed = Vec::new();
         let polled = self.transport.poll(&mut completed);
         for event in completed {
-            self.apply(event, events);
+            self.apply_with_ranks(event, events);
         }
         self.flush_announcements();
         self.thin_rows();
@@ -4357,11 +4436,9 @@ mod tests {
     use crate::testing::{Ids, checkpoint, geometry as rank, pattern, test_directory};
     use crate::testing::{StoppedCopier, TestHistory as PrefixHistory};
     use std::{
-        cell::RefCell,
         fs,
         io::{Read as _, Seek, SeekFrom, Write as _},
         path::Path,
-        rc::Rc,
         time::UNIX_EPOCH,
     };
 
@@ -4475,9 +4552,24 @@ mod tests {
         receive_profiles: Vec<[u8; 32]>,
     }
 
+    #[derive(Clone, Default)]
+    struct SharedLog(std::sync::Arc<std::sync::Mutex<Log>>);
+
+    impl SharedLog {
+        fn new(log: Log) -> Self {
+            Self(std::sync::Arc::new(std::sync::Mutex::new(log)))
+        }
+        fn borrow(&self) -> std::sync::MutexGuard<'_, Log> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+        fn borrow_mut(&self) -> std::sync::MutexGuard<'_, Log> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+
     /// A transport that records what the store asks of it and replies with
     /// whatever events the test queues.
-    struct Recorder(Rc<RefCell<Log>>);
+    struct Recorder(SharedLog);
 
     impl Drop for Recorder {
         fn drop(&mut self) {
@@ -4571,7 +4663,7 @@ mod tests {
         ))
     }
 
-    fn store_with(scanned: Vec<Scanned>, limit: u64) -> (DiskStore, Rc<RefCell<Log>>) {
+    fn store_with(scanned: Vec<Scanned>, limit: u64) -> (DiskStore, SharedLog) {
         store_with_profiles(scanned, limit, Vec::new())
     }
 
@@ -4579,11 +4671,11 @@ mod tests {
         scanned: Vec<Scanned>,
         limit: u64,
         receive_profiles: Vec<[u8; 32]>,
-    ) -> (DiskStore, Rc<RefCell<Log>>) {
-        let log = Rc::new(RefCell::new(Log {
+    ) -> (DiskStore, SharedLog) {
+        let log = SharedLog::new(Log {
             receive_profiles,
             ..Log::default()
-        }));
+        });
         let store = DiskStore::new(
             crate::testing::directory_lock(&directory()).unwrap(),
             IDENTITY,
@@ -5484,7 +5576,7 @@ mod tests {
     }
 
     fn complete(
-        log: &Rc<RefCell<Log>>,
+        log: &SharedLog,
         event: TransportEvent,
         store: &mut DiskStore,
     ) -> Vec<StoreEvent> {
@@ -5494,7 +5586,7 @@ mod tests {
         events
     }
 
-    fn unlinked(log: &Rc<RefCell<Log>>) -> Vec<PathBuf> {
+    fn unlinked(log: &SharedLog) -> Vec<PathBuf> {
         log.borrow()
             .calls
             .iter()
@@ -6073,6 +6165,50 @@ mod tests {
         assert!(store.can_fetch(&hit));
         store.fetch(hit, ticket).unwrap();
         assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT);
+    }
+
+    #[test]
+    fn set_max_inbound_scales_concurrent_fetches_and_tracks_has_records() {
+        let geometry = geometry();
+        let directory = directory();
+        let (empty_store, _) = store_with(Vec::new(), 64 << 20);
+        assert!(!empty_store.has_records());
+        drop(empty_store);
+
+        let full = history(1000);
+        let root = header(&geometry, &full, 700, None);
+        let record = scanned(&directory, root, 0, true);
+        let bytes = record.bytes;
+        let (mut store, _log) = store_with(vec![record], 2 * bytes);
+        assert!(store.has_records());
+        assert_eq!(store.max_inbound(), RECORDS_IN_FLIGHT);
+
+        let scaled = RECORDS_IN_FLIGHT * 4;
+        store.set_max_inbound(scaled);
+        assert_eq!(store.max_inbound(), scaled);
+
+        let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        let ticket = InboundTicket {
+            key: hit.key,
+            pages: (100..100 + hit.pages as u32).map(PageId).collect(),
+            slot: StateSlotId(1),
+        };
+
+        // 4-rank parallel fan-out fits RECORDS_IN_FLIGHT concurrent returning prompts (32 in flight).
+        for wave in 0..RECORDS_IN_FLIGHT {
+            assert!(
+                store.can_fetch_ranks(&hit, 4),
+                "4-rank wave {wave} should fit inside scaled max_inbound={scaled}"
+            );
+            for rank in 0..4 {
+                store.set_target_rank(Some(rank));
+                store.fetch(hit.clone(), ticket.clone()).unwrap();
+            }
+        }
+        assert_eq!(store.stats().inbound_in_flight, scaled);
+        assert!(!store.can_fetch(&hit));
+        assert!(!store.can_fetch_ranks(&hit, 4));
+        assert!(store.fetch(hit, ticket).is_err());
     }
 
     #[test]
@@ -9498,7 +9634,7 @@ mod tests {
         )
     }
 
-    fn last_job_id(log: &Rc<RefCell<Log>>) -> JobId {
+    fn last_job_id(log: &SharedLog) -> JobId {
         match log.borrow().calls.last().expect("expected transport call") {
             Call::Empty { id, .. }
             | Call::Store { id, .. }
@@ -9510,7 +9646,7 @@ mod tests {
 
     fn parent_child_store(
         parent_row: bool,
-    ) -> (PrefixHistory, Header, Header, DiskStore, Rc<RefCell<Log>>) {
+    ) -> (PrefixHistory, Header, Header, DiskStore, SharedLog) {
         let full = history(192);
         let parent_header = if parent_row {
             endpoint_header(&geometry(), &full, 64, None)
@@ -10414,7 +10550,7 @@ mod tests {
             .set_len(b.row_segment)
             .unwrap();
 
-        let log = Rc::new(RefCell::new(Log::default()));
+        let log = SharedLog::default();
         let mut store = DiskStore::new(
             crate::testing::directory_lock(&dir).unwrap(),
             IDENTITY,
@@ -10589,7 +10725,7 @@ mod tests {
         let c1 = endpoint_header(&geom, &h1, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
         let c2 = endpoint_header(&geom, &h2, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
 
-        let log = Rc::new(RefCell::new(Log::default()));
+        let log = SharedLog::default();
         let mut store = DiskStore::new(
             crate::testing::directory_lock(&dir).unwrap(),
             IDENTITY,
@@ -10703,7 +10839,7 @@ mod tests {
         let c1 = endpoint_header(&geom, &h1, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
         let c2 = endpoint_header(&geom, &h2, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
 
-        let log = Rc::new(RefCell::new(Log::default()));
+        let log = SharedLog::default();
         let mut store = DiskStore::new(
             crate::testing::directory_lock(&dir).unwrap(),
             IDENTITY,

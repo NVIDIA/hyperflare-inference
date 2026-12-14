@@ -372,6 +372,9 @@ pub(crate) fn retry_once(failures: &mut u8) -> Retirement {
 /// `poll` and stops producing events. The worker then stops, so ids and pins
 /// held by transfers it cannot account for are never reused or released.
 pub trait HostStore {
+    /// Selects a single target rank for subsequent `store` / `fetch` transfer jobs on a
+    /// shared data-parallel single-host store (`None` targets every local rank).
+    fn set_target_rank(&mut self, _rank: Option<usize>) {}
     /// Deepest record chain extending `resident` and strictly below `before`.
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit>;
     /// Copy a published checkpoint. Only Queued promises an event and retains
@@ -388,11 +391,24 @@ pub trait HostStore {
     fn can_fetch(&self, _hit: &HostHit) -> bool {
         true
     }
+    /// Whether the store currently has enough in-flight restore headroom to
+    /// accept `ranks` concurrent rank restores of `hit` (used by shared DP-EP
+    /// Narrow lockstep fan-out).
+    fn can_fetch_ranks(&self, hit: &HostHit, ranks: usize) -> bool {
+        ranks > 0 && self.can_fetch(hit)
+    }
     /// Number of inbound restore transfers currently in flight.
     ///
     /// Lock-free alternative to [`Self::stats`] for admission gating.
     fn inbound_in_flight(&self) -> usize {
         0
+    }
+    /// Whether the store currently holds at least one lookup-visible record.
+    ///
+    /// Defaults to `true` so custom or remote stores are always probed; local
+    /// stores override this to let empty-store fast paths skip lookup overhead.
+    fn has_records(&self) -> bool {
+        true
     }
     /// Refresh the indexed host record for a GPU checkpoint used at admission
     /// or refreshed on request completion. An absent key needs no copy-out.
@@ -403,6 +419,15 @@ pub trait HostStore {
     /// completions: transfers may still be running, and the worker must stop
     /// rather than free the ids and pins they hold.
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()>;
+    /// Like [`Self::poll`], pairing each [`StoreEvent::Fetched`] with the
+    /// optional DP-EP target rank that submitted the transfer so a shared
+    /// single-host store can demux concurrent same-key multi-rank restores.
+    fn poll_with_ranks(&mut self, events: &mut Vec<(Option<usize>, StoreEvent)>) -> Result<()> {
+        let mut plain = Vec::new();
+        self.poll(&mut plain)?;
+        events.extend(plain.into_iter().map(|event| (None, event)));
+        Ok(())
+    }
     fn stats(&self) -> StoreStats;
     /// Drain transfers, join threads, and finish pending disk writes.
     /// On failure the caller must retain the store: transfer jobs may still

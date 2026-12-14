@@ -1322,6 +1322,7 @@ pub(super) fn plan_prefix_cache_overhead(
     cfg: &crate::offload::PrefixCacheOffload,
     geometry: &[CacheGeometry],
     rank_count: usize,
+    data_parallel_shared: bool,
     active: usize,
     input_window: u64,
     source_window: u64,
@@ -1418,7 +1419,12 @@ pub(super) fn plan_prefix_cache_overhead(
         0
     };
     let (device_bytes, offload_host, tier_host) = if cfg.enabled() {
-        let layout = flare_selene::Layout::new(geometry)?;
+        let layout_geometry = if data_parallel_shared && !geometry.is_empty() {
+            &geometry[..1]
+        } else {
+            geometry
+        };
+        let layout = flare_selene::Layout::new(layout_geometry)?;
         let staging = input_window;
         let initial_budget = initial_host_budget(if capture {
             0
@@ -1426,10 +1432,14 @@ pub(super) fn plan_prefix_cache_overhead(
             cfg.memory_bytes.unwrap_or(0)
         })?;
         let (device, tier_host) = cfg.headroom_with_inputs_for_budget(
-            rank_count,
+            if data_parallel_shared { 1 } else { rank_count },
             &layout,
             crate::offload::PrepareInputs {
-                max_active: active,
+                max_active: if data_parallel_shared {
+                    active.saturating_mul(rank_count.max(1))
+                } else {
+                    active
+                },
                 input_staging: staging,
                 shard,
                 integrated,
@@ -2355,6 +2365,7 @@ impl NativeModel {
             cfg,
             &geometry,
             self.ranks.len(),
+            parallelism.is_dp_ep(),
             active,
             input_window,
             source_window,
@@ -4153,10 +4164,125 @@ mod tests {
         let pages = 128;
         let required = (pages + layout.row_slots() as u64) * layout.page_record_bytes;
         let plan = |budget| plan_prefix_cache_overhead(
-            &cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(budget),
+            &cfg, &geometry, 1, false, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(budget),
         );
         assert!(matches!(plan(required - 1), Err(crate::Error::Execution(crate::ExecutionError::Capacity(_)))));
         assert!(plan(required).is_ok());
+    }
+
+    #[test]
+    fn dp_ep_shared_prefix_cache_overhead_uses_single_rank_layout_and_portable_headroom() {
+        let geometry = vec![flare_selene::testing::geometry(64, &[("kv", 32 << 20)], 8 << 20); 4];
+        let mem_only = crate::offload::PrefixCacheOffload {
+            memory_bytes: Some(128 << 30),
+            ..Default::default()
+        };
+        let tp_plan = plan_prefix_cache_overhead(
+            &mem_only,
+            &geometry,
+            4,
+            false,
+            64,
+            0,
+            0,
+            None,
+            false,
+            NonZeroU64::new(2048),
+            2048,
+            |_| Ok(256 << 30),
+        )
+        .unwrap();
+        let dp_ep_plan = plan_prefix_cache_overhead(
+            &mem_only,
+            &geometry,
+            4,
+            true,
+            64,
+            0,
+            0,
+            None,
+            false,
+            NonZeroU64::new(2048),
+            2048,
+            |_| Ok(256 << 30),
+        )
+        .unwrap();
+        // Memory-only TP splits the 128 GiB slab across 4 ranks (32 GiB / 512 = 64 MiB/GPU),
+        // whereas shared DP-EP registers one portable 128 GiB pool across all 4 GPUs
+        // (128 GiB / 512 = 256 MiB/GPU).
+        assert!(
+            dp_ep_plan.device_bytes > tp_plan.device_bytes + (128 << 20),
+            "expected portable shared DP-EP page-table headroom > split TP headroom: dp_ep={} tp={}",
+            dp_ep_plan.device_bytes,
+            tp_plan.device_bytes,
+        );
+
+        let with_disk = crate::offload::PrefixCacheOffload {
+            memory_bytes: Some(16 << 30),
+            disk: Some(std::path::PathBuf::from("/tmp/dp-ep-disk-plan")),
+            disk_limit: Some(128 << 30),
+            ..Default::default()
+        };
+        let tp_disk = plan_prefix_cache_overhead(
+            &with_disk,
+            &geometry,
+            4,
+            false,
+            64,
+            0,
+            0,
+            None,
+            false,
+            NonZeroU64::new(2048),
+            2048,
+            |_| Ok(256 << 30),
+        )
+        .unwrap();
+        let dp_ep_disk = plan_prefix_cache_overhead(
+            &with_disk,
+            &geometry,
+            4,
+            true,
+            64,
+            0,
+            0,
+            None,
+            false,
+            NonZeroU64::new(2048),
+            2048,
+            |_| Ok(256 << 30),
+        )
+        .unwrap();
+        let single_rank_disk = plan_prefix_cache_overhead(
+            &with_disk,
+            &geometry[..1],
+            1,
+            false,
+            64,
+            0,
+            0,
+            None,
+            false,
+            NonZeroU64::new(2048),
+            2048,
+            |_| Ok(256 << 30),
+        )
+        .unwrap();
+        // With disk enabled, shared DP-EP sizes intake slots against the 1-rank record layout
+        // scaled by fleet concurrency (`rank_count * active`), which exceeds a single-rank store's
+        // intake while remaining strictly below a 4-rank TP record layout's intake.
+        assert!(
+            dp_ep_disk.tier_host > single_rank_disk.tier_host,
+            "expected shared DP-EP fleet disk intake > single-rank intake: dp_ep={} single={}",
+            dp_ep_disk.tier_host,
+            single_rank_disk.tier_host,
+        );
+        assert!(
+            dp_ep_disk.tier_host < tp_disk.tier_host,
+            "expected shared DP-EP 1-rank fleet disk intake < 4-rank TP intake: dp_ep={} tp={}",
+            dp_ep_disk.tier_host,
+            tp_disk.tier_host,
+        );
     }
 
     #[test]

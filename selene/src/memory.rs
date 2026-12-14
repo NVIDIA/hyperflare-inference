@@ -317,6 +317,8 @@ struct Outbound {
 #[derive(Debug)]
 struct Inbound {
     key: PrefixKey,
+    /// Optional DP-EP rank that owns this inbound transfer's destination GPU IDs.
+    target_rank: Option<usize>,
     /// Chain nodes pinned for the transfer, ascending.
     nodes: Vec<PrefixKey>,
     /// Tokens the restore saves over recomputation.
@@ -379,8 +381,10 @@ struct Core {
     pending_compress: VecDeque<CompressTask>,
     outbound: BTreeMap<JobId, Outbound>,
     inbound: BTreeMap<JobId, Inbound>,
-    /// Publications waiting for the copy-out of the named parent key.
-    deferred: Vec<(PrefixKey, PublishedCheckpoint)>,
+    /// Optional single-rank target stamped onto transfer jobs for shared DP-EP stores.
+    target_rank: Option<usize>,
+    /// Publications waiting for the copy-out of the named parent key (with originating rank).
+    deferred: Vec<(PrefixKey, Option<usize>, PublishedCheckpoint)>,
     stats: StoreStats,
     outbound_rate: Rate,
     inbound_rate: Rate,
@@ -452,6 +456,7 @@ impl Core {
             pending_compress: VecDeque::new(),
             outbound: BTreeMap::new(),
             inbound: BTreeMap::new(),
+            target_rank: None,
             deferred: Vec::new(),
             stats: StoreStats::default(),
             outbound_rate: Rate::new(INITIAL_MEMORY_RATE),
@@ -493,7 +498,7 @@ impl Core {
     fn deferred_key(&self, key: &PrefixKey) -> bool {
         self.deferred
             .iter()
-            .any(|(_, checkpoint)| checkpoint.key == *key)
+            .any(|(_, _, checkpoint)| checkpoint.key == *key)
     }
 
     /// The key is indexed, or waits for its parent, so its bytes exist or will.
@@ -583,7 +588,7 @@ impl Core {
         if !self.flat
             && let ParentChoice::Waiting(ancestor) = self.select_parent(checkpoint)
         {
-            self.deferred.push((ancestor, checkpoint.clone()));
+            self.deferred.push((ancestor, self.target_rank, checkpoint.clone()));
             return Ok(true);
         }
         let (parent, tail) = self.shape(checkpoint);
@@ -662,7 +667,7 @@ impl Core {
             .row
             .as_ref()
             .map(|slots| (checkpoint.slot, self.pool.addresses(slots)));
-        let mut queued = windows(id, Direction::Out, pages, row);
+        let mut queued = windows_for_rank(id, Direction::Out, pages, row, self.target_rank);
         let first_page =
             (checkpoint.key.consumed_tokens / self.layout.page_tokens).saturating_sub(tail.len() as u64);
         let mut captures = Vec::new();
@@ -869,11 +874,12 @@ impl Core {
         let addresses = self.pool.addresses(&slots);
         self.index[&key].location.row = Some(slots);
         let id = self.next_job();
-        let mut queued = windows(
+        let mut queued = windows_for_rank(
             id,
             Direction::Out,
             std::iter::empty(),
             Some((checkpoint.slot, addresses.clone())),
+            self.target_rank,
         );
         let mut captures = Vec::new();
         if self.codec_enabled
@@ -1005,7 +1011,7 @@ impl Core {
                 }
             }
         }
-        for (parent_key, _) in &self.deferred {
+        for (parent_key, _, _) in &self.deferred {
             let mut cursor = Some(*parent_key);
             while let Some(anc) = cursor {
                 if !active_ancestors.insert(anc) {
@@ -2212,7 +2218,7 @@ impl Core {
         if self
             .inbound
             .values()
-            .any(|inbound| inbound.key == ticket.key)
+            .any(|inbound| inbound.key == ticket.key && inbound.target_rank == self.target_rank)
         {
             return Err(invalid("an inbound transfer for this key is in flight"));
         }
@@ -2293,7 +2299,13 @@ impl Core {
         let mut queued = VecDeque::new();
         let last = groups.len() - 1;
         for (i, (packed, pages)) in groups.into_iter().enumerate() {
-            let mut group = windows(id, Direction::In, pages, row.clone().filter(|_| i == last));
+            let mut group = windows_for_rank(
+                id,
+                Direction::In,
+                pages,
+                row.clone().filter(|_| i == last),
+                self.target_rank,
+            );
             for job in &mut group {
                 job.replication = crate::record::Replication {
                     pages: packed,
@@ -2311,6 +2323,7 @@ impl Core {
             id,
             Inbound {
                 key: ticket.key,
+                target_rank: self.target_rank,
                 nodes: chain.nodes.clone(),
                 tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
                 pages: chain.pages,
@@ -2394,6 +2407,7 @@ impl Core {
                 };
                 if ids.is_empty() && is_last {
                     queued.push_back(Job {
+                        target_rank: self.target_rank,
                         codec: Some(crate::codec_copy::Window::restore_pinned(0, row_packets)),
                         replication: Default::default(),
                         id,
@@ -2422,6 +2436,7 @@ impl Core {
                             None
                         };
                         queued.push_back(Job {
+                            target_rank: self.target_rank,
                             codec: Some(crate::codec_copy::Window::restore_pinned(
                                 logical_cursor,
                                 packets,
@@ -2444,11 +2459,12 @@ impl Core {
                         self.pool.addresses(record.row.as_ref().unwrap()),
                     )
                 });
-                let mut group = windows(
+                let mut group = windows_for_rank(
                     id,
                     Direction::In,
                     ids.iter().copied().zip(addresses),
                     row,
+                    self.target_rank,
                 );
                 for job in &mut group {
                     job.replication = crate::record::Replication {
@@ -2468,6 +2484,7 @@ impl Core {
             id,
             Inbound {
                 key: ticket.key,
+                target_rank: self.target_rank,
                 nodes: chain.nodes.clone(),
                 tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
                 pages: chain.pages,
@@ -2527,17 +2544,28 @@ impl Core {
 
     /// Finish every record whose windows have all replied, then start the
     /// publications that waited for a finished copy-out.
+    #[cfg(test)]
     fn settle(&mut self, events: &mut Vec<StoreEvent>) {
+        let mut ranked = Vec::new();
+        self.settle_with_ranks(&mut ranked);
+        events.extend(ranked.into_iter().map(|(_, event)| event));
+    }
+
+    fn settle_with_ranks(&mut self, events: &mut Vec<(Option<usize>, StoreEvent)>) {
         let done: Vec<JobId> = self
             .outbound
             .iter()
             .filter(|(_, outbound)| outbound.pending.done())
             .map(|(id, _)| *id)
             .collect();
-        for id in done {
-            if let Some(outbound) = self.outbound.remove(&id) {
-                self.finish_outbound(outbound, events);
+        if !done.is_empty() {
+            let mut outbound_events = Vec::new();
+            for id in done {
+                if let Some(outbound) = self.outbound.remove(&id) {
+                    self.finish_outbound(outbound, &mut outbound_events);
+                }
             }
+            events.extend(outbound_events.into_iter().map(|event| (None, event)));
         }
         let done: Vec<JobId> = self
             .inbound
@@ -2547,7 +2575,7 @@ impl Core {
             .collect();
         for id in done {
             if let Some(inbound) = self.inbound.remove(&id) {
-                self.finish_inbound(inbound, events);
+                self.finish_inbound_with_ranks(inbound, events);
             }
         }
         self.thin_rows();
@@ -2737,29 +2765,33 @@ impl Core {
         let mut finished = vec![*finished];
         while let Some(parent) = finished.pop() {
             let mut waiting = Vec::new();
-            self.deferred.retain(|(waited, checkpoint)| {
+            self.deferred.retain(|(waited, rank, checkpoint)| {
                 if *waited == parent {
-                    waiting.push(checkpoint.clone());
+                    waiting.push((*rank, checkpoint.clone()));
                     false
                 } else {
                     true
                 }
             });
-            for checkpoint in waiting {
+            for (rank, checkpoint) in waiting {
                 // The ancestor that finished may have failed, leaving a deeper one
                 // still copying out to wait for.
                 if let ParentChoice::Waiting(ancestor) = self.select_parent(&checkpoint) {
-                    self.deferred.push((ancestor, checkpoint));
+                    self.deferred.push((ancestor, rank, checkpoint));
                     continue;
                 }
+                let saved_rank = self.target_rank;
+                self.target_rank = rank;
                 let (parent, tail) = self.shape(&checkpoint);
-                let result = match self.start_record(
+                let start_res = self.start_record(
                     &checkpoint,
                     parent,
                     tail,
                     true,
                     self.needs_row(&checkpoint, parent),
-                ) {
+                );
+                self.target_rank = saved_rank;
+                let result = match start_res {
                     Ok(true) => {
                         self.count_copy(&checkpoint, parent, tail.len());
                         continue;
@@ -2785,10 +2817,15 @@ impl Core {
         }
     }
 
-    fn finish_inbound(&mut self, inbound: Inbound, events: &mut Vec<StoreEvent>) {
+    fn finish_inbound_with_ranks(
+        &mut self,
+        inbound: Inbound,
+        events: &mut Vec<(Option<usize>, StoreEvent)>,
+    ) {
         self.stats.progress += 1;
         let Inbound {
             key,
+            target_rank,
             nodes,
             tokens,
             pending,
@@ -2816,7 +2853,7 @@ impl Core {
                 Err(error)
             }
         };
-        events.push(StoreEvent::Fetched { key, result });
+        events.push((target_rank, StoreEvent::Fetched { key, result }));
     }
 
     /// Drop every transfer in progress: unready records leave the index and
@@ -2875,11 +2912,22 @@ impl Core {
 /// Split a record into transfer windows of at most [`WINDOW_PAGES`] pages,
 /// attaching the row to the last one. A row alone needs one window. An empty
 /// link needs none.
+#[cfg(test)]
 fn windows(
     id: JobId,
     direction: Direction,
     pages: impl IntoIterator<Item = (PageId, usize)>,
     row: Option<(StateSlotId, Vec<usize>)>,
+) -> VecDeque<Job> {
+    windows_for_rank(id, direction, pages, row, None)
+}
+
+fn windows_for_rank(
+    id: JobId,
+    direction: Direction,
+    pages: impl IntoIterator<Item = (PageId, usize)>,
+    row: Option<(StateSlotId, Vec<usize>)>,
+    target_rank: Option<usize>,
 ) -> VecDeque<Job> {
     let pages: Vec<(PageId, usize)> = pages.into_iter().collect();
     let mut queued = VecDeque::with_capacity(pages.len().div_ceil(WINDOW_PAGES).max(1));
@@ -2887,6 +2935,7 @@ fn windows(
     while let Some(chunk) = chunks.next() {
         let last = chunks.peek().is_none();
         queued.push_back(Job {
+            target_rank,
             codec: None,
             replication: Default::default(),
             id,
@@ -2898,6 +2947,7 @@ fn windows(
     }
     if queued.is_empty() && row.is_some() {
         queued.push_back(Job {
+            target_rank,
             codec: None,
             replication: Default::default(),
             id,
@@ -3328,7 +3378,7 @@ pub struct MemoryStore {
     /// Reply scratch reused across polls.
     replies: Vec<Reply>,
     /// Completions produced outside `poll`, delivered by the next `poll`.
-    events: Vec<StoreEvent>,
+    events: Vec<(Option<usize>, StoreEvent)>,
 }
 
 impl MemoryStore {
@@ -4143,7 +4193,7 @@ impl MemoryStore {
             .unwrap_or_else(PoisonError::into_inner);
         self.core.pump(&mut |job| transfers.submit(job));
         drop(transfers);
-        self.core.settle(&mut self.events);
+        self.core.settle_with_ranks(&mut self.events);
     }
 }
 
@@ -4211,8 +4261,16 @@ impl HostStore for MemoryStore {
         })
     }
 
+    fn set_target_rank(&mut self, rank: Option<usize>) {
+        self.core.target_rank = rank;
+    }
+
     fn inbound_in_flight(&self) -> usize {
         self.core.inbound.len()
+    }
+
+    fn has_records(&self) -> bool {
+        !self.core.index.is_empty()
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
@@ -4220,8 +4278,17 @@ impl HostStore for MemoryStore {
     }
 
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
+        let mut ranked = Vec::new();
+        self.poll_with_ranks(&mut ranked)?;
+        events.extend(ranked.into_iter().map(|(_, event)| event));
+        Ok(())
+    }
+
+    fn poll_with_ranks(&mut self, events: &mut Vec<(Option<usize>, StoreEvent)>) -> Result<()> {
         events.append(&mut self.events);
-        self.drain_compressed(events);
+        let mut plain = Vec::new();
+        self.drain_compressed(&mut plain);
+        events.extend(plain.drain(..).map(|event| (None, event)));
         self.transfers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -4229,8 +4296,9 @@ impl HostStore for MemoryStore {
         for reply in self.replies.drain(..) {
             self.core.absorb(reply);
         }
-        self.core.settle(events);
-        self.drain_compressed(events);
+        self.core.settle_with_ranks(events);
+        self.drain_compressed(&mut plain);
+        events.extend(plain.drain(..).map(|event| (None, event)));
         self.pump();
         events.append(&mut self.events);
         // Inside a composite the disk index supplies parents, so it flushes.
@@ -4348,7 +4416,7 @@ impl crate::store::TierStore for MemoryStore {
             let deferred: u64 = core
                 .deferred
                 .iter()
-                .map(|(_, copy)| record_bytes(copy.tail_pages, true))
+                .map(|(_, _, copy)| record_bytes(copy.tail_pages, true))
                 .sum();
             resident += deferred;
             count += core.deferred.len();

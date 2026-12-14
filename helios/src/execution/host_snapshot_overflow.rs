@@ -1568,7 +1568,6 @@ fn format_partial_allocation_warning(
     ))
 }
 
-#[cfg(test)]
 fn resolve_host_snapshot_device_address(
     row_index: u64,
     execution_rows: u32,
@@ -1610,12 +1609,50 @@ fn resolve_host_snapshot_device_address(
 
 struct HostChunk {
     host: PinnedHost,
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    device_address: Option<u64>,
 }
 
 struct HostSnapshotChunks {
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     geometry: HostChunkGeometry,
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    row_bytes: usize,
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    execution_rows: u32,
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    usable_kv_pages: u32,
     chunks: Vec<HostChunk>,
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    device_addresses: Vec<Option<u64>>,
+}
+
+impl crate::offload::RowAddressResolver for HostSnapshotChunks {
+    fn resolve_row_address(&self, row_index: u64) -> flare_selene::Result<Option<u64>> {
+        resolve_host_snapshot_device_address(
+            row_index,
+            self.execution_rows,
+            self.geometry.host_rows(),
+            self.geometry.chunk_rows(),
+            self.row_bytes,
+            &self.device_addresses,
+        )
+    }
+
+    fn execution_rows(&self) -> u32 {
+        self.execution_rows
+    }
+
+    fn host_rows(&self) -> u32 {
+        self.geometry.host_rows()
+    }
+
+    fn usable_kv_pages(&self) -> u32 {
+        self.usable_kv_pages
+    }
+
+    fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
 }
 
 /// Pure allocation, event-creation, warning-dispatch, and rewriter-assembly seam backing
@@ -1680,12 +1717,19 @@ impl HostSnapshotOverflow {
         let Some((rewriter, geometry, chunks, restore_ready)) = allocate_overflow_with(
             plan,
             |nbytes| {
-                let host = if device_mapped {
-                    stream.mapped_host_buffer(nbytes)?
+                if device_mapped {
+                    let host = stream.mapped_host_buffer(nbytes)?;
+                    let device_address = stream.mapped_address(&host)? as u64;
+                    Ok(HostChunk {
+                        host,
+                        device_address: Some(device_address),
+                    })
                 } else {
-                    stream.host_buffer(nbytes)?
-                };
-                Ok(HostChunk { host })
+                    Ok(HostChunk {
+                        host: stream.host_buffer(nbytes)?,
+                        device_address: None,
+                    })
+                }
             },
             || stream.event(),
             |warning| eprintln!("warning: {warning}"),
@@ -1693,12 +1737,27 @@ impl HostSnapshotOverflow {
         else {
             return Ok(None);
         };
+        let device_addresses = chunks.iter().map(|c| c.device_address).collect();
 
         Ok(Some(Self {
             rewriter,
-            chunks: Arc::new(HostSnapshotChunks { geometry, chunks }),
+            chunks: Arc::new(HostSnapshotChunks {
+                geometry,
+                row_bytes: plan.row_bytes,
+                execution_rows: plan.execution_rows,
+                usable_kv_pages: plan.usable_kv_pages,
+                chunks,
+                device_addresses,
+            }),
             restore_ready,
         }))
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn row_backing(&self) -> Option<Arc<dyn crate::offload::RowAddressResolver>> {
+        (!self.chunks.device_addresses.is_empty()
+            && self.chunks.device_addresses.iter().all(Option::is_some))
+        .then(|| Arc::clone(&self.chunks) as Arc<dyn crate::offload::RowAddressResolver>)
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]

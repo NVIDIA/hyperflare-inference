@@ -564,7 +564,7 @@ impl Incoming {
             outcome: RequestOutcome::new(self.metrics.clone(), false),
             metrics: self.metrics.clone(),
             observation: self.observation,
-            host_lookup: false,
+            host_lookup: self.host_lookup,
             readmitted: self.readmitted,
             prompt_score_end: self.prompt_score_end,
             prompt_scored: self.prompt_scored,
@@ -2216,16 +2216,51 @@ impl<'a> Worker<'a> {
         if !executor.has_copy_gate() || self.store.is_none() {
             return;
         }
+        let urgent = self.wants_offload_background_urgent();
+        if urgent != self.offload_background_urgent {
+            self.offload_background_urgent = urgent;
+            executor.set_offload_background_urgent(urgent);
+        }
+    }
+
+    fn wants_offload_background_urgent(&self) -> bool {
+        if self.store.is_none() {
+            return false;
+        }
         let outbound_active = self.store_outbound_in_flight > 0 || !self.exports.is_empty();
-        let urgent = outbound_active
+        outbound_active
             && self.scheduler.has_pinned_checkpoints()
             && (!self.deferred_copyouts.is_empty()
                 || self.scheduler.has_pinned_eviction_pressure()
                 || self.pending.iter().any(|r| r.blocked.is_some())
-                || self.parked.iter().any(|(r, _)| r.blocked.is_some()));
-        if urgent != self.offload_background_urgent {
-            self.offload_background_urgent = urgent;
-            executor.set_offload_background_urgent(urgent);
+                || self.parked.iter().any(|(r, _)| r.blocked.is_some()))
+    }
+
+    fn has_store_in_flight(&self) -> bool {
+        self.store.as_ref().is_some_and(|store| {
+            let stats = store.stats();
+            stats.outbound_in_flight > 0
+                || stats.inbound_in_flight > 0
+                || !self.exports.is_empty()
+                || self.scheduler.stats().inbound_waiting > 0
+        })
+    }
+
+    /// Forward eviction and reuse notices to an attached local host store during
+    /// active Narrow execution without pinning GPU checkpoints or submitting new
+    /// outbound transfers mid-wave.
+    fn drain_narrow_store_notices(&mut self) {
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        for evicted in self.scheduler.take_evictions() {
+            store.evicted(evicted.key, evicted.heir.as_ref());
+        }
+        if self.scheduler.take_evictions_lost() {
+            store.evictions_lost();
+        }
+        for key in self.scheduler.take_reused() {
+            store.reused(key);
         }
     }
 
@@ -3495,6 +3530,7 @@ impl<'a> Worker<'a> {
         rank: usize,
         coordinator: &crate::execution::dp_ep::DpEpCoordinator,
         fleet_metrics: &dp_ep_runtime::DpEpFleetMetrics,
+        dual: &dp_ep_runtime::DualModeIngress,
     ) -> Result<bool> {
         let mut hit_capacity = false;
         let parked_len = self.parked.len();
@@ -3502,7 +3538,7 @@ impl<'a> Worker<'a> {
             let Some((incoming, parked)) = self.parked.pop_front() else {
                 break;
             };
-            match self.admit_narrow_item(rank, incoming, Some(parked), coordinator)? {
+            match self.admit_narrow_item(rank, incoming, Some(parked), coordinator, Some(dual))? {
                 NarrowAdmitOutcome::Admitted { owned_cache_delta } => {
                     fleet_metrics.record_owned_cache(owned_cache_delta);
                 }
@@ -3528,7 +3564,7 @@ impl<'a> Worker<'a> {
                 let Some(incoming) = self.pending.pop_front() else {
                     break;
                 };
-                match self.admit_narrow_item(rank, incoming, None, coordinator)? {
+                match self.admit_narrow_item(rank, incoming, None, coordinator, Some(dual))? {
                     NarrowAdmitOutcome::Admitted { owned_cache_delta } => {
                         fleet_metrics.record_owned_cache(owned_cache_delta);
                     }
@@ -3569,6 +3605,7 @@ impl<'a> Worker<'a> {
         mut incoming: Incoming,
         parked: Option<Parked<'a>>,
         coordinator: &crate::execution::dp_ep::DpEpCoordinator,
+        dual: Option<&dp_ep_runtime::DualModeIngress>,
     ) -> Result<NarrowAdmitOutcome> {
         use crate::execution::dp_ep::{
             NarrowCommitConsensus, NarrowCommittedAdmission, NarrowPrefixConsensus,
@@ -3615,13 +3652,70 @@ impl<'a> Worker<'a> {
             }
         };
         let mut plan = plan_result.expect("Admit consensus guarantees local plan succeeded");
-        let expected_prefix = plan.resident_tokens();
-        let mut cold_retry = if use_prefix {
+        if !use_prefix {
+            plan.clear_lookup();
+        }
+        let mut host_hit: Option<flare_selene::HostHit> = None;
+        if let Some(dual) = dual
+            && dual.shared_host_store()
+            && dual.narrow_cycle_store_nonempty()
+            && incoming.prompt.conditioned_inputs.is_empty()
+            && plan.resident_tokens() < plan.history().token_count()
+        {
+            let rank0_hit = if rank == 0 && incoming.host_lookup && self.store.is_some() {
+                let store = self.store.as_mut().unwrap();
+                let mut before = u64::MAX;
+                let mut selected = None;
+                let mut cost_samples = Vec::new();
+                while let Some(hit) =
+                    store.lookup(plan.history(), plan.resident_tokens(), before)
+                {
+                    let missing_tokens = hit.consumed_tokens.saturating_sub(plan.resident_tokens());
+                    let prefill_saved_seconds = estimated_prefill_saved_seconds(
+                        &self.scheduler,
+                        &spec,
+                        &incoming.prompt.data.spans,
+                        &[],
+                        plan.resident_tokens(),
+                        hit.consumed_tokens,
+                        self.prefill_rate,
+                    );
+                    let source = row_restore_source(&hit);
+                    let transfer_seconds = if hit.pages == 0 {
+                        hit.estimated_seconds
+                            .max(self.row_restore_latency.estimate_seconds(source))
+                    } else {
+                        hit.estimated_seconds
+                    };
+                    cost_samples.push((missing_tokens, transfer_seconds, prefill_saved_seconds));
+                    if flare_selene::worth_restore(transfer_seconds, prefill_saved_seconds) {
+                        if self.scheduler.has_inbound_ticket(&hit.key)
+                            || store.can_fetch_ranks(&hit, dual.world_size())
+                        {
+                            selected = Some(hit);
+                        }
+                        break;
+                    }
+                    before = hit.consumed_tokens;
+                }
+                for &(missing, transfer, saved) in &cost_samples {
+                    self.metrics.host_lookup_cost(missing, transfer, saved);
+                }
+                self.scheduler.record_host_lookup();
+                selected
+            } else {
+                None
+            };
+            host_hit = dual.agree_narrow_host_hit(rank, coordinator, rank0_hit)?;
+        }
+        let expected_prefix = host_hit
+            .as_ref()
+            .map_or(plan.resident_tokens(), |hit| hit.consumed_tokens);
+        let mut cold_retry = if use_prefix || host_hit.is_some() {
             let mut cold_plan = plan.clone();
             cold_plan.clear_lookup();
             Some((spec.clone(), cold_plan))
         } else {
-            plan.clear_lookup();
             None
         };
         let checkpoint_accounting = parked
@@ -3634,7 +3728,7 @@ impl<'a> Worker<'a> {
                 Ok(admitted) => {
                     let live = scheduler.request(admitted.handle)?;
                     let is_restore = match live.phase {
-                        RequestPhase::Restore => true,
+                        RequestPhase::Restore | RequestPhase::Inbound => true,
                         RequestPhase::Initialize => false,
                         other => {
                             return Err(Error::execution(
@@ -3655,29 +3749,44 @@ impl<'a> Worker<'a> {
                 Err(error) => Err(error.clone()),
             }
         };
+        let rollback_tentative = |scheduler: &mut RequestScheduler,
+                                  admitted: &mut Result<crate::scheduler::Admitted>| {
+            if let Ok(adm) = admitted {
+                if let Some(ticket) = adm.ticket.take() {
+                    let _ = scheduler.finish_inbound(ticket.key, false);
+                } else {
+                    let _ = scheduler.cancel(adm.handle);
+                }
+            }
+        };
         let abort_state = |scheduler: &mut RequestScheduler,
-                           admitted: Result<crate::scheduler::Admitted>,
+                           mut admitted: Result<crate::scheduler::Admitted>,
                            msg: String|
          -> Error {
-            if let Ok(admitted) = admitted {
-                let _ = scheduler.cancel(admitted.handle);
-            }
+            rollback_tentative(scheduler, &mut admitted);
             let err = Error::execution(ExecutionError::State, msg);
             coordinator.abort(err.clone());
             err
         };
+        let inbound_req = host_hit
+            .as_ref()
+            .map(|hit| crate::scheduler::InboundRequest {
+                key: hit.key,
+                consumed_tokens: hit.consumed_tokens,
+                pages: hit.pages,
+            });
         let mut admitted = self.scheduler.admit_planned_with_checkpoint_accounting(
             spec,
             plan,
-            None,
+            inbound_req,
             checkpoint_accounting.clone(),
         );
         let mut retried_cold = false;
-        let handle = loop {
+        let (handle, mut inbound_ticket) = loop {
             let local_commit = describe_commit(&self.scheduler, &admitted);
             match coordinator.agree_narrow_commit(rank, local_commit)? {
                 NarrowCommitConsensus::Committed(committed) => {
-                    let restore_allowed = use_prefix && !retried_cold;
+                    let restore_allowed = (use_prefix || host_hit.is_some()) && !retried_cold;
                     let valid = if committed.is_restore {
                         restore_allowed && committed.consumed_tokens == expected_prefix
                     } else {
@@ -3693,17 +3802,12 @@ impl<'a> Worker<'a> {
                             ),
                         ));
                     }
-                    break admitted
-                        .expect("Committed consensus guarantees handle")
-                        .handle;
+                    let committed_adm = admitted.expect("Committed consensus guarantees handle");
+                    break (committed_adm.handle, committed_adm.ticket);
                 }
                 NarrowCommitConsensus::RetryCold => {
-                    if let Ok(adm) = admitted
-                        && let Err(err) = self.scheduler.cancel(adm.handle)
-                    {
-                        coordinator.abort(err.clone());
-                        return Err(err);
-                    }
+                    rollback_tentative(&mut self.scheduler, &mut admitted);
+                    host_hit = None;
                     let Some((cold_spec, cold_plan)) = cold_retry.take() else {
                         let err = Error::execution(
                             ExecutionError::State,
@@ -3724,16 +3828,12 @@ impl<'a> Worker<'a> {
                     );
                 }
                 NarrowCommitConsensus::Rejected(error) => {
-                    if let Ok(adm) = admitted {
-                        let _ = self.scheduler.cancel(adm.handle);
-                    }
+                    rollback_tentative(&mut self.scheduler, &mut admitted);
                     incoming.reject_admission(error);
                     return Ok(NarrowAdmitOutcome::Rejected);
                 }
                 NarrowCommitConsensus::CapacityDeferred => {
-                    if let Ok(adm) = admitted {
-                        let _ = self.scheduler.cancel(adm.handle);
-                    }
+                    rollback_tentative(&mut self.scheduler, &mut admitted);
                     match parked {
                         Some(parked) => self.parked.push_front((incoming, parked)),
                         None => self.pending.push_front(incoming),
@@ -3852,12 +3952,20 @@ impl<'a> Worker<'a> {
         match coordinator.agree_narrow_prefix(rank, local_setup)? {
             NarrowPrefixConsensus::Admit { .. } => {}
             NarrowPrefixConsensus::Rejected(error) => {
-                self.scheduler.cancel(handle)?;
+                if let Some(ticket) = inbound_ticket.take() {
+                    let _ = self.scheduler.finish_inbound(ticket.key, false);
+                } else {
+                    self.scheduler.cancel(handle)?;
+                }
                 incoming.fail(error);
                 return Ok(NarrowAdmitOutcome::Rejected);
             }
             NarrowPrefixConsensus::CapacityDeferred => {
-                self.scheduler.cancel(handle)?;
+                if let Some(ticket) = inbound_ticket.take() {
+                    let _ = self.scheduler.finish_inbound(ticket.key, false);
+                } else {
+                    self.scheduler.cancel(handle)?;
+                }
                 incoming.fail(Error::admission(
                     AdmissionError::Capacity,
                     "narrow admission setup failed due to capacity",
@@ -3906,6 +4014,29 @@ impl<'a> Worker<'a> {
             reasoning: parked.reasoning,
             pending_grammar_park: None,
         });
+        if let (Some(hit), Some(ticket), Some(dual)) = (host_hit, inbound_ticket.take(), dual) {
+            let key = ticket.key;
+            let row_only = hit.pages == 0;
+            let source = row_restore_source(&hit);
+            dual.register_narrow_fetch(key);
+            if row_only {
+                self.row_restore_latency.start(key, source);
+            }
+            let fetch_res = self
+                .store
+                .as_mut()
+                .ok_or_else(|| Error::from("shared host store missing during Narrow fetch"))?
+                .fetch(hit, ticket);
+            if fetch_res.is_err() {
+                if row_only {
+                    self.row_restore_latency.finish(&key, false);
+                }
+                let (_, all_done) = dual.record_narrow_fetch_done_if_tracked(rank, key, false);
+                if all_done {
+                    coordinator.wake_all();
+                }
+            }
+        }
         Ok(NarrowAdmitOutcome::Admitted { owned_cache_delta })
     }
 
@@ -5419,10 +5550,71 @@ impl<'a> Worker<'a> {
     /// Copy newly ready checkpoints out and apply finished host transfers.
     /// Re-admit the waiters of a failed restore without the host store.
     fn service_store(&mut self) -> Result<bool> {
+        let (progress, _) = self.service_store_inner(true, None)?;
+        Ok(progress)
+    }
+
+    /// Like [`Self::service_store`], returning this rank's [`flare_selene::StoreStats`]
+    /// snapshot so DP-EP can aggregate store gauges across all independent rank stores
+    /// before publishing to shared fleet [`Metrics`].
+    fn service_store_for_dp_ep(&mut self) -> Result<(bool, Option<flare_selene::StoreStats>)> {
+        self.service_store_inner(false, None)
+    }
+
+    /// Services a shared DP-EP host prefix store during Narrow mode: polls completions
+    /// (routing tracked Narrow lockstep `Fetched` completions into `dual`'s barrier latch),
+    /// forwards eviction/reuse notices, and publishes Narrow checkpoints solely from
+    /// Rank 0 to eliminate `W`-way duplicate D2H copies.
+    fn service_narrow_store_for_dp_ep(
+        &mut self,
+        rank: usize,
+        dual: &dp_ep_runtime::DualModeIngress,
+    ) -> Result<(bool, Option<flare_selene::StoreStats>)> {
+        self.service_store_inner(false, Some((rank, dual)))
+    }
+
+    /// Applies lockstep-completed Narrow host-KV restores latched across all `W` ranks.
+    fn apply_narrow_fetched_completions(
+        &mut self,
+        completions: &[(flare_selene::PrefixKey, bool)],
+    ) -> Result<bool> {
+        let mut applied = false;
+        let mut requeued = Vec::new();
+        for &(key, ok) in completions {
+            if self.scheduler.has_inbound_ticket(&key) {
+                requeued.extend(self.scheduler.finish_inbound(key, ok)?);
+                applied = true;
+            }
+        }
+        if applied {
+            for incoming in self
+                .pending
+                .iter_mut()
+                .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
+            {
+                if matches!(
+                    incoming.blocked,
+                    Some(AdmissionBlock::Capacity(_) | AdmissionBlock::StoreInbound)
+                ) {
+                    incoming.blocked = None;
+                }
+            }
+            for handle in requeued {
+                self.requeue(handle, false);
+            }
+        }
+        Ok(applied)
+    }
+
+    fn service_store_inner(
+        &mut self,
+        publish_metrics: bool,
+        narrow_mode: Option<(usize, &dp_ep_runtime::DualModeIngress)>,
+    ) -> Result<(bool, Option<flare_selene::StoreStats>)> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         let Some(store) = self.store.as_mut() else {
-            return Ok(false);
+            return Ok((false, None));
         };
         use flare_selene::{PublishedCheckpoint, StoreEvent, StoreOutcome, StoreReason};
         let mut events = Vec::new();
@@ -5456,6 +5648,16 @@ impl<'a> Worker<'a> {
                 }
                 StoreEvent::Fetched { key, result } => {
                     self.row_restore_latency.finish(&key, result.is_ok());
+                    if let Some((rank, dual)) = narrow_mode {
+                        let (tracked, all_done) =
+                            dual.record_narrow_fetch_done_if_tracked(rank, key, result.is_ok());
+                        if tracked {
+                            // Hold `finish_inbound` until `decide_narrow_leader` latches
+                            // completion across all `W` ranks in lockstep.
+                            progress |= all_done;
+                            continue;
+                        }
+                    }
                     requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
                     // A ticket without waiters can become an evictable checkpoint without
                     // changing free counts. Its completion must still wake admissions.
@@ -5566,6 +5768,22 @@ impl<'a> Worker<'a> {
                     }
                 }
             }
+        }
+
+        let skip_narrow_peer_publish = narrow_mode
+            .is_some_and(|(rank, dual)| dual.shared_host_store() && rank != 0);
+        if skip_narrow_peer_publish {
+            // Rank 0 owns publishing identical Narrow checkpoints into the single
+            // shared host store; peer ranks discard duplicate publication notices
+            // without pinning GPU cache slots or issuing redundant D2H copies.
+            let _ = self.scheduler.take_publications();
+            let latest_stats = store.stats();
+            self.store_outbound_in_flight = latest_stats.outbound_in_flight;
+            self.store_progress = latest_stats.progress;
+            for handle in requeued {
+                self.requeue(handle, false);
+            }
+            return Ok((progress, Some(latest_stats)));
         }
 
         let store_stats = store.stats();
@@ -5723,11 +5941,14 @@ impl<'a> Worker<'a> {
         }
         self.deferred_stores = waiting;
         // Store gauges change without events, so they are refreshed every pass.
-        self.metrics.store(store.stats());
+        let latest_stats = store.stats();
+        if publish_metrics {
+            self.metrics.store(latest_stats);
+        }
         for handle in requeued {
             self.requeue(handle, false);
         }
-        Ok(progress)
+        Ok((progress, Some(latest_stats)))
     }
 
     /// Reuse the ordinary admission path when an answer beats the first prefill.

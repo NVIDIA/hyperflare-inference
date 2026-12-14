@@ -41,14 +41,22 @@ use crate::{Error, ExecutionError, Result, Shutdown, cache::Fence};
 /// Aligned with `ThreadedExecutor`'s 120 s stall deadline.
 pub const PEER_GRAPH_GATE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Maximum consecutive peer-copy graph admissions while at least one urgent
+/// Base consecutive peer-copy graph admissions while at least one urgent
 /// offload batch (inbound H2D restore or pressure-promoted background unpin) is
 /// waiting before the gate yields one concurrent wave to waiting offload workers.
+///
+/// Under `W`-rank single-host DP-EP (`CopyEngineGate::with_peer_callers_per_wave(W)`),
+/// the effective budget scales to `4·W` admissions so uniform one-gated-graph-per-rank
+/// waves keep a 4-wave yield cadence.
 pub const MAX_PEER_STREAK_URGENT: usize = 4;
 
-/// Maximum consecutive peer-copy graph admissions while only opportunistic
+/// Base consecutive peer-copy graph admissions while only opportunistic
 /// background offload batches (outbound D2H checkpoint capture without GPU cache
 /// unpin pressure) are waiting before yielding one bounded background wave.
+///
+/// Under `W`-rank single-host DP-EP (`CopyEngineGate::with_peer_callers_per_wave(W)`),
+/// the effective budget scales to `64·W` admissions so uniform one-gated-graph-per-rank
+/// waves keep a 64-wave yield cadence.
 pub const MAX_PEER_STREAK_BACKGROUND: usize = 64;
 
 /// Maximum urgent offload waves or unqueued urgent admissions that may preempt a
@@ -380,6 +388,10 @@ impl State {
 struct GateInner {
     state: State,
     poison_reason: Option<String>,
+    #[cfg(test)]
+    armed_offload_leases: usize,
+    #[cfg(test)]
+    peer_waits: usize,
 }
 
 /// Per-runtime gate serializing offload Copy Engine batches against peer-copy graphs.
@@ -387,13 +399,15 @@ struct GateInner {
 /// Offload workers on different ranks may hold [`OffloadBatchGuard`] concurrently.
 /// Multiple pipelined peer-copy graphs may hold [`PeerGraphGuard`] concurrently.
 /// Peer-copy graphs take priority by default, yield a bounded concurrent wave to
-/// waiting urgent offload batches after [`MAX_PEER_STREAK_URGENT`] consecutive
-/// admissions and to background offload batches after [`MAX_PEER_STREAK_BACKGROUND`]
-/// consecutive admissions (or [`MAX_PEER_STREAK_URGENT`] when GPU unpin pressure is
-/// active), and fail with a timeout error if an offload batch fails to drain within
-/// [`PEER_GRAPH_GATE_TIMEOUT`]. Calling [`Self::poison`] permanently blocks all new
-/// admissions and wakes waiting callers with a poisoned error so stranded peer-copy
-/// CUDA graphs never overlap host Copy Engine batches.
+/// waiting urgent offload batches after `MAX_PEER_STREAK_URGENT * callers_per_wave`
+/// consecutive admissions (`4` for TP / single-rank, `4·W` for `W`-rank DP-EP) and
+/// to background offload batches after `MAX_PEER_STREAK_BACKGROUND * callers_per_wave`
+/// consecutive admissions (`64` for TP / single-rank, `64·W` for `W`-rank DP-EP, or
+/// the urgent limit when GPU unpin pressure is active), and fail with a timeout error
+/// if an offload batch fails to drain within [`PEER_GRAPH_GATE_TIMEOUT`]. Calling
+/// [`Self::poison`] permanently blocks all new admissions and wakes waiting callers
+/// with a poisoned error so stranded peer-copy CUDA graphs never overlap host Copy
+/// Engine batches.
 #[derive(Debug)]
 pub struct CopyEngineGate {
     inner: Mutex<GateInner>,
@@ -411,11 +425,29 @@ impl Default for CopyEngineGate {
 
 impl CopyEngineGate {
     pub fn new() -> Self {
+        Self::with_peer_callers_per_wave(1)
+    }
+
+    /// Creates a gate whose peer-graph streak budgets are scaled by `callers_per_wave`.
+    ///
+    /// Tensor-parallel execution submits one collective wave from a single coordinator
+    /// thread (`callers_per_wave = 1`), whereas multi-rank DP-EP submits each collective
+    /// wave through `world_size` independent per-rank [`PeerGraphLeases`] sharing one
+    /// gate (`callers_per_wave = world_size`). Scaling the streak limits preserves the
+    /// intended [`MAX_PEER_STREAK_URGENT`] / [`MAX_PEER_STREAK_BACKGROUND`] wave cadence
+    /// across all ranks instead of yielding `world_size` times too often.
+    pub fn with_peer_callers_per_wave(callers_per_wave: usize) -> Self {
+        let scale = callers_per_wave.max(1);
         Self::with_limits(
-            MAX_PEER_STREAK_URGENT,
-            MAX_PEER_STREAK_BACKGROUND,
+            MAX_PEER_STREAK_URGENT.saturating_mul(scale),
+            MAX_PEER_STREAK_BACKGROUND.saturating_mul(scale),
             MAX_URGENT_WAVES_BEFORE_BACKGROUND,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn streak_limits(&self) -> (usize, usize) {
+        (self.urgent_streak_limit, self.background_streak_limit)
     }
 
     fn with_limits(
@@ -520,6 +552,10 @@ impl CopyEngineGate {
         // Only wait for an offload turn when no peer graph is currently active so
         // a single-threaded pipelined caller can never self-deadlock on its own frame.
         if inner.state.peer_needs_wait() {
+            #[cfg(test)]
+            {
+                inner.peer_waits += 1;
+            }
             inner.state.peer_graphs_waiting += 1;
             let deadline = Instant::now() + timeout;
             while !inner.state.poisoned && inner.state.peer_needs_wait() {
@@ -565,6 +601,22 @@ impl CopyEngineGate {
         })
     }
 
+    #[cfg(test)]
+    fn record_armed_offload_lease(inner: &mut GateInner, priority: OffloadPriority) {
+        let consumes_wave = match priority {
+            OffloadPriority::Urgent => {
+                inner.state.turn == Turn::UrgentOffload && inner.state.offload_wave_remaining > 0
+            }
+            OffloadPriority::Background => {
+                inner.state.turn == Turn::BackgroundOffload
+                    && inner.state.offload_wave_remaining > 0
+            }
+        };
+        if consumes_wave {
+            inner.armed_offload_leases += 1;
+        }
+    }
+
     fn take_offload_lease(&self, state: &mut State, priority: OffloadPriority) -> OffloadBatchGuard<'_> {
         state.take_offload_lease(priority, self.max_bg_deferrals);
         OffloadBatchGuard {
@@ -592,6 +644,8 @@ impl CopyEngineGate {
                 return Err(Self::poisoned_error(&inner));
             }
         }
+        #[cfg(test)]
+        Self::record_armed_offload_lease(&mut inner, priority);
         Ok(self.take_offload_lease(&mut inner.state, priority))
     }
 
@@ -609,6 +663,8 @@ impl CopyEngineGate {
         if inner.state.offload_must_wait(priority) {
             return Ok(None);
         }
+        #[cfg(test)]
+        Self::record_armed_offload_lease(&mut inner, priority);
         Ok(Some(self.take_offload_lease(&mut inner.state, priority)))
     }
 
@@ -1835,5 +1891,269 @@ mod tests {
             visited.len(),
             edges.len()
         );
+    }
+
+    #[test]
+    fn with_peer_callers_per_wave_preserves_tp_and_scales_dp_ep_wave_cadence() {
+        assert_eq!(
+            CopyEngineGate::new().streak_limits(),
+            (MAX_PEER_STREAK_URGENT, MAX_PEER_STREAK_BACKGROUND)
+        );
+        assert_eq!(
+            CopyEngineGate::with_peer_callers_per_wave(0).streak_limits(),
+            (MAX_PEER_STREAK_URGENT, MAX_PEER_STREAK_BACKGROUND)
+        );
+        assert_eq!(
+            CopyEngineGate::with_peer_callers_per_wave(4).streak_limits(),
+            (MAX_PEER_STREAK_URGENT * 4, MAX_PEER_STREAK_BACKGROUND * 4)
+        );
+        assert_eq!(
+            CopyEngineGate::with_peer_callers_per_wave(8).streak_limits(),
+            (MAX_PEER_STREAK_URGENT * 8, MAX_PEER_STREAK_BACKGROUND * 8)
+        );
+
+        // Drive 4-rank DP4-EP4 collective waves against waiting urgent and background
+        // offload batches and verify wave-level yield cadence matches single-caller TP.
+        let run_waves = |gate: &Arc<CopyEngineGate>,
+                         world_size: usize,
+                         waves: usize,
+                         priority: OffloadPriority,
+                         background_urgent: bool|
+         -> usize {
+            if background_urgent {
+                gate.set_background_urgent(true);
+            }
+            let mut yields = 0usize;
+            for _ in 0..waves {
+                // One 4-rank collective wave: all ranks hold PeerGraphGuard concurrently.
+                let mut guards = Vec::with_capacity(world_size);
+                for _ in 0..world_size {
+                    guards.push(gate.enter_peer_graph().unwrap());
+                }
+                {
+                    let mut inner = gate.inner.lock().unwrap();
+                    if inner.state.urgent_waiting + inner.state.background_waiting == 0 {
+                        inner.state.inc_waiting(priority);
+                    }
+                }
+                // Drop all W rank leases to complete the wave.
+                drop(guards);
+                let mut inner = gate.inner.lock().unwrap();
+                let armed_turn = match priority {
+                    OffloadPriority::Urgent => Turn::UrgentOffload,
+                    OffloadPriority::Background => Turn::BackgroundOffload,
+                };
+                if inner.state.turn == armed_turn && inner.state.offload_wave_remaining > 0 {
+                    yields += 1;
+                    // Simulate the armed offload wave completing cleanly.
+                    inner.state.dec_waiting(priority);
+                    inner.state.take_offload_lease(priority, gate.max_bg_deferrals);
+                    inner.state.exit_offload(priority, gate.max_bg_deferrals);
+                    // Re-arm waiting offload for the next wave's streak check.
+                    inner.state.inc_waiting(priority);
+                }
+            }
+            yields
+        };
+
+        // 1. Urgent restore waiter across 64 DP4-EP4 waves:
+        //    - Unscaled gate yields after every wave (64 yields — 4x inflation!).
+        //    - Scaled gate (W=4) yields every 4 waves (16 yields, matching TP).
+        //    Notice on wave 1 the waiter is registered after enter_peer, so wave 1's
+        //    enter_peer sees waiting=0, then waves 2..=64 each increment streak by 4.
+        let unscaled_urgent = Arc::new(CopyEngineGate::new());
+        let scaled_urgent = Arc::new(CopyEngineGate::with_peer_callers_per_wave(4));
+        let unscaled_urgent_yields =
+            run_waves(&unscaled_urgent, 4, 65, OffloadPriority::Urgent, false);
+        let scaled_urgent_yields =
+            run_waves(&scaled_urgent, 4, 65, OffloadPriority::Urgent, false);
+        assert_eq!(unscaled_urgent_yields, 64);
+        assert_eq!(scaled_urgent_yields, 16);
+
+        // 2. Background D2H waiter across 129 DP4-EP4 waves:
+        //    - Unscaled gate yields every 16 waves (8 yields — 4x inflation!).
+        //    - Scaled gate (W=4) yields every 64 waves (2 yields, matching TP).
+        let unscaled_bg = Arc::new(CopyEngineGate::new());
+        let scaled_bg = Arc::new(CopyEngineGate::with_peer_callers_per_wave(4));
+        let unscaled_bg_yields =
+            run_waves(&unscaled_bg, 4, 129, OffloadPriority::Background, false);
+        let scaled_bg_yields = run_waves(&scaled_bg, 4, 129, OffloadPriority::Background, false);
+        assert_eq!(unscaled_bg_yields, 8);
+        assert_eq!(scaled_bg_yields, 2);
+
+        // 3. Background D2H under GPU cache unpin pressure (`set_background_urgent(true)`):
+        //    - Unscaled gate yields after every wave (64 yields).
+        //    - Scaled gate (W=4) yields every 4 waves (16 yields, matching TP).
+        let unscaled_pressure = Arc::new(CopyEngineGate::new());
+        let scaled_pressure = Arc::new(CopyEngineGate::with_peer_callers_per_wave(4));
+        let unscaled_pressure_yields =
+            run_waves(&unscaled_pressure, 4, 65, OffloadPriority::Background, true);
+        let scaled_pressure_yields =
+            run_waves(&scaled_pressure, 4, 65, OffloadPriority::Background, true);
+        assert_eq!(unscaled_pressure_yields, 64);
+        assert_eq!(scaled_pressure_yields, 16);
+    }
+
+    #[test]
+    fn multithreaded_dp4_ep4_waves_stay_deadlock_free_and_yield_to_offload_every_four_waves() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use std::thread;
+
+        let world_size = 4usize;
+        let total_waves = 25usize;
+        let gate = Arc::new(CopyEngineGate::with_peer_callers_per_wave(world_size));
+        let wave_sync = Arc::new(Barrier::new(world_size));
+        let wave_decision = Arc::new(Barrier::new(world_size));
+        let wave_drained = Arc::new(Barrier::new(world_size));
+        let wave_rearmed = Arc::new(Barrier::new(world_size));
+        let stop_offload = Arc::new(AtomicBool::new(false));
+        let offload_batches = Arc::new(AtomicUsize::new(0));
+
+        // Hold one initial peer guard on main thread so the offload thread enters
+        // `urgent_waiting` cleanly before wave 0 begins.
+        let init_guard = gate.enter_peer_graph().unwrap();
+        let offload_gate = Arc::clone(&gate);
+        let offload_stop = Arc::clone(&stop_offload);
+        let offload_count = Arc::clone(&offload_batches);
+        let offload_thread = thread::spawn(move || {
+            while !offload_stop.load(Ordering::Acquire) {
+                let lease = offload_gate
+                    .enter_offload_batch(OffloadPriority::Urgent)
+                    .unwrap();
+                offload_count.fetch_add(1, Ordering::AcqRel);
+                // Hold the offload lease briefly so waiting peer threads genuinely
+                // observe the active offload wave and block via `Condvar`.
+                thread::sleep(Duration::from_micros(250));
+                drop(lease);
+            }
+        });
+        gate.wait_offload_waiting(1, Duration::from_secs(2));
+
+        // First wave enters while `init_guard` is still active so `peer_graphs_active`
+        // never hits zero before wave 0 begins; then `init_guard` drops.
+        let init_entered = Arc::new(Barrier::new(world_size + 1));
+        let init_released = Arc::new(Barrier::new(world_size + 1));
+
+        let mut rank_threads = Vec::with_capacity(world_size);
+        for rank in 0..world_size {
+            let g = Arc::clone(&gate);
+            let sync_b = Arc::clone(&wave_sync);
+            let dec_b = Arc::clone(&wave_decision);
+            let drain_b = Arc::clone(&wave_drained);
+            let rearm_b = Arc::clone(&wave_rearmed);
+            let entered_b = Arc::clone(&init_entered);
+            let released_b = Arc::clone(&init_released);
+            rank_threads.push(thread::spawn(move || {
+                let mut current = g.enter_peer_graph().unwrap();
+                entered_b.wait();
+                released_b.wait();
+                for wave in 0..total_waves {
+                    sync_b.wait();
+                    let yield_now = g.should_yield_to_offload();
+                    dec_b.wait();
+                    if wave + 1 == total_waves {
+                        drop(current);
+                        break;
+                    }
+                    if yield_now {
+                        // All 4 ranks drop their leases and sync before re-entering so
+                        // `peer_graphs_active` deterministically hits zero, `exit_peer`
+                        // arms the urgent offload wave, and re-entry blocks behind it.
+                        drop(current);
+                        drain_b.wait();
+                        current = g.enter_peer_graph().unwrap();
+                        if rank == 0 {
+                            g.wait_offload_waiting(1, Duration::from_secs(2));
+                        }
+                        rearm_b.wait();
+                    } else {
+                        // Pipelined handoff without draining to zero: keeps the gate
+                        // continuously occupied so offload cannot slip in on a free gap.
+                        let next = g.enter_peer_graph().unwrap();
+                        drop(current);
+                        current = next;
+                    }
+                }
+            }));
+        }
+        init_entered.wait();
+        drop(init_guard);
+        init_released.wait();
+        for t in rank_threads {
+            t.join().unwrap();
+        }
+        stop_offload.store(true, Ordering::Release);
+        offload_thread.join().unwrap();
+
+        let (armed, peer_waits) = {
+            let inner = gate.inner.lock().unwrap();
+            (inner.armed_offload_leases, inner.peer_waits)
+        };
+        let completed = offload_batches.load(Ordering::Acquire);
+        // Over 25 DP4-EP4 waves with `urgent_streak_limit = 4 * 4 = 16`, the gate must
+        // positively arm urgent offload waves every ~4 waves (4..=6 armed waves, never
+        // the >=12 yields an unscaled gate would trigger) and block peers behind them.
+        assert!(
+            (4..=6).contains(&armed),
+            "expected 4..=6 armed urgent offload waves across {total_waves} DP4-EP4 waves, got armed={armed} completed={completed} peer_waits={peer_waits}"
+        );
+        assert!(
+            peer_waits >= armed,
+            "expected peer threads to positively observe armed offload waits (peer_waits={peer_waits}, armed={armed})"
+        );
+        assert!(
+            completed >= armed,
+            "completed offload batches ({completed}) must cover armed waves ({armed})"
+        );
+    }
+
+    #[test]
+    fn mixed_gating_and_multi_submit_dp4_waves_bound_yield_cadence() {
+        let gate = Arc::new(CopyEngineGate::with_peer_callers_per_wave(4));
+        let run_shape = |gate: &Arc<CopyEngineGate>, admissions_per_wave: usize, waves: usize| -> usize {
+            let mut yields = 0usize;
+            for _ in 0..waves {
+                let mut guards = Vec::with_capacity(admissions_per_wave);
+                for _ in 0..admissions_per_wave {
+                    guards.push(gate.enter_peer_graph().unwrap());
+                }
+                {
+                    let mut inner = gate.inner.lock().unwrap();
+                    if inner.state.urgent_waiting == 0 {
+                        inner.state.inc_waiting(OffloadPriority::Urgent);
+                    }
+                }
+                drop(guards);
+                let mut inner = gate.inner.lock().unwrap();
+                if inner.state.turn == Turn::UrgentOffload && inner.state.offload_wave_remaining > 0
+                {
+                    yields += 1;
+                    inner.state.dec_waiting(OffloadPriority::Urgent);
+                    inner
+                        .state
+                        .take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+                    inner
+                        .state
+                        .exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals);
+                    inner.state.inc_waiting(OffloadPriority::Urgent);
+                }
+            }
+            yields
+        };
+
+        // Partial-rank gating (only 2 of 4 ranks submit a gated graph per wave):
+        // streak advances by 2/wave against limit 16, so yields occur every 8 waves (8 over 65 waves).
+        let partial_yields = run_shape(&gate, 2, 65);
+        assert_eq!(partial_yields, 8);
+
+        // Multi-submit wave (each of 4 ranks submits 2 gated graphs in one wave = 8 admissions/wave):
+        // streak advances by 8/wave against limit 16, so yields occur every 2 waves (32 over 65 waves),
+        // still strictly fewer yields than an unscaled gate (64 yields).
+        let multi_gate = Arc::new(CopyEngineGate::with_peer_callers_per_wave(4));
+        let multi_yields = run_shape(&multi_gate, 8, 65);
+        assert_eq!(multi_yields, 32);
     }
 }
