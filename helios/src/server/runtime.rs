@@ -3908,7 +3908,8 @@ impl<'a> Worker<'a> {
                 )?;
             }
         }
-        let mut prefill = 0;
+        let mut prefill = 0u64;
+        let mut step_prefill = 0u64;
         let mut accepted = 0;
         let mut draft_rounds = 0;
         let mut verification_drafts = 0;
@@ -3929,9 +3930,6 @@ impl<'a> Worker<'a> {
                 let is_shadow = self.active[slot]
                     .as_ref()
                     .is_some_and(|active| active.incoming.shadow_replica);
-                if is_shadow {
-                    continue;
-                }
                 let Ok(live) = self.scheduler.request(lane.request) else {
                     continue;
                 };
@@ -3940,10 +3938,14 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 if kind.is_prefill() {
-                    prefill += (record.consumed_tokens.max(0) as u64)
+                    let lane_prefill = (record.consumed_tokens.max(0) as u64)
                         .saturating_sub(live.consumed_tokens)
                         .min(lane.tokens as u64);
-                } else if record.generated_tokens > live.generated_tokens as i64 {
+                    step_prefill += lane_prefill;
+                    if !is_shadow {
+                        prefill += lane_prefill;
+                    }
+                } else if !is_shadow && record.generated_tokens > live.generated_tokens as i64 {
                     verification_rounds += 1;
                     if let Some(vector) = record.vector.as_ref() {
                         let offered =
@@ -3981,10 +3983,10 @@ impl<'a> Worker<'a> {
             .progress(prefill, owned_generated, accepted, draft_rounds,
                 verification_drafts, verification_rounds);
         if record_step_metrics {
-            self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
+            self.metrics.replay_completed(completed_at_ns, completion.timing, step_prefill);
         }
-        if prefill > 0 && self.store.is_some() {
-            self.observe_prefill_rate(&measured_step, prefill, completion.timing);
+        if step_prefill > 0 && self.store.is_some() {
+            self.observe_prefill_rate(&measured_step, step_prefill, completion.timing);
         }
         if record_step_metrics {
             self.metrics.scheduler_trace.completed(

@@ -63,7 +63,7 @@ impl PrefillPlot {
         }
     }
 
-    pub(super) fn points(&self, now: u64) -> Vec<(f64, f64)> {
+    pub(in crate::server) fn points(&self, now: u64) -> Vec<(f64, f64)> {
         let visible_start = now.saturating_sub(HISTORY_NS);
         let first = visible_start / BUCKET_NS;
         let mut points = Vec::with_capacity(2 * BUCKETS);

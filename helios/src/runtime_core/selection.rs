@@ -576,6 +576,31 @@ impl LoadOptions {
                         "rank {rank} lacks narrow speculative verification graph within selected generation geometry"
                     )));
                 }
+                let narrow_has_terminal_prefill = execution.graphs.iter().any(|g| {
+                    crate::execution::is_narrow_graph_name(&g.name) && g.kind == "terminal_prefill"
+                });
+                if narrow_has_terminal_prefill {
+                    let has_single_terminal = |narrow: bool| {
+                        execution.graphs.iter().any(|g| {
+                            crate::execution::is_narrow_graph_name(&g.name) == narrow
+                                && g.kind == "terminal_prefill"
+                                && g.batch_capacity == 1
+                                && g.packed_token_capacity == 0
+                                && g.prefill_capacity == 0
+                                && g.sampling_mode == "general"
+                        })
+                    };
+                    if !has_single_terminal(true) {
+                        return Err(invalid(format!(
+                            "rank {rank} declares narrow terminal_prefill graphs without a single-lane narrow terminal_prefill graph"
+                        )));
+                    }
+                    if !has_single_terminal(false) {
+                        return Err(invalid(format!(
+                            "rank {rank} declares narrow terminal_prefill graphs without a single-lane wide terminal_prefill graph"
+                        )));
+                    }
+                }
             }
             let mut tuning_names = HashSet::new();
             let mut outputs = HashSet::new();
@@ -3200,6 +3225,29 @@ mod tests {
             .select(&mut short_rungs, &mut cfg())
             .expect_err("select must reject narrow catalog missing covering rung");
         assert!(err.to_string().contains("narrow catalog must cover"), "{err}");
+
+        // Narrow terminal_prefill without wide single-lane terminal_prefill fails closed.
+        let mut asymmetric_tp = [make_spec_dual_core(1024, 8, &[1, 2])];
+        {
+            let graphs = &mut asymmetric_tp[0].execution.as_mut().unwrap().graphs;
+            graphs.retain(|g| !(!crate::execution::is_narrow_graph_name(&g.name) && g.kind == "terminal_prefill"));
+            let mut ntp = graphs
+                .iter()
+                .find(|g| crate::execution::is_narrow_graph_name(&g.name) && g.kind == "prefill")
+                .unwrap()
+                .clone();
+            ntp.name = "narrow-terminal_prefill1024".into();
+            ntp.kind = "terminal_prefill".into();
+            graphs.push(ntp);
+            refresh_graph_resources(&mut asymmetric_tp[0]);
+        }
+        let err = LoadOptions::default()
+            .select(&mut asymmetric_tp, &mut cfg())
+            .expect_err("select must reject narrow terminal_prefill without wide single-lane terminal_prefill");
+        assert!(
+            err.to_string().contains("single-lane wide terminal_prefill"),
+            "{err}"
+        );
     }
 
 }

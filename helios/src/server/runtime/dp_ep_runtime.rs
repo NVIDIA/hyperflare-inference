@@ -1284,7 +1284,14 @@ fn finalize_dp_ep_rank_shutdown<S: StartupBackend>(
     };
     if shutdown.drained {
         let _ = worker.scheduler.release_after_shutdown(&shutdown);
-        fleet_metrics.update(rank, worker.scheduler.stats(), 0);
+        let in_narrow = coordinator.mode() == ExecutionMode::Narrow;
+        let stats = worker.scheduler.stats();
+        let active = if in_narrow {
+            worker.owned_active_count()
+        } else {
+            stats.active_requests
+        };
+        fleet_metrics.update_with_ownership(rank, stats, active, 0, in_narrow);
     }
     if shutdown.error.is_none() {
         shutdown.error = error;
@@ -1362,7 +1369,10 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
             } else {
                 None
             };
-            let narrow_lanes = coordinator.catalog().dp_ep_narrow_max_fleet_concurrency;
+            let narrow_lanes = coordinator
+                .catalog()
+                .dp_ep_narrow_max_fleet_concurrency
+                .min(worker.config.limits.max_active);
             let (wake_epoch, decision) = coordinator.agree_narrow_cycle(
                 rank,
                 NarrowRankStatus {
@@ -1620,7 +1630,10 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
             && worker.parked.is_empty()
             && worker.pending.is_empty()
             && worker.scheduler.plan_rank_local().is_none();
-        let narrow_lanes = coordinator.catalog().dp_ep_narrow_max_fleet_concurrency;
+        let narrow_lanes = coordinator
+            .catalog()
+            .dp_ep_narrow_max_fleet_concurrency
+            .min(worker.config.limits.max_active);
 
         let (wake_epoch, decision) = coordinator.agree_wave_with_reentry(
             rank,
@@ -2086,43 +2099,12 @@ fn select_best_prefill_proposal_family(
         };
         let mut best_packed: Option<(PrefillProposal, ScheduledPlan)> = None;
         for &kind in packed_kinds {
-            let narrow_packed: Vec<usize> = if narrow {
-                catalog
-                    .narrow_indices
-                    .iter()
-                    .copied()
-                    .filter(|&idx| {
-                        let g = &catalog.graphs[idx];
-                        g.packed_prefill && g.kind == kind
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let indices = if narrow {
-                narrow_packed.as_slice()
-            } else {
-                catalog.packed_prefill_indices_for(kind)
-            };
+            let indices = catalog.packed_prefill_indices_for_family(kind, narrow);
             if indices.is_empty() {
                 continue;
             }
-            let has_standalone_packed_prefill = if narrow {
-                kind == GraphKind::Prefill
-                    && indices.iter().any(|&idx| {
-                        let g = &catalog.graphs[idx];
-                        !catalog.narrow_indices.iter().any(|&twin_idx| {
-                            let twin = &catalog.graphs[twin_idx];
-                            twin.packed_prefill
-                                && twin.kind == GraphKind::TerminalPrefill
-                                && twin.batch_capacity == g.batch_capacity
-                                && twin.token_capacity == g.token_capacity
-                                && twin.packed_token_capacity == g.packed_token_capacity
-                        })
-                    })
-            } else {
-                catalog.has_standalone_packed_prefill
-            };
+            let has_standalone_packed_prefill =
+                catalog.has_standalone_packed_prefill_for_family(narrow);
             let (ready_lanes, ready_tokens) =
                 if kind == GraphKind::TerminalPrefill || has_standalone_packed_prefill {
                     (
@@ -2195,38 +2177,8 @@ fn select_best_prefill_proposal_family(
     //    tightest standalone `FullMainOnly` bucket instead of launching an oversized
     //    `TerminalPrefill` bucket. ScoredPrefill is rejected at DP-EP admission because
     //    zero-live idle peers do not stage prompt_target_tokens.
-    let mut narrow_single_prefill: Vec<usize> = Vec::new();
-    let mut narrow_single_full_main: Vec<usize> = Vec::new();
-    if narrow {
-        for &idx in &catalog.narrow_indices {
-            let g = &catalog.graphs[idx];
-            if g.batch_capacity != 1 || g.packed_prefill {
-                continue;
-            }
-            match g.kind {
-                GraphKind::Prefill => {
-                    narrow_single_prefill.push(idx);
-                    if g.collective_class == CollectiveClass::FullMainOnly {
-                        narrow_single_full_main.push(idx);
-                    }
-                }
-                GraphKind::TerminalPrefill => narrow_single_full_main.push(idx),
-                _ => {}
-            }
-        }
-        narrow_single_prefill.sort_by_key(|&idx| (catalog.graphs[idx].token_capacity, idx));
-        narrow_single_full_main.sort_by_key(|&idx| (catalog.graphs[idx].token_capacity, idx));
-    }
-    let single_prefill_slice: &[usize] = if narrow {
-        narrow_single_prefill.as_slice()
-    } else {
-        catalog.single_prefill_indices_for(GraphKind::Prefill)
-    };
-    let single_full_main_slice: &[usize] = if narrow {
-        narrow_single_full_main.as_slice()
-    } else {
-        catalog.single_full_main_prefill_indices.as_slice()
-    };
+    let single_prefill_slice = catalog.single_prefill_indices_for_family(narrow);
+    let single_full_main_slice = catalog.single_full_main_prefill_indices_for_family(narrow);
     let single_passes: [(&[usize], usize); 2] =
         if summary.ready_encoder_prefill_lanes > 0 && summary.ready_terminal_prefill_lanes == 0 {
             [
@@ -5997,6 +5949,11 @@ mod tests {
             decode_indices: vec![],
             speculative_indices: vec![0, 1, 2, 3],
             width_one_speculative_indices: vec![0, 3],
+            narrow_has_standalone_packed_prefill: false,
+            narrow_single_prefill_indices: vec![],
+            narrow_single_full_main_prefill_indices: vec![],
+            narrow_packed_prefill_indices: vec![],
+            narrow_packed_terminal_prefill_indices: vec![],
         };
         // With fixed_width = Some(4), batch 1 suppresses widths 1 and 2 in favor of width 4.
         assert_eq!(best_speculative_graph(&catalog, 1, 1, 1, Some(4)), Some(2));
@@ -7484,12 +7441,18 @@ mod tests {
             zero_live_encoder: None,
             has_standalone_packed_prefill: false,
             single_prefill_indices: vec![],
+            single_full_main_prefill_indices: vec![],
             single_terminal_prefill_indices: vec![],
             packed_prefill_indices: vec![],
             packed_terminal_prefill_indices: vec![],
             decode_indices: vec![],
             speculative_indices: vec![],
             width_one_speculative_indices: vec![],
+            narrow_has_standalone_packed_prefill: false,
+            narrow_single_prefill_indices: vec![],
+            narrow_single_full_main_prefill_indices: vec![],
+            narrow_packed_prefill_indices: vec![],
+            narrow_packed_terminal_prefill_indices: vec![],
         };
         assert_eq!(
             best_speculative_graph_family(&spec_catalog, 2, 8, 16, true, None),
@@ -8834,5 +8797,295 @@ mod tests {
         assert_eq!(worker.scheduler.newest_preemptable_decode_slot(), Some(0));
         worker.scheduler.set_coordinated_preemption(false).unwrap();
         assert_eq!(worker.scheduler.stats().preemptions, 1);
+    }
+
+    #[test]
+    fn requote_locked_captures_preserves_peer_demand_epoch_under_clock_skew() {
+        let (config, manifest, _frontend) = dual_catalog_fixture(2);
+        let (mut sched0, _) =
+            configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let (mut sched1, _) =
+            configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+
+        let dummy_spec = || crate::scheduler::RequestSpec {
+            prompt_logprobs: false,
+            message_boundaries: vec![],
+            prompt: vec![42; 16],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        };
+        let capture_spec = || crate::scheduler::RequestSpec {
+            prompt_logprobs: false,
+            message_boundaries: vec![200],
+            prompt: vec![65; 250],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        };
+        let mut next_fence = 1u64;
+        let run_init = |sched: &mut RequestScheduler,
+                        h: crate::scheduler::RequestHandle,
+                        fence: u64| {
+            let init = sched.plan_rank_local_maintenance().unwrap();
+            sched.commit(&init, crate::cache::Fence(fence)).unwrap();
+            let mut recs = vec![crate::execution::CompletionRecord::default(); 4];
+            recs[h.slot as usize] = crate::execution::CompletionRecord {
+                generation: h.generation as i64,
+                submission_sequence: fence as i64,
+                status: 1,
+                token_id: -1,
+                ..Default::default()
+            };
+            sched
+                .complete(crate::cache::Fence(fence), &recs, Default::default())
+                .unwrap();
+        };
+
+        // Case 1: rank0.clock >> rank1.clock (asymmetric Wide traffic on rank 0).
+        for _ in 0..10 {
+            let h = sched0.admit(dummy_spec()).unwrap();
+            sched0.cancel(h).unwrap();
+        }
+        let h0 = sched0.admit(capture_spec()).unwrap();
+        let h1 = sched1.admit(capture_spec()).unwrap();
+        let epoch0 = sched0.request_demand_epoch(h0);
+        let epoch1 = sched1.request_demand_epoch(h1);
+        assert!(
+            epoch0 > epoch1 + 5,
+            "expected rank0 demand_epoch ({epoch0}) >> rank1 ({epoch1})"
+        );
+        run_init(&mut sched0, h0, next_fence);
+        run_init(&mut sched1, h1, next_fence);
+        next_fence += 1;
+
+        let plan0 = sched0
+            .plan_single_prefill(GraphKind::Prefill, 256)
+            .or_else(|| sched0.plan_single_prefill(GraphKind::TerminalPrefill, 256))
+            .expect("rank 0 prefill plan");
+        assert!(
+            !RequestScheduler::plan_checkpoint_demand_epochs(&plan0).is_empty(),
+            "expected checkpoint capture plan for message boundary at 200"
+        );
+        let locked = sched0.export_locked_plan(&plan0);
+        let plan1 = sched1
+            .materialize_locked_plan(&locked)
+            .expect("rank 1 materialize locked plan");
+        let epochs1 = RequestScheduler::plan_checkpoint_demand_epochs(&plan1);
+        assert!(!epochs1.is_empty());
+        for ep in epochs1 {
+            assert_eq!(
+                ep, epoch1,
+                "peer CapturePlan must preserve peer local demand_epoch (rank0 > rank1)"
+            );
+        }
+        sched0.commit(&plan0, crate::cache::Fence(next_fence)).unwrap();
+        sched1.commit(&plan1, crate::cache::Fence(next_fence)).unwrap();
+        assert_eq!(
+            sched1.request_demand_epoch(h1),
+            epoch1,
+            "commit_checkpoint_plans must preserve peer local demand_epoch (rank0 > rank1)"
+        );
+        sched0.cancel(h0).unwrap();
+        sched1.cancel(h1).unwrap();
+        let mut cancel_recs = vec![crate::execution::CompletionRecord::default(); 4];
+        cancel_recs[h0.slot as usize] = crate::execution::CompletionRecord {
+            generation: h0.generation as i64,
+            submission_sequence: next_fence as i64,
+            status: 1,
+            consumed_tokens: 200,
+            token_id: -1,
+            ..Default::default()
+        };
+        sched0
+            .complete(crate::cache::Fence(next_fence), &cancel_recs, Default::default())
+            .unwrap();
+        cancel_recs[h1.slot as usize].generation = h1.generation as i64;
+        sched1
+            .complete(crate::cache::Fence(next_fence), &cancel_recs, Default::default())
+            .unwrap();
+        next_fence += 1;
+
+        // Case 2: rank1.clock >> rank0.clock (asymmetric Wide traffic on rank 1).
+        for _ in 0..25 {
+            let h = sched1.admit(dummy_spec()).unwrap();
+            sched1.cancel(h).unwrap();
+        }
+        let h0b = sched0.admit(capture_spec()).unwrap();
+        let h1b = sched1.admit(capture_spec()).unwrap();
+        let epoch0b = sched0.request_demand_epoch(h0b);
+        let epoch1b = sched1.request_demand_epoch(h1b);
+        assert!(
+            epoch1b > epoch0b + 5,
+            "expected rank1 demand_epoch ({epoch1b}) >> rank0 ({epoch0b})"
+        );
+        run_init(&mut sched0, h0b, next_fence);
+        run_init(&mut sched1, h1b, next_fence);
+        next_fence += 1;
+
+        let plan0b = sched0
+            .plan_single_prefill(GraphKind::Prefill, 256)
+            .or_else(|| sched0.plan_single_prefill(GraphKind::TerminalPrefill, 256))
+            .expect("rank 0 prefill plan (case 2)");
+        let locked_b = sched0.export_locked_plan(&plan0b);
+        let plan1b = sched1
+            .materialize_locked_plan(&locked_b)
+            .expect("rank 1 materialize locked plan (case 2)");
+        let epochs1b = RequestScheduler::plan_checkpoint_demand_epochs(&plan1b);
+        assert!(!epochs1b.is_empty());
+        for ep in epochs1b {
+            assert_eq!(
+                ep, epoch1b,
+                "peer CapturePlan must preserve peer local demand_epoch (rank1 > rank0)"
+            );
+        }
+        sched0.commit(&plan0b, crate::cache::Fence(next_fence)).unwrap();
+        sched1.commit(&plan1b, crate::cache::Fence(next_fence)).unwrap();
+        assert_eq!(
+            sched1.request_demand_epoch(h1b),
+            epoch1b,
+            "commit_checkpoint_plans must preserve peer local demand_epoch (rank1 > rank0)"
+        );
+    }
+
+    #[test]
+    fn dual_mode_clamps_narrow_lanes_to_max_active_and_records_shadow_step_prefill() {
+        // 1. Direct runtime start with max_active (2) < dp_ep_narrow_max_fleet_concurrency (4):
+        //    3 concurrent prompts must escalate to Wide (2 * 4 = 8 fleet slots) instead of
+        //    stalling the 3rd request behind Narrow max_active=2.
+        let (mut config, manifest, frontend) = dual_catalog_fixture(4);
+        config.limits.max_active = 2;
+        crate::model::catalog::validate(&config, &manifest).unwrap();
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, _router, dual, metrics, stop, _senders, handles) =
+            spawn_dual_mode_cluster(config.clone(), manifest.clone(), frontend.clone(), fabric, vec![]);
+
+        let mut streams = Vec::new();
+        for i in 0..3 {
+            let (inc, stream) = make_dual_incoming(
+                plain_prompt(vec![65 + i as u32; 8], 4, None),
+                metrics.clone(),
+            );
+            dual.try_enqueue(vec![inc]).unwrap();
+            coordinator.wake_all();
+            streams.push(stream);
+        }
+        for (idx, stream) in streams.into_iter().enumerate() {
+            let (toks, _, _, _) = drain_generation(stream);
+            assert!(
+                !toks.is_empty(),
+                "clamped-narrow escalation request {idx} must complete with tokens"
+            );
+        }
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+
+        // 2. Shadow-lane Narrow prefill with record_step_metrics=true must populate
+        //    PrefillPlot via replay_completed(step_prefill) while keeping owner-only
+        //    progress() prefill_tokens at 0.
+        let (cfg2, man2, fe2) = dual_catalog_fixture(2);
+        let m2 = Arc::new(super::super::super::metrics::Metrics::new(16, 4, 0, 4));
+        let _ = m2.prefill_plot.set(Box::default());
+        m2.scheduler_trace.configure(&man2.graphs);
+        m2.scheduler_trace.start();
+        let stop2 = AtomicBool::new(false);
+        let (_tx2, rx2) = mpsc::sync_channel(8);
+        let (sched2, dual_cat2) =
+            configure_dual_rank_scheduler(&cfg2, &man2, PolicyConfig::default()).unwrap();
+        let mut w2 = new_dp_ep_worker(&cfg2, &fe2, &stop2, &m2, sched2, rx2, 8);
+        w2.inputs = Some(crate::model::Inputs::new(&cfg2, &man2).unwrap());
+        w2.dual_catalog = dual_cat2;
+        let (inc_owner, _stream_owner) =
+            make_dual_incoming(plain_prompt(vec![65; 16], 1, None), m2.clone());
+        let inc_shadow = inc_owner.clone_shadow_replica();
+        w2.enqueue(vec![inc_shadow]);
+        let _ = w2.admit().unwrap();
+        let h = w2.active[0].as_ref().unwrap().request;
+        let init = w2.scheduler.plan_rank_local_maintenance().unwrap();
+        w2.scheduler.commit(&init, crate::cache::Fence(1)).unwrap();
+        let mut init_recs = vec![crate::execution::CompletionRecord::default(); 4];
+        init_recs[h.slot as usize] = crate::execution::CompletionRecord {
+            generation: h.generation as i64,
+            submission_sequence: 1,
+            status: 1,
+            token_id: -1,
+            ..Default::default()
+        };
+        w2.scheduler
+            .complete(crate::cache::Fence(1), &init_recs, Default::default())
+            .unwrap();
+        let pf = w2
+            .scheduler
+            .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+            .expect("terminal prefill plan");
+        let gi = crate::model::catalog::select_shape_with_drafts(
+            w2.config,
+            &man2,
+            pf.kind,
+            pf.batch_capacity,
+            pf.token_capacity,
+            pf.prefill_capacity(),
+            pf.packed_token_capacity,
+            pf.draft_tokens,
+            crate::execution::SamplingMode::General,
+        )
+        .unwrap();
+        w2.scheduler.commit(&pf, crate::cache::Fence(2)).unwrap();
+        let mut pf_recs = vec![crate::execution::CompletionRecord::default(); 4];
+        pf_recs[h.slot as usize] = crate::execution::CompletionRecord {
+            generation: h.generation as i64,
+            submission_sequence: 2,
+            consumed_tokens: 16,
+            generated_tokens: 1,
+            token_id: 66,
+            status: 2,
+            ..Default::default()
+        };
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(1_000_000);
+        let timing = crate::execution::ExecutionTiming {
+            gpu_ns,
+            wall_ns: 1_000_000,
+            readiness: None,
+            queued: false,
+        };
+        let completion = FrameCompletion {
+            fence: crate::cache::Fence(2),
+            graph_index: gi,
+            timing,
+            records: pf_recs.into(),
+            logprobs: None,
+            prompt_logprobs: None,
+            proposal_confidence: None,
+            speculative_survival: None,
+        };
+        w2.complete_with_metrics(pf.kind, completion, true).unwrap();
+        assert_eq!(
+            m2.snapshot(false).prefill_tokens,
+            0,
+            "shadow replica prefill must not increment owner-only progress prefill_tokens"
+        );
+        let now_ns = crate::server::observation::monotonic_ns().saturating_add(2_000_000_000);
+        let plot_sum: f64 = m2
+            .prefill_plot
+            .get()
+            .unwrap()
+            .points(now_ns)
+            .into_iter()
+            .map(|(_, rate)| rate)
+            .sum();
+        assert!(
+            plot_sum > 0.0,
+            "replay_completed must record full step_prefill into PrefillPlot even on rank-0 shadow lanes"
+        );
     }
 }

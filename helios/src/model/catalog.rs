@@ -337,6 +337,36 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
         {
             return Err("dual-catalog DP-EP model lacks narrow speculative verification graphs".into());
         }
+        // If Narrow declares any TerminalPrefill graph, a Narrow prefill step can set
+        // `deferred_prefill = true`. Both Narrow and Wide must provide at least one single-lane
+        // TerminalPrefill graph so neither Narrow nor a mid-prefill TransitionToWide can strand
+        // an in-flight deferred_prefill request.
+        let narrow_has_terminal_prefill = manifest
+            .graphs
+            .iter()
+            .any(|graph| graph.is_narrow() && graph.kind == GraphKind::TerminalPrefill);
+        if narrow_has_terminal_prefill {
+            let has_single_terminal = |narrow: bool| {
+                manifest.graphs.iter().any(|graph| {
+                    graph.is_narrow() == narrow
+                        && graph.kind == GraphKind::TerminalPrefill
+                        && graph.batch_capacity == 1
+                        && graph.packed_token_capacity == 0
+                        && graph.prefill_capacity == 0
+                        && graph.sampling_mode == SamplingMode::General
+                })
+            };
+            if !has_single_terminal(true) {
+                return Err(
+                    "dual-catalog DP-EP model declares narrow TerminalPrefill graphs without a single-lane narrow TerminalPrefill graph".into(),
+                );
+            }
+            if !has_single_terminal(false) {
+                return Err(
+                    "dual-catalog DP-EP model declares narrow TerminalPrefill graphs without a single-lane wide TerminalPrefill graph".into(),
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -579,5 +609,46 @@ mod tests {
         init_config.contract.graphs.push(init_contract);
         bad_init.graphs.push(init_graph);
         assert!(validate(&init_config, &bad_init).is_err());
+
+        // Narrow TerminalPrefill requires both narrow and wide single-lane TerminalPrefill parity
+        // so TransitionToWide cannot strand an in-flight deferred_prefill request.
+        let mut narrow_tp_only = manifest.clone();
+        let mut narrow_tp_config = config.clone();
+        let mut narrow_tp_graph = narrow_tp_only
+            .graphs
+            .iter()
+            .find(|g| !g.is_narrow() && g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+            .unwrap()
+            .clone();
+        let base_pf_name = narrow_tp_graph.name.clone();
+        narrow_tp_graph.name = "narrow-terminal_prefill".into();
+        narrow_tp_graph.kind = GraphKind::TerminalPrefill;
+        narrow_tp_graph.handle = narrow_tp_only.graphs.len() + 1;
+        let mut narrow_tp_contract = narrow_tp_config.contract.graph(&base_pf_name).unwrap().clone();
+        narrow_tp_contract.graph = "narrow-terminal_prefill".into();
+        narrow_tp_contract.kind = crate::model::contract::GraphOperation::TerminalPrefill;
+        narrow_tp_config.contract.graphs.push(narrow_tp_contract);
+        narrow_tp_only.graphs.push(narrow_tp_graph.clone());
+        // Strip any wide TerminalPrefill so parity check fails closed.
+        narrow_tp_only
+            .graphs
+            .retain(|g| !(!g.is_narrow() && g.kind == GraphKind::TerminalPrefill));
+        let err = validate(&narrow_tp_config, &narrow_tp_only)
+            .expect_err("narrow TerminalPrefill without wide single-lane TerminalPrefill must fail");
+        assert!(
+            err.to_string().contains("single-lane wide TerminalPrefill"),
+            "{err}"
+        );
+        // Adding a single-lane wide TerminalPrefill satisfies parity.
+        let mut wide_tp = narrow_tp_graph;
+        wide_tp.name = "terminal_prefill".into();
+        wide_tp.handle = narrow_tp_only.graphs.len() + 2;
+        let mut wide_tp_contract = narrow_tp_config.contract.graph(&base_pf_name).unwrap().clone();
+        wide_tp_contract.graph = "terminal_prefill".into();
+        wide_tp_contract.kind = crate::model::contract::GraphOperation::TerminalPrefill;
+        narrow_tp_config.contract.graphs.push(wide_tp_contract);
+        narrow_tp_only.graphs.push(wide_tp);
+        validate(&narrow_tp_config, &narrow_tp_only)
+            .expect("paired single-lane narrow and wide TerminalPrefill must validate");
     }
 }

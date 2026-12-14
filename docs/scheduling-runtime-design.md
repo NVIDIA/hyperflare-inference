@@ -601,6 +601,44 @@ while synchronizing every cross-rank collective graph through
   strictly greater excess wait beyond `MAX_PREFILL_WAIT_WAVES` (`3`), sorting
   contending ranks by wait age so neither incompatible prefills nor decode can
   starve.
+- **Dual-mode Narrow/Wide serving (`ExecutionMode::{Narrow, Wide}`):** on
+  dual-catalog DP-EP cores (`dp_ep_narrow_max_fleet_concurrency > 0` with
+  matching `narrow-*` graphs), `DualModeIngress` starts in `Narrow` mode and
+  replicates low-concurrency text prompts (`1..=min(dp_ep_narrow_max_fleet_concurrency, max_active)`)
+  across all `W` ranks with deterministic owner assignment (`shadow_replica`
+  ranks suppress HTTP output and owned-request outcome/progress counters while
+  rank 0 records full-step `replay_completed` prefill telemetry). Each rank
+  swaps its scheduler between isolated Narrow and Wide `SchedulerCatalog`
+  snapshots via `swap_catalog` and sets `coordinated_preemption = true` in
+  Narrow mode so ranks never preempt independently.
+  - **Five lockstep barriers (`DpEpCoordinator`):** `agree_narrow_cycle`
+    verifies active/parked/pending counts and `narrow_queue_fingerprint` across
+    all ranks, merges cancel masks (`NarrowCancelMasks`) and local reservation
+    pressure (`NarrowReservationPressure`), and elects `Stop`, `Idle`,
+    `Cancel`, `Preempt` (on `newest_preemptable_decode_slot`),
+    `RetryDeferred`, `AdmitBatch`, `Step`, or `TransitionToWide`.
+    `agree_narrow_prefix` and `agree_narrow_commit` enforce unanimous prefix
+    lookup and Stage-2 commit consensus (`RetryCold` rollback on any rank's
+    snapshot-alias cold fallback). `agree_narrow_prepare` gates
+    `backend.submit_step` on every rank staging cleanly before any rank
+    launches. Rank-local `Snapshot` steps drain before slot-ordered
+    `publish_narrow` so asymmetric retention never desynchronizes phase.
+  - **Locked step replay (`LockedStepPlan`):** rank 0 plans each Narrow
+    collective step and exports `LockedStepPlan`; peers materialize the exact
+    lanes, graph shape, and checkpoint cuts via `materialize_locked_plan` →
+    `requote_locked_captures`, re-quoting against each rank's local snapshot
+    pool while preserving the local rank's `request.checkpoints.demand_epoch`
+    so asymmetric Wide `cache.clock` drift never corrupts peer eviction clocks.
+  - **Zero-copy escalation and idle-only re-entry:** when fleet load exceeds
+    the clamped narrow cap or an image-conditioned prompt arrives,
+    `TransitionToWide` drops shadow replicas in-place on each rank
+    (`drop_shadow_replica_slots`) and switches to Wide mode with zero KV copy
+    (`catalog::validate` and `selection.rs` require Wide single-lane
+    `TerminalPrefill` parity whenever Narrow declares `TerminalPrefill` so
+    mid-prefill escalation cannot strand `deferred_prefill` requests).
+    `agree_wave_with_reentry` returns to `Narrow` (`DpEpRankWave::ReturnToNarrow`)
+    only at an all-rank idle boundary (`0` active, parked, pending, and
+    rank-local work across all `W` ranks).
 
 ## Verification
 
@@ -612,6 +650,10 @@ speculative modes):
 cargo test --manifest-path helios/Cargo.toml --features server --lib scheduler::
 cargo test --manifest-path helios/Cargo.toml --features server --lib \
   server::runtime::phase_tests::
+cargo test --manifest-path helios/Cargo.toml --features server --lib \
+  execution::dp_ep::
+cargo test --manifest-path helios/Cargo.toml --features server --lib \
+  server::runtime::dp_ep_runtime::
 cargo test --locked --release --manifest-path helios/Cargo.toml \
   --features runtime-core,server --target-dir flare-cli/target
 

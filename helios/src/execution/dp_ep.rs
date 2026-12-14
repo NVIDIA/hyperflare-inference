@@ -57,6 +57,7 @@ pub(crate) struct DpEpCatalog {
     pub ep_hetero_recv_tokens: usize,
     pub dp_ep_narrow_max_fleet_concurrency: usize,
     pub graphs: Vec<DpEpGraphInfo>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub wide_indices: Vec<usize>,
     pub narrow_indices: Vec<usize>,
     pub zero_live_full_main: Option<usize>,
@@ -70,6 +71,7 @@ pub(crate) struct DpEpCatalog {
     /// standalone unpaired `FullMainOnly` `Prefill` buckets) ascending by `(token_capacity, index)`.
     pub single_full_main_prefill_indices: Vec<usize>,
     /// Pre-sorted wide single-lane `TerminalPrefill` graph indices ascending by `(token_capacity, index)`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub single_terminal_prefill_indices: Vec<usize>,
     /// Wide packed `Prefill` graph indices (`batch_capacity >= 2`).
     pub packed_prefill_indices: Vec<usize>,
@@ -81,6 +83,18 @@ pub(crate) struct DpEpCatalog {
     pub speculative_indices: Vec<usize>,
     /// Wide width-one `Speculative` graph indices sorted ascending by `(batch_capacity, index)`.
     pub width_one_speculative_indices: Vec<usize>,
+    /// True when the narrow catalog contains at least one packed `Prefill` graph with no
+    /// matching narrow packed `TerminalPrefill` twin of the same `(B, W, P)` geometry.
+    pub narrow_has_standalone_packed_prefill: bool,
+    /// Pre-sorted narrow single-lane `Prefill` graph indices ascending by `(token_capacity, index)`.
+    pub narrow_single_prefill_indices: Vec<usize>,
+    /// Pre-sorted narrow single-lane `FullMainOnly` prefill graph indices (`TerminalPrefill` plus
+    /// standalone unpaired `FullMainOnly` `Prefill` buckets) ascending by `(token_capacity, index)`.
+    pub narrow_single_full_main_prefill_indices: Vec<usize>,
+    /// Narrow packed `Prefill` graph indices (`batch_capacity >= 2`).
+    pub narrow_packed_prefill_indices: Vec<usize>,
+    /// Narrow packed `TerminalPrefill` graph indices (`batch_capacity >= 2`).
+    pub narrow_packed_terminal_prefill_indices: Vec<usize>,
 }
 
 impl DpEpCatalog {
@@ -173,8 +187,30 @@ impl DpEpCatalog {
         let mut decode_indices = Vec::new();
         let mut speculative_indices = Vec::new();
         let mut width_one_speculative_indices = Vec::new();
+        let mut narrow_single_prefill_indices = Vec::new();
+        let mut narrow_single_full_main_prefill_indices = Vec::new();
+        let mut narrow_packed_prefill_indices = Vec::new();
+        let mut narrow_packed_terminal_prefill_indices = Vec::new();
         for g in &graphs {
             if g.is_narrow {
+                match g.kind {
+                    GraphKind::Prefill if g.packed_prefill => {
+                        narrow_packed_prefill_indices.push(g.index);
+                    }
+                    GraphKind::Prefill if g.batch_capacity == 1 => {
+                        narrow_single_prefill_indices.push(g.index);
+                        if g.collective_class == CollectiveClass::FullMainOnly {
+                            narrow_single_full_main_prefill_indices.push(g.index);
+                        }
+                    }
+                    GraphKind::TerminalPrefill if g.packed_prefill => {
+                        narrow_packed_terminal_prefill_indices.push(g.index);
+                    }
+                    GraphKind::TerminalPrefill if g.batch_capacity == 1 => {
+                        narrow_single_full_main_prefill_indices.push(g.index);
+                    }
+                    _ => {}
+                }
                 continue;
             }
             match g.kind {
@@ -208,16 +244,27 @@ impl DpEpCatalog {
         single_full_main_prefill_indices.sort_by_key(|&idx| (graphs[idx].token_capacity, idx));
         single_terminal_prefill_indices.sort_by_key(|&idx| (graphs[idx].token_capacity, idx));
         width_one_speculative_indices.sort_by_key(|&idx| (graphs[idx].batch_capacity, idx));
+        narrow_single_prefill_indices.sort_by_key(|&idx| (graphs[idx].token_capacity, idx));
+        narrow_single_full_main_prefill_indices
+            .sort_by_key(|&idx| (graphs[idx].token_capacity, idx));
 
-        let has_standalone_packed_prefill = packed_prefill_indices.iter().any(|&idx| {
-            let g = &graphs[idx];
-            !packed_terminal_prefill_indices.iter().any(|&twin_idx| {
-                let twin = &graphs[twin_idx];
-                twin.batch_capacity == g.batch_capacity
-                    && twin.token_capacity == g.token_capacity
-                    && twin.packed_token_capacity == g.packed_token_capacity
+        let has_standalone_packed = |prefill: &[usize], terminal: &[usize]| -> bool {
+            prefill.iter().any(|&idx| {
+                let g = &graphs[idx];
+                !terminal.iter().any(|&twin_idx| {
+                    let twin = &graphs[twin_idx];
+                    twin.batch_capacity == g.batch_capacity
+                        && twin.token_capacity == g.token_capacity
+                        && twin.packed_token_capacity == g.packed_token_capacity
+                })
             })
-        });
+        };
+        let has_standalone_packed_prefill =
+            has_standalone_packed(&packed_prefill_indices, &packed_terminal_prefill_indices);
+        let narrow_has_standalone_packed_prefill = has_standalone_packed(
+            &narrow_packed_prefill_indices,
+            &narrow_packed_terminal_prefill_indices,
+        );
 
         Ok(Self {
             world_size,
@@ -237,6 +284,11 @@ impl DpEpCatalog {
             decode_indices,
             speculative_indices,
             width_one_speculative_indices,
+            narrow_has_standalone_packed_prefill,
+            narrow_single_prefill_indices,
+            narrow_single_full_main_prefill_indices,
+            narrow_packed_prefill_indices,
+            narrow_packed_terminal_prefill_indices,
         })
     }
 
@@ -248,19 +300,47 @@ impl DpEpCatalog {
         &self.graphs[index]
     }
 
-    pub fn single_prefill_indices_for(&self, kind: GraphKind) -> &[usize] {
-        match kind {
-            GraphKind::Prefill => &self.single_prefill_indices,
-            GraphKind::TerminalPrefill => &self.single_terminal_prefill_indices,
-            _ => &[],
-        }
-    }
-
     pub fn packed_prefill_indices_for(&self, kind: GraphKind) -> &[usize] {
         match kind {
             GraphKind::Prefill => &self.packed_prefill_indices,
             GraphKind::TerminalPrefill => &self.packed_terminal_prefill_indices,
             _ => &[],
+        }
+    }
+
+    pub fn packed_prefill_indices_for_family(&self, kind: GraphKind, narrow: bool) -> &[usize] {
+        if narrow {
+            match kind {
+                GraphKind::Prefill => &self.narrow_packed_prefill_indices,
+                GraphKind::TerminalPrefill => &self.narrow_packed_terminal_prefill_indices,
+                _ => &[],
+            }
+        } else {
+            self.packed_prefill_indices_for(kind)
+        }
+    }
+
+    pub fn has_standalone_packed_prefill_for_family(&self, narrow: bool) -> bool {
+        if narrow {
+            self.narrow_has_standalone_packed_prefill
+        } else {
+            self.has_standalone_packed_prefill
+        }
+    }
+
+    pub fn single_prefill_indices_for_family(&self, narrow: bool) -> &[usize] {
+        if narrow {
+            &self.narrow_single_prefill_indices
+        } else {
+            &self.single_prefill_indices
+        }
+    }
+
+    pub fn single_full_main_prefill_indices_for_family(&self, narrow: bool) -> &[usize] {
+        if narrow {
+            &self.narrow_single_full_main_prefill_indices
+        } else {
+            &self.single_full_main_prefill_indices
         }
     }
 
