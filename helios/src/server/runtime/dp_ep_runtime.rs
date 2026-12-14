@@ -2154,6 +2154,51 @@ fn finalize_dp_ep_rank_shutdown<S: StartupBackend>(
     shutdown
 }
 
+/// Applies pre-cycle Narrow cancellations *before* latched host-KV fetch completions so
+/// failed-restore requeues (`worker.parked.push_front`) cannot shift `parked` indices or
+/// move an active `Inbound` slot out from under `cancels`.
+///
+/// Returns `(had_cancels, applied_fetches)`.
+fn apply_narrow_cycle_cancels_and_fetches(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    dual: &DualModeIngress,
+    fleet_metrics: &DpEpFleetMetrics,
+    decision: &mut NarrowCycleDecision,
+    narrow_want_retry_deferred: &mut bool,
+) -> Result<(bool, bool)> {
+    let had_cancels = match decision {
+        NarrowCycleDecision::TransitionToWide { cancels }
+        | NarrowCycleDecision::RetryDeferred { cancels }
+        | NarrowCycleDecision::Admit { cancels, .. }
+        | NarrowCycleDecision::Step { cancels, .. } => {
+            if cancels.any() {
+                let taken = std::mem::take(cancels);
+                if worker.cancel_narrow_queues(taken)? {
+                    *narrow_want_retry_deferred = true;
+                }
+                fleet_metrics.update_worker(rank, worker, true);
+                true
+            } else {
+                false
+            }
+        }
+        NarrowCycleDecision::Stop | NarrowCycleDecision::RelievePressure { .. } => false,
+    };
+    let latched_fetches = dual.take_latched_narrow_fetches(rank);
+    let applied_fetches = if !latched_fetches.is_empty() {
+        let changed = worker.apply_narrow_fetched_completions(&latched_fetches)?;
+        if changed {
+            *narrow_want_retry_deferred = true;
+            fleet_metrics.update_worker(rank, worker, true);
+        }
+        changed
+    } else {
+        false
+    };
+    Ok((had_cancels, applied_fetches))
+}
+
 /// Executes one DP-EP rank's serving loop over any [`RankBackend`] (pure Wide mode).
 #[allow(dead_code)]
 pub(super) fn run_dp_ep_rank<B: RankBackend>(
@@ -2294,7 +2339,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                     worker.store.as_ref().is_some_and(|store| store.has_records()),
                 );
             }
-            let (wake_epoch, decision) = coordinator.agree_narrow_cycle(
+            let (wake_epoch, mut decision) = coordinator.agree_narrow_cycle(
                 rank,
                 NarrowRankStatus {
                     active_count,
@@ -2322,23 +2367,17 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
             if matches!(decision, NarrowCycleDecision::Stop) {
                 return Ok(());
             }
-            let latched_fetches = dual.take_latched_narrow_fetches(rank);
-            let applied_fetches = if !latched_fetches.is_empty() {
-                let changed = worker.apply_narrow_fetched_completions(&latched_fetches)?;
-                if changed {
-                    narrow_want_retry_deferred = true;
-                    fleet_metrics.update_worker(rank, worker, true);
-                }
-                changed
-            } else {
-                false
-            };
+            let (had_cancels, applied_fetches) = apply_narrow_cycle_cancels_and_fetches(
+                rank,
+                worker,
+                dual,
+                fleet_metrics,
+                &mut decision,
+                &mut narrow_want_retry_deferred,
+            )?;
             match decision {
                 NarrowCycleDecision::Stop => return Ok(()),
-                NarrowCycleDecision::TransitionToWide { cancels } => {
-                    if cancels.any() {
-                        worker.cancel_narrow_queues(cancels)?;
-                    }
+                NarrowCycleDecision::TransitionToWide { .. } => {
                     let partial_fetches = dual.drain_rank_narrow_fetches_for_wide(rank);
                     if !partial_fetches.is_empty() {
                         let _ = worker.apply_narrow_fetched_completions(&partial_fetches)?;
@@ -2379,10 +2418,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                     }
                     fleet_metrics.update_worker(rank, worker, true);
                 }
-                NarrowCycleDecision::RetryDeferred { cancels } => {
-                    if cancels.any() {
-                        let _ = worker.cancel_narrow_queues(cancels)?;
-                    }
+                NarrowCycleDecision::RetryDeferred { .. } => {
                     // Bounded pass-once FIFO retry executed unanimously by every rank so local
                     // snapshot drain or publication differences cannot split barrier participation.
                     let hit_capacity = worker.retry_narrow_deferred_once(
@@ -2394,10 +2430,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                     narrow_want_retry_deferred = !hit_capacity;
                     fleet_metrics.update_worker(rank, worker, true);
                 }
-                NarrowCycleDecision::Admit { cancels, count } => {
-                    if cancels.any() && worker.cancel_narrow_queues(cancels)? {
-                        narrow_want_retry_deferred = true;
-                    }
+                NarrowCycleDecision::Admit { count, .. } => {
                     let batch = dual.take_narrow_batch(rank, count);
                     let mut defer_tail =
                         !worker.parked.is_empty() || !worker.pending.is_empty();
@@ -2431,12 +2464,8 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                     }
                     fleet_metrics.update_worker(rank, worker, true);
                 }
-                NarrowCycleDecision::Step { cancels, step } => {
-                    if cancels.any() {
-                        if worker.cancel_narrow_queues(cancels)? {
-                            narrow_want_retry_deferred = true;
-                        }
-                        fleet_metrics.update_worker(rank, worker, true);
+                NarrowCycleDecision::Step { step, .. } => {
+                    if had_cancels {
                         continue;
                     }
                     match step {
@@ -12063,5 +12092,237 @@ mod tests {
             }
         });
         assert!(shared_closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn narrow_cancel_runs_before_failed_fetch_requeue_preserving_parked_indices_and_cancelling_inbound() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let page_tokens = config.contract.cache.page_tokens as u64;
+        let stop = AtomicBool::new(false);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(256, 64, 0, 8));
+        let fleet_metrics = DpEpFleetMetrics::new_with_shared_store(metrics.clone(), 2, true);
+        let router = Arc::new(DpRouter::new(2, 4));
+        let dual = DualModeIngress::new_with_shared_host_store(router, 2, 16, true);
+        let (scheduler, dual_catalog_state) =
+            configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 16);
+        worker.dual_catalog = dual_catalog_state;
+
+        let make_parked = |prompt_tok: u32, req_id: u64| {
+            let prompt = plain_prompt(vec![prompt_tok; 16], 4, None);
+            let (mut inc, handle) = make_dual_incoming(prompt, metrics.clone());
+            inc.narrow_request_id = req_id;
+            let stops = crate::server::stops::TokenStops::new(
+                vec![],
+                config.contract.vocabulary,
+            )
+            .unwrap();
+            let parked = super::super::Parked {
+                checkpoint_accounting: Default::default(),
+                last_token: None,
+                stops,
+                text_stops: None,
+                carried: Default::default(),
+                held_logprobs: VecDeque::new(),
+                reasoning: None,
+            };
+            (inc, parked, handle)
+        };
+
+        let admit_inbound_slot = |worker: &mut Worker<'_>,
+                                  dual: &DualModeIngress,
+                                  tok: u32,
+                                  req_id: u64| {
+            let prompt_tokens = vec![tok; (page_tokens * 2 + 16) as usize];
+            let prompt = plain_prompt(prompt_tokens.clone(), 4, None);
+            let (mut inc, handle) = make_dual_incoming(prompt, metrics.clone());
+            inc.narrow_request_id = req_id;
+            let spec = crate::scheduler::RequestSpec {
+                prompt: prompt_tokens,
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 4,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            };
+            let plan = worker.scheduler.plan_admission(&spec).unwrap();
+            let consumed_tokens = page_tokens * 2;
+            let key = plan.history().key_at(consumed_tokens).unwrap();
+            let admitted = worker
+                .scheduler
+                .admit_planned_with_checkpoint_accounting(
+                    spec,
+                    plan,
+                    Some(crate::scheduler::InboundRequest {
+                        key,
+                        consumed_tokens,
+                        pages: 2,
+                    }),
+                    None,
+                )
+                .unwrap();
+            assert!(admitted.ticket.is_some());
+            assert!(worker.scheduler.has_inbound_ticket(&key));
+            let slot = admitted.handle.slot as usize;
+            let stops = crate::server::stops::TokenStops::new(
+                vec![],
+                config.contract.vocabulary,
+            )
+            .unwrap();
+            worker.active[slot] = Some(super::super::Active {
+                request: admitted.handle,
+                incoming: inc,
+                last_token: None,
+                next_image: 0,
+                selected_images: vec![],
+                prepared_image: None,
+                stops,
+                text_stops: None,
+                carried: Default::default(),
+                checkpoint_accounting: Default::default(),
+                held_logprobs: VecDeque::new(),
+                reasoning: None,
+                pending_grammar_park: None,
+            });
+            dual.register_narrow_fetch(key);
+            let (tracked0, done0) = dual.record_narrow_fetch_done_if_tracked(0, key, false);
+            assert!(tracked0 && !done0);
+            let (tracked1, all_done) = dual.record_narrow_fetch_done_if_tracked(1, key, false);
+            assert!(tracked1 && all_done);
+            (slot, key, handle)
+        };
+
+        // Case A: active Inbound slot AND parked[1] are cancelled in the same cycle that the
+        // Inbound host-KV restore fails (`ok = false`). Cancels must run BEFORE
+        // `apply_narrow_fetched_completions` so:
+        //   1. the cancelled Inbound request is cancelled (not requeued live into `parked`),
+        //   2. `parked[0]` (`r_live`) is NOT erroneously cancelled by a shifted index,
+        //   3. `parked[1]` (`r_dead`) IS cancelled, and
+        //   4. the failed inbound ticket is still cleaned up.
+        let (slot_a, key_a, gen_inbound_a) = admit_inbound_slot(&mut worker, &dual, 71, 100);
+        let (inc_live_a, parked_live_a, _gen_live_a) = make_parked(72, 101);
+        let (inc_dead_a, parked_dead_a, gen_dead_a) = make_parked(73, 102);
+        let cancel_inbound_a = worker.active[slot_a].as_ref().unwrap().incoming.cancelled.clone();
+        let cancel_dead_a = inc_dead_a.cancelled.clone();
+        worker.parked.push_back((inc_live_a, parked_live_a));
+        worker.parked.push_back((inc_dead_a, parked_dead_a));
+
+        cancel_inbound_a.store(true, Ordering::Release);
+        cancel_dead_a.store(true, Ordering::Release);
+        let cancels_a = worker.narrow_cancel_masks();
+        assert!(crate::execution::dp_ep::NarrowCancelMasks::has_word_bit(
+            &cancels_a.active,
+            slot_a
+        ));
+        assert!(!crate::execution::dp_ep::NarrowCancelMasks::has_word_bit(
+            &cancels_a.parked,
+            0
+        ));
+        assert!(crate::execution::dp_ep::NarrowCancelMasks::has_word_bit(
+            &cancels_a.parked,
+            1
+        ));
+
+        let mut decision_a = dual.decide_narrow_leader(
+            4,
+            crate::execution::dp_ep::NarrowSurvivingCounts {
+                active: 0,
+                parked: 1,
+                pending: 0,
+            },
+            cancels_a,
+            None,
+            false,
+            NarrowStep::Idle,
+        );
+        assert!(matches!(decision_a, NarrowCycleDecision::Step { .. }));
+        let mut retry_a = false;
+        let (had_cancels_a, applied_fetches_a) = apply_narrow_cycle_cancels_and_fetches(
+            0,
+            &mut worker,
+            &dual,
+            &fleet_metrics,
+            &mut decision_a,
+            &mut retry_a,
+        )
+        .unwrap();
+        assert!(had_cancels_a);
+        assert!(applied_fetches_a);
+        assert!(retry_a);
+        assert_eq!(worker.active_count(), 0);
+        assert!(
+            !worker.scheduler.has_inbound_ticket(&key_a),
+            "failed inbound ticket must still be cleaned up after cancelling its waiter"
+        );
+        assert_eq!(
+            worker.parked.len(),
+            1,
+            "cancelled Inbound request must not escape into parked; only live request survives"
+        );
+        assert_eq!(
+            worker.parked[0].0.narrow_request_id, 101,
+            "innocent live parked[0] must survive uncancelled"
+        );
+        drop(gen_inbound_a);
+        drop(gen_dead_a);
+
+        // Case B: active Inbound slot is LIVE (not cancelled) while `parked[1]` is cancelled in
+        // the same cycle that the Inbound fetch fails (`ok = false`). Cancels still target exact
+        // pre-requeue parked index 1 (`r_dead_b`), leaving `r_live_a` untouched, and the live
+        // Inbound slot is then cleanly requeued to the front of `parked`.
+        let (slot_b, key_b, _gen_inbound_b) = admit_inbound_slot(&mut worker, &dual, 81, 200);
+        let (inc_dead_b, parked_dead_b, _gen_dead_b) = make_parked(82, 201);
+        let cancel_dead_b = inc_dead_b.cancelled.clone();
+        worker.parked.push_back((inc_dead_b, parked_dead_b));
+        cancel_dead_b.store(true, Ordering::Release);
+        let cancels_b = worker.narrow_cancel_masks();
+        assert!(!crate::execution::dp_ep::NarrowCancelMasks::has_word_bit(
+            &cancels_b.active,
+            slot_b
+        ));
+        assert!(crate::execution::dp_ep::NarrowCancelMasks::has_word_bit(
+            &cancels_b.parked,
+            1
+        ));
+
+        let mut decision_b = dual.decide_narrow_leader(
+            4,
+            crate::execution::dp_ep::NarrowSurvivingCounts {
+                active: 1,
+                parked: 1,
+                pending: 0,
+            },
+            cancels_b,
+            None,
+            false,
+            NarrowStep::Idle,
+        );
+        let mut retry_b = false;
+        let (had_cancels_b, applied_fetches_b) = apply_narrow_cycle_cancels_and_fetches(
+            0,
+            &mut worker,
+            &dual,
+            &fleet_metrics,
+            &mut decision_b,
+            &mut retry_b,
+        )
+        .unwrap();
+        assert!(had_cancels_b);
+        assert!(applied_fetches_b);
+        assert_eq!(worker.active_count(), 0);
+        assert!(!worker.scheduler.has_inbound_ticket(&key_b));
+        let surviving_ids: Vec<u64> = worker
+            .parked
+            .iter()
+            .map(|(inc, _)| inc.narrow_request_id)
+            .collect();
+        assert_eq!(
+            surviving_ids,
+            vec![200, 101],
+            "live Inbound slot must requeue cleanly without shifting parked[1] cancel onto live parked[0]"
+        );
     }
 }
