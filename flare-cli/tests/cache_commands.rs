@@ -564,6 +564,27 @@ fn gc_removes_empty_model_directories() {
 }
 
 #[test]
+fn gc_plain_reports_empty_model_directories() {
+    let scratch = tempfile::tempdir().unwrap();
+    let fixture = install(scratch.path(), 1, b"weights", "one");
+    let ghost = fixture.cache.join("models").join("ghost");
+    std::fs::create_dir_all(&ghost).unwrap();
+
+    let output = flare(&[
+        "models",
+        "gc",
+        "--plain",
+        "--core-cache",
+        fixture.cache.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Empty model directories"), "{text}");
+    assert!(!text.contains("Nothing to reclaim."), "{text}");
+    let _ = scratch;
+}
+
+#[test]
 fn gc_prune_removes_non_latest_versions_per_build_and_collects_their_objects() {
     let scratch = tempfile::tempdir().unwrap();
     let shared = b"shared payload bytes across latest builds";
