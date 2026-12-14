@@ -6720,7 +6720,10 @@ mod tests {
         fp_base_ms.sort_by(f64::total_cmp);
         fp_opt_ms.sort_by(f64::total_cmp);
 
-        // 2. 32B SLRU `DpRouter` routing throughput across 10,000 multi-turn 4k-token requests.
+        // 2. 32B SLRU `DpRouter` vs legacy 64-token FNV-1a router baseline across
+        //    10,000 multi-turn 4k-token requests sharing a 1,024-token system prompt
+        //    across 256 sessions (concurrent in-flight batch of 32 requests so skew
+        //    and session affinity are both exercised).
         let router = Arc::new(DpRouter::with_batch_capacities(4, 256, vec![1, 4, 16, 64, 128, 256]));
         let prompts: Vec<Vec<u32>> = (0..256u32)
             .map(|s| {
@@ -6730,20 +6733,105 @@ mod tests {
             })
             .collect();
         const ROUTE_ITERS: usize = 10_000;
-        let mut route_ms = [0.0f64; 3];
-        let mut route_chk = 0u64;
+        let fnv64_route = |tokens: &[u32], loads: &[usize; 4], max_active: usize| -> usize {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &t in tokens.iter().take(64) {
+                h ^= t as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            let pref = (h as usize) % 4;
+            let min_load = *loads.iter().min().unwrap();
+            if loads[pref] < max_active && loads[pref] <= min_load + 2 {
+                pref
+            } else {
+                loads
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(r, &l)| (l, r))
+                    .map(|(r, _)| r)
+                    .unwrap()
+            }
+        };
+        let mut fnv_ms = [0.0f64; 3];
+        let mut fnv_chk = 0u64;
+        let mut fnv_repeat_hits = 0usize;
+        let mut fnv_repeat_total = 0usize;
+        let mut fnv_rank_counts = [0usize; 4];
         for run in 0..3 {
             let mut chk = 0u64;
+            let mut loads = [0usize; 4];
+            let mut ring: std::collections::VecDeque<usize> = std::collections::VecDeque::with_capacity(32);
+            let mut last_rank = [usize::MAX; 256];
+            let mut hits = 0usize;
+            let mut total = 0usize;
+            let mut counts = [0usize; 4];
             let t0 = Instant::now();
             for i in 0..ROUTE_ITERS {
-                let p = &prompts[i & 255];
-                let (rank, guard) = router.route(black_box(p));
+                if ring.len() == 32 {
+                    let done = ring.pop_front().unwrap();
+                    loads[done] -= 1;
+                }
+                let sid = i & 255;
+                let rank = fnv64_route(black_box(&prompts[sid]), &loads, 256);
+                loads[rank] += 1;
+                ring.push_back(rank);
+                counts[rank] += 1;
+                if last_rank[sid] != usize::MAX {
+                    total += 1;
+                    if last_rank[sid] == rank {
+                        hits += 1;
+                    }
+                }
+                last_rank[sid] = rank;
                 chk = chk.wrapping_add((rank as u64).wrapping_mul(31).wrapping_add(i as u64));
-                drop(guard);
+            }
+            fnv_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+            fnv_chk = chk;
+            fnv_repeat_hits = hits;
+            fnv_repeat_total = total;
+            fnv_rank_counts = counts;
+        }
+        fnv_ms.sort_by(f64::total_cmp);
+
+        let mut route_ms = [0.0f64; 3];
+        let mut route_chk = 0u64;
+        let mut slru_repeat_hits = 0usize;
+        let mut slru_repeat_total = 0usize;
+        let mut slru_rank_counts = [0usize; 4];
+        for run in 0..3 {
+            let r_inst = Arc::new(DpRouter::with_batch_capacities(4, 256, vec![1, 4, 16, 64, 128, 256]));
+            let mut chk = 0u64;
+            let mut ring = std::collections::VecDeque::with_capacity(32);
+            let mut last_rank = [usize::MAX; 256];
+            let mut hits = 0usize;
+            let mut total = 0usize;
+            let mut counts = [0usize; 4];
+            let t0 = Instant::now();
+            for i in 0..ROUTE_ITERS {
+                if ring.len() == 32 {
+                    let _ = ring.pop_front();
+                }
+                let sid = i & 255;
+                let p = &prompts[sid];
+                let (rank, guard) = r_inst.route(black_box(p));
+                counts[rank] += 1;
+                if last_rank[sid] != usize::MAX {
+                    total += 1;
+                    if last_rank[sid] == rank {
+                        hits += 1;
+                    }
+                }
+                last_rank[sid] = rank;
+                ring.push_back(guard);
+                chk = chk.wrapping_add((rank as u64).wrapping_mul(31).wrapping_add(i as u64));
             }
             route_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
             route_chk = chk;
+            slru_repeat_hits = hits;
+            slru_repeat_total = total;
+            slru_rank_counts = counts;
         }
+        let _ = router;
         route_ms.sort_by(f64::total_cmp);
 
         println!(
@@ -6760,12 +6848,29 @@ mod tests {
             fp_opt_chk
         );
         println!(
-            "BENCH_DP_EP_ROUTER_SLRU_4K_10K med_ms={:.2} ({:.2},{:.2},{:.2}) us_per_route={:.2} slot_bytes={} chk={}",
+            "BENCH_DP_EP_ROUTER_FNV64_BASELINE_4K_10K med_ms={:.2} ({:.2},{:.2},{:.2}) us_per_route={:.2} session_affinity={}/{} ({:.1}%) ranks={:?} chk={}",
+            fnv_ms[1],
+            fnv_ms[0],
+            fnv_ms[1],
+            fnv_ms[2],
+            fnv_ms[1] * 1e3 / ROUTE_ITERS as f64,
+            fnv_repeat_hits,
+            fnv_repeat_total,
+            100.0 * fnv_repeat_hits as f64 / fnv_repeat_total.max(1) as f64,
+            fnv_rank_counts,
+            fnv_chk
+        );
+        println!(
+            "BENCH_DP_EP_ROUTER_SLRU_4K_10K med_ms={:.2} ({:.2},{:.2},{:.2}) us_per_route={:.2} session_affinity={}/{} ({:.1}%) ranks={:?} slot_bytes={} chk={}",
             route_ms[1],
             route_ms[0],
             route_ms[1],
             route_ms[2],
             route_ms[1] * 1e3 / ROUTE_ITERS as f64,
+            slru_repeat_hits,
+            slru_repeat_total,
+            100.0 * slru_repeat_hits as f64 / slru_repeat_total.max(1) as f64,
+            slru_rank_counts,
             std::mem::size_of::<PrefixDirSlot>(),
             route_chk
         );

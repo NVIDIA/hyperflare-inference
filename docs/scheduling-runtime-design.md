@@ -577,12 +577,23 @@ while synchronizing every cross-rank collective graph through
 [`helios/src/execution/dp_ep.rs`](../helios/src/execution/dp_ep.rs) and
 [`helios/src/server/runtime/dp_ep_runtime.rs`](../helios/src/server/runtime/dp_ep_runtime.rs):
 
-- **Prefix-affinity routing (`DpRouter`):** hashes up to
-  `ROUTER_PREFIX_HASH_TOKENS = 64` leading prompt tokens with FNV-1a to select
-  a preferred rank for KV reuse, overriding to the least-loaded rank whenever
-  `preferred_load > min_load + ROUTER_MAX_SKEW` (`ROUTER_MAX_SKEW = 2`) or the
-  preferred rank would exceed per-rank `max_active`. Multi-item groups (such as
-  `/v1/completions` `n > 1`) route atomically to one rank via `route_group`.
+- **Scan-resistant prefix-affinity and KV-aware routing (`DpRouter`):**
+  computes zero-allocation oneshot XXH3-64 prefix block fingerprints across
+  the prompt (`prefix_fingerprints_into`) and queries a bounded 32-byte-slot
+  SLRU prefix directory tracking which rank actually holds the deepest
+  matching prefix, avoiding hotspotting when sessions share a common system
+  prompt. Routing balances load with skew relaxation, decode bucket-cliff
+  bypass (`with_batch_capacities`), prefill-backlog cold spreading, and
+  lock-free dual-dimension KV-pressure + physical KV-length steering
+  (quantized at `ROUTER_KV_LEN_QUANTUM_TOKENS = 16_384` and updated in O(1)
+  from `SchedulerStats`). Multi-item groups (`/v1/completions` `n > 1`) route
+  atomically via `route_group`; Narrow primers record replicated prefixes via
+  `record_replicated_prefix` so Wide escalations inherit warm affinity.
+  `DpEpCoordinator` isolates hot barrier fields onto 64-byte cache lines
+  (`CachePadded<T>`) with bounded adaptive spinning, sleeper-gated condvar
+  wakeups, and reused per-cycle scratch, while `DualModeIngress` mirrors
+  per-rank queue lengths into cache-line-padded atomics for a lock-free
+  steady-Wide empty fast path.
 - **Shared single-host DP-EP prefix offload (`SharedDpEpRankStore`):** in Wide
   mode, any rank publishes and restores checkpoints through the shared
   single-host store (routing DMA exclusively to the calling rank's GPU); in

@@ -12662,7 +12662,13 @@ mod tests {
             free_pages: 13,
             ..SchedulerStats::default()
         };
-        fleet_metrics.publish_shutdown(0, shutdown_stats, config.limits.pages as usize);
+        fleet_metrics.publish_shutdown(
+            0,
+            shutdown_stats,
+            shutdown_stats.active_requests,
+            config.limits.pages as usize,
+            false,
+        );
         let (free0_after, total0_after, tokens0_after) = router.rank_kv_snapshot(0);
         assert_eq!(free0_after, 13, "publish_shutdown must publish shutdown free_pages");
         assert_eq!(total0_after, 17);
