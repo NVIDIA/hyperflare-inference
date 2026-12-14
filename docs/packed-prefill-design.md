@@ -208,12 +208,12 @@ DeepSeek V4.1 recipe integrates with the shared Helios contract as follows:
     packed-prefill trace conformance covering non-terminal and terminal packed
     steps, mid-step cancellation, and stale packed plans
     (`packed_prefill_scheduler_matches_lifecycle_model` in
-    `helios/src/scheduler/lifecycle_tests.rs`), plus seven packed-prefill
+    `helios/src/scheduler/lifecycle_tests.rs`), plus eight packed-prefill
     mutation guards in `verification/helios-lifecycle/check.py` (image-lane
     rejection, aggregate packed-token cap, non-terminal packed classification,
-    sequential `SnapshotQuotePool` advancement, cumulative `wait_snapshots`
-    Anchor waiting, simulated victim eviction, and aliased backing-page
-    accounting).
+    sequential `SnapshotQuotePool` advancement, lazy-cache advance gating,
+    cumulative `wait_snapshots` Anchor waiting, simulated victim eviction, and
+    aliased backing-page accounting).
   - Companion recipe validation (`local-inference-lab/hyperflare-recipes#153`):
     recipe parameter, catalog, `PreparedBatch` / `RotaryBatch` CUDA graph
     validation, and NVIDIA GB10 multi-lane numerical parity tests against

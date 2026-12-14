@@ -101,9 +101,13 @@ struct AliasedState {
 #[derive(Default)]
 struct ReadonlyFallback {
     owned_backing: Option<Vec<bool>>,
-    /// First victim already selected by `try_quote_readonly` together with whether the
-    /// post-victim-1 immediate check has already been proved infeasible.
-    first_victim: Option<(CheckpointId, u64, bool)>,
+    /// First victim already selected by `try_quote_readonly` whose post-victim-1 immediate
+    /// check has already been proved infeasible.
+    first_victim: Option<(CheckpointId, u64)>,
+    /// `Some(has_prefix)` when `try_quote_readonly` already populated `freeable_prefix_scratch`
+    /// under aliased page pressure, allowing `simulate_quote_after_check` to reuse it across
+    /// victim 1 -> victim 2 without repeating `fill_freeable_page_prefix`.
+    prefix_state: Option<bool>,
 }
 
 enum ReadonlyQuote {
@@ -254,7 +258,8 @@ fn try_quote_readonly(
             }
             return ReadonlyQuote::NeedsSimulation(ReadonlyFallback {
                 owned_backing: None,
-                first_victim: Some((id, spent, true)),
+                first_victim: Some((id, spent)),
+                prefix_state: None,
             });
         }
         if cache
@@ -296,6 +301,7 @@ fn try_quote_readonly(
         )));
     }
     if cache.pending_retirement().is_empty() && cache.completed() == scheduler.completed {
+        let mut built_prefix_state: Option<bool> = None;
         let first_victim = {
             let page_pressure = available_pages < keep_pages;
             if page_pressure {
@@ -318,6 +324,7 @@ fn try_quote_readonly(
                     0,
                     std::iter::empty(),
                 );
+                built_prefix_state = Some(has_prefix);
                 let freeable_prefix = has_prefix.then_some(scratch.as_slice());
                 cache.eviction_candidate_with_priority(
                     Some(rank),
@@ -343,6 +350,7 @@ fn try_quote_readonly(
             return ReadonlyQuote::NeedsSimulation(ReadonlyFallback {
                 owned_backing,
                 first_victim: None,
+                prefix_state: built_prefix_state,
             });
         };
         let freed_snapshot = node.snapshot();
@@ -372,7 +380,8 @@ fn try_quote_readonly(
         {
             return ReadonlyQuote::NeedsSimulation(ReadonlyFallback {
                 owned_backing,
-                first_victim: Some((id, spent, true)),
+                first_victim: Some((id, spent)),
+                prefix_state: built_prefix_state,
             });
         }
         let mut next_backing = backing_slice.to_vec();
@@ -432,7 +441,8 @@ fn try_quote_readonly(
         }
         return ReadonlyQuote::NeedsSimulation(ReadonlyFallback {
             owned_backing,
-            first_victim: Some((id, spent, true)),
+            first_victim: Some((id, spent)),
+            prefix_state: built_prefix_state,
         });
     }
     if cache
@@ -445,6 +455,7 @@ fn try_quote_readonly(
     ReadonlyQuote::NeedsSimulation(ReadonlyFallback {
         owned_backing,
         first_victim: None,
+        prefix_state: None,
     })
 }
 
@@ -586,6 +597,7 @@ impl<'a> SnapshotQuotePool<'a> {
             allowed,
             true,
             fallback.first_victim,
+            fallback.prefix_state,
         )
     }
 
@@ -671,7 +683,8 @@ impl<'a> SnapshotQuotePool<'a> {
         protected_token_budget: Option<u64>,
         allowed: Option<&BTreeSet<SnapshotId>>,
         already_checked_immediate: bool,
-        mut prefetched_first: Option<(CheckpointId, u64, bool)>,
+        mut prefetched_first: Option<(CheckpointId, u64)>,
+        initial_prefix_state: Option<bool>,
     ) -> Option<SnapshotQuote> {
         #[cfg(test)]
         STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get() + 1);
@@ -680,7 +693,7 @@ impl<'a> SnapshotQuotePool<'a> {
         let mut victims = Vec::new();
         let mut remaining_budget = protected_token_budget;
         let mut scratch = scheduler.freeable_prefix_scratch.borrow_mut();
-        let mut prefix_state: Option<bool> = None;
+        let mut prefix_state: Option<bool> = initial_prefix_state;
         let mut check_now = !already_checked_immediate;
         loop {
             if check_now
@@ -696,8 +709,8 @@ impl<'a> SnapshotQuotePool<'a> {
                 return Some(quote);
             }
             let (id, spent, skip_next_check) =
-                if let Some((id, spent, tried_after_first)) = prefetched_first.take() {
-                    (id, spent, tried_after_first)
+                if let Some((id, spent)) = prefetched_first.take() {
+                    (id, spent, true)
                 } else {
                     let page_pressure =
                         !scheduler.snapshot_pages.is_empty() && self.available_pages < keep_pages;
@@ -1252,6 +1265,7 @@ impl RequestScheduler {
                 allowed,
                 true,
                 fallback.first_victim,
+                fallback.prefix_state,
             )
     }
 
@@ -4657,18 +4671,18 @@ mod tests {
             ];
             for (rows, planned, keep, budget) in cases {
                 STORAGE_SIMULATIONS.set(0);
-                SNAPSHOT_POOL_CLONES.set(0);
                 let fast =
                     s.quote_snapshots_preserving_with_budget(rows, planned, keep, rank, budget);
                 let sims = STORAGE_SIMULATIONS.get();
                 let mut oracle_pool = s.snapshot_quote_pool();
                 oracle_pool.cache = Some(s.cache.clone());
                 let oracle = if rows == planned {
-                    oracle_pool
-                        .simulate_quote_after_check(rows, keep, rank, budget, None, false, None)
+                    oracle_pool.simulate_quote_after_check(
+                        rows, keep, rank, budget, None, false, None, None,
+                    )
                 } else {
                     let future = oracle_pool.clone().simulate_quote_after_check(
-                        planned, keep, rank, budget, None, false, None,
+                        planned, keep, rank, budget, None, false, None, None,
                     );
                     future.and_then(|f| {
                         let cands: BTreeSet<_> = f.snapshots.iter().copied().collect();
@@ -4679,6 +4693,7 @@ mod tests {
                             budget,
                             Some(&cands),
                             false,
+                            None,
                             None,
                         )?;
                         cur.planned_rows = planned;
@@ -4711,8 +4726,8 @@ mod tests {
                 }
             }
 
-            // Verify `apply_snapshot_quote` re-validation succeeds on single-victim and multi-victim
-            // quotes, and verify non-empty `pending_retirement` falls back with exact parity.
+            // Verify `apply_snapshot_quote` re-validation succeeds on the single-victim quote,
+            // and verify non-empty `pending_retirement` falls back with exact parity.
             let q_single = s.quote_snapshots_preserving_with_budget(1, 1, 0, rank, None).unwrap();
             assert_eq!(q_single.victims, vec![anc_id], "victim 1 should compact ancestor");
             let applied = s.apply_snapshot_quote(&q_single).unwrap();
@@ -4814,13 +4829,16 @@ mod tests {
             old_us / new_us.max(0.01)
         );
 
-        // Aliased multi-victim fallback case (`keep_pages > 0`) confirming zero regression.
+        // Aliased multi-victim fallback case (`keep_pages > 0`) with a pinned checkpoint so
+        // `evictable_count < total_owned` exercises `fill_freeable_page_prefix` reuse across
+        // victim 1 -> victim 2 without rebuilding the prefix twice.
         let alias_snaps = 512u32;
         let alias_pages = 8_192u32;
         let mut sa = super::super::tests::scheduler(1, alias_pages, alias_snaps);
         let ranges: Vec<std::ops::Range<u32>> =
             (0..alias_snaps).map(|i| (i * 8)..((i + 1) * 8)).collect();
         sa.share_snapshot_pages(&ranges).unwrap();
+        let mut pinned_id = None;
         for i in 0..alias_snaps {
             let snap = SnapshotId(i);
             sa.reserve_snapshot_id(snap);
@@ -4829,7 +4847,7 @@ mod tests {
             tokens[0] = 400 + (i / 64);
             tokens[1] = 500 + (i % 64);
             h.append(&tokens, &[]).unwrap();
-            publish_at(
+            let id = publish_at(
                 &mut sa,
                 &h,
                 None,
@@ -4839,7 +4857,11 @@ mod tests {
                 crate::cache::RetentionRole::Message,
                 u64::from(i) + 1,
             );
+            if i == alias_snaps - 1 {
+                pinned_id = Some(id);
+            }
         }
+        sa.cache.pin(pinned_id.unwrap()).unwrap();
         let keep_multi = sa.free_pages.len() + 20;
         let mut multi_old_ns = 0u128;
         let mut multi_new_ns = 0u128;
@@ -4847,7 +4869,7 @@ mod tests {
             let t0 = std::time::Instant::now();
             let mut p = sa.snapshot_quote_pool();
             p.cache = Some(sa.cache.clone());
-            let q0 = p.simulate_quote_after_check(2, keep_multi, rank, None, None, false, None);
+            let q0 = p.simulate_quote_after_check(2, keep_multi, rank, None, None, false, None, None);
             multi_old_ns += t0.elapsed().as_nanos();
             let t1 = std::time::Instant::now();
             let q1 = sa.quote_snapshots(2, keep_multi, rank);
