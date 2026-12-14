@@ -1258,6 +1258,18 @@ fn run_dp_ep_rank_thread(
             let mut exec = unsafe { GraphExecutor::new_unstarted(manifest) }?;
             if let Some(plan) = host_plan.as_ref() {
                 let enabled = exec.enable_host_snapshot_overflow(plan)?;
+                if !enabled {
+                    eprintln!(
+                        "warning: DP-EP rank {rank} host-DRAM state-snapshot overflow fell back to GPU VMM snapshots (insufficient pinned host memory)"
+                    );
+                } else if rank == 0
+                    && let Some(warning) = plan.format_budget_clamp_warning(
+                        config.parallelism.world_size() as u64,
+                        available_host_bytes,
+                    )
+                {
+                    eprintln!("warning: {warning}");
+                }
                 debug_assert_eq!(enabled, exec.host_snapshot_overflow_info().is_some());
             }
             let _ = host_plan_slot.set(host_plan);
