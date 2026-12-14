@@ -1283,7 +1283,11 @@ fn finalize_dp_ep_rank_shutdown<S: StartupBackend>(
         executor.close()
     };
     if shutdown.drained {
-        let _ = worker.scheduler.release_after_shutdown(&shutdown);
+        if worker.scheduler.release_after_shutdown(&shutdown).is_ok() {
+            for slot in &mut worker.active {
+                *slot = None;
+            }
+        }
         let in_narrow = coordinator.mode() == ExecutionMode::Narrow;
         let stats = worker.scheduler.stats();
         let active = if in_narrow {
@@ -6196,6 +6200,58 @@ mod tests {
         fleet.clear_pending(0);
         fleet.clear_pending(99);
         assert_eq!(metrics.snapshot(true).pending, 0);
+
+        // Drained Narrow-mode shutdown must clear owned worker.active entries so
+        // active_requests drops to 0 rather than reporting stale pre-release counts.
+        let (dual_cfg, dual_man, dual_fe) = dual_catalog_fixture(2);
+        let dual_catalog =
+            DpEpCatalog::from_manifest(&dual_man, dual_cfg.parallelism).unwrap();
+        let dual_coord = DpEpCoordinator::new(dual_catalog);
+        assert_eq!(dual_coord.mode(), ExecutionMode::Narrow);
+        let dual_metrics = Arc::new(super::super::super::metrics::Metrics::new(256, 64, 0, 8));
+        let dual_fleet = DpEpFleetMetrics::new(Arc::clone(&dual_metrics), 4);
+        let (dual_sched, _) =
+            configure_dual_rank_scheduler(&dual_cfg, &dual_man, PolicyConfig::default()).unwrap();
+        let (tx_n, rx_n) = mpsc::channel();
+        let mut narrow_worker = new_dp_ep_worker(
+            &dual_cfg,
+            &dual_fe,
+            &stop,
+            &dual_metrics,
+            dual_sched,
+            rx_n,
+            4,
+        );
+        let dual_router = Arc::new(crate::execution::dp_ep::DpRouter::new(4, 4));
+        let p_owned = plain_prompt(vec![10, 11, 12, 13], 4, None);
+        let (_, g_owned) = dual_router.route(&p_owned.tokens);
+        let (inc_owned, _gen_owned) = make_incoming(p_owned, Arc::clone(&dual_metrics), g_owned);
+        tx_n.send(vec![inc_owned]).unwrap();
+        let _ = narrow_worker.admit().unwrap();
+        assert_eq!(narrow_worker.owned_active_count(), 1);
+        dual_fleet.update_with_ownership(0, narrow_worker.scheduler.stats(), 1, 0, true);
+        assert_eq!(dual_metrics.snapshot(true).active, 1);
+
+        let mut exec_n = ShutdownBackend {
+            outstanding: 0,
+            abandoned: false,
+            closed: false,
+        };
+        let shutdown_n = finalize_dp_ep_rank_shutdown(
+            0,
+            &mut narrow_worker,
+            &mut exec_n,
+            &dual_coord,
+            &dual_fleet,
+            None,
+        );
+        assert!(shutdown_n.drained);
+        assert_eq!(narrow_worker.owned_active_count(), 0);
+        assert_eq!(
+            dual_metrics.snapshot(true).active,
+            0,
+            "drained Narrow-mode shutdown must zero active_requests gauge"
+        );
     }
 
     #[test]
