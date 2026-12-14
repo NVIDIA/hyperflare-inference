@@ -114,7 +114,7 @@ For single-host data-parallel / expert-parallel cores (`ParallelismContract::DpE
 owns an independent `GraphExecutor`, `RequestScheduler`, and KV pool, while
 [`DpEpCoordinator`](../helios/src/execution/dp_ep.rs) synchronizes startup tuning, readiness,
 lockstep collective waves, and sticky abort/abandon shutdown across ranks. Multi-process DP-EP
-(`RankPeers::Processes`), host prefix offload, online KV cache tiering (`--kv-cache-extend`,
+(`RankPeers::Processes`), remote prefix-cache pools (`--prefix-cache-pool`), online KV cache tiering (`--kv-cache-extend`,
 `device_pages < limits.pages`), host-hashed Engram tables, persistent workers, VMM sleep/wake
 (`POST /v1/sleep`, `POST /v1/wake_up`), prefix-cache reset (`POST /v1/cache/reset`), and
 `prompt_logprobs` (`ScoredPrefill`) are rejected fail-closed.

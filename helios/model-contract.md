@@ -40,7 +40,9 @@ parameter when `dp_ep_narrow_max_fleet_concurrency` is absent or carries an
 identical value, and rejects manifests where the two keys disagree or either is
 malformed. `NativeModel::load` parses these into `ParallelismContract::DpEp`
 (normalizing serialized output to `dp_ep_narrow_max_fleet_concurrency`), rejects
-multi-host `dp_ep`, host prefix-cache offload with `dp_ep`, and a positive
+multi-host `dp_ep`, remote prefix-cache pool offload (`--prefix-cache-pool`)
+with `dp_ep` (local single-host `--prefix-cache-memory` / `--prefix-cache-disk`
+shares one per-host store across all `W` DP-EP ranks), and a positive
 narrow concurrency bound without `dp_ep`, allocates an independent per-rank
 Engram delivery queue backed by per-process deduplicated read-only host weight
 and scale planes (`ResidentPlanes`), and `ExecutionManifest::collective_class`
