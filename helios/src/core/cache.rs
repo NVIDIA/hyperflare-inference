@@ -2991,7 +2991,9 @@ impl Root {
         for path in read_dir(&self.root.join("models"))? {
             if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
                 validate_name(name, "model key")?;
-                models.push(name.to_owned());
+                if path.is_dir() && !read_dir(&path)?.is_empty() {
+                    models.push(name.to_owned());
+                }
             }
         }
         models.sort();
@@ -3062,7 +3064,9 @@ impl Root {
         }
         remove_tree(&directory)?;
         self.remove_origin(model, entry)?;
-        syncdir(&self.root.join("models").join(model))?;
+        let model_directory = self.root.join("models").join(model);
+        syncdir(&model_directory)?;
+        self.remove_empty_model_dir(&model_directory)?;
         Ok(())
     }
 
@@ -3070,6 +3074,24 @@ impl Root {
         match fs::remove_file(self.origin_path(model, entry)) {
             Ok(()) => syncdir(&self.root.join("origins")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(failure(error)),
+        }
+    }
+
+    fn remove_empty_model_dir(&self, model_directory: &Path) -> Result<bool> {
+        match fs::remove_dir(model_directory) {
+            Ok(()) => {
+                syncdir(&self.root.join("models"))?;
+                Ok(true)
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(false)
+            }
             Err(error) => Err(failure(error)),
         }
     }
@@ -3130,6 +3152,7 @@ impl Root {
                 Err(error) => return Err(failure(error)),
             }
         }
+        self.remove_empty_model_dir(&self.root.join("models").join(model))?;
         Ok(())
     }
 
@@ -3213,7 +3236,9 @@ impl Root {
                 }
             }
             if removed_any {
-                syncdir(&self.root.join("models").join(&model))?;
+                let model_directory = self.root.join("models").join(&model);
+                syncdir(&model_directory)?;
+                self.remove_empty_model_dir(&model_directory)?;
             }
         }
         pruned.sort();
@@ -3242,7 +3267,14 @@ impl Root {
         let mut collected = Collected::default();
         let mut live = HashSet::new();
         for model in read_dir(&self.root.join("models"))? {
-            for entry in read_dir(&model)? {
+            let entries = read_dir(&model)?;
+            if entries.is_empty() {
+                if self.remove_empty_model_dir(&model)? {
+                    collected.empty_models += 1;
+                }
+                continue;
+            }
+            for entry in entries {
                 collect_inodes(&entry, &mut live)?;
             }
         }
@@ -4493,6 +4525,8 @@ pub struct Collected {
     pub staging: usize,
     pub objects: usize,
     pub legacy: usize,
+    /// Empty model directories removed after their last entry disappeared.
+    pub empty_models: usize,
     /// Unlocked staging trees holding a resumable Hugging Face transport cache.
     pub preserved_transport: usize,
 }
@@ -5490,6 +5524,47 @@ mod tests {
         assert!(root.versions("../invalid").is_err());
         fs::write(root.path().join("models").join("broken"), b"not a directory").unwrap();
         assert!(root.versions("broken").is_err());
+    }
+
+    #[test]
+    fn removing_last_entry_removes_empty_model_directory() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let first = root.stage("model", "first").unwrap().commit().unwrap();
+        let second = root.stage("model", "second").unwrap().commit().unwrap();
+        drop(first);
+        drop(second);
+        root.remove("model", "first", false).unwrap();
+        assert_eq!(root.models().unwrap(), vec!["model".to_string()]);
+        root.remove("model", "second", false).unwrap();
+        assert!(root.models().unwrap().is_empty());
+        assert!(!root.path().join("models").join("model").exists());
+    }
+
+    #[test]
+    fn evicting_last_entry_removes_empty_model_directory() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let entry = root.stage("model", "only").unwrap().commit().unwrap();
+        drop(entry);
+        root.evict("model", "only").unwrap();
+        assert!(root.models().unwrap().is_empty());
+        assert!(!root.path().join("models").join("model").exists());
+    }
+
+    #[test]
+    fn collect_removes_empty_model_directories() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let entry = root.stage("kept", "version").unwrap().commit().unwrap();
+        drop(entry);
+        let ghost = root.path().join("models").join("ghost");
+        fs::create_dir_all(&ghost).unwrap();
+        assert_eq!(root.models().unwrap(), vec!["kept".to_string()]);
+        let collected = root.collect().unwrap();
+        assert_eq!(collected.empty_models, 1);
+        assert!(!ghost.exists());
+        assert!(root.path().join("models").join("kept").join("version").is_dir());
     }
 
     #[test]
