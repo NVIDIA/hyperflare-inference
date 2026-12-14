@@ -372,14 +372,32 @@ enum AdmissionBlock {
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
+    /// Coalesced behind an active in-flight leader prefilling the same uncached prefix boundary;
+    /// wakes as soon as the leader publishes or passes `target_tokens`, exits prefill, or cancels.
+    InFlightPrefix {
+        leader: RequestHandle,
+        target_tokens: usize,
+    },
 }
 
 impl AdmissionBlock {
-    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize)) -> bool {
+    fn is_blocked(
+        self,
+        resources: (crate::cache::Fence, usize, usize, usize),
+        scheduler: &RequestScheduler,
+    ) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
             Self::StoreInbound => true,
+            Self::InFlightPrefix {
+                leader,
+                target_tokens,
+            } => prefix_coalesce::leader_pending(scheduler, leader, target_tokens),
         }
+    }
+
+    fn waits_on_resources(self) -> bool {
+        matches!(self, Self::Capacity(_) | Self::StoreInbound)
     }
 }
 
@@ -1949,8 +1967,14 @@ impl<'a> Worker<'a> {
             && self.scheduler.has_pinned_checkpoints()
             && (!self.deferred_copyouts.is_empty()
                 || self.scheduler.has_pinned_eviction_pressure()
-                || self.pending.iter().any(|r| r.blocked.is_some())
-                || self.parked.iter().any(|(r, _)| r.blocked.is_some()));
+                || self
+                    .pending
+                    .iter()
+                    .any(|r| r.blocked.is_some_and(AdmissionBlock::waits_on_resources))
+                || self
+                    .parked
+                    .iter()
+                    .any(|(r, _)| r.blocked.is_some_and(AdmissionBlock::waits_on_resources)));
         if urgent != self.offload_background_urgent {
             self.offload_background_urgent = urgent;
             executor.set_offload_background_urgent(urgent);
@@ -2664,9 +2688,14 @@ impl<'a> Worker<'a> {
             );
             let now = std::time::Instant::now();
             let eligible = |incoming: &Incoming| {
-                !incoming
-                    .blocked
-                    .is_some_and(|block| block.is_blocked(resources))
+                let cancelled_coalesced = matches!(
+                    incoming.blocked,
+                    Some(AdmissionBlock::InFlightPrefix { .. })
+                ) && incoming.cancelled.load(Ordering::Acquire);
+                (cancelled_coalesced
+                    || !incoming
+                        .blocked
+                        .is_some_and(|block| block.is_blocked(resources, &self.scheduler)))
                     && !incoming.awaits_pool(now)
             };
             let parked = self
@@ -2775,14 +2804,51 @@ impl<'a> Worker<'a> {
                     migrate,
                 )
             } else {
-                admit_with_checkpoint_accounting(
-                    &mut self.scheduler,
-                    spec,
-                    &incoming.prompt.core_parameters,
-                    checkpoint_accounting,
-                    migrate,
-                )
-                .map(|handle| HostAdmission::Admitted(handle, None))
+                match self
+                    .scheduler
+                    .plan_admission_with_core_parameters(&spec, &incoming.prompt.core_parameters)
+                {
+                    Ok(plan) => {
+                        let fresh_prompt = parked.as_ref().is_none_or(|p| {
+                            p.carried.generated_tokens == 0 && p.carried.prompt_tokens.is_none()
+                        });
+                        if fresh_prompt
+                            && prefix_coalesce::prompt_can_coalesce(
+                                self.config.contract.cache.page_tokens,
+                                &incoming.prompt,
+                                plan.resident_tokens() as usize,
+                            )
+                            && let Some((leader, target_tokens)) = prefix_coalesce::find_leader(
+                                &self.active,
+                                &self.scheduler,
+                                self.config.contract.cache.page_tokens,
+                                &incoming.prompt,
+                                plan.resident_tokens() as usize,
+                                None,
+                            )
+                        {
+                            incoming.blocked = Some(AdmissionBlock::InFlightPrefix {
+                                leader,
+                                target_tokens,
+                            });
+                            match parked {
+                                Some(parked) => self.parked.insert(position, (incoming, parked)),
+                                None => self.pending.insert(position, incoming),
+                            }
+                            continue;
+                        }
+                        admit_planned_with_device_tiering(
+                            &mut self.scheduler,
+                            spec,
+                            plan,
+                            None,
+                            checkpoint_accounting,
+                            migrate,
+                        )
+                        .map(|admitted| HostAdmission::Admitted(admitted.handle, None))
+                    }
+                    Err(error) => Err(error),
+                }
             };
             progress |= moved_any;
             if let Some(error) = migration_error {
@@ -3020,6 +3086,11 @@ impl<'a> Worker<'a> {
             }
         }
         Ok(std::ops::ControlFlow::Continue(progress))
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.active.iter().filter(|slot| slot.is_some()).count()
     }
 
     fn complete(
@@ -4552,7 +4623,7 @@ impl<'a> Worker<'a> {
                 let clear = match incoming.blocked {
                     Some(AdmissionBlock::Capacity(_)) => released,
                     Some(AdmissionBlock::StoreInbound) => fetched,
-                    None => false,
+                    Some(AdmissionBlock::InFlightPrefix { .. }) | None => false,
                 };
                 if clear {
                     incoming.blocked = None;
@@ -4907,7 +4978,7 @@ fn next_admission(
         .find(|incoming| {
             !incoming
                 .blocked
-                .is_some_and(|block| block.is_blocked(resources))
+                .is_some_and(|block| block.is_blocked(resources, scheduler))
         })
         .map(|incoming| crate::scheduler::NextAdmission {
             prompt_tokens: incoming.prompt.tokens.len(),
@@ -7172,6 +7243,9 @@ mod tests {
         assert!(stopped_err.to_string().contains("Stopped"));
     }
 }
+
+#[path = "runtime/prefix_coalesce.rs"]
+mod prefix_coalesce;
 
 #[cfg(test)]
 #[path = "runtime/phase_tests.rs"]

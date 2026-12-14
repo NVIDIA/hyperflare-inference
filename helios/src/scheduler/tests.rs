@@ -4954,3 +4954,488 @@ fn reset_prefix_cache_reclaims_tiered_device_and_host_pages_consistently() {
     assert_eq!(s.stats().free_host_pages, 12);
     assert_eq!(s.stats().free_pages, 16);
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn may_publish_checkpoint_at_stays_permissive_while_prefill_costs_are_unknown() {
+    let build_scheduler = || {
+        let template = scheduler(2, 128, 32);
+        let mut s = RequestScheduler::new(
+            [9; 32],
+            SchedulerLimits {
+                max_sequence_tokens: 16_384,
+                prefill_chunk_size: 4096,
+                pages: 4096,
+                ..template.limits
+            },
+            template.capabilities.clone(),
+        )
+        .unwrap();
+        let prefill_caps = [256usize, 512, 1024, 2048, 3072, 4096];
+        let term_caps = [512usize, 1024, 2048, 3072, 4096];
+        s.prefill_graphs(&prefill_caps).unwrap();
+        s.terminal_prefill_graphs(&term_caps).unwrap();
+        let mut graphs = duration_graphs(2);
+        let base_pf = graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Prefill)
+            .cloned()
+            .unwrap();
+        graphs.retain(|g| !g.kind.is_prefill());
+        for &cap in &prefill_caps {
+            let mut g = base_pf.clone();
+            g.name = format!("prefill{cap}");
+            g.kind = GraphKind::Prefill;
+            g.batch_capacity = 1;
+            g.token_capacity = cap;
+            g.packed_token_capacity = 0;
+            graphs.push(g);
+        }
+        for &cap in &term_caps {
+            let mut g = base_pf.clone();
+            g.name = format!("terminal_prefill{cap}");
+            g.kind = GraphKind::TerminalPrefill;
+            g.batch_capacity = 1;
+            g.token_capacity = cap;
+            g.packed_token_capacity = 0;
+            graphs.push(g);
+        }
+        for g in &mut graphs {
+            g.estimated_duration_ns = 0;
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        s.configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.05,
+            ..Default::default()
+        })
+        .unwrap();
+        s
+    };
+
+    let measure = |s: &mut RequestScheduler, kind: GraphKind, cap: usize, ns: u64| {
+        let step = ScheduledStep {
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            mixed: None,
+            requires_feedback: false,
+            lanes: Vec::new(),
+        };
+        s.costs.set_measured(&step, ns);
+    };
+
+    // 1. Cold catalog with Snapshot(1) measured while all prefill capacities are still
+    //    unmeasured: `may_publish_checkpoint_at` must stay permissive while prefill costs
+    //    are unknown.
+    let mut s = build_scheduler();
+    measure(&mut s, GraphKind::Snapshot, 1, 300_000);
+    assert_eq!(
+        s.costs.measured_duration(GraphKind::Snapshot, 1),
+        Some(300_000)
+    );
+    assert_eq!(s.costs.measured_duration(GraphKind::Prefill, 512), None);
+    assert_eq!(s.costs.measured_duration(GraphKind::Prefill, 3072), None);
+
+    let mut req_spec = spec(2700, 32);
+    req_spec.message_boundaries = vec![918, 2698];
+    req_spec.preserve_message_anchor = false;
+    let h = s.admit(req_spec).unwrap();
+
+    let (cut_cold, unknown_cold) = s.estimated_checkpoint_cut_with_unknown(s.request(h).unwrap());
+    assert!(unknown_cold, "cold catalog must report unknown=true");
+    assert!(
+        cut_cold.is_some_and(|cut| cut > 918),
+        "cold anchor cut should exceed 918, got {cut_cold:?}"
+    );
+    assert!(
+        s.may_publish_checkpoint_at(h, 918),
+        "measured Snapshot(1) on cold catalog must not reject in-flight prefix coalescing while unknown=true"
+    );
+    // Cached `PlanningScope` lookup must preserve `unknown=true` and keep returning `true`.
+    {
+        let _scope = s.checkpoint_planning_scope();
+        assert!(s.may_publish_checkpoint_at(h, 918));
+        assert!(s.may_publish_checkpoint_at(h, 918));
+    }
+
+    // 2. Single-catalog partial warm: Snapshot(1) and Prefill(512) measured (e.g. tiny prior
+    //    prompt), while Prefill(3072) is still unmeasured -> stays permissive (`unknown=true`).
+    measure(&mut s, GraphKind::Prefill, 512, 35_000_000);
+    let (_, unknown_small) = s.estimated_checkpoint_cut_with_unknown(s.request(h).unwrap());
+    assert!(unknown_small);
+    assert!(s.may_publish_checkpoint_at(h, 918));
+
+    // 3. Partial warm where `initial_prefill_ns` is known (`Prefill(3072)`) and Snapshot(1) is
+    //    known, but intermediate capacities needed to split at 918 remain unmeasured (`unknown=true`).
+    measure(&mut s, GraphKind::Prefill, 512, 0);
+    measure(&mut s, GraphKind::Prefill, 3072, 200_000_000);
+    let (_, unknown_mid) = s.estimated_checkpoint_cut_with_unknown(s.request(h).unwrap());
+    assert!(unknown_mid);
+    assert!(s.may_publish_checkpoint_at(h, 918));
+
+    // 4. Warm budget-skipped control: all prefill capacities measured (`unknown=false`), Snapshot(1)
+    //    exceeds the 5% work budget so 918 is genuinely omitted -> must return `false` to avoid
+    //    blocking coalesced followers on a skipped boundary.
+    for &(cap, ns) in &[
+        (256usize, 20_000_000u64),
+        (512, 35_000_000),
+        (1024, 70_000_000),
+        (2048, 135_000_000),
+        (3072, 200_000_000),
+        (4096, 260_000_000),
+    ] {
+        measure(&mut s, GraphKind::Prefill, cap, ns);
+    }
+    measure(&mut s, GraphKind::Snapshot, 1, 50_000_000);
+    let (cut_budget, unknown_budget) =
+        s.estimated_checkpoint_cut_with_unknown(s.request(h).unwrap());
+    assert!(
+        !unknown_budget,
+        "fully measured catalog must report unknown=false"
+    );
+    assert!(cut_budget.is_some_and(|cut| cut > 918));
+    assert!(
+        !s.may_publish_checkpoint_at(h, 918),
+        "warm budget-skipped interior boundary must still return false"
+    );
+    {
+        let _scope = s.checkpoint_planning_scope();
+        assert!(!s.may_publish_checkpoint_at(h, 918));
+        assert!(!s.may_publish_checkpoint_at(h, 918));
+    }
+
+    // 5. Warm affordable control: normal Snapshot(1) puts 918 inside work budget -> returns `true`.
+    measure(&mut s, GraphKind::Snapshot, 1, 300_000);
+    let (cut_ok, unknown_ok) = s.estimated_checkpoint_cut_with_unknown(s.request(h).unwrap());
+    assert_eq!((cut_ok, unknown_ok), (Some(918), false));
+    assert!(s.may_publish_checkpoint_at(h, 918));
+
+    // 6. Scheduled-past guard: once Prefill schedules past 918, both a warm catalog and a
+    //    truly cold catalog (all Prefill capacities `None`, `unknown=true`) must return
+    //    `false` so followers immediately promote a new leader.
+    let req = s.request_mut(h).unwrap();
+    req.phase = RequestPhase::Prefill;
+    req.scheduled_consumed = 2698;
+    assert!(!s.may_publish_checkpoint_at(h, 918));
+
+    let mut s_cold_past = build_scheduler();
+    let mut past_spec = spec(2700, 32);
+    past_spec.message_boundaries = vec![918, 2698];
+    past_spec.preserve_message_anchor = false;
+    let h_past = s_cold_past.admit(past_spec).unwrap();
+    let req_past = s_cold_past.request_mut(h_past).unwrap();
+    req_past.phase = RequestPhase::Prefill;
+    req_past.scheduled_consumed = 2698;
+    assert!(
+        !s_cold_past.may_publish_checkpoint_at(h_past, 918),
+        "scheduled-past guard must stay false even on a truly cold catalog"
+    );
+
+    // 7. Mixed `unknown=true` + known-cost cut + known-budget-skip scenario:
+    //    With only `Prefill(4096)` measured (and no decode floor), splitting `[0..8190)` at
+    //    `4096` is priceable (`Prefill(4096) + Prefill(4096)`), while the smaller candidate
+    //    `1800` needs unmeasured `Prefill(2048)` (`unknown=true`). Under a cheap `Snapshot(1)`,
+    //    known-cost cut `4096` is accepted alongside selection-wide `unknown=true`; under an
+    //    expensive `Snapshot(1)`, `4096` exceeds the 5% work budget (`budget=true`) while
+    //    `1800` still forces `unknown=true`. Because `unknown` is selection-wide,
+    //    `may_publish_checkpoint_at` stays permissive for both boundaries until the remaining
+    //    capacities are measured, then rejects both once `unknown` flips to `false`.
+    let mut s_mixed = build_scheduler();
+    measure(&mut s_mixed, GraphKind::Prefill, 4096, 260_000_000);
+    measure(&mut s_mixed, GraphKind::Snapshot, 1, 300_000);
+    let mut mixed_spec = spec(8192, 32);
+    mixed_spec.message_boundaries = vec![1800, 4096, 8190];
+    mixed_spec.preserve_message_anchor = false;
+    let h_mixed = s_mixed.admit(mixed_spec).unwrap();
+
+    let (cut_known_plus_unknown, unknown_known) =
+        s_mixed.estimated_checkpoint_cut_with_unknown(s_mixed.request(h_mixed).unwrap());
+    assert_eq!(
+        (cut_known_plus_unknown, unknown_known),
+        (Some(4096), true),
+        "known-cost interior cut 4096 must coexist with selection-wide unknown=true from 1800"
+    );
+
+    measure(&mut s_mixed, GraphKind::Snapshot, 1, 50_000_000);
+    let (cut_mixed, unknown_mixed) =
+        s_mixed.estimated_checkpoint_cut_with_unknown(s_mixed.request(h_mixed).unwrap());
+    assert_eq!(cut_mixed, Some(8190));
+    assert!(
+        unknown_mixed,
+        "unpriceable interior boundary 1800 must keep selection-wide unknown=true even when 4096 is budget-skipped"
+    );
+    assert!(s_mixed.may_publish_checkpoint_at(h_mixed, 4096));
+    assert!(s_mixed.may_publish_checkpoint_at(h_mixed, 1800));
+
+    // Once all smaller Prefill capacities are measured, `unknown` clears and both
+    // budget-skipped boundaries are rejected (`false`).
+    for &(cap, ns) in &[
+        (256usize, 20_000_000u64),
+        (512, 35_000_000),
+        (1024, 70_000_000),
+        (2048, 135_000_000),
+        (3072, 200_000_000),
+    ] {
+        measure(&mut s_mixed, GraphKind::Prefill, cap, ns);
+    }
+    let (cut_warm, unknown_warm) =
+        s_mixed.estimated_checkpoint_cut_with_unknown(s_mixed.request(h_mixed).unwrap());
+    assert_eq!((cut_warm, unknown_warm), (Some(8190), false));
+    assert!(!s_mixed.may_publish_checkpoint_at(h_mixed, 4096));
+    assert!(!s_mixed.may_publish_checkpoint_at(h_mixed, 1800));
+}
+
+#[test]
+fn cold_burst_late_prefix_rebind_skips_duplicate_prefill_and_frees_pages() {
+    let make_graph = |name: &str, kind: GraphKind, b: usize, w: usize, p: usize| {
+        crate::execution::GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: w,
+            prefill_capacity: 0,
+            packed_token_capacity: p,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 1_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        }
+    };
+    let graphs = vec![
+        make_graph("init", GraphKind::Init, 16, 1, 0),
+        make_graph("restore", GraphKind::Restore, 16, 1, 0),
+        make_graph("snapshot", GraphKind::Snapshot, 16, 1, 0),
+        make_graph("prefill64", GraphKind::Prefill, 1, 64, 0),
+        make_graph("prefill256", GraphKind::Prefill, 1, 256, 0),
+        make_graph("packed-prefill4x64-tokens256", GraphKind::Prefill, 4, 64, 256),
+        make_graph("decode16", GraphKind::Decode, 16, 1, 0),
+    ];
+    let limits = SchedulerLimits {
+        request_slots: 16,
+        max_active: 16,
+        max_sequence_tokens: 512,
+        prefill_chunk_size: 256,
+        pages: 256,
+        snapshots: 8,
+    };
+    let mut caps = scheduler(2, 16, 2).capabilities;
+    caps.page_tokens = 64;
+    caps.vision = crate::model::VisionCapabilities::disabled();
+    caps.draft_pages_per_request = 0;
+    caps.completion_inputs = Vec::new();
+    caps.speculative_allocations = Vec::new();
+    caps.state_rows_per_request = Some(1);
+    caps.core_parameters = Vec::new();
+
+    let mut sched = RequestScheduler::new([7u8; 32], limits, caps).unwrap();
+    super::tests::permissive_checkpoint_costs(&mut sched, 16, None);
+    sched.graph_durations(&graphs).unwrap();
+    sched.prefill_graphs(&[64, 256]).unwrap();
+
+    let make_prompt = |prefix_seed: u32, user_seed: u32| -> RequestSpec {
+        let mut prompt: Vec<u32> = (0..192u32).map(|i| prefix_seed + i).collect();
+        prompt.extend((0..64u32).map(|i| 10_000 + user_seed * 100 + i));
+        RequestSpec {
+            prompt,
+            conditioning: Vec::new(),
+            message_boundaries: vec![192],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        }
+    };
+
+    // Admit 8 cold requests sharing the same 192-token system prompt + 1 unrelated-prefix peer.
+    let mut shared = Vec::new();
+    for i in 0..8u32 {
+        shared.push(sched.admit(make_prompt(100, i)).unwrap());
+    }
+    let unrelated = sched.admit(make_prompt(50_000, 99)).unwrap();
+
+    let mut fence = 1u64;
+    let complete_step = |s: &mut RequestScheduler, step: &ScheduledPlan, fence: u64| {
+        let mut recs = vec![CompletionRecord::default(); 16];
+        for lane in &step.lanes {
+            let r = s.request(lane.request).unwrap();
+            let end = lane.start_position + lane.tokens as u64;
+            let emitted = usize::from(step.kind == GraphKind::Prefill && end == r.prompt_tokens as u64);
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: end as i64,
+                generated_tokens: (r.generated_tokens as usize + emitted) as i64,
+                token_id: if emitted > 0 { 42 } else { -1 },
+                status: 1,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+        }
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+    };
+
+    // All 9 cold sessions run Init together.
+    let init_plan = sched.plan().unwrap();
+    assert_eq!(init_plan.kind, GraphKind::Init);
+    assert_eq!(init_plan.lanes.len(), 9);
+    sched.commit(&init_plan, Fence(fence)).unwrap();
+    complete_step(&mut sched, &init_plan, fence);
+    fence += 1;
+
+    // Drive shared[0] alone through its 3 prefix chunks (0..64, 64..128, 128..192) to its
+    // 192-token message boundary snapshot.
+    for expected_start in [0u64, 64, 128] {
+        let mut step = sched.phase_plan(GraphKind::Prefill, Some(shared[0]));
+        assert_eq!(step.lanes.len(), 1);
+        assert_eq!(step.lanes[0].start_position, expected_start);
+        step.step.token_capacity = 64;
+        step.step.lanes[0].tokens = 64;
+        step.checkpoint_plans = sched.plan_checkpoints(&step.step);
+        sched.commit(&step, Fence(fence)).unwrap();
+        complete_step(&mut sched, &step, fence);
+        fence += 1;
+    }
+
+    // Leader now captures its 192-token message boundary snapshot.
+    assert_eq!(
+        sched.request(shared[0]).unwrap().phase,
+        RequestPhase::Snapshot
+    );
+    let free_before_publish = sched.free_page_count();
+    let snap = sched.phase_plan(GraphKind::Snapshot, Some(shared[0]));
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    assert_eq!(snap.lanes[0].request, shared[0]);
+    sched.commit(&snap, Fence(fence)).unwrap();
+    complete_step(&mut sched, &snap, fence);
+    fence += 1;
+
+    // All 7 unstarted duplicate-prefix followers immediately rebind to Restore at 192 tokens,
+    // releasing 3 reserved KV pages each (21 pages total) back to free_pages.
+    let boundary_id = sched.request(shared[0]).unwrap().prefix().unwrap();
+    assert_eq!(sched.free_page_count(), free_before_publish + 7 * 3);
+    assert_eq!(sched.stats().cache_hits, 7);
+    assert_eq!(sched.stats().reused_tokens, 7 * 192);
+    for &follower in &shared[1..] {
+        let req = sched.request(follower).unwrap();
+        assert_eq!(req.phase, RequestPhase::Restore);
+        assert_eq!(req.prefix(), Some(boundary_id));
+        assert_eq!(req.prefix_tokens, 192);
+        assert_eq!(req.consumed_tokens, 192);
+        assert_eq!(req.scheduled_consumed, 192);
+        assert_eq!(req.reused_prompt_tokens(), 192);
+    }
+    // Unrelated-prefix peer was untouched.
+    let unrel_req = sched.request(unrelated).unwrap();
+    assert_eq!(unrel_req.phase, RequestPhase::Prefill);
+    assert_eq!(unrel_req.prefix(), None);
+    assert_eq!(unrel_req.consumed_tokens, 0);
+
+    // Batch-restore all 7 followers in one Restore wave.
+    let restore = sched.phase_plan(GraphKind::Restore, None);
+    assert_eq!(restore.kind, GraphKind::Restore);
+    assert_eq!(restore.lanes.len(), 7);
+    sched.commit(&restore, Fence(fence)).unwrap();
+    complete_step(&mut sched, &restore, fence);
+    let _ = fence;
+}
+
+#[test]
+fn late_prefix_rebind_guards_ineligible_slots() {
+    let make_req = |prompt_len: usize, boundary: usize, logprobs: bool| RequestSpec {
+        prompt: (0..prompt_len as u32).collect(),
+        conditioning: Vec::new(),
+        message_boundaries: vec![boundary],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        prompt_logprobs: logprobs,
+        growable_output: false,
+        preserve_message_anchor: false,
+    };
+
+    // Verify prompt_logprobs and exact-length prompts never rebind, while an eligible
+    // strict-prefix peer DOES rebind on terminal retirement.
+    let mut sched = scheduler(4, 64, 4);
+    let chunk = sched.limits.prefill_chunk_size;
+    sched.scored_prefill_graphs(&[64, chunk]).unwrap();
+    sched.capabilities.completion_inputs = Vec::new();
+    let mut scored_spec = make_req(128, 64, true);
+    scored_spec.prompt_logprobs = true;
+    let l = sched.admit(make_req(64, 64, false)).unwrap();
+    let exact_peer = sched.admit(make_req(64, 64, false)).unwrap();
+    let scored_peer = sched.admit(scored_spec).unwrap();
+    let longer_peer = sched.admit(make_req(128, 64, false)).unwrap();
+
+    let mut f = 1u64;
+    let init_step = sched.plan().unwrap();
+    assert_eq!(init_step.kind, GraphKind::Init);
+    sched.commit(&init_step, Fence(f)).unwrap();
+    let recs = state_records(&sched, &init_step, f);
+    sched.complete(Fence(f), &recs, Default::default()).unwrap();
+    f += 1;
+
+    // Finish `l` (prompt 64 -> terminal checkpoint at 64).
+    let pf = sched.phase_plan(GraphKind::Prefill, Some(l));
+    assert_eq!(pf.lanes.len(), 1);
+    assert_eq!(pf.lanes[0].tokens, 64);
+    sched.commit(&pf, Fence(f)).unwrap();
+    sched
+        .complete(Fence(f), &records(l, f, 64, 1, 7, 2), Default::default())
+        .unwrap();
+    f += 1;
+    freeze(&mut sched, l, f);
+    let terminal_id = sched.finish(l).unwrap().unwrap();
+
+    // `longer_peer` (128 > 64) rebounds; `exact_peer` (64 == 64) and `scored_peer` do NOT.
+    assert_eq!(sched.request(longer_peer).unwrap().phase, RequestPhase::Restore);
+    assert_eq!(sched.request(longer_peer).unwrap().prefix(), Some(terminal_id));
+    assert_eq!(sched.request(longer_peer).unwrap().reused_prompt_tokens(), 64);
+    assert_eq!(sched.request(exact_peer).unwrap().phase, RequestPhase::Prefill);
+    assert_eq!(sched.request(exact_peer).unwrap().prefix(), None);
+    assert_eq!(sched.request(scored_peer).unwrap().phase, RequestPhase::Prefill);
+    assert_eq!(sched.request(scored_peer).unwrap().prefix(), None);
+}
+
+#[test]
+fn late_prefix_rebind_triggers_on_finish_inbound() {
+    let mut sched = scheduler(4, 32, 4);
+    let mut inbound_spec = spec(128, 2);
+    inbound_spec.prompt = (0..128u32).collect();
+    let mut waiting_spec = spec(128, 2);
+    waiting_spec.prompt = (0..128u32).collect();
+    waiting_spec.prompt[100] = 9999;
+
+    // Admit cold waiting follower first, then admit a second request via host inbound restore at 64.
+    let follower = sched.admit(waiting_spec).unwrap();
+    let plan = sched.plan_admission(&inbound_spec).unwrap();
+    let key = plan.history.key_at(64).unwrap();
+    let inbound = InboundRequest {
+        key,
+        consumed_tokens: 64,
+        pages: 1,
+    };
+    let admitted = sched.admit_planned(inbound_spec, plan, Some(inbound)).unwrap();
+    let ticket = admitted.ticket.unwrap();
+    assert_eq!(sched.request(follower).unwrap().phase, RequestPhase::Initialize);
+
+    // Completing inbound restore publishes the 64-token GPU checkpoint and immediately rebinds
+    // the cold waiting follower to Restore with 1 freed KV page.
+    let free_before = sched.free_page_count();
+    let failed = sched.finish_inbound(ticket.key, true).unwrap();
+    assert!(failed.is_empty());
+    let cp_id = sched.request(admitted.handle).unwrap().prefix().unwrap();
+    let f_req = sched.request(follower).unwrap();
+    assert_eq!(f_req.phase, RequestPhase::Restore);
+    assert_eq!(f_req.prefix(), Some(cp_id));
+    assert_eq!(f_req.prefix_tokens, 64);
+    assert_eq!(f_req.reused_prompt_tokens(), 64);
+    assert_eq!(sched.free_page_count(), free_before + 1);
+    assert_eq!(sched.stats().cache_hits, 1);
+    assert_eq!(sched.stats().reused_tokens, 64);
+}

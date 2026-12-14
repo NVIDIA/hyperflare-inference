@@ -271,6 +271,11 @@ pub struct LiveRequest {
     pub prompt_tokens: usize,
     pub grammar_constrained: bool,
     pub preserve_message_anchor: bool,
+    /// Trailing sub-page interior anchor (`0 < prompt_tokens - raw_anchor < page_tokens`)
+    /// suppressed for this request by `trailing_anchor_gate` at admission so prefill runs in one
+    /// step and captures only the prompt endpoint instead of duplicate checkpoints a few tokens
+    /// apart.
+    pub(super) suppressed_trailing_anchor: Option<usize>,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
     execution_limit: u64,
@@ -308,6 +313,8 @@ pub struct LiveRequest {
     /// Waiting for an in-flight frame to drain before transitioning to a checkpoint-preserving park.
     paused_for_park: bool,
     admission_order: u64,
+    /// True when this live request was admitted fresh rather than readmitted after parking.
+    fresh_admission: bool,
     core_parameters: crate::model::CoreParameters,
 }
 
@@ -364,6 +371,11 @@ impl LiveRequest {
 
     pub fn prefix(&self) -> Option<CheckpointId> {
         self.prefix
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub fn scheduled_consumed(&self) -> u64 {
+        self.scheduled_consumed
     }
     pub fn prefix_snapshot(&self) -> Option<SnapshotId> {
         if self.window_restore {
@@ -755,6 +767,7 @@ pub struct RequestScheduler {
     policy: PolicyConfig,
     candidates: std::cell::RefCell<Vec<policy::Candidate>>,
     checkpoint_selections: std::cell::RefCell<Option<checkpoints::SelectionCache>>,
+    trailing_anchor_gate: checkpoints::TrailingAnchorGate,
     stats: SchedulerStats,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
@@ -867,6 +880,7 @@ impl RequestScheduler {
             policy: PolicyConfig::default(),
             candidates: policy::scratch(),
             checkpoint_selections: Default::default(),
+            trailing_anchor_gate: Default::default(),
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
@@ -1972,6 +1986,74 @@ impl RequestScheduler {
     pub fn free_snapshot_count(&self) -> usize {
         self.free_snapshots.len()
     }
+    /// Whether `handle` is still expected to publish a checkpoint at `target_tokens`
+    /// (including while checkpoint cost measurements are not yet known).
+    ///
+    /// Returns `false` when the request is absent, has already consumed or scheduled
+    /// prefill past `target_tokens`, has suppressed `target_tokens` through
+    /// `trailing_anchor_gate`, or when the current checkpoint selection with fully
+    /// known timings (`!unknown`) already omits `target_tokens` (such as budget-skipped
+    /// or headroom-strided cuts).
+    ///
+    /// Note that `unknown` from `estimated_checkpoint_cut_with_unknown` is
+    /// selection-wide: it is `true` whenever *any* candidate split in the selection
+    /// could not be priced, even if other known-cost cuts are present or another
+    /// candidate was skipped for a known work-budget reason. Keeping this predicate
+    /// permissive while `unknown` is `true` is bounded to at most one prefill chunk
+    /// because prefix-coalescing callers also require `scheduled_consumed <= target`.
+    #[cfg(feature = "server")]
+    pub(crate) fn may_publish_checkpoint_at(
+        &self,
+        handle: RequestHandle,
+        target_tokens: usize,
+    ) -> bool {
+        let Ok(request) = self.request(handle) else {
+            return false;
+        };
+        let target = target_tokens as u64;
+        if request.consumed_tokens > target {
+            return false;
+        }
+        match request.phase {
+            RequestPhase::Initialize | RequestPhase::Restore => {}
+            RequestPhase::Prefill => {
+                if request.consumed_tokens >= target || request.scheduled_consumed > target {
+                    return false;
+                }
+            }
+            RequestPhase::Snapshot => return request.consumed_tokens == target,
+            _ => return false,
+        }
+        if request.suppressed_trailing_anchor == Some(target_tokens) {
+            return false;
+        }
+        let Some(anchor) = self.request_anchor_endpoint(request) else {
+            return false;
+        };
+        let raw_anchor = request.checkpoint_anchor();
+        if target_tokens == raw_anchor && anchor != raw_anchor {
+            return false;
+        }
+        if target_tokens != anchor && self.policy.checkpoint_extra_work_fraction == 0.0 {
+            return false;
+        }
+        let (next_cut, unknown) = self.estimated_checkpoint_cut_with_unknown(request);
+        if let Some(next_cut) = next_cut {
+            if next_cut == target_tokens {
+                return true;
+            }
+            if !unknown
+                && next_cut > target_tokens
+                && self
+                    .costs
+                    .measured_duration(GraphKind::Snapshot, 1)
+                    .is_some()
+            {
+                return false;
+            }
+        }
+        true
+    }
     /// Slots a new request can take: empty, not retiring, with a generation left.
     pub fn free_slot_count(&self) -> usize {
         self.slots
@@ -2545,6 +2627,18 @@ impl RequestScheduler {
                 self.cache.touch(id, demand_epoch)?;
             }
         }
+        let suppressed_trailing_anchor = self.decide_suppressed_trailing_anchor(
+            fresh_admission,
+            spec.prompt_logprobs,
+            spec.preserve_message_anchor,
+            inbound.is_some(),
+            &history,
+            &spec.message_boundaries,
+            spec.prompt.len(),
+            lookup.checkpoint,
+            lookup.consumed_tokens,
+            consumed,
+        );
         let message_boundaries = spec.message_boundaries;
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
@@ -2572,6 +2666,7 @@ impl RequestScheduler {
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
             preserve_message_anchor: spec.preserve_message_anchor,
+            suppressed_trailing_anchor,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
             error_code: None,
@@ -2605,6 +2700,7 @@ impl RequestScheduler {
             preempted: false,
             paused_for_park: false,
             admission_order: self.admissions,
+            fresh_admission,
             core_parameters,
         });
         self.admissions += 1;
@@ -2721,6 +2817,9 @@ impl RequestScheduler {
             self.stats.host_hits += 1;
             self.stats.host_reused_tokens += reused;
         }
+        if self.rebind_waiting_prefills_to_checkpoint(id)? > 0 {
+            self.refill_reservations()?;
+        }
         Ok(Vec::new())
     }
 
@@ -2835,16 +2934,171 @@ impl RequestScheduler {
         self.publications.push(id);
     }
 
-    fn apply_completion(&mut self, update: CompletionUpdate) {
+    fn apply_completion(&mut self, update: CompletionUpdate) -> Vec<CheckpointId> {
         self.stats.snapshot_publications += update.published.len() as u64;
         // Boundary and terminal captures publish already ready, so deferral is decided there.
-        for id in update.published {
+        for &id in &update.published {
             self.record_publication(id);
         }
         self.extend_free_pages(update.reusable.pages);
         for snapshot in update.reusable.snapshots {
             self.release_snapshot(snapshot);
         }
+        update.published
+    }
+
+    /// Rebinds already-admitted, unstarted waiting requests in `self.slots` whose
+    /// prompt prefix matches a newly GPU-ready checkpoint `id` deeper than their
+    /// current prefix.
+    ///
+    /// When a cold burst of sessions sharing a common prefix (for example a shared
+    /// system prompt or tool schema) is admitted before the first session publishes
+    /// its prefix checkpoint, every follower would otherwise sit in `self.slots`
+    /// with `prefix = None` and recompute the full shared prefix from token 0.
+    /// Rebinding unstarted followers (`consumed_tokens == prefix_tokens`,
+    /// `scheduled_consumed == prefix_tokens`, `private_pages.is_empty()`, `pending == 0`)
+    /// immediately transitions them to `RequestPhase::Restore`, releases their excess
+    /// reserved KV pages back to `self.free_pages`, and preserves exact
+    /// `prefill + cached == prompt` accounting with zero wasted GPU work.
+    fn rebind_waiting_prefills_to_checkpoint(&mut self, id: CheckpointId) -> Result<usize> {
+        let checkpoint = match self.cache.checkpoint(id) {
+            Ok(cp) => cp,
+            Err(_) => return Ok(0),
+        };
+        if !checkpoint.ready() {
+            return Ok(0);
+        }
+        let key = checkpoint.prefix();
+        let new_consumed = key.consumed_tokens;
+        if new_consumed == 0 {
+            return Ok(0);
+        }
+        let snapshot = checkpoint.snapshot();
+        let page_tokens = self.capabilities.page_tokens as u64;
+
+        let mut matching_slots: Vec<usize> = Vec::new();
+        for (slot_idx, entry) in self.slots.iter().enumerate() {
+            let Some(request) = entry.request.as_ref() else {
+                continue;
+            };
+            if !request.fresh_admission
+                || !matches!(
+                    request.phase,
+                    RequestPhase::Initialize | RequestPhase::Prefill | RequestPhase::Restore
+                )
+            {
+                continue;
+            }
+            if request.pending > 0
+                || request.last_use > self.completed
+                || request.prompt_logprobs
+                || request.error_code.is_some()
+                || request.preempted
+                || request.paused_for_park
+                || request.deferred_prefill
+                || request.window_restore
+                || request.window_snapshot.is_some()
+                || request.terminal_snapshot.is_some()
+                || request.message_snapshot.is_some()
+                || request.prompt_snapshot.is_some()
+                || request.boundary_capture.is_some()
+                || request.checkpoint_capture.is_some()
+                || request.anchor_guard.is_some()
+                || request.conditioned_features.is_some()
+                || !request.conditioned_windows.is_empty()
+                || request.image_slot.is_some()
+                || !request.vision_patches.is_empty()
+                || !request.private_pages.is_empty()
+                || request.consumed_tokens != request.prefix_tokens
+                || request.scheduled_consumed != request.prefix_tokens
+            {
+                continue;
+            }
+            // Only rebind strict prefixes (`new_consumed < prompt_tokens`) that save at least
+            // one full KV page (`page_tokens`), so we never pay a GPU state-restore copy for
+            // sub-page crumbs or turn a single-chunk full-prompt prefill into Restore + Resume.
+            if new_consumed <= request.prefix_tokens
+                || new_consumed >= request.prompt_tokens as u64
+                || new_consumed / page_tokens <= request.prefix_tokens / page_tokens
+            {
+                continue;
+            }
+            if request.prefill_spans.iter().any(|span| {
+                span.start < new_consumed as usize && (new_consumed as usize) < span.end
+            }) {
+                continue;
+            }
+            if request.history.key_at(new_consumed) != Some(key) {
+                continue;
+            }
+            let new_reserved = self.admission_pages(
+                request.prompt_tokens,
+                request.max_new_tokens,
+                request.growable_output,
+                new_consumed,
+            );
+            if new_reserved > request.reserved_pages.len()
+                || new_reserved + (new_consumed / page_tokens) as usize > self.limits.pages as usize
+            {
+                continue;
+            }
+            matching_slots.push(slot_idx);
+        }
+        if matching_slots.is_empty() {
+            return Ok(0);
+        }
+        let shared_pages = self.cache.page_chain(id)?;
+        let mut rebound = 0usize;
+        for slot_idx in matching_slots {
+            let Some(request) = self.slots[slot_idx].request.as_ref() else {
+                continue;
+            };
+            let old_prefix = request.prefix;
+            let old_consumed = request.prefix_tokens;
+            let old_inbound = request.inbound_reused_tokens;
+            let demand_epoch = request.checkpoints.demand_epoch;
+            let prompt_tokens = request.prompt_tokens;
+            let new_reserved = self.admission_pages(
+                request.prompt_tokens,
+                request.max_new_tokens,
+                request.growable_output,
+                new_consumed,
+            );
+            self.cache.pin(id)?;
+            if let Some(old_id) = old_prefix {
+                self.cache.unpin(old_id)?;
+            }
+            self.cache.touch_hit(id, demand_epoch)?;
+
+            let request = self.slots[slot_idx].request.as_mut().unwrap();
+            let excess = request.reserved_pages.len().saturating_sub(new_reserved);
+            for _ in 0..excess {
+                if let Some(page) = request.reserved_pages.pop() {
+                    self.free_pages.insert(page);
+                }
+            }
+            request.phase = RequestPhase::Restore;
+            request.prefix = Some(id);
+            request.prefix_tokens = new_consumed;
+            request.prefix_snapshot = Some(snapshot);
+            request.shared_pages = shared_pages.clone();
+            request.consumed_tokens = new_consumed;
+            request.scheduled_consumed = new_consumed;
+            request.admission_reused_tokens = new_consumed;
+            request.checkpoints = CheckpointAccounting::for_epoch(
+                demand_epoch,
+                new_consumed as usize,
+                prompt_tokens,
+            );
+            request.epoch = request.epoch.wrapping_add(1);
+
+            let newly_hit = old_prefix.is_none() && old_inbound == 0;
+            let reused_delta = new_consumed.saturating_sub(old_consumed);
+            self.stats.cache_hits += u64::from(newly_hit);
+            self.stats.reused_tokens += reused_delta;
+            rebound += 1;
+        }
+        Ok(rebound)
     }
 
     /// Pins a GPU-ready checkpoint for the worker's copy-out; eviction and
@@ -3714,6 +3968,8 @@ impl RequestScheduler {
                 if request.consumed_tokens > request.prefix_tokens
                     && request.error_code.is_none()
                     && !request.deferred_prefill
+                    && !(request.preserve_message_anchor
+                        && request.consumed_tokens > request.prompt_tokens as u64)
                 {
                     RequestPhase::Snapshot
                 } else {
@@ -3877,7 +4133,37 @@ impl RequestScheduler {
             ready_after: request.last_use,
         };
         let history = request.history.clone();
+        let suppressed_raw_anchor = request.suppressed_trailing_anchor;
+        let prompt_tokens = request.prompt_tokens as u64;
+        let preserve_message_anchor = request.preserve_message_anchor;
+        let raw_anchor = request.checkpoint_anchor() as u64;
+        let admission_reused_tokens = request.admission_reused_tokens;
         let result = self.cache.publish_with_retention(&history, &proposal, capture.role, request.checkpoints.demand_epoch)?;
+        if capture.consumed_tokens == prompt_tokens
+            && let Some(published_id) = match result {
+                PublishResult::Created { id, ready: true }
+                | PublishResult::Existing { id, ready: true } => Some(id),
+                _ => None,
+            }
+        {
+            if let Some(raw_anchor) = suppressed_raw_anchor
+                && let Some(skipped_key) = history.key_at(raw_anchor as u64)
+            {
+                self.trailing_anchor_gate
+                    .record_suppressed(published_id, skipped_key, prompt_tokens);
+            } else if preserve_message_anchor
+                && capture.role == RetentionRole::Endpoint
+                && admission_reused_tokens < raw_anchor
+                && raw_anchor < prompt_tokens
+                && prompt_tokens.saturating_sub(raw_anchor) < self.capabilities.page_tokens as u64
+                && let Some(parent_id) = proposal.parent
+                && let Ok(parent) = self.cache.checkpoint(parent_id)
+                && parent.retention_rank().role == RetentionRole::Anchor
+                && parent.prefix().consumed_tokens == raw_anchor
+            {
+                self.trailing_anchor_gate.record_probed_anchor(parent_id);
+            }
+        }
         if let PublishResult::Created { id, ready } = result {
             if !ready {
                 return Err("completed boundary copy was not GPU-ready".into());
@@ -3936,12 +4222,17 @@ impl RequestScheduler {
         } else {
             capture.resume
         };
+        if let PublishResult::Created { id, ready: true } | PublishResult::Existing { id, ready: true } =
+            result
+        {
+            let _ = self.rebind_waiting_prefills_to_checkpoint(id)?;
+        }
         Ok(())
     }
 
     fn advance_retirement(&mut self, fence: Fence) -> Result<()> {
         let update = self.cache.advance_completed(fence)?;
-        self.apply_completion(update);
+        let became_ready = self.apply_completion(update);
         self.completed = fence;
         let mut waiting = Vec::new();
         for retired in std::mem::take(&mut self.retired) {
@@ -3959,6 +4250,9 @@ impl RequestScheduler {
             }
         }
         self.retired = waiting;
+        for id in became_ready {
+            let _ = self.rebind_waiting_prefills_to_checkpoint(id)?;
+        }
         Ok(())
     }
 
@@ -4164,6 +4458,13 @@ impl RequestScheduler {
             through: request.last_use,
         });
         self.advance_retirement(self.completed)?;
+        if let Some(
+            PublishResult::Created { id, ready: true }
+            | PublishResult::Existing { id, ready: true },
+        ) = result
+        {
+            let _ = self.rebind_waiting_prefills_to_checkpoint(id)?;
+        }
         self.refill_reservations()?;
         Ok(result.map(PublishResult::id).or(request.prefix))
     }

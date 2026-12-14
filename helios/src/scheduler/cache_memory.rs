@@ -132,6 +132,43 @@ impl<'a> SnapshotQuotePool<'a> {
         Some(current)
     }
 
+    /// Zero-eviction variant of [`Self::quote_snapshots_preserving_with_budget`]: selects
+    /// snapshots strictly from currently free storage (`victims.is_empty()`), returning `None`
+    /// if any eviction would be required.
+    pub(super) fn quote_free_snapshots_preserving(
+        &self,
+        rows: usize,
+        planned_rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+    ) -> Option<SnapshotQuote> {
+        if rows > planned_rows {
+            return None;
+        }
+        if rows == planned_rows {
+            return self.try_select_immediate(rows, keep_pages, rank, protected_token_budget, None);
+        }
+        let future = self.try_select_immediate(
+            planned_rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            None,
+        )?;
+        let candidates = future.snapshots.iter().copied().collect();
+        let mut current = self.try_select_immediate(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            Some(&candidates),
+        )?;
+        current.planned_rows = planned_rows;
+        current.witness = future.snapshots;
+        Some(current)
+    }
+
     /// Read-only zero-eviction fast path: select snapshots directly from the current pool
     /// state without cloning the pool when enough free snapshots and backing pages exist.
     fn try_select_immediate(
@@ -714,7 +751,101 @@ impl RequestScheduler {
         )
     }
 
-    #[cfg(test)]
+    /// Zero-eviction feasibility check: returns `true` iff `planned_rows` snapshots can be
+    /// allocated strictly from currently free storage without evicting any cached checkpoint.
+    pub(super) fn can_quote_free_snapshots_preserving(
+        &self,
+        rows: usize,
+        planned_rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+    ) -> bool {
+        if rows > planned_rows {
+            return false;
+        }
+        self.try_select_free_snapshots(planned_rows, keep_pages, rank, protected_token_budget, None)
+            .is_some()
+    }
+
+    /// Zero-eviction variant of [`Self::quote_snapshots_preserving_with_budget`]: selects
+    /// snapshots strictly from currently free storage (`victims.is_empty()`), returning `None`
+    /// if any eviction would be required.
+    pub(super) fn quote_free_snapshots_preserving(
+        &self,
+        rows: usize,
+        planned_rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+    ) -> Option<SnapshotQuote> {
+        if rows > planned_rows {
+            return None;
+        }
+        if rows == planned_rows {
+            return self.try_select_free_snapshots(
+                rows,
+                keep_pages,
+                rank,
+                protected_token_budget,
+                None,
+            );
+        }
+        let future = self.try_select_free_snapshots(
+            planned_rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            None,
+        )?;
+        let candidates = future.snapshots.iter().copied().collect();
+        let mut current = self.try_select_free_snapshots(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            Some(&candidates),
+        )?;
+        current.planned_rows = planned_rows;
+        current.witness = future.snapshots;
+        Some(current)
+    }
+
+    fn try_select_free_snapshots(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        let keep_pages = keep_pages.max(self.decode_growth_pages());
+        let candidates =
+            allowed.map(|allowed| self.free_snapshots.intersection(allowed).copied().collect());
+        let active_candidates = candidates.as_ref().unwrap_or(&self.free_snapshots);
+        if self.free_pages.len() < keep_pages || active_candidates.len() < rows {
+            return None;
+        }
+        let backing = self.free_backing();
+        let snapshots = select_snapshots(
+            &backing,
+            &self.page_snapshot_refs,
+            &self.snapshot_pages,
+            active_candidates,
+            keep_pages,
+            rows,
+        )?;
+        Some(SnapshotQuote {
+            witness: snapshots.clone(),
+            snapshots,
+            victims: Vec::new(),
+            planned_rows: rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+        })
+    }
+
     pub(super) fn quote_snapshots_preserving(
         &self,
         rows: usize,

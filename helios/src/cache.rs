@@ -330,6 +330,35 @@ impl PrefixCheckpointCache {
         self.nodes[&id].ready.then_some(id)
     }
 
+    pub(crate) fn has_ready_subpage_endpoint_child(
+        &self,
+        id: CheckpointId,
+        page_tokens: u64,
+        max_query_tokens: u64,
+    ) -> bool {
+        let Some(parent) = self.nodes.get(&id) else {
+            return false;
+        };
+        if parent.child_count == 0 {
+            return false;
+        }
+        let parent_tokens = parent.prefix.consumed_tokens;
+        let matches_subpage = |child: &Checkpoint| -> bool {
+            let child_tokens = child.prefix.consumed_tokens;
+            child.ready
+                && child.role == RetentionRole::Endpoint
+                && child_tokens > parent_tokens
+                && child_tokens <= max_query_tokens
+                && child_tokens.saturating_sub(parent_tokens) < page_tokens
+        };
+        if let Some(only_child) = parent.only_child {
+            return self.nodes.get(&only_child).is_some_and(matches_subpage);
+        }
+        self.nodes
+            .values()
+            .any(|child| child.parent == Some(id) && matches_subpage(child))
+    }
+
     /// Checkpoints from the root to `id`, each with its parent.
     pub(crate) fn chain(&self, id: CheckpointId) -> Result<Vec<CheckpointId>> {
         let mut chain = Vec::new();
