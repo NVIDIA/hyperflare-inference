@@ -16,6 +16,14 @@
     `ibv_reg_mr` registration and 16 KiB/64 KiB ARM64 Linux kernel validation
     for `eos::map_host` (#616).
 
+[ ] Measure offline fat-cubin consolidation on a real model export on SM120 or
+    SM121: report the `ignition export` module-capture consolidation counts
+    (eligible, linked, fat cubins, standalone after failed links), the exported
+    cubin byte delta, and `flare run` module load wall time and device memory
+    against an export of the same recipe without consolidation, under the
+    libnvJitLink version the preparation environment loads. Close when that
+    comparison has been run and its results reported.
+
 [ ] Qualify a CheckpointOverlay checkpoint on a second model recipe beyond the
     glm53 recipe in local-inference-lab/hyperflare-recipes (which declares
     brandonmusic/glm-5.3-flash-tr3-fp8 and

@@ -239,8 +239,8 @@ pub(super) fn align_auto_stack_limit(max_verified: u64) -> Option<usize> {
 /// Analyzed per-thread stack bytes and reachable driver printf calls for one kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KernelStackNeed {
-    bytes: u64,
-    uses_vprintf: bool,
+    pub(super) bytes: u64,
+    pub(super) uses_vprintf: bool,
 }
 
 /// Stack requirements keyed by symbol; `None` marks a call tree rejected by static analysis.

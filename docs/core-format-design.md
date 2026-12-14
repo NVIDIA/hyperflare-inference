@@ -267,7 +267,31 @@ strips debug sections and assertion paths, prunes unreferenced kernel
 sections and companion metadata from standard ELF64 cubins, and deduplicates
 stateless discovered modules (no module-level state sections or global/constant
 object symbols, matching parameter sizes and sticky function attributes) both
-before and after stripping/pruning. Every executable
+before and after stripping/pruning. It then links the remaining stateless
+discovered modules offline into fat cubins named `fat-cubin-sm{N}-{index}`,
+using `libnvJitLink` or, when it is absent and a CUDA context is current, the
+driver's `cuLinkCreate_v2`; every function and kernel of a linked module is
+remapped to its fat cubin. Modules share a fat cubin only when their SM
+architecture, ELF type, ELF flags, and reserved shared-memory profile match and
+their defined symbols are disjoint, with at most 256 modules and 16 MiB of
+input per fat cubin. A finalized (`ET_EXEC`) module stays standalone when it
+has stack frames, call edges, `.nv.prototype`, or a `.nv.shared.<fn>` section
+smaller than its `.nv.reservedSmem.cap`; any module stays standalone when it
+has malformed `.nv.info` stack records, an unbounded stack sentinel, an
+invalid symbol table, a stack layout that Helios static stack analysis
+rejects as a whole, or a kernel without a Helios static stack bound of at most
+1 MiB per thread. Each linked, debug-stripped fat cubin must preserve every
+member kernel's entry section, `.nv.shared.<fn>` size, `.nv.info`
+frame/stack/register attributes, and a Helios static stack bound of at most
+1 MiB, equal to the standalone bound for finalized inputs and not lower for
+relocatable inputs; a bucket that
+fails linking or this verification keeps its modules standalone, and export
+proceeds without consolidation when no linker is found. Which buckets link
+depends on the linker version: libnvJitLink 13.2, 13.3, and 13.4 drop
+`.nv.shared.<fn>` sizes when re-linking finalized cubins that use shared
+memory, so those buckets fail verification and stay standalone while finalized
+cubins without shared memory and relocatable objects still link; libnvJitLink
+13.5 links both. Every executable
 resource (cubin or graph) is one zstd level-3 frame addressed by
 `ExecutableResource.stored` with signed `decoded_nbytes`, `chunk_nbytes` equal
 to 4 MiB, and `chunk_sha256` covering each compressed chunk

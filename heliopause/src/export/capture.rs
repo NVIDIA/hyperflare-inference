@@ -3625,20 +3625,6 @@ where
     Ok(name)
 }
 
-/// Load-time `CUfunction` attributes that `helios::runtime_core` applies sequentially
-/// without per-node recovery. Attribute `8` (`MAX_DYNAMIC_SHARED_SIZE_BYTES`) is raised
-/// per graph node in `prepare_graphs`, while `[9, 14, 15]` (and any future attributes)
-/// remain sticky on the shared `CUfunction` handle.
-fn sticky_function_attributes(attributes: &[wire::FunctionAttribute]) -> Vec<(i32, i32)> {
-    let mut sticky: Vec<(i32, i32)> = attributes
-        .iter()
-        .filter(|attr| attr.id != 8)
-        .map(|attr| (attr.id, attr.value))
-        .collect();
-    sticky.sort_unstable();
-    sticky
-}
-
 /// Deduplicate auto-discovered cubin modules that declare no module-level state
 /// (`cubin::inspect_module_state` reports empty `global_symbols` and no state sections such as
 /// `.nv.global*`, `.nv.texref*`, `.nv.surfref*`, `.nv.samplerref*`, non-parameter
@@ -3669,7 +3655,7 @@ fn deduplicate_discovered_modules(
     for function in functions.iter() {
         let sig = (
             function.parameter_sizes.clone(),
-            sticky_function_attributes(&function.attributes),
+            cubin::sticky_function_attributes(&function.attributes),
         );
         let entry = module_symbols.entry(function.module.as_str()).or_default();
         if let Some(existing) = entry.get(&function.symbol) {
@@ -4230,6 +4216,14 @@ pub(crate) fn capture_rank(
         &mut kernels,
         &mut output.index.ranks[0].functions,
     )?;
+    let linker = cubin::discover_cubin_linker();
+    let consolidation = cubin::consolidate_stateless_modules(
+        &discovered_modules,
+        &mut stripped_modules,
+        &mut kernels,
+        &mut output.index.ranks[0].functions,
+        linker.as_deref(),
+    )?;
     for (index, (name, exported)) in stripped_modules.into_iter().enumerate() {
         let file = format!("module-{index}.cubin");
         let global_symbols = cubin::global_symbols(&exported)?;
@@ -4254,14 +4248,19 @@ pub(crate) fn capture_rank(
         module_bytes += exported.len() as u64;
         module_phase.advance_bytes(exported.len() as u64);
         fs::write(stage.path.join(&file), exported.as_ref())?;
+        // A fat cubin's kernels keep `CUfunction` handles from their pre-consolidation modules,
+        // so the module lookup is skipped for stateless modules, which have no globals to
+        // download.
         let mut module = std::ptr::null_mut();
-        cu!(
-            &cuda,
-            "cuFuncGetModule",
-            (*mut Handle, Handle),
-            &mut module,
-            kernel.function as Handle
-        )?;
+        if !global_symbols.is_empty() {
+            cu!(
+                &cuda,
+                "cuFuncGetModule",
+                (*mut Handle, Handle),
+                &mut module,
+                kernel.function as Handle
+            )?;
+        }
         for symbol in global_symbols {
             let symbol_c = std::ffi::CString::new(symbol.clone())?;
             let (mut address, mut size) = (0u64, 0usize);
@@ -4340,8 +4339,21 @@ pub(crate) fn capture_rank(
     } else {
         String::new()
     };
+    let consolidation_note = if linker.is_none() {
+        ", no offline cubin linker found (stateless modules stay standalone)".to_owned()
+    } else if consolidation.eligible_modules > 0 {
+        format!(
+            ", {} of {} eligible stateless modules linked into {} fat cubins ({} in failed link buckets stay standalone)",
+            consolidation.consolidated_modules,
+            consolidation.eligible_modules,
+            consolidation.fat_cubins,
+            consolidation.fallback_modules,
+        )
+    } else {
+        String::new()
+    };
     module_phase.finish(format!(
-        "{module_bytes} bytes, {} global bytes downloaded{dedup_note}",
+        "{module_bytes} bytes, {} global bytes downloaded{dedup_note}{consolidation_note}",
         downloader.downloaded
     ));
     let storage_phase = progress.phase(
