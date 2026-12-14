@@ -1406,16 +1406,18 @@ impl GraphExecutor {
         let Some(resources) = &self.resources else {
             return false;
         };
-        super::threaded::protocol::trailing_barrier_predecessor(kind).is_some_and(|pred| {
-            resources
+        super::threaded::protocol::allows_trailing_barrier_chain(kind)
+            && resources
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
                 .all(|pending| {
                     !pending.blocks_following
-                        && self.manifest.graphs[pending.graph_index].kind == pred
+                        && super::threaded::protocol::trailing_barrier_accepts_predecessor(
+                            kind,
+                            self.manifest.graphs[pending.graph_index].kind,
+                        )
                 })
-        })
     }
 
     fn submission_step_constraints(

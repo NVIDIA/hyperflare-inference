@@ -1545,10 +1545,61 @@ impl RequestScheduler {
         self.cache.is_empty()
     }
 
+    pub(super) fn has_inflight_prefill(&self) -> bool {
+        self.submissions.values().any(|sub| {
+            sub.as_text()
+                .is_some_and(|step| step.kind.is_prefill() || step.kind == GraphKind::Mixed)
+        })
+    }
+
+    pub(super) fn prefill_blocked_by_age_priced_limit(&self) -> bool {
+        self.has_active_age_priced_stream() && self.has_inflight_prefill()
+    }
+
+    fn plan_slot_mask(plan: &ScheduledPlan) -> u64 {
+        plan.lanes
+            .iter()
+            .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot))
+    }
+
+    fn inflight_slot_mask(&self) -> u64 {
+        self.submissions
+            .values()
+            .fold(0u64, |mask, sub| match sub.as_text() {
+                Some(text) => text
+                    .step
+                    .lanes
+                    .iter()
+                    .fold(mask, |m, lane| m | (1u64 << lane.request.slot)),
+                None => u64::MAX,
+            })
+    }
+
+    fn all_inflight_nonblocking_text(&self) -> bool {
+        self.submissions.values().all(|sub| {
+            sub.as_text().is_some_and(|step| {
+                !sub.blocks_following
+                    && matches!(
+                        step.kind,
+                        GraphKind::Decode | GraphKind::Speculative | GraphKind::Prefill
+                    )
+            })
+        })
+    }
+
+    fn all_inflight_nonblocking_prefill(&self) -> bool {
+        self.submissions.values().all(|sub| {
+            sub.as_text()
+                .is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)
+        })
+    }
+
+    fn plan_disjoint_from_inflight(&self, plan: &ScheduledPlan) -> bool {
+        self.all_inflight_nonblocking_text()
+            && (Self::plan_slot_mask(plan) & self.inflight_slot_mask()) == 0
+    }
+
     fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
-        if self.has_active_age_priced_stream() {
-            return true;
-        }
         if plan
             .checkpoint_plans
             .iter()
@@ -1665,12 +1716,15 @@ impl RequestScheduler {
     /// Whether `plan` must wait for the in-flight execution queue to drain empty before
     /// submission.
     ///
-    /// - `TerminalPrefill` and sampling `Prefill` tail chunks still set `requires_feedback = true`
-    ///   so nothing can follow them until completion, but may overlap H2D/Engram preparation
-    ///   behind a preceding non-feedback `Prefill` chunk when no age-priced stream, grammar,
-    ///   checkpoint capture, logprob, completion input, probe, or stale cost barrier is active.
-    /// - All other feedback-requiring steps (including `Init`, `Resume`, and `Snapshot`) drain the
-    ///   in-flight queue before submission, preserving `FeedbackIsExclusive`.
+    /// Non-terminal `Prefill` overlaps H2D/Engram preparation behind a disjoint in-flight
+    /// `Decode`/`Speculative` frame (while enforcing at most one in-flight prefill frame when
+    /// an age-priced stream is active). `TerminalPrefill` and sampling `Prefill` tail chunks
+    /// still set `requires_feedback = true`, and may chain behind non-feedback `Prefill` when
+    /// no age-priced prefill limit, grammar, checkpoint capture, logprob, completion input,
+    /// probe, or stale cost barrier is active. Disjoint-slot `Init`, `Restore`, `Resume`, and
+    /// `Snapshot` micro-graphs also set `requires_feedback = true` (`blocks_following = true`)
+    /// but may chain behind a single non-blocking text frame when their request slots are
+    /// disjoint and no grammar, completion input, probe, or stale cost barrier applies.
     pub fn plan_requires_empty_queue(&self, plan: &ScheduledPlan) -> bool {
         let geometry = (
             plan.kind,
@@ -1680,20 +1734,24 @@ impl RequestScheduler {
             plan.packed_token_capacity,
             plan.prefill_capacity(),
         );
+        let has_completion_inputs = self
+            .capabilities
+            .completion_inputs
+            .iter()
+            .any(|(key, inputs)| *key == geometry && !inputs.is_empty());
         // Lazy prefill prewarming is always active, so stale prefill/terminal-prefill costs do not
         // force an empty-queue drain barrier ahead of prefill chunks.
         match plan.kind {
+            GraphKind::Prefill if !self.plan_requires_feedback(plan) => {
+                self.prefill_blocked_by_age_priced_limit()
+                    || (!self.submissions.is_empty()
+                        && !self.plan_disjoint_from_inflight(plan)
+                        && !self.all_inflight_nonblocking_prefill())
+            }
             GraphKind::TerminalPrefill | GraphKind::Prefill if self.plan_requires_feedback(plan) => {
-                !self.submissions.values().all(|sub| {
-                    sub.as_text()
-                        .is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)
-                })
-                    || self.has_active_age_priced_stream()
-                    || self
-                        .capabilities
-                        .completion_inputs
-                        .iter()
-                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+                !self.all_inflight_nonblocking_prefill()
+                    || self.prefill_blocked_by_age_priced_limit()
+                    || has_completion_inputs
                     || plan.lanes.iter().any(|lane| {
                         self.request(lane.request).map_or(true, |request| {
                             self.requires_sync_grammar(request, geometry)
@@ -1701,6 +1759,16 @@ impl RequestScheduler {
                                 || request.checkpoint_capture.is_some()
                         })
                     })
+                    || plan.origin.is_probe()
+            }
+            kind if kind.chains_on_disjoint_slots() => {
+                (!self.submissions.is_empty() && !self.plan_disjoint_from_inflight(plan))
+                    || has_completion_inputs
+                    || plan.lanes.iter().any(|lane| {
+                        self.request(lane.request)
+                            .map_or(true, |request| request.grammar_constrained)
+                    })
+                    || !self.costs.is_fresh(cost::Key::from_step(plan))
                     || plan.origin.is_probe()
             }
             _ => self.plan_requires_feedback(plan),
@@ -5729,8 +5797,8 @@ mod tail_balance_tests {
         };
         assert!(sched.plan_requires_feedback(&snap_b));
         assert!(
-            sched.plan_requires_empty_queue(&snap_b),
-            "Snapshot must require an empty queue behind in-flight Decode (Lifecycle.tla FeedbackIsExclusive)"
+            !sched.plan_requires_empty_queue(&snap_b),
+            "slot-disjoint Snapshot may chain behind an in-flight Decode"
         );
 
         let snap_a = ScheduledPlan {

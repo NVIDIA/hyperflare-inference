@@ -230,6 +230,39 @@ impl ThreadedRankEngine for FakeRankEngine {
         self.default_can_submit(grammar)
     }
 
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        let Some(descriptor) = self.manifest.graphs.get(graph) else {
+            return false;
+        };
+        let (requires_empty_queue, blocks_following) =
+            super::protocol::effective_step_barriers(
+                descriptor,
+                requires_empty_queue,
+                blocks_following,
+            );
+        let pending_matches_predecessor =
+            super::protocol::allows_trailing_barrier_chain(descriptor.kind)
+                && self.in_flight.iter().all(|&(_, g, is_barrier)| {
+                    !is_barrier
+                        && super::protocol::trailing_barrier_accepts_predecessor(
+                            descriptor.kind,
+                            self.manifest.graphs[g].kind,
+                        )
+                });
+        let must_be_empty = super::protocol::step_requires_empty_queue(
+            descriptor.kind,
+            requires_empty_queue,
+            blocks_following,
+            pending_matches_predecessor,
+        );
+        self.default_can_submit(must_be_empty)
+    }
+
     fn next_fence(&self) -> Result<Fence> {
         if self.closed {
             return Err(Error::execution(
@@ -276,11 +309,14 @@ impl ThreadedRankEngine for FakeRankEngine {
         let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();
         let blocks_following = blocks_following || !descriptor.can_pipeline();
         let pending_matches_predecessor =
-            super::protocol::trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
-                self.in_flight
-                    .iter()
-                    .all(|&(_, g, is_barrier)| !is_barrier && self.manifest.graphs[g].kind == pred)
-            });
+            super::protocol::allows_trailing_barrier_chain(descriptor.kind)
+                && self.in_flight.iter().all(|&(_, g, is_barrier)| {
+                    !is_barrier
+                        && super::protocol::trailing_barrier_accepts_predecessor(
+                            descriptor.kind,
+                            self.manifest.graphs[g].kind,
+                        )
+                });
         let must_be_empty = super::protocol::step_requires_empty_queue(
             descriptor.kind,
             requires_empty_queue,
@@ -1840,4 +1876,56 @@ fn threaded_coordinator_publishes_rank_zero_outputs_after_peer_output_agreement(
         );
         assert!(!coord.close().drained);
     }
+}
+
+#[test]
+fn disjoint_init_chains_behind_decode_and_commits_peers_before_rank_zero_launch() {
+    let mut manifest = test_manifest();
+    let mut init_graph = manifest.graphs[0].clone();
+    init_graph.name = "init".into();
+    init_graph.kind = crate::execution::GraphKind::Init;
+    let init_idx = manifest.graphs.len();
+    manifest.graphs.push(init_graph);
+
+    let release = Arc::new(AtomicU64::new(0));
+    let commit_barrier = Arc::new(TimedBarrier::new(3));
+    let make_engine = || {
+        let (mut engine, trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let barrier = Arc::clone(&commit_barrier);
+        engine.on_submit = Some(Box::new(move |graph, fence, in_flight, blocks| {
+            if graph == init_idx {
+                assert_eq!(in_flight, 1, "Init must chain behind in-flight Decode");
+                assert!(blocks, "Init must retain trailing blocks_following barrier");
+                barrier.wait(TEST_TIMEOUT);
+            }
+            Ok(Some(fence))
+        }));
+        (engine, trace)
+    };
+    let (local, local_trace) = make_engine();
+    let (peer1, peer1_trace) = make_engine();
+    let (peer2, peer2_trace) = make_engine();
+
+    let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+    // Frame 1: non-blocking Decode.
+    assert_eq!(
+        coord.submit_step(0, &[], false, false).unwrap(),
+        Some(Fence(1))
+    );
+    // Frame 2: disjoint-slot Init chains directly behind Decode; passes only if both peers
+    // receive Commit and enter on_submit before rank 0 launches local Init.
+    assert!(coord.can_submit_step(init_idx, false, true));
+    assert_eq!(
+        coord.submit_step(init_idx, &[], false, true).unwrap(),
+        Some(Fence(2))
+    );
+    assert!(!coord.can_submit_step(0, false, false));
+
+    release.store(2, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(2));
+    for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+        assert_eq!(*trace.submitted.lock().unwrap(), vec![Fence(1), Fence(2)]);
+    }
+    assert!(coord.close().drained);
 }
