@@ -692,6 +692,51 @@ impl RequestScheduler {
             .is_some_and(|anchor| endpoint == anchor as u64)
     }
 
+    /// Adaptive minimum token gain required before allocating a VMM-aliased incremental
+    /// snapshot under persistent KV-pool headroom pressure.
+    ///
+    /// Uses persistent pool occupancy (`snapshot_backing_pages + cached_pages`) rather than
+    /// transient `free_pages` so active-request KV reservations during a high-concurrency cold
+    /// ramp cannot falsely trigger striding while snapshot backing is still small:
+    /// - Un-aliased pools (`snapshot_pages.is_empty()`), small-alias synthetic pools
+    ///   (`alias_pages < 8`), pools with `< 25%` snapshot backing, or pools with
+    ///   `>= 24%` persistent headroom and `< 50%` backing: returns `None` (no-op).
+    /// - Tier 1 (`< 24%` persistent headroom or `>= 50%` backing): `alias_pages / 4`.
+    /// - Tier 2 (`< 18%` persistent headroom or `>= 56%` backing): `alias_pages / 2`.
+    /// - Tier 3 (`< 12%` persistent headroom or `>= 62%` backing): full `alias_pages` ROI.
+    fn vmm_snapshot_stride_tokens(&self) -> Option<u64> {
+        let alias_pages = self.snapshot_max_alias_pages;
+        if alias_pages < 8 {
+            return None;
+        }
+        let total_pages = self.limits.pages as usize;
+        if total_pages == 0 {
+            return None;
+        }
+        let backing_pages = self.stats.snapshot_backing_pages;
+        if backing_pages.saturating_mul(4) < total_pages {
+            return None;
+        }
+        let cached_pages = self.cache.stats().cached_pages;
+        let persistent_free = total_pages.saturating_sub(backing_pages.saturating_add(cached_pages));
+        let stride_pages = if persistent_free.saturating_mul(100) < total_pages.saturating_mul(12)
+            || backing_pages.saturating_mul(100) >= total_pages.saturating_mul(62)
+        {
+            alias_pages
+        } else if persistent_free.saturating_mul(100) < total_pages.saturating_mul(18)
+            || backing_pages.saturating_mul(100) >= total_pages.saturating_mul(56)
+        {
+            (alias_pages / 2).max(1)
+        } else if persistent_free.saturating_mul(100) < total_pages.saturating_mul(24)
+            || backing_pages.saturating_mul(100) >= total_pages.saturating_mul(50)
+        {
+            (alias_pages / 4).max(1)
+        } else {
+            return None;
+        };
+        Some((stride_pages as u64).saturating_mul(self.capabilities.page_tokens as u64))
+    }
+
     fn checkpoint_selection_uncached(
         &self,
         request: &LiveRequest,
@@ -797,7 +842,12 @@ impl RequestScheduler {
             accounting.budgeted_anchor = None;
             (raw_anchor, 0)
         };
-        if anchor > start {
+        let vmm_stride = self.vmm_snapshot_stride_tokens();
+        let skip_vmm_low_gain_anchor = vmm_stride.is_some_and(|stride| {
+            request.prefix_tokens > 0
+                && (anchor as u64).saturating_sub(request.prefix_tokens) < stride
+        });
+        let accepted_anchor = if anchor > start && !skip_vmm_low_gain_anchor {
             accounting.reserved_ns = accounting.reserved_ns.saturating_add(anchor_split_ns);
             accounting.cuts.push(Cut {
                 endpoint: anchor,
@@ -805,7 +855,10 @@ impl RequestScheduler {
                 split_ns: anchor_split_ns,
                 copy_ns: 0,
             });
-        }
+            Some(anchor as u64)
+        } else {
+            None
+        };
         if fraction == 0.0 {
             return (accounting, false, false);
         }
@@ -829,9 +882,51 @@ impl RequestScheduler {
         if start < request.prompt_tokens && request.prompt_tokens != anchor {
             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
         }
+        // Under VMM pressure on cold prompts (`prefix_tokens == 0`), pick the earliest
+        // eligible interior `Message` boundary strictly after `start` that satisfies
+        // `>= stride` so leading short boundaries below `stride` (or boundaries
+        // already passed by `prefill_cursor`) do not mask a deeper shared-prefix
+        // message boundary.
+        let earliest_vmm_msg = vmm_stride.and_then(|stride| {
+            (request.prefix_tokens == 0)
+                .then(|| {
+                    request.message_boundaries.iter().copied().find(|&b| {
+                        start < b
+                            && b < raw_anchor
+                            && (b as u64) >= stride
+                            && request.checkpoint_endpoint_eligible(b)
+                    })
+                })
+                .flatten()
+        });
         // The interval between accepted cuts is shared by every candidate inside it.
         let mut between: Option<((usize, usize), Option<u64>)> = None;
         for (endpoint, role) in candidates {
+            if let Some(stride) = vmm_stride {
+                if request.prefix_tokens > 0 {
+                    // Under VMM pressure on follow-up turns, skip secondary interior `Message`
+                    // cuts, but still permit the prompt `Endpoint` when it advances by at least
+                    // `stride` beyond the retained anchor (or restored prefix).
+                    let baseline = accepted_anchor.unwrap_or(request.prefix_tokens);
+                    if role != RetentionRole::Endpoint
+                        || (endpoint as u64).saturating_sub(baseline) < stride
+                    {
+                        continue;
+                    }
+                } else {
+                    // Under VMM pressure on cold prompts (`prefix_tokens == 0`), retain the
+                    // earliest eligible shared-prefix `Message` (`>= stride`) and a trailing
+                    // `Endpoint` when it advances by at least `stride` beyond the retained anchor.
+                    let keep_msg =
+                        role == RetentionRole::Message && earliest_vmm_msg == Some(endpoint);
+                    let keep_endpoint = role == RetentionRole::Endpoint
+                        && (endpoint as u64).saturating_sub(accepted_anchor.unwrap_or(0))
+                            >= stride;
+                    if !keep_msg && !keep_endpoint {
+                        continue;
+                    }
+                }
+            }
             let left = accounting
                 .cuts
                 .iter()
@@ -1423,6 +1518,12 @@ impl RequestScheduler {
             consumed_tokens: request.consumed_tokens,
         };
         let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
+        if let Some(stride) = self.vmm_snapshot_stride_tokens()
+            && request.prefix_tokens > 0
+            && gain_tokens < stride
+        {
+            return Ok(None);
+        }
         let quote = self.quote_snapshots_with_budget(1, 0, rank, Some(gain_tokens));
         let rows = match quote {
             Some(quote) => self.apply_snapshot_quote(&quote)?,
@@ -5804,5 +5905,352 @@ mod tests {
             "dropping an unconsumed checkpoint_capture must refund its reserved copy_ns"
         );
         assert_eq!(scheduler.free_snapshots.len(), free_before);
+    }
+
+    #[test]
+    fn vmm_snapshot_stride_tokens_noop_when_unaliased_small_alias_or_comfortable_headroom() {
+        // 1. Un-aliased pool: always None even when free pages are drained.
+        let mut unaliased = super::super::tests::scheduler(2, 160, 4);
+        assert_eq!(unaliased.vmm_snapshot_stride_tokens(), None);
+        let held = std::mem::take(&mut unaliased.free_pages);
+        assert_eq!(unaliased.vmm_snapshot_stride_tokens(), None);
+        unaliased.free_pages.extend(held);
+
+        // 2. Small-alias pool (< 8 pages/snapshot): always None.
+        let mut small_alias = super::super::tests::scheduler(2, 160, 4);
+        small_alias
+            .share_snapshot_pages(&[0..4, 4..8, 8..12, 12..16])
+            .unwrap();
+        let held = std::mem::take(&mut small_alias.free_pages);
+        assert_eq!(small_alias.vmm_snapshot_stride_tokens(), None);
+        small_alias.free_pages.extend(held);
+
+        // 3. Real-scale VMM alias (32 pages/slot, 640 total pages, page_tokens=64):
+        //    transient `free_pages` drain (simulating active-request reservations during a
+        //    high-concurrency warm-up) must NOT trigger striding while snapshot backing is < 25%.
+        let mut aliased = super::super::tests::scheduler(2, 640, 16);
+        let ranges: Vec<std::ops::Range<u32>> =
+            (0..16u32).map(|i| (i * 32)..((i + 1) * 32)).collect();
+        aliased.share_snapshot_pages(&ranges).unwrap();
+        assert_eq!(aliased.vmm_snapshot_stride_tokens(), None);
+        // Reserve 4 snapshots = 128 backing pages (20% < 25% floor) and drain all free pages:
+        for i in 0..4u32 {
+            aliased.reserve_snapshot_id(SnapshotId(i));
+        }
+        let held = std::mem::take(&mut aliased.free_pages);
+        assert_eq!(
+            aliased.vmm_snapshot_stride_tokens(),
+            None,
+            "transient free_pages drain with < 25% snapshot backing must remain a no-op"
+        );
+        aliased.free_pages.extend(held);
+
+        // 4. Persistent backing tiers on 640 total pages (32 pages/slot = 5% per slot):
+        //    - 9 slots = 288 pages (45% backing, 55% persistent headroom): still None.
+        for i in 4..9u32 {
+            aliased.reserve_snapshot_id(SnapshotId(i));
+        }
+        assert_eq!(aliased.vmm_snapshot_stride_tokens(), None);
+
+        //    - 10 slots = 320 pages (50% backing >= 50%): Tier 1 = alias/4 = 8 pages = 512 tok.
+        aliased.reserve_snapshot_id(SnapshotId(9));
+        assert_eq!(aliased.vmm_snapshot_stride_tokens(), Some(8 * 64));
+
+        //    - 12 slots = 384 pages (60% backing >= 56%): Tier 2 = alias/2 = 16 pages = 1024 tok.
+        aliased.reserve_snapshot_id(SnapshotId(10));
+        aliased.reserve_snapshot_id(SnapshotId(11));
+        assert_eq!(aliased.vmm_snapshot_stride_tokens(), Some(16 * 64));
+
+        //    - 13 slots = 416 pages (65% backing >= 62%): Tier 3 = full alias = 32 pages = 2048 tok.
+        aliased.reserve_snapshot_id(SnapshotId(12));
+        assert_eq!(aliased.vmm_snapshot_stride_tokens(), Some(32 * 64));
+    }
+
+    #[test]
+    fn vmm_snapshot_stride_skips_low_gain_incremental_anchor_and_retains_large_gain_and_cold_root() {
+        // 16 pages/snapshot * 64 tok/page = 1024 tok/snapshot; 12/20 = 60% backing => Tier 2 stride = 512 tok.
+        let mut s = super::super::tests::scheduler(2, 320, 16);
+        let ranges: Vec<std::ops::Range<u32>> =
+            (0..16u32).map(|i| (i * 16)..((i + 1) * 16)).collect();
+        s.share_snapshot_pages(&ranges).unwrap();
+        super::super::tests::permissive_checkpoint_costs(&mut s, 2, Some(&[64, 128, 256, 512]));
+
+        // Publish a resident parent checkpoint at 512 tokens (8 pages).
+        let parent_tokens: Vec<u32> = (1..=512u32).collect();
+        let parent_spec = {
+            let mut sp = super::super::tests::spec(parent_tokens.len(), 2);
+            sp.prompt = parent_tokens.clone();
+            sp
+        };
+        let parent_history = s.plan_admission(&parent_spec).unwrap().history;
+        let parent_snap = s.reserve_snapshot(0).unwrap();
+        let parent_pages: Vec<PageId> = (0..8).map(|_| s.free_pages.pop_first().unwrap()).collect();
+        let epoch = s.cache.new_use_epoch().unwrap();
+        let pub_res = s
+            .cache
+            .publish_with_retention(
+                &parent_history,
+                &crate::cache::Publication {
+                    parent: None,
+                    consumed_tokens: 512,
+                    tail_pages: parent_pages,
+                    snapshot: crate::cache::StateSnapshot {
+                        id: parent_snap,
+                        consumed_tokens: 512,
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Anchor,
+                epoch,
+            )
+            .unwrap();
+        let _parent_id = match pub_res {
+            crate::cache::PublishResult::Created { id, .. } => id,
+            other => panic!("expected Created, got {other:?}"),
+        };
+
+        // Reserve 11 more aliased snapshots (12 total = 192 backing pages = 60% of 320,
+        // + 8 cached = 200 persistent used, 120 free pages remaining -> Tier 2 stride = 512 tokens).
+        let mut reserved_snaps = Vec::new();
+        for _ in 0..11 {
+            let id = s.reserve_snapshot(0).unwrap();
+            reserved_snaps.push(id);
+        }
+        assert_eq!(s.vmm_snapshot_stride_tokens(), Some(512));
+
+        // 1. Low-gain incremental turn (+128 tokens < 512 stride): must plan ZERO cuts
+        //    (skips both low-gain Anchor and secondary Message/Endpoint cuts).
+        let mut low_prompt = parent_tokens.clone();
+        low_prompt.extend(2000..2128u32);
+        let mut low_spec = super::super::tests::spec(low_prompt.len(), 2);
+        low_spec.prompt = low_prompt;
+        low_spec.message_boundaries = vec![512, 576];
+        let low_h = s.admit(low_spec).unwrap();
+        assert_eq!(s.request(low_h).unwrap().prefix_tokens, 512);
+        let (low_sel, _, _) = s.checkpoint_selection(s.request(low_h).unwrap());
+        assert!(
+            low_sel.cuts.is_empty(),
+            "low-gain incremental turn (+128 < 512 stride) under VMM pressure must skip snapshot capture, got {:?}",
+            low_sel.cuts
+        );
+        s.cancel(low_h).unwrap();
+
+        // 2. High-gain incremental turn (+640 tokens, last message boundary at 1024 => +512 >= 512
+        //    stride): must retain its Anchor cut at 1024 while skipping interior Message (768)
+        //    and trailing low-gain Endpoint (1152, only +128 beyond Anchor 1024).
+        let mut high_prompt = parent_tokens.clone();
+        high_prompt.extend(3000..3640u32);
+        let mut high_spec = super::super::tests::spec(high_prompt.len(), 2);
+        high_spec.prompt = high_prompt;
+        high_spec.message_boundaries = vec![512, 768, 1024];
+        let high_h = s.admit(high_spec).unwrap();
+        assert_eq!(s.request(high_h).unwrap().prefix_tokens, 512);
+        let (high_sel, _, _) = s.checkpoint_selection(s.request(high_h).unwrap());
+        let high_cuts: Vec<_> = high_sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
+        assert_eq!(
+            high_cuts,
+            vec![(1024, RetentionRole::Anchor)],
+            "high-gain incremental turn (+512 >= 512 stride) must retain only its Anchor cut"
+        );
+        s.cancel(high_h).unwrap();
+
+        // 3. Multi-turn continuation where `raw_anchor == prefix_tokens` (512) and the new turn
+        //    advances prompt_tokens by >= stride (+640 -> 1152): must preserve its Endpoint cut
+        //    at 1152 so subsequent turns do not re-prefill the entire turn from 512.
+        let mut cont_prompt = parent_tokens.clone();
+        cont_prompt.extend(4000..4640u32);
+        let mut cont_spec = super::super::tests::spec(cont_prompt.len(), 2);
+        cont_spec.prompt = cont_prompt;
+        cont_spec.message_boundaries = vec![512];
+        let cont_h = s.admit(cont_spec).unwrap();
+        assert_eq!(s.request(cont_h).unwrap().prefix_tokens, 512);
+        let (cont_sel, _, _) = s.checkpoint_selection(s.request(cont_h).unwrap());
+        let cont_cuts: Vec<_> = cont_sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
+        assert_eq!(
+            cont_cuts,
+            vec![(1152, RetentionRole::Endpoint)],
+            "follow-up turn advancing >= stride with raw_anchor == prefix_tokens must preserve its Endpoint cut"
+        );
+        s.cancel(cont_h).unwrap();
+
+        // 4. Brand-new cold prompt (prefix_tokens == 0) with multiple message boundaries:
+        //    must retain earliest shared-prefix Message (512 >= 512) and Anchor (1536),
+        //    while skipping later secondary interior Message (1024).
+        let cold_prompt: Vec<u32> = (50_000..51_536u32).collect();
+        let mut cold_spec = super::super::tests::spec(cold_prompt.len(), 2);
+        cold_spec.prompt = cold_prompt;
+        cold_spec.message_boundaries = vec![512, 1024, 1536];
+        let cold_h = s.admit(cold_spec).unwrap();
+        assert_eq!(s.request(cold_h).unwrap().prefix_tokens, 0);
+        let (cold_sel, _, _) = s.checkpoint_selection(s.request(cold_h).unwrap());
+        let cold_cuts: Vec<_> = cold_sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
+        assert_eq!(
+            cold_cuts,
+            vec![(512, RetentionRole::Message), (1536, RetentionRole::Anchor)],
+            "cold root prompt must retain earliest shared-prefix Message (512) and Anchor (1536), skipping secondary Message (1024)"
+        );
+        s.cancel(cold_h).unwrap();
+        for id in reserved_snaps {
+            s.release_snapshot(id);
+        }
+    }
+
+    #[test]
+    fn vmm_snapshot_stride_skips_low_gain_terminal_capture_under_pressure() {
+        let mut s = super::super::tests::scheduler(2, 320, 16);
+        let ranges: Vec<std::ops::Range<u32>> =
+            (0..16u32).map(|i| (i * 16)..((i + 1) * 16)).collect();
+        s.share_snapshot_pages(&ranges).unwrap();
+        let parent_tokens: Vec<u32> = (1..=512u32).collect();
+        let mut parent_spec = super::super::tests::spec(parent_tokens.len(), 2);
+        parent_spec.prompt = parent_tokens.clone();
+        let parent_history = s.plan_admission(&parent_spec).unwrap().history;
+        let parent_snap = s.reserve_snapshot(0).unwrap();
+        let parent_pages: Vec<PageId> = (0..8).map(|_| s.free_pages.pop_first().unwrap()).collect();
+        let epoch = s.cache.new_use_epoch().unwrap();
+        s.cache
+            .publish_with_retention(
+                &parent_history,
+                &crate::cache::Publication {
+                    parent: None,
+                    consumed_tokens: 512,
+                    tail_pages: parent_pages,
+                    snapshot: crate::cache::StateSnapshot {
+                        id: parent_snap,
+                        consumed_tokens: 512,
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Anchor,
+                epoch,
+            )
+            .unwrap();
+
+        let mut reserved_snaps = Vec::new();
+        for _ in 0..11 {
+            reserved_snaps.push(s.reserve_snapshot(0).unwrap());
+        }
+        assert_eq!(s.vmm_snapshot_stride_tokens(), Some(512));
+        let mut spec = super::super::tests::spec(parent_tokens.len(), 128);
+        spec.prompt = parent_tokens;
+        let h = s.admit(spec).unwrap();
+        let req = s.request_mut(h).unwrap();
+        req.phase = RequestPhase::Decode;
+        req.consumed_tokens = 512 + 128; // gain = 128 < 512 stride
+        req.scheduled_consumed = 512 + 128;
+
+        let captured = s.allocate_terminal_capture(h).unwrap();
+        assert_eq!(
+            captured, None,
+            "low-gain terminal capture (+128 < 512 stride) must be skipped under VMM pressure"
+        );
+        assert_eq!(s.stats().snapshot_evictions, 0);
+        s.cancel(h).unwrap();
+        for id in reserved_snaps {
+            s.release_snapshot(id);
+        }
+    }
+
+    #[test]
+    fn vmm_snapshot_stride_retains_earliest_eligible_message_at_or_above_stride() {
+        let mut s = super::super::tests::scheduler(2, 320, 16);
+        s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+        let ranges: Vec<std::ops::Range<u32>> =
+            (0..16u32).map(|i| (i * 16)..((i + 1) * 16)).collect();
+        s.share_snapshot_pages(&ranges).unwrap();
+        linear_costs(&mut s);
+        let mut reserved_snaps = Vec::new();
+        for _ in 0..12 {
+            reserved_snaps.push(s.reserve_snapshot(0).unwrap());
+        }
+        assert_eq!(s.vmm_snapshot_stride_tokens(), Some(512));
+
+        // Leading short boundaries (< 512 stride, e.g. 112-token system header)
+        // must not prevent retaining the earliest shared-prefix boundary >= stride (640),
+        // while secondary interior boundaries (1024) remain skipped.
+        let cold_prompt: Vec<u32> = (60_000..61_536u32).collect();
+        let mut spec = super::super::tests::spec(cold_prompt.len(), 2);
+        spec.prompt = cold_prompt.clone();
+        spec.message_boundaries = vec![112, 640, 1024, 1536];
+        let h = s.admit(spec).unwrap();
+        let (sel, _, _) = s.checkpoint_selection(s.request(h).unwrap());
+        let cuts: Vec<_> = sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
+        assert_eq!(
+            cuts,
+            vec![(640, RetentionRole::Message), (1536, RetentionRole::Anchor)],
+            "must skip sub-stride boundary (112) and secondary boundary (1024), retaining 640 and 1536"
+        );
+        s.cancel(h).unwrap();
+
+        // When 640 falls inside an ineligible atomic prefill span, selection must advance
+        // cleanly to the next eligible boundary >= stride (1024).
+        let mut span_spec = super::super::tests::spec(cold_prompt.len(), 2);
+        span_spec.prompt = cold_prompt;
+        span_spec.message_boundaries = vec![112, 640, 1024, 1536];
+        let h_span = s.admit(span_spec).unwrap();
+        s.set_prefill_spans(h_span, &[600..700]).unwrap();
+        let (span_sel, _, _) = s.checkpoint_selection(s.request(h_span).unwrap());
+        let span_cuts: Vec<_> = span_sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
+        assert_eq!(
+            span_cuts,
+            vec![(1024, RetentionRole::Message), (1536, RetentionRole::Anchor)],
+            "ineligible boundary at 640 must advance VMM message retention to 1024"
+        );
+        s.cancel(h_span).unwrap();
+
+        for id in reserved_snaps {
+            s.release_snapshot(id);
+        }
+    }
+
+    #[test]
+    fn vmm_snapshot_stride_advances_past_prefill_cursor_on_cold_prompt() {
+        // Cold prompt (`prefix_tokens == 0`) begins prefill before `Snapshot` cost is
+        // measured, advancing `prefill_cursor` past an earlier boundary >= stride (640).
+        // Once `Snapshot` cost becomes known mid-prefill (`start = 768`), `earliest_vmm_msg`
+        // must respect `start < b` so it advances to the next eligible boundary (1024)
+        // instead of matching the unreachable 640 and dropping 1024.
+        let mut s = super::super::tests::scheduler(2, 320, 16);
+        s.graph_durations(&super::super::tests::duration_graphs(2))
+            .unwrap();
+        s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+        let ranges: Vec<std::ops::Range<u32>> =
+            (0..16u32).map(|i| (i * 16)..((i + 1) * 16)).collect();
+        s.share_snapshot_pages(&ranges).unwrap();
+        let mut reserved_snaps = Vec::new();
+        for _ in 0..12 {
+            reserved_snaps.push(s.reserve_snapshot(0).unwrap());
+        }
+        assert_eq!(s.vmm_snapshot_stride_tokens(), Some(512));
+
+        let cold_prompt: Vec<u32> = (70_000..71_536u32).collect();
+        let mut spec = super::super::tests::spec(cold_prompt.len(), 2);
+        spec.prompt = cold_prompt;
+        spec.message_boundaries = vec![112, 640, 1024, 1536];
+        let h = s.admit(spec).unwrap();
+
+        // First selection happens before costs are known, then prefill advances
+        // `prefill_cursor` past 640 before `linear_costs` completes measurement.
+        let (cold, unknown, _) = s.checkpoint_selection(s.request(h).unwrap());
+        assert!(unknown);
+        s.request_mut(h).unwrap().checkpoints = cold;
+        s.request_mut(h).unwrap().consumed_tokens = 768;
+        linear_costs(&mut s);
+
+        let req = s.request(h).unwrap();
+        assert_eq!(req.prefix_tokens, 0);
+        assert_eq!(RequestScheduler::prefill_cursor(req), 768);
+        let (sel, unknown, _) = s.checkpoint_selection(req);
+        assert!(!unknown);
+        let cuts: Vec<_> = sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
+        assert_eq!(
+            cuts,
+            vec![(1024, RetentionRole::Message), (1536, RetentionRole::Anchor)],
+            "mid-prefill VMM message selection (start=768) must skip 640 and retain 1024"
+        );
+        s.cancel(h).unwrap();
+        for id in reserved_snaps {
+            s.release_snapshot(id);
+        }
     }
 }

@@ -652,6 +652,7 @@ struct Resources {
     copy: Stream,
     frames: [Frame; 2],
     engram: Option<crate::engram::Transfers>,
+    host_snapshots: Option<super::host_snapshot_overflow::HostSnapshotOverflow>,
     input_copies: InputCopyBatches,
     queued_copy: Option<crate::queued_copy::QueuedCopy>,
     park_mode: ParkMode,
@@ -830,6 +831,7 @@ impl GraphExecutor {
                 copy,
                 frames,
                 engram,
+                host_snapshots: None,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 queued_copy,
                 park_mode,
@@ -924,6 +926,51 @@ impl GraphExecutor {
 
     pub fn manifest(&self) -> &ExecutionManifest {
         &self.manifest
+    }
+
+    /// Enables per-rank pinned host-DRAM state-snapshot overflow on this executor before
+    /// any serving submission begins. Returns `Ok(true)` if activated, `Ok(false)` if a
+    /// VMM-aliased manifest could not meet the minimum pinned row threshold and fell back
+    /// cleanly to GPU VMM snapshots, or `Err(ExecutionError::Capacity)` if a dedicated
+    /// unaliased transfer-row manifest (which has no GPU VMM-aliased fallback) could not
+    /// activate host-DRAM overflow.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn enable_host_snapshot_overflow(
+        &mut self,
+        plan: &super::host_snapshot_overflow::HostSnapshotPlan,
+    ) -> Result<bool> {
+        if self.next_sequence != 1 || self.completed != Fence(0) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "host snapshot overflow must be enabled before serving begins",
+            ));
+        }
+        let resources = self
+            .resources
+            .as_mut()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let allocated = super::host_snapshot_overflow::HostSnapshotOverflow::allocate(
+            &resources.model,
+            plan,
+            false,
+        )?;
+        let active = super::host_snapshot_overflow::ensure_overflow_activated(
+            plan,
+            allocated.is_some(),
+        )?;
+        resources.host_snapshots = allocated;
+        Ok(active)
+    }
+
+    /// Returns `(usable_kv_pages, host_rows, max_scheduled_batch)` when host-DRAM state-snapshot
+    /// overflow is active on this executor.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn host_snapshot_overflow_info(&self) -> Option<(u32, u32, usize)> {
+        self.resources
+            .as_ref()?
+            .host_snapshots
+            .as_ref()
+            .map(|h| (h.usable_kv_pages(), h.host_rows(), h.max_scheduled_batch()))
     }
 
     /// Copies KV page contents for `(source, destination)` page-ID pairs across every declared
@@ -1323,6 +1370,10 @@ impl GraphExecutor {
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         let graph = &self.manifest.graphs[graph_index];
+        let has_host_snapshot_step = resources.host_snapshots.is_some()
+            && matches!(graph.kind, GraphKind::Restore | GraphKind::Snapshot);
+        let must_be_empty = must_be_empty || has_host_snapshot_step;
+        let blocks_following = blocks_following || has_host_snapshot_step;
         let mut resolved = validate_uploads(
             &self.manifest,
             graph_index,
@@ -1358,6 +1409,12 @@ impl GraphExecutor {
         let frame = &mut resources.frames[index];
         let dispatched = Instant::now();
         resolved.stage(frame.input.bytes_mut(), index as i32, fence.0 as i64);
+        let host_xfer_dir = if has_host_snapshot_step {
+            let overflow = resources.host_snapshots.as_mut().unwrap();
+            Some(overflow.prepare_step(graph_index, graph.kind, uploads, frame.input.bytes_mut())?)
+        } else {
+            None
+        };
         let logprobs = if self.copy_logprobs { resolved.logprobs } else { LaneMask::EMPTY };
         let logprob_width = resolved.logprob_width;
         let logprob_token_ids = if self.copy_logprobs {
@@ -1388,6 +1445,38 @@ impl GraphExecutor {
         let mut operation = || -> Result<()> {
             // SAFETY: Upload validation bounds each range. The pinned frame stays
             // immutable until completion, including when enqueue fails partway.
+            //
+            // On host-snapshot Restore steps, enqueue coalesced HtoD runs on
+            // `resources.copy` before `input_copies` so PCIe HtoD DMA starts
+            // immediately in parallel with `resources.model` staging, then wait
+            // GPU-side on `restore_ready` ahead of `cuGraphLaunch`.
+            let has_host_restore_runs = host_xfer_dir
+                == Some(super::host_snapshot_overflow::HostTransferDirection::HostToDevice)
+                && !resources
+                    .host_snapshots
+                    .as_ref()
+                    .unwrap()
+                    .prepared_runs()
+                    .is_empty();
+            if has_host_restore_runs {
+                let overflow = resources.host_snapshots.as_ref().unwrap();
+                for &run in overflow.prepared_runs() {
+                    let (chunk, host_offset, nbytes) = overflow.host_run_location(run);
+                    // SAFETY: `prepare_step` validated every coalesced `(host_slot, gpu_state_row)`
+                    // run within a single `HostChunk` and carved `state_pool` range; `must_be_empty`
+                    // ensures prior frames completed on both streams, and `Resources` retains pinned
+                    // chunks and `restore_ready` until `close()` drains both streams.
+                    unsafe {
+                        resources.copy.upload(
+                            overflow.device_row_address(run.gpu_state_row),
+                            chunk,
+                            host_offset,
+                            nbytes,
+                        )?;
+                    }
+                }
+                resources.copy.record(overflow.restore_ready())?;
+            }
             let compute = if queued { resources.queued_copy.as_ref() } else { None };
             if let Some(copy_kernel) = compute {
                 // Leave the copy engine available for expert fetches by the preceding graph.
@@ -1412,6 +1501,10 @@ impl GraphExecutor {
                 if let Some(engram) = &resources.engram {
                     engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
                 }
+            }
+            if has_host_restore_runs {
+                let overflow = resources.host_snapshots.as_ref().unwrap();
+                resources.model.wait(overflow.restore_ready())?;
             }
             resources.model.launch(graph.handle)?;
             resources.model.record(&frame.produced)?;
@@ -1483,6 +1576,26 @@ impl GraphExecutor {
                         b.shape[3] * 4, (2 + 2 * logprob_width) * 4,
                         self.manifest.request_capacity() * self.manifest.completion_token_capacity,
                     )?;
+                }
+            }
+            if host_xfer_dir
+                == Some(super::host_snapshot_overflow::HostTransferDirection::DeviceToHost)
+            {
+                let overflow = resources.host_snapshots.as_ref().unwrap();
+                for &run in overflow.prepared_runs() {
+                    let (chunk, host_offset, nbytes) = overflow.host_run_location(run);
+                    // SAFETY: `resources.copy` waited on `frame.produced`, recorded strictly
+                    // after `cuGraphLaunch(Snapshot)` on `resources.model`; `frame.transferred`
+                    // is recorded strictly after every coalesced `download_at` so callers only
+                    // publish checkpoints once pinned host DRAM holds all completed rows.
+                    unsafe {
+                        resources.copy.download_at(
+                            chunk,
+                            host_offset,
+                            overflow.device_row_address(run.gpu_state_row),
+                            nbytes,
+                        )?;
+                    }
                 }
             }
             resources.copy.record(&frame.transferred)?;

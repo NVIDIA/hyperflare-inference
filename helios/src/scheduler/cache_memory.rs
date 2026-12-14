@@ -654,6 +654,7 @@ impl RequestScheduler {
             );
         }
         self.snapshot_pages = ranges.to_vec();
+        self.snapshot_max_alias_pages = ranges.iter().map(|r| r.len()).max().unwrap_or(0);
         Ok(())
     }
 

@@ -8,6 +8,7 @@
 
 #[cfg(feature = "server")]
 pub(crate) mod dp_ep;
+pub(crate) mod host_snapshot_overflow;
 mod manifest;
 pub(crate) use manifest::valid_packed_prefill_geometry;
 mod parallel;

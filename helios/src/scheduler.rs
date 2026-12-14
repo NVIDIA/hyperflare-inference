@@ -799,6 +799,7 @@ pub struct RequestScheduler {
     free_image_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
+    snapshot_max_alias_pages: usize,
     page_snapshot_refs: Vec<u32>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
@@ -924,6 +925,7 @@ impl RequestScheduler {
             free_device_pages: limits.pages as usize,
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
+            snapshot_max_alias_pages: 0,
             page_snapshot_refs: vec![0; limits.pages as usize],
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(

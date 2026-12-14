@@ -20,7 +20,7 @@ use std::{
 
 use crate::{
     Error, ExecutionError, Result, Shutdown,
-    cache::Fence,
+    cache::{Fence, SnapshotId},
     execution::{
         ExecutionManifest, FrameCompletion, GraphExecutor, GraphKind, RankPeers, Upload,
         dp_ep::{
@@ -29,6 +29,7 @@ use crate::{
             NarrowCycleDecision, NarrowPressureAction, NarrowRankStatus, NarrowReservationPressure,
             NarrowStep, NarrowSurvivingCounts, PrefillProposal,
         },
+        host_snapshot_overflow::{HostSnapshotPlan, available_host_memory_bytes},
     },
     model::ModelConfig,
     scheduler::{
@@ -40,7 +41,7 @@ use crate::{
 use super::{
     ImagePreparation, Incoming, ModelRuntime, NarrowAdmitOutcome, RuntimeIngress, Worker,
     check_async_transfers_health, collect_async_transfer_health, collect_engram_stats,
-    configure_scheduler, configure_scheduler_for_graphs, observe_submission,
+    configure_scheduler, configure_scheduler_for_graphs_with_options, observe_submission,
     validate_sampling_admissions,
 };
 
@@ -59,6 +60,9 @@ pub(super) trait RankBackend {
     ) -> Result<Option<Fence>>;
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn park(&self) -> bool;
+    fn host_snapshot_overflow_active(&self) -> bool {
+        false
+    }
 }
 
 impl RankBackend for GraphExecutor {
@@ -96,6 +100,10 @@ impl RankBackend for GraphExecutor {
 
     fn park(&self) -> bool {
         GraphExecutor::park(self)
+    }
+
+    fn host_snapshot_overflow_active(&self) -> bool {
+        GraphExecutor::host_snapshot_overflow_info(self).is_some()
     }
 }
 
@@ -609,12 +617,22 @@ fn build_scheduler_for_graphs(
     manifest: &ExecutionManifest,
     scheduler_graphs: &[crate::execution::GraphDescriptor],
     policy: PolicyConfig,
+    max_snapshot_restore_batch: Option<usize>,
+    skip_snapshot_aliases: bool,
 ) -> Result<RequestScheduler> {
-    configure_scheduler_for_graphs(config, manifest, scheduler_graphs, policy)
+    configure_scheduler_for_graphs_with_options(
+        config,
+        manifest,
+        scheduler_graphs,
+        policy,
+        max_snapshot_restore_batch,
+        skip_snapshot_aliases,
+    )
 }
 
 /// Configures a per-rank [`RequestScheduler`] containing strictly wide (`!is_narrow()`)
 /// graphs from `config` and `manifest`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn configure_rank_scheduler(
     config: &ModelConfig,
     manifest: &ExecutionManifest,
@@ -628,12 +646,36 @@ pub(super) fn configure_rank_scheduler(
 /// On pure DP-EP manifests (`dp_ep_narrow_max_fleet_concurrency == 0` or no `narrow-*` graphs), returns
 /// the wide scheduler and `None`. On dual-catalog manifests, returns the narrow scheduler
 /// active at startup alongside the inactive wide [`SchedulerCatalog`] for mode switches.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn configure_dual_rank_scheduler(
     config: &ModelConfig,
     manifest: &ExecutionManifest,
     policy: PolicyConfig,
 ) -> Result<(RequestScheduler, Option<(ExecutionMode, SchedulerCatalog)>)> {
-    let wide_scheduler = configure_rank_scheduler(config, manifest, policy)?;
+    configure_dual_rank_scheduler_with_overflow(config, manifest, policy, None, false)
+}
+
+pub(super) fn configure_dual_rank_scheduler_with_overflow(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    policy: PolicyConfig,
+    max_snapshot_restore_batch: Option<usize>,
+    skip_snapshot_aliases: bool,
+) -> Result<(RequestScheduler, Option<(ExecutionMode, SchedulerCatalog)>)> {
+    let wide_graphs: Vec<_> = manifest
+        .graphs
+        .iter()
+        .filter(|graph| !graph.is_narrow())
+        .cloned()
+        .collect();
+    let wide_scheduler = build_scheduler_for_graphs(
+        config,
+        manifest,
+        &wide_graphs,
+        policy,
+        max_snapshot_restore_batch,
+        skip_snapshot_aliases,
+    )?;
     if config.parallelism.dp_ep_narrow_max_fleet_concurrency() == 0
         || !manifest.graphs.iter().any(|g| g.is_narrow())
     {
@@ -651,7 +693,14 @@ pub(super) fn configure_dual_rank_scheduler(
         })
         .cloned()
         .collect();
-    let narrow_scheduler = build_scheduler_for_graphs(config, manifest, &narrow_graphs, policy)?;
+    let narrow_scheduler = build_scheduler_for_graphs(
+        config,
+        manifest,
+        &narrow_graphs,
+        policy,
+        max_snapshot_restore_batch,
+        skip_snapshot_aliases,
+    )?;
     Ok((
         narrow_scheduler,
         Some((ExecutionMode::Narrow, wide_scheduler.into_catalog())),
@@ -835,6 +884,7 @@ pub(super) unsafe fn start_dp_ep_runtime(
     }
     drop(ready_tx);
 
+    let available_host_bytes = available_host_memory_bytes();
     let threads = spawn_rank_threads(rank_inputs, &stop, &coordinator, |rank, (manifest, rx, ready_tx)| {
         let r_config = config.clone();
         let r_frontend = frontend.clone();
@@ -854,6 +904,7 @@ pub(super) unsafe fn start_dp_ep_runtime(
                     rank,
                     manifest,
                     &r_config,
+                    available_host_bytes,
                     &r_frontend,
                     &r_stop,
                     &r_health,
@@ -1179,6 +1230,7 @@ fn run_dp_ep_rank_thread(
     rank: usize,
     manifest: ExecutionManifest,
     config: &ModelConfig,
+    available_host_bytes: Option<u64>,
     frontend: &crate::frontend::Frontend,
     stop: &AtomicBool,
     healthy: &AtomicBool,
@@ -1191,20 +1243,59 @@ fn run_dp_ep_rank_thread(
     policy: PolicyConfig,
     ready_tx: mpsc::Sender<(usize, Result<()>)>,
 ) -> Shutdown {
+    let host_plan_slot: std::sync::OnceLock<Option<HostSnapshotPlan>> = std::sync::OnceLock::new();
+    let rank_config_slot: std::sync::OnceLock<ModelConfig> = std::sync::OnceLock::new();
     let (mut executor, mut worker) = match run_dp_ep_startup_phase(
         rank,
         coordinator,
         healthy,
         &ready_tx,
-        // SAFETY: Caller retains every rank's prepared resources until ModelRuntime::close
-        // confirms all rank streams have drained; this rank thread exclusively owns `executor`.
-        || unsafe { GraphExecutor::new_unstarted(manifest) },
+        || {
+            let host_plan =
+                HostSnapshotPlan::plan_required(config, &manifest, available_host_bytes)?;
+            // SAFETY: Caller retains every rank's prepared resources until ModelRuntime::close
+            // confirms all rank streams have drained; this rank thread exclusively owns `executor`.
+            let mut exec = unsafe { GraphExecutor::new_unstarted(manifest) }?;
+            if let Some(plan) = host_plan.as_ref() {
+                let enabled = exec.enable_host_snapshot_overflow(plan)?;
+                debug_assert_eq!(enabled, exec.host_snapshot_overflow_info().is_some());
+            }
+            let _ = host_plan_slot.set(host_plan);
+            Ok(exec)
+        },
         |executor| {
-            let (scheduler, dual_catalog_state) =
-                configure_dual_rank_scheduler(config, executor.manifest(), policy)?;
-            let inputs = crate::model::Inputs::new(config, executor.manifest())?;
+            let overflow_info = executor.host_snapshot_overflow_info();
+            let effective_config = rank_config_slot.get_or_init(|| {
+                if let Some((usable_kv_pages, actual_host_rows, _)) = overflow_info {
+                    let mut cfg = config.clone();
+                    cfg.limits.pages = usable_kv_pages;
+                    cfg.limits.snapshots = actual_host_rows;
+                    if let Some(device_pages) = cfg.device_pages.as_mut() {
+                        *device_pages = (*device_pages).min(usable_kv_pages);
+                    }
+                    cfg
+                } else {
+                    config.clone()
+                }
+            });
+            let (scheduler, dual_catalog_state) = configure_dual_rank_scheduler_with_overflow(
+                effective_config,
+                executor.manifest(),
+                policy,
+                overflow_info.map(|(_, _, max_batch)| max_batch),
+                overflow_info.is_some(),
+            )?;
+            if let (Some(Some(plan)), Some(_)) = (host_plan_slot.get(), overflow_info)
+                && scheduler.snapshot_slot(SnapshotId(0)).0 != plan.execution_rows
+            {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "host snapshot overflow execution row offset differs from scheduler",
+                ));
+            }
+            let inputs = crate::model::Inputs::new(effective_config, executor.manifest())?;
             let mut worker = new_dp_ep_worker(
-                config,
+                effective_config,
                 frontend,
                 stop,
                 metrics,
@@ -2538,7 +2629,19 @@ fn execute_active_single_phase_inner<B: RankBackend>(
     }
     let completion = poll_until_fence(backend, fence, coordinator, worker.metrics)?;
     let kind = backend.manifest().graphs[completion.graph_index].kind;
-    worker.complete_with_metrics(kind, completion, record_step_metrics)
+    let host_restore_lanes = if record_step_metrics
+        && kind == GraphKind::Restore
+        && backend.host_snapshot_overflow_active()
+    {
+        plan.lanes.len() as u64
+    } else {
+        0
+    };
+    worker.complete_with_metrics(kind, completion, record_step_metrics)?;
+    if host_restore_lanes != 0 {
+        worker.metrics.record_host_dram_restores(host_restore_lanes);
+    }
+    Ok(())
 }
 
 fn execute_zero_live<B: RankBackend>(
