@@ -28,12 +28,74 @@ pub(crate) const PENDING_MAX: usize = 64;
 /// Puts started at once.
 pub(crate) const MOVES_MAX: usize = 4;
 
+/// Precomputed chain-relative page span for one record in a pinned host chain.
+#[derive(Clone, Copy)]
+struct PinRecordSpan {
+    base: u64,
+    end: u64,
+    first_page: u32,
+    pages: u32,
+}
+
 /// Supplies a put's bytes from a pinned host chain.
 struct PinBytes {
     pin: Box<dyn HostPin>,
+    spans: Vec<PinRecordSpan>,
     page_bytes: usize,
     row_bytes: usize,
     packed: bool,
+}
+
+impl PinBytes {
+    fn new(pin: Box<dyn HostPin>, page_bytes: usize, row_bytes: usize, packed: bool) -> Self {
+        let records = &pin.chain().records;
+        let mut spans = Vec::with_capacity(records.len());
+        let mut base = 0u64;
+        for record in records {
+            let end = base + u64::from(record.pages);
+            spans.push(PinRecordSpan {
+                base,
+                end,
+                first_page: record.first_page,
+                pages: record.pages,
+            });
+            base = end;
+        }
+        Self {
+            pin,
+            spans,
+            page_bytes,
+            row_bytes,
+            packed,
+        }
+    }
+
+    #[inline]
+    fn read_window(
+        &mut self,
+        window: &HostWindow,
+        dst: &mut [u8],
+        offset: &mut usize,
+        sums: &mut Checksums,
+    ) -> Result<()> {
+        if self.packed {
+            let n = self.pin.read_packed(window, &mut dst[*offset..])?;
+            *offset += n;
+        } else {
+            let len = window.page_count as usize * self.page_bytes
+                + if window.row { self.row_bytes } else { 0 };
+            let chunk = dst
+                .get_mut(*offset..*offset + len)
+                .ok_or_else(|| Error::new("the window is smaller than its records"))?;
+            let read = self.pin.read(window, chunk)?;
+            sums.pages.extend(read.pages);
+            if window.row {
+                sums.row = read.row;
+            }
+            *offset += len;
+        }
+        Ok(())
+    }
 }
 
 impl PutBytes for PinBytes {
@@ -48,8 +110,8 @@ impl PutBytes for PinBytes {
         row: bool,
         dst: &mut [u8],
     ) -> Result<Checksums> {
-        let records = self.pin.chain().records.clone();
-        let last = records
+        let last = self
+            .spans
             .len()
             .checked_sub(1)
             .ok_or_else(|| Error::new("the chain to write is empty"))?;
@@ -58,42 +120,47 @@ impl PutBytes for PinBytes {
             pages: Vec::with_capacity(if self.packed { 0 } else { page_count as usize }),
             row: None,
         };
-        let (mut base, mut offset) = (0u64, 0usize);
-        for (index, record) in records.iter().enumerate() {
-            let from = first_page.max(base);
-            let to = end.min(base + u64::from(record.pages));
-            let count = to.saturating_sub(from) as u32;
-            let with_row = row && index == last;
-            if count > 0 || with_row {
-                let first = if count > 0 {
-                    record.first_page + (from - base) as u32
-                } else {
-                    record.first_page + record.pages
-                };
-                let window = HostWindow {
-                    record: index as u32,
-                    first_page: first,
-                    page_count: count,
-                    row: with_row,
-                };
-                if self.packed {
-                    let n = self.pin.read_packed(&window, &mut dst[offset..])?;
-                    offset += n;
-                } else {
-                    let len = count as usize * self.page_bytes
-                        + if with_row { self.row_bytes } else { 0 };
-                    let chunk = dst
-                        .get_mut(offset..offset + len)
-                        .ok_or_else(|| Error::new("the window is smaller than its records"))?;
-                    let read = self.pin.read(&window, chunk)?;
-                    sums.pages.extend(read.pages);
+        let mut offset = 0usize;
+        let mut row_done = false;
+        if page_count > 0 {
+            let start_idx = self.spans.partition_point(|span| span.end <= first_page);
+            for index in start_idx..self.spans.len() {
+                let span = self.spans[index];
+                if span.base >= end {
+                    break;
+                }
+                let from = first_page.max(span.base);
+                let to = end.min(span.end);
+                let count = to.saturating_sub(from) as u32;
+                let with_row = row && index == last;
+                if count > 0 || with_row {
+                    let first = if count > 0 {
+                        span.first_page + (from - span.base) as u32
+                    } else {
+                        span.first_page + span.pages
+                    };
+                    let window = HostWindow {
+                        record: index as u32,
+                        first_page: first,
+                        page_count: count,
+                        row: with_row,
+                    };
+                    self.read_window(&window, dst, &mut offset, &mut sums)?;
                     if with_row {
-                        sums.row = read.row;
+                        row_done = true;
                     }
-                    offset += len;
                 }
             }
-            base += u64::from(record.pages);
+        }
+        if row && !row_done {
+            let span = self.spans[last];
+            let window = HostWindow {
+                record: last as u32,
+                first_page: span.first_page + span.pages,
+                page_count: 0,
+                row: true,
+            };
+            self.read_window(&window, dst, &mut offset, &mut sums)?;
         }
         if offset != dst.len() {
             return Err(Error::new("the window is larger than its records"));
@@ -139,6 +206,15 @@ fn ancestor_path<S: crate::store::TierStore>(
     })
 }
 
+#[derive(Clone, Copy)]
+struct AncestorNode {
+    key: crate::PrefixKey,
+    has_parent: bool,
+    row: bool,
+    packed: bool,
+    profitable: bool,
+}
+
 fn ancestor_path_with_repr<S: crate::store::TierStore>(
     inner: &S,
     leaf: crate::PrefixKey,
@@ -149,59 +225,121 @@ fn ancestor_path_with_repr<S: crate::store::TierStore>(
     let mut nodes = Vec::new();
     while let Some(local) = parent.and_then(|key| inner.retirement_predecessor(key, false)) {
         parent = local.parent;
-        nodes.push(local);
+        nodes.push(AncestorNode {
+            key: local.key,
+            has_parent: local.parent.is_some(),
+            row: local.row,
+            packed: false,
+            profitable: false,
+        });
     }
-    nodes.reverse();
     if nodes.is_empty() {
         return VecDeque::new();
     }
+    nodes.reverse();
+
     let mut persisted_above = false;
-    let can_start: Vec<bool> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, node)| {
-            let ok = (i == 0 && node.parent.is_some()) || node.row || persisted_above;
-            if inner.persisted_in_pool(node.key) {
-                persisted_above = true;
-            }
-            ok
-        })
-        .collect();
-    let first_boundary = (0..nodes.len()).find(|&i| {
-        let next = nodes.get(i + 1).map(|r| r.key).unwrap_or(leaf);
-        is_packed(nodes[i].key) != is_packed(next)
-    });
-    let boundary_start = first_boundary.and_then(|b| (0..=b).rev().find(|&i| can_start[i]));
-    let profitable_start = (0..nodes.len())
-        .filter(|&i| {
-            inner.spill_eligible_pool(nodes[i].key) && !inner.persisted_in_pool(nodes[i].key)
-        })
-        .find_map(|p| (0..=p).rev().find(|&i| can_start[i]));
-    let root_start = (!leaf_row)
-        .then(|| (0..nodes.len()).rev().find(|&i| can_start[i]))
-        .flatten();
+    let mut last_can_start: Option<usize> = None;
+    let mut prev_last_can_start: Option<usize> = None;
+    let mut prev_packed = false;
+    let mut seen_boundary = false;
+    let mut boundary_start: Option<usize> = None;
+    let mut profitable_start: Option<usize> = None;
+
+    for (i, node) in nodes.iter_mut().enumerate() {
+        let can_start = (i == 0 && node.has_parent) || node.row || persisted_above;
+        if can_start {
+            last_can_start = Some(i);
+        }
+        let persisted = inner.persisted_in_pool(node.key);
+        if persisted {
+            persisted_above = true;
+        }
+        let profitable = !persisted && inner.spill_eligible_pool(node.key);
+        node.profitable = profitable;
+        if profitable_start.is_none() && profitable {
+            profitable_start = last_can_start;
+        }
+        let packed = is_packed(node.key);
+        node.packed = packed;
+        if i > 0 && !seen_boundary && prev_packed != packed {
+            seen_boundary = true;
+            boundary_start = prev_last_can_start;
+        }
+        prev_packed = packed;
+        prev_last_can_start = last_can_start;
+    }
+
+    let leaf_packed = is_packed(leaf);
+    if !seen_boundary && prev_packed != leaf_packed {
+        boundary_start = last_can_start;
+    }
+    let root_start = if leaf_row { None } else { last_can_start };
     let start = [boundary_start, profitable_start, root_start]
         .into_iter()
         .flatten()
         .min();
-    match start {
-        Some(start) => (start..nodes.len())
-            .filter(|&i| {
-                let next = nodes.get(i + 1).map(|r| r.key).unwrap_or(leaf);
-                i == start
-                    || is_packed(nodes[i].key) != is_packed(next)
-                    || (inner.spill_eligible_pool(nodes[i].key)
-                        && !inner.persisted_in_pool(nodes[i].key))
-            })
-            .map(|i| nodes[i].key)
-            .collect(),
-        None => VecDeque::new(),
+    let Some(start) = start else {
+        return VecDeque::new();
+    };
+    let len = nodes.len();
+    let mut out = VecDeque::with_capacity(len - start);
+    for i in start..len {
+        let next_packed = if i + 1 < len {
+            nodes[i + 1].packed
+        } else {
+            leaf_packed
+        };
+        if i == start || nodes[i].packed != next_packed || nodes[i].profitable {
+            out.push_back(nodes[i].key);
+        }
     }
+    out
 }
 
 impl Move {
     fn candidates(&self) -> &[crate::PrefixKey] {
-        self.predecessor_candidates.as_deref().unwrap_or(&self.record.ancestor_keys)
+        self.predecessor_candidates
+            .as_deref()
+            .unwrap_or(&self.record.ancestor_keys)
+    }
+}
+
+/// Flat `Vec`-backed table for the bounded set of active pool puts (`<= MOVES_MAX = 4`).
+struct ActiveMoves {
+    entries: Vec<(u64, Move)>,
+}
+
+impl ActiveMoves {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(MOVES_MAX),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u64, entry: Move) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == id) {
+            *existing = entry;
+        } else {
+            self.entries.push((id, entry));
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: u64) -> Option<Move> {
+        let pos = self.entries.iter().position(|(k, _)| *k == id)?;
+        Some(self.entries.swap_remove(pos).1)
     }
 }
 
@@ -209,7 +347,7 @@ pub(crate) struct Cascade {
     /// Records chosen by the local tier, coldest first.
     pending: VecDeque<Move>,
     /// Records whose put is running, by put id.
-    moving: HashMap<u64, Move>,
+    moving: ActiveMoves,
     retry_after: Instant,
     refused_until: Instant,
     #[cfg(test)]
@@ -245,7 +383,7 @@ impl Cascade {
             deeper_link_records: 0,
             deeper_link_pages: 0,
             pending: VecDeque::new(),
-            moving: HashMap::new(),
+            moving: ActiveMoves::new(),
             retry_after: now,
             refused_until: now,
             #[cfg(test)]
@@ -286,7 +424,8 @@ impl Cascade {
         pool: &mut P,
     ) {
         let up = pool.ready();
-        let ready = up && self.now() >= self.retry_after;
+        let now = self.now();
+        let ready = up && now >= self.retry_after;
         inner.set_spill(ready);
         for record in inner.take_retiring() {
             // A failed put's backoff holds the queue; it does not fail what waits in it.
@@ -299,7 +438,7 @@ impl Cascade {
                 };
                 self.pending.push_back(Move {
                     depth: 1 + path.len() as u64,
-                    started: self.now(),
+                    started: now,
                     offered: Vec::new(),
                     in_flight: None,
                     path,
@@ -314,7 +453,13 @@ impl Cascade {
                 inner.retired(record.key, record.tier, Retirement::Failed, &[]);
             }
         }
-        while ready && self.moving.len() < MOVES_MAX && self.now() >= self.retry_after {
+        // Reuse the hoisted `now` when backoff has already expired; if `begin` triggers
+        // `back_off()` inside the loop and pushes `retry_after` ahead of `now`, fall back
+        // to `self.now()` so monotonic clock semantics match re-reading `self.now()`.
+        while ready
+            && self.moving.len() < MOVES_MAX
+            && (self.retry_after <= now || self.now() >= self.retry_after)
+        {
             let Some(entry) = self.pending.pop_front() else {
                 break;
             };
@@ -351,41 +496,75 @@ impl Cascade {
         // root put against a cold manager. Establish row-bearing predecessors first so the
         // manager holds the prefix before accepting this record's homogeneous suffix.
         if pin.has_mixed_representations() && !entry.leaf_only && !entry.mixed_prefix_queued {
+            const SMALL_CHAIN: usize = 16;
             entry.mixed_prefix_queued = true;
-            let packed_by_key: HashMap<_, _> = pin
-                .chain()
-                .records
-                .iter()
-                .enumerate()
-                .map(|(span, rec)| (rec.key, pin.is_packed(span)))
-                .collect();
-            let offered: HashSet<_> = entry.offered.iter().map(|o| o.key).collect();
-            let queued: HashSet<_> = entry.path.iter().copied().collect();
-            let prefix: Vec<_> = ancestor_path_with_repr(
-                inner,
-                record.key,
-                record.parent,
-                record.row,
-                |k| {
+            let chain_records = &pin.chain().records;
+            let prefix = if chain_records.len() <= SMALL_CHAIN {
+                let mut packed_small = [(crate::PrefixKey::default(), false); SMALL_CHAIN];
+                let packed_len = chain_records.len();
+                for (span, rec) in chain_records.iter().enumerate() {
+                    packed_small[span] = (rec.key, pin.is_packed(span));
+                }
+                let slice = &packed_small[..packed_len];
+                ancestor_path_with_repr(inner, record.key, record.parent, record.row, |k| {
+                    slice
+                        .iter()
+                        .rev()
+                        .find(|&&(key, _)| key == k)
+                        .map_or_else(|| inner.record_is_packed(k), |&(_, packed)| packed)
+                })
+            } else {
+                let mut packed_by_key = HashMap::with_capacity(chain_records.len());
+                for (span, rec) in chain_records.iter().enumerate() {
+                    packed_by_key.insert(rec.key, pin.is_packed(span));
+                }
+                ancestor_path_with_repr(inner, record.key, record.parent, record.row, |k| {
                     packed_by_key
                         .get(&k)
                         .copied()
                         .unwrap_or_else(|| inner.record_is_packed(k))
-                },
-            )
-            .into_iter()
-            .filter(|k| !offered.contains(k) && !queued.contains(k))
-            .collect();
-            if !prefix.is_empty() {
-                drop(pin);
-                for key in prefix.into_iter().rev() {
-                    entry.path.push_front(key);
+                })
+            };
+            let offered_set = (entry.offered.len() > SMALL_CHAIN).then(|| {
+                let mut set = HashSet::with_capacity(entry.offered.len());
+                for o in &entry.offered {
+                    set.insert(o.key);
                 }
+                set
+            });
+            let queued_set = (entry.path.len() > SMALL_CHAIN).then(|| {
+                let mut set = HashSet::with_capacity(entry.path.len());
+                for &q in &entry.path {
+                    set.insert(q);
+                }
+                set
+            });
+            let mut added = 0usize;
+            for key in prefix.into_iter().rev() {
+                let in_offered = match &offered_set {
+                    Some(set) => set.contains(&key),
+                    None => entry.offered.iter().any(|o| o.key == key),
+                };
+                if in_offered {
+                    continue;
+                }
+                let in_queued = match &queued_set {
+                    Some(set) => set.contains(&key),
+                    None => entry.path.range(added..).any(|&q| q == key),
+                };
+                if in_queued {
+                    continue;
+                }
+                entry.path.push_front(key);
+                added += 1;
+            }
+            if added > 0 {
+                drop(pin);
                 return self.begin(inner, pool, entry);
             }
         }
-        entry.predecessor_candidates = is_predecessor
-            .then(|| std::mem::take(&mut record.ancestor_keys));
+        entry.predecessor_candidates =
+            is_predecessor.then(|| std::mem::take(&mut record.ancestor_keys));
         entry.in_flight_parent = record.parent;
         let packed_offer = pin.packed_offer();
         let is_packed = packed_offer.is_some();
@@ -406,12 +585,12 @@ impl Cascade {
                 .or_else(|| entry.path.front().map(|_| entry.record.key)),
             row: record.row,
             packed: packed_offer,
-            source: PutSource::Host(Box::new(PinBytes {
+            source: PutSource::Host(Box::new(PinBytes::new(
                 pin,
-                page_bytes: self.page_bytes,
-                row_bytes: self.row_bytes,
-                packed: is_packed,
-            })),
+                self.page_bytes,
+                self.row_bytes,
+                is_packed,
+            ))),
         };
         entry.in_flight = (record.tier == Tier::Dram).then_some(record);
         match pool.put(request) {
@@ -442,7 +621,7 @@ impl Cascade {
         id: u64,
         outcome: &PutOutcome,
     ) -> bool {
-        let Some(mut entry) = self.moving.remove(&id) else {
+        let Some(mut entry) = self.moving.remove(id) else {
             return false;
         };
         let completed = entry.in_flight.take();
@@ -630,12 +809,7 @@ mod tests {
             keys: vec![key(48, 1), key(80, 2)],
             releases: releases.clone(),
         };
-        let mut bytes = PinBytes {
-            pin: Box::new(pin),
-            page_bytes: PAGE,
-            row_bytes: ROW,
-            packed: false,
-        };
+        let mut bytes = PinBytes::new(Box::new(pin), PAGE, ROW, false);
 
         // A window across the boundary between the records.
         let mut dst = vec![0u8; 3 * PAGE];
@@ -755,12 +929,7 @@ mod tests {
             .expect("raw parent + packed child must offer packed suffix");
         assert_eq!(offer.first_page, 3);
         assert_eq!(offer.units.len(), 3);
-        let mut bytes = PinBytes {
-            pin: Box::new(pin),
-            page_bytes: PAGE,
-            row_bytes: ROW,
-            packed: true,
-        };
+        let mut bytes = PinBytes::new(Box::new(pin), PAGE, ROW, true);
         let mut dst = vec![0u8; 20 + 24 + 16];
         bytes.fill(3, 2, true, &mut dst).unwrap();
         assert_eq!(&dst[..20], packed_p3.as_slice());
@@ -797,12 +966,7 @@ mod tests {
             releases: Releases::default(),
         };
         assert!(rev_pin.packed_offer().is_none());
-        let mut rev_bytes = PinBytes {
-            pin: Box::new(rev_pin),
-            page_bytes: PAGE,
-            row_bytes: ROW,
-            packed: false,
-        };
+        let mut rev_bytes = PinBytes::new(Box::new(rev_pin), PAGE, ROW, false);
         let mut raw_dst = vec![0u8; 2 * PAGE + ROW];
         let sums = rev_bytes.fill(3, 2, true, &mut raw_dst).unwrap();
         assert_eq!(raw_dst, raw_child);
@@ -3790,5 +3954,991 @@ mod tests {
             assert_eq!(memory.stats().spill_skipped_unprofitable_bytes, [0, 0]);
             memory.close().unwrap();
         }
+    }
+
+    #[test]
+    fn cascade_pin_bytes_ancestor_path_and_active_moves_match_reference_oracles() {
+        use crate::pool::exporter::{HostChain, HostRecord};
+        use crate::store::TierStore;
+        use std::cell::Cell;
+
+        struct SynthPin {
+            chain: HostChain,
+            page_bytes: usize,
+            row_bytes: usize,
+            packed_sizes: Vec<(Vec<usize>, usize)>,
+            log: Vec<HostWindow>,
+        }
+
+        impl HostPin for SynthPin {
+            fn chain(&self) -> &HostChain {
+                &self.chain
+            }
+            fn read(&mut self, window: &HostWindow, dst: &mut [u8]) -> Result<Checksums> {
+                self.log.push(*window);
+                let mut sums = Checksums {
+                    pages: Vec::with_capacity(window.page_count as usize),
+                    row: None,
+                };
+                let mut off = 0usize;
+                for p in 0..window.page_count {
+                    let tag = ((window.record.wrapping_mul(31))
+                        ^ (window.first_page + p).wrapping_mul(17))
+                        as u8;
+                    dst[off..off + self.page_bytes].fill(tag);
+                    sums.pages
+                        .push((u64::from(window.record) << 32) | u64::from(window.first_page + p));
+                    off += self.page_bytes;
+                }
+                if window.row {
+                    let tag = (window.record.wrapping_mul(53) ^ 0xA5) as u8;
+                    dst[off..off + self.row_bytes].fill(tag);
+                    sums.row = Some((u64::from(window.record) << 32) | 0xFFFF_FFFF);
+                }
+                Ok(sums)
+            }
+            fn read_packed(&mut self, window: &HostWindow, dst: &mut [u8]) -> Result<usize> {
+                self.log.push(*window);
+                let rec = &self.chain.records[window.record as usize];
+                let (ref page_lens, row_len) = self.packed_sizes[window.record as usize];
+                let rel_start = (window.first_page - rec.first_page) as usize;
+                let mut total = 0usize;
+                for p in 0..window.page_count as usize {
+                    let len = page_lens[rel_start + p];
+                    let chunk = dst
+                        .get_mut(total..total + len)
+                        .ok_or_else(|| Error::new("packed dst too small"))?;
+                    chunk.fill(((window.record as usize * 13 + rel_start + p) & 0xff) as u8);
+                    total += len;
+                }
+                if window.row {
+                    let chunk = dst
+                        .get_mut(total..total + row_len)
+                        .ok_or_else(|| Error::new("packed dst too small"))?;
+                    chunk.fill(0xCC);
+                    total += row_len;
+                }
+                Ok(total)
+            }
+        }
+
+        // Verbatim pre-change `PinBytes::fill` reference implementation.
+        fn reference_fill(
+            pin: &mut dyn HostPin,
+            page_bytes: usize,
+            row_bytes: usize,
+            packed: bool,
+            first_page: u64,
+            page_count: u32,
+            row: bool,
+            dst: &mut [u8],
+        ) -> Result<Checksums> {
+            let records = pin.chain().records.clone();
+            let last = records
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| Error::new("the chain to write is empty"))?;
+            let end = first_page + u64::from(page_count);
+            let mut sums = Checksums {
+                pages: Vec::with_capacity(if packed { 0 } else { page_count as usize }),
+                row: None,
+            };
+            let (mut base, mut offset) = (0u64, 0usize);
+            for (index, record) in records.iter().enumerate() {
+                let from = first_page.max(base);
+                let to = end.min(base + u64::from(record.pages));
+                let count = to.saturating_sub(from) as u32;
+                let with_row = row && index == last;
+                if count > 0 || with_row {
+                    let first = if count > 0 {
+                        record.first_page + (from - base) as u32
+                    } else {
+                        record.first_page + record.pages
+                    };
+                    let window = HostWindow {
+                        record: index as u32,
+                        first_page: first,
+                        page_count: count,
+                        row: with_row,
+                    };
+                    if packed {
+                        let n = pin.read_packed(&window, &mut dst[offset..])?;
+                        offset += n;
+                    } else {
+                        let len =
+                            count as usize * page_bytes + if with_row { row_bytes } else { 0 };
+                        let chunk = dst
+                            .get_mut(offset..offset + len)
+                            .ok_or_else(|| Error::new("the window is smaller than its records"))?;
+                        let read = pin.read(&window, chunk)?;
+                        sums.pages.extend(read.pages);
+                        if with_row {
+                            sums.row = read.row;
+                        }
+                        offset += len;
+                    }
+                }
+                base += u64::from(record.pages);
+            }
+            if offset != dst.len() {
+                return Err(Error::new("the window is larger than its records"));
+            }
+            Ok(sums)
+        }
+
+        // 1. Randomized differential parity for `PinBytes::fill` (raw + packed, 0..=32 records,
+        //    including zero-page records, empty chains, out-of-range starts, and error paths).
+        //    Use SplitMix64 so low-bit `%` draws are uniform and uncorrelated across iterations.
+        let mut seed = 0xC0DE_CAFE_1234_5678u64;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        for round in 0..400usize {
+            let num_recs = if round == 0 {
+                0
+            } else if round <= 6 {
+                round
+            } else {
+                (next_u64() as usize % 32) + 1
+            };
+            let packed = (round & 1) == 1;
+            let page_bytes = 16usize;
+            let row_bytes = 8usize;
+            let mut records = Vec::with_capacity(num_recs);
+            let mut packed_sizes = Vec::with_capacity(num_recs);
+            let mut total_pages = 0u64;
+            for r in 0..num_recs {
+                // Force frequent 0-page records (start, middle, end) as well as multi-page spans.
+                let pages = if (next_u64() % 4) == 0 {
+                    0u32
+                } else {
+                    (next_u64() as u32 % 7) + 1
+                };
+                let first_page = (next_u64() as u32) % 5;
+                records.push(HostRecord {
+                    key: key((r as u64 + 1) * 16, r as u8),
+                    first_page,
+                    pages,
+                    row: r + 1 == num_recs,
+                });
+                let p_lens: Vec<usize> = (0..pages)
+                    .map(|_| ((next_u64() as usize) % 9) + 4)
+                    .collect();
+                let r_len = ((next_u64() as usize) % 7) + 3;
+                packed_sizes.push((p_lens, r_len));
+                total_pages += u64::from(pages);
+            }
+            let chain = HostChain {
+                records,
+                total_pages,
+                row: true,
+            };
+            let mut ref_pin = SynthPin {
+                chain: chain.clone(),
+                page_bytes,
+                row_bytes,
+                packed_sizes: packed_sizes.clone(),
+                log: Vec::new(),
+            };
+            let opt_pin = SynthPin {
+                chain: chain.clone(),
+                page_bytes,
+                row_bytes,
+                packed_sizes: packed_sizes.clone(),
+                log: Vec::new(),
+            };
+            let mut opt_bytes = PinBytes::new(Box::new(opt_pin), page_bytes, row_bytes, packed);
+
+            for _ in 0..8 {
+                let first = if total_pages == 0 {
+                    next_u64() % 3
+                } else {
+                    next_u64() % (total_pages + 3)
+                };
+                let count = (next_u64() as u32) % 9;
+                let row = (next_u64() & 1) != 0;
+                // Compute exact expected length for valid calls, occasionally perturb +/- 1 for errors.
+                let mut exact_len = 0usize;
+                if num_recs > 0 {
+                    let mut base = 0u64;
+                    let end = first + u64::from(count);
+                    for (idx, rec) in chain.records.iter().enumerate() {
+                        let from = first.max(base);
+                        let to = end.min(base + u64::from(rec.pages));
+                        let c = to.saturating_sub(from) as u32;
+                        let wr = row && idx + 1 == num_recs;
+                        if packed {
+                            let rel = (from.saturating_sub(base)) as usize;
+                            for p in 0..c as usize {
+                                exact_len += packed_sizes[idx].0[rel + p];
+                            }
+                            if wr {
+                                exact_len += packed_sizes[idx].1;
+                            }
+                        } else {
+                            exact_len += c as usize * page_bytes + if wr { row_bytes } else { 0 };
+                        }
+                        base += u64::from(rec.pages);
+                    }
+                }
+                let dst_len = match next_u64() % 6 {
+                    0 => exact_len.saturating_sub(1),
+                    1 => exact_len + 1,
+                    _ => exact_len,
+                };
+                let mut ref_dst = vec![0xEEu8; dst_len];
+                let mut opt_dst = vec![0xEEu8; dst_len];
+                ref_pin.log.clear();
+                let r_res = reference_fill(
+                    &mut ref_pin,
+                    page_bytes,
+                    row_bytes,
+                    packed,
+                    first,
+                    count,
+                    row,
+                    &mut ref_dst,
+                );
+                let o_res = opt_bytes.fill(first, count, row, &mut opt_dst);
+                match (r_res, o_res) {
+                    (Ok(rs), Ok(os)) => {
+                        assert_eq!(os.pages, rs.pages, "round={round} packed={packed}");
+                        assert_eq!(os.row, rs.row, "round={round} packed={packed}");
+                        assert_eq!(opt_dst, ref_dst, "round={round} packed={packed}");
+                    }
+                    (Err(re), Err(oe)) => {
+                        assert_eq!(
+                            oe.to_string(),
+                            re.to_string(),
+                            "error mismatch round={round} packed={packed}"
+                        );
+                    }
+                    (r, o) => panic!(
+                        "verdict mismatch round={round} packed={packed} first={first} count={count} row={row}: ref={r:?} opt={o:?}"
+                    ),
+                }
+            }
+        }
+
+        // 2. Verbatim pre-change `ancestor_path_with_repr` reference oracle + trait-call bound check.
+        fn reference_ancestor_path_with_repr<S: TierStore>(
+            inner: &S,
+            leaf: PrefixKey,
+            mut parent: Option<PrefixKey>,
+            leaf_row: bool,
+            is_packed: impl Fn(PrefixKey) -> bool,
+        ) -> VecDeque<PrefixKey> {
+            let mut nodes = Vec::new();
+            while let Some(local) = parent.and_then(|key| inner.retirement_predecessor(key, false))
+            {
+                parent = local.parent;
+                nodes.push(local);
+            }
+            nodes.reverse();
+            if nodes.is_empty() {
+                return VecDeque::new();
+            }
+            let mut persisted_above = false;
+            let can_start: Vec<bool> = nodes
+                .iter()
+                .enumerate()
+                .map(|(i, node)| {
+                    let ok = (i == 0 && node.parent.is_some()) || node.row || persisted_above;
+                    if inner.persisted_in_pool(node.key) {
+                        persisted_above = true;
+                    }
+                    ok
+                })
+                .collect();
+            let first_boundary = (0..nodes.len()).find(|&i| {
+                let next = nodes.get(i + 1).map(|r| r.key).unwrap_or(leaf);
+                is_packed(nodes[i].key) != is_packed(next)
+            });
+            let boundary_start = first_boundary.and_then(|b| (0..=b).rev().find(|&i| can_start[i]));
+            let profitable_start = (0..nodes.len())
+                .filter(|&i| {
+                    inner.spill_eligible_pool(nodes[i].key)
+                        && !inner.persisted_in_pool(nodes[i].key)
+                })
+                .find_map(|p| (0..=p).rev().find(|&i| can_start[i]));
+            let root_start = (!leaf_row)
+                .then(|| (0..nodes.len()).rev().find(|&i| can_start[i]))
+                .flatten();
+            let start = [boundary_start, profitable_start, root_start]
+                .into_iter()
+                .flatten()
+                .min();
+            match start {
+                Some(start) => (start..nodes.len())
+                    .filter(|&i| {
+                        let next = nodes.get(i + 1).map(|r| r.key).unwrap_or(leaf);
+                        i == start
+                            || is_packed(nodes[i].key) != is_packed(next)
+                            || (inner.spill_eligible_pool(nodes[i].key)
+                                && !inner.persisted_in_pool(nodes[i].key))
+                    })
+                    .map(|i| nodes[i].key)
+                    .collect(),
+                None => VecDeque::new(),
+            }
+        }
+
+        struct OracleStore {
+            records: HashMap<PrefixKey, Retiring>,
+            persisted: HashSet<PrefixKey>,
+            eligible: HashSet<PrefixKey>,
+            packed: HashSet<PrefixKey>,
+            persisted_calls: Cell<usize>,
+            eligible_calls: Cell<usize>,
+            packed_calls: Cell<usize>,
+        }
+        impl crate::HostStore for OracleStore {
+            fn lookup(&mut self, _: &dyn crate::History, _: u64, _: u64) -> Option<crate::HostHit> {
+                None
+            }
+            fn store(&mut self, _: &crate::PublishedCheckpoint) -> Result<crate::StoreOutcome> {
+                unreachable!()
+            }
+            fn fetch(&mut self, _: crate::HostHit, _: crate::InboundTicket) -> Result<()> {
+                unreachable!()
+            }
+            fn poll(&mut self, _: &mut Vec<crate::StoreEvent>) -> Result<()> {
+                Ok(())
+            }
+            fn stats(&self) -> crate::StoreStats {
+                crate::StoreStats::default()
+            }
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl TierStore for OracleStore {
+            fn retirement_predecessor(&self, k: PrefixKey, _: bool) -> Option<Retiring> {
+                self.records.get(&k).cloned()
+            }
+            fn persisted_in_pool(&self, k: PrefixKey) -> bool {
+                self.persisted_calls.set(self.persisted_calls.get() + 1);
+                self.persisted.contains(&k)
+            }
+            fn spill_eligible_pool(&self, k: PrefixKey) -> bool {
+                self.eligible_calls.set(self.eligible_calls.get() + 1);
+                self.eligible.contains(&k)
+            }
+            fn record_is_packed(&self, k: PrefixKey) -> bool {
+                self.packed_calls.set(self.packed_calls.get() + 1);
+                self.packed.contains(&k)
+            }
+        }
+
+        let mut persisted_nodes = 0usize;
+        let mut eligible_nodes = 0usize;
+        let mut both_persisted_and_eligible = 0usize;
+        let mut leaf_edge_mixed_rounds = 0usize;
+        let mut any_mixed_repr_rounds = 0usize;
+        for round in 0..2_000usize {
+            let depth = if round == 0 {
+                0
+            } else if round <= 6 {
+                round
+            } else {
+                (next_u64() as usize % 64) + 1
+            };
+            let mut records = HashMap::with_capacity(depth);
+            let mut persisted = HashSet::new();
+            let mut eligible = HashSet::new();
+            let mut packed = HashSet::new();
+            let external_root = (next_u64() & 3) == 0;
+            let mut prev = external_root.then(|| key(16, 0xFF));
+            let mut saw_raw = false;
+            let mut saw_packed = false;
+            for i in 0..depth {
+                let k = key(((i + 2) as u64) * 16, (i & 0xff) as u8);
+                let has_row = (next_u64() % 5) == 0;
+                records.insert(
+                    k,
+                    Retiring {
+                        tier: Tier::Dram,
+                        key: k,
+                        parent: prev,
+                        ancestor_keys: Vec::new(),
+                        bucket: [0; 16],
+                        tail_pages: 1,
+                        row: has_row,
+                        capture_role: crate::CaptureRole::Endpoint,
+                        child_paths: 1,
+                        descendant_row: true,
+                    },
+                );
+                let is_persisted = (next_u64() % 6) == 0;
+                let is_eligible = (next_u64() % 4) == 0;
+                if is_persisted {
+                    persisted.insert(k);
+                    persisted_nodes += 1;
+                }
+                if is_eligible {
+                    eligible.insert(k);
+                    eligible_nodes += 1;
+                }
+                if is_persisted && is_eligible {
+                    both_persisted_and_eligible += 1;
+                }
+                if (next_u64() % 5) == 0 {
+                    packed.insert(k);
+                    saw_packed = true;
+                } else {
+                    saw_raw = true;
+                }
+                prev = Some(k);
+            }
+            let leaf = key(((depth + 2) as u64) * 16, 0xEE);
+            let leaf_packed = (next_u64() & 1) != 0;
+            if leaf_packed {
+                packed.insert(leaf);
+                saw_packed = true;
+            } else {
+                saw_raw = true;
+            }
+            if depth > 0 && saw_raw && saw_packed {
+                any_mixed_repr_rounds += 1;
+            }
+            if depth > 0 && prev.is_some_and(|p| packed.contains(&p) != leaf_packed) {
+                leaf_edge_mixed_rounds += 1;
+            }
+            let leaf_row = (next_u64() & 1) != 0;
+            let store = OracleStore {
+                records,
+                persisted,
+                eligible,
+                packed,
+                persisted_calls: Cell::new(0),
+                eligible_calls: Cell::new(0),
+                packed_calls: Cell::new(0),
+            };
+            let expected = reference_ancestor_path_with_repr(&store, leaf, prev, leaf_row, |k| {
+                store.record_is_packed(k)
+            });
+            store.persisted_calls.set(0);
+            store.eligible_calls.set(0);
+            store.packed_calls.set(0);
+            let actual = ancestor_path(&store, leaf, prev, leaf_row);
+            assert_eq!(actual, expected, "ancestor_path mismatch at round={round}");
+            assert!(store.persisted_calls.get() <= depth);
+            assert!(store.eligible_calls.get() <= depth);
+            if depth == 0 {
+                assert_eq!(store.packed_calls.get(), 0);
+            } else {
+                assert_eq!(store.packed_calls.get(), depth + 1);
+            }
+        }
+        assert!(
+            persisted_nodes > 5_000
+                && eligible_nodes > 5_000
+                && both_persisted_and_eligible > 1_000
+                && any_mixed_repr_rounds > 1_000
+                && leaf_edge_mixed_rounds > 200,
+            "differential generator must densely cover persisted/eligible/mixed-chain/leaf-edge cases: \
+             persisted={persisted_nodes}, eligible={eligible_nodes}, \
+             both={both_persisted_and_eligible}, any_mixed={any_mixed_repr_rounds}, \
+             leaf_edge_mixed={leaf_edge_mixed_rounds}"
+        );
+
+        // 3. `ActiveMoves` semantics: insert, duplicate-key overwrite, out-of-order remove, missing remove.
+        let mk_move = |tag: u8| Move {
+            record: Retiring {
+                tier: Tier::Dram,
+                key: key(32, tag),
+                parent: None,
+                ancestor_keys: Vec::new(),
+                bucket: [0; 16],
+                tail_pages: 1,
+                row: true,
+                capture_role: crate::CaptureRole::Endpoint,
+                child_paths: 1,
+                descendant_row: true,
+            },
+            failures: tag,
+            leaf_only: false,
+            mixed_prefix_queued: false,
+            path: VecDeque::new(),
+            depth: 1,
+            offered: Vec::new(),
+            in_flight: None,
+            started: Instant::now(),
+            predecessor_candidates: None,
+            in_flight_parent: None,
+        };
+        let mut active = ActiveMoves::new();
+        assert!(active.is_empty());
+        active.insert(10, mk_move(1));
+        active.insert(20, mk_move(2));
+        active.insert(30, mk_move(3));
+        active.insert(20, mk_move(22)); // overwrite existing id
+        assert_eq!(active.len(), 3);
+        assert!(active.remove(99).is_none());
+        assert_eq!(active.remove(20).unwrap().failures, 22);
+        assert_eq!(active.remove(10).unwrap().failures, 1);
+        assert_eq!(active.remove(30).unwrap().failures, 3);
+        assert!(active.is_empty());
+    }
+
+    #[test]
+    fn begin_large_mixed_chain_pins_over_small_chain_dedupe_behavior() {
+        use crate::pool::exporter::{HostChain, HostRecord};
+        use crate::pool::{PoolFetch, PoolPort, PutRequest};
+        use crate::store::{Retiring, TierStore};
+        use crate::{ExportChain, ExportId, ExportRefusal};
+
+        // 20-record mixed chain (> SMALL_CHAIN = 16): records 0..10 raw, 10..20 packed.
+        // Pre-populate `entry.offered` (> 16 entries, overlapping some predecessors) and
+        // `entry.path` (> 16 entries, overlapping other predecessors) so `Cascade::begin`
+        // enters the `> SMALL_CHAIN` size regime and pins exact dedupe behavior
+        // (prepending only unoffered, unqueued predecessors in order).
+        const CHAIN_LEN: usize = 20;
+        let keys: Vec<PrefixKey> = (0..CHAIN_LEN)
+            .map(|i| key(((i + 1) as u64) * 16, (i as u8) + 1))
+            .collect();
+
+        struct LargeMixedPin {
+            chain: HostChain,
+            packed_from: usize,
+        }
+        impl HostPin for LargeMixedPin {
+            fn chain(&self) -> &HostChain {
+                &self.chain
+            }
+            fn read(&mut self, _: &HostWindow, _: &mut [u8]) -> Result<Checksums> {
+                Ok(Checksums {
+                    pages: Vec::new(),
+                    row: None,
+                })
+            }
+            fn is_packed(&self, span: usize) -> bool {
+                span >= self.packed_from
+            }
+        }
+
+        struct LargeMixedStore {
+            keys: Vec<PrefixKey>,
+            packed_from: usize,
+        }
+        impl crate::HostStore for LargeMixedStore {
+            fn lookup(&mut self, _: &dyn crate::History, _: u64, _: u64) -> Option<crate::HostHit> {
+                None
+            }
+            fn store(&mut self, _: &crate::PublishedCheckpoint) -> Result<crate::StoreOutcome> {
+                unreachable!()
+            }
+            fn fetch(&mut self, _: crate::HostHit, _: crate::InboundTicket) -> Result<()> {
+                unreachable!()
+            }
+            fn poll(&mut self, _: &mut Vec<crate::StoreEvent>) -> Result<()> {
+                Ok(())
+            }
+            fn stats(&self) -> crate::StoreStats {
+                crate::StoreStats::default()
+            }
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl TierStore for LargeMixedStore {
+            fn spill_eligible_pool(&self, k: PrefixKey) -> bool {
+                k == self.keys[5]
+            }
+            fn record_is_packed(&self, k: PrefixKey) -> bool {
+                self.keys
+                    .iter()
+                    .position(|&x| x == k)
+                    .is_some_and(|idx| idx >= self.packed_from)
+            }
+            fn retirement_predecessor(&self, k: PrefixKey, _: bool) -> Option<Retiring> {
+                let idx = self.keys.iter().position(|&x| x == k)?;
+                Some(Retiring {
+                    tier: Tier::Dram,
+                    key: k,
+                    parent: idx.checked_sub(1).map(|p| self.keys[p]),
+                    ancestor_keys: Vec::new(),
+                    bucket: [0; 16],
+                    tail_pages: 1,
+                    row: true,
+                    capture_role: crate::CaptureRole::Endpoint,
+                    child_paths: 1,
+                    descendant_row: true,
+                })
+            }
+            fn pin_export(
+                &mut self,
+                _: Tier,
+                k: PrefixKey,
+                _: u64,
+                _: bool,
+            ) -> std::result::Result<Box<dyn HostPin>, ExportRefusal> {
+                let idx = self
+                    .keys
+                    .iter()
+                    .position(|&x| x == k)
+                    .expect("missing key");
+                let records: Vec<HostRecord> = (0..=idx)
+                    .map(|i| HostRecord {
+                        key: self.keys[i],
+                        first_page: 0,
+                        pages: 1,
+                        row: i == idx,
+                    })
+                    .collect();
+                Ok(Box::new(LargeMixedPin {
+                    chain: HostChain {
+                        total_pages: records.len() as u64,
+                        records,
+                        row: true,
+                    },
+                    packed_from: self.packed_from,
+                }))
+            }
+            fn retired(&mut self, _: PrefixKey, _: Tier, _: Retirement, _: &[Retiring]) {}
+        }
+
+        struct RecordingPool {
+            next_id: u64,
+            puts: Vec<PrefixKey>,
+        }
+        impl PoolPort for RecordingPool {
+            fn begin_lookup(&self, _: &dyn crate::History, _: u64) -> crate::pool::LookupTicket {
+                unreachable!()
+            }
+            fn fetch(&mut self, _: PoolFetch) -> Result<u64> {
+                unreachable!()
+            }
+            fn poll(&mut self, _: &mut Vec<crate::pool::PoolEvent>) -> Result<()> {
+                Ok(())
+            }
+            fn saved(&self, _: crate::pool::IndexEntry) {}
+            fn evicted(&self, _: PrefixKey, _: Tier, _: Option<crate::pool::IndexEntry>) {}
+            fn evictions_lost(&self) {}
+            fn cancel_put(&mut self, _: u64) {}
+            fn announcer(&self) -> crate::pool::Announcer {
+                unreachable!()
+            }
+            fn host_pinned(&mut self, _: ExportId, _: Box<dyn HostPin>) {}
+            fn export_pinned(&mut self, _: ExportId, _: ExportChain) {}
+            fn export_refused(&mut self, _: ExportId, _: ExportRefusal) {}
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn ready(&self) -> bool {
+                true
+            }
+            fn put(&mut self, req: PutRequest) -> Result<u64> {
+                self.next_id += 1;
+                self.puts.push(req.key);
+                Ok(self.next_id)
+            }
+        }
+
+        let mut store = LargeMixedStore {
+            keys: keys.clone(),
+            packed_from: 10,
+        };
+        let mut pool = RecordingPool {
+            next_id: 0,
+            puts: Vec::new(),
+        };
+        let layout = Layout {
+            page_tokens: 16,
+            page_record_bytes: 16,
+            row_record_bytes: 8,
+            ranks: Vec::new(),
+        };
+        let mut cascade = Cascade::new(&layout);
+
+        let dummy_retiring = |k: PrefixKey| Retiring {
+            tier: Tier::Dram,
+            key: k,
+            parent: None,
+            ancestor_keys: Vec::new(),
+            bucket: [0; 16],
+            tail_pages: 1,
+            row: true,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 1,
+            descendant_row: true,
+        };
+
+        // Pre-populate > 16 offered entries including `keys[5]` (the eligible interior
+        // predecessor) and 17 dummy keys, and > 16 queued path entries starting with `keys[19]`.
+        let mut offered: Vec<Retiring> = (0..17u8)
+            .map(|i| dummy_retiring(key(10_000 + u64::from(i) * 16, 0xA0 + i)))
+            .collect();
+        offered.push(dummy_retiring(keys[5]));
+        assert!(offered.len() > 16);
+
+        // For `keys[19]` with raw `0..10`, packed `10..20`, and only `keys[5]` spill-eligible,
+        // `ancestor_path_with_repr` yields `[keys[5], keys[9]]` (eligible interior + raw->packed
+        // boundary predecessor). Verify all three `> SMALL_CHAIN` branches (`packed_by_key`,
+        // `offered_set`, `queued_set`):
+        // Case A: `keys[5]` is skipped by `offered_set`; missing `keys[9]` is prepended and put.
+        let mut path_a: VecDeque<PrefixKey> = VecDeque::new();
+        path_a.push_back(keys[CHAIN_LEN - 1]);
+        for i in 0..17u8 {
+            path_a.push_back(key(20_000 + u64::from(i) * 16, 0xB0 + i));
+        }
+        assert!(path_a.len() > 16);
+        let leaf_record = store
+            .retirement_predecessor(keys[CHAIN_LEN - 1], false)
+            .unwrap();
+        let entry_a = Move {
+            record: leaf_record.clone(),
+            failures: 0,
+            leaf_only: false,
+            mixed_prefix_queued: false,
+            path: path_a,
+            depth: CHAIN_LEN as u64,
+            offered: offered.clone(),
+            in_flight: None,
+            started: Instant::now(),
+            predecessor_candidates: None,
+            in_flight_parent: None,
+        };
+        cascade.begin(&mut store, &mut pool, entry_a);
+        assert_eq!(
+            pool.puts,
+            vec![keys[9]],
+            "large mixed chain must prepend missing boundary predecessor keys[9] before leaf"
+        );
+        let active_a = cascade.moving.remove(1).expect("put id 1 in flight");
+        assert!(active_a.mixed_prefix_queued);
+        assert_eq!(active_a.path.front().copied(), Some(keys[9]));
+        assert_eq!(active_a.path.get(1).copied(), Some(keys[CHAIN_LEN - 1]));
+
+        // Case B: `keys[9]` IS already present in `path` (> 16 entries) -> `queued_set`
+        // deduplicates it and `begin` proceeds directly to putting `path.front()` (`keys[19]`).
+        pool.puts.clear();
+        let mut path_b: VecDeque<PrefixKey> = VecDeque::new();
+        path_b.push_back(keys[CHAIN_LEN - 1]);
+        for i in 0..16u8 {
+            path_b.push_back(key(30_000 + u64::from(i) * 16, 0xC0 + i));
+        }
+        path_b.push_back(keys[9]);
+        assert!(path_b.len() > 16);
+        let entry_b = Move {
+            record: leaf_record.clone(),
+            failures: 0,
+            leaf_only: false,
+            mixed_prefix_queued: false,
+            path: path_b,
+            depth: CHAIN_LEN as u64,
+            offered: offered.clone(),
+            in_flight: None,
+            started: Instant::now(),
+            predecessor_candidates: None,
+            in_flight_parent: None,
+        };
+        cascade.begin(&mut store, &mut pool, entry_b);
+        assert_eq!(
+            pool.puts,
+            vec![keys[CHAIN_LEN - 1]],
+            "queued_set must suppress duplicate prepend when keys[9] is already in path"
+        );
+        let _ = cascade.moving.remove(2).expect("put id 2 in flight");
+
+        // Case C: `keys[9]` IS already in `offered` (> 16 entries) -> `offered_set`
+        // suppresses duplicate prepend and `begin` puts `keys[19]` directly.
+        pool.puts.clear();
+        offered.push(dummy_retiring(keys[9]));
+        let mut path_c: VecDeque<PrefixKey> = VecDeque::new();
+        path_c.push_back(keys[CHAIN_LEN - 1]);
+        for i in 0..17u8 {
+            path_c.push_back(key(40_000 + u64::from(i) * 16, 0xD0 + i));
+        }
+        let entry_c = Move {
+            record: leaf_record,
+            failures: 0,
+            leaf_only: false,
+            mixed_prefix_queued: false,
+            path: path_c,
+            depth: CHAIN_LEN as u64,
+            offered,
+            in_flight: None,
+            started: Instant::now(),
+            predecessor_candidates: None,
+            in_flight_parent: None,
+        };
+        cascade.begin(&mut store, &mut pool, entry_c);
+        assert_eq!(
+            pool.puts,
+            vec![keys[CHAIN_LEN - 1]],
+            "offered_set must suppress duplicate prepend when keys[9] is already offered"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_selene_pool_cascade_ab() {
+        use crate::pool::exporter::{HostChain, HostRecord};
+        use crate::store::TierStore;
+        use std::hint::black_box;
+
+        // 1. `PinBytes::fill` across a 128-record chain streamed in 64 sequential windows x 1,500 passes.
+        const PAGE: usize = 64;
+        const ROW: usize = 32;
+        struct BenchPin {
+            chain: HostChain,
+        }
+        impl HostPin for BenchPin {
+            fn chain(&self) -> &HostChain {
+                &self.chain
+            }
+            fn read(&mut self, window: &HostWindow, dst: &mut [u8]) -> Result<Checksums> {
+                let mut sums = Checksums {
+                    pages: Vec::with_capacity(window.page_count as usize),
+                    row: None,
+                };
+                if !dst.is_empty() {
+                    dst[0] = window.record as u8;
+                    *dst.last_mut().unwrap() = window.first_page as u8;
+                }
+                for p in 0..window.page_count {
+                    sums.pages.push(u64::from(window.record) + u64::from(p));
+                }
+                if window.row {
+                    sums.row = Some(0xABCD);
+                }
+                Ok(sums)
+            }
+        }
+        let num_recs = 128usize;
+        let records: Vec<HostRecord> = (0..num_recs)
+            .map(|i| HostRecord {
+                key: key((i as u64 + 1) * 16, (i & 0xff) as u8),
+                first_page: 0,
+                pages: 4,
+                row: i + 1 == num_recs,
+            })
+            .collect();
+        let chain = HostChain {
+            records,
+            total_pages: (num_recs * 4) as u64,
+            row: true,
+        };
+        let mut pin_bytes = PinBytes::new(Box::new(BenchPin { chain }), PAGE, ROW, false);
+        let mut win_buf = vec![0u8; 8 * PAGE];
+        let mut last_buf = vec![0u8; 8 * PAGE + ROW];
+        let mut chk_fill = 0u64;
+        let t0 = Instant::now();
+        for _ in 0..1_500 {
+            for w in 0..63u64 {
+                let s = pin_bytes
+                    .fill(black_box(w * 8), 8, false, &mut win_buf)
+                    .unwrap();
+                chk_fill = chk_fill.wrapping_add(s.pages[0] + u64::from(win_buf[0]));
+            }
+            let s = pin_bytes
+                .fill(black_box(63 * 8), 8, true, &mut last_buf)
+                .unwrap();
+            chk_fill = chk_fill.wrapping_add(s.pages[0] + s.row.unwrap_or(0));
+        }
+        let pin_fill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. `ancestor_path_with_repr` over a 64-node mixed-profitability chain x 10,000 calls.
+        struct BenchStore {
+            records: HashMap<PrefixKey, Retiring>,
+            persisted: HashSet<PrefixKey>,
+            eligible: HashSet<PrefixKey>,
+            packed: HashSet<PrefixKey>,
+        }
+        impl crate::HostStore for BenchStore {
+            fn lookup(&mut self, _: &dyn crate::History, _: u64, _: u64) -> Option<crate::HostHit> {
+                None
+            }
+            fn store(&mut self, _: &crate::PublishedCheckpoint) -> Result<crate::StoreOutcome> {
+                unreachable!()
+            }
+            fn fetch(&mut self, _: crate::HostHit, _: crate::InboundTicket) -> Result<()> {
+                unreachable!()
+            }
+            fn poll(&mut self, _: &mut Vec<crate::StoreEvent>) -> Result<()> {
+                Ok(())
+            }
+            fn stats(&self) -> crate::StoreStats {
+                crate::StoreStats::default()
+            }
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl TierStore for BenchStore {
+            fn retirement_predecessor(&self, k: PrefixKey, _: bool) -> Option<Retiring> {
+                self.records.get(&k).cloned()
+            }
+            fn persisted_in_pool(&self, k: PrefixKey) -> bool {
+                self.persisted.contains(&k)
+            }
+            fn spill_eligible_pool(&self, k: PrefixKey) -> bool {
+                self.eligible.contains(&k)
+            }
+            fn record_is_packed(&self, k: PrefixKey) -> bool {
+                self.packed.contains(&k)
+            }
+        }
+        let depth = 64usize;
+        let mut rec_map = HashMap::with_capacity(depth);
+        let mut persisted = HashSet::new();
+        let mut eligible = HashSet::new();
+        let mut packed = HashSet::new();
+        let mut prev = None;
+        for i in 0..depth {
+            let k = key(((i + 1) as u64) * 16, (i & 0xff) as u8);
+            rec_map.insert(
+                k,
+                Retiring {
+                    tier: Tier::Dram,
+                    key: k,
+                    parent: prev,
+                    ancestor_keys: Vec::new(),
+                    bucket: [0; 16],
+                    tail_pages: 4,
+                    // Leave early nodes rowless so the old `profitable_start` O(N^2) reverse scan
+                    // traverses long unstartable prefixes before hitting the first startable node.
+                    row: i == 40 || i == 56,
+                    capture_role: crate::CaptureRole::Endpoint,
+                    child_paths: 1,
+                    descendant_row: true,
+                },
+            );
+            if i < 40 || (i % 3 == 0) {
+                eligible.insert(k);
+            }
+            if i == 52 {
+                persisted.insert(k);
+            }
+            if i >= 48 {
+                packed.insert(k);
+            }
+            prev = Some(k);
+        }
+        let leaf = key(((depth + 1) as u64) * 16, 0xEE);
+        packed.insert(leaf);
+        let bstore = BenchStore {
+            records: rec_map,
+            persisted,
+            eligible,
+            packed,
+        };
+        let mut chk_anc = 0usize;
+        let t1 = Instant::now();
+        for _ in 0..10_000 {
+            let path = ancestor_path(black_box(&bstore), leaf, prev, true);
+            chk_anc = chk_anc.wrapping_add(path.len() * 17 + usize::from(path[0].digest[0]));
+        }
+        let ancestor_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "CASCADE_BENCH pin_fill_ms={pin_fill_ms:.3} ancestor_ms={ancestor_ms:.3} chk=({chk_fill},{chk_anc})"
+        );
     }
 }
