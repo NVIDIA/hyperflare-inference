@@ -327,6 +327,16 @@ pub struct CacheStats {
 /// A Created result transfers logical ownership of the proposal's private pages
 /// and snapshot to this cache. Existing or error retains them with the caller;
 /// pending writes to unused duplicate resources still require caller retirement.
+/// Lookup-only bucket indexes omitted on lightweight eviction-simulation clones
+/// (`clone_for_eviction_simulation`) that never call `lookup`.
+#[derive(Clone, Default)]
+struct LookupIndex {
+    /// Ready checkpoints indexed by aligned 64-token bucket boundary -> intra-block offset bitmask.
+    ready_by_bucket: HashMap<PrefixKey, BucketPresence>,
+    /// Number of occupied ready buckets at each aligned token offset (`0, 64, 128, ...`).
+    ready_blocks: BTreeMap<u64, usize>,
+}
+
 /// Snapshot IDs cover the recipe's complete continuation state and saved hidden
 /// vector. Page IDs cover every layer's corresponding immutable cache storage.
 #[derive(Clone)]
@@ -337,13 +347,8 @@ pub struct PrefixCheckpointCache {
     snapshot_capacity: u32,
     nodes: BTreeMap<CheckpointId, Checkpoint>,
     prefixes: HashMap<PrefixKey, CheckpointId>,
-    /// Ready checkpoints indexed by aligned 64-token bucket boundary -> intra-block offset bitmask.
-    ready_by_bucket: HashMap<PrefixKey, BucketPresence>,
-    /// Number of occupied ready buckets at each aligned token offset (`0, 64, 128, ...`).
-    ready_blocks: BTreeMap<u64, usize>,
-    /// False on lightweight eviction-simulation clones that never call `lookup`, skipping
-    /// lookup-bucket cloning and maintenance.
-    lookup_indexed: bool,
+    /// Lookup-only ready-checkpoint bucket index (`None` on eviction-simulation clones).
+    lookup_index: Option<LookupIndex>,
     /// Unready checkpoints grouped by their completion fence so `advance_completed` skips ready nodes.
     pending_ready: BTreeMap<Fence, Vec<CheckpointId>>,
     /// Protected (`reused == true`) checkpoints ordered by `(reused_at_evicted_nodes, id)`.
@@ -385,9 +390,7 @@ impl PrefixCheckpointCache {
             snapshot_capacity,
             nodes: BTreeMap::new(),
             prefixes: HashMap::new(),
-            ready_by_bucket: HashMap::new(),
-            ready_blocks: BTreeMap::new(),
-            lookup_indexed: true,
+            lookup_index: Some(LookupIndex::default()),
             pending_ready: BTreeMap::new(),
             reused_by_node_epoch: BTreeSet::new(),
             owned_pages: HashSet::new(),
@@ -440,9 +443,7 @@ impl PrefixCheckpointCache {
             snapshot_capacity: self.snapshot_capacity,
             nodes: self.nodes.clone(),
             prefixes: self.prefixes.clone(),
-            ready_by_bucket: HashMap::new(),
-            ready_blocks: BTreeMap::new(),
-            lookup_indexed: false,
+            lookup_index: None,
             pending_ready: self.pending_ready.clone(),
             reused_by_node_epoch: self.reused_by_node_epoch.clone(),
             owned_pages: self.owned_pages.clone(),
@@ -462,16 +463,16 @@ impl PrefixCheckpointCache {
     }
 
     fn index_ready_bucket(&mut self, bucket_key: PrefixKey, offset: u8) {
-        if !self.lookup_indexed {
+        let Some(index) = self.lookup_index.as_mut() else {
             return;
-        }
-        match self.ready_by_bucket.entry(bucket_key) {
+        };
+        match index.ready_by_bucket.entry(bucket_key) {
             std::collections::hash_map::Entry::Occupied(mut occupied) => {
                 occupied.get_mut().insert(offset);
             }
             std::collections::hash_map::Entry::Vacant(vacant) => {
                 vacant.insert(BucketPresence::new(offset));
-                *self
+                *index
                     .ready_blocks
                     .entry(bucket_key.consumed_tokens)
                     .or_default() += 1;
@@ -480,24 +481,24 @@ impl PrefixCheckpointCache {
     }
 
     fn unindex_ready_bucket(&mut self, bucket_key: PrefixKey, offset: u8) {
-        if !self.lookup_indexed {
+        let Some(index) = self.lookup_index.as_mut() else {
             return;
-        }
-        let emptied = self
+        };
+        let emptied = index
             .ready_by_bucket
             .get_mut(&bucket_key)
             .expect("ready checkpoint missing from bucket index")
             .remove(offset);
         if emptied {
-            self.ready_by_bucket.remove(&bucket_key);
+            index.ready_by_bucket.remove(&bucket_key);
             let aligned = bucket_key.consumed_tokens;
-            let count = self
+            let count = index
                 .ready_blocks
                 .get_mut(&aligned)
                 .expect("ready bucket missing from block occupancy map");
             *count -= 1;
             if *count == 0 {
-                self.ready_blocks.remove(&aligned);
+                index.ready_blocks.remove(&aligned);
             }
         }
     }
@@ -828,21 +829,20 @@ impl PrefixCheckpointCache {
     }
 
     pub fn lookup(&self, history: &PrefixHistory) -> Result<Lookup> {
-        debug_assert!(
-            self.lookup_indexed,
-            "lookup requires a lookup-indexed PrefixCheckpointCache"
-        );
+        let Some(index) = self.lookup_index.as_ref() else {
+            return Err("lookup requires a lookup-indexed PrefixCheckpointCache".into());
+        };
         self.history_matches(history)?;
         let max_tokens = history.token_count();
-        if max_tokens == 0 || self.ready_by_bucket.is_empty() {
+        if max_tokens == 0 || index.ready_by_bucket.is_empty() {
             return Ok(Lookup::default());
         }
         let max_aligned = max_tokens - max_tokens % HASH_BLOCK_TOKENS as u64;
         let boundaries = history.bucket_boundaries();
-        for (&aligned, _) in self.ready_blocks.range(..=max_aligned).rev() {
+        for (&aligned, _) in index.ready_blocks.range(..=max_aligned).rev() {
             let block_index = (aligned / HASH_BLOCK_TOKENS as u64) as usize;
             let boundary = boundaries[block_index];
-            let Some(bucket) = self.ready_by_bucket.get(&boundary) else {
+            let Some(bucket) = index.ready_by_bucket.get(&boundary) else {
                 continue;
             };
             let max_offset = (max_tokens - aligned).min((HASH_BLOCK_TOKENS - 1) as u64) as u32;
@@ -1659,8 +1659,8 @@ impl PrefixCheckpointCache {
                 self.prefixes, expected_prefixes,
                 "prefixes map drifted from live checkpoints"
             );
-            if self.lookup_indexed {
-                let actual_buckets: HashMap<PrefixKey, (u64, BTreeMap<u8, u32>)> = self
+            if let Some(index) = self.lookup_index.as_ref() {
+                let actual_buckets: HashMap<PrefixKey, (u64, BTreeMap<u8, u32>)> = index
                     .ready_by_bucket
                     .iter()
                     .map(|(&key, presence)| (key, (presence.mask, presence.offset_counts())))
@@ -1674,12 +1674,9 @@ impl PrefixCheckpointCache {
                     *expected_blocks.entry(key.consumed_tokens).or_default() += 1;
                 }
                 assert_eq!(
-                    self.ready_blocks, expected_blocks,
+                    index.ready_blocks, expected_blocks,
                     "ready_blocks drifted from ready_by_bucket"
                 );
-            } else {
-                assert!(self.ready_by_bucket.is_empty());
-                assert!(self.ready_blocks.is_empty());
             }
             let actual_pending: BTreeMap<Fence, BTreeSet<CheckpointId>> = self
                 .pending_ready

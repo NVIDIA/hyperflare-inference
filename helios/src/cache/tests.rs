@@ -1931,8 +1931,9 @@ fn indexed_lookup_and_matching_lengths_match_linear_scan_across_lifecycle() {
         assert_all_match(&cache, &probes);
     }
     assert_eq!(cache.stats().published_checkpoints, 0);
-    assert!(cache.ready_by_bucket.is_empty());
-    assert!(cache.ready_blocks.is_empty());
+    let idx = cache.lookup_index.as_ref().unwrap();
+    assert!(idx.ready_by_bucket.is_empty());
+    assert!(idx.ready_blocks.is_empty());
     assert!(cache.pending_ready.is_empty());
     assert!(cache.reused_by_node_epoch.is_empty());
 }
@@ -2060,8 +2061,9 @@ fn indexed_evict_all_unpinned_matches_linear_scan_with_pins_branches_and_unready
     assert_eq!(report3.snapshots_scheduled, 1);
     let _ = cache.advance_completed(Fence(5)).unwrap();
     assert_eq!(cache.stats().published_checkpoints, 0);
-    assert!(cache.ready_by_bucket.is_empty());
-    assert!(cache.ready_blocks.is_empty());
+    let idx = cache.lookup_index.as_ref().unwrap();
+    assert!(idx.ready_by_bucket.is_empty());
+    assert!(idx.ready_blocks.is_empty());
     assert!(cache.pending_ready.is_empty());
     assert_all_match(&cache, &probes);
 }
@@ -2069,19 +2071,27 @@ fn indexed_evict_all_unpinned_matches_linear_scan_with_pins_branches_and_unready
 #[test]
 fn eviction_simulation_clone_omits_lookup_indexes_with_identical_eviction() {
     let mut cache = PrefixCheckpointCache::new([7; 32], 128, 32, 64).unwrap();
+    let mut sample_history = PrefixHistory::new([7; 32]);
     for i in 0..8u32 {
         let mut h = PrefixHistory::new([7; 32]);
         let tokens: Vec<u32> = (0..64).map(|t| 1000 + i * 100 + t).collect();
         h.append(&tokens, &[]).unwrap();
+        if i == 0 {
+            sample_history = h.clone();
+        }
         let _ = created(&mut cache, &h, &proposal(None, 64, &[i], i, 0));
     }
-    assert!(!cache.ready_by_bucket.is_empty());
-    assert!(!cache.ready_blocks.is_empty());
+    let idx = cache.lookup_index.as_ref().unwrap();
+    assert!(!idx.ready_by_bucket.is_empty());
+    assert!(!idx.ready_blocks.is_empty());
 
     let mut full = cache.clone();
     let mut sim = cache.clone_for_eviction_simulation();
-    assert!(sim.ready_by_bucket.is_empty());
-    assert!(sim.ready_blocks.is_empty());
+    assert!(sim.lookup_index.is_none());
+    assert!(
+        sim.lookup(&sample_history).is_err(),
+        "lookup on an eviction-simulation clone must fail closed in debug and release builds"
+    );
 
     while let Some(v_full) = full.eviction_candidate(None, true) {
         let v_sim = sim.eviction_candidate(None, true);
@@ -2097,4 +2107,89 @@ fn eviction_simulation_clone_omits_lookup_indexes_with_identical_eviction() {
         assert_eq!(sim.stats(), full.stats());
     }
     assert_eq!(sim.eviction_candidate(None, true), None);
+}
+
+#[test]
+#[ignore = "CPU release microbenchmark; run with --release -- --ignored --nocapture --test-threads=1"]
+fn bench_indexed_prefix_lookup_vs_linear_ab() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    for &(num_checkpoints, iters) in &[(256u32, 10_000usize), (2048, 2_000), (8192, 500)] {
+        let mut cache =
+            PrefixCheckpointCache::new([9; 32], num_checkpoints * 4, num_checkpoints + 16, 64)
+                .unwrap();
+        let mut hit_histories = Vec::with_capacity(64);
+        let mut miss_histories = Vec::with_capacity(64);
+        for i in 0..num_checkpoints {
+            let mut h = PrefixHistory::new([9; 32]);
+            let len = 64 + ((i % 4) * 64) as usize;
+            let tokens: Vec<u32> = (0..len)
+                .map(|t| (i + 1).wrapping_mul(131_071).wrapping_add(t as u32))
+                .collect();
+            h.append(&tokens, &[]).unwrap();
+            let pages: Vec<u32> = (0..(len / 64) as u32).map(|p| i * 4 + p).collect();
+            let _ = created(&mut cache, &h, &proposal(None, len as u64, &pages, i, 0));
+            if i < 64 {
+                hit_histories.push(h);
+            }
+        }
+        for i in 0..64u32 {
+            let mut h = PrefixHistory::new([9; 32]);
+            let tokens: Vec<u32> = (0..256u32)
+                .map(|t| 0x8000_0000u32.wrapping_add(i * 1024 + t))
+                .collect();
+            h.append(&tokens, &[]).unwrap();
+            miss_histories.push(h);
+        }
+        let mut linear_ms = [0.0f64; 3];
+        let mut indexed_ms = [0.0f64; 3];
+        let mut chk_idx = 0u64;
+        for run in 0..3 {
+            let t0 = Instant::now();
+            let mut chk_lin = 0u64;
+            for k in 0..iters {
+                let h = if k & 1 == 0 {
+                    &hit_histories[k & 63]
+                } else {
+                    &miss_histories[k & 63]
+                };
+                let res = linear_lookup(black_box(&cache), black_box(h)).unwrap();
+                chk_lin = chk_lin.wrapping_add(res.consumed_tokens ^ res.checkpoint.map_or(0, |id| id.value()));
+            }
+            linear_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+
+            let t1 = Instant::now();
+            let mut ci = 0u64;
+            for k in 0..iters {
+                let h = if k & 1 == 0 {
+                    &hit_histories[k & 63]
+                } else {
+                    &miss_histories[k & 63]
+                };
+                let res = cache.lookup(black_box(h)).unwrap();
+                ci = ci.wrapping_add(res.consumed_tokens ^ res.checkpoint.map_or(0, |id| id.value()));
+            }
+            indexed_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+            chk_idx = ci;
+            assert_eq!(chk_lin, chk_idx, "indexed lookup checksum must match linear oracle");
+        }
+        linear_ms.sort_by(f64::total_cmp);
+        indexed_ms.sort_by(f64::total_cmp);
+        println!(
+            "BENCH_PREFIX_LOOKUP n={} iters={} linear_med_ms={:.2} ({:.2},{:.2},{:.2}) indexed_med_ms={:.2} ({:.2},{:.2},{:.2}) speedup={:.2}x chk={}",
+            num_checkpoints,
+            iters,
+            linear_ms[1],
+            linear_ms[0],
+            linear_ms[1],
+            linear_ms[2],
+            indexed_ms[1],
+            indexed_ms[0],
+            indexed_ms[1],
+            indexed_ms[2],
+            linear_ms[1] / indexed_ms[1],
+            chk_idx,
+        );
+    }
 }

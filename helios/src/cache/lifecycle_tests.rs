@@ -86,9 +86,7 @@ impl Fixture {
                     })
                     .collect(),
                 prefixes: cache.prefixes.clone(),
-                ready_by_bucket: cache.ready_by_bucket.clone(),
-                ready_blocks: cache.ready_blocks.clone(),
-                lookup_indexed: cache.lookup_indexed,
+                lookup_index: cache.lookup_index.clone(),
                 pending_ready: cache.pending_ready.clone(),
                 reused_by_node_epoch: cache.reused_by_node_epoch.clone(),
                 owned_pages: cache.owned_pages.clone(),
@@ -428,6 +426,8 @@ impl Fixture {
             self.cache.nodes.values().any(|node| node.direct_pins != 0),
             "has_pins drifted from direct_pins"
         );
+        // Exercise the #[cfg(test)] secondary-index and child_id_xor drift checks on every state.
+        let _ = self.cache.stats();
     }
 
     fn assert_rejections_transactional(&self) {
