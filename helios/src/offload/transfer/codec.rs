@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use super::super::OffloadPriority;
 use super::{
     gpu_codec::{GpuRankCodec, PreparedGpuDecodeBatch, PreparedGpuDecodeUnit},
     *,
 };
-use super::super::OffloadPriority;
 use crate::cuda::PinnedHost;
 use flare_selene::{
-    codec_copy::{DecodeCounters, DecodeStats, Window},
+    codec_copy::{DecodeCounters, DecodeStats, PinnedPacket, Window},
     offload::KvCompression,
     shared::{
         codec::{Checksum, Plan},
@@ -260,8 +260,9 @@ impl RankCodec {
                         // With CopyEngineGate attached, pace background D2H captures in
                         // bounded 4 MiB quanta and drop the gate lease immediately after
                         // D2H sync before CPU slab emission and literal hashing.
-                        let gated_batch_cap = batch_cap
-                            .min((copy_batch_limit(Direction::Out, true) / page_bytes.max(1)).max(1));
+                        let gated_batch_cap = batch_cap.min(
+                            (copy_batch_limit(Direction::Out, true) / page_bytes.max(1)).max(1),
+                        );
                         for chunk in job.pages.chunks(gated_batch_cap) {
                             let mut units = Vec::with_capacity(chunk.len());
                             let mut spans_per_page = Vec::with_capacity(chunk.len());
@@ -439,7 +440,8 @@ impl RankCodec {
                                 sync_on_err(stream, res).map_err(decode_error)?,
                                 start.elapsed(),
                             ))
-                        })?;
+                        },
+                    )?;
                     stats.transform_ns += elapsed.as_nanos() as u64;
                     stored += stored_len;
                     transferred += n as u64;
@@ -677,10 +679,7 @@ impl RankCodec {
                 copy_gate,
                 OffloadPriority::Urgent,
                 &self.gpu.as_ref().unwrap().codec,
-                || {
-                    PreparedGpuDecodeUnit::prepare(plan, chunks, u.stored_crc)
-                        .map_err(decode_error)
-                },
+                || PreparedGpuDecodeUnit::prepare(plan, chunks, u.stored_crc).map_err(decode_error),
                 |guard, prepared| {
                     guard
                         .stage_decode_unit(plan, prepared, chunks)
@@ -714,9 +713,7 @@ impl RankCodec {
                 &self.cpu.gpu_page
             };
             let raw = &mut self.cpu.staging.bytes_mut()[..n];
-            let pool = (route != DecodeRoute::Literal)
-                .then(cpu_pool)
-                .transpose()?;
+            let pool = (route != DecodeRoute::Literal).then(cpu_pool).transpose()?;
             let start = Instant::now();
             decode_unit_cpu(u, route, chunks, raw, cpu_plan, gpu_plan, pool)?;
             if route != DecodeRoute::Literal {
@@ -753,20 +750,22 @@ impl RankCodec {
         let mut stored = 0u64;
         let page_bytes = self.cpu.page.original_bytes();
         let cpu_batch_cap = (self.cpu.staging.bytes().len() / page_bytes.max(1)).max(1);
-        let gpu_batch_cap = if self.cpu.gpu_page.num_mats() == 0
-            && self.cpu.gpu_page.num_chunks() > 0
-        {
-            self.gpu.as_ref().map_or(1, |gpu| gpu.page_batch_cap)
-        } else {
-            1
-        };
+        let gpu_batch_cap =
+            if self.cpu.gpu_page.num_mats() == 0 && self.cpu.gpu_page.num_chunks() > 0 {
+                self.gpu.as_ref().map_or(1, |gpu| gpu.page_batch_cap)
+            } else {
+                1
+            };
 
+        let page_packet_slots =
+            index_page_packet_slots(&window.packets, first, job.pages.len(), rank, |p| &p.unit);
         let mut pages = Vec::with_capacity(job.pages.len());
         for (i, (page, _)) in job.pages.iter().enumerate() {
-            let index = first + i as u64;
             let spans = device_spans(geometry, layout, false, u64::from(page.0))?;
+            let pkt_idx =
+                page_packet_slots[i].ok_or_else(|| invalid("missing codec rank share"))?;
             let (u, representation, chunks) =
-                select_packet(window, false, index, rank, page_bytes)?;
+                validate_packet(&window.packets[pkt_idx], page_bytes)?;
             let route = self.decode_route(u, representation)?;
             pages.push((u, route, chunks, spans));
         }
@@ -877,15 +876,7 @@ impl RankCodec {
                     let (u, route, chunks, spans) = &pages[run.start];
                     stored += u.stored_length;
                     transferred += self.restore_single_unit(
-                        false,
-                        u,
-                        *route,
-                        chunks,
-                        spans,
-                        stream,
-                        event,
-                        copy_gate,
-                        stats,
+                        false, u, *route, chunks, spans, stream, event, copy_gate, stats,
                     )? as u64;
                 }
             }
@@ -898,15 +889,7 @@ impl RankCodec {
             let route = self.decode_route(u, representation)?;
             stored += u.stored_length;
             transferred += self.restore_single_unit(
-                true,
-                u,
-                route,
-                &chunks,
-                &spans,
-                stream,
-                event,
-                copy_gate,
-                stats,
+                true, u, route, &chunks, &spans, stream, event, copy_gate, stats,
             )? as u64;
         }
         stats.stored_bytes = stored;
@@ -934,18 +917,26 @@ fn partition_restore_pages_by(
     gpu_batch_cap: usize,
     cpu_batch_cap: usize,
 ) -> Vec<PageRun> {
+    if len == 0 {
+        return Vec::new();
+    }
     let gpu_cap = gpu_batch_cap.max(1);
     let cpu_cap = cpu_batch_cap.max(1);
-    let mut runs = Vec::new();
+    let mut runs = Vec::with_capacity(len.div_ceil(gpu_cap.max(cpu_cap)));
     let mut i = 0;
+    let mut cur_is_gpu: Option<bool> = None;
     while i < len {
-        let is_gpu = route_at(i) == DecodeRoute::GpuOnDevice;
+        let is_gpu = cur_is_gpu
+            .take()
+            .unwrap_or_else(|| route_at(i) == DecodeRoute::GpuOnDevice);
         let cap = if is_gpu { gpu_cap } else { cpu_cap };
-        let mut j = i;
-        while j < len
-            && (route_at(j) == DecodeRoute::GpuOnDevice) == is_gpu
-            && j - i < cap
-        {
+        let mut j = i + 1;
+        while j < len && j - i < cap {
+            let next_gpu = route_at(j) == DecodeRoute::GpuOnDevice;
+            if next_gpu != is_gpu {
+                cur_is_gpu = Some(next_gpu);
+                break;
+            }
             j += 1;
         }
         let kind = if j - i > 1 {
@@ -991,9 +982,12 @@ fn with_gpu_codec_locked<T, R>(
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Result<R> {
-    with_gpu_codec_releasing_gate(copy_gate, OffloadPriority::Background, codec, |guard, _ce| {
-        f(guard)
-    })
+    with_gpu_codec_releasing_gate(
+        copy_gate,
+        OffloadPriority::Background,
+        codec,
+        |guard, _ce| f(guard),
+    )
 }
 
 /// Runs CPU packet validation (`prepare`) outside both locks, stages into pinned host
@@ -1056,6 +1050,65 @@ fn sync_on_err<T, E>(stream: &Stream, res: std::result::Result<T, E>) -> std::re
     res
 }
 
+/// Single-pass O(packets.len() + count) page-packet lookup for one rank across
+/// logical indices `first..first + count`, preserving the exact first-match
+/// tie-breaking of `packets.iter().find(...)` for every slot.
+fn index_page_packet_slots<T>(
+    packets: &[T],
+    first: u64,
+    count: usize,
+    rank: usize,
+    unit_of: impl Fn(&T) -> &PackedUnit,
+) -> Vec<Option<usize>> {
+    let mut indexed = vec![None; count];
+    if count == 0 {
+        return indexed;
+    }
+    let kind = Kind::Page as i32;
+    let rank_u32 = rank as u32;
+    let mut filled = 0usize;
+    for (pkt_idx, item) in packets.iter().enumerate() {
+        let u = unit_of(item);
+        if u.kind != kind {
+            continue;
+        }
+        let Some(offset) = u.logical_index.checked_sub(first) else {
+            continue;
+        };
+        let Ok(slot) = usize::try_from(offset) else {
+            continue;
+        };
+        if slot >= count || indexed[slot].is_some() {
+            continue;
+        }
+        if u.stored_rank == rank_u32 || u.replicas.contains(&rank_u32) {
+            indexed[slot] = Some(pkt_idx);
+            filled += 1;
+            if filled == count {
+                break;
+            }
+        }
+    }
+    indexed
+}
+
+fn validate_packet<'a>(
+    packet: &'a PinnedPacket,
+    original_bytes: usize,
+) -> Result<(&'a PackedUnit, Representation, Vec<&'a [u8]>)> {
+    let u = &packet.unit;
+    // The pool lease holds the source through the all-rank fence.
+    let chunks = unsafe { packet.chunks() };
+    let representation = Representation::try_from(u.representation)
+        .map_err(|_| invalid("unknown codec share representation"))?;
+    if u.original_length != original_bytes as u64
+        || u.stored_length != chunks.iter().map(|c| c.len() as u64).sum::<u64>()
+    {
+        return Err(invalid("incompatible codec share"));
+    }
+    Ok((u, representation, chunks))
+}
+
 fn select_packet<'a>(
     window: &'a Window,
     row: bool,
@@ -1074,17 +1127,7 @@ fn select_packet<'a>(
                 && (u.stored_rank == rank as u32 || u.replicas.contains(&(rank as u32)))
         })
         .ok_or_else(|| invalid("missing codec rank share"))?;
-    let u = &packet.unit;
-    // The pool lease holds the source through the all-rank fence.
-    let chunks = unsafe { packet.chunks() };
-    let representation = Representation::try_from(u.representation)
-        .map_err(|_| invalid("unknown codec share representation"))?;
-    if u.original_length != original_bytes as u64
-        || u.stored_length != chunks.iter().map(|c| c.len() as u64).sum::<u64>()
-    {
-        return Err(invalid("incompatible codec share"));
-    }
-    Ok((u, representation, chunks))
+    validate_packet(packet, original_bytes)
 }
 
 fn decode_unit_cpu(
@@ -1123,12 +1166,7 @@ fn decode_unit_cpu(
 }
 
 fn reject_duplicate_pages(job: &Job) -> Result<()> {
-    if job
-        .pages
-        .iter()
-        .enumerate()
-        .any(|(i, (page, _))| job.pages[..i].iter().any(|(prior, _)| prior == page))
-    {
+    if super::first_duplicate_page_id(&job.pages).is_some() {
         return Err(invalid("codec window repeats a device page"));
     }
     Ok(())
@@ -1254,7 +1292,6 @@ fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
 #[cfg(all(test, target_os = "linux", feature = "runtime-core"))]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use crate::runtime_core::driver::Driver;
     use flare_selene::{
         PageId, StateSlotId,
@@ -1263,6 +1300,7 @@ mod tests {
         offload::KvCompression,
         shared::wire::packed_unit::Kind,
     };
+    use std::time::Duration;
 
     fn run_roundtrip_mode(
         placement: KvCompression,
@@ -1330,7 +1368,11 @@ mod tests {
 
         // Populate source pages 0..n_pages and row 1 in device-visible memory (row 0 is null).
         let src_pages: Vec<Vec<u8>> = (0..n_pages)
-            .map(|p| (0..page_bytes).map(|i| (((i + p * 17) / 7) % 13) as u8).collect())
+            .map(|p| {
+                (0..page_bytes)
+                    .map(|i| (((i + p * 17) / 7) % 13) as u8)
+                    .collect()
+            })
             .collect();
         let mut row1 = vec![0u8; row_bytes];
         for c in 0..128 {
@@ -1369,7 +1411,9 @@ mod tests {
                 id: flare_selene::JobId(1),
                 window: 0,
                 direction: Direction::Out,
-                pages: (0..n_pages as u32).map(|p| (PageId(p), p as usize)).collect(),
+                pages: (0..n_pages as u32)
+                    .map(|p| (PageId(p), p as usize))
+                    .collect(),
                 row: Some((StateSlotId(1), vec![0])),
                 replication: Default::default(),
                 codec: Some(cap_win.clone()),
@@ -1402,7 +1446,10 @@ mod tests {
             assert!(slots[p].bytes.len() < page_bytes);
         }
         assert_eq!(slots[n_pages].unit.kind, Kind::Row as i32);
-        assert_eq!(slots[n_pages].unit.representation, Representation::Packet as i32);
+        assert_eq!(
+            slots[n_pages].unit.representation,
+            Representation::Packet as i32
+        );
         assert!(slots[n_pages].bytes.len() < row_bytes);
 
         // 2. Restore packed host -> VRAM pages n_pages..2*n_pages and row 2 (Direction::In)
@@ -1442,7 +1489,10 @@ mod tests {
         res_reply.result.unwrap();
         for (p, data) in src_pages.iter().enumerate() {
             let dst_off = (n_pages + p) * page_bytes;
-            assert_eq!(&page_mem.bytes()[dst_off..dst_off + page_bytes], data.as_slice());
+            assert_eq!(
+                &page_mem.bytes()[dst_off..dst_off + page_bytes],
+                data.as_slice()
+            );
         }
         assert_eq!(&row_mem.bytes()[row_bytes * 2..row_bytes * 3], &row1);
 
@@ -1607,11 +1657,19 @@ mod tests {
             .unwrap();
         base_geo.placement = KvCompression::Gpu;
         let gpu_copiers = Copiers::new(test_cubin());
-        let mut gpu_xfer = gpu_copiers.start(&[(context, 0)], vec![base_geo], None).unwrap();
+        let mut gpu_xfer = gpu_copiers
+            .start(&[(context, 0)], vec![base_geo], None)
+            .unwrap();
 
         // Both CPU and GPU modes advertise [ZKV1, GKV1] for full bidirectional pool interop.
-        assert_eq!(cpu_xfer.codec_receive_profiles(), vec![cpu_profile, gpu_profile]);
-        assert_eq!(gpu_xfer.codec_receive_profiles(), vec![cpu_profile, gpu_profile]);
+        assert_eq!(
+            cpu_xfer.codec_receive_profiles(),
+            vec![cpu_profile, gpu_profile]
+        );
+        assert_eq!(
+            gpu_xfer.codec_receive_profiles(),
+            vec![cpu_profile, gpu_profile]
+        );
 
         let run_one = |xfer: &mut Transfers, job: Job| {
             xfer.submit(job).unwrap();
@@ -1641,7 +1699,11 @@ mod tests {
             },
         );
         let cpu_slots = cpu_cap.capture.as_ref().unwrap().take_sorted();
-        assert!(cpu_slots.iter().all(|s| s.unit.profile.as_slice() == cpu_profile.as_slice()));
+        assert!(
+            cpu_slots
+                .iter()
+                .all(|s| s.unit.profile.as_slice() == cpu_profile.as_slice())
+        );
 
         // 2. Restore CPU ZKV1 packets using GPU-mode Transfers (decodes on CPU -> VRAM)
         page_mem.bytes_mut()[page_bytes..].fill(0xaa);
@@ -1688,7 +1750,11 @@ mod tests {
             },
         );
         let gpu_slots = gpu_cap.capture.as_ref().unwrap().take_sorted();
-        assert!(gpu_slots.iter().all(|s| s.unit.profile.as_slice() == gpu_profile.as_slice()));
+        assert!(
+            gpu_slots
+                .iter()
+                .all(|s| s.unit.profile.as_slice() == gpu_profile.as_slice())
+        );
 
         // 4. CPU-mode Transfers natively restores GKV1/v2 packets on CPU with zero GPU VRAM!
         page_mem.bytes_mut()[page_bytes..].fill(0x55);
@@ -1769,8 +1835,16 @@ mod tests {
         assert_eq!(
             runs,
             vec![
-                PageRun { kind: Single, start: 0, end: 1 },
-                PageRun { kind: GpuBatch, start: 1, end: 5 },
+                PageRun {
+                    kind: Single,
+                    start: 0,
+                    end: 1
+                },
+                PageRun {
+                    kind: GpuBatch,
+                    start: 1,
+                    end: 5
+                },
             ]
         );
 
@@ -1793,11 +1867,31 @@ mod tests {
         assert_eq!(
             runs,
             vec![
-                PageRun { kind: Single, start: 0, end: 1 },
-                PageRun { kind: Single, start: 1, end: 2 },
-                PageRun { kind: GpuBatch, start: 2, end: 5 },
-                PageRun { kind: CpuBatch, start: 5, end: 7 },
-                PageRun { kind: GpuBatch, start: 7, end: 9 },
+                PageRun {
+                    kind: Single,
+                    start: 0,
+                    end: 1
+                },
+                PageRun {
+                    kind: Single,
+                    start: 1,
+                    end: 2
+                },
+                PageRun {
+                    kind: GpuBatch,
+                    start: 2,
+                    end: 5
+                },
+                PageRun {
+                    kind: CpuBatch,
+                    start: 5,
+                    end: 7
+                },
+                PageRun {
+                    kind: GpuBatch,
+                    start: 7,
+                    end: 9
+                },
             ]
         );
 
@@ -1810,18 +1904,42 @@ mod tests {
         assert_eq!(
             runs,
             vec![
-                PageRun { kind: GpuBatch, start: 0, end: 2 },
-                PageRun { kind: Single, start: 2, end: 3 },
-                PageRun { kind: CpuBatch, start: 3, end: 5 },
-                PageRun { kind: Single, start: 5, end: 6 },
+                PageRun {
+                    kind: GpuBatch,
+                    start: 0,
+                    end: 2
+                },
+                PageRun {
+                    kind: Single,
+                    start: 2,
+                    end: 3
+                },
+                PageRun {
+                    kind: CpuBatch,
+                    start: 3,
+                    end: 5
+                },
+                PageRun {
+                    kind: Single,
+                    start: 5,
+                    end: 6
+                },
             ]
         );
         let single_cap = partition_restore_pages(&[GpuOnDevice, GpuOnDevice], 1, 4);
         assert_eq!(
             single_cap,
             vec![
-                PageRun { kind: Single, start: 0, end: 1 },
-                PageRun { kind: Single, start: 1, end: 2 },
+                PageRun {
+                    kind: Single,
+                    start: 0,
+                    end: 1
+                },
+                PageRun {
+                    kind: Single,
+                    start: 1,
+                    end: 2
+                },
             ]
         );
         assert!(partition_restore_pages(&[], 4, 4).is_empty());
@@ -2018,7 +2136,8 @@ mod tests {
     }
 
     #[test]
-    fn with_gpu_codec_releasing_gate_unblocks_peer_graph_before_cpu_emission_and_yields_per_batch() {
+    fn with_gpu_codec_releasing_gate_unblocks_peer_graph_before_cpu_emission_and_yields_per_batch()
+    {
         use std::sync::{
             Barrier,
             atomic::{AtomicUsize, Ordering},
@@ -2100,5 +2219,639 @@ mod tests {
         );
         assert!(err.is_err());
         let _peer_after_err = gate.enter_peer_graph().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::*;
+    use flare_selene::{PageId, shared::wire::packed_unit::Kind};
+    use std::time::Instant;
+
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+    }
+
+    // Frozen verbatim pre-change oracles from commit 29073c14 for differential tests and A/B benches.
+    fn legacy_reject_duplicate_pages(job: &Job) -> Result<()> {
+        if job
+            .pages
+            .iter()
+            .enumerate()
+            .any(|(i, (page, _))| job.pages[..i].iter().any(|(prior, _)| prior == page))
+        {
+            return Err(invalid("codec window repeats a device page"));
+        }
+        Ok(())
+    }
+
+    fn legacy_select_page_slots(
+        units: &[PackedUnit],
+        first: u64,
+        count: usize,
+        rank: usize,
+    ) -> Vec<Option<usize>> {
+        let kind = Kind::Page as i32;
+        let rank_u32 = rank as u32;
+        (0..count)
+            .map(|i| {
+                let index = first + i as u64;
+                units.iter().position(|u| {
+                    u.kind == kind
+                        && u.logical_index == index
+                        && (u.stored_rank == rank_u32 || u.replicas.contains(&rank_u32))
+                })
+            })
+            .collect()
+    }
+
+    fn legacy_partition_restore_pages_by(
+        len: usize,
+        route_at: impl Fn(usize) -> DecodeRoute,
+        gpu_batch_cap: usize,
+        cpu_batch_cap: usize,
+    ) -> Vec<PageRun> {
+        let gpu_cap = gpu_batch_cap.max(1);
+        let cpu_cap = cpu_batch_cap.max(1);
+        let mut runs = Vec::new();
+        let mut i = 0;
+        while i < len {
+            let is_gpu = route_at(i) == DecodeRoute::GpuOnDevice;
+            let cap = if is_gpu { gpu_cap } else { cpu_cap };
+            let mut j = i;
+            while j < len && (route_at(j) == DecodeRoute::GpuOnDevice) == is_gpu && j - i < cap {
+                j += 1;
+            }
+            let kind = if j - i > 1 {
+                if is_gpu {
+                    PageRunKind::GpuBatch
+                } else {
+                    PageRunKind::CpuBatch
+                }
+            } else {
+                PageRunKind::Single
+            };
+            runs.push(PageRun {
+                kind,
+                start: i,
+                end: j,
+            });
+            i = j;
+        }
+        runs
+    }
+
+    #[test]
+    fn reject_duplicate_pages_randomized_differential_parity() {
+
+        let mk_job = |ids: &[u32]| Job {
+            id: flare_selene::JobId(1),
+            window: 0,
+            direction: Direction::In,
+            pages: ids
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (PageId(p), i))
+                .collect(),
+            row: None,
+            replication: Default::default(),
+            codec: None,
+        };
+
+        // Targeted edge cases covering every branch in `first_duplicate_page_id`:
+        // empty, singleton, strictly ascending fast path, adjacent dup, inline scan (<= 8),
+        // 256-slot stack open-addressed table (9..=128), and `HashSet` fallback (> 128, incl. 0 & u32::MAX).
+        let explicit: Vec<Vec<u32>> = vec![
+            vec![],
+            vec![7],
+            vec![1, 2, 3, 4, 5],
+            vec![1, 2, 2, 3],
+            vec![9, 4, 7, 1, 9],
+            (0..32u32).rev().collect(),
+            {
+                let mut v: Vec<u32> = (1000..1040).rev().collect();
+                v.push(1017);
+                v
+            },
+            {
+                let mut v: Vec<u32> = (0..40u32).map(|i| 500 + i * 250).collect();
+                v.reverse();
+                v
+            },
+            {
+                let mut v: Vec<u32> = (0..40u32).map(|i| 500 + i * 250).collect();
+                v.reverse();
+                v[35] = v[3];
+                v
+            },
+            {
+                let mut v: Vec<u32> = (0..32u32).map(|i| i * 10_000).collect();
+                v.push(u32::MAX);
+                v.reverse();
+                v
+            },
+            {
+                let mut v: Vec<u32> = (0..32u32).map(|i| i * 10_000).collect();
+                v.push(u32::MAX);
+                v.push(0);
+                v
+            },
+        ];
+        for ids in &explicit {
+            let job = mk_job(ids);
+            let got = reject_duplicate_pages(&job);
+            let want = legacy_reject_duplicate_pages(&job);
+            assert_eq!(got.is_ok(), want.is_ok(), "mismatch on explicit {ids:?}");
+            if let (Err(ge), Err(we)) = (got, want) {
+                assert_eq!(ge.to_string(), we.to_string());
+            }
+        }
+
+        let mut rng = SplitMix64(0xdead_beef_cafe_0001);
+        for trial in 0..1000usize {
+            let len = match trial % 5 {
+                0 => (rng.next() % 18) as usize,
+                1 => 17 + (rng.next() % 48) as usize,
+                2 => 20 + (rng.next() % 64) as usize,
+                3 => 20 + (rng.next() % 64) as usize,
+                _ => 20 + (rng.next() % 80) as usize,
+            };
+            let stride: u32 = match trial % 4 {
+                0 => 1,
+                1 => 37,
+                2 => 800,
+                _ => 50_000,
+            };
+            let mut ids = Vec::with_capacity(len);
+            let base = (rng.next() % 500) as u32;
+            for i in 0..len {
+                let raw = base.wrapping_add((i as u32).wrapping_mul(stride));
+                ids.push(raw);
+            }
+            if trial % 3 != 0 && len > 1 {
+                // Fisher-Yates shuffle to exercise non-ascending paths.
+                for i in (1..len).rev() {
+                    let j = (rng.next() as usize) % (i + 1);
+                    ids.swap(i, j);
+                }
+            }
+            if trial % 2 == 0 && len > 1 {
+                let a = (rng.next() as usize) % len;
+                let mut b = (rng.next() as usize) % len;
+                if a == b {
+                    b = (a + 1) % len;
+                }
+                ids[b] = ids[a];
+            }
+            let job = mk_job(&ids);
+            assert_eq!(
+                reject_duplicate_pages(&job).is_ok(),
+                legacy_reject_duplicate_pages(&job).is_ok(),
+                "randomized dup mismatch trial={trial}"
+            );
+        }
+    }
+
+    #[test]
+    fn index_page_packet_slots_randomized_differential_parity() {
+
+        // Edge case: count == 0 and high `first` near u64::MAX without overflow.
+        let near_max = u64::MAX - 2;
+        let edge_units = vec![
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: near_max - 1,
+                stored_rank: 0,
+                ..Default::default()
+            },
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: near_max,
+                stored_rank: 0,
+                ..Default::default()
+            },
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: near_max,
+                stored_rank: 0,
+                ..Default::default()
+            },
+            PackedUnit {
+                kind: Kind::Row as i32,
+                logical_index: near_max + 1,
+                stored_rank: 0,
+                ..Default::default()
+            },
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: near_max + 1,
+                stored_rank: 3,
+                replicas: vec![0, 2],
+                ..Default::default()
+            },
+        ];
+        assert!(index_page_packet_slots(&edge_units, near_max, 0, 0, |u| u).is_empty());
+        assert_eq!(
+            index_page_packet_slots(&edge_units, near_max, 2, 0, |u| u),
+            legacy_select_page_slots(&edge_units, near_max, 2, 0)
+        );
+        // Duplicate at logical_index=near_max must resolve to index 1 (first match), not 2.
+        assert_eq!(
+            index_page_packet_slots(&edge_units, near_max, 2, 0, |u| u),
+            vec![Some(1), Some(4)]
+        );
+
+        let mut rng = SplitMix64(0x1234_5678_9abc_def0);
+        for trial in 0..500usize {
+            let first = rng.next() % 50;
+            let count = (rng.next() % 40) as usize;
+            let n_units = (rng.next() % 120) as usize;
+            let mut units = Vec::with_capacity(n_units);
+            for _ in 0..n_units {
+                let kind = if rng.next() % 6 == 0 {
+                    Kind::Row as i32
+                } else {
+                    Kind::Page as i32
+                };
+                let logical_index = (rng.next() % 80) as u64;
+                let stored_rank = (rng.next() % 5) as u32;
+                let n_rep = (rng.next() % 3) as usize;
+                let replicas = (0..n_rep).map(|_| (rng.next() % 5) as u32).collect();
+                units.push(PackedUnit {
+                    kind,
+                    logical_index,
+                    stored_rank,
+                    replicas,
+                    ..Default::default()
+                });
+            }
+            for rank in 0..5usize {
+                let got = index_page_packet_slots(&units, first, count, rank, |u| u);
+                let want = legacy_select_page_slots(&units, first, count, rank);
+                assert_eq!(
+                    got, want,
+                    "packet slot mismatch trial={trial} rank={rank} first={first} count={count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partition_restore_pages_by_differential_parity_and_single_eval() {
+
+        let all_routes = [
+            DecodeRoute::Literal,
+            DecodeRoute::Cpu,
+            DecodeRoute::GpuOnCpu,
+            DecodeRoute::GpuOnDevice,
+        ];
+        let mut rng = SplitMix64(0xfeed_face_0bad_f00d);
+        for trial in 0..500usize {
+            let len = (rng.next() % 129) as usize;
+            let gpu_cap = (rng.next() % 18) as usize;
+            let cpu_cap = (rng.next() % 18) as usize;
+            let routes: Vec<DecodeRoute> = (0..len)
+                .map(|_| all_routes[(rng.next() as usize) % all_routes.len()])
+                .collect();
+            let eval_counts = std::cell::RefCell::new(vec![0usize; len]);
+            let got = partition_restore_pages_by(
+                len,
+                |idx| {
+                    eval_counts.borrow_mut()[idx] += 1;
+                    routes[idx]
+                },
+                gpu_cap,
+                cpu_cap,
+            );
+            let want = legacy_partition_restore_pages_by(len, |idx| routes[idx], gpu_cap, cpu_cap);
+            assert_eq!(got, want, "partition mismatch trial={trial}");
+            assert!(
+                eval_counts.borrow().iter().all(|&c| c == 1),
+                "expected exactly one route_at evaluation per page, got {:?}",
+                eval_counts.borrow()
+            );
+        }
+    }
+
+    /// Host-specific, non-gating CPU microbenchmark for `reject_duplicate_pages`,
+    /// window page-packet indexing, and `partition_restore_pages_by`.
+    #[test]
+    #[ignore = "host-specific non-gating CPU A/B benchmark; run with --release --ignored --nocapture --test-threads=1"]
+    fn bench_codec_restore_prep_ab() {
+        fn mk_job(page_ids: &[u32]) -> Job {
+            Job {
+                id: flare_selene::JobId(1),
+                window: 0,
+                direction: Direction::In,
+                pages: page_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &p)| (PageId(p), i))
+                    .collect(),
+                row: None,
+                replication: Default::default(),
+                codec: None,
+            }
+        }
+
+        // 1. Duplicate page rejection at production sizes (P=16, 32, 64 ascending,
+        //    shuffled, and sparse-span > 4096) plus P=256/512 stress.
+        let mk_mix = |p: usize| {
+            let asc: Vec<u32> = (100..100 + p as u32).collect();
+            let mut shuf: Vec<u32> = (0..p as u32).map(|i| 500 + i * 250).collect();
+            shuf.reverse();
+            (mk_job(&asc), mk_job(&shuf))
+        };
+        for (p, iters) in [(16usize, 40_000usize), (32, 40_000), (64, 40_000)] {
+            let (job_asc, job_shuf) = mk_mix(p);
+            let t_base = Instant::now();
+            let mut crc_base = 0xcbf2_9ce4_8422_2325u64;
+            for _ in 0..iters {
+                crc_base = crc_base.wrapping_mul(0x1000_0000_01b3)
+                    ^ u64::from(legacy_reject_duplicate_pages(&job_asc).is_ok());
+                crc_base = crc_base.wrapping_mul(0x1000_0000_01b3)
+                    ^ u64::from(legacy_reject_duplicate_pages(&job_shuf).is_ok());
+            }
+            let base_ms = t_base.elapsed().as_secs_f64() * 1e3;
+
+            let t0 = Instant::now();
+            let mut crc = 0xcbf2_9ce4_8422_2325u64;
+            for _ in 0..iters {
+                crc = crc.wrapping_mul(0x1000_0000_01b3)
+                    ^ u64::from(reject_duplicate_pages(&job_asc).is_ok());
+                crc = crc.wrapping_mul(0x1000_0000_01b3)
+                    ^ u64::from(reject_duplicate_pages(&job_shuf).is_ok());
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(crc, crc_base);
+            println!(
+                "BENCH dup_pages_p{p}_prod: base={base_ms:.3} ms new={ms:.3} ms speedup={:.2}x ({iters} iters, crc=0x{crc:016x})",
+                base_ms / ms
+            );
+        }
+        let units_64 = {
+            let mut units = Vec::with_capacity(64 * 4 + 4);
+            for r in 0..4u32 {
+                for i in 0..64usize {
+                    units.push(PackedUnit {
+                        kind: Kind::Page as i32,
+                        logical_index: 100 + i as u64,
+                        stored_rank: r,
+                        replicas: if r == 0 && i % 4 == 0 { vec![4] } else { Vec::new() },
+                        representation: Representation::Packet as i32,
+                        original_length: 4096,
+                        stored_length: 1024,
+                        ..Default::default()
+                    });
+                }
+            }
+            for r in 0..4u32 {
+                units.push(PackedUnit {
+                    kind: Kind::Row as i32,
+                    logical_index: 0,
+                    stored_rank: r,
+                    representation: Representation::Packet as i32,
+                    ..Default::default()
+                });
+            }
+            units
+        };
+        let t_p64_base = Instant::now();
+        let mut crc_p64_base = 0xcbf2_9ce4_8422_2325u64;
+        for iter in 0..20_000usize {
+            let rank = iter & 3;
+            let slots = legacy_select_page_slots(&units_64, 100, 64, rank);
+            for s in slots {
+                crc_p64_base =
+                    crc_p64_base.wrapping_mul(0x1000_0000_01b3) ^ s.map_or(u64::MAX, |v| v as u64);
+            }
+        }
+        let p64_base_ms = t_p64_base.elapsed().as_secs_f64() * 1e3;
+
+        let t_p64 = Instant::now();
+        let mut crc_p64 = 0xcbf2_9ce4_8422_2325u64;
+        for iter in 0..20_000usize {
+            let rank = iter & 3;
+            let slots = index_page_packet_slots(&units_64, 100, 64, rank, |u| u);
+            for s in slots {
+                crc_p64 = crc_p64.wrapping_mul(0x1000_0000_01b3) ^ s.map_or(u64::MAX, |v| v as u64);
+            }
+        }
+        let p64_ms = t_p64.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(crc_p64, crc_p64_base);
+        println!(
+            "BENCH packet_index_p64_r4_prod: base={p64_base_ms:.3} ms new={p64_ms:.3} ms speedup={:.2}x (20000 iters, crc=0x{crc_p64:016x})",
+            p64_base_ms / p64_ms
+        );
+        let routes_64: Vec<DecodeRoute> = (0..64)
+            .map(|i| match i % 7 {
+                0 => DecodeRoute::Literal,
+                1 | 2 => DecodeRoute::Cpu,
+                _ => DecodeRoute::GpuOnDevice,
+            })
+            .collect();
+        let t_part64_base = Instant::now();
+        let mut crc_part64_base = 0xcbf2_9ce4_8422_2325u64;
+        for _ in 0..100_000 {
+            let runs = legacy_partition_restore_pages_by(routes_64.len(), |i| routes_64[i], 16, 16);
+            for r in runs {
+                crc_part64_base = crc_part64_base.wrapping_mul(0x1000_0000_01b3)
+                    ^ ((r.start as u64) << 16 | (r.end as u64) << 2 | r.kind as u64);
+            }
+        }
+        let part64_base_ms = t_part64_base.elapsed().as_secs_f64() * 1e3;
+
+        let t_part64 = Instant::now();
+        let mut crc_part64 = 0xcbf2_9ce4_8422_2325u64;
+        for _ in 0..100_000 {
+            let runs = partition_restore_pages_by(routes_64.len(), |i| routes_64[i], 16, 16);
+            for r in runs {
+                crc_part64 = crc_part64.wrapping_mul(0x1000_0000_01b3)
+                    ^ ((r.start as u64) << 16 | (r.end as u64) << 2 | r.kind as u64);
+            }
+        }
+        let part64_ms = t_part64.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(crc_part64, crc_part64_base);
+        println!(
+            "BENCH partition_p64_mixed_prod: base={part64_base_ms:.3} ms new={part64_ms:.3} ms speedup={:.2}x (100000 iters, crc=0x{crc_part64:016x})",
+            part64_base_ms / part64_ms
+        );
+
+        let asc_256: Vec<u32> = (100..356).collect();
+        let mut shuf_256: Vec<u32> = (100..356).map(|x| x * 3).collect();
+        shuf_256.reverse();
+        let shuf_512_wide: Vec<u32> = (0..512u32).map(|i| ((i * 257 + 13) % 512) * 200).collect();
+
+        let job_asc = mk_job(&asc_256);
+        let job_shuf = mk_job(&shuf_256);
+        let job_wide = mk_job(&shuf_512_wide);
+
+        let t0_base = Instant::now();
+        let mut crc_dup_base = 0xcbf2_9ce4_8422_2325u64;
+        for _ in 0..8000 {
+            crc_dup_base = crc_dup_base.wrapping_mul(0x1000_0000_01b3)
+                ^ u64::from(legacy_reject_duplicate_pages(&job_asc).is_ok());
+            crc_dup_base = crc_dup_base.wrapping_mul(0x1000_0000_01b3)
+                ^ u64::from(legacy_reject_duplicate_pages(&job_shuf).is_ok());
+            crc_dup_base = crc_dup_base.wrapping_mul(0x1000_0000_01b3)
+                ^ u64::from(legacy_reject_duplicate_pages(&job_wide).is_ok());
+        }
+        let dup_base_ms = t0_base.elapsed().as_secs_f64() * 1e3;
+
+        let t0 = Instant::now();
+        let mut crc_dup = 0xcbf2_9ce4_8422_2325u64;
+        for _ in 0..8000 {
+            crc_dup = crc_dup.wrapping_mul(0x1000_0000_01b3)
+                ^ u64::from(reject_duplicate_pages(&job_asc).is_ok());
+            crc_dup = crc_dup.wrapping_mul(0x1000_0000_01b3)
+                ^ u64::from(reject_duplicate_pages(&job_shuf).is_ok());
+            crc_dup = crc_dup.wrapping_mul(0x1000_0000_01b3)
+                ^ u64::from(reject_duplicate_pages(&job_wide).is_ok());
+        }
+        let dup_ms = t0.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(crc_dup, crc_dup_base);
+        println!(
+            "BENCH dup_pages_mix: base={dup_base_ms:.3} ms new={dup_ms:.3} ms speedup={:.2}x (8000 iters, crc=0x{crc_dup:016x})",
+            dup_base_ms / dup_ms
+        );
+
+        // 2. Window page packet resolution for P=256 and P=512 across R=4 ranks.
+        let mk_units = |count: usize, ranks: u32, first: u64| -> Vec<PackedUnit> {
+            let mut units = Vec::with_capacity(count * ranks as usize + ranks as usize);
+            for r in 0..ranks {
+                for i in 0..count {
+                    units.push(PackedUnit {
+                        kind: Kind::Page as i32,
+                        logical_index: first + i as u64,
+                        stored_rank: r,
+                        replicas: if r == 0 && i % 4 == 0 {
+                            vec![ranks]
+                        } else {
+                            Vec::new()
+                        },
+                        representation: Representation::Packet as i32,
+                        original_length: 4096,
+                        stored_length: 1024,
+                        ..Default::default()
+                    });
+                }
+            }
+            for r in 0..ranks {
+                units.push(PackedUnit {
+                    kind: Kind::Row as i32,
+                    logical_index: 0,
+                    stored_rank: r,
+                    representation: Representation::Packet as i32,
+                    ..Default::default()
+                });
+            }
+            units
+        };
+        let units_256 = mk_units(256, 4, 100);
+        let units_512 = mk_units(512, 4, 100);
+
+        let resolve_units = |units: &[PackedUnit], first: u64, count: usize, rank: usize| {
+            index_page_packet_slots(units, first, count, rank, |u| u)
+        };
+
+        let t1_base = Instant::now();
+        let mut crc_pkt256_base = 0xcbf2_9ce4_8422_2325u64;
+        for iter in 0..1000usize {
+            let rank = iter & 3;
+            let slots = legacy_select_page_slots(&units_256, 100, 256, rank);
+            for s in slots {
+                crc_pkt256_base = crc_pkt256_base.wrapping_mul(0x1000_0000_01b3)
+                    ^ s.map_or(u64::MAX, |v| v as u64);
+            }
+        }
+        let pkt256_base_ms = t1_base.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let mut crc_pkt256 = 0xcbf2_9ce4_8422_2325u64;
+        for iter in 0..1000usize {
+            let rank = iter & 3;
+            let slots = resolve_units(&units_256, 100, 256, rank);
+            for s in slots {
+                crc_pkt256 =
+                    crc_pkt256.wrapping_mul(0x1000_0000_01b3) ^ s.map_or(u64::MAX, |v| v as u64);
+            }
+        }
+        let pkt256_ms = t1.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(crc_pkt256, crc_pkt256_base);
+        println!(
+            "BENCH packet_index_p256_r4: base={pkt256_base_ms:.3} ms new={pkt256_ms:.3} ms speedup={:.2}x (1000 iters, crc=0x{crc_pkt256:016x})",
+            pkt256_base_ms / pkt256_ms
+        );
+
+        let t2_base = Instant::now();
+        let mut crc_pkt512_base = 0xcbf2_9ce4_8422_2325u64;
+        for iter in 0..400usize {
+            let rank = iter & 3;
+            let slots = legacy_select_page_slots(&units_512, 100, 512, rank);
+            for s in slots {
+                crc_pkt512_base = crc_pkt512_base.wrapping_mul(0x1000_0000_01b3)
+                    ^ s.map_or(u64::MAX, |v| v as u64);
+            }
+        }
+        let pkt512_base_ms = t2_base.elapsed().as_secs_f64() * 1e3;
+
+        let t2 = Instant::now();
+        let mut crc_pkt512 = 0xcbf2_9ce4_8422_2325u64;
+        for iter in 0..400usize {
+            let rank = iter & 3;
+            let slots = resolve_units(&units_512, 100, 512, rank);
+            for s in slots {
+                crc_pkt512 =
+                    crc_pkt512.wrapping_mul(0x1000_0000_01b3) ^ s.map_or(u64::MAX, |v| v as u64);
+            }
+        }
+        let pkt512_ms = t2.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(crc_pkt512, crc_pkt512_base);
+        println!(
+            "BENCH packet_index_p512_r4: base={pkt512_base_ms:.3} ms new={pkt512_ms:.3} ms speedup={:.2}x (400 iters, crc=0x{crc_pkt512:016x})",
+            pkt512_base_ms / pkt512_ms
+        );
+
+        // 3. partition_restore_pages_by on P=512 mixed routes.
+        let routes: Vec<DecodeRoute> = (0..512)
+            .map(|i| match i % 7 {
+                0 => DecodeRoute::Literal,
+                1 | 2 => DecodeRoute::Cpu,
+                _ => DecodeRoute::GpuOnDevice,
+            })
+            .collect();
+        let t3_base = Instant::now();
+        let mut crc_part_base = 0xcbf2_9ce4_8422_2325u64;
+        for _ in 0..40_000 {
+            let runs = legacy_partition_restore_pages_by(routes.len(), |i| routes[i], 16, 16);
+            for r in runs {
+                crc_part_base = crc_part_base.wrapping_mul(0x1000_0000_01b3)
+                    ^ ((r.start as u64) << 16 | (r.end as u64) << 2 | r.kind as u64);
+            }
+        }
+        let part_base_ms = t3_base.elapsed().as_secs_f64() * 1e3;
+
+        let t3 = Instant::now();
+        let mut crc_part = 0xcbf2_9ce4_8422_2325u64;
+        for _ in 0..40_000 {
+            let runs = partition_restore_pages_by(routes.len(), |i| routes[i], 16, 16);
+            for r in runs {
+                crc_part = crc_part.wrapping_mul(0x1000_0000_01b3)
+                    ^ ((r.start as u64) << 16 | (r.end as u64) << 2 | r.kind as u64);
+            }
+        }
+        let part_ms = t3.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(crc_part, crc_part_base);
+        println!(
+            "BENCH partition_p512_mixed: base={part_base_ms:.3} ms new={part_ms:.3} ms speedup={:.2}x (40000 iters, crc=0x{crc_part:016x})",
+            part_base_ms / part_ms
+        );
     }
 }
