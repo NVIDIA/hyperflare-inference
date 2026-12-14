@@ -1499,14 +1499,7 @@ impl RequestScheduler {
                     pressure.starved = true;
                 }
             } else if request.pending == 0 {
-                if slot >= REQUEST_LANES {
-                    return Err(crate::Error::execution(
-                        crate::ExecutionError::State,
-                        format!(
-                            "coordinated early finish slot {slot} exceeds {REQUEST_LANES}-slot narrow control mask"
-                        ),
-                    ));
-                }
+                debug_assert!(slot < REQUEST_LANES);
                 pressure.finish_early_mask.insert(slot);
             }
         }

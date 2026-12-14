@@ -211,34 +211,47 @@ pub(super) fn best_cohort(offers: &[(usize, f64)], capacity: usize) -> crate::ex
     rows.iter().map(|&(slot, _)| slot).collect()
 }
 
-/// Maximize additive value across two fixed graph capacities. Preparing rows
-/// deliver in the second graph; finishing rows deliver in the first graph.
-pub(super) fn best_two_stage_cohort(
+/// Reusable scratch buffers for [`best_two_stage_cohort_with_scratch`].
+#[derive(Default)]
+pub(super) struct TwoStageCohortScratch {
+    rows: Vec<(usize, f64)>,
+    prepared: Vec<(crate::execution::LaneMask, f64)>,
+    runnable: Vec<(crate::execution::LaneMask, f64)>,
+    terminal: Vec<(crate::execution::LaneMask, f64)>,
+}
+
+/// Maximize additive value across two fixed graph capacities while reusing caller scratch.
+pub(super) fn best_two_stage_cohort_with_scratch(
     preparing: &[(usize, f64)],
     ready: &[(usize, f64)],
     finishing: &[(usize, f64)],
     preparation_capacity: usize,
     execution_capacity: usize,
     minimum_preparing: usize,
+    scratch: &mut TwoStageCohortScratch,
 ) -> Option<(crate::execution::LaneMask, crate::execution::LaneMask, f64)> {
     use crate::execution::{LaneMask, REQUEST_LANES};
-    fn prefixes(offers: &[(usize, f64)]) -> Vec<(LaneMask, f64)> {
+    fn fill_prefixes(
+        offers: &[(usize, f64)],
+        rows: &mut Vec<(usize, f64)>,
+        out: &mut Vec<(LaneMask, f64)>,
+    ) {
         debug_assert!(offers.len() <= REQUEST_LANES);
-        let mut rows = offers.to_vec();
+        rows.clear();
+        rows.extend_from_slice(offers);
         rows.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let mut prefixes = Vec::with_capacity(rows.len());
+        out.clear();
         let mut prefix = (LaneMask::EMPTY, 0.0);
-        for &(slot, value) in &rows {
+        for &(slot, value) in rows.iter() {
             debug_assert!(slot < REQUEST_LANES && value.is_finite() && value >= 0.0);
             prefix.0.insert(slot);
             prefix.1 += value;
-            prefixes.push(prefix);
+            out.push(prefix);
         }
-        prefixes
     }
-    let prepared = prefixes(preparing);
-    let runnable = prefixes(ready);
-    let terminal = prefixes(finishing);
+    fill_prefixes(preparing, &mut scratch.rows, &mut scratch.prepared);
+    fill_prefixes(ready, &mut scratch.rows, &mut scratch.runnable);
+    fill_prefixes(finishing, &mut scratch.rows, &mut scratch.terminal);
     let prefix = |rows: &[(LaneMask, f64)], count: usize| {
         count.checked_sub(1).map_or((LaneMask::EMPTY, 0.0), |i| rows[i])
     };
@@ -249,9 +262,9 @@ pub(super) fn best_two_stage_cohort(
             .min(preparation_capacity)
             .min(execution_capacity)
     {
-        let (unlocked, a) = prefix(&prepared, count);
-        let (ready, b) = prefix(&runnable, ready.len().min(execution_capacity - count));
-        let (finished, c) = prefix(&terminal, finishing.len().min(preparation_capacity - count));
+        let (unlocked, a) = prefix(&scratch.prepared, count);
+        let (ready, b) = prefix(&scratch.runnable, ready.len().min(execution_capacity - count));
+        let (finished, c) = prefix(&scratch.terminal, finishing.len().min(preparation_capacity - count));
         let candidate = (unlocked | finished, unlocked | ready, a + b + c);
         if best.is_none_or(|old| {
             candidate.2.total_cmp(&old.2).is_gt()
@@ -261,6 +274,29 @@ pub(super) fn best_two_stage_cohort(
         }
     }
     best
+}
+
+/// Maximize additive value across two fixed graph capacities. Preparing rows
+/// deliver in the second graph; finishing rows deliver in the first graph.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn best_two_stage_cohort(
+    preparing: &[(usize, f64)],
+    ready: &[(usize, f64)],
+    finishing: &[(usize, f64)],
+    preparation_capacity: usize,
+    execution_capacity: usize,
+    minimum_preparing: usize,
+) -> Option<(crate::execution::LaneMask, crate::execution::LaneMask, f64)> {
+    let mut scratch = TwoStageCohortScratch::default();
+    best_two_stage_cohort_with_scratch(
+        preparing,
+        ready,
+        finishing,
+        preparation_capacity,
+        execution_capacity,
+        minimum_preparing,
+        &mut scratch,
+    )
 }
 
 #[cfg(test)]

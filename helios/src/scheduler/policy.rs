@@ -7,7 +7,10 @@
 //! Expected useful value per time over prepared physical execution shapes.
 
 use super::{
-    utility::{LaneValue, ServicePrice, ValueRate, best_cohort, best_two_stage_cohort},
+    utility::{
+        LaneValue, ServicePrice, TwoStageCohortScratch, ValueRate, best_cohort,
+        best_two_stage_cohort_with_scratch,
+    },
     *,
 };
 
@@ -703,16 +706,15 @@ impl RequestScheduler {
     /// pricing the steady-state decode-batch efficiency gain (`K -> K + m`)
     /// unlocked over a bounded output horizon when queued prefills join an
     /// under-batched active decode cohort.
-    fn coalescing_prefill_log_bonus(&self) -> Vec<f64> {
-        let lanes = self.slots.len();
-        let mut bonus_log = vec![f64::NEG_INFINITY; lanes];
+    fn coalescing_prefill_log_bonus(&self, bonus_log: &mut [f64]) {
+        bonus_log.fill(f64::NEG_INFINITY);
         if self.policy.coalescing_horizon_tokens <= 0.0 {
-            return bonus_log;
+            return;
         }
-        let mut decoder_slots = vec![0usize; lanes];
-        let mut decoder_rems = vec![0usize; lanes];
+        let mut decoder_slots = [0usize; crate::execution::REQUEST_LANES];
+        let mut decoder_rems = [0usize; crate::execution::REQUEST_LANES];
         let mut decoder_count = 0usize;
-        let mut prefillers = vec![(0usize, 0usize, 0usize); lanes];
+        let mut prefillers = [(0usize, 0usize, 0usize); crate::execution::REQUEST_LANES];
         let mut prefiller_count = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry
@@ -747,7 +749,7 @@ impl RequestScheduler {
             }
         }
         if decoder_count == 0 || prefiller_count == 0 {
-            return bonus_log;
+            return;
         }
         let max_drafts = self.capabilities.completion_token_capacity.saturating_sub(1);
         let mut mean_curve = Vec::new();
@@ -830,7 +832,7 @@ impl RequestScheduler {
         };
         let base_rate = best_decode_rate(decoder_count);
         if base_rate <= 0.0 {
-            return bonus_log;
+            return;
         }
         let mut best_surplus_per_horizon = 0.0f64;
         for added in 1..=prefiller_count {
@@ -846,7 +848,7 @@ impl RequestScheduler {
             }
         }
         if best_surplus_per_horizon <= 0.0 {
-            return bonus_log;
+            return;
         }
         for &(slot, initial_prefill, post_prefill) in &prefillers[..prefiller_count] {
             let ph = self.policy.coalescing_horizon_tokens.min(post_prefill as f64);
@@ -859,7 +861,6 @@ impl RequestScheduler {
                 bonus_log[slot] = per_token.ln();
             }
         }
-        bonus_log
     }
 
     pub(super) fn lane_values(&self, window_ns: u64) -> (Vec<LaneValue>, f64, f64) {
@@ -872,22 +873,32 @@ impl RequestScheduler {
             .filter(|r| self.request_kind(r).is_some())
             .count()
             .max(1);
-        let mut token_log = vec![f64::NEG_INFINITY; lanes];
-        let mut delivery_log = token_log.clone();
-        let coalesce_log = self.coalescing_prefill_log_bonus();
-        let rates: Vec<_> = (0..lanes)
-            .map(|slot| {
-                self.slots
-                    .get(slot)
-                    .and_then(|s| s.request.as_ref())
-                    .filter(|r| self.request_kind(r).is_some())
-                    .map(|r| self.service_rates(r))
-                    .unwrap_or_default()
-            })
-            .collect();
-        let delivery_rates: Vec<_> = rates.iter().map(|&(_, d)| d).collect();
+        let mut token_log_buf = [f64::NEG_INFINITY; crate::execution::REQUEST_LANES];
+        let mut delivery_log_buf = [f64::NEG_INFINITY; crate::execution::REQUEST_LANES];
+        let mut coalesce_log_buf = [f64::NEG_INFINITY; crate::execution::REQUEST_LANES];
+        let mut rates_buf: [(Option<f64>, Option<f64>); crate::execution::REQUEST_LANES] =
+            [(None, None); crate::execution::REQUEST_LANES];
+        let mut delivery_rates_buf: [Option<f64>; crate::execution::REQUEST_LANES] =
+            [None; crate::execution::REQUEST_LANES];
+        let token_log = &mut token_log_buf[..lanes];
+        let delivery_log = &mut delivery_log_buf[..lanes];
+        let coalesce_log = &mut coalesce_log_buf[..lanes];
+        let rates = &mut rates_buf[..lanes];
+        let delivery_rates = &mut delivery_rates_buf[..lanes];
+        self.coalescing_prefill_log_bonus(coalesce_log);
+        for slot in 0..lanes {
+            let r = self
+                .slots
+                .get(slot)
+                .and_then(|s| s.request.as_ref())
+                .filter(|r| self.request_kind(r).is_some())
+                .map(|r| self.service_rates(r))
+                .unwrap_or_default();
+            rates[slot] = r;
+            delivery_rates[slot] = r.1;
+        }
         let (references, incumbent_decode_batch_ms) =
-            self.delivery_references_and_decode_batch(&delivery_rates);
+            self.delivery_references_and_decode_batch(delivery_rates);
         let mut scale = 0.0f64
             .max(self.policy.output_token_value.ln())
             .max(self.policy.decode_age_price.ln())
@@ -1227,6 +1238,12 @@ impl RequestScheduler {
             selected | best_cohort(&remaining, capacity - count)
         };
         let mut best: Option<(LaneMask, ValueRate)> = None;
+        let mut finishing_scratch = Vec::with_capacity(lanes);
+        let mut preparing_buf = vec![(0usize, 0.0f64); lanes];
+        let mut ready_buf = vec![(0usize, 0.0f64); lanes];
+        let mut finishing_buf = vec![(0usize, 0.0f64); lanes];
+        let mut prompt_offers_buf = vec![(0usize, 0usize, 0u64, false); lanes];
+        let mut two_stage_scratch = TwoStageCohortScratch::default();
         let mut consider = |following: GraphKind, batch, width, prefill| {
             if following.is_prefill() {
                 let Some(predictor) = self.costs.prefill_entry(following, width) else {
@@ -1286,10 +1303,11 @@ impl RequestScheduler {
                         first_ms,
                         total_ms,
                         values,
+                        &mut finishing_scratch,
                     );
                     let rate = ValueRate::new(horizon, value, age_price);
                     if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                        best = Some((fill(selected), rate));
+                        best = Some((selected, rate));
                     }
                 }
                 return;
@@ -1312,7 +1330,6 @@ impl RequestScheduler {
                 } else {
                     GraphKind::Speculative
                 };
-                let mut prompt_offers = vec![(0usize, 0usize, 0u64, false); lanes];
                 let mut prompt_count = 0usize;
                 for (slot, entry) in self.slots.iter().enumerate() {
                     let Some(request) = entry.request.as_ref() else {
@@ -1343,7 +1360,7 @@ impl RequestScheduler {
                     if work == 0 {
                         continue;
                     }
-                    prompt_offers[prompt_count] =
+                    prompt_offers_buf[prompt_count] =
                         (slot, work, request.scheduled_consumed, promoted);
                     prompt_count += 1;
                 }
@@ -1355,9 +1372,6 @@ impl RequestScheduler {
                     };
                     let total_ms = horizon as f64 / 1e6;
                     let preceding = if horizon == 0 { 0 } else { duration_ns };
-                    let mut preparing = vec![(0usize, 0.0); lanes];
-                    let mut ready = vec![(0usize, 0.0); lanes];
-                    let mut finishing = vec![(0usize, 0.0); lanes];
                     let (mut p, mut r, mut f) = (0, 0, 0);
                     for (slot, entry) in self.slots.iter().enumerate() {
                         let Some(request) = entry.request.as_ref() else {
@@ -1365,7 +1379,7 @@ impl RequestScheduler {
                         };
                         let offered = mask.contains(slot);
                         if offered && terminal_cleanup(request) {
-                            finishing[f] = (slot, values[slot].finish(first_ms, total_ms));
+                            finishing_buf[f] = (slot, values[slot].finish(first_ms, total_ms));
                             f += 1;
                             continue;
                         }
@@ -1396,22 +1410,23 @@ impl RequestScheduler {
                             ),
                         );
                         if promoted {
-                            preparing[p] = offer;
+                            preparing_buf[p] = offer;
                             p += 1;
                         } else {
-                            ready[r] = offer;
+                            ready_buf[r] = offer;
                             r += 1;
                         }
                     }
                     let preparing_prompt = usize::from(prompt.is_some_and(|(_, _, pr)| pr));
                     let Some((mut selected, _, mut value)) =
-                        best_two_stage_cohort(
-                            &preparing[..p],
-                            &ready[..r],
-                            &finishing[..f],
+                        best_two_stage_cohort_with_scratch(
+                            &preparing_buf[..p],
+                            &ready_buf[..r],
+                            &finishing_buf[..f],
                             capacity - preparing_prompt,
                             batch - usize::from(prompt.is_some()),
                             1 - preparing_prompt,
+                            &mut two_stage_scratch,
                         )
                     else {
                         return;
@@ -1433,11 +1448,11 @@ impl RequestScheduler {
                     }
                     let rate = ValueRate::new(horizon, value, age_price);
                     if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                        best = Some((fill(selected), rate));
+                        best = Some((selected, rate));
                     }
                 };
                 eval_mixed(pred.predict(0, 0), None);
-                for &(slot, work, start_pos, promoted) in &prompt_offers[..prompt_count] {
+                for &(slot, work, start_pos, promoted) in &prompt_offers_buf[..prompt_count] {
                     eval_mixed(pred.predict(work, start_pos), Some((slot, work, promoted)));
                 }
                 return;
@@ -1460,9 +1475,6 @@ impl RequestScheduler {
             };
             let total_ms = horizon as f64 / 1e6;
             let first_ms = duration_ns as f64 / 1e6;
-            let mut preparing = vec![(0, 0.0); lanes];
-            let mut ready = vec![(0, 0.0); lanes];
-            let mut finishing = vec![(0, 0.0); lanes];
             let mut prompts: [Option<(usize, f64)>; 2] = [None, None];
             let (mut p, mut r, mut f) = (0, 0, 0);
             let mixed = following == GraphKind::Mixed;
@@ -1477,7 +1489,7 @@ impl RequestScheduler {
                 };
                 let offered = mask.contains(slot);
                 if offered && terminal_cleanup(request) {
-                    finishing[f] = (slot, values[slot].finish(first_ms, total_ms));
+                    finishing_buf[f] = (slot, values[slot].finish(first_ms, total_ms));
                     f += 1;
                     continue;
                 }
@@ -1534,10 +1546,10 @@ impl RequestScheduler {
                     continue;
                 }
                 if promoted {
-                    preparing[p] = offer;
+                    preparing_buf[p] = offer;
                     p += 1;
                 } else {
-                    ready[r] = offer;
+                    ready_buf[r] = offer;
                     r += 1;
                 }
             }
@@ -1545,13 +1557,14 @@ impl RequestScheduler {
                 |(promoted, offer)| offer.map(|(slot, value)| Some((slot, value, promoted == 1))),
             )) {
                 let preparing_prompt = usize::from(prompt.is_some_and(|(_, _, promoted)| promoted));
-                let Some((mut selected, _, mut value)) = best_two_stage_cohort(
-                    &preparing[..p],
-                    &ready[..r],
-                    &finishing[..f],
+                let Some((mut selected, _, mut value)) = best_two_stage_cohort_with_scratch(
+                    &preparing_buf[..p],
+                    &ready_buf[..r],
+                    &finishing_buf[..f],
                     capacity - preparing_prompt,
                     batch - usize::from(prompt.is_some()),
                     1 - preparing_prompt,
+                    &mut two_stage_scratch,
                 ) else {
                     continue;
                 };
@@ -1563,7 +1576,7 @@ impl RequestScheduler {
                 }
                 let rate = ValueRate::new(horizon, value, age_price);
                 if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                    best = Some((fill(selected), rate));
+                    best = Some((selected, rate));
                 }
             }
         };
@@ -1671,10 +1684,11 @@ impl RequestScheduler {
                 first_ms,
                 total_ms,
                 values,
+                &mut finishing_scratch,
             );
             let rate = ValueRate::new(horizon, value, age_price);
             if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                best = Some((fill(selected), rate));
+                best = Some((selected, rate));
             }
         }
         if let Some((_, _, _, _, choice)) = smallest_packed_seed {
@@ -1689,32 +1703,33 @@ impl RequestScheduler {
                 first_ms,
                 0.0,
                 values,
+                &mut finishing_scratch,
             );
             let rate = ValueRate::new(0, value, age_price);
             if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                best = Some((fill(selected), rate));
+                best = Some((selected, rate));
             }
         }
-        let mut terminal = Vec::new();
+        finishing_scratch.clear();
         for slot in
             bits(mask).filter(|s| terminal_cleanup(self.slots[*s].request.as_ref().unwrap()))
         {
             let ms = duration_ns as f64 / 1e6;
-            terminal.push((slot, values[slot].finish(ms, ms)));
+            finishing_scratch.push((slot, values[slot].finish(ms, ms)));
         }
-        if !terminal.is_empty() {
-            let selected = best_cohort(&terminal, capacity);
-            let immediate = terminal
+        if !finishing_scratch.is_empty() {
+            let selected = best_cohort(&finishing_scratch, capacity);
+            let immediate = finishing_scratch
                 .iter()
                 .filter(|(s, _)| selected.contains(*s))
                 .map(|(_, v)| v)
                 .sum();
             let rate = ValueRate::new(duration_ns, immediate, age_price);
             if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                best = Some((fill(selected), rate));
+                best = Some((selected, rate));
             }
         }
-        best
+        best.map(|(selected, rate)| (fill(selected), rate))
     }
 
     fn lane_tokens(&self, r: &LiveRequest, kind: GraphKind, capacity: usize) -> usize {
@@ -2052,11 +2067,12 @@ impl RequestScheduler {
         first_ms: f64,
         total_ms: f64,
         values: &[LaneValue],
+        finishing: &mut Vec<(usize, f64)>,
     ) {
         if remaining_capacity == 0 {
             return;
         }
-        let mut finishing = Vec::new();
+        finishing.clear();
         for (other_slot, other_entry) in self.slots.iter().enumerate() {
             if !mask.contains(other_slot) || selected.contains(other_slot) {
                 continue;
@@ -2066,7 +2082,7 @@ impl RequestScheduler {
             }
         }
         if !finishing.is_empty() {
-            let extra = best_cohort(&finishing, remaining_capacity);
+            let extra = best_cohort(finishing, remaining_capacity);
             *selected |= extra;
             *value += finishing
                 .iter()

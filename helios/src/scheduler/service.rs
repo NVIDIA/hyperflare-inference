@@ -153,8 +153,9 @@ impl RequestScheduler {
             };
             if matches!(kind, GraphKind::Speculative) {
                 if self.speculative_fixed_width.is_some() {
-                    let mut eligible_lanes = vec![(0usize, 0usize); streams];
-                    let mut sorted_lengths = vec![0usize; streams];
+                    let mut eligible_lanes = [(0usize, 0usize); crate::execution::REQUEST_LANES];
+                    let mut sorted_lengths = [0usize; crate::execution::REQUEST_LANES];
+                    let mut prefix = [0usize; crate::execution::REQUEST_LANES + 1];
                     for shape in self.costs.packed_round_shapes() {
                         if shape.nanos == 0 {
                             continue;
@@ -186,31 +187,24 @@ impl RequestScheduler {
                         } else {
                             let lengths = &mut sorted_lengths[..n];
                             lengths.sort_unstable();
-                            let (mut max_served, mut used) = (0usize, 0usize);
-                            for &length in lengths.iter() {
-                                if max_served < shape.batch && used + length <= shape.tokens {
-                                    used += length;
-                                    max_served += 1;
-                                } else {
-                                    break;
-                                }
+                            prefix[0] = 0;
+                            for (i, &length) in lengths.iter().enumerate() {
+                                prefix[i + 1] = prefix[i] + length;
                             }
+                            let max_served = (prefix[..=n]
+                                .partition_point(|&used| used <= shape.tokens)
+                                .saturating_sub(1))
+                            .min(shape.batch);
                             consider_decode(ns, max_served);
                             for &(slot, lane_len) in &eligible_lanes[..n] {
-                                let (mut served, mut used, mut skipped_self) =
-                                    (1usize, lane_len, false);
-                                for &length in lengths.iter() {
-                                    if !skipped_self && length == lane_len {
-                                        skipped_self = true;
-                                        continue;
-                                    }
-                                    if served < shape.batch && used + length <= shape.tokens {
-                                        used += length;
-                                        served += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
+                                let served = packed_served_with_lane(
+                                    lengths,
+                                    &prefix[..=n],
+                                    max_served,
+                                    shape.batch,
+                                    shape.tokens,
+                                    lane_len,
+                                );
                                 update_slot(&mut best, slot, ns, served);
                             }
                         }
@@ -551,6 +545,88 @@ impl RequestScheduler {
                     before: ServicePrice::initial(1.0),
                     duration_ms,
                 });
+            }
+        }
+    }
+}
+
+#[inline]
+fn packed_served_with_lane(
+    sorted_lengths: &[usize],
+    prefix: &[usize],
+    max_served: usize,
+    batch: usize,
+    tokens: usize,
+    lane_len: usize,
+) -> usize {
+    let pos = sorted_lengths.partition_point(|&length| length < lane_len);
+    if pos < max_served {
+        max_served
+    } else {
+        let limit = batch.saturating_sub(1).min(pos);
+        let rem = tokens.saturating_sub(lane_len);
+        let others = prefix[..=limit]
+            .partition_point(|&used| used <= rem)
+            .saturating_sub(1);
+        1 + others
+    }
+}
+
+#[cfg(test)]
+mod packed_served_tests {
+    use super::packed_served_with_lane;
+
+    #[test]
+    fn prefix_sum_packed_served_matches_quadratic_reference() {
+        let cases: &[(&[usize], usize, usize)] = &[
+            (&[1, 2, 4, 8], 4, 9),
+            (&[2, 2, 2, 5], 3, 6),
+            (&[1, 1, 2, 3, 3, 5, 8, 8], 5, 11),
+            (&[3, 3, 3, 3], 1, 3),
+            (&[1, 2, 2, 2, 4, 6, 7, 7, 9], 4, 10),
+        ];
+        for &(raw, batch, tokens) in cases {
+            let mut lengths = raw.to_vec();
+            lengths.sort_unstable();
+            let mut prefix = vec![0usize; lengths.len() + 1];
+            for (i, &len) in lengths.iter().enumerate() {
+                prefix[i + 1] = prefix[i] + len;
+            }
+            let max_served = (prefix
+                .partition_point(|&used| used <= tokens)
+                .saturating_sub(1))
+            .min(batch);
+            for &lane_len in &lengths {
+                if lane_len > tokens {
+                    continue;
+                }
+                let mut expected_served = 1usize;
+                let mut used = lane_len;
+                let mut skipped_self = false;
+                for &length in &lengths {
+                    if !skipped_self && length == lane_len {
+                        skipped_self = true;
+                        continue;
+                    }
+                    if expected_served < batch && used + length <= tokens {
+                        used += length;
+                        expected_served += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let got = packed_served_with_lane(
+                    &lengths,
+                    &prefix,
+                    max_served,
+                    batch,
+                    tokens,
+                    lane_len,
+                );
+                assert_eq!(
+                    got, expected_served,
+                    "mismatch for lengths={lengths:?} batch={batch} tokens={tokens} lane_len={lane_len}"
+                );
             }
         }
     }

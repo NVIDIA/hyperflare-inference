@@ -789,9 +789,182 @@ impl RequestScheduler {
     }
 }
 
+#[derive(Clone, Copy)]
+struct WideDpCell {
+    score: f64,
+    node: u32,
+    count: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<WideDpCell>() == 16);
+
+#[derive(Clone, Copy)]
+struct WideDpNode {
+    prev: u32,
+    slot: u16,
+}
+
+#[derive(Default)]
+struct FixedRoundDpScratch {
+    states_u64: Vec<(f64, u64)>,
+    states_wide: Vec<WideDpCell>,
+    arena: Vec<WideDpNode>,
+}
+
+fn reconstruct_wide_dp_mask(arena: &[WideDpNode], mut node: u32) -> LaneMask {
+    let mut mask = LaneMask::EMPTY;
+    while node != u32::MAX {
+        let entry = arena[node as usize];
+        mask.insert(entry.slot as usize);
+        node = entry.prev;
+    }
+    mask
+}
+
+fn fixed_round_dp_bounds(offers: &[(usize, usize, f64)], shape_batch: usize, shape_tokens: usize)
+    -> (usize, Vec<usize>, usize, bool, usize, usize, usize) {
+    let budget = shape_tokens.min(offers.iter().map(|offer| offer.1).sum());
+    let mut lengths: Vec<_> = offers.iter().map(|offer| offer.1).collect();
+    lengths.sort_unstable();
+    let mut minimum_rows = Vec::with_capacity(lengths.len() + 1);
+    minimum_rows.push(0);
+    for length in lengths {
+        minimum_rows.push(minimum_rows.last().unwrap() + length);
+    }
+    let maximum_lanes = minimum_rows.iter().take_while(|&&rows| rows <= budget).count() - 1;
+    let count = shape_batch.min(maximum_lanes);
+    // A row budget that already bounds cohort size needs no cardinality dimension.
+    let cardinality = maximum_lanes > shape_batch;
+    let stride = budget + 1;
+    let layers = if cardinality { count + 1 } else { 1 };
+    let maximum_length = offers.iter().map(|offer| offer.1).max().unwrap();
+    (budget, minimum_rows, count, cardinality, stride, layers, maximum_length)
+}
+
+fn fixed_round_dp_u64(
+    offers: &[(usize, usize, f64)],
+    shape_batch: usize,
+    shape_tokens: usize,
+    states: &mut Vec<(f64, u64)>,
+) -> Option<LaneMask> {
+    let (budget, minimum_rows, count, cardinality, stride, layers, maximum_length) =
+        fixed_round_dp_bounds(offers, shape_batch, shape_tokens);
+    states.clear();
+    states.resize(layers * stride, (f64::NEG_INFINITY, 0u64));
+    states[0] = (0.0, 0u64);
+    for (index, &(slot, length, value)) in offers.iter().enumerate() {
+        let bit = 1u64 << slot;
+        let first = usize::from(cardinality);
+        let last = if cardinality { count.min(index + 1) } else { 0 };
+        for lanes in (first..=last).rev() {
+            let previous = if cardinality { lanes - 1 } else { 0 };
+            let lower = length + if cardinality { minimum_rows[previous] } else { 0 };
+            let upper = budget.min(length + if cardinality { previous * maximum_length } else { budget });
+            for rows in (lower..=upper).rev() {
+                let (before, mask) = states[previous * stride + rows - length];
+                if before == f64::NEG_INFINITY { continue; }
+                let cand_score = before + value;
+                let cand_mask = mask | bit;
+                let destination = &mut states[lanes * stride + rows];
+                if destination.0 == f64::NEG_INFINITY
+                    || cand_score > destination.0
+                    || (cand_score == destination.0
+                        && (cand_mask.count_ones() > destination.1.count_ones()
+                            || (cand_mask.count_ones() == destination.1.count_ones()
+                                && cand_mask < destination.1)))
+                {
+                    *destination = (cand_score, cand_mask);
+                }
+            }
+        }
+    }
+    states
+        .iter()
+        .copied()
+        .filter(|&(score, _)| score != f64::NEG_INFINITY)
+        .max_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then(a.1.count_ones().cmp(&b.1.count_ones()))
+                .then(b.1.cmp(&a.1))
+        })
+        .map(|(_, raw)| LaneMask::from_u64(raw))
+}
+
+fn fixed_round_dp_wide(
+    offers: &[(usize, usize, f64)],
+    shape_batch: usize,
+    shape_tokens: usize,
+    states: &mut Vec<WideDpCell>,
+    arena: &mut Vec<WideDpNode>,
+) -> Option<LaneMask> {
+    let (budget, minimum_rows, count, cardinality, stride, layers, maximum_length) =
+        fixed_round_dp_bounds(offers, shape_batch, shape_tokens);
+    states.clear();
+    states.resize(
+        layers * stride,
+        WideDpCell { score: f64::NEG_INFINITY, node: u32::MAX, count: 0 },
+    );
+    arena.clear();
+    states[0] = WideDpCell { score: 0.0, node: u32::MAX, count: 0 };
+    for (index, &(slot, length, value)) in offers.iter().enumerate() {
+        let first = usize::from(cardinality);
+        let last = if cardinality { count.min(index + 1) } else { 0 };
+        for lanes in (first..=last).rev() {
+            let previous = if cardinality { lanes - 1 } else { 0 };
+            let lower = length + if cardinality { minimum_rows[previous] } else { 0 };
+            let upper = budget.min(length + if cardinality { previous * maximum_length } else { budget });
+            for rows in (lower..=upper).rev() {
+                let src = states[previous * stride + rows - length];
+                if src.score == f64::NEG_INFINITY { continue; }
+                let cand_score = src.score + value;
+                let cand_count = src.count + 1;
+                let dst = states[lanes * stride + rows];
+                let better = dst.score == f64::NEG_INFINITY
+                    || cand_score > dst.score
+                    || (cand_score == dst.score
+                        && (cand_count > dst.count
+                            || (cand_count == dst.count
+                                && reconstruct_wide_dp_mask(arena, src.node).with(slot)
+                                    < reconstruct_wide_dp_mask(arena, dst.node))));
+                if better {
+                    let node = u32::try_from(arena.len())
+                        .expect("fixed_round_dp_wide arena exceeded u32::MAX");
+                    arena.push(WideDpNode { prev: src.node, slot: slot as u16 });
+                    states[lanes * stride + rows] =
+                        WideDpCell { score: cand_score, node, count: cand_count };
+                }
+            }
+        }
+    }
+    let mut best: Option<(f64, u16, LaneMask)> = None;
+    for &cell in states.iter() {
+        if cell.score == f64::NEG_INFINITY {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((b_score, b_count, b_mask)) => {
+                cell.score > b_score
+                    || (cell.score == b_score
+                        && (cell.count > b_count
+                            || (cell.count == b_count
+                                && reconstruct_wide_dp_mask(arena, cell.node) < b_mask)))
+            }
+        };
+        if better {
+            best = Some((
+                cell.score,
+                cell.count,
+                reconstruct_wide_dp_mask(arena, cell.node),
+            ));
+        }
+    }
+    best.map(|(_, _, mask)| mask)
+}
+
 impl RequestScheduler {
     fn fixed_round_candidate(&self, shape: &cost::PackedRoundShape, prefixes: &[(usize, usize, f64)],
-        values: &[LaneValue], age: f64) -> Option<Candidate> {
+        values: &[LaneValue], age: f64, dp_scratch: &mut FixedRoundDpScratch) -> Option<Candidate> {
         let offers: Vec<_> = prefixes.iter().filter_map(|&(slot, length, expected)| {
             (length != 0 && length <= shape.tokens).then(||
                 (slot, length, values[slot].decode(expected, shape.nanos as f64 / 1e6)))
@@ -805,44 +978,16 @@ impl RequestScheduler {
             unconstrained
         } else if offers.iter().all(|&(_, length, _)| length == first_length) {
             best_cohort(&scores, shape.batch.min(shape.tokens / first_length))
+        } else if self.slots.len() <= 64 {
+            fixed_round_dp_u64(&offers, shape.batch, shape.tokens, &mut dp_scratch.states_u64)?
         } else {
-            let budget = shape.tokens.min(offers.iter().map(|offer| offer.1).sum());
-            let mut lengths: Vec<_> = offers.iter().map(|offer| offer.1).collect();
-            lengths.sort_unstable();
-            let mut minimum_rows = vec![0];
-            for length in lengths {
-                minimum_rows.push(minimum_rows.last().unwrap() + length);
-            }
-            let maximum_lanes = minimum_rows.iter().take_while(|&&rows| rows <= budget).count() - 1;
-            let count = shape.batch.min(maximum_lanes);
-            // A row budget that already bounds cohort size needs no cardinality dimension.
-            let cardinality = maximum_lanes > shape.batch;
-            let stride = budget + 1;
-            let layers = if cardinality { count + 1 } else { 1 };
-            let mut states = vec![None; layers * stride];
-            states[0] = Some((0.0, LaneMask::EMPTY));
-            let maximum_length = offers.iter().map(|offer| offer.1).max().unwrap();
-            for (index, &(slot, length, value)) in offers.iter().enumerate() {
-                let first = usize::from(cardinality);
-                let last = if cardinality { count.min(index + 1) } else { 0 };
-                for lanes in (first..=last).rev() {
-                    let previous = if cardinality { lanes - 1 } else { 0 };
-                    let lower = length + if cardinality { minimum_rows[previous] } else { 0 };
-                    let upper = budget.min(length + if cardinality { previous * maximum_length } else { budget });
-                    for rows in (lower..=upper).rev() {
-                        let Some((before, mask)) = states[previous * stride + rows - length] else { continue; };
-                        let candidate = (before + value, mask.with(slot));
-                        let destination = &mut states[lanes * stride + rows];
-                        if destination.is_none_or(|old: (f64, LaneMask)| candidate.0 > old.0
-                            || candidate.0 == old.0 && (candidate.1.count_ones() > old.1.count_ones()
-                                || candidate.1.count_ones() == old.1.count_ones() && candidate.1 < old.1)) {
-                            *destination = Some(candidate);
-                        }
-                    }
-                }
-            }
-            states.into_iter().flatten().max_by(|a, b| a.0.total_cmp(&b.0)
-                .then(a.1.count_ones().cmp(&b.1.count_ones())).then(b.1.cmp(&a.1)))?.1
+            fixed_round_dp_wide(
+                &offers,
+                shape.batch,
+                shape.tokens,
+                &mut dp_scratch.states_wide,
+                &mut dp_scratch.arena,
+            )?
         };
         if mask.is_empty() { return None; }
         let value = offers.iter().filter(|&&(slot, _, _)| mask.contains(slot))
@@ -883,6 +1028,7 @@ impl RequestScheduler {
         let mut host_lengths = Vec::new();
         let mut lane_terms = Vec::new();
         let mut best_host_lengths = Vec::new();
+        let mut dp_scratch = FixedRoundDpScratch::default();
         for shape in self.costs.packed_round_shapes() {
             if shape.batch > self.limits.request_slots
                 || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
@@ -901,7 +1047,7 @@ impl RequestScheduler {
                         (slot, length, expected)
                     }).collect::<Vec<_>>()
                 });
-                if let Some(candidate) = self.fixed_round_candidate(&shape, prefixes, values, age) {
+                if let Some(candidate) = self.fixed_round_candidate(&shape, prefixes, values, age, &mut dp_scratch) {
                     output.push(candidate);
                 }
                 continue;
@@ -1050,4 +1196,109 @@ impl RequestScheduler {
 /// Expected tokens from a round of `width` positions with powered prefix survival.
 pub(super) fn forecast_tokens(powered: &[f64], width: usize) -> f64 {
     f64::from(width != 0) + powered[..width.saturating_sub(1)].iter().sum::<f64>()
+}
+
+#[cfg(test)]
+mod fixed_round_dp_tests {
+    use super::*;
+
+    fn reference_dp(
+        offers: &[(usize, usize, f64)],
+        shape_batch: usize,
+        shape_tokens: usize,
+    ) -> Option<LaneMask> {
+        let (budget, minimum_rows, count, cardinality, stride, layers, maximum_length) =
+            fixed_round_dp_bounds(offers, shape_batch, shape_tokens);
+        let mut states: Vec<Option<(f64, LaneMask)>> = vec![None; layers * stride];
+        states[0] = Some((0.0, LaneMask::EMPTY));
+        for (index, &(slot, length, value)) in offers.iter().enumerate() {
+            let first = usize::from(cardinality);
+            let last = if cardinality { count.min(index + 1) } else { 0 };
+            for lanes in (first..=last).rev() {
+                let previous = if cardinality { lanes - 1 } else { 0 };
+                let lower = length + if cardinality { minimum_rows[previous] } else { 0 };
+                let upper = budget.min(
+                    length + if cardinality { previous * maximum_length } else { budget },
+                );
+                for rows in (lower..=upper).rev() {
+                    let Some((before, mask)) = states[previous * stride + rows - length] else {
+                        continue;
+                    };
+                    let candidate = (before + value, mask.with(slot));
+                    let destination = &mut states[lanes * stride + rows];
+                    if destination.is_none_or(|old: (f64, LaneMask)| {
+                        candidate.0 > old.0
+                            || candidate.0 == old.0
+                                && (candidate.1.count_ones() > old.1.count_ones()
+                                    || candidate.1.count_ones() == old.1.count_ones()
+                                        && candidate.1 < old.1)
+                    }) {
+                        *destination = Some(candidate);
+                    }
+                }
+            }
+        }
+        states
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then(a.1.count_ones().cmp(&b.1.count_ones()))
+                    .then(b.1.cmp(&a.1))
+            })
+            .map(|(_, mask)| mask)
+    }
+
+    #[test]
+    fn compact_fixed_round_dp_matches_reference_for_u64_and_wide_with_ties() {
+        let mut scratch = FixedRoundDpScratch::default();
+        // <= 64 slots with exact score and count ties, both cardinality=true and cardinality=false.
+        let low_offers = vec![
+            (1, 3, 2.0),
+            (4, 3, 2.0),
+            (7, 2, 2.0),
+            (12, 5, 4.0),
+            (19, 2, 2.0),
+            (31, 4, 3.0),
+            (63, 1, 1.0),
+        ];
+        for &(batch, tokens) in &[(2, 7), (3, 9), (4, 8), (6, 10), (3, 12)] {
+            let expected = reference_dp(&low_offers, batch, tokens);
+            let got_u64 = fixed_round_dp_u64(&low_offers, batch, tokens, &mut scratch.states_u64);
+            let got_wide = fixed_round_dp_wide(
+                &low_offers,
+                batch,
+                tokens,
+                &mut scratch.states_wide,
+                &mut scratch.arena,
+            );
+            assert_eq!(got_u64, expected, "u64 DP mismatch for batch={batch} tokens={tokens}");
+            assert_eq!(got_wide, expected, "wide DP mismatch for batch={batch} tokens={tokens}");
+        }
+
+        // > 64 slots (up to slot 320) with exact score and count ties across multi-word LaneMask.
+        let wide_offers = vec![
+            (3, 4, 3.0),
+            (64, 4, 3.0),
+            (65, 2, 1.5),
+            (128, 2, 1.5),
+            (192, 6, 4.5),
+            (255, 3, 2.25),
+            (320, 3, 2.25),
+        ];
+        for &(batch, tokens) in &[(2, 8), (3, 10), (4, 11), (5, 13)] {
+            let expected = reference_dp(&wide_offers, batch, tokens);
+            let got_wide = fixed_round_dp_wide(
+                &wide_offers,
+                batch,
+                tokens,
+                &mut scratch.states_wide,
+                &mut scratch.arena,
+            );
+            assert_eq!(
+                got_wide, expected,
+                "wide multi-word DP mismatch for batch={batch} tokens={tokens}"
+            );
+        }
+    }
 }
