@@ -15250,3 +15250,256 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
     );
     worker.scheduler.cancel(handle).unwrap();
 }
+
+#[test]
+fn vmm_sleep_and_wake_invalidate_input_mask_and_state_row_caches() {
+    use crate::execution::{CacheResetReport, SleepLevel, SleepOutcome, WakeOutcome};
+
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut next_fence = 1u64;
+
+    let run_decode_cycle = |worker: &mut Worker<'_>, next_fence: &mut u64| -> (bool, bool, bool, bool) {
+        let (incoming, _generation) = fixture.incoming(vec![1, 2, 3, 4], 4);
+        sender.send(vec![incoming]).unwrap();
+        assert!(matches!(worker.admit().unwrap(), ControlFlow::Continue(true)));
+
+        // Init -> Prefill (-> optional Snapshot) -> Decode 1 -> Decode 2.
+        let mut first_cycle_mask = false;
+        let mut first_cycle_state = false;
+        let decode1 = loop {
+            let step = worker.plan().unwrap().0.unwrap();
+            if step.kind == GraphKind::Decode {
+                break step;
+            }
+            let f = *next_fence;
+            *next_fence += 1;
+            worker.reserve_and_pack(&step, Fence(f)).unwrap();
+            let uploads = worker.inputs.as_ref().unwrap().uploads();
+            first_cycle_mask |= uploads.iter().any(|u| u.buffer == "sampling_grammar_mask");
+            first_cycle_state |= uploads.iter().any(|u| u.buffer == "request_state_rows");
+            let emitted = if step.kind.is_prefill() { Some(7) } else { None };
+            let comp = completion(worker, &step, f, emitted);
+            worker.complete(step.kind, comp).unwrap();
+        };
+        let f_dec1 = *next_fence;
+        *next_fence += 1;
+        worker.reserve_and_pack(&decode1, Fence(f_dec1)).unwrap();
+        let uploads1 = worker.inputs.as_ref().unwrap().uploads();
+        first_cycle_mask |= uploads1.iter().any(|u| u.buffer == "sampling_grammar_mask");
+        first_cycle_state |= uploads1.iter().any(|u| u.buffer == "request_state_rows");
+        let dec1_comp = completion(worker, &decode1, f_dec1, Some(8));
+        worker.complete(decode1.kind, dec1_comp).unwrap();
+
+        let decode2 = worker.plan().unwrap().0.unwrap();
+        assert_eq!(decode2.kind, GraphKind::Decode);
+        let f_dec2 = *next_fence;
+        *next_fence += 1;
+        worker.reserve_and_pack(&decode2, Fence(f_dec2)).unwrap();
+        let uploads2 = worker.inputs.as_ref().unwrap().uploads();
+        let dec2_mask = uploads2.iter().any(|u| u.buffer == "sampling_grammar_mask");
+        let dec2_state = uploads2.iter().any(|u| u.buffer == "request_state_rows");
+        let dec2_comp = completion(worker, &decode2, f_dec2, Some(0));
+        worker.complete(decode2.kind, dec2_comp).unwrap();
+        // Finish remaining tokens or cancel so scheduler returns to idle before sleep.
+        for active in worker.active.iter().flatten().map(|a| a.request).collect::<Vec<_>>() {
+            worker.scheduler.cancel(active).unwrap();
+        }
+        worker.active.fill_with(|| None);
+        worker.admissions.fill_with(|| None);
+        (first_cycle_mask, first_cycle_state, dec2_mask, dec2_state)
+    };
+
+    // Baseline before sleep: steady Decode 2 elides cached mask and live state rows.
+    let (dec1_mask, dec1_state, dec2_mask, dec2_state) = run_decode_cycle(&mut worker, &mut next_fence);
+    assert!(dec1_mask, "first decode must upload unconstrained grammar mask");
+    assert!(dec1_state, "first decode must upload request_state_rows");
+    assert!(!dec2_mask, "steady second decode should elide cached unconstrained mask");
+    assert!(!dec2_state, "steady second decode should elide cached request_state_rows");
+
+    // Across both Level 1 and Level 2 VMM sleep/wake cycles, device input shadows must be
+    // invalidated so the first post-wake request re-uploads mask and state-row tables.
+    struct TestSleepCtrl {
+        fail_local_admission: bool,
+    }
+    impl crate::execution::SleepController for TestSleepCtrl {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            if self.fail_local_admission {
+                return Err(Error::admission(
+                    crate::error::AdmissionError::Capacity,
+                    "simulated rank-0 host backup OOM",
+                ));
+            }
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 1 << 30,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: if level == SleepLevel::Level1 { 1 << 30 } else { 0 },
+            })
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            Ok(WakeOutcome {
+                restored_bytes: 1 << 30,
+            })
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            crate::execution::SleepStatus::default()
+        }
+    }
+
+    // 1. Recoverable multi-rank peer-sleep rollback (`sleep_peers` returns `Err(Error::Admission(_))`
+    //    after waking already-slept peers with freshly zeroed input buffers while rank 0 stays awake):
+    //    `commit_sleep_with_peers` must have invalidated input shadows *before* `sleep_peers` ran.
+    {
+        let reset = worker.scheduler.reset_prefix_cache().unwrap();
+        let ok_ctrl = TestSleepCtrl {
+            fail_local_admission: false,
+        };
+        let mut woke_peers = false;
+        let err = worker
+            .commit_sleep_with_peers(
+                &mut woke_peers,
+                SleepLevel::Level1,
+                &ok_ctrl,
+                CacheResetReport {
+                    evicted_checkpoints: reset.evicted_checkpoints,
+                    evicted_pages: reset.evicted_pages,
+                    evicted_snapshots: reset.evicted_snapshots,
+                    remaining_checkpoints: reset.remaining_checkpoints,
+                },
+                |_| {
+                    Err(Error::admission(
+                        crate::error::AdmissionError::Capacity,
+                        "simulated peer partial-sleep rollback",
+                    ))
+                },
+                |woke| {
+                    *woke = true;
+                    Ok(None)
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(_)));
+        assert!(!woke_peers, "sleep_peers already rolled back internally");
+        assert!(worker.sleeping_level().is_none());
+
+        let (post_dec1_mask, post_dec1_state, post_dec2_mask, post_dec2_state) =
+            run_decode_cycle(&mut worker, &mut next_fence);
+        assert!(
+            post_dec1_mask,
+            "peer-sleep rollback: first subsequent decode must re-upload sampling_grammar_mask"
+        );
+        assert!(
+            post_dec1_state,
+            "peer-sleep rollback: first subsequent decode must re-upload request_state_rows"
+        );
+        assert!(!post_dec2_mask);
+        assert!(!post_dec2_state);
+    }
+
+    // 2. Recoverable rank-0 local sleep rollback after peers slept: wakes peers and leaves caches invalidated.
+    {
+        let reset = worker.scheduler.reset_prefix_cache().unwrap();
+        let fail_ctrl = TestSleepCtrl {
+            fail_local_admission: true,
+        };
+        let mut woke_peers = false;
+        let err = worker
+            .commit_sleep_with_peers(
+                &mut woke_peers,
+                SleepLevel::Level1,
+                &fail_ctrl,
+                CacheResetReport {
+                    evicted_checkpoints: reset.evicted_checkpoints,
+                    evicted_pages: reset.evicted_pages,
+                    evicted_snapshots: reset.evicted_snapshots,
+                    remaining_checkpoints: reset.remaining_checkpoints,
+                },
+                |_| {
+                    Ok(Some(SleepOutcome {
+                        level: SleepLevel::Level1.as_u8(),
+                        reclaimed_bytes: 1 << 30,
+                        kept_mapped_bytes: 0,
+                        host_backup_bytes: 1 << 30,
+                    }))
+                },
+                |woke| {
+                    *woke = true;
+                    Ok(Some(WakeOutcome {
+                        restored_bytes: 1 << 30,
+                    }))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(_)));
+        assert!(woke_peers, "rank-0 admission rollback must wake sleeping peers");
+        assert!(worker.sleeping_level().is_none());
+
+        let (post_dec1_mask, post_dec1_state, post_dec2_mask, post_dec2_state) =
+            run_decode_cycle(&mut worker, &mut next_fence);
+        assert!(
+            post_dec1_mask,
+            "rank-0 rollback: first subsequent decode must re-upload sampling_grammar_mask"
+        );
+        assert!(
+            post_dec1_state,
+            "rank-0 rollback: first subsequent decode must re-upload request_state_rows"
+        );
+        assert!(!post_dec2_mask);
+        assert!(!post_dec2_state);
+    }
+
+    // 3. Full Level 1 and Level 2 sleep/wake cycles through `commit_sleep_with_peers` + `complete_wake_transition`.
+    let ok_ctrl = TestSleepCtrl {
+        fail_local_admission: false,
+    };
+    for level in [SleepLevel::Level1, SleepLevel::Level2] {
+        let reset = worker.scheduler.reset_prefix_cache().unwrap();
+        let sleep_report = worker
+            .commit_sleep_with_peers(
+                &mut (),
+                level,
+                &ok_ctrl,
+                CacheResetReport {
+                    evicted_checkpoints: reset.evicted_checkpoints,
+                    evicted_pages: reset.evicted_pages,
+                    evicted_snapshots: reset.evicted_snapshots,
+                    remaining_checkpoints: reset.remaining_checkpoints,
+                },
+                |_| Ok(None),
+                |_| Ok(None),
+            )
+            .unwrap();
+        assert_eq!(sleep_report.level, level.as_u8());
+        let wake_report = worker.complete_wake_transition(
+            WakeOutcome {
+                restored_bytes: 1 << 30,
+            },
+            None,
+        );
+        assert_eq!(wake_report.restored_bytes, 1 << 30);
+
+        let (post_dec1_mask, post_dec1_state, post_dec2_mask, post_dec2_state) =
+            run_decode_cycle(&mut worker, &mut next_fence);
+        assert!(
+            post_dec1_mask,
+            "{level:?}: first post-wake decode must re-upload sampling_grammar_mask"
+        );
+        assert!(
+            post_dec1_state,
+            "{level:?}: first post-wake decode must re-upload request_state_rows"
+        );
+        assert!(
+            !post_dec2_mask,
+            "{level:?}: second post-wake decode should resume eliding cached mask"
+        );
+        assert!(
+            !post_dec2_state,
+            "{level:?}: second post-wake decode should resume eliding cached request_state_rows"
+        );
+    }
+}

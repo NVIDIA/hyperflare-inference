@@ -2343,7 +2343,35 @@ impl<'a> Worker<'a> {
         self.scheduler.assert_idle()?;
         executor.synchronize_idle()?;
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
-        let peer = executor.sleep_peers(level, timeout)?;
+        self.commit_sleep_with_peers(
+            executor,
+            level,
+            controller.as_ref(),
+            reset,
+            |exec| exec.sleep_peers(level, timeout),
+            |exec| exec.wake_peers(level, std::time::Duration::from_secs(600)),
+        )
+    }
+
+    fn commit_sleep_with_peers<E>(
+        &mut self,
+        executor: &mut E,
+        level: crate::execution::SleepLevel,
+        controller: &dyn crate::execution::SleepController,
+        reset: crate::execution::CacheResetReport,
+        sleep_peers: impl FnOnce(&mut E) -> Result<Option<crate::execution::SleepOutcome>>,
+        wake_peers: impl FnOnce(&mut E) -> Result<Option<crate::execution::WakeOutcome>>,
+    ) -> Result<SleepReport> {
+        // VMM sleep unmaps non-weight device buffers (including grammar masks,
+        // live state-row tables, and page tables) that wake remaps freshly zeroed.
+        // Drop host-side device input shadows *before* `sleep_peers` so even a
+        // recoverable partial-peer sleep rollback (which wakes rolled-back peers
+        // with freshly zeroed input buffers while rank 0 stays awake) forces full
+        // re-upload on the next request across all ranks.
+        if let Some(inputs) = self.inputs.as_mut() {
+            inputs.invalidate_mask_caches();
+        }
+        let peer = sleep_peers(executor)?;
         let local = match controller.sleep(level) {
             Ok(local) => local,
             Err(err) => {
@@ -2351,8 +2379,7 @@ impl<'a> Worker<'a> {
                 // wake peers back up so the cluster returns cleanly to awake.
                 if peer.is_some()
                     && matches!(err, Error::Admission(_))
-                    && let Err(wake_err) =
-                        executor.wake_peers(level, std::time::Duration::from_secs(600))
+                    && let Err(wake_err) = wake_peers(executor)
                 {
                     return Err(Error::execution(
                         ExecutionError::Worker,
@@ -2364,6 +2391,19 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        Ok(self.complete_sleep_transition(level, local, peer, reset))
+    }
+
+    fn complete_sleep_transition(
+        &mut self,
+        level: crate::execution::SleepLevel,
+        local: crate::execution::SleepOutcome,
+        peer: Option<crate::execution::SleepOutcome>,
+        reset: crate::execution::CacheResetReport,
+    ) -> SleepReport {
+        if let Some(inputs) = self.inputs.as_mut() {
+            inputs.invalidate_mask_caches();
+        }
         let reclaimed_bytes = local
             .reclaimed_bytes
             .saturating_add(peer.map_or(0, |p| p.reclaimed_bytes));
@@ -2380,14 +2420,14 @@ impl<'a> Worker<'a> {
             kept_mapped_bytes,
             host_backup_bytes,
         });
-        Ok(SleepReport {
+        SleepReport {
             level: level.as_u8(),
             reclaimed_bytes,
             kept_mapped_bytes,
             host_backup_bytes,
             evicted_checkpoints: reset.evicted_checkpoints,
             evicted_pages: reset.evicted_pages,
-        })
+        }
     }
 
     fn handle_wake(&mut self, executor: &mut RankExecutor) -> Result<WakeReport> {
@@ -2428,12 +2468,23 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        Ok(self.complete_wake_transition(local, peer))
+    }
+
+    fn complete_wake_transition(
+        &mut self,
+        local: crate::execution::WakeOutcome,
+        peer: Option<crate::execution::WakeOutcome>,
+    ) -> WakeReport {
+        if let Some(inputs) = self.inputs.as_mut() {
+            inputs.invalidate_mask_caches();
+        }
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
         self.draining_for_sleep = false;
         self.set_sleep_status(crate::execution::SleepStatus::default());
-        Ok(WakeReport { restored_bytes })
+        WakeReport { restored_bytes }
     }
 
     fn sleep_step(&mut self, executor: &mut RankExecutor) -> Result<std::ops::ControlFlow<()>> {
@@ -4435,14 +4486,20 @@ impl<'a> Worker<'a> {
                 });
             }
         }
-        if executor.submit_step(
-            graph,
-            &uploads,
-            empty_queue,
-            feedback,
-        )? != Some(fence)
-        {
-            return Err("executor refused a reserved scheduler submission".into());
+        match executor.submit_step(graph, &uploads, empty_queue, feedback) {
+            Ok(Some(submitted)) if submitted == fence => {}
+            Ok(_) => {
+                if let Some(inputs) = self.inputs.as_mut() {
+                    inputs.invalidate_mask_caches();
+                }
+                return Err("executor refused a reserved scheduler submission".into());
+            }
+            Err(err) => {
+                if let Some(inputs) = self.inputs.as_mut() {
+                    inputs.invalidate_mask_caches();
+                }
+                return Err(err);
+            }
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         self.metrics

@@ -603,3 +603,383 @@ fn compaction_into_unready_or_deferred_heir_preserves_lineage_for_later_publicat
     assert_eq!(pub_d2.ancestors, [h.key_at(64).unwrap()]);
     assert_eq!(s2.compacted_ancestors(d2), [h.key_at(128).unwrap()]);
 }
+
+#[test]
+fn record_evictions_fork_heir_reoffer_matches_verbatim_publication_oracle() {
+    fn build_scenario() -> (
+        RequestScheduler,
+        Vec<(CheckpointId, CheckpointId, CheckpointId)>,
+        Vec<CheckpointId>,
+        crate::cache::EvictionReport,
+    ) {
+        let mut s = scheduler(2, 4_096, 128);
+        s.enable_publications();
+        s.enable_evictions();
+
+        // Build 4 roots, each with an un-offered fork node below it, two branches under each
+        // fork (one with an un-offered interior node between the fork and an offered descendant,
+        // and one with a deeper offered grandchild), plus one already-queued publication and one
+        // retired stale ID in `publications` to exercise `record_publication`'s `retain` path.
+        let mut roots = Vec::new();
+        let mut forks = Vec::new();
+        let mut next_page = 0u32;
+        let mut take_pages = |n: u32| -> Vec<u32> {
+            let out: Vec<u32> = (next_page..next_page + n).collect();
+            next_page += n;
+            out
+        };
+        for session in 0..4u32 {
+            let mut h_a = PrefixHistory::new([9; 32]);
+            h_a.append(
+                &(0..320u32).map(|t| session * 1000 + t).collect::<Vec<_>>(),
+                &[],
+            )
+            .unwrap();
+            let mut h_b = PrefixHistory::new([9; 32]);
+            let mut b_toks: Vec<u32> = (0..128u32).map(|t| session * 1000 + t).collect();
+            b_toks.extend((0..192u32).map(|t| 50_000 + session * 1000 + t));
+            h_b.append(&b_toks, &[]).unwrap();
+
+            let p_root = take_pages(1);
+            let root = publish(&mut s, &h_a, None, 64, &p_root, 0);
+            s.record_publication(root);
+
+            // Fork node is NOT offered yet; retiring `root` promotes `fork` as a fork heir.
+            let p_fork = take_pages(1);
+            let fork = publish(&mut s, &h_a, Some(root), 128, &p_fork, 0);
+
+            // Branch A: fork -> un-offered mid -> offered leaf -> offered grandchild.
+            let p_mid = take_pages(1);
+            let mid = publish(&mut s, &h_a, Some(fork), 192, &p_mid, 0);
+            let p_a1 = take_pages(1);
+            let a1 = publish(&mut s, &h_a, Some(mid), 256, &p_a1, 0);
+            s.record_publication(a1);
+            let p_a2 = take_pages(1);
+            let a2 = publish(&mut s, &h_a, Some(a1), 320, &p_a2, 0);
+            s.record_publication(a2);
+
+            // Branch B: fork -> offered leaf -> offered grandchild.
+            let p_b1 = take_pages(1);
+            let b1 = publish(&mut s, &h_b, Some(fork), 192, &p_b1, 0);
+            s.record_publication(b1);
+            let p_b2 = take_pages(1);
+            let b2 = publish(&mut s, &h_b, Some(b1), 256, &p_b2, 0);
+            s.record_publication(b2);
+
+            roots.push((root, a1, b1));
+            forks.push(fork);
+        }
+
+        // Drain initial publications, then pre-fill `2 * limits.snapshots` non-live stale IDs
+        // (including `999_999`) plus one live branch leaf so `record_publication`'s `retain`
+        // threshold (`publications.len() >= 2 * limits.snapshots`) actually triggers during
+        // `record_evictions` and exercises the `queued_publications` / `retain` invariant.
+        let _ = s.take_publications();
+        let retain_threshold = 2 * s.limits.snapshots as usize;
+        for raw in 0..retain_threshold.saturating_sub(1) {
+            s.publications.push(CheckpointId::new(900_000 + raw as u64));
+        }
+        s.publications.push(CheckpointId::new(999_999));
+        s.publications.push(roots[0].1);
+        assert!(s.publications.len() >= retain_threshold);
+
+        let mut retired = Vec::new();
+        for (idx, &(root, _, _)) in roots.iter().enumerate() {
+            let key = s.cache.checkpoint(root).unwrap().prefix();
+            retired.push(crate::cache::RetiredResources {
+                checkpoint: root,
+                key,
+                heir: Some(forks[idx]),
+                pages: Vec::new(),
+                snapshot: SnapshotId(0),
+                retire_after: Fence(0),
+            });
+        }
+        let report = crate::cache::EvictionReport {
+            retired,
+            pages_scheduled: 0,
+            snapshots_scheduled: 0,
+        };
+        (s, roots, forks, report)
+    }
+
+    // Independent verbatim reference oracle using full `publication(child)` calls on a twin
+    // scheduler, verified unconditionally in both debug and `--release` builds (not just
+    // `debug_assert_eq!`).
+    let (mut fast_s, roots, forks, report) = build_scenario();
+    let (mut oracle_s, _, _, oracle_report) = build_scenario();
+
+    fast_s.record_evictions(&report);
+    {
+        let mut retired_heir = std::collections::HashMap::new();
+        let mut offered = Vec::with_capacity(oracle_report.retired.len());
+        for retired in &oracle_report.retired {
+            oracle_s.pending_reoffers.remove(&retired.checkpoint);
+            offered.push(oracle_s.offered_publications.remove(&retired.checkpoint));
+            if let Some(heir) = retired.heir {
+                retired_heir.insert(retired.checkpoint, heir);
+            }
+        }
+        for (retired, was_offered) in oracle_report.retired.iter().zip(offered) {
+            let mut inherited = oracle_s
+                .compacted_ancestors
+                .remove(&retired.checkpoint)
+                .unwrap_or_default();
+            if was_offered {
+                inherited.push(retired.key);
+            }
+            if !inherited.is_empty()
+                && let Some(mut survivor) = retired.heir
+            {
+                while let Some(&next) = retired_heir.get(&survivor) {
+                    survivor = next;
+                }
+                if oracle_s.cache.checkpoint(survivor).is_ok() {
+                    let entry = oracle_s.compacted_ancestors.entry(survivor).or_default();
+                    entry.extend(inherited);
+                    entry.sort_unstable_by(|a, b| b.consumed_tokens.cmp(&a.consumed_tokens));
+                    entry.dedup();
+                    if entry.len() > MAX_COMPACTED_ANCESTORS_PER_NODE {
+                        entry.truncate(MAX_COMPACTED_ANCESTORS_PER_NODE);
+                        if oracle_s.track_evictions {
+                            oracle_s.evictions_lost = true;
+                        }
+                    }
+                }
+            }
+        }
+        for retired in &oracle_report.retired {
+            let mut heir = retired.heir;
+            while let Some(id) = heir {
+                if oracle_s.offered_publications.contains(&id) {
+                    break;
+                }
+                if oracle_s
+                    .cache
+                    .checkpoint(id)
+                    .is_ok_and(|node| node.ready() && node.child_count() > 1)
+                {
+                    oracle_s.record_publication(id);
+                    let key = oracle_s.cache.checkpoint(id).unwrap().prefix();
+                    let mut reoffer = Vec::new();
+                    for &child in &oracle_s.offered_publications {
+                        if !oracle_s.publications.contains(&child)
+                            && oracle_s
+                                .publication(child)
+                                .is_some_and(|node| node.parent() == Some(key))
+                        {
+                            reoffer.push(child);
+                        }
+                    }
+                    oracle_s.publications.extend(reoffer);
+                    break;
+                }
+                heir = oracle_s.cache.single_child(id);
+            }
+            let heir = heir
+                .filter(|heir| {
+                    oracle_s
+                        .cache
+                        .checkpoint(*heir)
+                        .is_ok_and(|node| node.ready())
+                })
+                .and_then(|heir| oracle_s.publication(heir));
+            if oracle_s.evictions.len() >= 2 * oracle_s.limits.snapshots as usize {
+                oracle_s.evictions.remove(0);
+                oracle_s.evictions_lost = true;
+            }
+            oracle_s.evictions.push(EvictedCheckpoint {
+                key: retired.key,
+                heir,
+            });
+        }
+    }
+
+    assert!(
+        !fast_s.publications.contains(&CheckpointId::new(999_999)),
+        "record_publication retain must drop stale IDs once publications >= 2 * limits.snapshots"
+    );
+    assert!(
+        fast_s.publications.contains(&roots[0].1),
+        "live pre-queued leaf must survive record_publication retain"
+    );
+    assert_eq!(
+        fast_s.publications, oracle_s.publications,
+        "fast fork-heir reoffer queue must match verbatim publication() oracle in exact order"
+    );
+    let fast_pubs = fast_s.take_publications();
+    let oracle_pubs = oracle_s.take_publications();
+    assert_eq!(
+        fast_pubs, oracle_pubs,
+        "materialized publications must match verbatim publication() oracle bit-for-bit"
+    );
+    assert_eq!(
+        fast_s.take_evictions(),
+        oracle_s.take_evictions(),
+        "eviction notices must match verbatim oracle bit-for-bit"
+    );
+    for (idx, &(_, a1, b1)) in roots.iter().enumerate() {
+        let fork = forks[idx];
+        assert!(
+            fast_pubs.iter().any(|p| p.id == fork),
+            "fork heir {fork:?} missing"
+        );
+        assert_eq!(
+            fast_pubs.iter().filter(|p| p.id == a1).count(),
+            1,
+            "a1 {a1:?} must be queued exactly once"
+        );
+        assert_eq!(
+            fast_pubs.iter().filter(|p| p.id == b1).count(),
+            1,
+            "b1 {b1:?} must be queued exactly once"
+        );
+    }
+}
+
+#[test]
+fn fast_checkpoint_hasher_is_process_seeded_and_consistent() {
+    use std::hash::{BuildHasher, Hash};
+
+    let b1 = FastSchedulerBuildHasher::default();
+    let b2 = FastSchedulerBuildHasher::default();
+    assert_eq!(b1.seed, b2.seed, "process seed must be stable across maps");
+    // Unconditional non-zero check against a hardcoded-0 seed (`RandomState` produces 0 with P=2^-64).
+    assert_ne!(b1.seed, 0, "process seed must come from RandomState, not 0");
+
+    let mut set = FastCheckpointSet::default();
+    for raw in 1u64..=128 {
+        assert!(set.insert(CheckpointId::new(raw)));
+    }
+    for raw in 1u64..=128 {
+        assert!(set.contains(&CheckpointId::new(raw)));
+    }
+
+    let hash_with_seed = |seed: u64, key: u64| {
+        let mut h = FastSchedulerHasher::new(seed);
+        CheckpointId::new(key).hash(&mut h);
+        h.finish()
+    };
+
+    // Stability across BuildHasher instances and unconditional divergence from fixed seeds.
+    let keys = [0u64, 1, 42, 1_024, u64::MAX];
+    for &k in &keys {
+        assert_eq!(
+            b1.hash_one(CheckpointId::new(k)),
+            b2.hash_one(CheckpointId::new(k))
+        );
+    }
+    let process_digests: Vec<u64> = keys
+        .iter()
+        .map(|&k| b1.hash_one(CheckpointId::new(k)))
+        .collect();
+    let zero_digests: Vec<u64> = keys.iter().map(|&k| hash_with_seed(0, k)).collect();
+    let one_digests: Vec<u64> = keys.iter().map(|&k| hash_with_seed(1, k)).collect();
+    let golden_digests: Vec<u64> = keys
+        .iter()
+        .map(|&k| hash_with_seed(0x9e37_79b9_7f4a_7c15, k))
+        .collect();
+    assert_ne!(
+        process_digests, zero_digests,
+        "process-seeded hasher must not equal unseeded (seed=0) digests"
+    );
+    assert_ne!(
+        zero_digests, one_digests,
+        "distinct seeds must produce distinct digest vectors"
+    );
+    assert_ne!(
+        one_digests, golden_digests,
+        "distinct seeds must produce distinct digest vectors"
+    );
+}
+
+#[test]
+#[ignore = "CPU release microbenchmark for sharing::record_evictions fork-heir re-offering at 2,048 checkpoints"]
+fn bench_sharing_record_evictions_fork_heir_c2048() {
+    use std::time::Instant;
+
+    const SESSIONS: usize = 64;
+    const TURNS_PER_BRANCH: usize = 15; // 64 * (2 + 2*15) = 2,048 checkpoints
+    const TOTAL_SNAPS: u32 = (SESSIONS * (2 + 2 * TURNS_PER_BRANCH) + 64) as u32;
+    const TOTAL_PAGES: u32 = TOTAL_SNAPS + 64;
+
+    let mut s = scheduler(2, TOTAL_PAGES, TOTAL_SNAPS);
+    s.enable_publications();
+    s.enable_evictions();
+
+    let mut next_page = 0u32;
+    let mut roots = Vec::with_capacity(SESSIONS);
+    let mut forks = Vec::with_capacity(SESSIONS);
+    for sess in 0..SESSIONS {
+        let mut h_a = PrefixHistory::new([9; 32]);
+        let mut h_b = PrefixHistory::new([9; 32]);
+        let shared: Vec<u32> = (0..128u32).map(|t| (sess as u32) * 100_000 + t).collect();
+        h_a.append(&shared, &[]).unwrap();
+        h_b.append(&shared, &[]).unwrap();
+        let a_tail: Vec<u32> = (0..(TURNS_PER_BRANCH as u32 * 64))
+            .map(|t| 10_000_000 + (sess as u32) * 100_000 + t)
+            .collect();
+        let b_tail: Vec<u32> = (0..(TURNS_PER_BRANCH as u32 * 64))
+            .map(|t| 20_000_000 + (sess as u32) * 100_000 + t)
+            .collect();
+        h_a.append(&a_tail, &[]).unwrap();
+        h_b.append(&b_tail, &[]).unwrap();
+
+        let root = publish(&mut s, &h_a, None, 64, &[next_page], 0);
+        next_page += 1;
+        s.record_publication(root);
+
+        // Un-offered fork node whose parent `root` will be retired.
+        let fork = publish(&mut s, &h_a, Some(root), 128, &[next_page], 0);
+        next_page += 1;
+
+        let mut prev_a = fork;
+        let mut prev_b = fork;
+        for turn in 1..=TURNS_PER_BRANCH {
+            let end = 128 + (turn as u64) * 64;
+            let ca = publish(&mut s, &h_a, Some(prev_a), end, &[next_page], 0);
+            next_page += 1;
+            s.record_publication(ca);
+            prev_a = ca;
+
+            let cb = publish(&mut s, &h_b, Some(prev_b), end, &[next_page], 0);
+            next_page += 1;
+            s.record_publication(cb);
+            prev_b = cb;
+        }
+        roots.push((root, s.cache.checkpoint(root).unwrap().prefix()));
+        forks.push(fork);
+    }
+
+    // Drain initial publications, keep 64 publications already queued to model an active
+    // host-store backlog, then trigger fork-heir promotions across 32 roots.
+    let _ = s.take_publications();
+    let retired: Vec<crate::cache::RetiredResources> = (0..32)
+        .map(|i| crate::cache::RetiredResources {
+            checkpoint: roots[i].0,
+            key: roots[i].1,
+            heir: Some(forks[i]),
+            pages: Vec::new(),
+            snapshot: SnapshotId(0),
+            retire_after: Fence(0),
+        })
+        .collect();
+    let report = crate::cache::EvictionReport {
+        retired,
+        pages_scheduled: 0,
+        snapshots_scheduled: 0,
+    };
+
+    let t0 = Instant::now();
+    s.record_evictions(&report);
+    let reoffer_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let queued = s.publications.len();
+    let chk: u64 = s
+        .publications
+        .iter()
+        .enumerate()
+        .fold(0u64, |acc, (idx, id)| {
+            acc.wrapping_add(id.value().wrapping_mul((idx as u64) + 1))
+        });
+    println!("SHARING_BENCH reoffer_ms={reoffer_ms:.3} queued={queued} chk={chk}");
+}
