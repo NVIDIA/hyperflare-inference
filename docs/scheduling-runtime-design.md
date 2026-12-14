@@ -602,12 +602,19 @@ while synchronizing every cross-rank collective graph through
 - **Deterministic wave election (`decide_dp_ep_wave`):** elects `Stop`, `Idle`,
   same-`CollectiveClass` single-strip `Hetero` waves (gated strictly on
   `ep_max_local_tokens > 0` and fleet effective tokens `<= ep_hetero_recv_tokens`,
-  failing closed to `Homogeneous` when `ep_max_local_tokens == 0`), or
-  `Homogeneous` waves. Bounded starvation guards yield to decode once
-  `max_decode_wait >= MAX_DECODE_WAIT_WAVES` (`2`) unless a waiting prefill has
-  strictly greater excess wait beyond `MAX_PREFILL_WAIT_WAVES` (`3`), sorting
-  contending ranks by wait age so neither incompatible prefills nor decode can
-  starve.
+  failing closed to `Homogeneous` when `ep_max_local_tokens == 0`),
+  `Homogeneous` waves, or paired two-phase `SplitSpeculative` waves when the
+  elected decode bucket resolves to a `SplitLadder`. Bounded starvation guards
+  yield to decode once `max_decode_wait >= MAX_DECODE_WAIT_WAVES` (`2`) unless
+  a waiting prefill has strictly greater excess wait beyond
+  `MAX_PREFILL_WAIT_WAVES` (`3`), sorting contending ranks by wait age so
+  neither incompatible prefills nor decode can starve. For wide
+  `SplitSpeculative` waves, all `W` ranks launch phase-1 `SplitProposal`
+  (`CollectiveClass::DraftOnly`), exchange per-rank verifier selections at
+  `agree_split_verify` (executing heterogeneous `FullMainOnly` verifiers when
+  every chosen verifier is single-strip within `ep_hetero_recv_tokens`, or
+  failing closed to the homogeneous max-demand verifier), and launch phase-2
+  `SplitVerify`.
 - **Dual-mode Narrow/Wide serving (`ExecutionMode::{Narrow, Wide}`):** on
   dual-catalog DP-EP cores (`dp_ep_narrow_max_fleet_concurrency > 0` with
   matching `narrow-*` graphs), `DualModeIngress` starts in `Narrow` mode and
@@ -618,11 +625,15 @@ while synchronizing every cross-rank collective graph through
   swaps its scheduler between isolated Narrow and Wide `SchedulerCatalog`
   snapshots via `swap_catalog` and sets `coordinated_preemption = true` in
   Narrow mode so ranks never preempt independently.
-  - **Five lockstep barriers (`DpEpCoordinator`):** `agree_narrow_cycle`
+  - **Lockstep Narrow barriers (`DpEpCoordinator`):** `agree_narrow_cycle`
     verifies active/parked/pending counts and `narrow_queue_fingerprint` across
     all ranks, merges cancel masks (`NarrowCancelMasks`) and local reservation
     pressure (`NarrowReservationPressure`), and elects `Stop`, `Idle`,
     `Cancel`, `Preempt` (on `newest_preemptable_decode_slot`),
+    `SplitSpeculative` (lockstep `narrow-packed-proposal*` followed by rank-0
+    authoritative midpoint broadcast via `agree_narrow_split_verify` carrying
+    the chosen verifier, agreed per-lane query lengths, proposal confidence,
+    and optional `packed_grammar_drafts`, then lockstep `narrow-packed-verify*`),
     `RetryDeferred`, `AdmitBatch`, `Step`, or `TransitionToWide`.
     `agree_narrow_prefix` and `agree_narrow_commit` enforce unanimous prefix
     lookup and Stage-2 commit consensus (`RetryCold` rollback on any rank's

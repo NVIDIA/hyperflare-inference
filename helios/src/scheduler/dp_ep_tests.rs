@@ -791,3 +791,116 @@ fn retarget_split_verify_locked_enforces_agreed_lengths_and_host_budget() {
     assert_eq!(locked_gpu.lanes[0].tokens, 8);
     assert_eq!(locked_gpu.lanes[1].tokens, 8);
 }
+
+#[test]
+fn fixed_width_host_split_retarget_enforces_packed_budget_single_gpu_and_narrow() {
+    let make_graph = |name: &str, kind: GraphKind, b: usize, w: usize, p: usize, d: usize, conf: usize| {
+        crate::execution::GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: w,
+            prefill_capacity: 0,
+            packed_token_capacity: p,
+            draft_tokens: d,
+            confidence_width: conf,
+            estimated_duration_ns: 0,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        }
+    };
+    let graphs = vec![
+        make_graph("init", GraphKind::Init, 4, 1, 0, 0, 0),
+        make_graph("snapshot", GraphKind::Snapshot, 4, 1, 0, 0, 0),
+        make_graph("prefill64", GraphKind::Prefill, 1, 64, 0, 0, 0),
+        make_graph("speculative1x1", GraphKind::Speculative, 1, 1, 1, 0, 0),
+        make_graph("speculative4x1", GraphKind::Speculative, 4, 1, 4, 0, 0),
+        make_graph("packed-proposal4x8-drafts7", GraphKind::Speculative, 4, 8, 4, 7, 7),
+        make_graph("packed-verify4x8-drafts7-tokens8", GraphKind::Speculative, 4, 8, 8, 7, 0),
+        make_graph("packed-verify4x8-drafts7-tokens16", GraphKind::Speculative, 4, 8, 16, 7, 0),
+        make_graph("packed-verify4x8-drafts7-tokens32", GraphKind::Speculative, 4, 8, 32, 7, 0),
+    ];
+    let limits = SchedulerLimits {
+        request_slots: 4,
+        max_active: 4,
+        max_sequence_tokens: 256,
+        prefill_chunk_size: 64,
+        pages: 32,
+        snapshots: 4,
+    };
+    let mut caps = scheduler(4, 32, 4).capabilities;
+    caps.completion_token_capacity = 8;
+    caps.vocabulary = 128;
+    caps.page_tokens = 8;
+    caps.vision = crate::model::VisionCapabilities::disabled();
+    caps.draft_pages_per_request = 1;
+    caps.completion_inputs = Vec::new();
+    caps.speculative_allocations = vec![
+        (4, 7, 8, 8, crate::execution::PrefixAllocation::Host),
+        (4, 7, 8, 16, crate::execution::PrefixAllocation::Host),
+        (4, 7, 8, 32, crate::execution::PrefixAllocation::Host),
+    ];
+    caps.state_rows_per_request = Some(1);
+    caps.core_parameters = Vec::new();
+
+    let mut sched = RequestScheduler::new([1u8; 32], limits, caps).unwrap();
+    sched.graph_durations(&graphs).unwrap();
+    sched.enable_speculation(&[1, 8]).unwrap();
+    sched.fixed_speculative_width(Some(8)).unwrap();
+    sched.prefill_graphs(&[64]).unwrap();
+    sched.speculative_graphs(&[(1, 1), (4, 1), (4, 8)]).unwrap();
+
+    let handles: Vec<_> = (0..4).map(|_| sched.admit(spec(8, 32)).unwrap()).collect();
+    init(&mut sched, 1);
+    let mut fence = 2u64;
+    for h in handles {
+        let pf = sched.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+        sched.commit(&pf, Fence(fence)).unwrap();
+        sched
+            .complete(Fence(fence), &records(h, fence, 8, 1, 7, 1), Default::default())
+            .unwrap();
+        fence += 1;
+        while let Some(local) = sched.plan_rank_local() {
+            sched.commit(&local, Fence(fence)).unwrap();
+            let recs = state_records(&sched, &local, fence);
+            sched.complete(Fence(fence), &recs, Default::default()).unwrap();
+            fence += 1;
+        }
+    }
+
+    // plan_speculative_shape under fixed width must still fit Host packed capacity (16 < 4 * 8).
+    let small_planned = sched.plan_speculative_shape(4, 8, 7, 16).unwrap();
+    let small_sum: usize = small_planned.lanes.iter().map(|l| l.tokens).sum();
+    assert!(
+        small_sum <= 16 && small_planned.lanes.iter().all(|l| l.tokens >= 1),
+        "fixed-width Host plan_speculative_shape must fit P=16, got {:?}",
+        small_planned.lanes.iter().map(|l| l.tokens).collect::<Vec<_>>()
+    );
+
+    // Full P=32 plan retargeted down to P=8 and P=16 under fixed width must fit P on both
+    // single-GPU/Wide (None) and Narrow agreed replay (Some(&agreed_lens)).
+    let mut plan = sched.plan_speculative_shape(4, 8, 7, 32).unwrap();
+    assert_eq!(plan.lanes.iter().map(|l| l.tokens).collect::<Vec<_>>(), vec![8, 8, 8, 8]);
+    sched.prepare_step_pages(&mut plan).unwrap();
+    for target_p in [8usize, 16] {
+        let single_gpu = sched
+            .retarget_split_verify(&plan, 4, 7, target_p, None)
+            .expect("fixed-width Host retarget must fit smaller verifier packed capacity");
+        let lens: Vec<usize> = single_gpu.lanes.iter().map(|l| l.tokens).collect();
+        let sum: usize = lens.iter().sum();
+        assert!(
+            sum <= target_p && lens.iter().all(|&t| t >= 1),
+            "fixed-width Host retarget to P={target_p} overflowed: {lens:?}"
+        );
+        // Narrow DP-EP peer replays rank 0's agreed lengths and must accept them cleanly.
+        let narrow_peer = sched
+            .retarget_split_verify(&plan, 4, 7, target_p, Some(&lens))
+            .expect("Narrow peer must accept rank-0 fixed-width Host retargeted lengths");
+        assert_eq!(
+            narrow_peer.lanes.iter().map(|l| l.tokens).collect::<Vec<_>>(),
+            lens
+        );
+    }
+}

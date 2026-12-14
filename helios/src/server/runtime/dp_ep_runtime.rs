@@ -2524,25 +2524,33 @@ fn build_packed_grammar_for_verify(
         .packed_grammar_layout()
         .ok_or("split verifier binds packed_grammar_mask without a validated layout")?;
     let drafts = drafts.ok_or("DP-EP split proposal completion lacks packed_grammar_drafts")?;
+    crate::model::validate_packed_grammar_drafts(worker.config, drafts)?;
     let active_slots = &mut worker.active;
     build_packed_grammar_buffers(
         layout,
         verify_plan,
         drafts,
         &worker.admissions,
-        |slot, draft_row, prefix_limit, out| {
-            let grammar = active_slots
+        |slot, draft_row, prefix_limit, admission_mask, out| {
+            if let Some(grammar) = active_slots
                 .get_mut(slot)
                 .and_then(Option::as_mut)
                 .and_then(|entry| entry.incoming.prompt.grammar.as_mut())
-                .ok_or("grammar-constrained active lane lacks a grammar matcher")?;
-            grammar.fill_packed_masks(
-                draft_row,
-                prefix_limit,
-                layout.width,
-                layout.mask_words,
-                out,
-            )?;
+            {
+                grammar.fill_packed_masks(
+                    draft_row,
+                    prefix_limit,
+                    layout.width,
+                    layout.mask_words,
+                    out,
+                )?;
+            } else {
+                super::super::split_speculative::fill_one_shot_packed_mask(
+                    admission_mask,
+                    layout,
+                    out,
+                );
+            }
             Ok(())
         },
     )
@@ -2665,6 +2673,9 @@ fn execute_split_speculative_wave<B: RankBackend>(
         Err(err) => {
             if let Some(prepared) = prepared_pages.take() {
                 worker.scheduler.rollback_step_pages(prepared);
+                if let Some(inputs) = worker.inputs.as_mut() {
+                    inputs.invalidate_page_cache();
+                }
             }
             coordinator.abort(err.clone());
             return Err(err);
@@ -2679,6 +2690,9 @@ fn execute_split_speculative_wave<B: RankBackend>(
         Err(err) => {
             if let Some(prepared) = prepared_pages.take() {
                 worker.scheduler.rollback_step_pages(prepared);
+                if let Some(inputs) = worker.inputs.as_mut() {
+                    inputs.invalidate_page_cache();
+                }
             }
             return Err(err);
         }
@@ -2704,9 +2718,6 @@ fn execute_split_speculative_wave<B: RankBackend>(
                     &verify_plan,
                     prop_completion.packed_grammar_drafts.as_deref(),
                 )?;
-                let verify_fence = backend.next_fence()?;
-                worker.scheduler.commit(&verify_plan, verify_fence)?;
-                prepared_pages = None;
                 {
                     let inputs = worker
                         .inputs
@@ -2723,6 +2734,9 @@ fn execute_split_speculative_wave<B: RankBackend>(
                         &packed_rows,
                     )?;
                 }
+                let verify_fence = backend.next_fence()?;
+                worker.scheduler.commit(&verify_plan, verify_fence)?;
+                prepared_pages = None;
                 let requires_empty_queue =
                     worker.scheduler.plan_requires_empty_queue(&verify_plan);
                 let blocks_following =
@@ -2772,6 +2786,9 @@ fn execute_split_speculative_wave<B: RankBackend>(
         Err(err) => {
             if let Some(prepared) = prepared_pages.take() {
                 worker.scheduler.rollback_step_pages(prepared);
+                if let Some(inputs) = worker.inputs.as_mut() {
+                    inputs.invalidate_page_cache();
+                }
             }
             coordinator.abort(err.clone());
             Err(err)
@@ -2830,6 +2847,9 @@ fn execute_narrow_split_speculative<B: RankBackend>(
             if let Err(err) = coordinator.agree_narrow_prepare(rank, Ok(())) {
                 if let Some(prepared) = prepared_pages.take() {
                     worker.scheduler.rollback_step_pages(prepared);
+                    if let Some(inputs) = worker.inputs.as_mut() {
+                        inputs.invalidate_page_cache();
+                    }
                 }
                 return Err(err);
             }
@@ -2838,6 +2858,9 @@ fn execute_narrow_split_speculative<B: RankBackend>(
         Err(err) => {
             if let Some(prepared) = prepared_pages.take() {
                 worker.scheduler.rollback_step_pages(prepared);
+                if let Some(inputs) = worker.inputs.as_mut() {
+                    inputs.invalidate_page_cache();
+                }
             }
             return Err(coordinator
                 .agree_narrow_prepare(rank, Err(err.clone()))
@@ -2933,6 +2956,9 @@ fn execute_narrow_split_speculative<B: RankBackend>(
         Err(err) => {
             if let Some(prepared) = prepared_pages.take() {
                 worker.scheduler.rollback_step_pages(prepared);
+                if let Some(inputs) = worker.inputs.as_mut() {
+                    inputs.invalidate_page_cache();
+                }
             }
             coordinator.abort(err.clone());
             return Err(err);
@@ -2946,6 +2972,9 @@ fn execute_narrow_split_speculative<B: RankBackend>(
         Err(err) => {
             if let Some(prepared) = prepared_pages.take() {
                 worker.scheduler.rollback_step_pages(prepared);
+                if let Some(inputs) = worker.inputs.as_mut() {
+                    inputs.invalidate_page_cache();
+                }
             }
             return Err(err);
         }
@@ -2968,9 +2997,6 @@ fn execute_narrow_split_speculative<B: RankBackend>(
             &verify_plan,
             agreed.packed_grammar_drafts.as_deref(),
         )?;
-        let verify_fence = backend.next_fence()?;
-        worker.scheduler.commit(&verify_plan, verify_fence)?;
-        prepared_pages = None;
         {
             let inputs = worker
                 .inputs
@@ -2987,6 +3013,9 @@ fn execute_narrow_split_speculative<B: RankBackend>(
                 &packed_rows,
             )?;
         }
+        let verify_fence = backend.next_fence()?;
+        worker.scheduler.commit(&verify_plan, verify_fence)?;
+        prepared_pages = None;
         let requires_empty_queue = worker.scheduler.plan_requires_empty_queue(&verify_plan);
         let blocks_following = worker.scheduler.submitted_step(verify_fence)?.requires_feedback;
         Ok((
@@ -3004,6 +3033,9 @@ fn execute_narrow_split_speculative<B: RankBackend>(
         Err(err) => {
             if let Some(prepared) = prepared_pages.take() {
                 worker.scheduler.rollback_step_pages(prepared);
+                if let Some(inputs) = worker.inputs.as_mut() {
+                    inputs.invalidate_page_cache();
+                }
             }
             return Err(coordinator
                 .agree_narrow_prepare(rank, Err(err.clone()))
@@ -3563,7 +3595,7 @@ mod tests {
             let slots_cap = config.limits.request_capacity();
             let words = config.contract.vocabulary.div_ceil(32);
             let eos = config.eos_token_ids[0];
-            let packed_grammar_layout = manifest.packed_grammar_layout();
+            let packed_grammar_layout = manifest.packed_grammar_layout().unwrap();
             let packed_grammar_mask = packed_grammar_layout.map_or_else(Vec::new, |layout| {
                 // Zero-initialized on device (= deny all before upload), matching real CUDA bootstrap.
                 vec![0i32; layout.batch_capacity * layout.width * layout.mask_words]
@@ -10167,6 +10199,8 @@ mod tests {
             plot_sum > 0.0,
             "replay_completed must record full step_prefill into PrefillPlot even on rank-0 shadow lanes"
         );
+    }
+
     /// Dual-catalog DP4-EP4 fixture with split-only multi-token speculation and packed
     /// grammar masks across both Wide (`B in {1, 2, 4}`) and Narrow (`B in {1, 2}`) families
     /// and zero fused multi-token speculative graphs.

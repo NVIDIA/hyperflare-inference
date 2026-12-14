@@ -63,6 +63,7 @@ impl SplitCatalog {
     /// When `family_filter` is `None`, includes both wide (`false`) and narrow (`true`) families;
     /// when `Some(narrow)`, restricts the catalog strictly to that family.
     pub fn from_manifest(manifest: &ExecutionManifest, family_filter: Option<bool>) -> Self {
+        let split_pairs = manifest.split_pair_keys();
         let mut proposals: BTreeMap<(bool, usize, usize, usize), usize> = BTreeMap::new();
         let mut verifiers: BTreeMap<(bool, usize, usize, usize), Vec<SplitVerifyEntry>> =
             BTreeMap::new();
@@ -77,7 +78,7 @@ impl SplitCatalog {
                 graph.token_capacity,
                 graph.draft_tokens,
             );
-            match manifest.speculative_role(graph) {
+            match ExecutionManifest::speculative_role_with_pairs(graph, &split_pairs) {
                 Some(SpeculativeRole::SplitProposal) => {
                     proposals.entry(key).or_insert(index);
                 }
@@ -116,7 +117,7 @@ impl SplitCatalog {
                 .any(|entry| entry.binds_packed_grammar_mask)
         });
         let packed_grammar = if has_bound_packed_grammar {
-            manifest.packed_grammar_layout()
+            manifest.packed_grammar_layout().ok().flatten()
         } else {
             None
         };
@@ -170,11 +171,6 @@ impl SplitCatalog {
             }
         }
         shapes
-    }
-
-    #[cfg(test)]
-    pub fn packed_grammar_width(&self) -> usize {
-        self.packed_grammar.map_or(0, |layout| layout.width)
     }
 }
 
@@ -266,6 +262,8 @@ pub(crate) fn select_verify_entry<'a>(
     if measured.len() == candidates.len() {
         let mut best = &candidates[0];
         let mut best_rate = -1.0_f64;
+        // `candidates` is sorted strictly ascending by `packed_token_capacity`, so requiring
+        // strict relative improvement breaks ties in favor of the smallest packed capacity.
         for (entry, ns) in measured {
             let extra = entry
                 .packed_token_capacity
@@ -273,10 +271,7 @@ pub(crate) fn select_verify_entry<'a>(
                 .saturating_sub(live);
             let expected_tokens = live as f64 + prefix_sums[extra];
             let rate = expected_tokens / (ns as f64);
-            if rate > best_rate
-                || ((rate - best_rate).abs() <= f64::EPSILON
-                    && entry.packed_token_capacity < best.packed_token_capacity)
-            {
+            if best_rate < 0.0 || rate > best_rate * (1.0 + 1e-12) {
                 best_rate = rate;
                 best = entry;
             }
@@ -309,6 +304,25 @@ pub(crate) fn merge_phase_timing(verify: &mut ExecutionTiming, proposal: Executi
     verify.wall_ns = verify.wall_ns.saturating_add(proposal.wall_ns);
 }
 
+/// Populates a packed grammar mask buffer for a single-token one-shot mask (such as TMLv0
+/// `GuardAction::Mask`), writing position `0` from `one_shot_mask` (zero-padded to
+/// `layout.mask_words`) and neutralizing positions `1..layout.width` with `-1i32`.
+pub(crate) fn fill_one_shot_packed_mask(
+    one_shot_mask: &[i32],
+    layout: PackedGrammarLayout,
+    out: &mut [i32],
+) {
+    let words = layout.mask_words;
+    let copy_len = one_shot_mask.len().min(words).min(out.len());
+    out[..copy_len].copy_from_slice(&one_shot_mask[..copy_len]);
+    if copy_len < words && words <= out.len() {
+        out[copy_len..words].fill(0);
+    }
+    if words < out.len() {
+        out[words..].fill(-1i32);
+    }
+}
+
 /// Computes per-position `packed_grammar_mask` buffers for every active lane in `step` that
 /// enforces a grammar mask on device.
 pub(crate) fn build_packed_grammar_buffers<F>(
@@ -319,7 +333,7 @@ pub(crate) fn build_packed_grammar_buffers<F>(
     mut fill_slot: F,
 ) -> Result<Vec<(usize, Vec<i32>)>>
 where
-    F: FnMut(usize, &[i32], usize, &mut [i32]) -> Result<()>,
+    F: FnMut(usize, &[i32], usize, &[i32], &mut [i32]) -> Result<()>,
 {
     let row_words = layout
         .width
@@ -328,18 +342,18 @@ where
     let mut rows = Vec::new();
     for (row, lane) in step.lanes.iter().enumerate() {
         let slot = lane.request.slot as usize;
-        if !admissions
+        let Some(admission_mask) = admissions
             .get(slot)
             .and_then(Option::as_ref)
-            .is_some_and(|admission| admission.grammar.mask().is_some())
-        {
+            .and_then(|admission| admission.grammar.mask())
+        else {
             continue;
-        }
+        };
         let draft_row = drafts
             .get(row)
             .ok_or("split proposal drafts do not cover active lane row")?;
         let mut mask = vec![0i32; row_words];
-        fill_slot(slot, draft_row, lane.tokens, &mut mask)?;
+        fill_slot(slot, draft_row, lane.tokens, admission_mask, &mut mask)?;
         rows.push((row, mask));
     }
     Ok(rows)
@@ -463,7 +477,7 @@ mod tests {
                 estimated_duration_ns: 0,
                 input_bindings: if bind_mask {
                     vec![InputBinding {
-                        buffer_name: "packed_grammar_mask".into(),
+                        buffer_name: crate::execution::PACKED_GRAMMAR_MASK.into(),
                         host_offset: 0,
                         nbytes: 8 * 2 * 4,
                     }]
@@ -485,7 +499,7 @@ mod tests {
             async_transfers: None,
             buffers: vec![
                 BufferDescriptor {
-                    name: "packed_grammar_drafts".into(),
+                    name: crate::execution::PACKED_GRAMMAR_DRAFTS.into(),
                     address: 0x1000,
                     nbytes: 4 * 7 * 4,
                     dtype: Dtype::Int32,
@@ -493,7 +507,7 @@ mod tests {
                     strides: vec![7, 1],
                 },
                 BufferDescriptor {
-                    name: "packed_grammar_mask".into(),
+                    name: crate::execution::PACKED_GRAMMAR_MASK.into(),
                     address: 0x2000,
                     nbytes: 4 * 8 * 2 * 4,
                     dtype: Dtype::Int32,
@@ -518,7 +532,7 @@ mod tests {
             persistent_workers: vec![],
         };
         let catalog = SplitCatalog::from_manifest(&manifest, None);
-        assert_eq!(catalog.packed_grammar_width(), 8);
+        assert_eq!(catalog.packed_grammar_layout().map_or(0, |l| l.width), 8);
 
         let wide = catalog.ladder(false, 1, 8, 7).expect("wide ladder");
         assert!(!wide.is_narrow);
@@ -545,7 +559,7 @@ mod tests {
 
         // Family-scoped construction isolates packed_grammar_shapes per family.
         let wide_only = SplitCatalog::from_manifest(&manifest, Some(false));
-        assert_eq!(wide_only.packed_grammar_width(), 8);
+        assert_eq!(wide_only.packed_grammar_layout().map_or(0, |l| l.width), 8);
         assert_eq!(
             wide_only.packed_grammar_shapes(),
             vec![(1, 7, 8, 2, 8), (1, 7, 8, 8, 8)]
@@ -553,7 +567,7 @@ mod tests {
         assert!(wide_only.ladder(true, 1, 8, 7).is_none());
 
         let narrow_only = SplitCatalog::from_manifest(&manifest, Some(true));
-        assert_eq!(narrow_only.packed_grammar_width(), 0);
+        assert_eq!(narrow_only.packed_grammar_layout().map_or(0, |l| l.width), 0);
         assert!(narrow_only.packed_grammar_shapes().is_empty());
         assert!(narrow_only.ladder(false, 1, 8, 7).is_none());
         assert!(narrow_only.ladder(true, 1, 8, 7).is_some());
@@ -563,7 +577,7 @@ mod tests {
             g.input_bindings.clear();
         }
         let catalog_no_mask = SplitCatalog::from_manifest(&manifest, None);
-        assert_eq!(catalog_no_mask.packed_grammar_width(), 0);
+        assert_eq!(catalog_no_mask.packed_grammar_layout().map_or(0, |l| l.width), 0);
         assert!(catalog_no_mask.packed_grammar_shapes().is_empty());
         assert!(catalog_no_mask.ladder(false, 1, 8, 7).is_some());
         assert!(catalog_no_mask.ladder(true, 1, 8, 7).is_some());
@@ -628,10 +642,11 @@ mod tests {
             &step,
             &drafts,
             &admissions,
-            |slot, draft_row, limit, out| {
+            |slot, draft_row, limit, admission_mask, out| {
                 assert_eq!(slot, 1);
                 assert_eq!(draft_row, &[20, 21, 22]);
                 assert_eq!(limit, 3);
+                assert_eq!(admission_mask, &[0x55, 0x00]);
                 out.fill(0x0f);
                 Ok(())
             },
@@ -651,10 +666,42 @@ mod tests {
             &step,
             &drafts[..1],
             &admissions,
-            |_, _, _, _| Ok(()),
+            |_, _, _, _, _| Ok(()),
         )
         .unwrap_err();
         assert!(err.to_string().contains("packed") || err.to_string().contains("drafts"));
+
+        // One-shot mask fills position 0 (zero-padded to mask_words) and neutralizes positions 1..width.
+        let mut one_shot_out = vec![0i32; layout.width * layout.mask_words];
+        fill_one_shot_packed_mask(&[0x55], layout, &mut one_shot_out);
+        assert_eq!(
+            one_shot_out,
+            vec![0x55, 0, -1, -1, -1, -1, -1, -1]
+        );
+
+        // Relative-tolerance tie-break prefers smaller packed_token_capacity when rates match.
+        let tie_ladder = SplitLadder {
+            is_narrow: false,
+            batch_capacity: 1,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![
+                SplitVerifyEntry {
+                    graph_index: 1,
+                    packed_token_capacity: 2,
+                    binds_packed_grammar_mask: true,
+                },
+                SplitVerifyEntry {
+                    graph_index: 2,
+                    packed_token_capacity: 8,
+                    binds_packed_grammar_mask: true,
+                },
+            ],
+        };
+        let conf = vec![vec![0.0_f32; 7]];
+        let picked = select_verify_entry(&tie_ladder, &conf, &[8], |_| Some(100_000));
+        assert_eq!(picked.packed_token_capacity, 2);
 
         // Timing merge adds proposal GPU + wall nanoseconds into verification timing.
         let mut verify = ExecutionTiming::default();

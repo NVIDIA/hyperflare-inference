@@ -560,7 +560,20 @@ impl RequestScheduler {
             return ceilings;
         }
         let (values, _, _) = self.lane_values(self.window_remaining().unwrap_or(0));
-        self.prefix_lengths_with_values(mask, batch, drafts, width, packed, true, &values, optimistic)
+        self.prefix_lengths_with_values_inner(mask, batch, drafts, width, packed, true, true, &values, optimistic)
+    }
+
+    /// Computes host-allocated (`QueryLength`) per-lane lengths strictly bounded by `packed`
+    /// even when `speculative_fixed_width` is configured (for split-verify retargeting and
+    /// explicit-shape planning where `lanes * fixed_width` may exceed `packed`).
+    pub(super) fn round_lengths_fitted(&self, mask: u64, batch: usize, drafts: usize, width: usize, packed: usize, optimistic: bool) -> [usize; REQUEST_LANES] {
+        let ceilings = self.round_ceilings(mask, batch, drafts, width, packed);
+        if self.gpu_prefix_allocation(batch, drafts, width, packed)
+            || ceilings.iter().sum::<usize>() <= packed {
+            return ceilings;
+        }
+        let (values, _, _) = self.lane_values(self.window_remaining().unwrap_or(0));
+        self.prefix_lengths_with_values_inner(mask, batch, drafts, width, packed, true, false, &values, optimistic)
     }
 
     pub(super) fn estimated_round_lengths(&self, mask: u64, batch: usize, drafts: usize, width: usize, packed: usize, optimistic: bool) -> [usize; REQUEST_LANES] {
@@ -570,10 +583,26 @@ impl RequestScheduler {
 
     pub(super) fn prefix_lengths_with_values(&self, mask: u64, batch: usize, drafts: usize, width: usize, packed: usize,
         preserve_gpu_ceilings: bool, values: &[LaneValue; REQUEST_LANES], optimistic: bool) -> [usize; REQUEST_LANES] {
+        self.prefix_lengths_with_values_inner(
+            mask,
+            batch,
+            drafts,
+            width,
+            packed,
+            preserve_gpu_ceilings,
+            true,
+            values,
+            optimistic,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefix_lengths_with_values_inner(&self, mask: u64, batch: usize, drafts: usize, width: usize, packed: usize,
+        preserve_gpu_ceilings: bool, bypass_fixed_width: bool, values: &[LaneValue; REQUEST_LANES], optimistic: bool) -> [usize; REQUEST_LANES] {
         let mut lengths = [0; REQUEST_LANES];
         let ceiling = self.round_ceilings(mask, batch, drafts, width, packed);
         let gpu = self.gpu_prefix_allocation(batch, drafts, width, packed);
-        if (gpu && preserve_gpu_ceilings) || (!gpu && self.speculative_fixed_width.is_some())
+        if (gpu && preserve_gpu_ceilings) || (!gpu && bypass_fixed_width && self.speculative_fixed_width.is_some())
             || ceiling.iter().sum::<usize>() <= packed { return ceiling; }
         for slot in bits(mask) { lengths[slot] = 1; }
         let remaining = packed.saturating_sub(mask.count_ones() as usize);

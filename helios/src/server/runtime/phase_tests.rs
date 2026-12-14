@@ -15399,7 +15399,7 @@ fn worker_pending_split_round_merges_proposal_confidence_and_timing() {
     }
 
     let split_catalog = super::super::split_speculative::SplitCatalog::from_manifest(&manifest, None);
-    assert_eq!(split_catalog.packed_grammar_width(), 8);
+    assert_eq!(split_catalog.packed_grammar_layout().map_or(0, |l| l.width), 8);
     let mut scheduler = RequestScheduler::new(
         fixture.config.identity,
         fixture.config.limits,
@@ -15826,6 +15826,8 @@ fn single_gpu_worker_split_round_discovery_refresh_retarget_and_rollback() {
         slots: Vec<(i64, i64, i64)>, // (generation, consumed, generated)
         pending: VecDeque<FrameCompletion>,
         submitted_verifiers: Vec<(usize, Vec<usize>)>, // (packed_token_capacity, row lengths)
+        submitted_graph_names: Vec<String>,
+        last_packed_grammar_mask: Option<Vec<u8>>,
         gpu_ns_by_packed: HashMap<usize, u64>,
     }
 
@@ -15840,6 +15842,8 @@ fn single_gpu_worker_split_round_discovery_refresh_retarget_and_rollback() {
                 slots: vec![(0, 0, 0); cap],
                 pending: VecDeque::new(),
                 submitted_verifiers: Vec::new(),
+                submitted_graph_names: Vec::new(),
+                last_packed_grammar_mask: None,
                 gpu_ns_by_packed: HashMap::new(),
             }
         }
@@ -15881,6 +15885,11 @@ fn single_gpu_worker_split_round_discovery_refresh_retarget_and_rollback() {
             let fence = Fence(self.next_fence);
             self.next_fence += 1;
             let graph = self.manifest.graphs[graph_index].clone();
+            self.submitted_graph_names.push(graph.name.clone());
+            self.last_packed_grammar_mask = uploads
+                .iter()
+                .find(|u| u.buffer == crate::execution::PACKED_GRAMMAR_MASK && u.offset == 0)
+                .map(|u| u.bytes.to_vec());
             let mut by_buf: HashMap<&str, &[u8]> = HashMap::new();
             for u in uploads {
                 if u.offset == 0 {
@@ -16019,11 +16028,15 @@ fn single_gpu_worker_split_round_discovery_refresh_retarget_and_rollback() {
                         }
                         proposal_confidence =
                             Some(vec![vec![self.confidence; graph.draft_tokens]; cap]);
-                        if self.manifest.packed_grammar_layout().is_some() {
+                        if self.manifest.packed_grammar_layout().ok().flatten().is_some() {
                             packed_grammar_drafts =
                                 Some(vec![vec![2i32; graph.draft_tokens]; cap]);
                         }
                     } else {
+                        if graph.confidence_width > 0 {
+                            proposal_confidence =
+                                Some(vec![vec![self.confidence; graph.confidence_width]; cap]);
+                        }
                         gpu_ns = self
                             .gpu_ns_by_packed
                             .get(&graph.packed_token_capacity)
@@ -16402,15 +16415,41 @@ fn single_gpu_worker_split_round_discovery_refresh_retarget_and_rollback() {
             "post-TTL refresh livelocked instead of refreshing and returning to Ordinary (refreshed={refreshed_packed:?})"
         );
 
-        // (d) Phase-1 failure rolls back prepare_step_pages without stranding promoted pages.
+        // (d) Phase-1 failure crossing a KV page boundary rolls back prepare_step_pages AND
+        //     Inputs::pages without desynchronizing subsequent append_pages uploads.
+        let page_tokens = fixture.config.contract.cache.page_tokens;
+        let handle = worker
+            .scheduler
+            .plan_speculative_shape(1, 8, 7, 8)
+            .expect("split speculative plan before page-boundary advance")
+            .lanes[0]
+            .request;
+        // Advance until an 8-token horizon crosses into the next KV page so prepare_step_pages
+        // genuinely promotes a reserved page before Phase-1 packing.
+        for _ in 0..(page_tokens + 2) {
+            let live = worker.scheduler.request(handle).unwrap();
+            if (live.scheduled_consumed() as usize % page_tokens) + 8 > page_tokens {
+                break;
+            }
+            let (plan, _) = worker.plan().unwrap();
+            let s = plan.expect("advance plan");
+            let k = s.kind;
+            assert!(worker.submit(&mut mock, &s).unwrap());
+            let f = mock.poll().unwrap().expect("advance completion");
+            worker.complete(k, f).unwrap();
+        }
         let step = worker
             .scheduler
             .plan_speculative_shape(1, 8, 7, 8)
             .expect("split speculative plan before fault");
         assert_eq!(step.kind, GraphKind::Speculative);
         assert_eq!(step.token_capacity, 8);
-        let handle = step.lanes[0].request;
-        let pages_before: Vec<_> = worker.scheduler.request(handle).unwrap().pages().collect();
+        let live_before = worker.scheduler.request(handle).unwrap();
+        assert!(
+            (live_before.scheduled_consumed() as usize % page_tokens) + 8 > page_tokens,
+            "expected test step to cross a page boundary"
+        );
+        let pages_before: Vec<_> = live_before.pages().collect();
         mock.fail_next_proposal = true;
         assert!(worker.submit(&mut mock, &step).is_err());
         let pages_after: Vec<_> = worker.scheduler.request(handle).unwrap().pages().collect();
@@ -16418,6 +16457,26 @@ fn single_gpu_worker_split_round_discovery_refresh_retarget_and_rollback() {
             pages_after, pages_before,
             "Phase-1 error must roll back promoted pages identically"
         );
+        // Subsequent submission with a smaller non-promoting step AND a full 8-token step must
+        // succeed (previously `Inputs::pages` stayed ahead of `live.pages().count()`, failing
+        // `append_pages` with "page table does not match its request capacity").
+        let recovery_small = worker
+            .scheduler
+            .plan_speculative_shape(1, 1, 0, 1)
+            .expect("width-1 recovery plan after page-promoting rollback");
+        assert!(
+            worker.submit(&mut mock, &recovery_small).unwrap(),
+            "subsequent submission after page-promoting rollback must succeed"
+        );
+        let rec_frame = mock.poll().unwrap().expect("recovery completion");
+        worker.complete(GraphKind::Speculative, rec_frame).unwrap();
+        let recovery_split = worker
+            .scheduler
+            .plan_speculative_shape(1, 8, 7, 8)
+            .expect("split recovery plan after rollback");
+        assert!(worker.submit(&mut mock, &recovery_split).unwrap());
+        let split_frame = mock.poll().unwrap().expect("split recovery completion");
+        worker.complete(GraphKind::Speculative, split_frame).unwrap();
     }
 
     // (c) QueryLength (Host allocation) + mixed-binding (P=4 unbound, P=8 bound) upward
@@ -16506,5 +16565,197 @@ fn single_gpu_worker_split_round_discovery_refresh_retarget_and_rollback() {
             uploaded_lens.iter().any(|&len| len > 1),
             "retargeted bound P=8 must lift grammar-constrained lanes above width 1, got {uploaded_lens:?}"
         );
+    }
+
+    // (e) Coexisting non-colliding Fused shape sharing (B, W, D) with a split ladder is not
+    //     hijacked into submit_split_round; (f) TMLv0 one_shot_mask (prompt.grammar == None,
+    //     admission.grammar == Masked) executes on a bound SplitVerify graph without crashing;
+    //     (g) post-wake invalidate_mask_caches() forces neutral 0xff re-upload on packed_grammar_mask.
+    {
+        let (mut fixture, mut manifest, _) =
+            build_single_gpu_setup(false, 1, &[(2, true), (8, true)], 30_000_000_000);
+        // Add a non-colliding Fused speculative graph at (B=1, W=8, D=7, P=6, confidence_width=7).
+        let mut fused = manifest
+            .graphs
+            .iter()
+            .find(|g| g.name == "packed-verify1x8-drafts7-tokens8")
+            .unwrap()
+            .clone();
+        fused.name = "packed-fused1x8-drafts7-tokens6".into();
+        fused.handle = manifest.graphs.len() + 1;
+        fused.packed_token_capacity = 6;
+        fused.confidence_width = 7;
+        fused
+            .input_bindings
+            .retain(|b| b.buffer_name != crate::execution::PACKED_GRAMMAR_MASK);
+        let mut fused_sem = fixture
+            .config
+            .contract
+            .graph("packed-verify1x8-drafts7-tokens8")
+            .unwrap()
+            .clone();
+        fused_sem.graph = fused.name.clone();
+        manifest.graphs.push(fused);
+        fixture.config.contract.graphs.push(fused_sem);
+
+        let capabilities =
+            crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest)
+                .unwrap();
+        let mut scheduler = RequestScheduler::new(
+            fixture.config.identity,
+            fixture.config.limits,
+            capabilities,
+        )
+        .unwrap();
+        scheduler.prefill_graphs(&[64]).unwrap();
+        scheduler.measured_graph_durations(&manifest.graphs).unwrap();
+        scheduler.enable_speculation(&[1, 8]).unwrap();
+        scheduler.speculative_graphs(&[(1, 1), (1, 8)]).unwrap();
+        let split_catalog =
+            super::super::split_speculative::SplitCatalog::from_manifest(&manifest, None);
+        scheduler
+            .set_packed_grammar_shapes(&split_catalog.packed_grammar_shapes())
+            .unwrap();
+
+        let (sender, receiver) = mpsc::channel();
+        let (inc0, _gen0) = fixture.incoming(vec![1; 8], 64);
+        sender.send(vec![inc0]).unwrap();
+        let (_admin_tx, admin_rx) = mpsc::sync_channel(1);
+        let mut worker = Worker::new(
+            &fixture.config,
+            &fixture.frontend,
+            &fixture.stop,
+            &fixture.metrics,
+            scheduler,
+            receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            4,
+        );
+        worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+        worker.split_catalog = split_catalog;
+        let mut mock = MockSplitExecutor::new(manifest.clone(), 0.95);
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        // Advance through Init / Prefill / Snapshot into Decode.
+        for _ in 0..8 {
+            let (plan, _) = worker.plan().unwrap();
+            let s = plan.expect("warmup plan");
+            let k = s.kind;
+            if k == GraphKind::Speculative {
+                break;
+            }
+            assert!(worker.submit(&mut mock, &s).unwrap());
+            let f = mock.poll().unwrap().expect("warmup completion");
+            worker.complete(k, f).unwrap();
+        }
+
+        // (e) Non-colliding Fused P=6 dispatches single-phase without hitting submit_split_round.
+        let fused_plan = worker
+            .scheduler
+            .plan_speculative_shape(1, 8, 7, 6)
+            .expect("coexisting fused P=6 plan");
+        mock.submitted_graph_names.clear();
+        assert!(worker.submit(&mut mock, &fused_plan).unwrap());
+        assert_eq!(
+            mock.submitted_graph_names,
+            vec!["packed-fused1x8-drafts7-tokens6".to_string()],
+            "non-colliding Fused shape must bypass split dispatch"
+        );
+        let f = mock.poll().unwrap().expect("fused completion");
+        worker.complete(GraphKind::Speculative, f).unwrap();
+
+        // (f) TMLv0 one_shot_mask (prompt.grammar == None, admission.grammar == Masked) on a
+        //     bound SplitVerify graph populates position 0 from the mask and neutralizes 1..width.
+        let split_plan = worker
+            .scheduler
+            .plan_speculative_shape(1, 8, 7, 8)
+            .expect("bound split P=8 plan");
+        let handle = split_plan.lanes[0].request;
+        let slot = handle.slot as usize;
+        assert!(worker.active[slot].as_ref().unwrap().incoming.prompt.grammar.is_none());
+        let vocab_words = fixture.config.contract.vocabulary.div_ceil(32);
+        let mut one_shot = vec![0i32; vocab_words];
+        one_shot[0] = 1 << 2; // allow token 2 at position 0
+        worker.active[slot].as_mut().unwrap().incoming.one_shot_mask = Some(one_shot.clone());
+        worker.admissions[slot]
+            .as_mut()
+            .unwrap()
+            .set_grammar(crate::model::AdmissionGrammar::Masked(one_shot.clone()));
+        worker.scheduler.set_grammar_constrained(handle, true).unwrap();
+
+        let one_shot_plan = worker
+            .scheduler
+            .plan_speculative_shape(1, 8, 7, 8)
+            .expect("one-shot split P=8 plan");
+        mock.last_packed_grammar_mask = None;
+        assert!(worker.submit(&mut mock, &one_shot_plan).unwrap());
+        let mask_bytes = mock
+            .last_packed_grammar_mask
+            .clone()
+            .expect("bound SplitVerify must upload packed_grammar_mask for one_shot_mask lane");
+        let mask_i32: Vec<i32> = mask_bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(&mask_i32[..vocab_words], one_shot.as_slice());
+        assert!(
+            mask_i32[vocab_words..].iter().all(|&w| w == -1),
+            "positions 1..width must be neutralized to -1i32 for one_shot_mask"
+        );
+        let f = mock.poll().unwrap().expect("one-shot verify completion");
+        worker.complete(GraphKind::Speculative, f).unwrap();
+
+        // Because confidence=0.95 emitted >1 tokens under one_shot_mask, completion rolled back
+        // via GuardAction::Mask(None) and re-queued the request unconstrained. Re-admit and drive
+        // back to Decode, then run two unconstrained SplitVerify rounds: round 1 caches neutral
+        // 0xff, round 2 skips upload, then invalidate_mask_caches() (Worker::handle_wake) forces
+        // round 3 to re-upload neutral 0xff bytes.
+        let _ = worker.admit().unwrap();
+        for _ in 0..8 {
+            let (plan, _) = worker.plan().unwrap();
+            let s = plan.expect("post-one-shot re-admit plan");
+            let k = s.kind;
+            if k == GraphKind::Speculative {
+                break;
+            }
+            assert!(worker.submit(&mut mock, &s).unwrap());
+            let f = mock.poll().unwrap().expect("post-one-shot completion");
+            worker.complete(k, f).unwrap();
+        }
+        let p1 = worker.scheduler.plan_speculative_shape(1, 8, 7, 8).unwrap();
+        mock.last_packed_grammar_mask = None;
+        assert!(worker.submit(&mut mock, &p1).unwrap());
+        let neutral_upload = mock
+            .last_packed_grammar_mask
+            .clone()
+            .expect("first unconstrained split verify uploads neutral 0xff");
+        assert!(neutral_upload.iter().all(|&b| b == 0xff));
+        let f = mock.poll().unwrap().expect("unconstrained 1");
+        worker.complete(GraphKind::Speculative, f).unwrap();
+
+        let p2 = worker.scheduler.plan_speculative_shape(1, 8, 7, 8).unwrap();
+        mock.last_packed_grammar_mask = None;
+        assert!(worker.submit(&mut mock, &p2).unwrap());
+        assert!(
+            mock.last_packed_grammar_mask.is_none(),
+            "cached neutral packed_grammar_mask skips redundant upload before wake"
+        );
+        let f = mock.poll().unwrap().expect("unconstrained 2");
+        worker.complete(GraphKind::Speculative, f).unwrap();
+
+        // Simulate VMM wake invalidation (Worker::handle_wake).
+        worker.inputs.as_mut().unwrap().invalidate_mask_caches();
+        let p3 = worker.scheduler.plan_speculative_shape(1, 8, 7, 8).unwrap();
+        mock.last_packed_grammar_mask = None;
+        assert!(worker.submit(&mut mock, &p3).unwrap());
+        let post_wake_upload = mock
+            .last_packed_grammar_mask
+            .clone()
+            .expect("post-wake unconstrained split verify must re-upload neutral 0xff");
+        assert!(post_wake_upload.iter().all(|&b| b == 0xff));
+        let f = mock.poll().unwrap().expect("unconstrained post-wake");
+        worker.complete(GraphKind::Speculative, f).unwrap();
     }
 }

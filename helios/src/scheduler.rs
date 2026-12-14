@@ -3915,7 +3915,7 @@ impl RequestScheduler {
                     .lanes
                     .iter()
                     .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot));
-                let lengths = self.round_lengths_optimistic(
+                let lengths = self.round_lengths_fitted(
                     mask,
                     batch_capacity,
                     draft_tokens,
@@ -3923,6 +3923,7 @@ impl RequestScheduler {
                     packed_token_capacity,
                     plan.origin.is_acceptance(),
                 );
+                let mut total = 0usize;
                 for lane in &mut step.lanes {
                     let request = self.request(lane.request)?;
                     let grammar_cap = self.grammar_token_cap_for_shape(
@@ -3938,6 +3939,14 @@ impl RequestScheduler {
                         .min(max_lane_tokens)
                         .min(grammar_cap)
                         .max(1);
+                    total = total
+                        .checked_add(lane.tokens)
+                        .ok_or("split verification lane length sum overflow")?;
+                }
+                if total > packed_token_capacity {
+                    return Err(
+                        "split verification lane lengths exceed packed token capacity".into(),
+                    );
                 }
             }
         }

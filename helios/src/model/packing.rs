@@ -118,6 +118,25 @@ pub struct Inputs {
 impl Inputs {
     pub fn new(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<Self> {
         config.contract.validate(manifest)?;
+        let split_pairs = manifest.split_pair_keys();
+        let packed_grammar_verify_keys: std::collections::HashSet<_> = manifest
+            .graphs
+            .iter()
+            .filter(|candidate| {
+                ExecutionManifest::speculative_role_with_pairs(candidate, &split_pairs)
+                    == Some(SpeculativeRole::SplitVerify)
+                    && candidate.binds_packed_grammar_mask()
+            })
+            .map(|candidate| {
+                (
+                    candidate.is_narrow(),
+                    candidate.sampling_mode,
+                    candidate.batch_capacity,
+                    candidate.token_capacity,
+                    candidate.draft_tokens,
+                )
+            })
+            .collect();
         let graphs = manifest
             .graphs
             .iter()
@@ -330,19 +349,17 @@ impl Inputs {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let role = manifest.speculative_role(graph);
+                let role = ExecutionManifest::speculative_role_with_pairs(graph, &split_pairs);
                 let binds_packed_grammar_mask = graph.binds_packed_grammar_mask();
                 let neutralizes_slot_grammar = match role {
                     Some(SpeculativeRole::SplitVerify) => binds_packed_grammar_mask,
-                    Some(SpeculativeRole::SplitProposal) => manifest.graphs.iter().any(|candidate| {
-                        manifest.speculative_role(candidate) == Some(SpeculativeRole::SplitVerify)
-                            && candidate.is_narrow() == graph.is_narrow()
-                            && candidate.sampling_mode == graph.sampling_mode
-                            && candidate.batch_capacity == graph.batch_capacity
-                            && candidate.token_capacity == graph.token_capacity
-                            && candidate.draft_tokens == graph.draft_tokens
-                            && candidate.binds_packed_grammar_mask()
-                    }),
+                    Some(SpeculativeRole::SplitProposal) => packed_grammar_verify_keys.contains(&(
+                        graph.is_narrow(),
+                        graph.sampling_mode,
+                        graph.batch_capacity,
+                        graph.token_capacity,
+                        graph.draft_tokens,
+                    )),
                     _ => false,
                 };
                 Ok(BoundGraph {
@@ -361,7 +378,7 @@ impl Inputs {
             })
             .collect::<Result<Vec<_>>>()?;
         let packed_grammar = manifest
-            .packed_grammar_layout()
+            .packed_grammar_layout()?
             .filter(|_| graphs.iter().any(|graph| graph.binds_packed_grammar_mask));
         let packed_grammar_neutral =
             vec![false; packed_grammar.map_or(0, |layout| layout.batch_capacity)];
@@ -404,6 +421,15 @@ impl Inputs {
     pub fn invalidate_mask_caches(&mut self) {
         self.unconstrained_masks.clear();
         self.packed_grammar_neutral.fill(false);
+    }
+
+    /// Invalidates cached per-slot KV page-table upload watermarks so the next pack
+    /// re-uploads page tables matching the scheduler's current live page count (for example
+    /// after a failed pack or `rollback_step_pages`).
+    pub fn invalidate_page_cache(&mut self) {
+        for view in &mut self.pages {
+            view.fill((0, 0));
+        }
     }
 
     pub fn completion_contract(
@@ -513,9 +539,9 @@ impl Inputs {
     pub fn pack(&mut self, frame: &InputStep<'_>) -> Result<()> {
         let result = self.pack_step(frame, frame.graph_index, &[]);
         if result.is_err() {
-            // A failed pack has not uploaded any of the staged mask bytes.
-            self.unconstrained_masks.clear();
-            self.packed_grammar_neutral.fill(false);
+            // A failed pack has not uploaded any staged mask or page-table bytes.
+            self.invalidate_mask_caches();
+            self.invalidate_page_cache();
         }
         result
     }
@@ -528,8 +554,8 @@ impl Inputs {
     ) -> Result<()> {
         let result = self.pack_step(frame, Some(graph_index), packed_grammar_rows);
         if result.is_err() {
-            self.unconstrained_masks.clear();
-            self.packed_grammar_neutral.fill(false);
+            self.invalidate_mask_caches();
+            self.invalidate_page_cache();
         }
         result
     }
@@ -541,8 +567,8 @@ impl Inputs {
     pub fn pack_zero_live(&mut self, graph_index: usize, config: &ModelConfig) -> Result<()> {
         let result = self.pack_zero_live_inner(graph_index, config);
         if result.is_err() {
-            self.unconstrained_masks.clear();
-            self.packed_grammar_neutral.fill(false);
+            self.invalidate_mask_caches();
+            self.invalidate_page_cache();
         }
         result
     }
@@ -1123,7 +1149,10 @@ impl Inputs {
             let row_bytes = row_words
                 .checked_mul(size_of::<i32>())
                 .ok_or("packed grammar mask byte extent overflow")?;
-            let mut written = vec![false; graph.batch];
+            let mut written = [false; REQUEST_LANES];
+            if graph.batch > written.len() {
+                return Err("packed grammar graph batch exceeds request lanes".into());
+            }
             for entry in packed_grammar_rows {
                 if entry.row >= graph.batch || entry.row >= layout.batch_capacity {
                     return Err("packed grammar row exceeds graph batch capacity".into());
@@ -1141,7 +1170,7 @@ impl Inputs {
                 );
                 self.packed_grammar_neutral[entry.row] = false;
             }
-            for (row, &was_written) in written.iter().enumerate() {
+            for (row, &was_written) in written[..graph.batch].iter().enumerate() {
                 if !was_written && !self.packed_grammar_neutral[row] {
                     self.staging.put(
                         crate::execution::PACKED_GRAMMAR_MASK,

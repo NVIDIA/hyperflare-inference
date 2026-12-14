@@ -1222,6 +1222,12 @@ pub(crate) fn decide_dp_ep_wave(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MidpointBarrierKind {
+    Wide,
+    Narrow,
+}
+
 struct CoordState {
     aborted: Option<Error>,
     wake_epoch: u64,
@@ -1250,6 +1256,7 @@ struct CoordState {
     prepare_arrived: usize,
     prepare_arrived_ranks: Vec<bool>,
     midpoint_generation: u64,
+    midpoint_kind: Option<MidpointBarrierKind>,
     midpoint_arrived: usize,
     midpoint_arrived_ranks: Vec<bool>,
     midpoint_verify_choices: Vec<Option<DpEpVerifyEntry>>,
@@ -1307,6 +1314,7 @@ impl DpEpCoordinator {
                 prepare_arrived: 0,
                 prepare_arrived_ranks: vec![false; w],
                 midpoint_generation: 0,
+                midpoint_kind: None,
                 midpoint_arrived: 0,
                 midpoint_arrived_ranks: vec![false; w],
                 midpoint_verify_choices: vec![None; w],
@@ -1938,6 +1946,7 @@ impl DpEpCoordinator {
         self.aborted.store(true, Ordering::Release);
         state.midpoint_arrived_ranks.fill(false);
         state.midpoint_arrived = 0;
+        state.midpoint_kind = None;
         state.midpoint_verify_choices.fill(None);
         state.midpoint_wide_actions = None;
         state.midpoint_narrow_choice = None;
@@ -2000,6 +2009,17 @@ impl DpEpCoordinator {
             self.abort_midpoint_locked(&mut state, &err);
             return Err(err);
         }
+        if let Some(kind) = state.midpoint_kind
+            && kind != MidpointBarrierKind::Wide
+        {
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP wide and narrow split verify barriers cannot mix in one generation",
+            );
+            self.abort_midpoint_locked(&mut state, &err);
+            return Err(err);
+        }
+        state.midpoint_kind = Some(MidpointBarrierKind::Wide);
         let generation = state.midpoint_generation;
         state.midpoint_arrived_ranks[rank] = true;
         state.midpoint_verify_choices[rank] = rank_choice;
@@ -2064,6 +2084,7 @@ impl DpEpCoordinator {
             let mine = actions[rank];
             state.midpoint_arrived_ranks.fill(false);
             state.midpoint_arrived = 0;
+            state.midpoint_kind = None;
             state.midpoint_wide_actions = Some(actions);
             state.midpoint_generation = generation.wrapping_add(1);
             self.condvar.notify_all();
@@ -2078,7 +2099,16 @@ impl DpEpCoordinator {
         if let Some(err) = &state.aborted {
             return Err(err.clone());
         }
-        Ok(state.midpoint_wide_actions.as_ref().unwrap()[rank])
+        state
+            .midpoint_wide_actions
+            .as_ref()
+            .and_then(|actions| actions.get(rank).copied())
+            .ok_or_else(|| {
+                crate::Error::execution(
+                    crate::ExecutionError::State,
+                    "DP-EP wide split verify barrier completed without rank action",
+                )
+            })
     }
 
     /// Broadcasts rank 0's authoritative Narrow-mode phase-2 verifier choice, per-lane token
@@ -2156,6 +2186,17 @@ impl DpEpCoordinator {
             }
             state.midpoint_narrow_choice = Some(agreement);
         }
+        if let Some(kind) = state.midpoint_kind
+            && kind != MidpointBarrierKind::Narrow
+        {
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP wide and narrow split verify barriers cannot mix in one generation",
+            );
+            self.abort_midpoint_locked(&mut state, &err);
+            return Err(err);
+        }
+        state.midpoint_kind = Some(MidpointBarrierKind::Narrow);
         let generation = state.midpoint_generation;
         state.midpoint_arrived_ranks[rank] = true;
         state.midpoint_arrived += 1;
@@ -2173,6 +2214,7 @@ impl DpEpCoordinator {
             };
             state.midpoint_arrived_ranks.fill(false);
             state.midpoint_arrived = 0;
+            state.midpoint_kind = None;
             state.midpoint_narrow_agreed = Some(agreed.clone());
             state.midpoint_generation = generation.wrapping_add(1);
             self.condvar.notify_all();
@@ -2187,7 +2229,12 @@ impl DpEpCoordinator {
         if let Some(err) = &state.aborted {
             return Err(err.clone());
         }
-        Ok(state.midpoint_narrow_agreed.clone().unwrap())
+        state.midpoint_narrow_agreed.clone().ok_or_else(|| {
+            crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP narrow split verify barrier completed without agreed bundle",
+            )
+        })
     }
 }
 
@@ -4470,7 +4517,7 @@ mod tests {
 
         // 6. Polarity mismatch (non-rank-0 supplying a choice) aborts waiting peers.
         {
-            let c4 = Arc::new(DpEpCoordinator::new(catalog));
+            let c4 = Arc::new(DpEpCoordinator::new(catalog.clone()));
             let c4_bg = c4.clone();
             let nl = narrow_ladder.clone();
             let b = bundle.clone();
@@ -4481,11 +4528,30 @@ mod tests {
                 std::thread::yield_now();
             }
             assert!(
-                c4.agree_narrow_split_verify(1, &narrow_ladder, Some(bundle))
+                c4.agree_narrow_split_verify(1, &narrow_ladder, Some(bundle.clone()))
                     .is_err()
             );
             assert!(t0.join().unwrap().is_err());
             assert!(c4.is_aborted().is_some());
+        }
+
+        // 7. Mixing Wide and Narrow midpoint barriers in one generation fails closed without panicking.
+        {
+            let c5 = Arc::new(DpEpCoordinator::new(catalog));
+            let c5_bg = c5.clone();
+            let nl = narrow_ladder.clone();
+            let t0 = std::thread::spawn(move || {
+                c5_bg.agree_narrow_split_verify(0, &nl, Some(bundle))
+            });
+            while c5.state.lock().unwrap().midpoint_arrived < 1 {
+                std::thread::yield_now();
+            }
+            let err = c5
+                .agree_split_verify(1, &wide_ladder, Some(wide_ladder.verifiers[0]))
+                .expect_err("mixed wide/narrow midpoint barrier must fail closed");
+            assert!(err.to_string().contains("cannot mix"), "{err}");
+            assert!(t0.join().unwrap().is_err());
+            assert!(c5.is_aborted().is_some());
         }
     }
 }

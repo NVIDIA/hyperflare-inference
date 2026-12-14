@@ -2686,6 +2686,12 @@ impl<'a> Worker<'a> {
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
+        // VMM Level-1 and Level-2 wake zero runtime input/scratch allocations on device,
+        // including `packed_grammar_mask` and `sampling_grammar_mask`; force full re-upload.
+        if let Some(inputs) = self.inputs.as_mut() {
+            inputs.invalidate_mask_caches();
+            inputs.invalidate_page_cache();
+        }
         self.draining_for_sleep = false;
         self.set_sleep_status(crate::execution::SleepStatus::default());
         Ok(WakeReport { restored_bytes })
@@ -5375,6 +5381,12 @@ impl<'a> Worker<'a> {
                     step.token_capacity,
                     step.draft_tokens,
                 )
+                .filter(|ladder| {
+                    ladder
+                        .verifiers
+                        .iter()
+                        .any(|entry| entry.packed_token_capacity == step.packed_token_capacity)
+                })
                 .cloned()
         {
             return self.submit_split_round(executor, step, &ladder);
@@ -5461,7 +5473,6 @@ impl<'a> Worker<'a> {
             crate::cache::Fence,
             Vec<Vec<f32>>,
             crate::execution::ExecutionTiming,
-            Vec<(usize, Vec<i32>)>,
         )> {
             let proposal_fence = executor.next_fence()?;
             {
@@ -5560,25 +5571,33 @@ impl<'a> Worker<'a> {
                         .packed_grammar_drafts
                         .as_deref()
                         .ok_or("split proposal completion lacks packed_grammar_drafts")?;
+                    crate::model::validate_packed_grammar_drafts(self.config, drafts)?;
                     let active = &mut self.active;
                     super::split_speculative::build_packed_grammar_buffers(
                         layout,
                         &verify_plan,
                         drafts,
                         &self.admissions,
-                        |slot, draft_row, prefix_limit, out| {
-                            let grammar = active
+                        |slot, draft_row, prefix_limit, admission_mask, out| {
+                            if let Some(grammar) = active
                                 .get_mut(slot)
                                 .and_then(Option::as_mut)
                                 .and_then(|entry| entry.incoming.prompt.grammar.as_mut())
-                                .ok_or("grammar-constrained active lane lacks a grammar matcher")?;
-                            grammar.fill_packed_masks(
-                                draft_row,
-                                prefix_limit,
-                                layout.width,
-                                layout.mask_words,
-                                out,
-                            )?;
+                            {
+                                grammar.fill_packed_masks(
+                                    draft_row,
+                                    prefix_limit,
+                                    layout.width,
+                                    layout.mask_words,
+                                    out,
+                                )?;
+                            } else {
+                                super::split_speculative::fill_one_shot_packed_mask(
+                                    admission_mask,
+                                    layout,
+                                    out,
+                                );
+                            }
                             Ok(())
                         },
                     )?
@@ -5588,6 +5607,23 @@ impl<'a> Worker<'a> {
             } else {
                 Vec::new()
             };
+            {
+                let inputs = self
+                    .inputs
+                    .as_mut()
+                    .expect("worker inputs initialized before submission");
+                let packed_rows =
+                    super::split_speculative::borrow_packed_grammar_rows(&packed_buffers);
+                crate::model::pack_inputs_for_graph_with_packed_grammar(
+                    inputs,
+                    self.config,
+                    &self.scheduler,
+                    &verify_plan,
+                    &self.admissions,
+                    verify.graph_index,
+                    &packed_rows,
+                )?;
+            }
             let verify_fence = executor.next_fence()?;
             self.scheduler.commit(&verify_plan, verify_fence)?;
             prepared_pages = None;
@@ -5597,36 +5633,21 @@ impl<'a> Worker<'a> {
                 verify_fence,
                 confidence,
                 prop_completion.timing,
-                packed_buffers,
             ))
         })();
-        let (verify_plan, verify, verify_fence, confidence, proposal_timing, packed_buffers) =
+        let (verify_plan, verify, verify_fence, confidence, proposal_timing) =
             match stage_and_commit {
                 Ok(committed) => committed,
                 Err(err) => {
                     if let Some(prepared) = prepared_pages.take() {
                         self.scheduler.rollback_step_pages(prepared);
+                        if let Some(inputs) = self.inputs.as_mut() {
+                            inputs.invalidate_page_cache();
+                        }
                     }
                     return Err(err);
                 }
             };
-        {
-            let inputs = self
-                .inputs
-                .as_mut()
-                .expect("worker inputs initialized before submission");
-            let packed_rows =
-                super::split_speculative::borrow_packed_grammar_rows(&packed_buffers);
-            crate::model::pack_inputs_for_graph_with_packed_grammar(
-                inputs,
-                self.config,
-                &self.scheduler,
-                &verify_plan,
-                &self.admissions,
-                verify.graph_index,
-                &packed_rows,
-            )?;
-        }
         let feedback = self.scheduler.submitted_step(verify_fence)?.requires_feedback;
         self.submit_staged(
             executor,

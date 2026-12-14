@@ -3935,7 +3935,7 @@ impl RequestScheduler {
                 packed_token_capacity,
             ))
         .then(|| {
-            self.round_lengths_optimistic(
+            self.round_lengths_fitted(
                 mask,
                 batch_capacity,
                 draft_tokens,

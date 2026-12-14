@@ -1660,7 +1660,7 @@ fn split_speculative_roles_partition_by_narrow_and_validate_packed_grammar() {
         strides: vec![28, 7, 1],
     });
     value.buffers.push(BufferDescriptor {
-        name: "packed_grammar_drafts".into(),
+        name: PACKED_GRAMMAR_DRAFTS.into(),
         address: 0x5000_0000,
         nbytes: 4 * 7 * 4,
         dtype: Dtype::Int32,
@@ -1669,7 +1669,7 @@ fn split_speculative_roles_partition_by_narrow_and_validate_packed_grammar() {
     });
     let mask_nbytes = 4 * 8 * 2 * 4;
     value.buffers.push(BufferDescriptor {
-        name: "packed_grammar_mask".into(),
+        name: PACKED_GRAMMAR_MASK.into(),
         address: 0x6000_0000,
         nbytes: mask_nbytes,
         dtype: Dtype::Int32,
@@ -1683,7 +1683,7 @@ fn split_speculative_roles_partition_by_narrow_and_validate_packed_grammar() {
         let mut inputs = base_inputs.clone();
         if bind_mask {
             inputs.push(InputBinding {
-                buffer_name: "packed_grammar_mask".into(),
+                buffer_name: PACKED_GRAMMAR_MASK.into(),
                 host_offset: base_offset,
                 nbytes: mask_nbytes,
             });
@@ -1734,7 +1734,7 @@ fn split_speculative_roles_partition_by_narrow_and_validate_packed_grammar() {
     // Binding packed_grammar_mask on the unpaired narrow verifier must fail.
     let mut bad_unpaired = value.clone();
     bad_unpaired.graphs[5].input_bindings.push(InputBinding {
-        buffer_name: "packed_grammar_mask".into(),
+        buffer_name: PACKED_GRAMMAR_MASK.into(),
         host_offset: base_offset,
         nbytes: mask_nbytes,
     });
@@ -1744,7 +1744,7 @@ fn split_speculative_roles_partition_by_narrow_and_validate_packed_grammar() {
     let mut bad_input = value.clone();
     bad_input.input_frame_bytes += 4 * 7 * 4;
     bad_input.graphs[1].input_bindings.push(InputBinding {
-        buffer_name: "packed_grammar_drafts".into(),
+        buffer_name: PACKED_GRAMMAR_DRAFTS.into(),
         host_offset: base_offset + mask_nbytes,
         nbytes: 4 * 7 * 4,
     });
@@ -1752,7 +1752,7 @@ fn split_speculative_roles_partition_by_narrow_and_validate_packed_grammar() {
 
     // Non-contiguous packed_grammar_mask strides must fail.
     let mut bad_stride = value.clone();
-    bad_stride.buffers.iter_mut().find(|b| b.name == "packed_grammar_mask").unwrap().strides = vec![32, 2, 1];
+    bad_stride.buffers.iter_mut().find(|b| b.name == PACKED_GRAMMAR_MASK).unwrap().strides = vec![32, 2, 1];
     assert!(bad_stride.packed_grammar_layout().is_err());
     assert!(bad_stride.validate().is_err());
 }
