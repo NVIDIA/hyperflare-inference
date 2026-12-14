@@ -802,6 +802,8 @@ pub struct RequestScheduler {
     page_snapshot_refs: Vec<u32>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
+    lane_value_scratch: std::cell::RefCell<policy::LaneValueScratch>,
+    service_scratch: std::cell::RefCell<service::ServiceScratch>,
     retired: Vec<RetiredRequest>,
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
@@ -927,6 +929,8 @@ impl RequestScheduler {
             projection_scratch: std::cell::RefCell::new(
                 cache_memory::ProjectionScratch::default(),
             ),
+            lane_value_scratch: std::cell::RefCell::new(policy::LaneValueScratch::default()),
+            service_scratch: std::cell::RefCell::new(service::ServiceScratch::default()),
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),

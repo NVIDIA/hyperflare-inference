@@ -12762,3 +12762,55 @@ fn packed_prefill_pruning_ignores_unselected_trailing_offered_slots() {
     assert_eq!(c_narrow.lengths.len(), 130);
     assert_eq!(c_narrow.lengths, c_wide.lengths);
 }
+
+#[test]
+fn lane_values_and_service_scratch_stay_slot_sized_and_reused() {
+    let mut s = fixed_host_round_engine(4, 5);
+    let _decoders = fixed_host_requests(&mut s, &[8, 2]);
+    let prefiller = add(&mut s, 99, 64, 32);
+    initialize(&mut s, prefiller);
+
+    let first = s.lane_values(0);
+    assert_eq!(first.0.len(), 4);
+
+    let snapshot = |sched: &RequestScheduler| -> [(usize, usize); 14] {
+        let lv = sched.lane_value_scratch.borrow();
+        let sv = sched.service_scratch.borrow();
+        [
+            (lv.token_log.as_ptr() as usize, lv.token_log.capacity()),
+            (lv.delivery_log.as_ptr() as usize, lv.delivery_log.capacity()),
+            (lv.coalesce_log.as_ptr() as usize, lv.coalesce_log.capacity()),
+            (lv.rates.as_ptr() as usize, lv.rates.capacity()),
+            (lv.delivery_rates.as_ptr() as usize, lv.delivery_rates.capacity()),
+            (lv.references.as_ptr() as usize, lv.references.capacity()),
+            (lv.decoder_slots.as_ptr() as usize, lv.decoder_slots.capacity()),
+            (lv.decoder_rems.as_ptr() as usize, lv.decoder_rems.capacity()),
+            (lv.prefillers.as_ptr() as usize, lv.prefillers.capacity()),
+            (lv.mean_curve.as_ptr() as usize, lv.mean_curve.capacity()),
+            (sv.best.as_ptr() as usize, sv.best.capacity()),
+            (sv.eligible_lanes.as_ptr() as usize, sv.eligible_lanes.capacity()),
+            (sv.sorted_lengths.as_ptr() as usize, sv.sorted_lengths.capacity()),
+            (sv.prefix.as_ptr() as usize, sv.prefix.capacity()),
+        ]
+    };
+    let initial = snapshot(&s);
+    for (idx, &(_, cap)) in initial.iter().enumerate() {
+        match idx {
+            9 => assert!(cap > 0 && cap < REQUEST_LANES, "mean_curve cap={cap}"),
+            13 => assert_eq!(cap, 5, "prefix cap={cap}"),
+            _ => assert_eq!(cap, 4, "buffer[{idx}] cap={cap}"),
+        }
+    }
+
+    for _ in 0..8 {
+        let next = s.lane_values(0);
+        assert_eq!(next.0.len(), first.0.len());
+        assert_eq!(next.1.to_bits(), first.1.to_bits());
+        assert_eq!(next.2.to_bits(), first.2.to_bits());
+    }
+    assert_eq!(
+        snapshot(&s),
+        initial,
+        "lane_values and service scratch buffers must stay slot-sized and reuse allocations in place"
+    );
+}

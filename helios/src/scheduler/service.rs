@@ -39,6 +39,17 @@ pub(super) struct ServiceParticipant {
     delivery_rate: Option<f64>,
 }
 
+/// Reusable per-scheduler scratch for [`RequestScheduler::delivery_references_and_decode_batch_into`],
+/// sized to `self.slots.len()` so `<= 64`-lane cores never zero 512-entry stack arrays or allocate
+/// per graph family.
+#[derive(Default)]
+pub(super) struct ServiceScratch {
+    pub(super) best: Vec<(f64, f64)>,
+    pub(super) eligible_lanes: Vec<(usize, usize)>,
+    pub(super) sorted_lengths: Vec<usize>,
+    pub(super) prefix: Vec<usize>,
+}
+
 impl ServiceAccounting {
     pub fn publish(&mut self, fence: Fence, adaptation_ms: f64) {
         if let Some(observation) = self.pending_delivery.take() {
@@ -70,18 +81,35 @@ impl RequestScheduler {
         &self,
         rates: &[Option<f64>],
     ) -> (Vec<Option<DeliveryReference>>, f64) {
+        let mut references = Vec::with_capacity(rates.len());
+        let incumbent_decode_batch_ms =
+            self.delivery_references_and_decode_batch_into(rates, &mut references);
+        (references, incumbent_decode_batch_ms)
+    }
+
+    /// Reuses caller-owned `references` and per-scheduler `service_scratch` to compute
+    /// batch-feasible delivery references and incumbent decode batch work-time.
+    pub(super) fn delivery_references_and_decode_batch_into(
+        &self,
+        rates: &[Option<f64>],
+        references: &mut Vec<Option<DeliveryReference>>,
+    ) -> f64 {
         let lanes = self.slots.len();
         let count = rates.iter().flatten().count() as f64;
-        let mut references: Vec<_> = rates
-            .iter()
-            .copied()
-            .map(|r| {
-                r.map(|r| DeliveryReference {
-                    excluded_wait_ms: (count - 1.0).max(0.0) / r,
-                    served_share: (1.0 / count).min(1.0),
-                })
+        references.clear();
+        references.extend(rates.iter().copied().map(|r| {
+            r.map(|r| DeliveryReference {
+                excluded_wait_ms: (count - 1.0).max(0.0) / r,
+                served_share: (1.0 / count).min(1.0),
             })
-            .collect();
+        }));
+        let mut scratch = self.service_scratch.borrow_mut();
+        let ServiceScratch {
+            best,
+            eligible_lanes,
+            sorted_lengths,
+            prefix,
+        } = &mut *scratch;
         let mut best_decode = (f64::INFINITY, 0.0f64, 0u64);
         let family = |r: &LiveRequest| match r.phase {
             RequestPhase::Decode if self.speculative_widths.is_empty() => Some(GraphKind::Decode),
@@ -112,7 +140,8 @@ impl RequestScheduler {
             if streams == 0 {
                 continue;
             }
-            let mut best = vec![(f64::INFINITY, 0.0f64); lanes];
+            best.resize(lanes, (f64::INFINITY, 0.0f64));
+            best.fill((f64::INFINITY, 0.0f64));
             let update_slot = |best: &mut [(f64, f64)],
                                slot: usize,
                                nanos: u64,
@@ -153,9 +182,15 @@ impl RequestScheduler {
             };
             if matches!(kind, GraphKind::Speculative) {
                 if self.speculative_fixed_width.is_some() {
-                    let mut eligible_lanes = [(0usize, 0usize); crate::execution::REQUEST_LANES];
-                    let mut sorted_lengths = [0usize; crate::execution::REQUEST_LANES];
-                    let mut prefix = [0usize; crate::execution::REQUEST_LANES + 1];
+                    if eligible_lanes.len() < lanes {
+                        eligible_lanes.resize(lanes, (0, 0));
+                    }
+                    if sorted_lengths.len() < lanes {
+                        sorted_lengths.resize(lanes, 0);
+                    }
+                    if prefix.len() < lanes + 1 {
+                        prefix.resize(lanes + 1, 0);
+                    }
                     for shape in self.costs.packed_round_shapes() {
                         if shape.nanos == 0 {
                             continue;
@@ -182,7 +217,7 @@ impl RequestScheduler {
                             let served = shape.batch.min(n);
                             consider_decode(ns, served);
                             for &(slot, _) in &eligible_lanes[..n] {
-                                update_slot(&mut best, slot, ns, served);
+                                update_slot(best, slot, ns, served);
                             }
                         } else {
                             let lengths = &mut sorted_lengths[..n];
@@ -205,7 +240,7 @@ impl RequestScheduler {
                                     shape.tokens,
                                     lane_len,
                                 );
-                                update_slot(&mut best, slot, ns, served);
+                                update_slot(best, slot, ns, served);
                             }
                         }
                     }
@@ -213,7 +248,7 @@ impl RequestScheduler {
                     for &(batch, ref widths) in &self.speculative_catalog {
                         for &width in widths {
                             if let Some(ns) = self.costs.packed_round_duration(batch, width) {
-                                consider(&mut best, ns, batch, mask);
+                                consider(best, ns, batch, mask);
                                 consider_decode(ns, batch.min(streams));
                             }
                         }
@@ -222,7 +257,7 @@ impl RequestScheduler {
             } else {
                 for &batch in self.costs.batches(kind) {
                     if let Some(ns) = self.costs.duration(kind, batch, 1) {
-                        consider(&mut best, ns, batch, mask);
+                        consider(best, ns, batch, mask);
                         consider_decode(ns, batch.min(streams));
                     }
                 }
@@ -234,7 +269,7 @@ impl RequestScheduler {
                         .mixed_duration(batch, width, prefill, 0, 0)
                         .filter(|ns| *ns > 0)
                     {
-                        consider(&mut best, ns, batch, mask);
+                        consider(best, ns, batch, mask);
                     }
                 }
             }
@@ -248,12 +283,11 @@ impl RequestScheduler {
                 }
             }
         }
-        let incumbent_decode_batch_ms = if best_decode.0.is_finite() {
+        if best_decode.0.is_finite() {
             best_decode.1 * (best_decode.2 as f64 / 1e6)
         } else {
             0.0
-        };
-        (references, incumbent_decode_batch_ms)
+        }
     }
 
     /// Individually feasible service rates, in tokens and deliveries per millisecond.

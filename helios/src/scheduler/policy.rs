@@ -139,6 +139,23 @@ struct PrefillSlotPlan {
     fit: Option<Option<PrefillDiscoveryFit>>,
 }
 
+/// Reusable per-scheduler scratch for [`RequestScheduler::lane_values`] and
+/// [`RequestScheduler::coalescing_prefill_log_bonus`], sized to `self.slots.len()` so
+/// `<= 64`-lane cores never zero 512-entry stack arrays or allocate per pricing pass.
+#[derive(Default)]
+pub(super) struct LaneValueScratch {
+    pub(super) token_log: Vec<f64>,
+    pub(super) delivery_log: Vec<f64>,
+    pub(super) coalesce_log: Vec<f64>,
+    pub(super) rates: Vec<(Option<f64>, Option<f64>)>,
+    pub(super) delivery_rates: Vec<Option<f64>>,
+    pub(super) references: Vec<Option<service::DeliveryReference>>,
+    pub(super) decoder_slots: Vec<usize>,
+    pub(super) decoder_rems: Vec<usize>,
+    pub(super) prefillers: Vec<(usize, usize, usize)>,
+    pub(super) mean_curve: Vec<f64>,
+}
+
 /// Per-slot memoization of powered speculative survival curves within one pricing pass.
 /// Each cache instance is bound to one `optimistic` mode so optimistic and ordinary curves never mix.
 pub(super) struct CurveCache {
@@ -706,15 +723,29 @@ impl RequestScheduler {
     /// pricing the steady-state decode-batch efficiency gain (`K -> K + m`)
     /// unlocked over a bounded output horizon when queued prefills join an
     /// under-batched active decode cohort.
-    fn coalescing_prefill_log_bonus(&self, bonus_log: &mut [f64]) {
+    fn coalescing_prefill_log_bonus(
+        &self,
+        bonus_log: &mut [f64],
+        decoder_slots: &mut Vec<usize>,
+        decoder_rems: &mut Vec<usize>,
+        prefillers: &mut Vec<(usize, usize, usize)>,
+        mean_curve: &mut Vec<f64>,
+    ) {
         bonus_log.fill(f64::NEG_INFINITY);
         if self.policy.coalescing_horizon_tokens <= 0.0 {
             return;
         }
-        let mut decoder_slots = [0usize; crate::execution::REQUEST_LANES];
-        let mut decoder_rems = [0usize; crate::execution::REQUEST_LANES];
+        let lanes = self.slots.len();
+        if decoder_slots.len() < lanes {
+            decoder_slots.resize(lanes, 0);
+        }
+        if decoder_rems.len() < lanes {
+            decoder_rems.resize(lanes, 0);
+        }
         let mut decoder_count = 0usize;
-        let mut prefillers = [(0usize, 0usize, 0usize); crate::execution::REQUEST_LANES];
+        if prefillers.len() < lanes {
+            prefillers.resize(lanes, (0, 0, 0));
+        }
         let mut prefiller_count = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry
@@ -752,7 +783,7 @@ impl RequestScheduler {
             return;
         }
         let max_drafts = self.capabilities.completion_token_capacity.saturating_sub(1);
-        let mut mean_curve = Vec::new();
+        mean_curve.clear();
         if !self.speculative_widths.is_empty() && max_drafts > 0 {
             mean_curve.resize(max_drafts, 0.0f64);
             for &slot in &decoder_slots[..decoder_count] {
@@ -763,7 +794,7 @@ impl RequestScheduler {
                 }
             }
             let inv = 1.0 / decoder_count as f64;
-            for value in &mut mean_curve {
+            for value in mean_curve.iter_mut() {
                 *value *= inv;
             }
         }
@@ -873,19 +904,33 @@ impl RequestScheduler {
             .filter(|r| self.request_kind(r).is_some())
             .count()
             .max(1);
-        let mut token_log_buf = [f64::NEG_INFINITY; crate::execution::REQUEST_LANES];
-        let mut delivery_log_buf = [f64::NEG_INFINITY; crate::execution::REQUEST_LANES];
-        let mut coalesce_log_buf = [f64::NEG_INFINITY; crate::execution::REQUEST_LANES];
-        let mut rates_buf: [(Option<f64>, Option<f64>); crate::execution::REQUEST_LANES] =
-            [(None, None); crate::execution::REQUEST_LANES];
-        let mut delivery_rates_buf: [Option<f64>; crate::execution::REQUEST_LANES] =
-            [None; crate::execution::REQUEST_LANES];
-        let token_log = &mut token_log_buf[..lanes];
-        let delivery_log = &mut delivery_log_buf[..lanes];
-        let coalesce_log = &mut coalesce_log_buf[..lanes];
-        let rates = &mut rates_buf[..lanes];
-        let delivery_rates = &mut delivery_rates_buf[..lanes];
-        self.coalescing_prefill_log_bonus(coalesce_log);
+        let mut scratch = self.lane_value_scratch.borrow_mut();
+        let LaneValueScratch {
+            token_log,
+            delivery_log,
+            coalesce_log,
+            rates,
+            delivery_rates,
+            references,
+            decoder_slots,
+            decoder_rems,
+            prefillers,
+            mean_curve,
+        } = &mut *scratch;
+        token_log.resize(lanes, f64::NEG_INFINITY);
+        token_log.fill(f64::NEG_INFINITY);
+        delivery_log.resize(lanes, f64::NEG_INFINITY);
+        delivery_log.fill(f64::NEG_INFINITY);
+        coalesce_log.resize(lanes, f64::NEG_INFINITY);
+        rates.resize(lanes, (None, None));
+        delivery_rates.resize(lanes, None);
+        self.coalescing_prefill_log_bonus(
+            coalesce_log,
+            decoder_slots,
+            decoder_rems,
+            prefillers,
+            mean_curve,
+        );
         for slot in 0..lanes {
             let r = self
                 .slots
@@ -897,8 +942,8 @@ impl RequestScheduler {
             rates[slot] = r;
             delivery_rates[slot] = r.1;
         }
-        let (references, incumbent_decode_batch_ms) =
-            self.delivery_references_and_decode_batch(delivery_rates);
+        let incumbent_decode_batch_ms =
+            self.delivery_references_and_decode_batch_into(delivery_rates, references);
         let mut scale = 0.0f64
             .max(self.policy.output_token_value.ln())
             .max(self.policy.decode_age_price.ln())
