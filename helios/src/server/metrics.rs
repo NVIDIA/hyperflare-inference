@@ -439,19 +439,7 @@ impl Metrics {
         }
     }
 
-    pub fn replay_completed(&self, completed_at_ns: u64, timing: crate::execution::ExecutionTiming, prefill: u64) {
-        let raw = timing.gpu_ns.into_iter().flatten().max().unwrap_or(0);
-        self.replay_gpu_ns.fetch_add(raw, Ordering::Relaxed);
-        if prefill > 0 && self.scheduler_trace.is_enabled() && let Some(plot) = self.prefill_plot.get() {
-            plot.record(completed_at_ns, raw, prefill);
-        }
-        if let Some(intervals) = timing.readiness {
-            self.replay_readiness_wait_ns.fetch_add(intervals.wait_ns(), Ordering::Relaxed);
-            self.replay_readiness_samples.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub fn replay_completed_for_kind(
+    pub fn replay_completed(
         &self,
         kind: GraphKind,
         completed_at_ns: u64,
@@ -459,8 +447,15 @@ impl Metrics {
         prefill: u64,
     ) {
         let raw = timing.gpu_ns.into_iter().flatten().max().unwrap_or(0);
+        self.replay_gpu_ns.fetch_add(raw, Ordering::Relaxed);
         self.graph_gpu_ns[Self::graph_kind_index(kind)].fetch_add(raw, Ordering::Relaxed);
-        self.replay_completed(completed_at_ns, timing, prefill);
+        if prefill > 0 && self.scheduler_trace.is_enabled() && let Some(plot) = self.prefill_plot.get() {
+            plot.record(completed_at_ns, raw, prefill);
+        }
+        if let Some(intervals) = timing.readiness {
+            self.replay_readiness_wait_ns.fetch_add(intervals.wait_ns(), Ordering::Relaxed);
+            self.replay_readiness_samples.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn launched(&self, kind: GraphKind) {
@@ -1823,10 +1818,10 @@ mod tests {
         let mut timing = crate::execution::ExecutionTiming::default();
         timing.gpu_ns[0] = Some(10_000);
         timing.gpu_ns[1] = Some(9_000);
-        metrics.replay_completed(0, timing, 0);
+        metrics.replay_completed(GraphKind::Decode, 0, timing, 0);
         let bytes = [1000u64, 3000, 3100].into_iter().flat_map(u64::to_ne_bytes).collect::<Vec<_>>();
         timing.readiness = Some(crate::execution::ReadinessIntervals::decode(&bytes).unwrap());
-        metrics.replay_completed(0, timing, 0);
+        metrics.replay_completed(GraphKind::Decode, 0, timing, 0);
         let snapshot = metrics.snapshot(false);
         assert_eq!(snapshot.replay_gpu_ns, 20_000);
         assert_eq!(snapshot.replay_readiness_wait_ns, 2_000);
@@ -1845,20 +1840,24 @@ mod tests {
             t.gpu_ns[0] = Some(ns);
             t
         };
-        metrics.replay_completed_for_kind(GraphKind::Prefill, 0, timing(1_000), 128);
-        metrics.replay_completed_for_kind(GraphKind::TerminalPrefill, 0, timing(2_500), 64);
-        metrics.replay_completed_for_kind(GraphKind::Snapshot, 0, timing(400), 0);
-        metrics.replay_completed_for_kind(GraphKind::Restore, 0, timing(600), 0);
-        metrics.replay_completed_for_kind(GraphKind::Resume, 0, timing(300), 0);
-        metrics.replay_completed_for_kind(GraphKind::Speculative, 0, timing(5_200), 0);
+        let mut multi_rank = crate::execution::ExecutionTiming::default();
+        multi_rank.gpu_ns[0] = Some(1_100);
+        multi_rank.gpu_ns[1] = Some(1_500);
+        metrics.replay_completed(GraphKind::Prefill, 0, timing(1_000), 128);
+        metrics.replay_completed(GraphKind::TerminalPrefill, 0, timing(2_500), 64);
+        metrics.replay_completed(GraphKind::ScoredPrefill, 0, multi_rank, 32);
+        metrics.replay_completed(GraphKind::Snapshot, 0, timing(400), 0);
+        metrics.replay_completed(GraphKind::Restore, 0, timing(600), 0);
+        metrics.replay_completed(GraphKind::Resume, 0, timing(300), 0);
+        metrics.replay_completed(GraphKind::Speculative, 0, timing(5_200), 0);
 
         let text = metrics.render();
-        assert!(text.contains("flare_replay_gpu_nanoseconds_total 10000\n"));
+        assert!(text.contains("flare_replay_gpu_nanoseconds_total 11500\n"));
         for line in [
             "flare_graph_gpu_nanoseconds_total{kind=\"init\"} 0",
             "flare_graph_gpu_nanoseconds_total{kind=\"restore\"} 600",
             "flare_graph_gpu_nanoseconds_total{kind=\"resume\"} 300",
-            "flare_graph_gpu_nanoseconds_total{kind=\"prefill\"} 3500",
+            "flare_graph_gpu_nanoseconds_total{kind=\"prefill\"} 5000",
             "flare_graph_gpu_nanoseconds_total{kind=\"decode\"} 0",
             "flare_graph_gpu_nanoseconds_total{kind=\"vision\"} 0",
             "flare_graph_gpu_nanoseconds_total{kind=\"snapshot\"} 400",
