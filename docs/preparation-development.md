@@ -89,7 +89,10 @@ route immutable b12x device constants into persistent VMM storage
 buffers on tight-VRAM topologies may pack them into a single VMM granule via
 `PeerSlab` (`ignition/preparation/peer_storage.py`), either carving explicit
 `PeerSlabSlice` views or passing the slab directly as an `ipc=` provider, and
-wrap raw device byte buffers with `CudaByteBufferView`. Callers with asymmetric auxiliary-stream forks may pass
+wrap raw device byte buffers with `CudaByteBufferView`. `PeerSlab.cudaIpcGetMemHandleBytes`
+exports a whole VMM handle only for overflow fallback allocations and raises `KeyError` for any
+other pointer outside an active suballocation, so peers never receive the backing slab's handle.
+Callers with asymmetric auxiliary-stream forks may pass
 a `compile_options` override (for example, `{'reorder_for_peak_memory': False}`)
 through `capture_forwards` to `ForwardCache`, merging over defaults without
 mutating them.

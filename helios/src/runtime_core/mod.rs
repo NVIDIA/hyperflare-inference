@@ -1765,6 +1765,7 @@ impl NativeResources {
                 reserve_codec_partition,
                 None,
                 None,
+                1,
             )
         }
     }
@@ -1778,25 +1779,28 @@ impl NativeResources {
         reserve_codec_partition: bool,
         codec_cubin: Option<&[u8]>,
         free_before_upload: Option<&AtomicU64>,
+        concurrent_ranks: usize,
     ) -> Result<()> {
         let driver = self.driver.clone();
         unsafe {
-            // Read and decompress each non-skipped cubin once so static ELF64 stack-limit
-            // analysis and cuModuleLoadData share the in-memory bytes without a second read.
-            let mut loaded_images: Vec<(&format::Module, Vec<u8>)> =
-                Vec::with_capacity(core.modules.len());
+            // Read, decompress, and statically inspect each non-skipped cubin in parallel
+            // across CPU threads so zstd decompression, SHA-256 verification, and ELF64
+            // stack-limit parsing overlap before serial cuModuleLoadData calls. The
+            // `concurrent_ranks` local ranks preparing kernels at once share the host's threads.
             for module in &core.modules {
                 phase.check_cancelled()?;
                 if skip_module == Some(module.name.as_str()) {
                     phase.advance(1);
-                    continue;
                 }
-                let image = files.read(core, &module.file)?;
-                if !image.starts_with(b"\x7fELF") {
-                    return Err(invalid("module image is not a compiled cubin"));
-                }
-                loaded_images.push((module, image));
             }
+            let (loaded_images, kernel_stack) = load_and_analyze_cubins(
+                files,
+                core,
+                skip_module,
+                reserve_codec_partition,
+                codec_cubin,
+                concurrent_ranks,
+            )?;
             // Configure recorded limits and Green Context partitions after VA
             // reservations and mappings so cuCtxSetLimit cannot claim core VA.
             let worker = core
@@ -1812,25 +1816,6 @@ impl NativeResources {
                     "green context partitioning requires primary-context initialization",
                 ));
             }
-            // CUDA Green Contexts derived via `cuCtxFromGreenCtx` share `CU_LIMIT_STACK_SIZE`
-            // with the underlying primary context and sibling Green Contexts. Always include
-            // `codec_cubin` in the static stack analysis whenever supplied, and fail closed if
-            // any kernel is unbounded or if a codec partition is requested without supplying
-            // the codec cubin so `codec_context` is never under-sized and never clobbers
-            // serving contexts. Cores without a recorded `CU_LIMIT_STACK_SIZE` entry return
-            // `StackNeed::Empty` immediately without walking ELF sections.
-            // A larger batch can add entry points to an already resident module. Size the
-            // stack for every kernel in the selected catalog before loading the new graphs.
-            let by_name: HashMap<&str, &[u8]> = loaded_images
-                .iter()
-                .map(|(module, image)| (module.name.as_str(), image.as_slice()))
-                .collect();
-            let kernel_stack = stack_limit::analyze_core_stack_need_from_images(
-                core,
-                &by_name,
-                reserve_codec_partition,
-                codec_cubin,
-            );
             let memory_budget = if let Some(recorded) =
                 stack_limit::recorded_stack_limit(&core.context.limits)
                 && let stack_limit::StackNeed::Bounded { bytes, .. } = &kernel_stack
@@ -2105,6 +2090,9 @@ impl NativeResources {
             let (scratch_names, scratch_intervals, scratch_excluded_graphs) =
                 collect_disposable_scratch_targets(core);
             let uploaded: HashSet<_> = self.names.iter().cloned().collect();
+            // Declared before the loop so an early error return synchronizes every queued
+            // green-context upload before the caller can destroy the uploaded executables.
+            let mut pending_uploads = PendingGraphUploads::new(*driver, self.context);
             for (graph_index, graph) in core.graphs.iter().enumerate() {
                 phase.check_cancelled()?;
                 if uploaded.contains(&graph.name) {
@@ -2848,20 +2836,16 @@ impl NativeResources {
                 self.names.push(graph.name.clone());
                 self.peer_copy_graphs.push(has_peer_copies);
                 self.peer_access_graphs.push(has_peer_access);
+                pending_uploads.queue(graph_context, upload_stream);
                 driver.check(
                     "cuGraphUpload",
                     (driver.graph_upload)(executable, upload_stream),
                 )?;
-                if upload_stream.is_null() {
-                    driver.check("cuCtxSynchronize", (driver.context_sync)())?;
-                } else {
-                    driver.check("cuStreamSynchronize", (driver.stream_sync)(upload_stream))?;
-                }
                 driver.check("cuGraphDestroy", (driver.graph_destroy)(handle))?;
                 self.templates.pop();
                 phase.advance(1);
             }
-            driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
+            pending_uploads.finish()?;
             driver.check("cuCtxSynchronize", (driver.context_sync)())?;
             if let Some(worker) = core
                 .execution
@@ -3506,8 +3490,9 @@ impl NativeResources {
     }
 
     /// Phase 1 of teardown: cancel grammar delivery, stop any persistent worker and all async
-    /// transfer channels without short-circuiting, then synchronize this rank's CUDA context while
-    /// all peer-accessible device memory, `MappedHost` mailboxes, and host workers remain live.
+    /// transfer channels without short-circuiting, then synchronize the green partition's worker
+    /// and compute streams in their own contexts and this rank's CUDA context while all
+    /// peer-accessible device memory, `MappedHost` mailboxes, and host workers remain live.
     ///
     /// Returns `false` when an undrained wake-tuning stream is active or when any worker, channel,
     /// or context fails to confirm drain, retaining the driver and preventing subsequent teardown
@@ -3529,12 +3514,18 @@ impl NativeResources {
             || unsafe {
                 let mut previous = null_mut();
                 let had_previous = (self.driver.context_get)(&mut previous) == 0;
+                // Synchronizing the primary context does not wait for green-context streams,
+                // which can still hold graph uploads queued during an interrupted load.
+                let partition_synced = self
+                    .green_partition
+                    .as_ref()
+                    .is_none_or(|partition| partition.synchronize_streams(&self.driver));
                 let synced = (self.driver.context_set)(self.context) == 0
                     && (self.driver.context_sync)() == 0;
                 if had_previous && previous != self.context {
                     let _ = (self.driver.context_set)(previous);
                 }
-                synced
+                partition_synced && synced
             },
         );
         if !drained {
@@ -4455,6 +4446,185 @@ fn apply_count_split_kernel_node_attributes(
     }
 
     Ok(confirmed_max_cluster)
+}
+
+/// Graph uploads that `NativeResources::prepare_graphs` queued on green-context streams, which
+/// it synchronizes once after the graph loop instead of after every upload.
+///
+/// Every exit path synchronizes each queued stream in its own context and then makes `primary`
+/// current again. [`Self::finish`] attempts every stream and reports the first failure. Dropping
+/// an unfinished set, which happens when the graph loop returns an error, synchronizes the same
+/// way and discards failures because the loop error is already being returned; teardown then
+/// synchronizes the partition streams again in `drain_execution_context` and retains all
+/// resources when that fails. Uploads on the primary context's null stream are not recorded:
+/// `prepare_graphs` and `drain_execution_context` both synchronize the primary context.
+struct PendingGraphUploads {
+    driver: Driver,
+    primary: Handle,
+    streams: Vec<(Handle, Handle)>,
+    finished: bool,
+}
+
+impl PendingGraphUploads {
+    fn new(driver: Driver, primary: Handle) -> Self {
+        Self {
+            driver,
+            primary,
+            streams: Vec::new(),
+            finished: false,
+        }
+    }
+
+    /// Record `stream` in `context` before an upload is issued on it, so a failed upload still
+    /// drains the stream's earlier work.
+    fn queue(&mut self, context: Handle, stream: Handle) {
+        if !stream.is_null() && !self.streams.contains(&(context, stream)) {
+            self.streams.push((context, stream));
+        }
+    }
+
+    fn drain(&mut self) -> Result<()> {
+        let driver = self.driver;
+        let mut first_error = None;
+        for (context, stream) in self.streams.drain(..) {
+            // SAFETY: every recorded stream and context belongs to the live green partition of
+            // the owner that is preparing graphs.
+            let synced = unsafe {
+                driver
+                    .check("cuCtxSetCurrent", (driver.context_set)(context))
+                    .and_then(|()| {
+                        driver.check("cuStreamSynchronize", (driver.stream_sync)(stream))
+                    })
+            };
+            if let Err(error) = synced {
+                first_error.get_or_insert(error);
+            }
+        }
+        // SAFETY: `primary` is the owner's live context.
+        let restored =
+            unsafe { driver.check("cuCtxSetCurrent", (driver.context_set)(self.primary)) };
+        first_error.map_or(restored, Err)
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.finished = true;
+        self.drain()
+    }
+}
+
+impl Drop for PendingGraphUploads {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.drain();
+        }
+    }
+}
+
+/// CPU threads one rank uses to prepare cubins: the host's available parallelism divided among
+/// the ranks that load concurrently, capped at four and at the module count, and at least one.
+fn cubin_worker_count(available: usize, concurrent_ranks: usize, modules: usize) -> usize {
+    (available / concurrent_ranks.max(1))
+        .clamp(1, 4)
+        .min(modules.max(1))
+}
+
+/// Decompress, validate, and ELF64-analyze all non-skipped module cubins in parallel across
+/// bounded CPU worker threads while preserving deterministic module order and error reporting.
+/// `concurrent_ranks` is the number of local ranks running this preparation at the same time;
+/// they share the host's threads.
+fn load_and_analyze_cubins<'a, F: payload::Files>(
+    files: &F,
+    core: &'a Core,
+    skip_module: Option<&str>,
+    reserve_codec_partition: bool,
+    codec_cubin: Option<&[u8]>,
+    concurrent_ranks: usize,
+) -> Result<(Vec<(&'a format::Module, Vec<u8>)>, stack_limit::StackNeed)> {
+    let modules: Vec<&format::Module> = core
+        .modules
+        .iter()
+        .filter(|module| skip_module != Some(module.name.as_str()))
+        .collect();
+    let analyze_stack = stack_limit::recorded_stack_limit(&core.context.limits).is_some();
+    let used_modules: HashSet<&str> = if analyze_stack {
+        core.functions
+            .iter()
+            .map(|function| function.module.as_str())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    type PrepSlot<'m> =
+        Result<(&'m format::Module, Vec<u8>, Option<std::result::Result<stack_limit::StackNeeds, String>>)>;
+
+    let process_one = |module: &'a format::Module| -> PrepSlot<'a> {
+        let image = files.read(core, &module.file)?;
+        if !image.starts_with(b"\x7fELF") {
+            return Err(invalid("module image is not a compiled cubin"));
+        }
+        let parsed = if analyze_stack && used_modules.contains(module.name.as_str()) {
+            Some(stack_limit::kernel_stack_needs(&image))
+        } else {
+            None
+        };
+        Ok((module, image, parsed))
+    };
+
+    let workers = cubin_worker_count(
+        std::thread::available_parallelism().map_or(1, usize::from),
+        concurrent_ranks,
+        modules.len(),
+    );
+    let raw_results: Vec<PrepSlot<'a>> = if workers <= 1 {
+        modules.iter().copied().map(process_one).collect()
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut indexed: Vec<(usize, PrepSlot<'a>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut prepared = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&module) = modules.get(index) else {
+                                break prepared;
+                            };
+                            prepared.push((index, process_one(module)));
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        indexed.sort_unstable_by_key(|(index, _)| *index);
+        indexed.into_iter().map(|(_, outcome)| outcome).collect()
+    };
+
+    let mut loaded_images = Vec::with_capacity(modules.len());
+    let mut stack_needs: HashMap<&str, std::result::Result<stack_limit::StackNeeds, String>> =
+        HashMap::with_capacity(used_modules.len());
+    for outcome in raw_results {
+        let (module, image, parsed) = outcome?;
+        if let Some(parsed) = parsed {
+            stack_needs.insert(module.name.as_str(), parsed);
+        }
+        loaded_images.push((module, image));
+    }
+    let kernel_stack = stack_limit::analyze_core_stack_need_from_parsed(
+        core,
+        &stack_needs,
+        reserve_codec_partition,
+        codec_cubin,
+    );
+    Ok((loaded_images, kernel_stack))
 }
 
 /// Resolve `(min_compute_sms, max_cluster_size)` across all non-worker graphs.
@@ -6094,6 +6264,7 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 32,
                 max_cluster_size: 0,
+                allocations: vec![],
             },
             format::Graph {
                 name: "packed-speculative32x8-drafts7-tokens46".into(),
@@ -6104,6 +6275,7 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             },
             format::Graph {
                 name: "decode_b1".into(),
@@ -6114,6 +6286,7 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 16,
                 max_cluster_size: 2,
+                allocations: vec![],
             },
         ]);
         assert_eq!(
@@ -6131,6 +6304,7 @@ mod peer_usage_tests {
             functions: vec![0],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         }]);
         assert!(resolve_compute_graph_bounds(&files, &reloc_core, None).is_err());
 
@@ -6143,6 +6317,7 @@ mod peer_usage_tests {
             functions: vec![0],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         }]);
         assert!(resolve_compute_graph_bounds(&files, &trunc_core, None).is_err());
     }
@@ -6569,6 +6744,7 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             context: format::Context {
                 flags: 0,
@@ -9237,6 +9413,7 @@ mod startup_overlap_tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             reservations: vec![],
             execution: None,
@@ -9431,6 +9608,7 @@ mod persisting_l2_limit_tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             reservations: vec![],
             execution: None,
@@ -9488,6 +9666,160 @@ mod persisting_l2_limit_tests {
             unsafe {
                 libc::munmap(addr as Handle, bytes);
             }
+        }
+    }
+
+    #[test]
+    fn parallel_load_and_analyze_cubins_preserves_order_and_matches_serial_errors() {
+        use super::*;
+        use super::format::{Context, Module};
+        struct MemFiles(HashMap<String, Vec<u8>>);
+        impl payload::Files for MemFiles {
+            fn span<'a>(&self, core: &'a Core, key: &str) -> Result<&'a protobuf::wire::Span> {
+                core.resources.get(key).ok_or_else(|| invalid("missing span"))
+            }
+            fn source(&self, _span: &protobuf::wire::Span) -> Result<(&super::archive::PayloadFile, u64)> {
+                Err(invalid("unused"))
+            }
+            fn read(&self, _core: &Core, key: &str) -> Result<Vec<u8>> {
+                self.0
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| invalid(format!("missing resource {key}")))
+            }
+            fn records<'a>(&'a self, _core: &Core, _key: &str) -> Result<payload::RecordReader<'a>> {
+                Err(invalid("unused"))
+            }
+            fn path(&self) -> &std::path::Path {
+                std::path::Path::new("")
+            }
+            fn source_index(&self, _span: &protobuf::wire::Span) -> Result<usize> {
+                Ok(0)
+            }
+            fn asset_path(&self, _span: &protobuf::wire::Span) -> Result<std::path::PathBuf> {
+                Ok(std::path::PathBuf::new())
+            }
+            fn release_page_cache(&self) {}
+            fn retained_files(&self) -> Result<Vec<std::sync::Arc<std::fs::File>>> {
+                Ok(vec![])
+            }
+            fn direct_files(
+                &self,
+            ) -> Box<dyn Iterator<Item = Result<std::sync::Arc<std::fs::File>>> + '_> {
+                Box::new(std::iter::empty())
+            }
+            fn validate(&self, _core: &Core) -> Result<()> {
+                Ok(())
+            }
+            fn resource_reader<'a>(
+                &'a self,
+                _core: &Core,
+                _key: &str,
+            ) -> Result<Box<dyn std::io::Read + 'a>> {
+                Err(invalid("unused"))
+            }
+        }
+
+        let mut files_map = HashMap::new();
+        let mut modules = Vec::new();
+        for idx in 0..8 {
+            let name = format!("m{idx}");
+            let file = format!("m{idx}.cubin");
+            let mut img = b"\x7fELF".to_vec();
+            img.extend_from_slice(&(idx as u32).to_le_bytes());
+            files_map.insert(file.clone(), img);
+            modules.push(Module {
+                name,
+                file,
+                globals: vec![],
+            });
+        }
+        let core = Core {
+            resources: HashMap::new(),
+            architecture: [12, 0],
+            allocations: vec![],
+            modules,
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            events: vec![],
+            external_extents: vec![],
+            strided_initializers: vec![],
+        };
+        let files = MemFiles(files_map);
+        let (loaded, stack) =
+            load_and_analyze_cubins(&files, &core, Some("m3"), false, None, 1).unwrap();
+        let names: Vec<&str> = loaded.iter().map(|(m, _)| m.name.as_str()).collect();
+        assert_eq!(names, vec!["m0", "m1", "m2", "m4", "m5", "m6", "m7"]);
+        assert!(matches!(stack, stack_limit::StackNeed::Empty));
+
+        // Invalid non-ELF image fails deterministically.
+        let mut bad_files = files.0;
+        bad_files.insert("m5.cubin".into(), b"NOTELF".to_vec());
+        let err = load_and_analyze_cubins(&MemFiles(bad_files), &core, None, false, None, 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("not a compiled cubin"));
+    }
+
+    #[test]
+    fn cubin_preparation_threads_are_shared_by_concurrently_loading_ranks() {
+        use super::cubin_worker_count;
+        // One rank on a large host is capped at four threads.
+        assert_eq!(cubin_worker_count(32, 1, 100), 4);
+        // Eight ranks on sixteen threads get two each instead of four each.
+        assert_eq!(cubin_worker_count(16, 8, 100), 2);
+        // More ranks than threads still prepare on the rank's own thread.
+        assert_eq!(cubin_worker_count(4, 8, 100), 1);
+        // No more threads than modules, and at least one thread for an empty catalog.
+        assert_eq!(cubin_worker_count(32, 1, 2), 2);
+        assert_eq!(cubin_worker_count(32, 1, 0), 1);
+    }
+
+    #[test]
+    #[ignore = "requires FLARE_PAYLOAD_TEST_CORE (an exported payload core) and FLARE_PAYLOAD_TEST_PUBLISHERS (a JSON publisher list that includes its signer)"]
+    fn exported_payload_core_cubins_prepare_identically_on_one_and_several_threads() {
+        use super::*;
+        use payload::Files as _;
+        let root = std::path::PathBuf::from(std::env::var_os("FLARE_PAYLOAD_TEST_CORE").unwrap());
+        let publishers: Vec<Publisher> = serde_json::from_slice(
+            &std::fs::read(std::env::var_os("FLARE_PAYLOAD_TEST_PUBLISHERS").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let verified = VerifiedCore::open(&root, &publishers, None).unwrap();
+        let namespace = verified.publisher().namespace.clone();
+        let protection::AuthorizedKind::Payload(payload) =
+            verified.authorize(&namespace, false).unwrap().kind
+        else {
+            panic!("FLARE_PAYLOAD_TEST_CORE must be a payload core");
+        };
+        let (source, cores) = payload.into_parts();
+        assert!(!cores.is_empty());
+        for core in &cores {
+            core.validate().unwrap();
+            source.validate(core).unwrap();
+            assert!(
+                !core.graphs.is_empty() && core.graphs.iter().all(|g| !g.allocations.is_empty()),
+                "every graph of the payload core must carry allocation reachability"
+            );
+            assert!(core.modules.len() > 1, "the core must exercise parallel preparation");
+            // More concurrently loading ranks than host threads prepares on the calling thread.
+            let (serial, serial_stack) =
+                load_and_analyze_cubins(&source, core, None, false, None, usize::MAX).unwrap();
+            let (parallel, parallel_stack) =
+                load_and_analyze_cubins(&source, core, None, false, None, 1).unwrap();
+            assert_eq!(serial.len(), core.modules.len());
+            assert_eq!(parallel.len(), core.modules.len());
+            for (((module, image), (serial_module, serial_image)), expected) in
+                parallel.iter().zip(&serial).zip(&core.modules)
+            {
+                assert_eq!(module.name, expected.name);
+                assert_eq!(serial_module.name, expected.name);
+                assert!(image.starts_with(b"\x7fELF"));
+                assert_eq!(image, serial_image);
+            }
+            assert_eq!(parallel_stack, serial_stack);
         }
     }
 }

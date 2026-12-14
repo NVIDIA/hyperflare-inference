@@ -396,6 +396,26 @@ def test_peer_slab_forwards_subgroup_ranks_to_ipc_export(monkeypatch):
         assert ps_raw._trace.close_calls == [0x77_0000]
 
 
+def test_peer_slab_export_rejects_pointers_without_an_active_allocation():
+    ps = _fake_peer_storage(rank=0, world=1)
+    with PeerSlab(ps, capacity_bytes=1024, fallback=True) as slab:
+        exports_after_init = list(ps._trace.export_calls)
+        # Before any carve the slab base is not a suballocation; exporting it must not leak the
+        # backing slab's whole VMM handle.
+        with pytest.raises(KeyError, match="active PeerSlab allocation"):
+            slab.cudaIpcGetMemHandleBytes(slab.device_ptr)
+        with pytest.raises(KeyError, match="active PeerSlab allocation"):
+            slab.cudaIpcGetMemHandleBytes(slab.device_ptr + 4096)
+        fb_ptr = slab.cudaMalloc(4096)
+        slab.cudaIpcGetMemHandleBytes(fb_ptr)
+        assert ps._trace.export_calls == [*exports_after_init, fb_ptr]
+        # A freed fallback allocation no longer exports.
+        slab.cudaFree(fb_ptr)
+        with pytest.raises(KeyError, match="active PeerSlab allocation"):
+            slab.cudaIpcGetMemHandleBytes(fb_ptr)
+        assert ps._trace.export_calls == [*exports_after_init, fb_ptr]
+
+
 def test_peer_slab_slice_guards_double_allocation_and_closed_parent():
     ps = _fake_peer_storage(rank=0, world=1)
     with PeerSlab(ps, capacity_bytes=1024) as slab:

@@ -183,15 +183,16 @@ class RuntimeCore:
 
     def write(self, path, graphs, *, execution=None, server=None, progress=None, core_data=None,
               publisher=None, sources=False, rebuild_weights=None, zero_ranges=(), roots=None):
-        """Export recorded graphs and allocations through ``flare_heliopause``.
+        """Export the captured graphs and allocations as a native core at ``path``.
 
-        When ``roots`` is ``None``, default reachability roots include every
-        allocation whose ``disposable_scratch`` flag is ``False``. Omitting
-        ``disposable_scratch`` candidates from explicit roots lets Heliopause
-        retain and certify only those directly referenced by captured graphs
-        (unreachable candidates are dropped rather than retained as
-        ``disposable_scratch=False``). Pass an explicit ``roots`` iterable to
-        override the root set.
+        ``roots`` names allocations that the export retains and lists as reachable from every
+        graph whether or not a graph references them. When ``roots`` is ``None``, default
+        reachability roots include every allocation whose ``disposable_scratch`` flag is
+        ``False`` (omitting ``disposable_scratch`` candidates so Heliopause retains and
+        certifies only those directly referenced by captured graphs). With a narrower set,
+        each graph lists only the roots and what its captured pointers and module globals
+        reach, and the export omits allocations that no root, graph, module global, or
+        execution contract reference reaches.
         """
         import flare_heliopause
         from .core_snapshot import _OPTIONS
