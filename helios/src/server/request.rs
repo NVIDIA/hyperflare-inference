@@ -516,6 +516,60 @@ pub(super) fn prepare_validated_inference_with_prefix(
     } else {
         None
     };
+    let dsml_guard = if grammar.is_none() && raw.is_none() {
+        output
+            .as_ref()
+            .filter(|out| {
+                out.syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::Dsml)
+                    && !request.tools.is_empty()
+                    && request.tool_choice != ToolChoice::None
+            })
+            .map(|out| {
+                // `DsmlParameterGuard` only consults `declared_params` for tools in
+                // `closed_schema_tools` (`additionalProperties: false`); skip per-property
+                // allocations for open-schema tools.
+                let mut declared_params = std::collections::HashMap::new();
+                let mut closed_schema_tools = std::collections::HashSet::new();
+                for tool in &request.tools {
+                    if tool
+                        .parameters
+                        .get("additionalProperties")
+                        .and_then(Value::as_bool)
+                        == Some(false)
+                    {
+                        let native_name = tool.native_name();
+                        if let Some(props) =
+                            tool.parameters.get("properties").and_then(Value::as_object)
+                        {
+                            declared_params.insert(
+                                native_name.clone(),
+                                props.keys().cloned().collect::<Vec<_>>(),
+                            );
+                        }
+                        closed_schema_tools.insert(native_name);
+                    }
+                }
+                let spaced = out
+                    .syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.tag_separator == " ");
+                crate::output::dsml::DsmlParameterGuard::new(
+                    compiler.tok_env(),
+                    config.contract.vocabulary,
+                    declared_params,
+                    closed_schema_tools,
+                    out.content.start,
+                    &out.control_tokens,
+                    spaced,
+                )
+            })
+    } else {
+        None
+    };
     let preserve_message_anchor = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
@@ -535,6 +589,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
             grammar,
             grammar_reasoning,
             tml_guard,
+            dsml_guard,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts
@@ -1339,3 +1394,182 @@ mod recipient_tests;
 #[cfg(test)]
 #[path = "request/tml_tests.rs"]
 mod tml_tests;
+
+#[cfg(test)]
+mod dsml_guard_tests {
+    use super::*;
+
+    #[test]
+    fn dsml_guard_preserves_open_vs_closed_schema_enforcement() {
+        use crate::frontend::{Asset, FrontendAssets};
+        use crate::server::inference::{Input, Message, Options, Part, Request, Role, Tool};
+        use sha2::{Digest, Sha256};
+
+        static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "flare-req-dsml-guard-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let tokenizer = crate::grammar::tests::byte_tokenizer_with(&[
+            "<think>",
+            "</think>",
+            "｜DSML｜",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+        ]);
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset(
+                    "tokenizer.json",
+                    tokenizer.to_string(false).unwrap().as_bytes(),
+                ),
+                tokens: Default::default(),
+                chat_template: Some(asset(
+                    "chat_template.jinja",
+                    "{% mark %}<｜User｜>{{ messages[0].content }}<｜Assistant｜>".as_bytes(),
+                )),
+            },
+            Map::new(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let mut contract: crate::model::PreparedContract = serde_json::from_str(include_str!(
+            "../../tests/support/contracts/deepseek41.json"
+        ))
+        .unwrap();
+        contract.frontend.image_layout = None;
+        contract.frontend.image_tokens = None;
+        contract.vocabulary = 320;
+        contract.input_vocabulary = 320;
+        contract.vision.max_images = 0;
+        let config = ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 4096,
+            contract,
+            model_id: "dsml-guard-fixture".into(),
+            identity: [0; 32],
+            limits: crate::scheduler::SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 4096,
+                pages: 8192,
+                snapshots: 16,
+            },
+            device_pages: None,
+            eos_token_ids: vec![256, 257],
+            sampling_ranges: Default::default(),
+            sampling_defaults: Default::default(),
+            max_new_tokens: 2048,
+            speculative_widths: vec![],
+            speculative_fixed_width: None,
+            speculative_token_capacity: 512,
+            decode_weight_bytes: 0,
+        };
+
+        let compiler =
+            crate::grammar::GrammarCompiler::new(frontend.tokenizer(), 320, &[256, 257], &[])
+                .unwrap();
+
+        let request = Request {
+            input: Input::Conversation(vec![Message {
+                role: Role::User,
+                parts: vec![Part::Text("hi".into())],
+                phase: None,
+            }]),
+            checkpoint_hints: vec![],
+            options: Options::default(),
+            tools: vec![
+                Tool {
+                    name: "open_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "open schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}, "b": {"type": "string"}}
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+                Tool {
+                    name: "closed_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "closed schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {"only": {"type": "string"}},
+                        "additionalProperties": false
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+            ],
+            tool_choice: ToolChoice::Auto,
+            parallel_tool_calls: true,
+            choices: 1,
+        };
+        let prepared = prepare_validated_inference(
+            &frontend, None, &compiler, &config, &request, 0, false, None,
+        )
+        .unwrap();
+        let mut guard = prepared.prompt.dsml_guard.expect("dsml guard enabled");
+        let dsml_id = frontend.encode("｜DSML｜", false).unwrap()[0];
+        let encode_dsml = |s: &str| -> Vec<u32> {
+            let mut out = Vec::new();
+            for (i, part) in s.split("｜DSML｜").enumerate() {
+                if i > 0 {
+                    out.push(dsml_id);
+                }
+                if !part.is_empty() {
+                    out.extend(frontend.encode(part, false).unwrap());
+                }
+            }
+            out
+        };
+        // Open-schema tool allows arbitrary unseen parameter names.
+        for tok in encode_dsml(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"open_tool\"><｜DSML｜ parameter name=\"extra\">ok</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ) {
+            assert!(matches!(
+                guard.check(tok),
+                crate::output::tml::TmlGuardDecision::Allow
+            ));
+        }
+        // Closed-schema tool rejects undeclared parameter name `bad` before closing quote.
+        let mut masked = false;
+        for tok in
+            encode_dsml("<｜DSML｜ invoke name=\"closed_tool\"><｜DSML｜ parameter name=\"bad\"")
+        {
+            if matches!(
+                guard.check(tok),
+                crate::output::tml::TmlGuardDecision::MaskSingleStep(_)
+            ) {
+                masked = true;
+                break;
+            }
+        }
+        assert!(masked, "closed_tool must mask undeclared parameter name");
+    }
+}

@@ -44,6 +44,8 @@ pub struct Prompt {
     pub grammar_reasoning: Option<crate::output::OutputConfig>,
     /// Lazy O(1) TMLv0 frame-protocol guard for unconstrained TMLv0 requests.
     pub(crate) tml_guard: Option<crate::output::tml::TmlFrameGuard>,
+    /// Lazy zero-DMA-outside-invoke DSML parameter guard for unconstrained DSML requests.
+    pub(crate) dsml_guard: Option<crate::output::dsml::DsmlParameterGuard>,
     /// Generate through end-of-sequence tokens until the output limit, as vLLM's `ignore_eos`.
     pub ignore_eos: bool,
     pub logprobs: bool,
@@ -896,6 +898,9 @@ impl Active<'_> {
             })?;
         }
         if let Some(guard) = &mut self.incoming.prompt.tml_guard {
+            guard.advance_injected(close);
+        }
+        if let Some(guard) = &mut self.incoming.prompt.dsml_guard {
             guard.advance_injected(close);
         }
         self.incoming.observe_token(close, reused_prompt_tokens);
@@ -3260,13 +3265,21 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 let was_one_shot_mask = request.incoming.one_shot_mask.take().is_some();
-                if let Some(decision) = request
+                let guard_decision = request
                     .incoming
                     .prompt
                     .tml_guard
                     .as_mut()
                     .map(|guard| guard.check(token.token))
-                {
+                    .or_else(|| {
+                        request
+                            .incoming
+                            .prompt
+                            .dsml_guard
+                            .as_mut()
+                            .map(|guard| guard.check(token.token))
+                    });
+                if let Some(decision) = guard_decision {
                     match decision {
                         crate::output::tml::TmlGuardDecision::Allow => {}
                         crate::output::tml::TmlGuardDecision::InjectToken(injected) => {
@@ -5813,6 +5826,7 @@ mod tests {
                 grammar: None,
                 grammar_reasoning: None,
                 tml_guard: None,
+                dsml_guard: None,
                 preserve_message_anchor: false,
             },
             events,
