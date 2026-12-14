@@ -9069,6 +9069,7 @@ mod tests {
             prompt_logprobs: None,
             proposal_confidence: None,
             speculative_survival: None,
+            packed_grammar_drafts: None,
         };
         w2.complete_with_metrics(pf.kind, completion, true).unwrap();
         assert_eq!(

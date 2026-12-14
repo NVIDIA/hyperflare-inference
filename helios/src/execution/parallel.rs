@@ -123,6 +123,7 @@ fn completion_frame(pending: &mut VecDeque<Pending>, rank: usize, fence: Fence, 
     }
     Ok(frame)
 }
+#[cfg(test)]
 fn window_available(pending: &VecDeque<Pending>, grammar: bool, manifest: &ExecutionManifest) -> bool {
     protocol::can_submit_pending(pending, grammar, manifest)
 }
@@ -238,6 +239,7 @@ impl ParallelRankEngine for GraphExecutor {
 
 struct ParallelCoordinator<E: ParallelRankEngine> {
     local: E,
+    split_proposal_graphs: Vec<bool>,
     peers: Vec<Peer>,
     pending: VecDeque<Pending>,
     watchdog_state: Arc<WatchdogState>,
@@ -378,8 +380,10 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 std::process::abort();
             },
         )?;
+        let split_proposal_graphs = local.manifest().split_proposal_flags();
         Ok(Self {
             local,
+            split_proposal_graphs,
             peers,
             pending: VecDeque::with_capacity(2),
             watchdog_state,
@@ -422,7 +426,7 @@ impl TensorParallelExecutor {
         let barrier = requires_empty_queue
             || blocks_following
             || !descriptor.kind.pipelines()
-            || self.0.manifest().is_split_proposal(descriptor);
+            || self.0.is_split_proposal(graph);
         self.0.can_submit(barrier)
     }
 
@@ -547,10 +551,23 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         self.local.manifest()
     }
 
+    #[inline]
+    fn is_split_proposal(&self, graph: usize) -> bool {
+        self.split_proposal_graphs
+            .get(graph)
+            .copied()
+            .unwrap_or(false)
+    }
+
     fn can_submit(&self, grammar: bool) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()
-            && window_available(&self.pending, grammar, self.local.manifest())
+            && protocol::can_submit_pending_with_flags(
+                &self.pending,
+                grammar,
+                self.local.manifest(),
+                &self.split_proposal_graphs,
+            )
             && self.local.can_submit(grammar)
     }
 
@@ -581,14 +598,15 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
         let mut wd_guard =
             WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
-        let is_split_proposal = self
-            .local
-            .manifest()
-            .graphs
-            .get(graph)
-            .is_some_and(|g| self.local.manifest().is_split_proposal(g));
+        let is_split_proposal = self.is_split_proposal(graph);
         let grammar = grammar || is_split_proposal;
-        let barrier = grammar || !self.local.manifest().graph_pipelines(graph);
+        let barrier = grammar
+            || !self
+                .local
+                .manifest()
+                .graphs
+                .get(graph)
+                .is_some_and(|g| g.kind.pipelines());
         if !self.can_submit(barrier) { return Ok(None); }
         let Some(fence) = self.local.validate_submission(graph, uploads, grammar)? else {
             return Ok(None);
@@ -735,11 +753,10 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                             return Err(invalid("rank completion size differs from its ABI"));
                         }
                         let is_split_proposal = self
-                            .local
-                            .manifest()
-                            .graphs
+                            .split_proposal_graphs
                             .get(graph)
-                            .is_some_and(|g| self.local.manifest().is_split_proposal(g));
+                            .copied()
+                            .unwrap_or(false);
                         let completion = FrameCompletion {
                             logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
                             packed_grammar_drafts: None,

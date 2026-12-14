@@ -426,6 +426,7 @@ fn spawn_coordinator(
     }
     finish_startup_handshake(&peers, || Ok(())).expect("startup handshake failed");
     ThreadedCoordinator {
+        split_proposal_graphs: local.manifest().split_proposal_flags(),
         local,
         peers,
         ring,
@@ -915,6 +916,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             }
         });
         let mut coord = ThreadedCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![Peer {
                 sender: cmd_tx,
@@ -951,6 +953,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             error: None,
         });
         let mut coord = ThreadedCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![Peer {
                 sender: cmd_tx,
@@ -1213,6 +1216,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             }
         });
         let mut coord = ThreadedCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![Peer {
                 sender: cmd_tx,
@@ -1259,6 +1263,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             }
         });
         let mut coord = ThreadedCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![Peer {
                 sender: cmd_tx,
@@ -1348,6 +1353,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
         }
 
         let mut coord = ThreadedCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![
                 Peer {

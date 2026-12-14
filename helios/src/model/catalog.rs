@@ -442,39 +442,51 @@ pub fn select_shape_with_drafts(
     )
 }
 
+#[derive(Clone, Copy)]
+enum RolePreference {
+    Any,
+    Exact(crate::execution::SpeculativeRole),
+    TargetDefault,
+}
+
+#[derive(Clone, Copy, Default)]
+enum MatchSlot {
+    #[default]
+    None,
+    One(usize),
+    Ambiguous,
+}
+
+impl MatchSlot {
+    #[inline]
+    fn push(&mut self, index: usize) {
+        *self = match *self {
+            Self::None => Self::One(index),
+            Self::One(_) | Self::Ambiguous => Self::Ambiguous,
+        };
+    }
+
+    #[inline]
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, x) | (x, Self::None) => x,
+            _ => Self::Ambiguous,
+        }
+    }
+}
+
 pub fn select_family_shape_with_drafts(
     config: &ModelConfig, manifest: &ExecutionManifest, kind: GraphKind,
     batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize, mode: SamplingMode,
     narrow: bool,
 ) -> Result<usize> {
-    let split_pairs = (kind == GraphKind::Speculative && tokens > 1)
-        .then(|| manifest.split_pair_keys());
-    let role = if kind == GraphKind::Speculative {
-        if tokens == 1 {
-            Some(crate::execution::SpeculativeRole::WidthOne)
-        } else if manifest.graphs.iter().any(|graph| {
-            graph.is_narrow() == narrow
-                && graph.kind == kind
-                && graph.batch_capacity == batch
-                && graph.token_capacity == tokens
-                && graph.prefill_capacity == prefill
-                && graph.packed_token_capacity == packed
-                && graph.draft_tokens == drafts
-                && graph.sampling_mode == mode
-                && ExecutionManifest::speculative_role_with_pairs(
-                    graph,
-                    split_pairs.as_ref().unwrap(),
-                ) == Some(crate::execution::SpeculativeRole::Fused)
-        }) {
-            Some(crate::execution::SpeculativeRole::Fused)
-        } else {
-            Some(crate::execution::SpeculativeRole::SplitVerify)
-        }
+    let preference = if kind == GraphKind::Speculative {
+        RolePreference::TargetDefault
     } else {
-        None
+        RolePreference::Any
     };
-    select_family_shape_with_role(
-        config, manifest, kind, batch, tokens, prefill, packed, drafts, role, mode, narrow,
+    select_family_shape_resolved(
+        config, manifest, kind, batch, tokens, prefill, packed, drafts, preference, mode, narrow,
     )
 }
 
@@ -483,6 +495,22 @@ pub fn select_family_shape_with_role(
     config: &ModelConfig, manifest: &ExecutionManifest, kind: GraphKind,
     batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize,
     role: Option<crate::execution::SpeculativeRole>, mode: SamplingMode,
+    narrow: bool,
+) -> Result<usize> {
+    let preference = match role {
+        Some(role) => RolePreference::Exact(role),
+        None => RolePreference::Any,
+    };
+    select_family_shape_resolved(
+        config, manifest, kind, batch, tokens, prefill, packed, drafts, preference, mode, narrow,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_family_shape_resolved(
+    config: &ModelConfig, manifest: &ExecutionManifest, kind: GraphKind,
+    batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize,
+    preference: RolePreference, mode: SamplingMode,
     narrow: bool,
 ) -> Result<usize> {
     let declared = (1..=config.limits.request_slots).contains(&batch)
@@ -541,32 +569,101 @@ pub fn select_family_shape_with_role(
         )
         .into());
     }
-    let split_pairs = (role.is_some() && kind == GraphKind::Speculative && tokens > 1)
-        .then(|| manifest.split_pair_keys());
-    let mut matches = manifest.graphs.iter().enumerate().filter(|(_, graph)| {
-        graph.is_narrow() == narrow
-            && graph.kind == kind
-            && graph.batch_capacity == batch
-            && graph.token_capacity == tokens
-            && graph.prefill_capacity == prefill
-            && graph.packed_token_capacity == packed
-            && graph.draft_tokens == drafts
-            && graph.sampling_mode == mode
-            && (role.is_none()
-                || match split_pairs.as_ref() {
-                    Some(pairs) => {
-                        ExecutionManifest::speculative_role_with_pairs(graph, pairs) == role
-                    }
-                    None => manifest.speculative_role(graph) == role,
-                })
-    });
-    let (index, _) = matches.next().ok_or_else(|| {
+    let missing = || {
         format!("prepared model lacks {kind:?}/{mode:?} graph with batch {batch}, tokens {tokens}")
-    })?;
-    if matches.next().is_some() {
-        return Err("ambiguous prepared model graph capacity".into());
+    };
+    let resolved = if kind == GraphKind::Speculative && tokens > 1 {
+        let mut has_proposal = false;
+        let mut has_verify = false;
+        let mut prop_matches = MatchSlot::None;
+        let mut verify_matches = MatchSlot::None;
+        let mut other_matches = MatchSlot::None;
+        for (index, graph) in manifest.graphs.iter().enumerate() {
+            if graph.is_narrow() != narrow
+                || graph.kind != GraphKind::Speculative
+                || graph.batch_capacity != batch
+                || graph.token_capacity != tokens
+                || graph.draft_tokens != drafts
+                || graph.sampling_mode != mode
+            {
+                continue;
+            }
+            let is_prop = drafts > 0 && graph.is_split_proposal();
+            let is_verify = drafts > 0 && !is_prop && graph.is_split_verify_shape();
+            has_proposal |= is_prop;
+            has_verify |= is_verify;
+            if graph.prefill_capacity != prefill || graph.packed_token_capacity != packed {
+                continue;
+            }
+            if is_prop {
+                prop_matches.push(index);
+            } else if is_verify {
+                verify_matches.push(index);
+            } else {
+                other_matches.push(index);
+            }
+        }
+        let is_paired = has_proposal && has_verify;
+        let (split_proposal, split_verify, fused) = if is_paired {
+            (prop_matches, verify_matches, other_matches)
+        } else {
+            (
+                MatchSlot::None,
+                MatchSlot::None,
+                other_matches.merge(prop_matches).merge(verify_matches),
+            )
+        };
+        match preference {
+            RolePreference::Any => other_matches.merge(prop_matches).merge(verify_matches),
+            RolePreference::Exact(crate::execution::SpeculativeRole::SplitProposal) => {
+                split_proposal
+            }
+            RolePreference::Exact(crate::execution::SpeculativeRole::SplitVerify) => split_verify,
+            RolePreference::Exact(crate::execution::SpeculativeRole::Fused) => fused,
+            RolePreference::Exact(crate::execution::SpeculativeRole::WidthOne) => MatchSlot::None,
+            RolePreference::TargetDefault => {
+                if !matches!(fused, MatchSlot::None) {
+                    fused
+                } else {
+                    split_verify
+                }
+            }
+        }
+    } else {
+        let role_matches = match preference {
+            RolePreference::Any => true,
+            RolePreference::TargetDefault => kind == GraphKind::Speculative && tokens == 1,
+            RolePreference::Exact(role) => {
+                kind == GraphKind::Speculative
+                    && tokens == 1
+                    && role == crate::execution::SpeculativeRole::WidthOne
+            }
+        };
+        if !role_matches {
+            MatchSlot::None
+        } else {
+            let mut slot = MatchSlot::None;
+            for (index, graph) in manifest.graphs.iter().enumerate() {
+                if graph.is_narrow() == narrow
+                    && graph.kind == kind
+                    && graph.batch_capacity == batch
+                    && graph.token_capacity == tokens
+                    && graph.prefill_capacity == prefill
+                    && graph.packed_token_capacity == packed
+                    && graph.draft_tokens == drafts
+                    && graph.sampling_mode == mode
+                {
+                    slot.push(index);
+                }
+            }
+            slot
+        }
+    };
+    match resolved {
+        MatchSlot::None => Err(missing().into()),
+        MatchSlot::One(index) => Ok(index),
+        MatchSlot::Ambiguous => Err("ambiguous prepared model graph capacity".into()),
     }
-    Ok(index)
 }
 
 #[cfg(test)]
@@ -828,6 +925,120 @@ mod tests {
         assert!(
             err.to_string().contains("packed_grammar_mask width does not cover the model vocabulary"),
             "{err}"
+        );
+
+        // Direct PreparedContract::validate surfaces concrete malformed packed_grammar_drafts errors.
+        let mut bad_drafts = manifest.clone();
+        bad_drafts
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "packed_grammar_drafts")
+            .unwrap()
+            .dtype = Dtype::Int64;
+        let err = config.contract.validate(&bad_drafts).unwrap_err();
+        assert!(
+            err.to_string().contains("packed_grammar_drafts requires a contiguous int32"),
+            "{err}"
+        );
+
+        // Single-pass role selection distinguishes SplitProposal, SplitVerify, and coexisting Fused.
+        let prop_idx = select_family_shape_with_role(
+            &config,
+            &manifest,
+            GraphKind::Speculative,
+            1,
+            8,
+            0,
+            1,
+            7,
+            Some(crate::execution::SpeculativeRole::SplitProposal),
+            SamplingMode::General,
+            false,
+        )
+        .unwrap();
+        let verify_idx = select_family_shape_with_role(
+            &config,
+            &manifest,
+            GraphKind::Speculative,
+            1,
+            8,
+            0,
+            8,
+            7,
+            Some(crate::execution::SpeculativeRole::SplitVerify),
+            SamplingMode::General,
+            false,
+        )
+        .unwrap();
+        assert_eq!(manifest.graphs[prop_idx].name, "packed-proposal1x8-drafts7");
+        assert_eq!(manifest.graphs[verify_idx].name, "packed-verify1x8-drafts7-tokens8");
+        assert_eq!(
+            select_family_shape_with_drafts(
+                &config,
+                &manifest,
+                GraphKind::Speculative,
+                1,
+                8,
+                0,
+                8,
+                7,
+                SamplingMode::General,
+                false,
+            )
+            .unwrap(),
+            verify_idx
+        );
+
+        // Adding a coexisting Fused graph at (1, 8, 8, 7) gives select_family_shape_with_drafts
+        // precedence for Fused while explicit SplitVerify still selects verify_idx.
+        let mut coexisting = manifest.clone();
+        let mut coexisting_cfg = config.clone();
+        let mut fused = manifest.graphs[verify_idx].clone();
+        fused.name = "packed-fused1x8-drafts7-tokens8".into();
+        fused.handle = coexisting.graphs.len() + 1;
+        fused.confidence_width = 7;
+        fused.input_bindings.retain(|b| b.buffer_name != "packed_grammar_mask");
+        let mut fused_contract = coexisting_cfg
+            .contract
+            .graph("packed-verify1x8-drafts7-tokens8")
+            .unwrap()
+            .clone();
+        fused_contract.graph = fused.name.clone();
+        coexisting_cfg.contract.graphs.push(fused_contract);
+        let fused_idx = coexisting.graphs.len();
+        coexisting.graphs.push(fused);
+        assert_eq!(
+            select_family_shape_with_drafts(
+                &coexisting_cfg,
+                &coexisting,
+                GraphKind::Speculative,
+                1,
+                8,
+                0,
+                8,
+                7,
+                SamplingMode::General,
+                false,
+            )
+            .unwrap(),
+            fused_idx
+        );
+        assert_eq!(
+            select_family_shape_with_role(
+                &coexisting_cfg,
+                &coexisting,
+                GraphKind::Speculative,
+                1,
+                8,
+                0,
+                8,
+                7,
+                Some(crate::execution::SpeculativeRole::SplitVerify),
+                SamplingMode::General,
+                false,
+            )
+            .unwrap(),
+            verify_idx
         );
     }
 }

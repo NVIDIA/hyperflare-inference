@@ -738,7 +738,7 @@ impl PreparedContract {
                 }
                 if descriptor.binds_packed_grammar_mask() {
                     let layout = manifest
-                        .packed_grammar_layout()
+                        .packed_grammar_layout()?
                         .ok_or("packed_grammar_mask binding lacks a validated layout")?;
                     if layout.mask_words < self.vocabulary.div_ceil(32) {
                         return Err("packed_grammar_mask width does not cover the model vocabulary".into());

@@ -814,38 +814,46 @@ impl ExecutionManifest {
         !self.split_pair_keys().is_empty()
     }
 
-    /// True when the manifest declares a paired phase-1 split proposal and phase-2 split verifier
-    /// for `(is_narrow, batch, tokens, drafts, sampling_mode)`.
-    pub fn has_split_pair(
-        &self,
-        is_narrow: bool,
-        batch: usize,
-        tokens: usize,
-        drafts: usize,
-        sampling_mode: SamplingMode,
-    ) -> bool {
-        if tokens <= 1 || drafts == 0 {
+    /// Precomputed per-graph paired `SplitProposal` classification indexed by graph index.
+    pub fn split_proposal_flags(&self) -> Vec<bool> {
+        let split_pairs = self.split_pair_keys();
+        self.graphs
+            .iter()
+            .map(|graph| {
+                Self::speculative_role_with_pairs(graph, &split_pairs)
+                    == Some(SpeculativeRole::SplitProposal)
+            })
+            .collect()
+    }
+
+    /// Single-pass pairing check for `graph`'s `(is_narrow, batch, tokens, drafts, sampling_mode)` key.
+    fn has_split_pair_for(&self, graph: &GraphDescriptor) -> bool {
+        if graph.kind != GraphKind::Speculative || graph.token_capacity <= 1 || graph.draft_tokens == 0 {
             return false;
         }
-        let has_proposal = self.graphs.iter().any(|graph| {
-            graph.is_split_proposal()
-                && graph.batch_capacity == batch
-                && graph.token_capacity == tokens
-                && graph.draft_tokens == drafts
-                && graph.sampling_mode == sampling_mode
-                && graph.is_narrow() == is_narrow
-        });
-        if !has_proposal {
-            return false;
+        let is_narrow = graph.is_narrow();
+        let mut has_proposal = false;
+        let mut has_verify = false;
+        for candidate in &self.graphs {
+            if candidate.kind != GraphKind::Speculative
+                || candidate.batch_capacity != graph.batch_capacity
+                || candidate.token_capacity != graph.token_capacity
+                || candidate.draft_tokens != graph.draft_tokens
+                || candidate.sampling_mode != graph.sampling_mode
+                || candidate.is_narrow() != is_narrow
+            {
+                continue;
+            }
+            if candidate.is_split_proposal() {
+                has_proposal = true;
+            } else if candidate.is_split_verify_shape() {
+                has_verify = true;
+            }
+            if has_proposal && has_verify {
+                return true;
+            }
         }
-        self.graphs.iter().any(|graph| {
-            graph.is_split_verify_shape()
-                && graph.batch_capacity == batch
-                && graph.token_capacity == tokens
-                && graph.draft_tokens == drafts
-                && graph.sampling_mode == sampling_mode
-                && graph.is_narrow() == is_narrow
-        })
+        false
     }
 
     /// Structural role of a speculative graph within this manifest, or `None` for non-speculative kinds.
@@ -860,26 +868,10 @@ impl ExecutionManifest {
         if graph.token_capacity == 1 {
             return Some(SpeculativeRole::WidthOne);
         }
-        if graph.is_split_proposal()
-            && self.has_split_pair(
-                graph.is_narrow(),
-                graph.batch_capacity,
-                graph.token_capacity,
-                graph.draft_tokens,
-                graph.sampling_mode,
-            )
-        {
+        if self.is_split_proposal(graph) {
             return Some(SpeculativeRole::SplitProposal);
         }
-        if graph.is_split_verify_shape()
-            && self.has_split_pair(
-                graph.is_narrow(),
-                graph.batch_capacity,
-                graph.token_capacity,
-                graph.draft_tokens,
-                graph.sampling_mode,
-            )
-        {
+        if self.is_split_verify(graph) {
             return Some(SpeculativeRole::SplitVerify);
         }
         Some(SpeculativeRole::Fused)
@@ -915,11 +907,11 @@ impl ExecutionManifest {
     }
 
     pub fn is_split_proposal(&self, graph: &GraphDescriptor) -> bool {
-        self.speculative_role(graph) == Some(SpeculativeRole::SplitProposal)
+        graph.is_split_proposal() && self.has_split_pair_for(graph)
     }
 
     pub fn is_split_verify(&self, graph: &GraphDescriptor) -> bool {
-        self.speculative_role(graph) == Some(SpeculativeRole::SplitVerify)
+        graph.is_split_verify_shape() && self.has_split_pair_for(graph)
     }
 
     /// True when `graph` may pipeline across transport frames. Phase-1 split proposals always
@@ -939,7 +931,7 @@ impl ExecutionManifest {
     /// Shared validator/extractor for the paired `packed_grammar_drafts` and `packed_grammar_mask`
     /// buffers, returning `Ok(None)` when neither buffer is declared, `Ok(Some(layout))` when both
     /// satisfy all extent/stride bounds, or an error on orphan or malformed declarations.
-    fn validate_packed_grammar_buffers(&self) -> Result<Option<PackedGrammarLayout>> {
+    pub fn packed_grammar_layout(&self) -> Result<Option<PackedGrammarLayout>> {
         let drafts = self.buffers.iter().find(|b| b.name == PACKED_GRAMMAR_DRAFTS);
         let mask = self.buffers.iter().find(|b| b.name == PACKED_GRAMMAR_MASK);
         let (drafts, mask) = match (drafts, mask) {
@@ -987,11 +979,6 @@ impl ExecutionManifest {
             draft_depth: drafts.shape[1],
             mask_words: mask.shape[2],
         }))
-    }
-
-    /// Geometry of declared contiguous per-position split verification grammar buffers, if both exist.
-    pub fn packed_grammar_layout(&self) -> Option<PackedGrammarLayout> {
-        self.validate_packed_grammar_buffers().ok().flatten()
     }
 
     /// Structural collective barrier class of `graph` for data-parallel / expert-parallel coordination.
@@ -1299,7 +1286,7 @@ impl ExecutionManifest {
                 return Err("readiness timestamps require two contiguous int64 frames of three timestamps per interval".into());
             }
         }
-        let packed_layout = self.validate_packed_grammar_buffers()?;
+        let packed_layout = self.packed_grammar_layout()?;
         self.validate_tuning()?;
         let split_pairs = self.split_pair_keys();
         if !self.peer_copy_graphs.is_empty() && self.peer_copy_graphs.len() != self.graphs.len() {

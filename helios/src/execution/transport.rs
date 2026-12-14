@@ -360,6 +360,37 @@ pub(crate) fn decode_frame_records(
     decode_records(bytes, fence, capacity, fields)
 }
 
+pub(crate) fn decode_packed_grammar_drafts(
+    bytes: &[u8],
+    layout: super::PackedGrammarLayout,
+    rows: usize,
+) -> Result<Vec<Vec<i32>>> {
+    let row_bytes = layout.draft_depth.saturating_mul(size_of::<i32>());
+    let required = rows.saturating_mul(row_bytes);
+    if bytes.len() < required {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "packed_grammar_drafts readback shorter than expected split proposal geometry",
+        ));
+    }
+    let mut drafts = Vec::with_capacity(rows);
+    for src in bytes[..required].chunks_exact(row_bytes) {
+        let mut row = Vec::with_capacity(layout.draft_depth);
+        for chunk in src.chunks_exact(size_of::<i32>()) {
+            let token_id = i32::from_ne_bytes(chunk.try_into().unwrap());
+            if token_id < -1 {
+                return Err(Error::execution(
+                    ExecutionError::Completion,
+                    "invalid packed_grammar_drafts token id",
+                ));
+            }
+            row.push(token_id);
+        }
+        drafts.push(row);
+    }
+    Ok(drafts)
+}
+
 impl std::ops::Deref for CompletionRecords {
     type Target = [CompletionRecord];
     fn deref(&self) -> &Self::Target {
@@ -703,6 +734,8 @@ pub struct GraphExecutor {
     /// Precomputed per-graph paired `SplitProposal` classification indexed by `graph_index`
     /// so submit/poll hot paths never rescan `manifest.graphs`.
     split_proposal_graphs: Vec<bool>,
+    /// Cached validated layout of optional paired `packed_grammar_drafts` / `packed_grammar_mask` buffers.
+    packed_grammar_layout: Option<super::PackedGrammarLayout>,
     pub(super) copy_logprobs: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
@@ -863,15 +896,8 @@ impl GraphExecutor {
             let _ = graph_count;
             Vec::new()
         };
-        let split_pairs = manifest.split_pair_keys();
-        let split_proposal_graphs: Vec<bool> = manifest
-            .graphs
-            .iter()
-            .map(|graph| {
-                ExecutionManifest::speculative_role_with_pairs(graph, &split_pairs)
-                    == Some(super::SpeculativeRole::SplitProposal)
-            })
-            .collect();
+        let split_proposal_graphs = manifest.split_proposal_flags();
+        let packed_grammar_layout = manifest.packed_grammar_layout()?;
         let engram = manifest
             .engram
             .clone()
@@ -880,6 +906,7 @@ impl GraphExecutor {
         Ok(Self {
             manifest,
             split_proposal_graphs,
+            packed_grammar_layout,
             copy_logprobs: true,
             resources: Some(Resources {
                 model,
@@ -1247,14 +1274,18 @@ impl GraphExecutor {
             Error::execution(ExecutionError::State, "graph index out of range")
         })?;
         let is_split_proposal = self.split_proposal_graphs[graph_index];
-        let blocks_following = blocks_following || !graph.kind.pipelines() || is_split_proposal;
-        let must_be_empty = is_split_proposal
-            || super::threaded::protocol::step_requires_empty_queue(
+        let (must_be_empty, blocks_following) = if is_split_proposal {
+            (true, true)
+        } else {
+            let blocks_following = blocks_following || !graph.kind.pipelines();
+            let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
                 graph.kind,
                 requires_empty_queue,
                 blocks_following,
                 self.pending_all_non_feedback_prefill(),
             );
+            (must_be_empty, blocks_following)
+        };
         Ok((must_be_empty, blocks_following))
     }
 
@@ -1539,12 +1570,16 @@ impl GraphExecutor {
                     }
                 }
                 if is_split_proposal {
-                    if let Some(readback) = &frame.packed_grammar_drafts {
-                        let buffer = self.manifest.buffer("packed_grammar_drafts")?;
+                    if let (Some(readback), Some(layout)) =
+                        (&frame.packed_grammar_drafts, self.packed_grammar_layout)
+                    {
+                        let buffer = self.manifest.buffer(super::PACKED_GRAMMAR_DRAFTS)?;
+                        let rows = graph.batch_capacity.min(layout.batch_capacity);
+                        let copy_bytes = rows * layout.draft_depth * size_of::<i32>();
                         downloads.push_readback(
                             readback,
                             buffer.address,
-                            buffer.nbytes,
+                            copy_bytes,
                             &mut submit_downloads,
                         )?;
                     }
@@ -1733,7 +1768,7 @@ impl GraphExecutor {
         }
         let packed_grammar_drafts = if is_split_proposal {
             if let Some(readback) = &frame.packed_grammar_drafts {
-                let Some(layout) = self.manifest.packed_grammar_layout() else {
+                let Some(layout) = self.packed_grammar_layout else {
                     let error = Error::execution(
                         ExecutionError::Manifest,
                         "packed_grammar_drafts buffer lacks a validated layout",
@@ -1741,21 +1776,16 @@ impl GraphExecutor {
                     self.poison = Some(error.clone());
                     return Err(error);
                 };
-                let graph = &self.manifest.graphs[pending.graph_index];
-                let row_bytes = layout.draft_depth * size_of::<i32>();
-                let rows = graph.batch_capacity.min(layout.batch_capacity);
-                let mut drafts = vec![vec![-1i32; layout.draft_depth]; rows];
+                let rows = completed_graph.batch_capacity.min(layout.batch_capacity);
                 // SAFETY: The transfer event follows the producing split proposal graph;
                 // split proposals execute non-pipelined so no later launch overwrites this buffer.
-                for (row, src) in drafts
-                    .iter_mut()
-                    .zip(unsafe { readback.bytes() }.chunks_exact(row_bytes))
-                {
-                    for (dst, bytes) in row.iter_mut().zip(src.chunks_exact(4)) {
-                        *dst = i32::from_ne_bytes(bytes.try_into().unwrap());
+                match decode_packed_grammar_drafts(unsafe { readback.bytes() }, layout, rows) {
+                    Ok(drafts) => Some(drafts),
+                    Err(error) => {
+                        self.poison = Some(error.clone());
+                        return Err(error);
                     }
                 }
-                Some(drafts)
             } else {
                 None
             }

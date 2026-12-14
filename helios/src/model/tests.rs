@@ -3142,3 +3142,55 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn scheduler_capabilities_rejects_prefix_allocation_disagreement_for_same_shape() {
+    use crate::model::contract::{InputIndexing, ValueSource};
+
+    let mut cfg = config();
+    cfg.speculative_widths = (1..=8).collect();
+    cfg.speculative_token_capacity = 32;
+    let mut manifest = testing::manifest(&cfg);
+    let base_graph = manifest
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 1 && g.token_capacity == 4)
+        .unwrap()
+        .clone();
+    let mut gpu_graph = base_graph.clone();
+    gpu_graph.name = format!("{}-gpu-alloc", base_graph.name);
+    gpu_graph.handle = manifest.graphs.len() + 1;
+    let mut gpu_contract = cfg.contract.graph(&base_graph.name).unwrap().clone();
+    gpu_contract.graph = gpu_graph.name.clone();
+    gpu_contract.inputs.retain(|b| b.source != ValueSource::QueryLength);
+    gpu_contract.inputs.push(testing::binding(
+        "speculative_prefix_limits",
+        ValueSource::SpeculativePrefixLimit,
+        InputIndexing::SubmissionRow,
+        0,
+        0,
+    ));
+    cfg.contract.graphs.push(gpu_contract);
+    manifest.graphs.push(gpu_graph);
+
+    let err = scheduler_capabilities_with_manifest(&cfg, &manifest)
+        .expect_err("coexisting shapes disagreeing on PrefixAllocation must fail");
+    assert!(
+        err.to_string()
+            .contains("disagree on prefix allocation"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn validate_packed_grammar_drafts_checks_vocabulary_and_padding() {
+    let cfg = config();
+    let vocab = cfg.contract.vocabulary as i32;
+    validate_packed_grammar_drafts(&cfg, &[vec![0, -1, vocab - 1], vec![-1, -1, 1]]).unwrap();
+    let over = validate_packed_grammar_drafts(&cfg, &[vec![0, vocab]])
+        .expect_err("token id >= vocabulary must fail");
+    assert!(over.to_string().contains("exceeds prepared vocabulary"), "{over}");
+    let under = validate_packed_grammar_drafts(&cfg, &[vec![-2]])
+        .expect_err("token id < -1 must fail");
+    assert!(under.to_string().contains("exceeds prepared vocabulary"), "{under}");
+}

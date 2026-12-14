@@ -1007,16 +1007,28 @@ impl NativeModel {
             .flat_map(|(index, _)| &index.tables)
             .any(|table| table.planes.scales.is_some());
         options.validate_embedding_resident_scales(!engram.is_empty(), has_scale_planes)?;
+        let rank_split_pairs = if engram.is_empty() {
+            Vec::new()
+        } else {
+            cores
+                .iter()
+                .map(|core| {
+                    core.execution
+                        .as_ref()
+                        .map(|ex| super::selection::wire_split_pair_keys(&ex.graphs))
+                })
+                .collect()
+        };
         let mut engram_tokens = engram.iter().map(|(_, ranks)| {
             ranks.iter().flat_map(|rank| {
                 let graphs = &cores[*rank].execution.as_ref().unwrap().graphs;
-                let split_pairs = super::selection::wire_split_pair_keys(graphs);
+                let split_pairs = rank_split_pairs[*rank].as_ref().unwrap();
                 graphs.iter().filter(move |graph| {
                     crate::execution::GraphKind::try_from(graph.kind.as_str()).is_ok_and(|kind| {
                         crate::engram::consumes(kind)
                             && super::selection::wire_speculative_role_with_pairs(
                                 graph,
-                                &split_pairs,
+                                split_pairs,
                             ) != Some(crate::execution::SpeculativeRole::SplitProposal)
                     })
                 })

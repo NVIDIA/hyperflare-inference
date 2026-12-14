@@ -212,7 +212,7 @@ Execution.max_active.next_power_of_two()`, `draft_capacity` in
 is supplied by their paired `SplitProposal` graph. Paired `SplitVerify` graphs
 may additionally bind `packed_grammar_mask` (`int32[batch, width, words]`) when
 declared alongside output-only `packed_grammar_drafts` (`int32[batch,
-draft_depth]`) and `mask_words == ceil(vocab_size / 32)` (see
+draft_depth]`) and `mask_words >= ceil(vocab_size / 32)` (see
 [manifest.md#serving-graph-transport](manifest.md#serving-graph-transport)).
 
 The terminal completion reports offers, accepted drafts, and emitted tokens,

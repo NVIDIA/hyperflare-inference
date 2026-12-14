@@ -1183,6 +1183,7 @@ mod coordinator_tests {
         .unwrap();
 
         let mut coord = ParallelCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![
                 Peer { channel: Channel::new(root1).unwrap() },
@@ -1258,6 +1259,7 @@ mod coordinator_tests {
         let peer2_handle = spawn_peer(peer2, sock2, Arc::new(WatchdogState::new()), Duration::from_secs(5));
 
         let mut coord = ParallelCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![
                 Peer { channel: Channel::new(root1).unwrap() },
@@ -1320,6 +1322,7 @@ mod coordinator_tests {
         let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
 
         let mut coord = ParallelCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![
                 Peer { channel: Channel::new(root2).unwrap() },
@@ -1363,6 +1366,7 @@ mod coordinator_tests {
             spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
 
         let mut coord = ParallelCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![Peer { channel: Channel::new(root1).unwrap() }],
             pending: VecDeque::with_capacity(2),
@@ -1474,6 +1478,7 @@ mod coordinator_tests {
         }));
 
         let mut coord = ParallelCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![Peer { channel: Channel::new(root_sock).unwrap() }],
             pending: VecDeque::with_capacity(2),
@@ -1564,6 +1569,7 @@ mod coordinator_tests {
         let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
 
         let mut coord = ParallelCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![Peer { channel: Channel::new(root1).unwrap() }],
             pending: VecDeque::with_capacity(2),
@@ -1595,6 +1601,7 @@ mod coordinator_tests {
         let (root2, sock2) = crate::execution::rank_stream::test_pair().unwrap();
         let peer2_handle = spawn_peer(peer2, sock2, Arc::new(WatchdogState::new()), Duration::from_secs(5));
         let mut coord2 = ParallelCoordinator {
+            split_proposal_graphs: local2.manifest().split_proposal_flags(),
             local: local2,
             peers: vec![Peer { channel: Channel::new(root2).unwrap() }],
             pending: VecDeque::with_capacity(2),
@@ -1675,6 +1682,7 @@ mod coordinator_tests {
         let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
         let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
         let mut coord = ParallelCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![Peer { channel: Channel::new(root1).unwrap() }],
             pending: VecDeque::with_capacity(2),
@@ -1766,6 +1774,7 @@ mod coordinator_tests {
         let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
         let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
         let mut coord = ParallelCoordinator {
+            split_proposal_graphs: local.manifest().split_proposal_flags(),
             local,
             peers: vec![Peer { channel: Channel::new(root1).unwrap() }],
             pending: VecDeque::with_capacity(2),

@@ -1412,7 +1412,7 @@ impl ModelRuntime {
         log_to_stderr: bool,
     ) -> std::result::Result<Self, super::StartFailure> {
         crate::model::catalog::validate(&config, &manifest)?;
-        if manifest.has_split_speculative() || manifest.packed_grammar_layout().is_some() {
+        if manifest.has_split_speculative() || manifest.packed_grammar_layout()?.is_some() {
             return Err(
                 "split-speculative cores require the split-speculative runtime".into(),
             );

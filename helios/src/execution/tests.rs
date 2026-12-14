@@ -1727,7 +1727,7 @@ fn split_speculative_roles_partition_by_narrow_and_validate_packed_grammar() {
     assert!(!value.graph_consumes_engram(&value.graphs[1]));
     assert!(value.graph_consumes_engram(&value.graphs[2]));
     assert_eq!(
-        value.packed_grammar_layout(),
+        value.packed_grammar_layout().unwrap(),
         Some(PackedGrammarLayout { batch_capacity: 4, width: 8, draft_depth: 7, mask_words: 2 })
     );
 
@@ -1753,7 +1753,7 @@ fn split_speculative_roles_partition_by_narrow_and_validate_packed_grammar() {
     // Non-contiguous packed_grammar_mask strides must fail.
     let mut bad_stride = value.clone();
     bad_stride.buffers.iter_mut().find(|b| b.name == "packed_grammar_mask").unwrap().strides = vec![32, 2, 1];
-    assert!(bad_stride.packed_grammar_layout().is_none());
+    assert!(bad_stride.packed_grammar_layout().is_err());
     assert!(bad_stride.validate().is_err());
 }
 
@@ -1920,5 +1920,41 @@ fn packed_grammar_orphan_buffer_proposal_overflow_and_tuning_overlap_are_rejecte
         err.to_string()
             .contains("packed_grammar_drafts buffer does not cover split proposal geometry"),
         "{err}"
+    );
+}
+
+#[test]
+fn decode_packed_grammar_drafts_validates_bounds_and_token_ids() {
+    let layout = PackedGrammarLayout {
+        batch_capacity: 4,
+        width: 4,
+        draft_depth: 3,
+        mask_words: 8,
+    };
+    let raw: Vec<u8> = [10i32, -1, 42, 0, 7, -1]
+        .into_iter()
+        .flat_map(i32::to_ne_bytes)
+        .collect();
+    let decoded = super::transport::decode_packed_grammar_drafts(&raw, layout, 2).unwrap();
+    assert_eq!(decoded, vec![vec![10, -1, 42], vec![0, 7, -1]]);
+
+    // Short readback fails closed.
+    let short_err = super::transport::decode_packed_grammar_drafts(&raw[..raw.len() - 4], layout, 2)
+        .expect_err("truncated packed_grammar_drafts must fail");
+    assert!(
+        short_err.to_string().contains("shorter than expected"),
+        "{short_err}"
+    );
+
+    // Token IDs below -1 fail closed at transport decode.
+    let bad_raw: Vec<u8> = [10i32, -2, 42]
+        .into_iter()
+        .flat_map(i32::to_ne_bytes)
+        .collect();
+    let bad_err = super::transport::decode_packed_grammar_drafts(&bad_raw, layout, 1)
+        .expect_err("negative token id < -1 must fail");
+    assert!(
+        bad_err.to_string().contains("invalid packed_grammar_drafts token id"),
+        "{bad_err}"
     );
 }

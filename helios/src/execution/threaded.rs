@@ -923,6 +923,7 @@ impl ThreadedRankEngine for GraphExecutor {
 
 struct ThreadedCoordinator<E: ThreadedRankEngine> {
     local: E,
+    split_proposal_graphs: Vec<bool>,
     peers: Vec<Peer>,
     ring: Arc<DispatchRing>,
     watchdog_state: Arc<WatchdogState>,
@@ -967,9 +968,11 @@ impl ThreadedExecutor {
             .max(16);
         let ring = Arc::new(DispatchRing::new(manifest.input_frame_bytes, max_uploads));
         let local = unsafe { GraphExecutor::new_unstarted(manifest)? };
+        let split_proposal_graphs = local.manifest().split_proposal_flags();
         let watchdog_state = Arc::new(WatchdogState::new());
         let mut result = ThreadedCoordinator {
             local,
+            split_proposal_graphs,
             peers: Vec::new(),
             ring,
             watchdog_state,
@@ -1208,10 +1211,22 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     fn outstanding(&self) -> usize {
         self.pending.len()
     }
+    #[inline]
+    fn is_split_proposal(&self, graph: usize) -> bool {
+        self.split_proposal_graphs
+            .get(graph)
+            .copied()
+            .unwrap_or(false)
+    }
     fn can_submit(&self, grammar: bool) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()
-            && protocol::can_submit_pending(&self.pending, grammar, self.local.manifest())
+            && protocol::can_submit_pending_with_flags(
+                &self.pending,
+                grammar,
+                self.local.manifest(),
+                &self.split_proposal_graphs,
+            )
             && self.local.can_submit(grammar)
     }
     fn can_submit_step(
@@ -1222,12 +1237,13 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     ) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()
-            && protocol::can_submit_pending_step(
+            && protocol::can_submit_pending_step_with_flags(
                 &self.pending,
                 graph,
                 requires_empty_queue,
                 blocks_following,
                 self.local.manifest(),
+                &self.split_proposal_graphs,
             )
             && self
                 .local
@@ -1344,18 +1360,18 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         let Some(descriptor) = self.local.manifest().graphs.get(graph) else {
             return Ok(None);
         };
-        let kind = descriptor.kind;
-        let is_split_proposal = self.local.manifest().is_split_proposal(descriptor);
+        let is_split_proposal = self.is_split_proposal(graph);
         let requires_empty_queue = requires_empty_queue || is_split_proposal;
-        let blocks_following = blocks_following || !kind.pipelines() || is_split_proposal;
+        let blocks_following = blocks_following || !descriptor.kind.pipelines() || is_split_proposal;
         if self.poison.is_some()
             || self.shutdown.is_some()
-            || !protocol::can_submit_pending_step(
+            || !protocol::can_submit_pending_step_with_flags(
                 &self.pending,
                 graph,
                 requires_empty_queue,
                 blocks_following,
                 self.local.manifest(),
+                &self.split_proposal_graphs,
             )
         {
             return Ok(None);

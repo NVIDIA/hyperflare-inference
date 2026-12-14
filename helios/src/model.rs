@@ -563,6 +563,23 @@ pub fn validate_completion(
     Ok(())
 }
 
+/// Validates decoded phase-1 `packed_grammar_drafts` token IDs against the prepared vocabulary.
+/// `-1` marks an absent/unwritten draft position; non-negative IDs must lie within `0..vocabulary`.
+pub fn validate_packed_grammar_drafts(config: &ModelConfig, drafts: &[Vec<i32>]) -> Result<()> {
+    let vocab = config.contract.vocabulary as i64;
+    for row in drafts {
+        for &token_id in row {
+            if token_id < -1 || (token_id as i64) >= vocab {
+                return Err(crate::Error::execution(
+                    crate::ExecutionError::Completion,
+                    "packed_grammar_drafts token exceeds prepared vocabulary",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptData) -> Result<()> {
     validate_continuation_prompt_data(config, tokens, data, tokens.len())
 }
