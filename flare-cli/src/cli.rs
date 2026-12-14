@@ -1388,6 +1388,14 @@ pub struct ServingOptions {
     #[arg(long, value_name = "N", help_heading = "Serving options")]
     pub max_concurrency: Option<NonZeroUsize>,
 
+    /// Serve text only, omitting vision encoder graphs at load time.
+    #[arg(long, help_heading = "Serving options")]
+    pub no_vision: bool,
+
+    /// Limit prefill chunks to N tokens by omitting larger graphs at load time.
+    #[arg(long, value_name = "N", help_heading = "Serving options")]
+    pub max_prefill_chunk: Option<NonZeroUsize>,
+
     /// Storage for auxiliary embedding tables (PLE/Engram): auto, disk, or ram
     /// [default: model/default configuration, else auto].
     /// `disk` promotes complete tables to RAM in ascending layer order while they fit inside
@@ -1650,6 +1658,8 @@ impl Run {
                 roce_switch_only: false,
                 roce: Selection::default(),
                 max_concurrency: None,
+                no_vision: false,
+                max_prefill_chunk: None,
                 embedding_table_storage: None,
                 embedding_table_share_directory: None,
                 no_embedding_table_share_directory: false,
@@ -1750,6 +1760,12 @@ impl ServingOptions {
         }
         if let Some(n) = self.max_concurrency {
             options.extend(["--max-concurrency".into(), n.to_string()]);
+        }
+        if self.no_vision {
+            options.push("--no-vision".into());
+        }
+        if let Some(n) = self.max_prefill_chunk {
+            options.extend(["--max-prefill-chunk".into(), n.to_string()]);
         }
         if let Some(n) = self.mtp_draft_tokens {
             options.extend(["--mtp-draft-tokens".into(), n.to_string()]);
@@ -1864,6 +1880,8 @@ impl ServingOptions {
             no_embedding_table_prefetch: self.no_embedding_table_prefetch,
             embedding_table_workers: self.embedding_table_workers,
             max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
+            no_vision: self.no_vision,
+            max_prefill_chunk: self.max_prefill_chunk.map(NonZeroUsize::get),
             mtp_draft_tokens: self.mtp_draft_tokens,
             mtp_verification_token_budget: None,
             mtp_max_verification_token_budget: None,
@@ -2292,6 +2310,8 @@ mod tests {
                 .contains(&"--embedding-table-cache-size".to_owned())
         );
         assert_eq!(options.max_concurrency, None);
+        assert!(!options.no_vision);
+        assert_eq!(options.max_prefill_chunk, None);
         assert_eq!(options.kv_cache_limit, KvCacheLimit::Auto);
         assert_eq!(options.kv_cache_extend, KvCacheExtend::Auto);
         assert_eq!(options.memory_limit, None);
@@ -2399,6 +2419,9 @@ mod tests {
             "key.txt",
             "--max-concurrency",
             "3",
+            "--no-vision",
+            "--max-prefill-chunk",
+            "8192",
             "--mtp-draft-tokens=0",
             "--embedding-table-storage",
             "ram",
@@ -2425,6 +2448,8 @@ mod tests {
             pair[0] == "--embedding-table-share-directory" && pair[1] == "/run/flare-tables"
         }));
         assert_eq!(options.max_concurrency, Some(3));
+        assert!(options.no_vision);
+        assert_eq!(options.max_prefill_chunk, Some(8192));
         assert_eq!(options.mtp_draft_tokens, Some(0));
 
         let disk = run(&[
@@ -3648,6 +3673,55 @@ mod cache_cli_tests {
         assert_eq!(
             run.rank_options(run_matches),
             vec!["--tensor-parallel", "4"]
+        );
+    }
+
+    #[test]
+    fn rank_options_forward_no_vision_and_max_prefill_chunk() {
+        use clap::{CommandFactory, FromArgMatches};
+        let cli = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--no-vision",
+            "--max-prefill-chunk",
+            "4096",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(
+            run.rank_options(),
+            vec!["--no-vision", "--max-prefill-chunk", "4096"]
+        );
+
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--no-vision",
+                "--max-prefill-chunk",
+                "2048",
+            ])
+            .unwrap();
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let Command::Orbit(orbit) = cli.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Run(run) = orbit.command else {
+            panic!("expected orbit run");
+        };
+        let run_matches = matches
+            .subcommand_matches("orbit")
+            .unwrap()
+            .subcommand_matches("run")
+            .unwrap();
+        assert_eq!(
+            run.rank_options(run_matches),
+            vec!["--no-vision", "--max-prefill-chunk", "2048"]
         );
     }
 

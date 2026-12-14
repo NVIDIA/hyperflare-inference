@@ -5,7 +5,7 @@
 
 //! Conservative retention of graph-reachable allocations with typed numeric leaves.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::{Allocation, ExportResult, Kernel, invalid, wire};
 
@@ -75,15 +75,18 @@ pub(crate) struct Site<'a> {
 /// retain the first call site for each address in graph and node order.
 const UNRESOLVED_EXAMPLES: usize = 10;
 
-struct CachedBlobScan {
-    hits: Vec<String>,
-    misses: Vec<(usize, u64)>,
+#[derive(Clone, Debug, Default)]
+enum ScanOwner {
+    #[default]
+    None,
+    Graph(String),
+    Allocation(String),
+    ModuleGlobal,
 }
 
-#[derive(Clone, Copy)]
-enum ContentScanOrigin {
-    Allocation,
-    ModuleGlobal,
+struct CachedBlobScan {
+    misses: Vec<(usize, u64)>,
+    hits: Vec<String>,
 }
 
 pub(crate) struct Reachability {
@@ -94,6 +97,8 @@ pub(crate) struct Reachability {
     pub(crate) reached: HashSet<String>,
     pub(crate) direct_graph_targets: HashSet<String>,
     pub(crate) graph_targets: HashMap<String, HashSet<String>>,
+    /// Allocations that pointers stored in module globals reach. Loading keeps every module that
+    /// has globals regardless of which graphs it serves, so these count for every graph.
     pub(crate) module_global_targets: HashSet<String>,
     pub(crate) indirect_allocation_targets: HashSet<String>,
     pub(crate) tensor_map_targets: HashSet<String>,
@@ -101,6 +106,9 @@ pub(crate) struct Reachability {
     blobs: HashMap<(Vec<u8>, Vec<(usize, usize)>), CachedBlobScan>,
     unresolved: HashMap<u64, UnresolvedEntry>,
     tail: Option<(String, u64, Vec<u8>)>,
+    owner: ScanOwner,
+    graph_direct: HashMap<String, BTreeSet<String>>,
+    allocation_edges: HashMap<String, HashSet<String>>,
 }
 
 impl Reachability {
@@ -132,6 +140,9 @@ impl Reachability {
             blobs: HashMap::new(),
             unresolved: HashMap::new(),
             tail: None,
+            owner: ScanOwner::None,
+            graph_direct: HashMap::new(),
+            allocation_edges: HashMap::new(),
         };
         this.intervals.sort_unstable();
         for name in roots {
@@ -182,6 +193,35 @@ impl Reachability {
         Ok(())
     }
 
+    fn record_owner_touch(&mut self, target: &str) {
+        match &self.owner {
+            ScanOwner::None => {}
+            ScanOwner::Graph(graph) => {
+                self.graph_direct
+                    .entry(graph.clone())
+                    .or_default()
+                    .insert(target.to_owned());
+                self.direct_graph_targets.insert(target.to_owned());
+                self.graph_targets
+                    .entry(graph.clone())
+                    .or_default()
+                    .insert(target.to_owned());
+            }
+            ScanOwner::Allocation(source) => {
+                if source != target {
+                    self.allocation_edges
+                        .entry(source.clone())
+                        .or_default()
+                        .insert(target.to_owned());
+                }
+                self.indirect_allocation_targets.insert(target.to_owned());
+            }
+            ScanOwner::ModuleGlobal => {
+                self.module_global_targets.insert(target.to_owned());
+            }
+        }
+    }
+
     pub(crate) fn reference(&mut self, name: &str) -> ExportResult<()> {
         if !self.allocations.contains_key(name) {
             return Err(invalid(format!("unregistered graph allocation: {name}")));
@@ -189,41 +229,13 @@ impl Reachability {
         if self.reached.insert(name.to_owned()) {
             self.pending.push_back(name.to_owned());
         }
+        self.record_owner_touch(name);
         Ok(())
     }
 
-    fn record_graph_target_into(
-        direct_graph_targets: &mut HashSet<String>,
-        graph_targets: &mut HashMap<String, HashSet<String>>,
-        graph_name: &str,
-        allocation: &str,
-    ) {
-        if !direct_graph_targets.contains(allocation) {
-            direct_graph_targets.insert(allocation.to_owned());
-        }
-        if let Some(targets) = graph_targets.get_mut(graph_name) {
-            if !targets.contains(allocation) {
-                targets.insert(allocation.to_owned());
-            }
-        } else {
-            let mut targets = HashSet::new();
-            targets.insert(allocation.to_owned());
-            graph_targets.insert(graph_name.to_owned(), targets);
-        }
-    }
-
-    fn record_graph_target(&mut self, graph_name: &str, allocation: &str) {
-        Self::record_graph_target_into(
-            &mut self.direct_graph_targets,
-            &mut self.graph_targets,
-            graph_name,
-            allocation,
-        );
-    }
-
-    /// Retains the live recorded allocation containing `value` and returns its
-    /// name when resolved; inactive ranges and gaps return `None`.
-    fn resolve_candidate(&mut self, value: u64) -> ExportResult<Option<String>> {
+    /// Retains the live recorded allocation containing `value`. Returns its name when `value`
+    /// resolves to a live allocation; inactive ranges and gaps return `None`.
+    fn candidate(&mut self, value: u64) -> ExportResult<Option<String>> {
         let inactive = self.inactive.partition_point(|&(start, _)| start <= value);
         if inactive > 0 && value < self.inactive[inactive - 1].1 {
             return Ok(None);
@@ -241,7 +253,7 @@ impl Reachability {
 
     #[cfg(test)]
     pub(crate) fn pointer(&mut self, value: u64) -> ExportResult<()> {
-        self.resolve_candidate(value).map(|_| ())
+        self.candidate(value).map(|_| ())
     }
 
     fn record_unresolved(
@@ -271,14 +283,10 @@ impl Reachability {
     fn blob(&mut self, data: &[u8], numeric: &[(usize, usize)], site: &Site) -> ExportResult<()> {
         let key = (data.to_vec(), numeric.to_vec());
         if let Some(cached) = self.blobs.get(&key) {
+            let hits = cached.hits.clone();
             Self::record_unresolved(&mut self.unresolved, &cached.misses, site);
-            for hit in &cached.hits {
-                Self::record_graph_target_into(
-                    &mut self.direct_graph_targets,
-                    &mut self.graph_targets,
-                    site.graph,
-                    hit,
-                );
+            for name in hits {
+                self.record_owner_touch(&name);
             }
             return Ok(());
         }
@@ -288,26 +296,19 @@ impl Reachability {
                 .map(|&(start, end)| (start as u64, end as u64))
                 .collect(),
         );
-        let mut raw_hits = Vec::new();
         let mut misses = Vec::new();
+        let mut hits = HashSet::new();
         for (start, end) in subtract_ranges(0, data.len() as u64, &excluded) {
             self.scan(
                 &data[start as usize..end as usize],
                 start as usize,
-                Some(&mut raw_hits),
                 Some(&mut misses),
+                Some(&mut hits),
             )?;
         }
-        let mut seen = HashSet::with_capacity(raw_hits.len());
-        let mut hits = Vec::with_capacity(raw_hits.len());
-        for hit in raw_hits {
-            if seen.insert(hit.clone()) {
-                self.record_graph_target(site.graph, &hit);
-                hits.push(hit);
-            }
-        }
         Self::record_unresolved(&mut self.unresolved, &misses, site);
-        self.blobs.insert(key, CachedBlobScan { hits, misses });
+        let hits = hits.into_iter().collect();
+        self.blobs.insert(key, CachedBlobScan { misses, hits });
         Ok(())
     }
 
@@ -411,8 +412,8 @@ impl Reachability {
         &mut self,
         data: &[u8],
         base: usize,
-        mut hits: Option<&mut Vec<String>>,
         mut misses: Option<&mut Vec<(usize, u64)>>,
+        mut hits: Option<&mut HashSet<String>>,
     ) -> ExportResult<()> {
         if self.intervals.is_empty() {
             return Ok(());
@@ -422,9 +423,9 @@ impl Reachability {
         for (offset, bytes) in data.windows(8).enumerate() {
             let pointer = u64::from_le_bytes(bytes.try_into().unwrap());
             if pointer >= floor && pointer < ceiling {
-                if let Some(name) = self.resolve_candidate(pointer)? {
+                if let Some(name) = self.candidate(pointer)? {
                     if let Some(hits) = hits.as_deref_mut() {
-                        hits.push(name);
+                        hits.insert(name);
                     }
                 } else if let Some(misses) = misses.as_deref_mut()
                     && (base + offset).is_multiple_of(8)
@@ -437,6 +438,19 @@ impl Reachability {
     }
 
     pub(crate) fn graph(
+        &mut self,
+        name: &str,
+        nodes: &[wire::Node],
+        kernels: &[Kernel],
+    ) -> ExportResult<()> {
+        self.graph_direct.entry(name.to_owned()).or_default();
+        self.owner = ScanOwner::Graph(name.to_owned());
+        let result = self.scan_graph_nodes(name, nodes, kernels);
+        self.owner = ScanOwner::None;
+        result
+    }
+
+    fn scan_graph_nodes(
         &mut self,
         name: &str,
         nodes: &[wire::Node],
@@ -466,7 +480,6 @@ impl Reachability {
                                 .ok_or_else(|| invalid("relocation lacks target"))?
                                 .allocation;
                             self.reference(target)?;
-                            self.record_graph_target(name, target);
                             // Track explicit `RelocationKind::TensorMap` relocations; discovered
                             // kernels pass raw by-value CUtensorMap descriptors without
                             // relocations, which are scanned above into `direct_graph_targets`.
@@ -494,7 +507,6 @@ impl Reachability {
                                     .ok_or_else(|| invalid("attribute relocation lacks target"))?
                                     .allocation;
                                 self.reference(target)?;
-                                self.record_graph_target(name, target);
                                 // Same explicit `RelocationKind::TensorMap` tracking as arguments.
                                 if relocation.kind == wire::RelocationKind::TensorMap as i32 {
                                     self.tensor_map_targets.insert(target.clone());
@@ -510,14 +522,12 @@ impl Reachability {
                         .ok_or_else(|| invalid("copy lacks source"))?
                         .allocation;
                     self.reference(source)?;
-                    self.record_graph_target(name, source);
                     let destination = &copy
                         .destination
                         .as_ref()
                         .ok_or_else(|| invalid("copy lacks destination"))?
                         .allocation;
                     self.reference(destination)?;
-                    self.record_graph_target(name, destination);
                 }
                 Operation::Memset(memset) => {
                     let destination = &memset
@@ -526,7 +536,6 @@ impl Reachability {
                         .ok_or_else(|| invalid("memset lacks destination"))?
                         .allocation;
                     self.reference(destination)?;
-                    self.record_graph_target(name, destination);
                 }
                 Operation::Empty(_) | Operation::EventWait(_) => {}
                 Operation::BatchMemOp(batch) => {
@@ -545,7 +554,6 @@ impl Reachability {
                         .map_err(|error| invalid(error.to_string()))?;
                         if let Some(target) = validated.address() {
                             self.reference(&target.allocation)?;
-                            self.record_graph_target(name, &target.allocation);
                         }
                     }
                 }
@@ -554,14 +562,7 @@ impl Reachability {
         Ok(())
     }
 
-    fn scan_spans(
-        &mut self,
-        address: u64,
-        data: &[u8],
-        numeric: bool,
-        origin: ContentScanOrigin,
-    ) -> ExportResult<()> {
-        let mut hits = Vec::new();
+    fn scan_spans(&mut self, address: u64, data: &[u8], numeric: bool) -> ExportResult<()> {
         if numeric {
             let end = address
                 .checked_add(data.len() as u64)
@@ -570,18 +571,13 @@ impl Reachability {
                 self.scan(
                     &data[(start - address) as usize..(stop - address) as usize],
                     0,
-                    Some(&mut hits),
+                    None,
                     None,
                 )?;
             }
         } else {
-            self.scan(data, 0, Some(&mut hits), None)?;
+            self.scan(data, 0, None, None)?;
         }
-        let target_set = match origin {
-            ContentScanOrigin::Allocation => &mut self.indirect_allocation_targets,
-            ContentScanOrigin::ModuleGlobal => &mut self.module_global_targets,
-        };
-        target_set.extend(hits);
         Ok(())
     }
 
@@ -591,7 +587,6 @@ impl Reachability {
         address: u64,
         data: &[u8],
         numeric: bool,
-        origin: ContentScanOrigin,
     ) -> ExportResult<()> {
         let mut boundary = [0u8; 14];
         let mut previous = 0;
@@ -607,9 +602,9 @@ impl Reachability {
             let start = address
                 .checked_sub(previous as u64)
                 .ok_or_else(|| invalid("allocation scan boundary underflow"))?;
-            self.scan_spans(start, &boundary[..previous + prefix], numeric, origin)?;
+            self.scan_spans(start, &boundary[..previous + prefix], numeric)?;
         }
-        self.scan_spans(address, data, numeric, origin)?;
+        self.scan_spans(address, data, numeric)?;
         let tail = if data.len() >= 7 {
             &data[data.len() - 7..]
         } else {
@@ -635,13 +630,10 @@ impl Reachability {
             .address
             .checked_add(offset)
             .ok_or_else(|| invalid("allocation scan address overflow"))?;
-        self.scan_contents(
-            &allocation.name,
-            address,
-            data,
-            true,
-            ContentScanOrigin::Allocation,
-        )
+        self.owner = ScanOwner::Allocation(allocation.name.clone());
+        let result = self.scan_contents(&allocation.name, address, data, true);
+        self.owner = ScanOwner::None;
+        result
     }
 
     pub(crate) fn opaque_contents(
@@ -650,7 +642,21 @@ impl Reachability {
         offset: u64,
         data: &[u8],
     ) -> ExportResult<()> {
-        self.scan_contents(name, offset, data, false, ContentScanOrigin::ModuleGlobal)
+        self.opaque_module_contents(name, offset, data)
+    }
+
+    /// Scan the contents of a module global; every allocation it points to becomes reachable
+    /// from every graph ([`Self::graph_allocations`]).
+    pub(crate) fn opaque_module_contents(
+        &mut self,
+        name: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> ExportResult<()> {
+        self.owner = ScanOwner::ModuleGlobal;
+        let result = self.scan_contents(name, offset, data, false);
+        self.owner = ScanOwner::None;
+        result
     }
 
     pub(crate) fn take(&mut self) -> ExportResult<Option<Allocation>> {
@@ -658,16 +664,56 @@ impl Reachability {
             return Ok(None);
         };
         let allocation = self.allocations[&name].clone();
-        for relocation in &allocation.relocations {
-            self.reference(&relocation.target.allocation)?;
-            self.indirect_allocation_targets
-                .insert(relocation.target.allocation.clone());
-            if relocation.kind == "tensor_map" {
-                self.tensor_map_targets
-                    .insert(relocation.target.allocation.clone());
+        self.owner = ScanOwner::Allocation(name);
+        let result: ExportResult<()> = (|| {
+            for relocation in &allocation.relocations {
+                self.reference(&relocation.target.allocation)?;
+                if relocation.kind == "tensor_map" {
+                    self.tensor_map_targets
+                        .insert(relocation.target.allocation.clone());
+                }
+            }
+            Ok(())
+        })();
+        self.owner = ScanOwner::None;
+        result?;
+        Ok(Some(allocation))
+    }
+
+    /// Return the sorted transitive closure of allocations reachable from `graph`: its own node
+    /// operands and kernel pointers, `explicit_roots`, and every allocation a module global
+    /// points to. Module globals count for every graph because loading keeps every module that
+    /// has globals, and a kernel can reach a global through an opaque argument.
+    pub(crate) fn graph_allocations(&self, graph: &str, explicit_roots: &[String]) -> Vec<String> {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if let Some(direct) = self.graph_direct.get(graph) {
+            for name in direct {
+                if self.reached.contains(name) && visited.insert(name.clone()) {
+                    queue.push_back(name.clone());
+                }
             }
         }
-        Ok(Some(allocation))
+        for root in explicit_roots {
+            if self.reached.contains(root) && visited.insert(root.clone()) {
+                queue.push_back(root.clone());
+            }
+        }
+        for name in &self.module_global_targets {
+            if self.reached.contains(name) && visited.insert(name.clone()) {
+                queue.push_back(name.clone());
+            }
+        }
+        while let Some(current) = queue.pop_front() {
+            if let Some(nexts) = self.allocation_edges.get(&current) {
+                for next in nexts {
+                    if self.reached.contains(next) && visited.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        visited.into_iter().collect()
     }
 }
 
@@ -706,6 +752,118 @@ mod tests {
         reach.contents(&allocations[0], 0, &bytes[..9]).unwrap();
         reach.contents(&allocations[0], 9, &bytes[9..]).unwrap();
         assert!(reach.reached.contains("target"));
+    }
+
+    #[test]
+    fn per_graph_reachability_tracks_cached_blobs_transitive_edges_and_module_globals() {
+        let mut scratch = allocation("graph_pool", 0x1000_0000);
+        scratch.nbytes = 16 << 20;
+        let vision_w = allocation("vision_weights", 0x2000_0000);
+        let vision_leaf = allocation("vision_leaf", 0x2100_0000);
+        let shared_w = allocation("shared_weights", 0x3000_0000);
+        let mod_target = allocation("module_target", 0x4000_0000);
+        let allocations = [
+            scratch.clone(),
+            vision_w.clone(),
+            vision_leaf.clone(),
+            shared_w.clone(),
+            mod_target.clone(),
+        ];
+
+        let kernels = vec![Kernel {
+            function: 1,
+            module: "mod_a".into(),
+            arguments: vec![super::super::Argument {
+                size: 8,
+                relocations: vec![],
+                numeric: vec![],
+            }],
+        }];
+        let shared_blob = wire::Blob {
+            data: shared_w.address.to_le_bytes().to_vec(),
+            relocations: vec![],
+        };
+        let vision_blob = wire::Blob {
+            data: vision_w.address.to_le_bytes().to_vec(),
+            relocations: vec![],
+        };
+        let node_kernel = |blob: wire::Blob| wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                grid: vec![1, 1, 1],
+                block: vec![1, 1, 1],
+                shared: 0,
+                arguments: vec![blob],
+                attributes: vec![],
+                cooperative_grid_policy: 0,
+            })),
+        };
+        let node_copy = |alloc: &str, offset: u64, nbytes: u64| wire::Node {
+            operation: Some(wire::node::Operation::Copy(wire::Copy {
+                source: Some(wire::Reference {
+                    allocation: alloc.into(),
+                    offset,
+                }),
+                destination: Some(wire::Reference {
+                    allocation: alloc.into(),
+                    offset,
+                }),
+                nbytes,
+            })),
+        };
+
+        let mut reach = Reachability::new(&allocations, &[], &[], &[]).unwrap();
+        // Graph 1 (vision): shared_blob + vision_blob + touches 4 MiB of graph_pool.
+        reach
+            .graph(
+                "vision_0",
+                &[
+                    node_kernel(shared_blob.clone()),
+                    node_kernel(vision_blob),
+                    node_copy("graph_pool", 0, 4 << 20),
+                ],
+                &kernels,
+            )
+            .unwrap();
+        // Graph 2 (prefill): reuses identical shared_blob (cache hit!) + touches 10 MiB of graph_pool.
+        reach
+            .graph(
+                "prefill_16k",
+                &[
+                    node_kernel(shared_blob),
+                    node_copy("graph_pool", 8 << 20, 2 << 20),
+                ],
+                &kernels,
+            )
+            .unwrap();
+
+        // A module global points to mod_target. Loading keeps every module that has globals, so
+        // mod_target counts for every graph, including one that launches no kernel of mod_a.
+        reach
+            .opaque_module_contents("module-global:mod_a.tbl", 0, &mod_target.address.to_le_bytes())
+            .unwrap();
+        reach
+            .graph("copy_only", &[node_copy("graph_pool", 0, 64)], &kernels)
+            .unwrap();
+
+        // Simulate vision_weights pointing transitively to vision_leaf.
+        reach
+            .contents(&vision_w, 0, &vision_leaf.address.to_le_bytes())
+            .unwrap();
+
+        assert_eq!(
+            reach.graph_allocations("vision_0", &[]),
+            vec!["graph_pool", "module_target", "shared_weights", "vision_leaf", "vision_weights"]
+        );
+        // Cached shared_blob must still be attributed to prefill_16k, without leaking vision_*!
+        assert_eq!(
+            reach.graph_allocations("prefill_16k", &[]),
+            vec!["graph_pool", "module_target", "shared_weights"]
+        );
+        assert_eq!(
+            reach.graph_allocations("copy_only", &[]),
+            vec!["graph_pool", "module_target"]
+        );
     }
     #[test]
     fn arbitrary_chunk_widths_preserve_pointer_hits_across_numeric_ranges_and_gaps() {

@@ -280,8 +280,12 @@ impl AuthorizedCore {
     }
 
     /// Structural capability and memory profile of the authorized deployment for payload-format
-    /// cores, or `None` for legacy cores.
-    pub fn deployment_capabilities(&self) -> Result<Option<super::DeploymentCapabilities>> {
+    /// cores, or `None` for legacy cores. `options` applies load-time graph selection and
+    /// allocation pruning (`--no-vision`, `--max-prefill-chunk`) to the profile.
+    pub fn deployment_capabilities_with_options(
+        &self,
+        options: Option<&super::LoadOptions>,
+    ) -> Result<Option<super::DeploymentCapabilities>> {
         match &self.kind {
             AuthorizedKind::Legacy { .. } => Ok(None),
             AuthorizedKind::Payload(core) => {
@@ -289,11 +293,13 @@ impl AuthorizedCore {
                 let Some(deployment) = verified.deployment() else {
                     return Ok(None);
                 };
-                super::DeploymentCapabilities::from_bodies(
+                super::DeploymentCapabilities::from_bodies_with_options(
                     0,
                     &verified.core().hardware_identity,
                     deployment,
                     verified.ranks(),
+                    verified.core().frontend.as_ref(),
+                    options,
                 )
                 .map(Some)
             }
@@ -981,11 +987,13 @@ impl VerifiedCore {
     }
 
     /// Authenticate deployment and rank metadata for every deployment in a payload core without
-    /// opening bulk payload companions, returning their structural capability profiles.
-    pub fn deployment_capabilities(
+    /// opening bulk payload companions, returning their structural capability profiles under
+    /// the load-time graph selection `options` request.
+    pub fn deployment_capabilities_with_options(
         path: &Path,
         publishers: &[Publisher],
         rank: Option<u32>,
+        options: Option<&super::LoadOptions>,
     ) -> Result<Vec<super::DeploymentCapabilities>> {
         let profiles = payload_publisher_profiles(publishers)?;
         let metadata = payload_reader::Metadata::open(path)?;
@@ -1000,11 +1008,13 @@ impl VerifiedCore {
             let deployment = verified
                 .deployment()
                 .ok_or_else(|| invalid("verified deployment lacks a body"))?;
-            out.push(super::DeploymentCapabilities::from_bodies(
+            out.push(super::DeploymentCapabilities::from_bodies_with_options(
                 index,
                 &verified.core().hardware_identity,
                 deployment,
                 verified.ranks(),
+                verified.core().frontend.as_ref(),
+                options,
             )?);
         }
         Ok(out)
@@ -1053,11 +1063,13 @@ impl VerifiedCore {
                     let deployment = verified
                         .deployment()
                         .ok_or_else(|| invalid("verified deployment lacks a body"))?;
-                    candidates.push(super::DeploymentCapabilities::from_bodies(
+                    candidates.push(super::DeploymentCapabilities::from_bodies_with_options(
                         index,
                         &verified.core().hardware_identity,
                         deployment,
                         verified.ranks(),
+                        verified.core().frontend.as_ref(),
+                        Some(&selection.options),
                     )?);
                 }
                 if candidates.is_empty() && tensor_parallel.is_some() {
@@ -3721,6 +3733,7 @@ mod payload_core_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             execution: Some(crate::runtime_core::wire::Execution {
                 abi_version: 2,
@@ -3809,6 +3822,7 @@ mod payload_core_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             execution: Some(crate::runtime_core::wire::Execution {
                 abi_version: 2,
@@ -5426,6 +5440,7 @@ mod payload_core_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             execution: Some(crate::runtime_core::wire::Execution {
                 abi_version: 2,

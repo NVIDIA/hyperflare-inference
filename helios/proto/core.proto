@@ -303,6 +303,9 @@ message Graph {
   uint32 min_compute_sms = 7;
   // Maximum CTA cluster size declared by kernel nodes in this graph; 0 means unspecified.
   uint32 max_cluster_size = 8;
+  // Names of the allocations reachable from this graph, written at export. Empty on cores
+  // exported without reachability metadata, which load every allocation.
+  repeated string allocations = 9;
 }
 
 // ---------------------------------------------------------------- engine tables

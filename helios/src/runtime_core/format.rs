@@ -539,6 +539,9 @@ pub(super) struct Graph {
     pub functions: Vec<usize>,
     pub min_compute_sms: u32,
     pub max_cluster_size: u32,
+    /// Allocations reachable from this graph; empty on cores exported without reachability
+    /// metadata, which load every allocation.
+    pub allocations: Vec<String>,
 }
 
 /// `CU_LAUNCH_ATTRIBUTE_COOPERATIVE`: nonzero `u32` enables cooperative grid launch.
@@ -1297,6 +1300,7 @@ mod tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
         }
     }

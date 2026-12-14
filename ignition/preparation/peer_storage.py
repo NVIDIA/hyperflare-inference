@@ -607,7 +607,11 @@ class PeerSlab(_CudaRuntimeBridge):
                 sl.byte_offset,
                 sl.nbytes,
             )
-        return self._export_peer_handle(ptr, ranks=ranks)
+        # Only overflow fallback allocations own a whole VMM handle. Exporting any other pointer,
+        # including the backing slab base, would hand peers a mapping of the entire live slab.
+        if ptr in self._fallback_ptrs:
+            return self._export_peer_handle(ptr, ranks=ranks)
+        raise KeyError(f"pointer {ptr:#x} does not belong to an active PeerSlab allocation")
 
     def cudaIpcOpenMemHandleBytes(self, data: bytes) -> int:
         if self._closed:

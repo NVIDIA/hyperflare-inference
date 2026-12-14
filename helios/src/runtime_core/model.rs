@@ -717,7 +717,28 @@ impl LoadCatalog {
             }
         }
         server_config["assets"] = assets.into();
-        let prepared_active = options.select(&mut cores, &mut server_config)?;
+        let roce_pinned_addrs: Vec<Vec<u64>> = roce
+            .iter()
+            .map(|spec| {
+                let mut addrs = Vec::new();
+                if let Some(roce) = spec {
+                    if roce.region_bytes > 0 {
+                        addrs.push(roce.region_address);
+                    }
+                    if roce.counters_bytes > 0 {
+                        addrs.push(roce.counters_address);
+                    }
+                }
+                addrs
+            })
+            .collect();
+        let mut peer_memory = descriptor.peer_memory;
+        let prepared_active = options.select_with_topology(
+            &mut cores,
+            &mut server_config,
+            &roce_pinned_addrs,
+            Some(&mut peer_memory),
+        )?;
         let catalog = Self {
             core_envelope_digest,
             cores,
@@ -725,7 +746,7 @@ impl LoadCatalog {
             config: server_config,
             cluster,
             roce,
-            peer_memory: descriptor.peer_memory,
+            peer_memory,
             engram: descriptor.engram,
             options,
             prepared_active,
@@ -1088,6 +1109,7 @@ impl NativeModel {
                 reserve_codec_partition,
                 codec_cubin,
                 free_before_upload,
+                cores.len(),
             )
         })?;
         let summary = super::stack_limit::format_kernel_stack_summary(
@@ -4802,6 +4824,7 @@ mod identity_tests {
                 functions: graph_funcs.to_vec(),
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             reservations: vec![],
             execution: None,

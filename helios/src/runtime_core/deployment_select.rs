@@ -132,6 +132,10 @@ pub struct DeploymentCapabilities {
     pub source_window_bytes: u64,
     pub has_codec_layout: bool,
     pub has_gpu_codec_module: bool,
+    pub option_incompatibility: Option<String>,
+    /// Whether the loader's graph selection under the construction options serves speculative
+    /// graphs; `None` when no options were supplied or selection rejected them.
+    pub speculation_enabled: Option<bool>,
     pub ranks: Vec<RankMemoryProfile>,
 }
 
@@ -174,6 +178,22 @@ impl DeploymentCapabilities {
         hardware_identity: &str,
         deployment: &pwire::DeploymentBody,
         ranks: &[pwire::RankBody],
+    ) -> Result<Self> {
+        Self::from_bodies_with_options(index, hardware_identity, deployment, ranks, None, None)
+    }
+
+    /// Extract structural capabilities under the loader's graph selection for `options`: the
+    /// selected catalog sizes speculative state rows and draft pages, vision staging windows, the
+    /// SM120 TMA reserve, and, under `--no-vision` or `--max-prefill-chunk`, fixed device memory.
+    /// `frontend` is the core's shared frontend settings, whose image preprocessing settings
+    /// selection reads to bound the bracketed image envelope under `--max-prefill-chunk`.
+    pub fn from_bodies_with_options(
+        index: usize,
+        hardware_identity: &str,
+        deployment: &pwire::DeploymentBody,
+        ranks: &[pwire::RankBody],
+        frontend: Option<&rwire::FrontendSettings>,
+        options: Option<&LoadOptions>,
     ) -> Result<Self> {
         if deployment.architecture.len() != 2 {
             return Err(invalid("deployment architecture must specify [major, minor]"));
@@ -230,13 +250,31 @@ impl DeploymentCapabilities {
         let model_graphs = model_contract
             .map(|m| m.graphs.as_slice())
             .unwrap_or(&[]);
+        let no_vision = options.is_some_and(|o| o.no_vision);
+        let (selection, option_incompatibility) = match options {
+            Some(opts) => match select_rank_graphs(deployment, ranks, frontend, opts) {
+                Ok(selected) => (Some(selected), None),
+                Err(reason) => (None, Some(reason)),
+            },
+            None => (None, None),
+        };
+        let surviving_per_rank = selection.as_ref().map(|s| s.graphs.as_slice());
+        let surviving_exec_names = surviving_per_rank.and_then(|v| v.first());
+        let speculation_enabled = selection.as_ref().map(|s| s.speculation_enabled);
+        let kept_allocs_per_rank = match (options, selection.as_ref()) {
+            (Some(opts), Some(selected)) => pruned_rank_allocations(ranks, opts, selected),
+            _ => None,
+        };
         let graph_in_execution = |graph: &rwire::GraphContract| -> Option<Option<&rwire::ExecutionGraph>> {
             if execution_graphs.is_empty() {
                 Some(None)
             } else {
                 execution_graphs
                     .iter()
-                    .find(|eg| eg.name == graph.graph)
+                    .find(|eg| {
+                        eg.name == graph.graph
+                            && surviving_exec_names.is_none_or(|kept| kept.contains(&eg.name))
+                    })
                     .map(Some)
             }
         };
@@ -328,6 +366,14 @@ impl DeploymentCapabilities {
             .unwrap_or(&[]);
         let mut max_input_bytes = 0u64;
         for graph in model_graphs {
+            if no_vision && graph.kind == rwire::GraphOperation::Vision as i32 {
+                continue;
+            }
+            if let Some(surviving) = &surviving_exec_names
+                && !surviving.contains(graph.graph.as_str())
+            {
+                continue;
+            }
             let mut graph_bytes = 0u64;
             for binding in graph
                 .inputs
@@ -433,7 +479,8 @@ impl DeploymentCapabilities {
         let mut has_mapped_host_weights = false;
         let mut rank_profiles = Vec::with_capacity(ranks.len());
 
-        for rank in ranks {
+        for (rank_idx, rank) in ranks.iter().enumerate() {
+            let kept_allocs = kept_allocs_per_rank.as_ref().and_then(|v| v.get(rank_idx));
             let mut fixed_device_bytes = 0u64;
             let mut fixed_mapped_host_bytes = 0u64;
             let mut mapped_host_allocations = std::collections::HashSet::new();
@@ -445,7 +492,7 @@ impl DeploymentCapabilities {
             let mut state_row_alignment = 1u64;
             let mut state_row_maximum = 0u64;
 
-            for alloc in &rank.allocations {
+            for (alloc_index, alloc) in rank.allocations.iter().enumerate() {
                 if let Some(sizing) = &alloc.sizing {
                     match rwire::Capacity::try_from(sizing.capacity) {
                         Ok(rwire::Capacity::DevicePool) => {
@@ -493,9 +540,11 @@ impl DeploymentCapabilities {
                 } else {
                     match rwire::Memory::try_from(alloc.memory) {
                         Ok(rwire::Memory::Device) => {
-                            fixed_device_bytes = fixed_device_bytes
-                                .checked_add(alloc.nbytes)
-                                .ok_or_else(|| invalid("fixed device memory overflow"))?;
+                            if kept_allocs.is_none_or(|kept| kept[alloc_index]) {
+                                fixed_device_bytes = fixed_device_bytes
+                                    .checked_add(alloc.nbytes)
+                                    .ok_or_else(|| invalid("fixed device memory overflow"))?;
+                            }
                         }
                         Ok(rwire::Memory::MappedHost) => {
                             fixed_mapped_host_bytes = fixed_mapped_host_bytes
@@ -512,21 +561,47 @@ impl DeploymentCapabilities {
                 named_device_pools.into_iter().map(|(_, bounds)| bounds).collect();
             kv_planes.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
-            let uses_tma = rank.allocations.iter().any(|alloc| {
-                alloc
-                    .relocations
-                    .iter()
-                    .any(|rel| rel.kind == rwire::RelocationKind::TensorMap as i32)
-            }) || rank.modules.iter().any(|module| {
-                module.globals.iter().any(|global| {
-                    global
+            // Only storage and kernels the loader retains count: allocations pruned under
+            // `--no-vision`/`--max-prefill-chunk` and functions no selected graph launches are
+            // never loaded. Modules with globals are always retained, so their relocations count.
+            let used_functions: Option<std::collections::HashSet<u64>> = surviving_per_rank
+                .and_then(|v| v.get(rank_idx))
+                .map(|selected| {
+                    rank.graphs
+                        .iter()
+                        .filter(|graph| selected.contains(&graph.name))
+                        .flat_map(|graph| graph.functions.iter().copied())
+                        .collect()
+                });
+            let uses_tma = rank
+                .allocations
+                .iter()
+                .enumerate()
+                .filter(|(alloc_index, _)| kept_allocs.is_none_or(|kept| kept[*alloc_index]))
+                .any(|(_, alloc)| {
+                    alloc
                         .relocations
                         .iter()
                         .any(|rel| rel.kind == rwire::RelocationKind::TensorMap as i32)
                 })
-            }) || rank.functions.iter().any(|function| {
-                function.parameter_sizes.iter().any(|&size| size >= 128)
-            });
+                || rank.modules.iter().any(|module| {
+                    module.globals.iter().any(|global| {
+                        global
+                            .relocations
+                            .iter()
+                            .any(|rel| rel.kind == rwire::RelocationKind::TensorMap as i32)
+                    })
+                })
+                || rank
+                    .functions
+                    .iter()
+                    .enumerate()
+                    .filter(|(id, _)| {
+                        used_functions
+                            .as_ref()
+                            .is_none_or(|used| used.contains(&(*id as u64)))
+                    })
+                    .any(|(_, function)| function.parameter_sizes.iter().any(|&size| size >= 128));
 
             if !mapped_host_allocations.is_empty()
                 && (rank.initializers.iter().any(|init| {
@@ -588,7 +663,12 @@ impl DeploymentCapabilities {
             });
         }
 
-        let engram = extract_engram_profile(deployment.engram.as_ref(), ranks, &mut rank_profiles)?;
+        let engram = extract_engram_profile(
+            deployment.engram.as_ref(),
+            ranks,
+            &mut rank_profiles,
+            surviving_per_rank,
+        )?;
 
         let tensor_parallel = if deployment.tensor_parallel == 0 {
             ranks.len() as u32
@@ -624,6 +704,8 @@ impl DeploymentCapabilities {
             source_window_bytes,
             has_codec_layout,
             has_gpu_codec_module,
+            option_incompatibility,
+            speculation_enabled,
             ranks: rank_profiles,
         })
     }
@@ -771,6 +853,9 @@ impl DeploymentCapabilities {
                     self.deployment_id
                 ));
             }
+        }
+        if let Some(reason) = &self.option_incompatibility {
+            return Err(format!("{}: {reason}", self.deployment_id));
         }
         Ok(())
     }
@@ -1098,6 +1183,13 @@ impl DeploymentCapabilities {
         Ok(result)
     }
 
+    /// Whether serving under `options` runs speculative graphs: the loader's selection when it ran
+    /// at construction, otherwise any captured MTP draft depth that `options` does not disable.
+    fn speculating(&self, options: &LoadOptions) -> bool {
+        self.speculation_enabled
+            .unwrap_or_else(|| options.mtp_draft_tokens != Some(0) && self.max_draft_tokens > 0)
+    }
+
     fn effective_active(&self, options: &LoadOptions) -> u64 {
         options
             .max_concurrency
@@ -1116,7 +1208,7 @@ impl DeploymentCapabilities {
         preferred_tokens: Option<u64>,
     ) -> Result<MinCacheRequirement> {
         let active = self.effective_active(options);
-        let speculating = options.mtp_draft_tokens != Some(0) && self.max_draft_tokens > 0;
+        let speculating = self.speculating(options);
         let rows_per_request = if speculating {
             self.spec_state_rows_per_request
         } else {
@@ -1156,12 +1248,16 @@ fn aligned_engram_plane_bytes(nbytes: u64) -> Result<u64> {
         .ok_or_else(|| invalid("resident embedding plane exceeds host range"))
 }
 
-fn rank_engram_max_tokens(rank: &pwire::RankBody) -> u64 {
+fn rank_engram_max_tokens(
+    rank: &pwire::RankBody,
+    surviving: Option<&std::collections::HashSet<String>>,
+) -> u64 {
     rank.execution
         .as_ref()
         .map(|exec| {
             exec.graphs
                 .iter()
+                .filter(|g| surviving.is_none_or(|kept| kept.contains(&g.name)))
                 .filter(|g| {
                     crate::execution::GraphKind::try_from(g.kind.as_str())
                         .is_ok_and(crate::engram::consumes)
@@ -1240,6 +1336,7 @@ fn extract_engram_profile(
     engram: Option<&pwire::Engram>,
     ranks: &[pwire::RankBody],
     rank_profiles: &mut [RankMemoryProfile],
+    surviving_per_rank: Option<&[std::collections::HashSet<String>]>,
 ) -> Result<EngramMemoryProfile> {
     let Some(catalog) = engram.filter(|e| !e.tables.is_empty()) else {
         return Ok(EngramMemoryProfile::default());
@@ -1251,7 +1348,10 @@ fn extract_engram_profile(
     };
     let max_tokens_all_ranks = ranks
         .iter()
-        .map(rank_engram_max_tokens)
+        .enumerate()
+        .map(|(idx, rank)| {
+            rank_engram_max_tokens(rank, surviving_per_rank.and_then(|v| v.get(idx)))
+        })
         .max()
         .unwrap_or(0);
 
@@ -1343,7 +1443,7 @@ fn extract_engram_profile(
                 }
             }
         } else {
-            for (rank, rank_profile) in ranks.iter().zip(rank_profiles.iter_mut()) {
+            for (rank_idx, (rank, rank_profile)) in ranks.iter().zip(rank_profiles.iter_mut()).enumerate() {
                 let (rank_weight, rank_scale) = if table.shards.is_empty() {
                     (unpartitioned_weight, unpartitioned_scale)
                 } else {
@@ -1387,7 +1487,7 @@ fn extract_engram_profile(
                     .checked_add(rank_scale)
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
                 let heads = rank_engram_heads(rank, table);
-                let tokens = rank_engram_max_tokens(rank);
+                let tokens = rank_engram_max_tokens(rank, surviving_per_rank.and_then(|v| v.get(rank_idx)));
                 let staging = table_staging_bytes(weight_row_bytes, scale_row_bytes, heads, tokens)?;
                 rank_profile.engram.staging_bytes = rank_profile
                     .engram
@@ -1719,8 +1819,7 @@ fn check_deployment_feasibility(
                 ),
             });
         }
-        let speculating = options.mtp_draft_tokens != Some(0) && cap.max_draft_tokens > 0;
-        let draft_page_offset = if speculating {
+        let draft_page_offset = if cap.speculating(options) {
             cap.spec_draft_page_offset
         } else {
             cap.plain_draft_page_offset
@@ -2585,6 +2684,193 @@ pub fn select_cluster_deployment(
 #[allow(dead_code)]
 pub(crate) fn _memory_limit_marker(_: MemoryLimit) {}
 
+/// Graphs and speculation policy the loader selects for one deployment under given options.
+struct RankGraphSelection {
+    /// Per rank, the names of every selected serving graph, referenced startup tuning graph, and
+    /// persistent worker graph.
+    graphs: Vec<std::collections::HashSet<String>>,
+    /// Whether the selected catalog serves speculative graphs.
+    speculation_enabled: bool,
+    /// Whether `--no-vision` or `--max-prefill-chunk` dropped a graph, which enables
+    /// allocation pruning ([`super::selection::GraphSelection::storage_options_dropped_graph`]).
+    storage_options_dropped_graph: bool,
+}
+
+/// Run the loader's graph selection ([`LoadOptions::select_execution_graphs`]) on authenticated
+/// rank metadata, with execution catalogs normalized and the serving contract and image settings
+/// converted as loading converts them. Returns the selection or the error loading would report.
+fn select_rank_graphs(
+    deployment: &pwire::DeploymentBody,
+    ranks: &[pwire::RankBody],
+    frontend: Option<&rwire::FrontendSettings>,
+    options: &LoadOptions,
+) -> std::result::Result<RankGraphSelection, String> {
+    let mut config = deployment
+        .contract
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(object) = config.as_object_mut() {
+        object.retain(|_, value| !value.is_null());
+        if let Some(image) = frontend.and_then(|frontend| frontend.image.clone()) {
+            let image =
+                super::protobuf::image_settings(image).map_err(|error| error.to_string())?;
+            object.insert("frontend".into(), serde_json::json!({ "image": image }));
+        }
+    }
+    let mut executions = ranks
+        .iter()
+        .map(|rank| {
+            let mut execution = rank.execution.clone();
+            super::protobuf::normalize_execution(&mut execution)
+                .map_err(|error| error.to_string())?;
+            execution.ok_or_else(|| "rank lacks serving contract".to_owned())
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut catalogs: Vec<_> = executions
+        .iter_mut()
+        .zip(ranks)
+        .map(|(execution, rank)| super::selection::RankCatalog {
+            execution,
+            captured: rank.graphs.iter().map(|graph| graph.name.as_str()).collect(),
+        })
+        .collect();
+    let selection = options
+        .select_execution_graphs(&mut catalogs, &config)
+        .map_err(|error| error.to_string())?;
+    Ok(RankGraphSelection {
+        graphs: executions
+            .iter()
+            .map(|execution| {
+                execution
+                    .graphs
+                    .iter()
+                    .map(|graph| graph.name.clone())
+                    .chain(execution.tuning_graphs.iter().map(|graph| graph.name.clone()))
+                    .chain(execution.persistent_workers.iter().map(|worker| worker.graph.clone()))
+                    .collect()
+            })
+            .collect(),
+        speculation_enabled: selection.speculation_enabled(),
+        storage_options_dropped_graph: selection.storage_options_dropped_graph,
+    })
+}
+
+/// Allocation keep masks, per rank and parallel to `RankBody.allocations`, that loading's
+/// allocation pruning (`selection::prune_allocations`) would apply, so pre-load deployment
+/// selection and VRAM feasibility count the fixed device footprint the loader allocates.
+/// `selection` comes from [`select_rank_graphs`]. Returns `None`, which keeps every allocation,
+/// when neither `--no-vision` nor `--max-prefill-chunk` dropped a graph or when a retained graph
+/// carries no reachability.
+fn pruned_rank_allocations(
+    ranks: &[pwire::RankBody],
+    options: &LoadOptions,
+    selection: &RankGraphSelection,
+) -> Option<Vec<Vec<bool>>> {
+    use super::selection::{PruneAllocation, PruneRank};
+
+    if !selection.storage_options_dropped_graph {
+        return None;
+    }
+    let roce_addresses: Vec<Vec<u64>> = ranks
+        .iter()
+        .map(|rank| {
+            rank.roce.as_ref().map_or_else(Vec::new, |roce| {
+                [
+                    (roce.region_bytes > 0).then_some(roce.region_address),
+                    (roce.counters_bytes > 0).then_some(roce.counters_address),
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
+            })
+        })
+        .collect();
+    // Whether an owner allocation carries initialized data matters only to the cross-rank peer
+    // closure.
+    let initialized: Vec<std::collections::HashSet<&str>> = if ranks.len() > 1 {
+        ranks
+            .iter()
+            .map(|rank| {
+                rank.initializers
+                    .iter()
+                    .map(|initializer| initializer.allocation.as_str())
+                    .collect()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let prune_ranks = ranks
+        .iter()
+        .zip(&selection.graphs)
+        .zip(&roce_addresses)
+        .enumerate()
+        .map(|(rank_index, ((rank, selected), roce_addresses))| {
+            let execution = rank.execution.as_ref()?;
+            let mut prune = PruneRank::from_graph_reachability(
+                rank.graphs
+                    .iter()
+                    .filter(|graph| selected.contains(&graph.name))
+                    .map(|graph| graph.allocations.as_slice()),
+                roce_addresses,
+            )?;
+            prune.keep_execution_storage(execution);
+            for module in &rank.modules {
+                for global in &module.globals {
+                    for target in global.relocations.iter().filter_map(|r| r.target.as_ref()) {
+                        prune.keep(&target.allocation);
+                    }
+                }
+            }
+            for strided in &rank.strided_initializers {
+                for field in &strided.fields {
+                    prune.keep(&field.allocation);
+                }
+            }
+            let initialized = initialized.get(rank_index);
+            for allocation in &rank.allocations {
+                prune.add_allocation(
+                    PruneAllocation {
+                        name: &allocation.name,
+                        memory: match rwire::Memory::try_from(allocation.memory) {
+                            Ok(rwire::Memory::Device) => Some(super::format::Memory::Device),
+                            Ok(rwire::Memory::MappedHost) => {
+                                Some(super::format::Memory::MappedHost)
+                            }
+                            Ok(rwire::Memory::Peer) => Some(super::format::Memory::Peer),
+                            Err(_) => None,
+                        },
+                        address: allocation.address,
+                        extent: allocation.nbytes,
+                        runtime_sized: allocation.sizing.is_some(),
+                        initialized: initialized
+                            .is_some_and(|names| names.contains(allocation.name.as_str())),
+                    },
+                    allocation
+                        .relocations
+                        .iter()
+                        .filter_map(|relocation| relocation.target.as_ref())
+                        .map(|target| target.allocation.as_str()),
+                );
+            }
+            Some(prune)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let exported_peer_addresses: std::collections::HashSet<u64> = ranks
+        .iter()
+        .flat_map(|rank| &rank.peers)
+        .map(|peer| peer.address)
+        .collect();
+    Some(super::selection::allocation_keep_masks(
+        &prune_ranks,
+        options.cluster_rank.is_some(),
+        &exported_peer_addresses,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2622,6 +2908,8 @@ mod tests {
             source_window_bytes: 0,
             has_codec_layout: false,
             has_gpu_codec_module: false,
+            option_incompatibility: None,
+            speculation_enabled: None,
             ranks: vec![RankMemoryProfile {
                 rank: 0,
                 fixed_device_bytes: 69 * GIB,
@@ -2677,6 +2965,8 @@ mod tests {
             source_window_bytes: 0,
             has_codec_layout: false,
             has_gpu_codec_module: false,
+            option_incompatibility: None,
+            speculation_enabled: None,
             ranks: vec![RankMemoryProfile {
                 rank: 0,
                 fixed_device_bytes: 6 * GIB,
@@ -5557,7 +5847,7 @@ mod tests {
         // staging and prefetch queue scale by all 4 local ranks, while resident planes stay shared.
         let ranks: Vec<_> = (0..4).map(|r| make_rank(r, 4)).collect();
         let mut profiles: Vec<_> = (0..4).map(make_profile).collect();
-        let engram = extract_engram_profile(Some(&catalog), &ranks, &mut profiles).unwrap();
+        let engram = extract_engram_profile(Some(&catalog), &ranks, &mut profiles, None).unwrap();
         let expected_lane_staging = ((256 + 8) * 4 * 128 + 4) * 2;
         let expected_lane_prefetch = 768 * 8;
         assert_eq!(engram.shared_staging_bytes, 0);
@@ -5575,7 +5865,7 @@ mod tests {
         let full_ranks: Vec<_> = (0..4).map(|r| make_rank(r, 16)).collect();
         let mut full_profiles: Vec<_> = (0..4).map(make_profile).collect();
         let full_engram =
-            extract_engram_profile(Some(&catalog), &full_ranks, &mut full_profiles).unwrap();
+            extract_engram_profile(Some(&catalog), &full_ranks, &mut full_profiles, None).unwrap();
         assert_eq!(
             full_engram.shared_staging_bytes,
             ((256 + 8) * 16 * 128 + 4) * 2
@@ -5715,6 +6005,839 @@ mod tests {
                     ..
                 }
             ));
+        }
+    }
+
+    #[test]
+    fn from_bodies_with_options_prunes_vision_and_prefill_chunk_for_feasibility() {
+        let gi = |n: u64| n * 1024 * 1024 * 1024;
+        let deployment = pwire::DeploymentBody {
+            deployment_id: "resident-mm".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            contract: Some(rwire::ServingContract {
+                page_tokens: 128,
+                max_sequence_tokens: 8192,
+                max_active: Some(1),
+                model_contract: Some(rwire::ModelContract {
+                    graphs: vec![
+                        rwire::GraphContract {
+                            graph: "vision_64".into(),
+                            kind: rwire::GraphOperation::Vision as i32,
+                            inputs: vec![rwire::ValueBinding {
+                                buffer: "img_in".into(),
+                                source: rwire::ValueSource::ImageTensor as i32,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                        rwire::GraphContract {
+                            graph: "prefill_2048".into(),
+                            kind: rwire::GraphOperation::Prefill as i32,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let lifecycle = ["init", "restore", "snapshot", "resume"];
+        let lifecycle_graphs = |with_reachability: bool| -> Vec<pwire::Graph> {
+            lifecycle
+                .iter()
+                .map(|kind| pwire::Graph {
+                    name: format!("{kind}1"),
+                    allocations: if with_reachability {
+                        vec!["shared_w".into()]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let lifecycle_execution: Vec<rwire::ExecutionGraph> = lifecycle
+            .iter()
+            .map(|kind| rwire::ExecutionGraph {
+                name: format!("{kind}1"),
+                kind: (*kind).into(),
+                sampling_mode: "general".into(),
+                batch_capacity: 1,
+                token_capacity: 1,
+                ..Default::default()
+            })
+            .collect();
+        let make_rank = |with_reachability: bool| pwire::RankBody {
+            rank: 0,
+            deployment_id: "resident-mm".into(),
+            allocations: vec![
+                pwire::Allocation {
+                    name: "shared_w".into(),
+                    nbytes: gi(20),
+                    alignment: 256,
+                    address: Some(0x1000_0000),
+                    memory: rwire::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                    disposable_scratch: false,
+                },
+                pwire::Allocation {
+                    name: "vision_w".into(),
+                    nbytes: gi(6),
+                    alignment: 256,
+                    address: Some(0x2000_0000),
+                    memory: rwire::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                    disposable_scratch: false,
+                },
+                pwire::Allocation {
+                    name: "prefill_big".into(),
+                    nbytes: gi(4),
+                    alignment: 256,
+                    address: Some(0x3000_0000),
+                    memory: rwire::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                    disposable_scratch: false,
+                },
+            ],
+            graphs: [lifecycle_graphs(with_reachability), vec![
+                pwire::Graph {
+                    name: "decode1".into(),
+                    allocations: if with_reachability {
+                        vec!["shared_w".into()]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                },
+                pwire::Graph {
+                    name: "prefill_2048".into(),
+                    allocations: if with_reachability {
+                        vec!["shared_w".into()]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                },
+                pwire::Graph {
+                    name: "prefill_16384".into(),
+                    allocations: if with_reachability {
+                        vec!["shared_w".into(), "prefill_big".into()]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                },
+                pwire::Graph {
+                    name: "vision_64".into(),
+                    allocations: if with_reachability {
+                        vec!["shared_w".into(), "vision_w".into()]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                },
+            ]].concat(),
+            execution: Some(rwire::Execution {
+                max_active: 1,
+                buffers: vec![rwire::Buffer {
+                    name: "img_in".into(),
+                    nbytes: 64 * 1024 * 1024,
+                    ..Default::default()
+                }],
+                graphs: [lifecycle_execution.clone(), vec![
+                    rwire::ExecutionGraph {
+                        name: "decode1".into(),
+                        kind: "decode".into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: 1,
+                        token_capacity: 1,
+                        ..Default::default()
+                    },
+                    rwire::ExecutionGraph {
+                        name: "prefill_2048".into(),
+                        kind: "prefill".into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: 1,
+                        token_capacity: 2048,
+                        ..Default::default()
+                    },
+                    rwire::ExecutionGraph {
+                        name: "prefill_16384".into(),
+                        kind: "prefill".into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: 1,
+                        token_capacity: 16384,
+                        ..Default::default()
+                    },
+                    rwire::ExecutionGraph {
+                        name: "vision_64".into(),
+                        kind: "vision".into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: 1,
+                        token_capacity: 64,
+                        ..Default::default()
+                    },
+                ]].concat(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let rank = make_rank(true);
+        let full = DeploymentCapabilities::from_bodies(0, "gb202", &deployment, &[rank.clone()]).unwrap();
+        assert_eq!(full.ranks[0].fixed_device_bytes, gi(30));
+        assert!(full.input_window_bytes > 0);
+
+        let opts = LoadOptions {
+            no_vision: true,
+            max_prefill_chunk: Some(2048),
+            ..Default::default()
+        };
+        let pruned = DeploymentCapabilities::from_bodies_with_options(
+            0,
+            "gb202",
+            &deployment,
+            &[rank],
+            None,
+            Some(&opts),
+        )
+        .unwrap();
+        assert_eq!(pruned.ranks[0].fixed_device_bytes, gi(20));
+        assert_eq!(pruned.input_window_bytes, 0);
+        assert_eq!(pruned.source_window_bytes, 0);
+
+        let mut pooled_deployment = deployment.clone();
+        pooled_deployment.deployment_id = "pooled-mm".into();
+        let mut pooled_rank = make_rank(false);
+        pooled_rank.deployment_id = "pooled-mm".into();
+        pooled_rank.allocations = vec![
+            pwire::Allocation {
+                name: "shared_w".into(),
+                nbytes: gi(14),
+                alignment: 256,
+                address: Some(0x1000_0000),
+                memory: rwire::Memory::Device as i32,
+                sizing: None,
+                relocations: vec![],
+                disposable_scratch: false,
+            },
+            pwire::Allocation {
+                name: "expert_pool".into(),
+                nbytes: 0,
+                alignment: 2 * 1024 * 1024,
+                address: Some(0x4000_0000),
+                memory: rwire::Memory::Device as i32,
+                sizing: Some(rwire::Sizing {
+                    capacity: rwire::Capacity::DevicePool as i32,
+                    unit_bytes: 2 * 1024 * 1024,
+                    minimum: 1024,
+                    maximum: 8192,
+                    pin_in_device: false,
+                }),
+                relocations: vec![],
+                disposable_scratch: false,
+            },
+        ];
+        let pooled = DeploymentCapabilities::from_bodies(
+            1,
+            "gb202",
+            &pooled_deployment,
+            &[pooled_rank],
+        )
+        .unwrap();
+
+        // Tight 24 GiB GPU falls back to pooled-mm for unpruned 30 GiB resident-mm,
+        // and promotes resident-mm once --no-vision + --max-prefill-chunk prunes it to 20 GiB!
+        let device = DeviceCapability {
+            architecture: [12, 0],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: gi(24),
+                total: gi(24),
+            },
+            multi_processor_count: Some(128),
+        };
+        let sel_full = CapabilitySelection {
+            devices: vec![device.clone()],
+            host_ram: None,
+            options: LoadOptions::default(),
+        };
+        assert_eq!(
+            select_deployment(&[full, pooled.clone()], Some(1), Some(0), &sel_full)
+                .unwrap()
+                .deployment_id,
+            "pooled-mm"
+        );
+
+        let sel_pruned = CapabilitySelection {
+            devices: vec![device],
+            host_ram: None,
+            options: opts.clone(),
+        };
+        assert_eq!(
+            select_deployment(&[pruned, pooled], Some(1), Some(0), &sel_pruned)
+                .unwrap()
+                .deployment_id,
+            "resident-mm"
+        );
+
+        // Legacy core without reachability metadata fails closed on fixed_device_bytes.
+        let legacy = DeploymentCapabilities::from_bodies_with_options(
+            0,
+            "gb202",
+            &deployment,
+            &[make_rank(false)],
+            None,
+            Some(&opts),
+        )
+        .unwrap();
+        assert_eq!(legacy.ranks[0].fixed_device_bytes, gi(30));
+
+        // Incompatible --max-prefill-chunk (1024 < smallest prefill 2048) MUST mark the
+        // deployment incompatible in check_requested_capabilities rather than silently selecting it.
+        let too_small = LoadOptions {
+            max_prefill_chunk: Some(1024),
+            ..Default::default()
+        };
+        let incompat = DeploymentCapabilities::from_bodies_with_options(
+            0,
+            "gb202",
+            &deployment,
+            &[make_rank(true)],
+            None,
+            Some(&too_small),
+        )
+        .unwrap();
+        assert!(incompat.check_requested_capabilities(&too_small).is_err());
+
+        // On a text-only core, --no-vision drops no graph, so the batch-2 decode graph that
+        // --max-concurrency 1 drops does not enable pruning: every allocation stays counted,
+        // including decode2_scratch, which only that graph reaches.
+        let mut text_rank = make_rank(true);
+        text_rank.graphs.retain(|graph| graph.name != "vision_64");
+        text_rank.allocations.push(pwire::Allocation {
+            name: "decode2_scratch".into(),
+            nbytes: gi(1),
+            alignment: 256,
+            address: Some(0x5000_0000),
+            memory: rwire::Memory::Device as i32,
+            sizing: None,
+            relocations: vec![],
+            disposable_scratch: false,
+        });
+        text_rank.graphs.push(pwire::Graph {
+            name: "decode2".into(),
+            allocations: vec!["shared_w".into(), "decode2_scratch".into()],
+            ..Default::default()
+        });
+        let text_execution = text_rank.execution.as_mut().unwrap();
+        text_execution.max_active = 2;
+        text_execution.graphs.retain(|graph| graph.kind != "vision");
+        text_execution.graphs.push(rwire::ExecutionGraph {
+            name: "decode2".into(),
+            kind: "decode".into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 2,
+            token_capacity: 1,
+            ..Default::default()
+        });
+        let narrowed = LoadOptions {
+            no_vision: true,
+            max_concurrency: Some(1),
+            ..Default::default()
+        };
+        let text_only = DeploymentCapabilities::from_bodies_with_options(
+            0,
+            "gb202",
+            &deployment,
+            &[text_rank],
+            None,
+            Some(&narrowed),
+        )
+        .unwrap();
+        assert!(text_only.option_incompatibility.is_none(), "{:?}", text_only.option_incompatibility);
+        assert_eq!(text_only.ranks[0].fixed_device_bytes, gi(31));
+    }
+
+    fn selection_graph(name: &str, kind: &str, tokens: u64) -> rwire::ExecutionGraph {
+        rwire::ExecutionGraph {
+            name: name.into(),
+            kind: kind.into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 1,
+            token_capacity: tokens,
+            ..Default::default()
+        }
+    }
+
+    /// Single-rank deployment for pre-load graph selection. The listed serving graphs and four
+    /// batch-1 lifecycle graphs each reach the 8 GiB `shared_w` allocation plus a private 1 GiB
+    /// `<graph>_scratch` allocation, so the pruned fixed device footprint is
+    /// `8 GiB + 1 GiB * selected graphs`.
+    fn selection_fixture(
+        contract: rwire::ServingContract,
+        serving: Vec<rwire::ExecutionGraph>,
+    ) -> (pwire::DeploymentBody, pwire::RankBody) {
+        let graphs: Vec<_> = ["init", "restore", "snapshot", "resume"]
+            .iter()
+            .map(|kind| selection_graph(&format!("{kind}1"), kind, 1))
+            .chain(serving)
+            .collect();
+        let device = |name: String, nbytes: u64, address: u64| pwire::Allocation {
+            name,
+            nbytes,
+            alignment: 256,
+            address: Some(address),
+            memory: rwire::Memory::Device as i32,
+            sizing: None,
+            relocations: vec![],
+            disposable_scratch: false,
+        };
+        let mut allocations = vec![device("shared_w".into(), 8 * GIB, 0x1_0000_0000)];
+        allocations.extend(graphs.iter().enumerate().map(|(index, graph)| {
+            device(
+                format!("{}_scratch", graph.name),
+                GIB,
+                0x2_0000_0000 + index as u64 * 0x1_0000_0000,
+            )
+        }));
+        let rank = pwire::RankBody {
+            rank: 0,
+            deployment_id: "fixture".into(),
+            allocations,
+            graphs: graphs
+                .iter()
+                .map(|graph| pwire::Graph {
+                    name: graph.name.clone(),
+                    allocations: vec!["shared_w".into(), format!("{}_scratch", graph.name)],
+                    ..Default::default()
+                })
+                .collect(),
+            execution: Some(rwire::Execution {
+                max_active: 1,
+                graphs,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let deployment = pwire::DeploymentBody {
+            deployment_id: "fixture".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            contract: Some(contract),
+            ..Default::default()
+        };
+        (deployment, rank)
+    }
+
+    fn preload_capabilities(
+        contract: rwire::ServingContract,
+        serving: Vec<rwire::ExecutionGraph>,
+        options: &LoadOptions,
+    ) -> DeploymentCapabilities {
+        let (deployment, rank) = selection_fixture(contract, serving);
+        DeploymentCapabilities::from_bodies_with_options(0, "gb202", &deployment, &[rank], None, Some(options))
+            .unwrap()
+    }
+
+    #[test]
+    fn preload_prefill_chunk_selection_requires_a_scored_prefill_graph_at_the_chunk() {
+        let contract = rwire::ServingContract {
+            page_tokens: 128,
+            max_sequence_tokens: 32768,
+            max_active: Some(1),
+            prefill_chunk_size: 16384,
+            ..Default::default()
+        };
+        let options = LoadOptions {
+            max_prefill_chunk: Some(4096),
+            ..Default::default()
+        };
+        let capabilities = preload_capabilities(
+            contract.clone(),
+            vec![
+                selection_graph("decode1", "decode", 1),
+                selection_graph("prefill_2048", "prefill", 2048),
+                selection_graph("prefill_16384", "prefill", 16384),
+                selection_graph("scored_16384", "scored_prefill", 16384),
+            ],
+            &options,
+        );
+        let error = capabilities.check_requested_capabilities(&options).unwrap_err();
+        assert!(error.contains("scored_prefill"), "{error}");
+
+        let options = LoadOptions {
+            max_prefill_chunk: Some(8192),
+            ..Default::default()
+        };
+        let capabilities = preload_capabilities(
+            contract,
+            vec![
+                selection_graph("decode1", "decode", 1),
+                selection_graph("prefill_2048", "prefill", 2048),
+                selection_graph("prefill_8192", "prefill", 8192),
+                selection_graph("prefill_16384", "prefill", 16384),
+                selection_graph("scored_2048", "scored_prefill", 2048),
+                selection_graph("scored_16384", "scored_prefill", 16384),
+            ],
+            &options,
+        );
+        capabilities.check_requested_capabilities(&options).unwrap();
+        // shared_w, four lifecycle graphs, decode1, prefill_2048, and scored_2048.
+        assert_eq!(capabilities.ranks[0].fixed_device_bytes, 15 * GIB);
+    }
+
+    #[test]
+    fn preload_selection_follows_the_contract_speculation_policy() {
+        let speculative = |name: &str, tokens: u64, drafts: u32| rwire::ExecutionGraph {
+            draft_tokens: Some(drafts),
+            verify_tokens: Some(tokens as u32),
+            draft_source: 1,
+            packed_token_capacity: tokens,
+            speculation_enabled: Some(true),
+            ..selection_graph(name, "speculative", tokens)
+        };
+        let gated = |name: &str, kind: &str, tokens: u64, enabled: bool| rwire::ExecutionGraph {
+            speculation_enabled: Some(enabled),
+            ..selection_graph(name, kind, tokens)
+        };
+        let serving = vec![
+            gated("decode1", "decode", 1, false),
+            speculative("speculative_w1", 1, 0),
+            speculative("speculative_w2", 2, 1),
+            gated("prefill_2048", "prefill", 2048, false),
+            gated("prefill_2048_speculative", "prefill", 2048, true),
+            gated("prefill_16384", "prefill", 16384, false),
+            gated("prefill_16384_speculative", "prefill", 16384, true),
+        ];
+        let contract = |fixed_width: Option<u64>| rwire::ServingContract {
+            page_tokens: 128,
+            max_sequence_tokens: 32768,
+            max_active: Some(1),
+            prefill_chunk_size: 16384,
+            speculative_widths: vec![1, 2],
+            speculative_token_capacity: 2,
+            speculative_fixed_width: fixed_width,
+            ..Default::default()
+        };
+        let chunk = LoadOptions {
+            max_prefill_chunk: Some(2048),
+            ..Default::default()
+        };
+        // shared_w, four lifecycle graphs, decode1, and prefill_2048.
+        let ordinary = 14 * GIB;
+        // shared_w, four lifecycle graphs, both verification widths, and the speculative prefill.
+        let speculating = 15 * GIB;
+
+        // A captured fixed verification width of 1 disables speculation, so loading serves the
+        // ordinary decode and prefill graphs.
+        let fixed_one = preload_capabilities(contract(Some(1)), serving.clone(), &chunk);
+        fixed_one.check_requested_capabilities(&chunk).unwrap();
+        assert_eq!(fixed_one.ranks[0].fixed_device_bytes, ordinary);
+
+        let adaptive = preload_capabilities(contract(None), serving.clone(), &chunk);
+        adaptive.check_requested_capabilities(&chunk).unwrap();
+        assert_eq!(adaptive.ranks[0].fixed_device_bytes, speculating);
+
+        let no_drafts = LoadOptions {
+            mtp_draft_tokens: Some(0),
+            ..chunk.clone()
+        };
+        let pinned_zero = preload_capabilities(contract(None), serving, &no_drafts);
+        pinned_zero.check_requested_capabilities(&no_drafts).unwrap();
+        assert_eq!(pinned_zero.ranks[0].fixed_device_bytes, ordinary);
+    }
+
+    fn mtp_graph(name: &str, tokens: u64, drafts: u32) -> rwire::ExecutionGraph {
+        rwire::ExecutionGraph {
+            draft_tokens: Some(drafts),
+            verify_tokens: Some(tokens as u32),
+            draft_source: 1,
+            packed_token_capacity: tokens,
+            speculation_enabled: Some(true),
+            ..selection_graph(name, "speculative", tokens)
+        }
+    }
+
+    fn gated_graph(name: &str, kind: &str, tokens: u64, enabled: bool) -> rwire::ExecutionGraph {
+        rwire::ExecutionGraph {
+            speculation_enabled: Some(enabled),
+            ..selection_graph(name, kind, tokens)
+        }
+    }
+
+    fn speculative_contract(fixed_width: Option<u64>) -> rwire::ServingContract {
+        rwire::ServingContract {
+            page_tokens: 128,
+            max_sequence_tokens: 32768,
+            max_active: Some(1),
+            prefill_chunk_size: 2048,
+            speculative_widths: vec![1, 2],
+            speculative_token_capacity: 2,
+            speculative_fixed_width: fixed_width,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn preload_selection_expands_omitted_speculative_packed_capacity() {
+        // Cores that omit `packed_token_capacity` on speculative graphs load with the rectangular
+        // `batch * width` capacity, so pre-load selection accepts them as loading does.
+        let serving = vec![
+            gated_graph("decode1", "decode", 1, false),
+            rwire::ExecutionGraph {
+                packed_token_capacity: 0,
+                ..mtp_graph("speculative_w1", 1, 0)
+            },
+            rwire::ExecutionGraph {
+                packed_token_capacity: 0,
+                ..mtp_graph("speculative_w2", 2, 1)
+            },
+            gated_graph("prefill_2048", "prefill", 2048, false),
+            gated_graph("prefill_2048_speculative", "prefill", 2048, true),
+            gated_graph("prefill_4096_speculative", "prefill", 4096, true),
+        ];
+        let options = LoadOptions {
+            max_prefill_chunk: Some(2048),
+            ..Default::default()
+        };
+        let capabilities = preload_capabilities(speculative_contract(None), serving, &options);
+        capabilities.check_requested_capabilities(&options).unwrap();
+        assert_eq!(capabilities.speculation_enabled, Some(true));
+        // The chunk limit drops the 4096-token prefill graph, which enables pruning; what stays is
+        // shared_w, four lifecycle graphs, both verification widths, and the speculative prefill.
+        assert_eq!(capabilities.ranks[0].fixed_device_bytes, 15 * GIB);
+    }
+
+    #[test]
+    fn preload_cache_sizing_follows_the_selected_speculation_policy() {
+        let serving = vec![
+            gated_graph("decode1", "decode", 1, false),
+            mtp_graph("speculative_w1", 1, 0),
+            mtp_graph("speculative_w2", 2, 1),
+            gated_graph("prefill_2048", "prefill", 2048, false),
+            gated_graph("prefill_2048_speculative", "prefill", 2048, true),
+        ];
+        // Speculative graphs reserve three continuation rows per request; ordinary graphs one.
+        let graph_contract = |graph: &rwire::ExecutionGraph| rwire::GraphContract {
+            graph: graph.name.clone(),
+            state_rows_per_request: if graph.speculation_enabled == Some(true) { 3 } else { 1 },
+            ..Default::default()
+        };
+        let contract = |fixed_width: Option<u64>| rwire::ServingContract {
+            model_contract: Some(rwire::ModelContract {
+                graphs: serving.iter().map(graph_contract).collect(),
+                ..Default::default()
+            }),
+            ..speculative_contract(fixed_width)
+        };
+        let options = LoadOptions::default();
+        let execution_rows = |capabilities: &DeploymentCapabilities| {
+            capabilities
+                .min_cache_requirement(&capabilities.ranks[0], false, &options, None)
+                .unwrap()
+                .execution_rows
+        };
+
+        // A captured fixed verification width of 1 disables speculation although the catalog
+        // captures a positive draft depth, so one request needs one row plus the scratch row.
+        let fixed_one = preload_capabilities(contract(Some(1)), serving.clone(), &options);
+        assert_eq!(fixed_one.max_draft_tokens, 1);
+        assert_eq!(fixed_one.speculation_enabled, Some(false));
+        assert_eq!(execution_rows(&fixed_one), 2);
+
+        let adaptive = preload_capabilities(contract(None), serving, &options);
+        assert_eq!(adaptive.speculation_enabled, Some(true));
+        assert_eq!(execution_rows(&adaptive), 4);
+    }
+
+    #[test]
+    fn preload_selection_rejects_a_chunk_below_the_bracketed_image_envelope() {
+        let contract = rwire::ServingContract {
+            page_tokens: 128,
+            max_sequence_tokens: 32768,
+            max_active: Some(1),
+            prefill_chunk_size: 16384,
+            model_contract: Some(rwire::ModelContract {
+                vision: Some(rwire::VisionCapacity {
+                    feature_slots: 1,
+                    features_per_request: 4096,
+                    max_images: 1,
+                    patches_per_feature: 9,
+                    patch_capacities: vec![36864],
+                    patch_features: 768,
+                }),
+                frontend: Some(rwire::FrontendContract {
+                    image_layout: Some(rwire::ImageLayoutKind::BracketedImageLayout as i32),
+                    image_tokens: Some(rwire::ImageTokenLayout {
+                        feature_token: 99,
+                        span: Some(rwire::ImageSpan {
+                            start_token: 100,
+                            end_token: 101,
+                            max_tokens: 4096,
+                            ..Default::default()
+                        }),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (deployment, rank) = selection_fixture(
+            contract,
+            vec![
+                selection_graph("decode1", "decode", 1),
+                selection_graph("prefill_2048", "prefill", 2048),
+                selection_graph("prefill_16384", "prefill", 16384),
+                selection_graph("vision_64", "vision", 64),
+            ],
+        );
+        let frontend = |max_soft_tokens: u32| rwire::FrontendSettings {
+            image: Some(rwire::ImageSettings {
+                profile: Some(rwire::image_settings::Profile::AreaBudget(
+                    rwire::AreaBudgetImageSettings {
+                        patch_size: 16,
+                        pooling_kernel_size: 3,
+                        max_soft_tokens,
+                    },
+                )),
+            }),
+            ..Default::default()
+        };
+        // A 4096-token limit anchors the chunk at 2048, which holds a 2048-token envelope
+        // (2046 image tokens plus start and end) but not a 2049-token one.
+        let options = LoadOptions {
+            max_prefill_chunk: Some(4096),
+            ..Default::default()
+        };
+        let capabilities = |max_soft_tokens| {
+            DeploymentCapabilities::from_bodies_with_options(
+                0,
+                "gb202",
+                &deployment,
+                std::slice::from_ref(&rank),
+                Some(&frontend(max_soft_tokens)),
+                Some(&options),
+            )
+            .unwrap()
+        };
+        let error = capabilities(2047)
+            .check_requested_capabilities(&options)
+            .unwrap_err();
+        assert!(error.contains("image envelope of 2049 tokens"), "{error}");
+        capabilities(2046).check_requested_capabilities(&options).unwrap();
+    }
+
+    #[test]
+    fn preload_selection_checks_the_kv_limit_against_the_selected_chunk() {
+        // `--max-prefill-chunk 4096 --kv-cache-limit 2048` rejects a deployment whose chunk
+        // anchors at 4096 and accepts one that anchors at 2048, as loading does.
+        let contract = rwire::ServingContract {
+            page_tokens: 128,
+            max_sequence_tokens: 32768,
+            max_active: Some(1),
+            prefill_chunk_size: 16384,
+            ..Default::default()
+        };
+        let options = LoadOptions {
+            max_prefill_chunk: Some(4096),
+            kv_cache_limit: super::super::KvCacheLimit::Tokens(NonZeroU64::new(2048).unwrap()),
+            ..Default::default()
+        };
+        let wide = preload_capabilities(
+            contract.clone(),
+            vec![
+                selection_graph("decode1", "decode", 1),
+                selection_graph("prefill_4096", "prefill", 4096),
+                selection_graph("prefill_16384", "prefill", 16384),
+            ],
+            &options,
+        );
+        let error = wide.check_requested_capabilities(&options).unwrap_err();
+        assert!(error.contains("cannot hold one prepared prefill chunk of 4096"), "{error}");
+
+        let narrow = preload_capabilities(
+            contract,
+            vec![
+                selection_graph("decode1", "decode", 1),
+                selection_graph("prefill_2048", "prefill", 2048),
+                selection_graph("prefill_16384", "prefill", 16384),
+            ],
+            &options,
+        );
+        narrow.check_requested_capabilities(&options).unwrap();
+    }
+
+    #[test]
+    fn preload_tma_reserve_counts_only_retained_kernels_and_allocations() {
+        let contract = rwire::ServingContract {
+            page_tokens: 128,
+            max_sequence_tokens: 32768,
+            max_active: Some(1),
+            prefill_chunk_size: 2048,
+            ..Default::default()
+        };
+        let serving = vec![
+            selection_graph("decode1", "decode", 1),
+            selection_graph("prefill_2048", "prefill", 2048),
+            selection_graph("vision_64", "vision", 64),
+        ];
+        let (deployment, base) = selection_fixture(contract, serving);
+        let vision_graph = |rank: &mut pwire::RankBody| -> usize {
+            rank.graphs.iter().position(|graph| graph.name == "vision_64").unwrap()
+        };
+        // Only the vision graph launches a kernel taking a by-value `CUtensorMap` parameter.
+        let mut kernel_rank = base.clone();
+        kernel_rank.functions.push(pwire::Function {
+            module: "vision".into(),
+            symbol: "vision_tma".into(),
+            parameter_sizes: vec![128],
+            ..Default::default()
+        });
+        let index = vision_graph(&mut kernel_rank);
+        kernel_rank.graphs[index].functions = vec![0];
+        // Only the vision graph reaches storage holding an encoded tensor map.
+        let mut storage_rank = base;
+        let scratch = storage_rank
+            .allocations
+            .iter_mut()
+            .find(|alloc| alloc.name == "vision_64_scratch")
+            .unwrap();
+        scratch.relocations.push(rwire::Relocation {
+            offset: 0,
+            target: Some(rwire::Reference {
+                allocation: "shared_w".into(),
+                offset: 0,
+            }),
+            kind: rwire::RelocationKind::TensorMap as i32,
+        });
+
+        let no_vision = LoadOptions {
+            no_vision: true,
+            ..Default::default()
+        };
+        let uses_tma = |rank: &pwire::RankBody, options: &LoadOptions| {
+            DeploymentCapabilities::from_bodies_with_options(
+                0,
+                "gb202",
+                &deployment,
+                std::slice::from_ref(rank),
+                None,
+                Some(options),
+            )
+            .unwrap()
+            .ranks[0]
+                .uses_tma
+        };
+        for rank in [&kernel_rank, &storage_rank] {
+            assert!(uses_tma(rank, &LoadOptions::default()));
+            assert!(!uses_tma(rank, &no_vision));
         }
     }
 }
