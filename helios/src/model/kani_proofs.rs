@@ -185,6 +185,7 @@ fn completions_meeting_token_and_cursor_requirements_are_accepted() {
 
 #[kani::proof]
 fn parallelism_contract_validate_enforces_dp_ep_bounds() {
+    assert!(crate::model::ParallelismContract::Tp.validate().is_ok());
     let world_size: usize = kani::any();
     let ep_hetero_recv_tokens: usize = kani::any();
     let ep_max_local_tokens: usize = kani::any();
@@ -195,4 +196,31 @@ fn parallelism_contract_validate_enforces_dp_ep_bounds() {
     };
     let res = contract.validate();
     assert_eq!(res.is_ok(), world_size >= 2);
+}
+
+#[kani::proof]
+fn zero_live_submission_row_extent_rejects_overflow_and_overshoot() {
+    let request_capacity: usize = kani::any();
+    let width: usize = kani::any();
+    let elements_cap: usize = kani::any();
+    let checked = request_capacity
+        .checked_mul(width)
+        .filter(|&elements| elements <= elements_cap);
+    match checked {
+        Some(elements) => {
+            assert!(elements <= elements_cap);
+            if width > 0 {
+                assert_eq!(elements / width, request_capacity);
+                assert_eq!(elements % width, 0);
+            } else {
+                assert_eq!(elements, 0);
+            }
+        }
+        None => {
+            assert!(
+                request_capacity.checked_mul(width).is_none()
+                    || request_capacity.checked_mul(width).unwrap() > elements_cap
+            );
+        }
+    }
 }

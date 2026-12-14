@@ -1095,10 +1095,19 @@ fn select_best_prefill_proposal(
     summary: crate::scheduler::DpEpReadySummary,
 ) -> Option<(PrefillProposal, ScheduledPlan)> {
     // 1. Prefer multi-lane packed prefill when >= 2 non-scored prefill lanes fit a
-    //    declared packed prefill graph.
+    //    declared packed prefill graph. Mirror single-lane kind preference so pure
+    //    `EncoderOnly` queues try paired `GraphKind::Prefill` first and return in one pass
+    //    rather than letting its `TerminalPrefill` twin tie-win and double-planning.
     if summary.ready_prefill_lanes >= 2 {
+        let pure_encoder_queue =
+            summary.ready_encoder_prefill_lanes > 0 && summary.ready_terminal_prefill_lanes == 0;
+        let packed_kinds: &[GraphKind] = if pure_encoder_queue {
+            &[GraphKind::Prefill, GraphKind::TerminalPrefill]
+        } else {
+            &[GraphKind::TerminalPrefill, GraphKind::Prefill]
+        };
         let mut best_packed: Option<(PrefillProposal, ScheduledPlan)> = None;
-        for kind in [GraphKind::TerminalPrefill, GraphKind::Prefill] {
+        for &kind in packed_kinds {
             let indices = catalog.packed_prefill_indices_for(kind);
             if indices.is_empty() {
                 continue;
@@ -1150,6 +1159,12 @@ fn select_best_prefill_proposal(
                     work_tokens,
                     packed: true,
                 };
+                if pure_encoder_queue
+                    && kind == GraphKind::Prefill
+                    && !catalog.has_standalone_packed_prefill
+                {
+                    return Some((cand, plan));
+                }
                 if best_packed
                     .as_ref()
                     .is_none_or(|(b, _)| (cand.work_tokens, cand.lanes) > (b.work_tokens, b.lanes))
@@ -1163,35 +1178,58 @@ fn select_best_prefill_proposal(
         }
     }
 
-    // 2. Single-lane prefill: check TerminalPrefill and Prefill using pre-sorted
-    //    catalog indices. ScoredPrefill is rejected at DP-EP admission because
+    // 2. Single-lane prefill: check merged `FullMainOnly` buckets (`TerminalPrefill` plus
+    //    smaller standalone `FullMainOnly` `Prefill` buckets sorted by `(token_capacity, index)`)
+    //    and `Prefill` buckets so short prompts on partial-`TerminalPrefill` cores pick the
+    //    tightest standalone `FullMainOnly` bucket instead of launching an oversized
+    //    `TerminalPrefill` bucket. ScoredPrefill is rejected at DP-EP admission because
     //    zero-live idle peers do not stage prompt_target_tokens.
-    let kinds: &[GraphKind] =
-        if summary.ready_terminal_prefill_lanes > 0 && summary.ready_encoder_prefill_lanes == 0 {
-            &[GraphKind::TerminalPrefill, GraphKind::Prefill]
-        } else if summary.ready_encoder_prefill_lanes > 0
-            && summary.ready_terminal_prefill_lanes == 0
-        {
-            &[GraphKind::Prefill, GraphKind::TerminalPrefill]
+    let single_passes: [(&[usize], usize); 2] =
+        if summary.ready_encoder_prefill_lanes > 0 && summary.ready_terminal_prefill_lanes == 0 {
+            [
+                (
+                    catalog.single_prefill_indices_for(GraphKind::Prefill),
+                    if summary.max_encoder_prefill_tokens > 0 {
+                        summary.max_encoder_prefill_tokens
+                    } else {
+                        summary.max_single_prefill_tokens
+                    },
+                ),
+                (
+                    &catalog.single_full_main_prefill_indices,
+                    if summary.max_terminal_prefill_tokens > 0 {
+                        summary.max_terminal_prefill_tokens
+                    } else {
+                        summary.max_single_prefill_tokens
+                    },
+                ),
+            ]
         } else {
-            &[GraphKind::TerminalPrefill, GraphKind::Prefill]
+            [
+                (
+                    &catalog.single_full_main_prefill_indices,
+                    if summary.max_terminal_prefill_tokens > 0 {
+                        summary.max_terminal_prefill_tokens
+                    } else {
+                        summary.max_single_prefill_tokens
+                    },
+                ),
+                (
+                    catalog.single_prefill_indices_for(GraphKind::Prefill),
+                    if summary.max_encoder_prefill_tokens > 0 {
+                        summary.max_encoder_prefill_tokens
+                    } else {
+                        summary.max_single_prefill_tokens
+                    },
+                ),
+            ]
         };
 
-    for &kind in kinds {
-        let indices = catalog.single_prefill_indices_for(kind);
+    for (indices, target_tokens) in single_passes {
         if indices.is_empty() {
             continue;
         }
-        let target_tokens = match kind {
-            GraphKind::TerminalPrefill if summary.max_terminal_prefill_tokens > 0 => {
-                summary.max_terminal_prefill_tokens
-            }
-            GraphKind::Prefill if summary.max_encoder_prefill_tokens > 0 => {
-                summary.max_encoder_prefill_tokens
-            }
-            _ => summary.max_single_prefill_tokens,
-        };
-        // Probe the first sorted bucket covering this kind's `target_tokens` (or the first largest
+        // Probe the first sorted bucket covering this pass's `target_tokens` (or the first largest
         // bucket when `target_tokens` exceeds the catalog max) so mixed EncoderOnly + TerminalPrefill
         // lanes do not fall through every bucket planning and discarding checkpoints on the barrier path.
         let raw_pos = indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < target_tokens);
@@ -1205,7 +1243,7 @@ fn select_best_prefill_proposal(
         let mut best: Option<(usize, usize, usize, ScheduledPlan)> = None;
         if let Some(plan) = worker
             .scheduler
-            .plan_single_prefill(kind, probe_info.token_capacity)
+            .plan_single_prefill(probe_info.kind, probe_info.token_capacity)
         {
             let work = plan.lanes[0].tokens;
             if work >= target_tokens.min(probe_info.token_capacity) {
@@ -1226,7 +1264,10 @@ fn select_best_prefill_proposal(
                 continue;
             }
             let info = &catalog.graphs[idx];
-            if let Some(plan) = worker.scheduler.plan_single_prefill(kind, info.token_capacity) {
+            if let Some(plan) = worker
+                .scheduler
+                .plan_single_prefill(info.kind, info.token_capacity)
+            {
                 let work = plan.lanes[0].tokens;
                 if best.as_ref().is_none_or(|&(best_pos, _, best_work, _)| {
                     work > best_work || (work == best_work && pos < best_pos)
@@ -4244,6 +4285,87 @@ mod tests {
             cached.expect("expected cached prefill plan matching proposal");
         assert_eq!(cached_idx, prefill.graph_index);
         assert_eq!(cached_plan.lanes.len(), prefill.lanes);
+        // 100-token non-deferred prompt on partial-TerminalPrefill manifest must pick standalone
+        // FullMainOnly `prefill128` rather than overshooting to `terminal_prefill256`.
+        let chosen_graph = catalog.graph(prefill.graph_index);
+        assert_eq!(chosen_graph.kind, GraphKind::Prefill);
+        assert_eq!(chosen_graph.token_capacity, 128);
+        assert_eq!(
+            chosen_graph.collective_class,
+            crate::execution::CollectiveClass::FullMainOnly
+        );
+
+        // Paired EncoderOnly packed Prefill (`packed_prefill4x128p256`) must beat its
+        // `TerminalPrefill` twin (`terminal_packed_prefill4x128p256`) on a pure encoder-only queue.
+        let mut enc_manifest = manifest.clone();
+        for g in &mut enc_manifest.graphs {
+            if g.name == "packed_prefill4x256" || g.name == "terminal_packed_prefill4x256" {
+                g.token_capacity = 128;
+                g.packed_token_capacity = 256;
+            }
+        }
+        let enc_catalog = DpEpCatalog::from_manifest(&enc_manifest, config.parallelism).unwrap();
+        let (tx2, rx2) = mpsc::sync_channel(8);
+        let mut worker2 = new_dp_ep_worker(
+            &config,
+            &frontend,
+            &stop,
+            &metrics,
+            configure_scheduler(&config, &enc_manifest, PolicyConfig::default()).unwrap(),
+            rx2,
+            8,
+        );
+        worker2.inputs = Some(crate::model::Inputs::new(&config, &enc_manifest).unwrap());
+        let mut backend2 = MockRankBackend::new(
+            0,
+            enc_manifest.clone(),
+            &config,
+            Arc::new(MockEpFabric::new(4, 8192)),
+            vec![],
+        );
+        let enc_coordinator = DpEpCoordinator::new(enc_catalog.clone());
+        let mut gens2 = Vec::new();
+        for seed in 0..2u32 {
+            // > prefill_chunk_size (256) + terminal_prefill_window (128) so chunk 1 stays EncoderOnly.
+            let prompt: Vec<u32> = (0..450u32).map(|k| 10 + ((seed * 31 + k) % 200)).collect();
+            let p2 = plain_prompt(prompt, 8, None);
+            let (_, g2) = router.route(&p2.tokens);
+            let (inc2, gen2) = make_incoming(p2, metrics.clone(), g2);
+            gens2.push(gen2);
+            tx2.send(vec![inc2]).unwrap();
+        }
+        assert!(matches!(
+            worker2.admit().unwrap(),
+            std::ops::ControlFlow::Continue(true)
+        ));
+        while let Some(ip) = worker2.scheduler.plan_rank_local() {
+            let idx = crate::model::catalog::select_shape_with_drafts(
+                worker2.config,
+                &enc_manifest,
+                ip.kind,
+                ip.batch_capacity,
+                ip.token_capacity,
+                ip.prefill_capacity(),
+                ip.packed_token_capacity,
+                ip.draft_tokens,
+                crate::execution::SamplingMode::General,
+            )
+            .unwrap();
+            execute_active_single_phase(&mut worker2, &mut backend2, &enc_coordinator, idx, &ip)
+                .unwrap();
+        }
+        let enc_summary = worker2.scheduler.dp_ep_ready_summary();
+        assert_eq!(enc_summary.ready_encoder_prefill_lanes, 2);
+        assert_eq!(enc_summary.ready_terminal_prefill_lanes, 0);
+        let (enc_prop, _) = build_rank_proposal(&worker2, &enc_catalog, enc_summary, 0, 0);
+        let enc_pf = enc_prop.prefill.expect("expected packed EncoderOnly prefill proposal");
+        assert!(enc_pf.packed);
+        assert_eq!(enc_catalog.graph(enc_pf.graph_index).kind, GraphKind::Prefill);
+        assert_eq!(
+            enc_catalog.graph(enc_pf.graph_index).collective_class,
+            crate::execution::CollectiveClass::EncoderOnly
+        );
+        drop(gens2);
 
         // Concurrent fleet_metrics updates publish final consistent totals without losing updates.
         let mut s_active = SchedulerStats::default();
@@ -4726,6 +4848,7 @@ mod tests {
             zero_live_encoder: None,
             has_standalone_packed_prefill: false,
             single_prefill_indices: vec![],
+            single_full_main_prefill_indices: vec![],
             single_terminal_prefill_indices: vec![],
             packed_prefill_indices: vec![],
             packed_terminal_prefill_indices: vec![],
