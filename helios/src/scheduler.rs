@@ -16,6 +16,11 @@ mod service;
 mod sharing;
 mod utility;
 #[cfg(feature = "server")]
+pub(crate) use cost::cache::{
+    CostCurveCachePolicy, CostCurveFingerprint, CostCurveLoadOutcome, CostCurveSkipReason,
+    CostCurveSnapshot,
+};
+#[cfg(feature = "server")]
 pub(crate) use cost::observed_duration_ns;
 pub use policy::{PolicyConfig, RequestAccounting};
 use refresh::PlanOrigin;

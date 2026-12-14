@@ -6,6 +6,8 @@
 
 //! Retained duration estimates; zero denotes an unmeasured graph cost.
 
+pub(crate) mod cache;
+
 use super::ScheduledStep;
 use crate::{
     Result,
@@ -39,7 +41,7 @@ pub(super) fn min_measured_duration(current: Option<u64>, nanos: u64) -> Option<
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Key {
+pub(crate) struct Key {
     pub drafts: usize,
     pub kind: GraphKind,
     pub batch: usize,
@@ -100,6 +102,21 @@ pub(super) struct PrefillPredictor {
 }
 
 impl PrefillPredictor {
+    #[cfg(test)]
+    pub(super) fn bit_eq(self, other: Self) -> bool {
+        self.capacity == other.capacity
+            && self.constant_nanos == other.constant_nanos
+            && self.theta[0].to_bits() == other.theta[0].to_bits()
+            && self.theta[1].to_bits() == other.theta[1].to_bits()
+            && self.theta[2].to_bits() == other.theta[2].to_bits()
+            && self.pos_u_min.to_bits() == other.pos_u_min.to_bits()
+            && self.pos_u_max.to_bits() == other.pos_u_max.to_bits()
+            && self.t_at_umin.to_bits() == other.t_at_umin.to_bits()
+            && self.pos_t_at_umax.to_bits() == other.pos_t_at_umax.to_bits()
+            && self.has_zero_fill == other.has_zero_fill
+            && self.has_deep_context == other.has_deep_context
+    }
+
     pub fn constant(capacity: usize, nanos: u64) -> Self {
         let nanos_f = nanos as f64;
         Self {
@@ -225,8 +242,8 @@ impl PrefillPredictor {
 #[derive(Clone, Copy)]
 struct Ring9<T> {
     samples: [T; 9],
-    len: usize,
-    next: usize,
+    len: u8,
+    next: u8,
 }
 
 impl<T: Copy + Default> Default for Ring9<T> {
@@ -240,20 +257,49 @@ impl<T: Copy + Default> Default for Ring9<T> {
 }
 
 impl<T: Copy + Default> Ring9<T> {
+    #[inline]
     fn push(&mut self, value: T) {
-        self.samples[self.next] = value;
-        self.next = (self.next + 1) % self.samples.len();
-        self.len = (self.len + 1).min(self.samples.len());
+        self.samples[self.next as usize] = value;
+        self.next = (self.next + 1) % (self.samples.len() as u8);
+        self.len = (self.len + 1).min(self.samples.len() as u8);
     }
 
+    #[inline]
     fn reset(&mut self) {
         *self = Self::default();
     }
 
+    fn chronological(&self) -> ([T; 9], usize) {
+        let mut out = [T::default(); 9];
+        let len = self.len as usize;
+        if len == 0 {
+            return (out, 0);
+        }
+        let start = if len == self.samples.len() {
+            self.next as usize
+        } else {
+            0
+        };
+        for i in 0..len {
+            out[i] = self.samples[(start + i) % self.samples.len()];
+        }
+        (out, len)
+    }
+
+    #[inline]
     fn sorted_by(&self, mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) -> ([T; 9], usize) {
+        let len = self.len as usize;
         let mut ordered = self.samples;
-        ordered[..self.len].sort_unstable_by(&mut cmp);
-        (ordered, self.len)
+        for i in 1..len {
+            let key = ordered[i];
+            let mut j = i;
+            while j > 0 && cmp(&key, &ordered[j - 1]) == std::cmp::Ordering::Less {
+                ordered[j] = ordered[j - 1];
+                j -= 1;
+            }
+            ordered[j] = key;
+        }
+        (ordered, len)
     }
 }
 
@@ -297,11 +343,18 @@ impl PrefillBucket {
     }
 }
 
+const ZERO_FILL_BUCKET_BIT: u8 = 1 << PREFILL_STRATA;
+
 #[derive(Clone)]
 struct PrefillCostModel {
     capacity: usize,
     zero_fill: PrefillBucket,
     strata: [PrefillBucket; PREFILL_STRATA],
+    /// Bitmask of buckets still holding restored `StaleRefresh` seed samples
+    /// (bits `0..PREFILL_STRATA` for `strata`, bit `PREFILL_STRATA` for `zero_fill`).
+    /// The first live observation in a bucket replaces that bucket's seeded ring
+    /// without wiping untouched strata unless live timing drifts beyond 2x.
+    restored_buckets_mask: u8,
     predictor: Option<PrefillPredictor>,
 }
 
@@ -311,6 +364,7 @@ impl PrefillCostModel {
             capacity: capacity.max(1),
             zero_fill: PrefillBucket::default(),
             strata: [PrefillBucket::default(); PREFILL_STRATA],
+            restored_buckets_mask: 0,
             predictor: None,
         }
     }
@@ -319,6 +373,7 @@ impl PrefillCostModel {
     fn reset_with_full(&mut self, nanos: u64) {
         self.zero_fill = PrefillBucket::default();
         self.strata = [PrefillBucket::default(); PREFILL_STRATA];
+        self.restored_buckets_mask = 0;
         if nanos == 0 {
             self.predictor = None;
             return;
@@ -327,15 +382,54 @@ impl PrefillCostModel {
         self.predictor = Some(PrefillPredictor::constant(self.capacity, nanos));
     }
 
+    fn clear_restored_buckets(&mut self) {
+        let mask = self.restored_buckets_mask;
+        if mask == 0 {
+            return;
+        }
+        if (mask & ZERO_FILL_BUCKET_BIT) != 0 {
+            self.zero_fill = PrefillBucket::default();
+        }
+        for (i, bucket) in self.strata.iter_mut().enumerate() {
+            if (mask & (1u8 << i)) != 0 {
+                *bucket = PrefillBucket::default();
+            }
+        }
+        self.restored_buckets_mask = 0;
+    }
+
     /// Records a prefill or mixed-graph replay sample and returns the fitted full-fill,
     /// zero-context prediction (`predict(capacity, 0)`), which `Estimate::nanos` and
     /// telemetry (`SubmittedTiming.retained_ns`) retain as the graph's baseline duration.
-    fn observe(&mut self, nanos: u64, work: usize, start_position: u64, fresh: bool) -> u64 {
-        if !fresh {
+    fn observe(
+        &mut self,
+        nanos: u64,
+        work: usize,
+        start_position: u64,
+        fresh: bool,
+        from_stale_refresh: bool,
+    ) -> u64 {
+        if !fresh && !from_stale_refresh {
             self.zero_fill = PrefillBucket::default();
             self.strata = [PrefillBucket::default(); PREFILL_STRATA];
+            self.restored_buckets_mask = 0;
+        } else if self.restored_buckets_mask != 0
+            && let Some(pred) = self.predictor
+        {
+            let pred_ns = pred.predict(work, start_position);
+            if pred_ns > 0
+                && (nanos > pred_ns.saturating_mul(2) || nanos.saturating_mul(2) < pred_ns)
+            {
+                // Live timing drifted by more than 2x from the restored curve despite a
+                // matching fingerprint; drop every remaining seeded bucket immediately.
+                self.clear_restored_buckets();
+            }
         }
         if work == 0 {
+            if (self.restored_buckets_mask & ZERO_FILL_BUCKET_BIT) != 0 {
+                self.zero_fill = PrefillBucket::default();
+                self.restored_buckets_mask &= !ZERO_FILL_BUCKET_BIT;
+            }
             self.zero_fill
                 .observe(PrefillSample { nanos, u: 0.0, h: 0.0 });
         } else {
@@ -350,8 +444,13 @@ impl PrefillCostModel {
             } else {
                 2
             };
-            self.strata[fill_bin * PREFILL_CTX_STRATA + ctx_bin]
-                .observe(PrefillSample { nanos, u, h });
+            let stratum_idx = fill_bin * PREFILL_CTX_STRATA + ctx_bin;
+            let bit = 1u8 << stratum_idx;
+            if (self.restored_buckets_mask & bit) != 0 {
+                self.strata[stratum_idx] = PrefillBucket::default();
+                self.restored_buckets_mask &= !bit;
+            }
+            self.strata[stratum_idx].observe(PrefillSample { nanos, u, h });
         }
         let predictor = self.fit();
         self.predictor = Some(predictor);
@@ -558,22 +657,38 @@ fn solve_small_spd(a: &[[f64; 3]; 3], b: &[f64; 3], idx: &[usize]) -> Option<[f6
     }
 }
 
+const NO_PREFILL_MODEL: u32 = u32::MAX;
+
+/// Hot per-graph metadata kept compact (32 bytes) inside `ActionCosts::entries`
+/// so steady-state lookups stay L1-resident. Cold 9-sample replay windows and
+/// `PrefillCostModel` strata live in parallel side arrays.
+#[derive(Clone, Copy)]
 struct Estimate {
     nanos: u64,
-    replays: ReplayTimes,
-    prefill: Option<PrefillCostModel>,
     observed_at_ns: u64,
     last_attempt_ns: u64,
+    /// Index into `ActionCosts::prefill_models`, or `NO_PREFILL_MODEL` when absent.
+    prefill_slot: u32,
+    needs_refresh: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct ReplayTimes {
     ring: Ring9<u64>,
 }
 
 impl ReplayTimes {
     fn observe(&mut self, sample: u64, fresh: bool) -> u64 {
-        if !fresh {
+        self.observe_with_stale_refresh(sample, fresh, false)
+    }
+
+    fn observe_with_stale_refresh(
+        &mut self,
+        sample: u64,
+        fresh: bool,
+        from_stale_refresh: bool,
+    ) -> u64 {
+        if !fresh && !from_stale_refresh {
             self.ring.reset();
         }
         self.ring.push(sample);
@@ -588,9 +703,120 @@ impl ReplayTimes {
 }
 
 impl Estimate {
+    #[inline]
     fn fresh(&self, now_ns: u64, ttl_ns: u64) -> bool {
-        self.nanos != 0 && now_ns.saturating_sub(self.observed_at_ns) < ttl_ns
+        self.nanos != 0 && !self.needs_refresh && now_ns.saturating_sub(self.observed_at_ns) < ttl_ns
     }
+}
+
+#[inline]
+fn hash_key(key: &Key) -> u64 {
+    let a = (key.batch as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (key.tokens as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let b = (key.prefill as u64)
+        .wrapping_mul(0x94d0_49bb_1331_11eb)
+        ^ (key.packed as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let c = (((key.drafts as u64) << 8) | kind_index(key.kind) as u64)
+        .wrapping_mul(0x2545_f491_4f6c_dd1d);
+    let mut h = a ^ b.rotate_left(21) ^ c.rotate_left(43);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ (h >> 33)
+}
+
+/// Outcome of inserting a unique key into [`KeyIndex`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyInsert {
+    Inserted,
+    Duplicate,
+    Full,
+}
+
+/// Immutable tagged open-addressed power-of-two table mapping `Key -> entry index`.
+/// Each non-zero bucket packs `(hash_tag_u32 << 32) | (entry_idx + 1)` with load <= 50%
+/// so negative probes terminate in L1 without touching `entries`.
+#[derive(Default)]
+struct KeyIndex {
+    buckets: Vec<u64>,
+    mask: usize,
+}
+
+impl KeyIndex {
+    fn with_expected_len(expected_len: usize) -> Self {
+        if expected_len == 0 {
+            return Self::default();
+        }
+        let cap = expected_len.saturating_mul(2).next_power_of_two().max(8);
+        Self {
+            buckets: vec![0u64; cap],
+            mask: cap - 1,
+        }
+    }
+
+    fn insert_unique(
+        &mut self,
+        key: Key,
+        entry_idx: usize,
+        entries: &[(Key, Estimate)],
+    ) -> KeyInsert {
+        let len = self.buckets.len();
+        if len == 0 {
+            return KeyInsert::Full;
+        }
+        debug_assert!(entry_idx < u32::MAX as usize);
+        let h = hash_key(&key);
+        let tag = h & 0xffff_ffff_0000_0000;
+        let mut slot = (h as usize) & self.mask;
+        for _ in 0..len {
+            let word = self.buckets[slot];
+            if word == 0 {
+                self.buckets[slot] = tag | ((entry_idx as u64) + 1);
+                return KeyInsert::Inserted;
+            }
+            if (word & 0xffff_ffff_0000_0000) == tag {
+                let existing = (word as u32 - 1) as usize;
+                if entries[existing].0 == key {
+                    return KeyInsert::Duplicate;
+                }
+            }
+            slot = (slot + 1) & self.mask;
+        }
+        KeyInsert::Full
+    }
+
+    #[inline]
+    fn get(&self, key: &Key, entries: &[(Key, Estimate)]) -> Option<usize> {
+        let len = self.buckets.len();
+        if len == 0 {
+            return None;
+        }
+        let h = hash_key(key);
+        let tag = h & 0xffff_ffff_0000_0000;
+        let mut slot = (h as usize) & self.mask;
+        for _ in 0..len {
+            let word = self.buckets[slot];
+            if word == 0 {
+                return None;
+            }
+            if (word & 0xffff_ffff_0000_0000) == tag {
+                let idx = (word as u32 - 1) as usize;
+                if entries[idx].0 == *key {
+                    return Some(idx);
+                }
+            }
+            slot = (slot + 1) & self.mask;
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrefillPeerRef {
+    peer_cap: usize,
+    entry_idx: u32,
+    kind: GraphKind,
+    packed: bool,
 }
 
 fn kind_index(kind: GraphKind) -> usize {
@@ -625,6 +851,7 @@ struct MixedContextSlope {
     prefill: usize,
     slope: f64,
     observed_at_ns: u64,
+    restored: bool,
 }
 
 /// Maximum consecutive active-age cold-seed completions without a usable GPU
@@ -694,28 +921,82 @@ impl PrefillDiscoveryAvailability {
 
 #[derive(Default)]
 pub(super) struct ActionCosts {
+    /// Hot `(Key, Estimate)` table (80 bytes/entry) kept L1-resident for queries.
     entries: Vec<(Key, Estimate)>,
-    index: std::collections::HashMap<Key, usize>,
+    /// Cold 9-sample replay windows parallel to `entries`, touched only on writes/export/import.
+    replays: Vec<ReplayTimes>,
+    /// Compact side store for solo-prefill and mixed `PrefillCostModel` instances.
+    prefill_models: Vec<PrefillCostModel>,
+    index: KeyIndex,
     batches: [Vec<usize>; 11],
-    packed_round_durations: Vec<Vec<Option<u64>>>,
-    /// Per prefill kind, measured `(capacity, theta_2 / capacity, observed_at_ns)` peers
+    /// Flattened `(max_batch + 1) * packed_round_stride` lookup table for packed speculative rounds.
+    packed_round_durations: Vec<Option<u64>>,
+    packed_round_stride: usize,
+    /// Pre-sorted static peer slices built once in `prepared()` so interpolation and packed
+    /// fallback binary-search + scan only matching peers instead of scanning all `entries`.
+    ordinary_prefill_peers: Vec<PrefillPeerRef>,
+    scored_prefill_peers: Vec<PrefillPeerRef>,
+    packed_prefill_peers: Vec<PrefillPeerRef>,
+    /// Entry indices for `Speculative` graphs with `packed != 0` in registration order.
+    packed_spec_indices: Vec<u32>,
+    /// Per-prefill-kind entry indices for solo prefill context-slope refreshes.
+    prefill_slope_indices: [Vec<u32>; 3],
+    /// Entry indices for `Mixed` (`prefill > 0`) context-slope refreshes.
+    mixed_slope_indices: Vec<u32>,
+    /// Entry indices for `Decode | Speculative` graphs used to recompute `min_decode_floor_ns`.
+    decode_floor_indices: Vec<u32>,
+    /// Per prefill kind, measured `(capacity, theta_2 / capacity, observed_at_ns, restored)` peers
     /// sorted descending by `capacity` so unmeasured-at-deep-context smaller capacities can
-    /// borrow KV-attention scaling from strictly larger fresh peers without extra lookups.
-    prefill_context_slopes: [Vec<(usize, f64, u64)>; 3],
+    /// borrow KV-attention scaling from strictly larger fresh or restored peers without extra lookups.
+    prefill_context_slopes: [Vec<(usize, f64, u64, bool)>; 3],
     /// Measured peers for `GraphKind::Mixed`, sorted descending by `prefill`.
     mixed_context_slopes: Vec<MixedContextSlope>,
     measured_decode_count: usize,
     measured_ordinary_prefill_count: usize,
+    measured_packed_prefill_count: usize,
     measured_scored_prefill_count: usize,
     ordinary_cold_seed: ColdSeedState,
     scored_cold_seed: ColdSeedState,
     now_ns: u64,
     ttl_ns: u64,
+    min_decode_floor_ns: Option<u64>,
 }
 
 impl ActionCosts {
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[inline]
+    fn prefill_model(&self, estimate: &Estimate) -> Option<&PrefillCostModel> {
+        (estimate.prefill_slot != NO_PREFILL_MODEL)
+            .then(|| &self.prefill_models[estimate.prefill_slot as usize])
+    }
+
+    fn recompute_min_decode_floor(&self) -> Option<u64> {
+        self.decode_floor_indices
+            .iter()
+            .filter_map(|&idx| {
+                let ns = self.entries[idx as usize].1.nanos;
+                (ns > 0).then_some(ns)
+            })
+            .min()
+    }
+
+    fn update_min_decode_floor(&mut self, key: Key, old_nanos: u64, new_nanos: u64) {
+        if !matches!(key.kind, GraphKind::Decode | GraphKind::Speculative)
+            || old_nanos == new_nanos
+        {
+            return;
+        }
+        let prev_min = self.min_decode_floor_ns;
+        self.min_decode_floor_ns = if new_nanos > 0 && prev_min.is_none_or(|m| new_nanos < m) {
+            Some(new_nanos)
+        } else if old_nanos > 0 && prev_min == Some(old_nanos) {
+            self.recompute_min_decode_floor()
+        } else {
+            prev_min
+        };
     }
 
     #[cfg(test)]
@@ -728,31 +1009,59 @@ impl ActionCosts {
             prefill: step.prefill_capacity(),
             packed: step.packed_token_capacity,
         };
-        let was_measured = {
-            let estimate = &mut self.entries[self.index[&key]].1;
-            let was = estimate.nanos > 0;
+        let idx = self
+            .index
+            .get(&key, &self.entries)
+            .expect("measured key must exist in ActionCosts");
+        let old_nanos = {
+            let estimate = &mut self.entries[idx].1;
+            let prefill_slot = estimate.prefill_slot;
+            let old = estimate.nanos;
             estimate.nanos = nanos;
-            estimate.replays.observe(nanos, false);
-            if let Some(model) = estimate.prefill.as_mut() {
-                model.reset_with_full(nanos);
+            self.replays[idx].observe(nanos, false);
+            if prefill_slot != NO_PREFILL_MODEL {
+                self.prefill_models[prefill_slot as usize].reset_with_full(nanos);
             }
             estimate.observed_at_ns = self.now_ns;
-            was
+            estimate.needs_refresh = false;
+            old
         };
+        let was_measured = old_nanos > 0;
         let is_measured = nanos > 0;
         self.update_measured_counts(key, was_measured, is_measured);
         if is_measured {
             self.reset_cold_seed_for(key);
         }
-        self.refresh_packed_durations();
-        if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
-            self.refresh_prefill_context_slopes();
+        if key.kind == GraphKind::Speculative && key.packed != 0 && old_nanos != nanos {
+            self.refresh_packed_durations_for_batch(key.batch);
         }
+        if key.kind.is_prefill() && key.batch == 1 {
+            if let Some(slot) = prefill_kind_slot(key.kind) {
+                self.refresh_prefill_context_slopes_for_slot(slot);
+            }
+        } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
+            self.refresh_mixed_context_slopes();
+        }
+        self.update_min_decode_floor(key, old_nanos, nanos);
     }
 
     pub fn prepared(graphs: &[GraphDescriptor], token_capacity: usize) -> Result<Self> {
+        if graphs.len() >= (1usize << 28) {
+            return Err("prepared graph catalog exceeds indexable capacity".into());
+        }
         let mut entries = Vec::with_capacity(graphs.len());
-        let mut index = std::collections::HashMap::with_capacity(graphs.len());
+        let mut prefill_models = Vec::new();
+        let mut index = KeyIndex::with_expected_len(graphs.len());
+        let mut batches: [Vec<usize>; 11] = Default::default();
+        let mut ordinary_prefill_peers = Vec::new();
+        let mut scored_prefill_peers = Vec::new();
+        let mut packed_prefill_peers = Vec::new();
+        let mut packed_spec_indices = Vec::new();
+        let mut prefill_slope_indices: [Vec<u32>; 3] = Default::default();
+        let mut mixed_slope_indices = Vec::new();
+        let mut decode_floor_indices = Vec::new();
+        let mut max_batch = 0usize;
+
         for graph in graphs {
             let key = Key {
                 drafts: graph.draft_tokens,
@@ -762,40 +1071,113 @@ impl ActionCosts {
                 prefill: graph.prefill_capacity,
                 packed: graph.packed_token_capacity,
             };
-            if index.insert(key, entries.len()).is_some() {
-                return Err("prepared graphs require unique shapes".into());
+            let entry_idx = entries.len();
+            match index.insert_unique(key, entry_idx, &entries) {
+                KeyInsert::Inserted => {}
+                KeyInsert::Duplicate => return Err("prepared graphs require unique shapes".into()),
+                KeyInsert::Full => return Err("cost model key index capacity exhausted".into()),
             }
+            let entry_u32 = entry_idx as u32;
+            let prefill_slot = if key.kind.is_prefill() && key.batch == 1 {
+                let slot = prefill_models.len() as u32;
+                prefill_models.push(PrefillCostModel::new(key.tokens));
+                if let Some(kind_slot) = prefill_kind_slot(key.kind) {
+                    prefill_slope_indices[kind_slot].push(entry_u32);
+                }
+                slot
+            } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
+                let slot = prefill_models.len() as u32;
+                prefill_models.push(PrefillCostModel::new(key.prefill));
+                mixed_slope_indices.push(entry_u32);
+                slot
+            } else {
+                NO_PREFILL_MODEL
+            };
             entries.push((
                 key,
                 Estimate {
                     nanos: 0,
-                    replays: ReplayTimes::default(),
-                    prefill: if key.kind.is_prefill() && key.batch == 1 {
-                        Some(PrefillCostModel::new(key.tokens))
-                    } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
-                        Some(PrefillCostModel::new(key.prefill))
-                    } else {
-                        None
-                    },
                     observed_at_ns: 0,
                     last_attempt_ns: 0,
+                    prefill_slot,
+                    needs_refresh: false,
                 },
             ));
-        }
-        let index = entries.iter().enumerate().map(|(index, (key, _))| (*key, index)).collect();
-        let mut batches: [Vec<usize>; 11] = Default::default();
-        for (key, _) in &entries {
             batches[kind_index(key.kind)].push(key.batch);
+            max_batch = max_batch.max(key.batch);
+
+            match key.kind {
+                GraphKind::Decode | GraphKind::Speculative => {
+                    decode_floor_indices.push(entry_u32);
+                    if key.kind == GraphKind::Speculative && key.packed != 0 {
+                        packed_spec_indices.push(entry_u32);
+                    }
+                }
+                GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                    if key.batch == 1 {
+                        ordinary_prefill_peers.push(PrefillPeerRef {
+                            peer_cap: key.tokens,
+                            entry_idx: entry_u32,
+                            kind: key.kind,
+                            packed: false,
+                        });
+                    } else if key.batch >= 2 && key.packed > 0 {
+                        let peer = PrefillPeerRef {
+                            peer_cap: key.packed,
+                            entry_idx: entry_u32,
+                            kind: key.kind,
+                            packed: true,
+                        };
+                        ordinary_prefill_peers.push(peer);
+                        packed_prefill_peers.push(peer);
+                    }
+                }
+                GraphKind::ScoredPrefill if key.batch == 1 => {
+                    scored_prefill_peers.push(PrefillPeerRef {
+                        peer_cap: key.tokens,
+                        entry_idx: entry_u32,
+                        kind: key.kind,
+                        packed: false,
+                    });
+                }
+                _ => {}
+            }
         }
         for list in &mut batches {
             list.sort_unstable();
             list.dedup();
         }
-        let mut costs = Self { entries, index, batches,
-            packed_round_durations: (0..=super::REQUEST_LANES)
-                .map(|_| vec![None; token_capacity + 1])
-                .collect(),
-            ttl_ns: super::PolicyConfig::default().estimate_ttl_ns, ..Default::default() };
+        ordinary_prefill_peers.sort_unstable_by_key(|p| (p.peer_cap, p.entry_idx));
+        scored_prefill_peers.sort_unstable_by_key(|p| (p.peer_cap, p.entry_idx));
+        packed_prefill_peers.sort_unstable_by_key(|p| (p.peer_cap, p.entry_idx));
+
+        let replays = vec![ReplayTimes::default(); entries.len()];
+        let packed_round_stride = token_capacity
+            .checked_add(1)
+            .ok_or("cost model token capacity overflow")?;
+        let packed_round_cells = max_batch
+            .checked_add(1)
+            .and_then(|rows| rows.checked_mul(packed_round_stride))
+            .ok_or("cost model packed round table dimensions overflow")?;
+        let packed_round_durations = vec![None; packed_round_cells];
+        let mut costs = Self {
+            entries,
+            replays,
+            prefill_models,
+            index,
+            batches,
+            packed_round_durations,
+            packed_round_stride,
+            ordinary_prefill_peers,
+            scored_prefill_peers,
+            packed_prefill_peers,
+            packed_spec_indices,
+            prefill_slope_indices,
+            mixed_slope_indices,
+            decode_floor_indices,
+            ttl_ns: super::PolicyConfig::default().estimate_ttl_ns,
+            ..Default::default()
+        };
         costs.refresh_packed_durations();
         Ok(costs)
     }
@@ -858,9 +1240,8 @@ impl ActionCosts {
         if estimate.nanos == 0 {
             return Some(None);
         }
-        let mut predictor = estimate
-            .prefill
-            .as_ref()
+        let mut predictor = self
+            .prefill_model(estimate)
             .and_then(|model| model.predictor)
             .unwrap_or_else(|| PrefillPredictor::constant(capacity, estimate.nanos));
         if !predictor.has_deep_context()
@@ -873,6 +1254,80 @@ impl ActionCosts {
 
     pub fn prefill_predictor(&self, kind: GraphKind, capacity: usize) -> Option<PrefillPredictor> {
         self.prefill_entry(kind, capacity).flatten()
+    }
+
+    /// Returns sorted `(packed_capacity, nanos)` anchors derived strictly from
+    /// already-measured packed prefill peers (`batch >= 2, packed > 0`), without
+    /// any upward or downward extrapolation.
+    ///
+    /// At equal `packed_capacity`, prefers matching `kind` over its ordinary sibling
+    /// (`Prefill` <-> `TerminalPrefill`) and then smaller duration. Returns an empty
+    /// vector in O(1) when no packed prefill peer is measured or for `ScoredPrefill`.
+    pub fn measured_packed_prefill_anchors(&self, kind: GraphKind) -> Vec<(usize, u64)> {
+        if self.measured_packed_prefill_count == 0
+            || !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+        {
+            return Vec::new();
+        }
+        let better = |same_kind: bool, ns: u64, cur_same: bool, cur_ns: u64| {
+            same_kind > cur_same || (same_kind == cur_same && ns < cur_ns)
+        };
+        let mut anchors: Vec<(usize, u64)> = Vec::new();
+        let peers = &self.packed_prefill_peers;
+        let mut i = 0;
+        while i < peers.len() {
+            let cap = peers[i].peer_cap;
+            let mut best: Option<(bool, u64)> = None;
+            while i < peers.len() && peers[i].peer_cap == cap {
+                let p = peers[i];
+                i += 1;
+                let ns = self.entries[p.entry_idx as usize].1.nanos;
+                if ns == 0 {
+                    continue;
+                }
+                let same_kind = p.kind == kind;
+                if best.is_none_or(|(cur_same, cur_ns)| better(same_kind, ns, cur_same, cur_ns)) {
+                    best = Some((same_kind, ns));
+                }
+            }
+            if let Some((_, ns)) = best {
+                anchors.push((cap, ns.max(1)));
+            }
+        }
+        anchors
+    }
+
+    /// Minimum positive measured `Decode` / `Speculative` duration across the active catalog,
+    /// maintained incrementally in O(1) for lower-bound interpolation of unmeasured prefill shapes.
+    #[inline]
+    pub fn min_decode_floor_ns(&self) -> Option<u64> {
+        self.min_decode_floor_ns
+    }
+
+    /// Copies positive measured rank-local maintenance durations (`Snapshot`, `Restore`, `Init`)
+    /// from `source` into entries of `self` that are still unmeasured (`0`).
+    #[cfg(test)]
+    pub(crate) fn copy_missing_maintenance_from(&mut self, source: &Self) {
+        for (src_idx, &(key, ref src)) in source.entries.iter().enumerate() {
+            if src.nanos == 0
+                || !matches!(
+                    key.kind,
+                    GraphKind::Snapshot | GraphKind::Restore | GraphKind::Init
+                )
+            {
+                continue;
+            }
+            if let Some(dst_idx) = self.index.get(&key, &self.entries) {
+                let dst = &mut self.entries[dst_idx].1;
+                if dst.nanos == 0 {
+                    dst.nanos = src.nanos;
+                    self.replays[dst_idx] = source.replays[src_idx];
+                    dst.observed_at_ns = src.observed_at_ns;
+                    dst.last_attempt_ns = src.last_attempt_ns;
+                    dst.needs_refresh = src.needs_refresh;
+                }
+            }
+        }
     }
 
     pub fn mixed_entry(
@@ -893,9 +1348,8 @@ impl ActionCosts {
         if estimate.nanos == 0 {
             return Some(None);
         }
-        let mut predictor = estimate
-            .prefill
-            .as_ref()
+        let mut predictor = self
+            .prefill_model(estimate)
             .and_then(|model| model.predictor)
             .unwrap_or_else(|| PrefillPredictor::constant(prefill.max(1), estimate.nanos));
         if !predictor.has_deep_context()
@@ -922,6 +1376,11 @@ impl ActionCosts {
         if was_measured == is_measured {
             return;
         }
+        let is_packed_ordinary_prefill = matches!(
+            key.kind,
+            GraphKind::Prefill | GraphKind::TerminalPrefill
+        ) && key.batch >= 2
+            && key.packed > 0;
         let counter = match key.kind {
             GraphKind::Decode | GraphKind::Speculative => &mut self.measured_decode_count,
             GraphKind::Prefill | GraphKind::TerminalPrefill => {
@@ -932,8 +1391,15 @@ impl ActionCosts {
         };
         if is_measured {
             *counter += 1;
+            if is_packed_ordinary_prefill {
+                self.measured_packed_prefill_count += 1;
+            }
         } else {
             *counter = counter.saturating_sub(1);
+            if is_packed_ordinary_prefill {
+                self.measured_packed_prefill_count =
+                    self.measured_packed_prefill_count.saturating_sub(1);
+            }
         }
     }
 
@@ -1029,7 +1495,7 @@ impl ActionCosts {
         {
             return Some(pred.predict(work, start_position).max(1));
         }
-        self.interpolated_prefill_duration_impl(kind, sibling, capacity, start_position, false)
+        self.interpolated_prefill_duration_impl(kind, capacity, start_position, false)
     }
 
     /// Positive duration estimate for an unmeasured packed multi-request
@@ -1042,22 +1508,34 @@ impl ActionCosts {
         packed: usize,
         start_position: u64,
     ) -> Option<u64> {
-        let sibling = match kind {
-            GraphKind::Prefill => Some(GraphKind::TerminalPrefill),
-            GraphKind::TerminalPrefill => Some(GraphKind::Prefill),
-            _ => return None,
-        };
-        self.interpolated_prefill_duration_impl(kind, sibling, packed, start_position, true)
+        if !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill) {
+            return None;
+        }
+        self.interpolated_prefill_duration_impl(kind, packed, start_position, true)
     }
 
     fn interpolated_prefill_duration_impl(
         &self,
         kind: GraphKind,
-        sibling: Option<GraphKind>,
         capacity: usize,
         start_position: u64,
         target_packed: bool,
     ) -> Option<u64> {
+        let peers = match kind {
+            GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                if self.measured_ordinary_prefill_count == 0 {
+                    return None;
+                }
+                &self.ordinary_prefill_peers
+            }
+            GraphKind::ScoredPrefill => {
+                if self.measured_scored_prefill_count == 0 {
+                    return None;
+                }
+                &self.scored_prefill_peers
+            }
+            _ => return None,
+        };
         // Tie-break at equal token capacity prefers matching batch class (solo vs packed),
         // then matching GraphKind, then smaller full-capacity duration so results stay
         // independent of graph registration order.
@@ -1065,108 +1543,119 @@ impl ActionCosts {
         let better_rank = |rank: (bool, bool), ns: u64, cur_rank: (bool, bool), cur_ns: u64| {
             rank > cur_rank || (rank == cur_rank && ns < cur_ns)
         };
-        let mut exact: Option<((bool, bool), u64)> = None;
-        let mut lo: Option<Anchor> = None;
-        let mut lo_prev: Option<Anchor> = None;
-        let mut hi: Option<Anchor> = None;
-        let mut decode_floor: Option<u64> = None;
-        for (key, estimate) in &self.entries {
+        let eval_full_ns = |p: PrefillPeerRef| -> Option<u64> {
+            let estimate = &self.entries[p.entry_idx as usize].1;
             if estimate.nanos == 0 {
-                continue;
+                return None;
             }
-            if matches!(key.kind, GraphKind::Decode | GraphKind::Speculative) {
-                decode_floor = Some(decode_floor.map_or(estimate.nanos, |f| f.min(estimate.nanos)));
-                continue;
-            }
-            if key.kind != kind && Some(key.kind) != sibling {
-                continue;
-            }
-            let (peer_cap, peer_packed) = if key.batch == 1 {
-                (key.tokens, false)
-            } else if key.batch >= 2
-                && matches!(key.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
-                && key.packed > 0
-            {
-                (key.packed, true)
-            } else {
-                continue;
-            };
-            let rank = (peer_packed == target_packed, key.kind == kind);
-            if peer_cap == capacity {
-                if exact.is_some_and(|(cur_rank, _)| cur_rank > rank) {
-                    continue;
-                }
-            } else if peer_cap > capacity {
-                if hi.is_some_and(|(c, cur_rank, _)| {
-                    c < peer_cap || (peer_cap == c && cur_rank > rank)
-                }) {
-                    continue;
-                }
-            } else if let Some((lc, l_rank, _)) = lo {
-                if (peer_cap == lc && l_rank > rank)
-                    || (peer_cap < lc
-                        && lo_prev.is_some_and(|(pc, p_rank, _)| {
-                            peer_cap < pc || (peer_cap == pc && p_rank > rank)
-                        }))
-                {
-                    continue;
-                }
-            }
-            let full_ns = if peer_packed {
+            let full_ns = if p.packed {
                 estimate.nanos
             } else {
-                let mut pred = estimate
-                    .prefill
-                    .as_ref()
+                let mut pred = self
+                    .prefill_model(estimate)
                     .and_then(|model| model.predictor)
-                    .unwrap_or_else(|| PrefillPredictor::constant(key.tokens, estimate.nanos));
+                    .unwrap_or_else(|| PrefillPredictor::constant(p.peer_cap, estimate.nanos));
                 if !pred.has_deep_context()
-                    && let Some(theta2) = self.borrowed_prefill_context_slope(key.kind, key.tokens)
+                    && let Some(theta2) = self.borrowed_prefill_context_slope(p.kind, p.peer_cap)
                 {
                     pred = pred.with_borrowed_context_slope(theta2);
                 }
-                pred.predict(key.tokens, start_position)
+                pred.predict(p.peer_cap, start_position)
             };
-            if full_ns == 0 {
+            (full_ns != 0).then_some(full_ns)
+        };
+
+        let mid_start = peers.partition_point(|p| p.peer_cap < capacity);
+        let mut exact: Option<((bool, bool), u64)> = None;
+        let mut mid_end = mid_start;
+        while mid_end < peers.len() && peers[mid_end].peer_cap == capacity {
+            let p = peers[mid_end];
+            mid_end += 1;
+            let rank = (p.packed == target_packed, p.kind == kind);
+            if exact.is_some_and(|(cur_rank, _)| cur_rank > rank) {
                 continue;
             }
-            if peer_cap == capacity {
-                if exact.is_none_or(|(cur_rank, cur_ns)| better_rank(rank, full_ns, cur_rank, cur_ns))
-                {
-                    exact = Some((rank, full_ns));
-                }
-            } else if peer_cap > capacity {
-                if hi.is_none_or(|(c, cur_rank, cur_ns)| {
-                    peer_cap < c || (peer_cap == c && better_rank(rank, full_ns, cur_rank, cur_ns))
-                }) {
-                    hi = Some((peer_cap, rank, full_ns));
-                }
-            } else {
-                match lo {
-                    None => lo = Some((peer_cap, rank, full_ns)),
-                    Some((lc, _, _)) if peer_cap > lc => {
-                        lo_prev = lo;
-                        lo = Some((peer_cap, rank, full_ns));
-                    }
-                    Some((lc, l_rank, l_ns)) if peer_cap == lc => {
-                        if better_rank(rank, full_ns, l_rank, l_ns) {
-                            lo = Some((peer_cap, rank, full_ns));
-                        }
-                    }
-                    Some(_) => {
-                        if lo_prev.is_none_or(|(pc, p_rank, p_ns)| {
-                            peer_cap > pc
-                                || (peer_cap == pc && better_rank(rank, full_ns, p_rank, p_ns))
-                        }) {
-                            lo_prev = Some((peer_cap, rank, full_ns));
-                        }
-                    }
-                }
+            let Some(full_ns) = eval_full_ns(p) else {
+                continue;
+            };
+            if exact.is_none_or(|(cur_rank, cur_ns)| better_rank(rank, full_ns, cur_rank, cur_ns)) {
+                exact = Some((rank, full_ns));
             }
         }
         if let Some((_, t_exact)) = exact {
             return Some(t_exact.max(1));
         }
+
+        let mut hi: Option<Anchor> = None;
+        for &p in &peers[mid_end..] {
+            if let Some((c_hi, _, _)) = hi
+                && p.peer_cap > c_hi
+            {
+                break;
+            }
+            let rank = (p.packed == target_packed, p.kind == kind);
+            if hi.is_some_and(|(c, cur_rank, _)| p.peer_cap == c && cur_rank > rank) {
+                continue;
+            }
+            let Some(full_ns) = eval_full_ns(p) else {
+                continue;
+            };
+            if hi.is_none_or(|(c, cur_rank, cur_ns)| {
+                p.peer_cap < c || (p.peer_cap == c && better_rank(rank, full_ns, cur_rank, cur_ns))
+            }) {
+                hi = Some((p.peer_cap, rank, full_ns));
+            }
+        }
+
+        let need_lo_prev = hi.is_none();
+        let mut lo: Option<Anchor> = None;
+        let mut lo_prev: Option<Anchor> = None;
+        for &p in peers[..mid_start].iter().rev() {
+            let rank = (p.packed == target_packed, p.kind == kind);
+            match lo {
+                None => {
+                    let Some(full_ns) = eval_full_ns(p) else {
+                        continue;
+                    };
+                    lo = Some((p.peer_cap, rank, full_ns));
+                }
+                Some((lc, l_rank, l_ns)) if p.peer_cap == lc => {
+                    if l_rank > rank {
+                        continue;
+                    }
+                    let Some(full_ns) = eval_full_ns(p) else {
+                        continue;
+                    };
+                    if better_rank(rank, full_ns, l_rank, l_ns) {
+                        lo = Some((p.peer_cap, rank, full_ns));
+                    }
+                }
+                Some(_) => {
+                    if !need_lo_prev {
+                        break;
+                    }
+                    if let Some((pc, p_rank, _)) = lo_prev {
+                        if p.peer_cap < pc {
+                            break;
+                        }
+                        if p.peer_cap == pc && p_rank > rank {
+                            continue;
+                        }
+                    }
+                    let Some(full_ns) = eval_full_ns(p) else {
+                        continue;
+                    };
+                    if lo_prev.is_none_or(|(pc, p_rank, p_ns)| {
+                        p.peer_cap > pc
+                            || (p.peer_cap == pc && better_rank(rank, full_ns, p_rank, p_ns))
+                    }) {
+                        lo_prev = Some((p.peer_cap, rank, full_ns));
+                    }
+                }
+            }
+        }
+
+        let decode_floor = self.min_decode_floor_ns;
         if let Some((c_hi, _, t_hi)) = hi {
             let (c_lo, t_lo) = match lo {
                 Some((c, _, t)) => (c, t),
@@ -1201,12 +1690,12 @@ impl ActionCosts {
         let slot = prefill_kind_slot(kind)?;
         self.prefill_context_slopes[slot]
             .iter()
-            .find(|&&(peer_cap, slope, observed_at_ns)| {
+            .find(|&&(peer_cap, slope, observed_at_ns, restored)| {
                 peer_cap > capacity
                     && slope > 0.0
-                    && self.now_ns.saturating_sub(observed_at_ns) < self.ttl_ns
+                    && (restored || self.now_ns.saturating_sub(observed_at_ns) < self.ttl_ns)
             })
-            .map(|&(_, slope, _)| slope * capacity.max(1) as f64)
+            .map(|&(_, slope, _, _)| slope * capacity.max(1) as f64)
     }
 
     fn borrowed_mixed_context_slope(
@@ -1222,54 +1711,87 @@ impl ActionCosts {
                     && peer.width == width
                     && peer.prefill > prefill
                     && peer.slope > 0.0
-                    && self.now_ns.saturating_sub(peer.observed_at_ns) < self.ttl_ns
+                    && (peer.restored
+                        || self.now_ns.saturating_sub(peer.observed_at_ns) < self.ttl_ns)
             })
             .map(|peer| peer.slope * prefill.max(1) as f64)
     }
 
-    fn refresh_prefill_context_slopes(&mut self) {
-        for list in &mut self.prefill_context_slopes {
-            list.clear();
-        }
-        self.mixed_context_slopes.clear();
-        for (key, estimate) in &self.entries {
+    fn refresh_prefill_context_slopes_for_slot(&mut self, slot: usize) {
+        self.prefill_context_slopes[slot].clear();
+        for &idx in &self.prefill_slope_indices[slot] {
+            let (key, ref estimate) = self.entries[idx as usize];
             if estimate.nanos == 0 {
                 continue;
             }
-            let Some(slope) = estimate
-                .prefill
-                .as_ref()
+            let Some(slope) = self
+                .prefill_model(estimate)
                 .and_then(|model| model.predictor)
                 .and_then(PrefillPredictor::context_slope_per_token)
             else {
                 continue;
             };
-            if key.batch == 1
-                && let Some(slot) = prefill_kind_slot(key.kind)
-            {
-                self.prefill_context_slopes[slot].push((key.tokens, slope, estimate.observed_at_ns));
-            } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
-                self.mixed_context_slopes.push(MixedContextSlope {
-                    batch: key.batch,
-                    width: key.tokens,
-                    prefill: key.prefill,
-                    slope,
-                    observed_at_ns: estimate.observed_at_ns,
-                });
-            }
+            self.prefill_context_slopes[slot].push((
+                key.tokens,
+                slope,
+                estimate.observed_at_ns,
+                estimate.needs_refresh,
+            ));
         }
-        for list in &mut self.prefill_context_slopes {
-            list.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        self.prefill_context_slopes[slot].sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    }
+
+    fn refresh_mixed_context_slopes(&mut self) {
+        self.mixed_context_slopes.clear();
+        for &idx in &self.mixed_slope_indices {
+            let (key, ref estimate) = self.entries[idx as usize];
+            if estimate.nanos == 0 {
+                continue;
+            }
+            let Some(slope) = self
+                .prefill_model(estimate)
+                .and_then(|model| model.predictor)
+                .and_then(PrefillPredictor::context_slope_per_token)
+            else {
+                continue;
+            };
+            self.mixed_context_slopes.push(MixedContextSlope {
+                batch: key.batch,
+                width: key.tokens,
+                prefill: key.prefill,
+                slope,
+                observed_at_ns: estimate.observed_at_ns,
+                restored: estimate.needs_refresh,
+            });
         }
         self.mixed_context_slopes
             .sort_unstable_by(|a, b| b.prefill.cmp(&a.prefill));
     }
 
+    fn refresh_prefill_context_slopes(&mut self) {
+        for slot in 0..self.prefill_context_slopes.len() {
+            self.refresh_prefill_context_slopes_for_slot(slot);
+        }
+        self.refresh_mixed_context_slopes();
+    }
+
     fn refresh_packed_durations(&mut self) {
-        for row in &mut self.packed_round_durations { row.fill(None); }
-        for (key, estimate) in &self.entries {
-            if key.kind != GraphKind::Speculative || key.packed == 0 { continue; }
-            let Some(row) = self.packed_round_durations.get_mut(key.batch) else { continue; };
+        self.packed_round_durations.fill(None);
+        let stride = self.packed_round_stride;
+        if stride == 0 {
+            return;
+        }
+        for &idx in &self.packed_spec_indices {
+            let (key, ref estimate) = self.entries[idx as usize];
+            let Some(row_start) = key.batch.checked_mul(stride) else {
+                continue;
+            };
+            let Some(row) = self
+                .packed_round_durations
+                .get_mut(row_start..row_start + stride)
+            else {
+                continue;
+            };
             let maximum = (key.drafts + 1).min(key.tokens).min(key.packed);
             let nanos = estimate.nanos;
             for duration in row.iter_mut().take(maximum + 1).skip(1) {
@@ -1278,16 +1800,54 @@ impl ActionCosts {
         }
     }
 
+    fn refresh_packed_durations_for_batch(&mut self, batch: usize) {
+        let stride = self.packed_round_stride;
+        if stride == 0 {
+            return;
+        }
+        let Some(row_start) = batch.checked_mul(stride) else {
+            return;
+        };
+        let Some(row) = self
+            .packed_round_durations
+            .get_mut(row_start..row_start + stride)
+        else {
+            return;
+        };
+        row.fill(None);
+        for &idx in &self.packed_spec_indices {
+            let (key, ref estimate) = self.entries[idx as usize];
+            if key.batch != batch {
+                continue;
+            }
+            let maximum = (key.drafts + 1).min(key.tokens).min(key.packed);
+            let nanos = estimate.nanos;
+            for duration in row.iter_mut().take(maximum + 1).skip(1) {
+                *duration = min_measured_duration(*duration, nanos);
+            }
+        }
+    }
+
+    #[inline]
     pub fn packed_round_duration(&self, batch: usize, width: usize) -> Option<u64> {
-        self.packed_round_durations.get(batch)?.get(width).copied().flatten()
+        if width >= self.packed_round_stride {
+            return None;
+        }
+        let idx = batch.checked_mul(self.packed_round_stride)?.checked_add(width)?;
+        self.packed_round_durations.get(idx).copied().flatten()
     }
 
     pub fn packed_round_shapes(&self) -> impl Iterator<Item = PackedRoundShape> + '_ {
-        self.entries.iter().filter(|(key, _)| key.kind == GraphKind::Speculative && key.packed != 0)
-            .map(|(key, estimate)| PackedRoundShape {
-                batch: key.batch, drafts: key.drafts, width: key.tokens, tokens: key.packed,
+        self.packed_spec_indices.iter().map(|&idx| {
+            let (key, ref estimate) = self.entries[idx as usize];
+            PackedRoundShape {
+                batch: key.batch,
+                drafts: key.drafts,
+                width: key.tokens,
+                tokens: key.packed,
                 nanos: estimate.nanos,
-            })
+            }
+        })
     }
 
     pub fn shape_duration(
@@ -1341,7 +1901,7 @@ impl ActionCosts {
     }
 
     pub fn record_attempt(&mut self, key: Key) {
-        if let Some(&index) = self.index.get(&key) {
+        if let Some(index) = self.index.get(&key, &self.entries) {
             let estimate = &mut self.entries[index].1;
             estimate.last_attempt_ns = self.now_ns;
         }
@@ -1353,10 +1913,11 @@ impl ActionCosts {
             estimate.fresh(self.now_ns, self.ttl_ns)))
     }
 
+    #[inline]
     fn entry(&self, key: Key) -> Option<&Estimate> {
         #[cfg(test)]
         ENTRY_LOOKUPS.set(ENTRY_LOOKUPS.get() + 1);
-        self.index.get(&key).map(|&index| &self.entries[index].1)
+        self.index.get(&key, &self.entries).map(|index| &self.entries[index].1)
     }
 
     pub fn get(&self, step: &ScheduledStep) -> Option<u64> {
@@ -1421,12 +1982,14 @@ impl ActionCosts {
             prefill: step.prefill_capacity(),
             packed: step.packed_token_capacity,
         };
-        if let Some(&index) = self.index.get(&key) {
-            let (was_measured, is_measured) = {
+        if let Some(index) = self.index.get(&key, &self.entries) {
+            let (old_nanos, new_nanos) = {
                 let estimate = &mut self.entries[index].1;
-                let was = estimate.nanos > 0;
+                let prefill_slot = estimate.prefill_slot;
+                let old = estimate.nanos;
                 let fresh = estimate.fresh(self.now_ns, self.ttl_ns);
-                if let Some(model) = estimate.prefill.as_mut() {
+                let from_stale_refresh = estimate.needs_refresh;
+                if prefill_slot != NO_PREFILL_MODEL {
                     let (work, start_position) = if step.kind == GraphKind::Mixed {
                         if step.lanes.is_empty() {
                             (step.prefill_capacity(), 0)
@@ -1442,21 +2005,41 @@ impl ActionCosts {
                             .first()
                             .map_or((step.token_capacity, 0), |lane| (lane.tokens, lane.start_position))
                     };
-                    estimate.nanos = model.observe(sample, work, start_position, fresh);
+                    estimate.nanos = self.prefill_models[prefill_slot as usize].observe(
+                        sample,
+                        work,
+                        start_position,
+                        fresh,
+                        from_stale_refresh,
+                    );
                 } else {
-                    estimate.nanos = estimate.replays.observe(sample, fresh);
+                    estimate.nanos = self.replays[index].observe_with_stale_refresh(
+                        sample,
+                        fresh,
+                        from_stale_refresh,
+                    );
                 }
                 estimate.observed_at_ns = self.now_ns;
-                (was, estimate.nanos > 0)
+                estimate.needs_refresh = false;
+                (old, estimate.nanos)
             };
+            let was_measured = old_nanos > 0;
+            let is_measured = new_nanos > 0;
             self.update_measured_counts(key, was_measured, is_measured);
             if is_measured {
                 self.reset_cold_seed_for(key);
             }
-            self.refresh_packed_durations();
-            if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
-                self.refresh_prefill_context_slopes();
+            if key.kind == GraphKind::Speculative && key.packed != 0 && old_nanos != new_nanos {
+                self.refresh_packed_durations_for_batch(key.batch);
             }
+            if key.kind.is_prefill() && key.batch == 1 {
+                if let Some(slot) = prefill_kind_slot(key.kind) {
+                    self.refresh_prefill_context_slopes_for_slot(slot);
+                }
+            } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
+                self.refresh_mixed_context_slopes();
+            }
+            self.update_min_decode_floor(key, old_nanos, new_nanos);
         }
     }
 }
@@ -2533,5 +3116,927 @@ mod tests {
         assert!(a2.has_measured_scored_prefill);
         costs.set_measured(&scored, 0);
         assert!(!costs.prefill_discovery_availability().has_measured_scored_prefill);
+    }
+
+    #[test]
+    fn measured_packed_prefill_anchors_returns_sorted_exact_peers_and_isolates_scored_prefill() {
+        let mut p512_g = make_test_graph("packed_512", GraphKind::Prefill, 4, 512);
+        p512_g.packed_token_capacity = 512;
+        let mut p512_t = make_test_graph("packed_term_512", GraphKind::TerminalPrefill, 4, 512);
+        p512_t.packed_token_capacity = 512;
+        let mut p2048_g = make_test_graph("packed_2048", GraphKind::Prefill, 4, 2048);
+        p2048_g.packed_token_capacity = 2048;
+        let graphs = vec![
+            make_test_graph("decode_b1", GraphKind::Decode, 1, 1),
+            p512_g,
+            p512_t,
+            p2048_g,
+            make_test_graph("scored_512", GraphKind::ScoredPrefill, 1, 512),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 256).unwrap();
+        let mut p512 = make_test_step(GraphKind::Prefill, 4, 512, 512);
+        p512.packed_token_capacity = 512;
+        let mut p512_term = make_test_step(GraphKind::TerminalPrefill, 4, 512, 512);
+        p512_term.packed_token_capacity = 512;
+        let mut p2048 = make_test_step(GraphKind::Prefill, 4, 2048, 2048);
+        p2048.packed_token_capacity = 2048;
+
+        assert!(costs.measured_packed_prefill_anchors(GraphKind::Prefill).is_empty());
+
+        costs.set_measured(&p512, 10_000_000);
+        costs.set_measured(&p512_term, 12_000_000);
+        costs.set_measured(&p2048, 40_000_000);
+        assert_eq!(
+            costs.measured_packed_prefill_anchors(GraphKind::Prefill),
+            vec![(512, 10_000_000), (2048, 40_000_000)]
+        );
+        assert_eq!(
+            costs.measured_packed_prefill_anchors(GraphKind::TerminalPrefill),
+            vec![(512, 12_000_000), (2048, 40_000_000)]
+        );
+        assert!(costs.measured_packed_prefill_anchors(GraphKind::ScoredPrefill).is_empty());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn copy_missing_maintenance_from_preserves_replay_window_for_outlier_rejection() {
+        let graphs = vec![make_test_graph("snap_b1", GraphKind::Snapshot, 1, 1)];
+        let mut src = ActionCosts::prepared(&graphs, 256).unwrap();
+        let mut dst = ActionCosts::prepared(&graphs, 256).unwrap();
+        let step = make_test_step(GraphKind::Snapshot, 1, 1, 1);
+        let timing_of = |ns: u64| {
+            let mut t = super::ExecutionTiming::default();
+            t.gpu_ns[0] = Some(ns);
+            t.wall_ns = ns;
+            t
+        };
+        // Populate 5 steady 1ms samples in src's 9-sample replay window.
+        for _ in 0..5 {
+            src.observe(&step, timing_of(1_000_000));
+        }
+        dst.copy_missing_maintenance_from(&src);
+        assert_eq!(dst.duration(GraphKind::Snapshot, 1, 1), Some(1_000_000));
+        // A single slow 50ms outlier right after catalog swap must not replace the 1ms median.
+        dst.observe(&step, timing_of(50_000_000));
+        assert_eq!(
+            dst.duration(GraphKind::Snapshot, 1, 1),
+            Some(1_000_000),
+            "copied ReplayTimes window must reject single post-swap outlier"
+        );
+    }
+
+    #[test]
+    fn min_decode_floor_tracks_updates_and_recomputes_on_floor_increase() {
+        let graphs = vec![
+            make_test_graph("decode_b1", GraphKind::Decode, 1, 1),
+            make_test_graph("decode_b4", GraphKind::Decode, 4, 1),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        let d1 = make_test_step(GraphKind::Decode, 1, 1, 1);
+        let d4 = make_test_step(GraphKind::Decode, 4, 1, 1);
+        assert_eq!(costs.min_decode_floor_ns(), None);
+        costs.set_measured(&d1, 2_000_000);
+        costs.set_measured(&d4, 5_000_000);
+        assert_eq!(costs.min_decode_floor_ns(), Some(2_000_000));
+        costs.set_measured(&d1, 6_000_000);
+        assert_eq!(costs.min_decode_floor_ns(), Some(5_000_000));
+        costs.set_measured(&d4, 0);
+        assert_eq!(costs.min_decode_floor_ns(), Some(6_000_000));
+    }
+
+    #[test]
+    fn hot_estimate_layout_stays_compact() {
+        assert!(
+            std::mem::size_of::<super::Estimate>() <= 32,
+            "Estimate grew beyond 32 bytes: {}",
+            std::mem::size_of::<super::Estimate>()
+        );
+        assert!(
+            std::mem::size_of::<(super::Key, super::Estimate)>() <= 80,
+            "(Key, Estimate) grew beyond 80 bytes: {}",
+            std::mem::size_of::<(super::Key, super::Estimate)>()
+        );
+    }
+
+    #[test]
+    fn key_index_matches_hashmap_across_boundary_sizes_and_rejects_duplicates() {
+        let full = realistic_catalog_260();
+        for &count in &[0usize, 1, 2, 4, 7, 8, 9, 16, 64, full.len()] {
+            let slice = &full[..count];
+            let costs = ActionCosts::prepared(slice, 8).unwrap();
+            assert_eq!(costs.len(), count);
+            for g in slice {
+                let key = super::Key {
+                    drafts: g.draft_tokens,
+                    kind: g.kind,
+                    batch: g.batch_capacity,
+                    tokens: g.token_capacity,
+                    prefill: g.prefill_capacity,
+                    packed: g.packed_token_capacity,
+                };
+                assert_eq!(costs.duration_key(key), Some(0));
+            }
+            for missing_batch in [3usize, 5, 19, 999] {
+                let miss = super::Key {
+                    drafts: 0,
+                    kind: GraphKind::Decode,
+                    batch: missing_batch,
+                    tokens: 1,
+                    prefill: 0,
+                    packed: 0,
+                };
+                assert_eq!(costs.duration_key(miss), None);
+            }
+        }
+        // Duplicate shape rejection must match original behavior.
+        let dup = vec![
+            make_test_graph("d1-a", GraphKind::Decode, 1, 1),
+            make_test_graph("d1-b", GraphKind::Decode, 1, 1),
+        ];
+        assert!(ActionCosts::prepared(&dup, 1).is_err());
+
+        // Empty default ActionCosts returns None cleanly for every query.
+        let empty = ActionCosts::default();
+        assert_eq!(empty.duration(GraphKind::Decode, 1, 1), None);
+        assert_eq!(empty.packed_round_duration(1, 1), None);
+        assert_eq!(
+            empty.interpolated_prefill_duration(GraphKind::Prefill, 512, 512, 0),
+            None
+        );
+        assert!(empty.measured_packed_prefill_anchors(GraphKind::Prefill).is_empty());
+    }
+
+    #[test]
+    fn ring9_insertion_sort_matches_sort_unstable_across_lengths_and_wraparound() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let mut ring = super::Ring9::<u64>::default();
+        let mut window = std::collections::VecDeque::<u64>::new();
+        for step in 0..200 {
+            if step % 23 == 0 {
+                ring.reset();
+                window.clear();
+            } else {
+                let v = if step % 7 == 0 {
+                    42
+                } else if step % 11 == 0 {
+                    u64::MAX - (step as u64)
+                } else {
+                    next_u64() % 1_000
+                };
+                ring.push(v);
+                if window.len() == 9 {
+                    window.pop_front();
+                }
+                window.push_back(v);
+            }
+            let (ordered, len) = ring.sorted_by(u64::cmp);
+            let mut expected: Vec<u64> = window.iter().copied().collect();
+            expected.sort_unstable();
+            assert_eq!(len, expected.len());
+            assert_eq!(&ordered[..len], expected.as_slice());
+
+            let (chrono, clen) = ring.chronological();
+            let expected_chrono: Vec<u64> = window.iter().copied().collect();
+            assert_eq!(clen, expected_chrono.len());
+            assert_eq!(&chrono[..clen], expected_chrono.as_slice());
+        }
+    }
+
+    #[test]
+    fn peer_interpolation_and_packed_anchors_match_full_scan_oracle() {
+        // Verbatim pre-optimization full-`entries` scan oracles for exact differential parity.
+        let oracle_packed_anchors = |costs: &ActionCosts, kind: GraphKind| -> Vec<(usize, u64)> {
+            let sibling = match kind {
+                GraphKind::Prefill => Some(GraphKind::TerminalPrefill),
+                GraphKind::TerminalPrefill => Some(GraphKind::Prefill),
+                _ => return Vec::new(),
+            };
+            let better = |same_kind: bool, ns: u64, cur_same: bool, cur_ns: u64| {
+                same_kind > cur_same || (same_kind == cur_same && ns < cur_ns)
+            };
+            let mut by_cap = std::collections::BTreeMap::<usize, (bool, u64)>::new();
+            for (key, estimate) in &costs.entries {
+                if estimate.nanos == 0
+                    || key.batch < 2
+                    || key.packed == 0
+                    || (key.kind != kind && Some(key.kind) != sibling)
+                {
+                    continue;
+                }
+                let same_kind = key.kind == kind;
+                let ns = estimate.nanos;
+                by_cap
+                    .entry(key.packed)
+                    .and_modify(|cur| {
+                        if better(same_kind, ns, cur.0, cur.1) {
+                            *cur = (same_kind, ns);
+                        }
+                    })
+                    .or_insert((same_kind, ns));
+            }
+            by_cap
+                .into_iter()
+                .map(|(cap, (_, ns))| (cap, ns.max(1)))
+                .collect()
+        };
+
+        let oracle_interp = |costs: &ActionCosts,
+                             kind: GraphKind,
+                             capacity: usize,
+                             start_position: u64,
+                             target_packed: bool|
+         -> Option<u64> {
+            let sibling = match kind {
+                GraphKind::Prefill => Some(GraphKind::TerminalPrefill),
+                GraphKind::TerminalPrefill => Some(GraphKind::Prefill),
+                GraphKind::ScoredPrefill => None,
+                _ => return None,
+            };
+            type Anchor = (usize, (bool, bool), u64);
+            let better_rank = |rank: (bool, bool), ns: u64, cur_rank: (bool, bool), cur_ns: u64| {
+                rank > cur_rank || (rank == cur_rank && ns < cur_ns)
+            };
+            let mut exact: Option<((bool, bool), u64)> = None;
+            let mut lo: Option<Anchor> = None;
+            let mut lo_prev: Option<Anchor> = None;
+            let mut hi: Option<Anchor> = None;
+            let mut decode_floor: Option<u64> = None;
+            for (key, estimate) in &costs.entries {
+                if estimate.nanos == 0 {
+                    continue;
+                }
+                if matches!(key.kind, GraphKind::Decode | GraphKind::Speculative) {
+                    decode_floor =
+                        Some(decode_floor.map_or(estimate.nanos, |f| f.min(estimate.nanos)));
+                    continue;
+                }
+                if key.kind != kind && Some(key.kind) != sibling {
+                    continue;
+                }
+                let (peer_cap, peer_packed) = if key.batch == 1 {
+                    (key.tokens, false)
+                } else if key.batch >= 2
+                    && matches!(key.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                    && key.packed > 0
+                {
+                    (key.packed, true)
+                } else {
+                    continue;
+                };
+                let rank = (peer_packed == target_packed, key.kind == kind);
+                let full_ns = if peer_packed {
+                    estimate.nanos
+                } else {
+                    let mut pred = costs
+                        .prefill_model(estimate)
+                        .and_then(|model| model.predictor)
+                        .unwrap_or_else(|| super::PrefillPredictor::constant(key.tokens, estimate.nanos));
+                    if !pred.has_deep_context()
+                        && let Some(theta2) =
+                            costs.borrowed_prefill_context_slope(key.kind, key.tokens)
+                    {
+                        pred = pred.with_borrowed_context_slope(theta2);
+                    }
+                    pred.predict(key.tokens, start_position)
+                };
+                if full_ns == 0 {
+                    continue;
+                }
+                if peer_cap == capacity {
+                    if exact.is_none_or(|(cr, cn)| better_rank(rank, full_ns, cr, cn)) {
+                        exact = Some((rank, full_ns));
+                    }
+                } else if peer_cap > capacity {
+                    if hi.is_none_or(|(c, cr, cn)| {
+                        peer_cap < c || (peer_cap == c && better_rank(rank, full_ns, cr, cn))
+                    }) {
+                        hi = Some((peer_cap, rank, full_ns));
+                    }
+                } else {
+                    match lo {
+                        None => lo = Some((peer_cap, rank, full_ns)),
+                        Some((lc, _, _)) if peer_cap > lc => {
+                            lo_prev = lo;
+                            lo = Some((peer_cap, rank, full_ns));
+                        }
+                        Some((lc, lr, ln)) if peer_cap == lc => {
+                            if better_rank(rank, full_ns, lr, ln) {
+                                lo = Some((peer_cap, rank, full_ns));
+                            }
+                        }
+                        Some(_) => {
+                            if lo_prev.is_none_or(|(pc, pr, pn)| {
+                                peer_cap > pc
+                                    || (peer_cap == pc && better_rank(rank, full_ns, pr, pn))
+                            }) {
+                                lo_prev = Some((peer_cap, rank, full_ns));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, t_exact)) = exact {
+                return Some(t_exact.max(1));
+            }
+            if let Some((c_hi, _, t_hi)) = hi {
+                let (c_lo, t_lo) = match lo {
+                    Some((c, _, t)) => (c, t),
+                    None => (0, decode_floor?.min(t_hi)),
+                };
+                if t_hi <= t_lo {
+                    return Some(t_hi.max(1));
+                }
+                let span = (c_hi - c_lo) as u128;
+                let offset = (capacity - c_lo) as u128;
+                let interp = u128::from(t_lo) + (u128::from(t_hi - t_lo) * offset) / span;
+                return Some((interp.min(u128::from(u64::MAX)) as u64).max(1));
+            }
+            let (c_lo, _, t_lo) = lo?;
+            let (c_0, t_0) = match lo_prev {
+                Some((c_prev, _, t_prev)) if t_lo > t_prev => (c_prev, t_prev),
+                _ => {
+                    let floor = decode_floor?;
+                    if t_lo <= floor {
+                        return None;
+                    }
+                    (0, floor)
+                }
+            };
+            let span = (c_lo - c_0) as u128;
+            let offset = (capacity - c_lo) as u128;
+            let extrap = u128::from(t_lo) + (u128::from(t_lo - t_0) * offset) / span;
+            Some((extrap.min(u128::from(u64::MAX)) as u64).max(1))
+        };
+
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_u64 = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+
+        let base_graphs = realistic_catalog_260();
+        let ttl = 30_000_000_000u64;
+        for trial in 0..3 {
+            let mut graphs = base_graphs.clone();
+            if trial == 1 {
+                graphs.reverse();
+            } else if trial == 2 {
+                // Deterministic Fisher-Yates shuffle.
+                for i in (1..graphs.len()).rev() {
+                    let j = (next_u64() as usize) % (i + 1);
+                    graphs.swap(i, j);
+                }
+            }
+            let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+            costs.advance_to(1_000_000_000, ttl);
+
+            // Progressive randomized measurements including clears back to 0 and deep context.
+            for step_idx in 0..140 {
+                let g = &graphs[(next_u64() as usize) % graphs.len()];
+                let step = ScheduledStep {
+                    draft_tokens: g.draft_tokens,
+                    kind: g.kind,
+                    batch_capacity: g.batch_capacity,
+                    token_capacity: g.token_capacity,
+                    packed_token_capacity: g.packed_token_capacity,
+                    mixed: (g.kind == GraphKind::Mixed).then_some(crate::scheduler::MixedStep {
+                        prefill_capacity: g.prefill_capacity,
+                        prefill_row: Some(0),
+                        speculative: false,
+                    }),
+                    lanes: vec![crate::scheduler::ScheduledLane {
+                        request: crate::scheduler::RequestHandle { slot: 0, generation: 1 },
+                        start_position: if step_idx % 4 == 0 { 32_768 } else { 0 },
+                        tokens: if g.kind == GraphKind::Mixed {
+                            g.prefill_capacity
+                        } else {
+                            g.token_capacity
+                        },
+                    }],
+                    requires_feedback: false,
+                };
+                if step_idx % 9 == 8 {
+                    costs.set_measured(&step, 0);
+                } else {
+                    let ns = 5_000_000 + (next_u64() % 400_000_000);
+                    costs.observe(&step, make_test_timing(ns));
+                }
+
+                if step_idx % 10 == 0 {
+                    for &kind in &[
+                        GraphKind::Prefill,
+                        GraphKind::TerminalPrefill,
+                        GraphKind::ScoredPrefill,
+                    ] {
+                        for &cap in &[32usize, 64, 192, 512, 1024, 1536, 2048, 3072, 4096, 6144] {
+                            for &pos in &[0u64, 32_768] {
+                                // Check `interpolated_prefill_duration_impl` directly for solo & packed.
+                                assert_eq!(
+                                    costs.interpolated_prefill_duration_impl(kind, cap, pos, false),
+                                    oracle_interp(&costs, kind, cap, pos, false),
+                                    "solo interp mismatch trial={trial} step={step_idx} kind={kind:?} cap={cap} pos={pos}"
+                                );
+                                if kind != GraphKind::ScoredPrefill {
+                                    assert_eq!(
+                                        costs.interpolated_packed_prefill_duration(kind, cap, pos),
+                                        oracle_interp(&costs, kind, cap, pos, true),
+                                        "packed interp mismatch trial={trial} step={step_idx} kind={kind:?} cap={cap} pos={pos}"
+                                    );
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            costs.measured_packed_prefill_anchors(kind),
+                            oracle_packed_anchors(&costs, kind),
+                            "packed anchors mismatch trial={trial} step={step_idx} kind={kind:?}"
+                        );
+                    }
+                    // Verify single-batch packed duration refresh matches full rebuild.
+                    let mut rebuilt = vec![None; costs.packed_round_durations.len()];
+                    let stride = costs.packed_round_stride;
+                    for (key, est) in &costs.entries {
+                        if key.kind != GraphKind::Speculative || key.packed == 0 {
+                            continue;
+                        }
+                        let row = &mut rebuilt[key.batch * stride..(key.batch + 1) * stride];
+                        let maximum = (key.drafts + 1).min(key.tokens).min(key.packed);
+                        for slot in row.iter_mut().take(maximum + 1).skip(1) {
+                            *slot = super::min_measured_duration(*slot, est.nanos);
+                        }
+                    }
+                    assert_eq!(costs.packed_round_durations, rebuilt);
+                }
+            }
+        }
+    }
+
+    /// Build a realistic 260-graph catalog (solo prefill, terminal prefill, scored prefill,
+    /// packed prefill, decode, rectangular & packed speculative, mixed, snapshot, restore,
+    /// init, resume, vision) matching production dual-catalog / high-concurrency shapes.
+    fn realistic_catalog_260() -> Vec<GraphDescriptor> {
+        let mut graphs = Vec::with_capacity(260);
+        let mut push_g = |name: String,
+                          kind: GraphKind,
+                          batch: usize,
+                          tokens: usize,
+                          drafts: usize,
+                          packed: usize,
+                          prefill: usize| {
+            graphs.push(GraphDescriptor {
+                name,
+                kind,
+                sampling_mode: SamplingMode::General,
+                confidence_width: if kind == GraphKind::Speculative { drafts } else { 0 },
+                draft_tokens: drafts,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: tokens,
+                packed_token_capacity: packed,
+                prefill_capacity: prefill,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        };
+        // Maintenance & vision graphs (18)
+        for &b in &[1, 2, 4, 8, 16, 32] {
+            push_g(format!("init-b{b}"), GraphKind::Init, b, 1, 0, 0, 0);
+            push_g(format!("restore-b{b}"), GraphKind::Restore, b, 1, 0, 0, 0);
+            push_g(format!("snap-b{b}"), GraphKind::Snapshot, b, 1, 0, 0, 0);
+        }
+        for &v in &[1, 2, 4, 8] {
+            push_g(format!("vision-{v}"), GraphKind::Vision, 1, v, 0, 0, 0);
+        }
+        // Resume & Decode ladders (24)
+        for &b in &[1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128] {
+            push_g(format!("resume-b{b}"), GraphKind::Resume, b, 1, 0, 0, 0);
+            push_g(format!("decode-b{b}"), GraphKind::Decode, b, 1, 0, 0, 0);
+        }
+        // Solo prefill, terminal prefill, scored prefill (30)
+        for &cap in &[64, 128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096] {
+            push_g(format!("prefill-{cap}"), GraphKind::Prefill, 1, cap, 0, 0, 0);
+            push_g(format!("tprefill-{cap}"), GraphKind::TerminalPrefill, 1, cap, 0, 0, 0);
+            push_g(format!("sprefill-{cap}"), GraphKind::ScoredPrefill, 1, cap, 0, 0, 0);
+        }
+        // Packed prefill & packed terminal prefill (48)
+        for &b in &[2, 4, 8, 16, 32, 64] {
+            for &cap in &[512, 1024, 2048, 4096] {
+                push_g(
+                    format!("pprefill-b{b}-p{cap}"),
+                    GraphKind::Prefill,
+                    b,
+                    cap / b,
+                    0,
+                    cap,
+                    0,
+                );
+                push_g(
+                    format!("ptprefill-b{b}-p{cap}"),
+                    GraphKind::TerminalPrefill,
+                    b,
+                    cap / b,
+                    0,
+                    cap,
+                    0,
+                );
+            }
+        }
+        // Rectangular & packed speculative graphs (120)
+        for &b in &[1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128] {
+            for &w in &[2, 3, 4, 5, 6, 7, 8] {
+                push_g(
+                    format!("spec-b{b}-w{w}"),
+                    GraphKind::Speculative,
+                    b,
+                    w,
+                    w - 1,
+                    b * w,
+                    0,
+                );
+            }
+            for &(w, p) in &[(4, b * 3), (6, b * 4), (8, b * 5)] {
+                if p != b * w && p > 0 {
+                    push_g(
+                        format!("pspec-b{b}-w{w}-p{p}"),
+                        GraphKind::Speculative,
+                        b,
+                        w,
+                        w - 1,
+                        p,
+                        0,
+                    );
+                }
+            }
+        }
+        // Mixed graphs (16)
+        for &b in &[2, 4, 8, 16] {
+            for &pf in &[256, 512, 1024, 2048] {
+                push_g(format!("mixed-b{b}-pf{pf}"), GraphKind::Mixed, b, 1, 0, 0, pf);
+            }
+        }
+        graphs
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture --test-threads=1"]
+    fn bench_action_costs_hot_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let graphs = realistic_catalog_260();
+        let ttl = 30_000_000_000u64;
+
+        // 1. ActionCosts::prepared() construction
+        let t0 = Instant::now();
+        let mut prepared_sum = 0usize;
+        for _ in 0..2_000 {
+            let c = ActionCosts::prepared(black_box(&graphs), 8).unwrap();
+            prepared_sum = prepared_sum.wrapping_add(c.len());
+        }
+        let prepared_ms = t0.elapsed().as_secs_f64() * 1e3;
+        black_box(prepared_sum);
+
+        // Build a partially measured catalog matching steady serving with unmeasured gaps.
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.advance_to(1_000_000_000, ttl);
+        let step_of = |g: &GraphDescriptor, tokens: usize, start_pos: u64| ScheduledStep {
+            draft_tokens: g.draft_tokens,
+            kind: g.kind,
+            batch_capacity: g.batch_capacity,
+            token_capacity: g.token_capacity,
+            packed_token_capacity: g.packed_token_capacity,
+            mixed: (g.kind == GraphKind::Mixed).then_some(crate::scheduler::MixedStep {
+                prefill_capacity: g.prefill_capacity,
+                prefill_row: Some(0),
+                speculative: false,
+            }),
+            lanes: vec![crate::scheduler::ScheduledLane {
+                request: crate::scheduler::RequestHandle { slot: 0, generation: 1 },
+                start_position: start_pos,
+                tokens,
+            }],
+            requires_feedback: false,
+        };
+        for (i, g) in graphs.iter().enumerate() {
+            // Leave ~1/3 of prefill shapes unmeasured to exercise peer interpolation & packed fallback.
+            if matches!(g.kind, GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill)
+                && i % 3 == 1
+            {
+                continue;
+            }
+            let base_ns = match g.kind {
+                GraphKind::Decode => 12_000_000 + g.batch_capacity as u64 * 80_000,
+                GraphKind::Speculative => 16_000_000 + g.packed_token_capacity as u64 * 25_000,
+                GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                    let cap = if g.packed_token_capacity > 0 { g.packed_token_capacity } else { g.token_capacity };
+                    18_000_000 + cap as u64 * 45_000
+                }
+                GraphKind::Mixed => 20_000_000 + g.prefill_capacity as u64 * 45_000,
+                _ => 500_000 + g.batch_capacity as u64 * 50_000,
+            };
+            let work = if g.kind == GraphKind::Mixed { g.prefill_capacity } else { g.token_capacity };
+            costs.observe(&step_of(g, work, 0), make_test_timing(base_ns));
+            if (g.kind.is_prefill() && g.batch_capacity == 1 && g.token_capacity >= 2048)
+                || (g.kind == GraphKind::Mixed && g.prefill_capacity >= 1024)
+            {
+                costs.observe(&step_of(g, work, 32_768), make_test_timing(base_ns + 40_000_000));
+            }
+        }
+
+        // 2. Hot entry lookups (hits + misses across duration/prefill_entry/packed_prefill/is_fresh/observation)
+        let mut lookup_keys = Vec::with_capacity(graphs.len() + 64);
+        for g in &graphs {
+            lookup_keys.push(super::Key {
+                drafts: g.draft_tokens,
+                kind: g.kind,
+                batch: g.batch_capacity,
+                tokens: g.token_capacity,
+                prefill: g.prefill_capacity,
+                packed: g.packed_token_capacity,
+            });
+        }
+        // Add ~20% misses (shapes not in catalog)
+        for b in [3usize, 5, 6, 7, 9, 10, 14, 18, 20, 28, 36, 40, 56, 72, 80, 112] {
+            for w in [1usize, 2, 4, 6] {
+                lookup_keys.push(super::Key {
+                    drafts: w.saturating_sub(1),
+                    kind: if w == 1 { GraphKind::Decode } else { GraphKind::Speculative },
+                    batch: b,
+                    tokens: w,
+                    prefill: 0,
+                    packed: if w == 1 { 0 } else { b * w },
+                });
+            }
+        }
+        let t1 = Instant::now();
+        let mut lookup_acc = 0u64;
+        for _ in 0..20_000 {
+            for &k in &lookup_keys {
+                if let Some(ns) = costs.duration_key(black_box(k)) {
+                    lookup_acc = lookup_acc.wrapping_add(ns);
+                }
+                if costs.is_fresh(black_box(k)) {
+                    lookup_acc = lookup_acc.wrapping_add(1);
+                }
+            }
+        }
+        let lookups_ms = t1.elapsed().as_secs_f64() * 1e3;
+        black_box(lookup_acc);
+
+        // 3. Peer interpolation & packed prefill predictor queries (unmeasured shapes + deep context)
+        let interp_queries = [
+            (GraphKind::Prefill, 192usize, 0u64),
+            (GraphKind::Prefill, 640, 16_384),
+            (GraphKind::Prefill, 1280, 32_768),
+            (GraphKind::Prefill, 2560, 65_536),
+            (GraphKind::Prefill, 6144, 0),
+            (GraphKind::TerminalPrefill, 384, 8_192),
+            (GraphKind::TerminalPrefill, 1792, 49_152),
+            (GraphKind::TerminalPrefill, 5120, 0),
+            (GraphKind::ScoredPrefill, 640, 16_384),
+            (GraphKind::ScoredPrefill, 2560, 32_768),
+        ];
+        let t2 = Instant::now();
+        let mut interp_acc = 0u64;
+        for _ in 0..100_000 {
+            for &(kind, cap, pos) in &interp_queries {
+                if let Some(ns) = costs.interpolated_prefill_duration(
+                    black_box(kind),
+                    black_box(cap),
+                    black_box(cap),
+                    black_box(pos),
+                ) {
+                    interp_acc = interp_acc.wrapping_add(ns);
+                }
+                if kind != GraphKind::ScoredPrefill {
+                    if let Some(ns) = costs.interpolated_packed_prefill_duration(
+                        black_box(kind),
+                        black_box(cap),
+                        black_box(pos),
+                    ) {
+                        interp_acc = interp_acc.wrapping_add(ns);
+                    }
+                }
+            }
+        }
+        let interp_ms = t2.elapsed().as_secs_f64() * 1e3;
+        black_box(interp_acc);
+
+        // 4. Steady-state observe() mix (decode + packed speculative + solo prefill + mixed)
+        let observe_steps: Vec<(ScheduledStep, u64)> = [
+            graphs.iter().find(|g| g.kind == GraphKind::Decode && g.batch_capacity == 32).unwrap(),
+            graphs.iter().find(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 32 && g.token_capacity == 6 && g.packed_token_capacity == 192).unwrap(),
+            graphs.iter().find(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 64 && g.token_capacity == 8 && g.packed_token_capacity == 320).unwrap(),
+            graphs.iter().find(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1 && g.token_capacity == 2048).unwrap(),
+            graphs.iter().find(|g| g.kind == GraphKind::TerminalPrefill && g.batch_capacity == 1 && g.token_capacity == 4096).unwrap(),
+            graphs.iter().find(|g| g.kind == GraphKind::Mixed && g.batch_capacity == 8 && g.prefill_capacity == 1024).unwrap(),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let work = if g.kind == GraphKind::Mixed { g.prefill_capacity } else { g.token_capacity };
+            (step_of(g, work, (i as u64) * 8192), 22_000_000 + (i as u64) * 3_000_000)
+        })
+        .collect();
+        let t3 = Instant::now();
+        for iter in 0..50_000u64 {
+            let (ref step, base_ns) = observe_steps[(iter as usize) % observe_steps.len()];
+            // Alternate +/-100us so medians legitimately update and exercise refresh paths.
+            let jitter = ((iter & 3) * 100_000) as u64;
+            costs.observe(black_box(step), make_test_timing(base_ns + jitter));
+        }
+        let observe_ms = t3.elapsed().as_secs_f64() * 1e3;
+        black_box(costs.min_decode_floor_ns());
+
+        println!(
+            "BENCH_COST graphs={} prepared_ms={:.2} lookups_ms={:.2} interp_ms={:.2} observe_ms={:.2}",
+            graphs.len(),
+            prepared_ms,
+            lookups_ms,
+            interp_ms,
+            observe_ms
+        );
+    }
+
+    #[test]
+    fn key_index_probes_are_bounded_even_when_table_is_saturated() {
+        use super::{Estimate, Key, KeyIndex, KeyInsert, NO_PREFILL_MODEL};
+
+        let mut empty = KeyIndex::default();
+        let probe_key = Key {
+            drafts: 0,
+            kind: GraphKind::Decode,
+            batch: 1,
+            tokens: 1,
+            prefill: 0,
+            packed: 0,
+        };
+        assert_eq!(empty.insert_unique(probe_key, 0, &[]), KeyInsert::Full);
+        assert_eq!(empty.get(&probe_key, &[]), None);
+
+        let mut index = KeyIndex::with_expected_len(4);
+        assert_eq!(index.buckets.len(), 8);
+        let mut entries = Vec::with_capacity(8);
+        for batch in 1..=8usize {
+            let key = Key {
+                drafts: 0,
+                kind: GraphKind::Decode,
+                batch,
+                tokens: batch,
+                prefill: 0,
+                packed: 0,
+            };
+            let idx = entries.len();
+            assert_eq!(index.insert_unique(key, idx, &entries), KeyInsert::Inserted);
+            entries.push((
+                key,
+                Estimate {
+                    nanos: 0,
+                    observed_at_ns: 0,
+                    last_attempt_ns: 0,
+                    prefill_slot: NO_PREFILL_MODEL,
+                    needs_refresh: false,
+                },
+            ));
+        }
+        // Every bucket is now occupied: duplicate detection, full rejection, and miss lookup
+        // must all terminate cleanly within `buckets.len()` probes.
+        assert_eq!(
+            index.insert_unique(entries[0].0, 8, &entries),
+            KeyInsert::Duplicate
+        );
+        let missing = Key {
+            drafts: 0,
+            kind: GraphKind::Decode,
+            batch: 99,
+            tokens: 99,
+            prefill: 0,
+            packed: 0,
+        };
+        assert_eq!(index.insert_unique(missing, 8, &entries), KeyInsert::Full);
+        assert_eq!(index.get(&missing, &entries), None);
+        for (i, (k, _)) in entries.iter().enumerate() {
+            assert_eq!(index.get(k, &entries), Some(i));
+        }
+    }
+
+    #[test]
+    fn prepared_rejects_packed_round_table_dimension_overflow() {
+        let make_graph = |name: &str, kind: GraphKind, batch: usize, tokens: usize, drafts: usize, packed: usize| {
+            GraphDescriptor {
+                name: name.into(),
+                kind,
+                sampling_mode: SamplingMode::General,
+                confidence_width: drafts,
+                draft_tokens: drafts,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: tokens,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            }
+        };
+
+        let g_rows = make_graph("spec_overflow", GraphKind::Speculative, usize::MAX / 2, 4, 3, 4);
+        let err = ActionCosts::prepared(&[g_rows], 4)
+            .err()
+            .expect("expected packed round table dimension overflow");
+        assert!(
+            err.to_string().contains("overflow"),
+            "unexpected error: {err}"
+        );
+
+        let g_tok = make_graph("tok_overflow", GraphKind::Prefill, 1, 1024, 0, 0);
+        let err_tok = ActionCosts::prepared(&[g_tok], usize::MAX)
+            .err()
+            .expect("expected token capacity overflow");
+        assert!(
+            err_tok.to_string().contains("overflow"),
+            "unexpected error: {err_tok}"
+        );
+    }
+
+    #[test]
+    fn cached_min_decode_floor_matches_full_recompute_across_observations() {
+        let make_graph = |name: &str, kind: GraphKind, batch: usize, tokens: usize, drafts: usize, packed: usize| {
+            GraphDescriptor {
+                name: name.into(),
+                kind,
+                sampling_mode: SamplingMode::General,
+                confidence_width: drafts,
+                draft_tokens: drafts,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: tokens,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            }
+        };
+        let step_for = |g: &GraphDescriptor| ScheduledStep {
+            draft_tokens: g.draft_tokens,
+            kind: g.kind,
+            batch_capacity: g.batch_capacity,
+            token_capacity: g.token_capacity,
+            packed_token_capacity: g.packed_token_capacity,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        };
+
+        let g_d1 = make_graph("dec1", GraphKind::Decode, 1, 1, 0, 0);
+        let g_d4 = make_graph("dec4", GraphKind::Decode, 4, 4, 0, 0);
+        let g_s1 = make_graph("spec1", GraphKind::Speculative, 1, 6, 5, 6);
+        let g_p = make_graph("prefill1024", GraphKind::Prefill, 1, 1024, 0, 0);
+        let step_d1 = step_for(&g_d1);
+        let step_d4 = step_for(&g_d4);
+        let step_s1 = step_for(&g_s1);
+        let mut costs = ActionCosts::prepared(&[g_d1, g_d4, g_s1, g_p], 8).unwrap();
+        assert_eq!(costs.min_decode_floor_ns, costs.recompute_min_decode_floor());
+        assert_eq!(costs.min_decode_floor_ns, None);
+
+        // Observe descending then rising medians so both fast-min and full-recompute paths fire,
+        // and verify `set_measured(..., 0)` clearing a floor entry also keeps the cache exact.
+        for (step, ns) in [
+            (&step_d4, 5_000_000u64),
+            (&step_d1, 3_000_000),
+            (&step_s1, 2_000_000),
+            (&step_s1, 8_000_000),
+            (&step_s1, 8_000_000),
+            (&step_s1, 8_000_000),
+            (&step_d1, 9_000_000),
+            (&step_d1, 9_000_000),
+            (&step_d1, 9_000_000),
+            (&step_d4, 1_500_000),
+            (&step_d4, 1_500_000),
+            (&step_d4, 1_500_000),
+        ] {
+            costs.observe(step, make_test_timing(ns));
+            assert_eq!(
+                costs.min_decode_floor_ns,
+                costs.recompute_min_decode_floor(),
+                "min_decode_floor_ns drifted after observing {ns} ns"
+            );
+        }
+        costs.set_measured(&step_d4, 0);
+        assert_eq!(costs.min_decode_floor_ns, costs.recompute_min_decode_floor());
+        costs.set_measured(&step_s1, 0);
+        costs.set_measured(&step_d1, 0);
+        assert_eq!(costs.min_decode_floor_ns, None);
+        assert_eq!(costs.min_decode_floor_ns(), None);
+        assert_eq!(costs.min_decode_floor_ns, costs.recompute_min_decode_floor());
     }
 }

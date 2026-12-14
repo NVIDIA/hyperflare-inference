@@ -136,6 +136,8 @@ pub struct ServerConfig {
     /// Setting that raises request or page capacity, appended to capacity rejections.
     pub capacity_hint: String,
     pub scheduling_policy: crate::scheduler::PolicyConfig,
+    /// Optional directory or file path for persisted hardware step-curve caching (`--cost-cache-path`).
+    pub cost_cache_path: Option<std::path::PathBuf>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -152,6 +154,7 @@ impl Default for ServerConfig {
             context_hint: String::new(),
             capacity_hint: String::new(),
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
+            cost_cache_path: None,
         }
     }
 }
@@ -319,6 +322,7 @@ impl Server {
                 peers,
                 config.scheduling_policy,
                 config.log_to_stderr,
+                config.cost_cache_path.clone(),
             )?
         });
         let (shutdown_watch_tx, _) = watch::channel(false);
