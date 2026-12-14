@@ -11,7 +11,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -24,10 +24,10 @@ use crate::{
     execution::{
         ExecutionManifest, FrameCompletion, GraphExecutor, GraphKind, RankPeers, Upload,
         dp_ep::{
-            DecodeProposal, DpEpCatalog, DpEpCoordinator, DpEpGraphInfo, DpEpRankAction,
-            DpEpRankProposal, DpEpRankWave, DpRouter, ExecutionMode, NarrowCancelMasks,
-            NarrowCycleDecision, NarrowPressureAction, NarrowRankStatus, NarrowReservationPressure,
-            NarrowStep, NarrowSurvivingCounts, PrefillProposal,
+            CachePadded, DecodeProposal, DpEpCatalog, DpEpCoordinator, DpEpGraphInfo,
+            DpEpRankAction, DpEpRankProposal, DpEpRankWave, DpRouter, ExecutionMode,
+            NarrowCancelMasks, NarrowCycleDecision, NarrowPressureAction, NarrowRankStatus,
+            NarrowReservationPressure, NarrowStep, NarrowSurvivingCounts, PrefillProposal,
         },
         host_snapshot_overflow::{HostSnapshotPlan, available_host_memory_bytes},
     },
@@ -470,9 +470,26 @@ fn sum_store_stats(ranks: &[Option<flare_selene::StoreStats>]) -> Option<flare_s
 /// (`active_requests`, `pending`, `cache_lookups`, `cache_hits`, `reused_tokens`) count
 /// each request once on its deterministic owner rank so `W`-way Narrow replication never
 /// inflates logical fleet totals by `W`.
+/// Computes this rank's physical occupied request KV tokens in O(1) from `SchedulerStats`.
+///
+/// `total_pages - free_pages` counts every non-free page in the KV pool, including VMM-aliased
+/// snapshot backing pages removed from `free_pages` by `reserve_snapshot_id`. Subtracting
+/// `snapshot_backing_pages` excludes those continuation-state pages so the value measures
+/// strictly occupied request KV tokens; under host-snapshot overflow with
+/// `skip_snapshot_aliases`, `snapshot_backing_pages` is zero.
+#[inline]
+fn worker_physical_kv_tokens(worker: &Worker<'_>, stats: &SchedulerStats) -> u64 {
+    let total_pages = worker.config.limits.pages as usize;
+    let occupied_kv_pages = total_pages
+        .saturating_sub(stats.free_pages)
+        .saturating_sub(stats.snapshot_backing_pages);
+    (occupied_kv_pages as u64).saturating_mul(worker.config.contract.cache.page_tokens as u64)
+}
+
 pub(super) struct DpEpFleetMetrics {
     metrics: Arc<super::super::metrics::Metrics>,
     shared_host_store: bool,
+    router: Option<Arc<DpRouter>>,
     state: Mutex<FleetMetricsState>,
 }
 
@@ -490,6 +507,7 @@ impl DpEpFleetMetrics {
         Self {
             metrics,
             shared_host_store,
+            router: None,
             state: Mutex::new(FleetMetricsState {
                 ranks: (0..world_size).map(|_| RankMetricsSlot::default()).collect(),
                 owned_cache: (0, 0, 0),
@@ -500,6 +518,13 @@ impl DpEpFleetMetrics {
                 gate_urgent_published: false,
             }),
         }
+    }
+
+    /// Attaches the fleet [`DpRouter`] so every rank update publishes lock-free live KV
+    /// headroom (`free_pages` / usable `config.limits.pages`) and O(1) physical KV token volume.
+    pub(super) fn with_router(mut self, router: Arc<DpRouter>) -> Self {
+        self.router = Some(router);
+        self
     }
 
     pub fn update_store_stats(&self, rank: usize, stats: flare_selene::StoreStats) {
@@ -545,12 +570,37 @@ impl DpEpFleetMetrics {
         }
     }
 
+    #[cfg(test)]
     pub fn update(&self, rank: usize, stats: SchedulerStats, pending: usize) {
         self.update_with_ownership(rank, stats, stats.active_requests, pending, false);
     }
 
+    pub(super) fn publish_shutdown(
+        &self,
+        rank: usize,
+        stats: SchedulerStats,
+        active: usize,
+        total_pages: usize,
+        in_narrow: bool,
+    ) {
+        if let Some(router) = self.router.as_deref() {
+            router.update_rank_kv_state(rank, stats.free_pages, total_pages, 0);
+        }
+        self.update_with_ownership(rank, stats, active, 0, in_narrow);
+    }
+
     pub(super) fn update_worker(&self, rank: usize, worker: &Worker<'_>, in_narrow: bool) {
         let stats = worker.scheduler.stats();
+        if let Some(router) = self.router.as_deref() {
+            // `worker.config.limits.pages` already excludes any carved host-snapshot
+            // transfer rows, matching the scheduler's usable KV page pool.
+            router.update_rank_kv_state(
+                rank,
+                stats.free_pages,
+                worker.config.limits.pages as usize,
+                worker_physical_kv_tokens(worker, &stats),
+            );
+        }
         let active = if in_narrow {
             worker.owned_active_count()
         } else {
@@ -830,6 +880,11 @@ pub(super) struct DualModeIngress {
     world_size: usize,
     max_queue: usize,
     shared_host_store: bool,
+    /// Mirror of `inner.queue.len()` updated under `self.inner` so steady-Wide ranks skip
+    /// acquiring `self.inner` when no new requests are queued.
+    pending_queue_len: CachePadded<AtomicUsize>,
+    /// Per-rank mirror of `inner.wide_queues[rank].len()` updated under `self.inner`.
+    wide_queue_lens: Vec<CachePadded<AtomicUsize>>,
     /// Rank 0's lock-free `HostStore::has_records()` observation refreshed right before
     /// each Narrow cycle barrier and latched unanimously inside `decide_narrow_leader`.
     shared_store_nonempty_hint: AtomicBool,
@@ -857,6 +912,10 @@ impl DualModeIngress {
             world_size,
             max_queue: max_queue.max(1),
             shared_host_store,
+            pending_queue_len: CachePadded::new(AtomicUsize::new(0)),
+            wide_queue_lens: (0..world_size)
+                .map(|_| CachePadded::new(AtomicUsize::new(0)))
+                .collect(),
             shared_store_nonempty_hint: AtomicBool::new(true),
             narrow_cycle_store_nonempty: AtomicBool::new(true),
             inner: Mutex::new(DualIngressInner {
@@ -1004,6 +1063,25 @@ impl DualModeIngress {
         out
     }
 
+    #[inline]
+    fn publish_queue_len(&self, inner: &DualIngressInner) {
+        self.pending_queue_len
+            .store(inner.queue.len(), Ordering::Release);
+    }
+
+    #[inline]
+    fn publish_wide_len(&self, inner: &DualIngressInner, rank: usize) {
+        self.wide_queue_lens[rank].store(inner.wide_queues[rank].len(), Ordering::Release);
+    }
+
+    #[inline]
+    fn publish_all_wide_lens(&self, inner: &DualIngressInner) {
+        self.publish_queue_len(inner);
+        for rank in 0..self.world_size {
+            self.publish_wide_len(inner, rank);
+        }
+    }
+
     pub(super) fn try_enqueue(&self, items: Vec<Incoming>) -> Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -1017,6 +1095,7 @@ impl DualModeIngress {
         }
         Self::purge_cancelled(&mut inner);
         if inner.queued_items.saturating_add(items.len()) > self.max_queue {
+            self.publish_queue_len(&inner);
             return Err(Error::admission(
                 crate::AdmissionError::Capacity,
                 "native request queue is full",
@@ -1024,6 +1103,7 @@ impl DualModeIngress {
         }
         inner.queued_items += items.len();
         inner.queue.push_back(items);
+        self.publish_queue_len(&inner);
         Ok(())
     }
 
@@ -1051,7 +1131,7 @@ impl DualModeIngress {
             .any(|inc| !inc.prompt.conditioned_inputs.is_empty())
     }
 
-    fn assign_group_owner(&self, group: &mut [Incoming]) -> usize {
+    fn assign_wide_group_owner(&self, group: &mut [Incoming]) -> usize {
         if group.len() == 1 {
             let (owner, guard) = self.router.route(&group[0].prompt.tokens);
             group[0]._rank_load = Some(guard);
@@ -1065,13 +1145,54 @@ impl DualModeIngress {
         }
     }
 
+    fn assign_narrow_group_owner(&self, group: &mut [Incoming]) -> usize {
+        if group.len() == 1 {
+            let (owner, guard) = self.router.route_narrow(&group[0].prompt.tokens);
+            group[0]._rank_load = Some(guard);
+            owner
+        } else {
+            let (owner, guards) = self
+                .router
+                .route_group_narrow(&group[0].prompt.tokens, group.len());
+            for (incoming, guard) in group.iter_mut().zip(guards) {
+                incoming._rank_load = Some(guard);
+            }
+            owner
+        }
+    }
+
+    fn record_wide_owner_prefixes(&self, rank: usize, worker: &Worker<'_>) {
+        for active in worker.active.iter().flatten() {
+            if !active.incoming.shadow_replica {
+                self.router
+                    .record_rank_prefix(rank, &active.incoming.prompt.tokens);
+            }
+        }
+        for (incoming, _) in &worker.parked {
+            if !incoming.shadow_replica {
+                self.router.record_rank_prefix(rank, &incoming.prompt.tokens);
+            }
+        }
+        for incoming in &worker.pending {
+            if !incoming.shadow_replica {
+                self.router.record_rank_prefix(rank, &incoming.prompt.tokens);
+            }
+        }
+    }
+
+    fn record_replicated_prefix(&self, tokens: &[u32]) {
+        self.router.record_replicated_prefix(tokens);
+    }
+
     fn route_queue_to_wide(&self, inner: &mut DualIngressInner) {
         Self::purge_cancelled(inner);
         while let Some(mut group) = inner.queue.pop_front() {
-            let owner = self.assign_group_owner(&mut group);
+            let owner = self.assign_wide_group_owner(&mut group);
             inner.wide_queues[owner].extend(group);
+            self.publish_wide_len(inner, owner);
         }
         inner.queued_items = 0;
+        self.publish_queue_len(inner);
     }
 
     fn decide_narrow_leader(
@@ -1090,6 +1211,7 @@ impl DualModeIngress {
         );
         Self::latch_completed_narrow_fetches(&mut inner, self.world_size);
         Self::purge_cancelled(&mut inner);
+        self.publish_queue_len(&inner);
         let queued = inner.queued_items;
         let has_wide_only = Self::has_image_conditioned(&inner);
         if has_wide_only || surviving.total().saturating_add(queued) > narrow_lanes {
@@ -1122,7 +1244,10 @@ impl DualModeIngress {
                     let remainder = group.split_off(budget);
                     inner.queue.push_front(remainder);
                 }
-                let owner = self.assign_group_owner(&mut group);
+                // Reserve tentative Narrow owner load without recording fleet-wide residency in
+                // `DpRouter` until Narrow checkpoints actually publish; aborted/escalated Narrow
+                // admissions or dropped shadow replicas must not poison Wide prefix affinity.
+                let owner = self.assign_narrow_group_owner(&mut group);
                 let count = group.len();
                 for mut incoming in group {
                     let request_id = inner.next_narrow_request_id;
@@ -1139,6 +1264,7 @@ impl DualModeIngress {
                 budget -= count;
                 taken += count;
             }
+            self.publish_queue_len(&inner);
             return NarrowCycleDecision::Admit {
                 cancels: NarrowCancelMasks::default(),
                 count: taken,
@@ -1158,16 +1284,25 @@ impl DualModeIngress {
     }
 
     fn drain_wide_for_rank(&self, rank: usize, coordinator: &DpEpCoordinator) -> Vec<Incoming> {
+        if self.wide_queue_lens[rank].load(Ordering::Acquire) == 0
+            && (self.pending_queue_len.load(Ordering::Acquire) == 0
+                || coordinator.mode() != ExecutionMode::Wide)
+        {
+            return Vec::new();
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if coordinator.mode() == ExecutionMode::Wide {
             self.route_queue_to_wide(&mut inner);
         }
-        inner.wide_queues[rank].drain(..).collect()
+        let drained = inner.wide_queues[rank].drain(..).collect();
+        self.publish_wide_len(&inner, rank);
+        drained
     }
 
     fn can_reenter_narrow(&self, narrow_lanes: usize) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::purge_cancelled(&mut inner);
+        self.publish_queue_len(&inner);
         inner.wide_queues.iter().all(VecDeque::is_empty)
             && !Self::has_image_conditioned(&inner)
             && inner.queued_items <= narrow_lanes
@@ -1192,6 +1327,7 @@ impl DualModeIngress {
                 incoming.fail(error.clone());
             }
         }
+        self.publish_all_wide_lens(&inner);
     }
 }
 
@@ -1311,6 +1447,7 @@ fn drain_narrow_local_snapshots_and_publish<B: RankBackend>(
     worker: &mut Worker<'_>,
     backend: &mut B,
     coordinator: &DpEpCoordinator,
+    dual: &DualModeIngress,
 ) -> Result<bool> {
     let mut drained_snapshot = false;
     while let Some(snap_plan) = worker.scheduler.plan_rank_local_snapshot() {
@@ -1333,10 +1470,32 @@ fn drain_narrow_local_snapshots_and_publish<B: RankBackend>(
             &snap_plan,
             rank == 0,
         )?;
+        if rank == 0 {
+            record_narrow_snapshot_prefixes(worker, &snap_plan, dual);
+        }
         drained_snapshot = true;
     }
     let published = worker.publish_narrow()?;
     Ok(drained_snapshot || published)
+}
+
+fn record_narrow_snapshot_prefixes(
+    worker: &Worker<'_>,
+    plan: &ScheduledPlan,
+    dual: &DualModeIngress,
+) {
+    if plan.kind != GraphKind::Snapshot {
+        return;
+    }
+    for lane in &plan.lanes {
+        if let Ok(live) = worker.scheduler.request(lane.request) {
+            let tokens = live.tokens();
+            let consumed = (live.consumed_tokens as usize).min(tokens.len());
+            if consumed > 0 {
+                dual.record_replicated_prefix(&tokens[..consumed]);
+            }
+        }
+    }
 }
 
 /// Builds a DP-EP rank worker with a detached admin command receiver and default awake sleep
@@ -1414,8 +1573,13 @@ pub(super) unsafe fn start_dp_ep_runtime(
     manifests.extend(peer_manifests);
     let catalog = validate_dp_ep_rank_manifests(&config, &manifests)?;
     let dual_catalog = catalog.is_dual_catalog();
+    let wide_decode_buckets = catalog.wide_decode_batch_capacities();
     let coordinator = Arc::new(DpEpCoordinator::new(catalog));
-    let router = Arc::new(DpRouter::new(world_size, config.limits.max_active));
+    let router = Arc::new(DpRouter::with_batch_capacities(
+        world_size,
+        config.limits.max_active,
+        wide_decode_buckets,
+    ));
     let ingress_capacity = super::super::http_ingress_capacity(
         queue_capacity,
         config.limits.max_active,
@@ -1456,11 +1620,10 @@ pub(super) unsafe fn start_dp_ep_runtime(
     metrics.async_transfer_health = async_transfer_health;
     let metrics = Arc::new(metrics);
     metrics.scheduler_trace.configure(&manifests[0].graphs);
-    let fleet_metrics = Arc::new(DpEpFleetMetrics::new_with_shared_store(
-        metrics.clone(),
-        world_size,
-        shared_host_store,
-    ));
+    let fleet_metrics = Arc::new(
+        DpEpFleetMetrics::new_with_shared_store(metrics.clone(), world_size, shared_host_store)
+            .with_router(router.clone()),
+    );
     let shared_offload = shared_host_store.then(|| Arc::new(DpEpSharedOffloadInit::new(world_size)));
 
     let config = Arc::new(config);
@@ -2146,7 +2309,13 @@ fn finalize_dp_ep_rank_shutdown<S: StartupBackend>(
         } else {
             stats.active_requests
         };
-        fleet_metrics.update_with_ownership(rank, stats, active, 0, in_narrow);
+        fleet_metrics.publish_shutdown(
+            rank,
+            stats,
+            active,
+            worker.config.limits.pages as usize,
+            in_narrow,
+        );
     }
     if shutdown.error.is_none() {
         shutdown.error = error;
@@ -2288,7 +2457,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
         {
             // Drain all strictly rank-local `Snapshot` captures before publishing once in slot order
             // so uneven snapshot retention cannot desync phase, active counts, or `worker.parked`.
-            if drain_narrow_local_snapshots_and_publish(rank, worker, backend, coordinator)? {
+            if drain_narrow_local_snapshots_and_publish(rank, worker, backend, coordinator, dual)? {
                 narrow_want_retry_deferred = true;
                 fleet_metrics.update_worker(rank, worker, true);
             }
@@ -2383,6 +2552,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                         let _ = worker.apply_narrow_fetched_completions(&partial_fetches)?;
                     }
                     worker.drop_shadow_replica_slots()?;
+                    dual.record_wide_owner_prefixes(rank, worker);
                     fleet_metrics.update_worker(rank, worker, true);
                     sync_scheduler_mode(worker, ExecutionMode::Wide)?;
                     // Publish or park any owned request immediately finished or preempted when
@@ -2412,6 +2582,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                         worker,
                         backend,
                         coordinator,
+                        dual,
                     )?;
                     if progressed || worker.active_count() < active_count {
                         narrow_want_retry_deferred = true;
@@ -2533,6 +2704,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                                 worker,
                                 backend,
                                 coordinator,
+                                dual,
                             )?;
                             if dual.shared_host_store() {
                                 let _ = service_narrow_dp_ep_store(
@@ -2600,7 +2772,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
             )?;
             execute_active_single_phase(worker, backend, coordinator, graph, &local_plan)?;
             let _ = worker.publish()?;
-            fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
+            fleet_metrics.update_worker(rank, worker, false);
             local_steps += 1;
             if coordinator.any_waiting_at_wave() && local_steps >= 1 {
                 break;
@@ -2705,7 +2877,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
         let store_progressed =
             service_dp_ep_store(rank, worker, backend, coordinator, fleet_metrics)?;
         if progress || did_prefill || did_decode || published || store_progressed {
-            fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
+            fleet_metrics.update_worker(rank, worker, false);
         }
     }
 }
@@ -12324,5 +12496,243 @@ mod tests {
             vec![200, 101],
             "live Inbound slot must requeue cleanly without shifting parked[1] cancel onto live parked[0]"
         );
+    }
+
+    #[test]
+    fn dp4_ep4_fleet_metrics_publishes_live_worker_kv_state_to_dp_router() {
+        let (mut config, manifest, frontend) = dp_ep_test_config_and_manifest();
+        // Use a compact usable page pool (mirroring host-snapshot carved `effective_config`)
+        // so admitting one real prompt visibly crosses KV-pressure tiers on ranks 0/1/3
+        // while rank 2 remains healthy.
+        config.limits.pages = 17;
+        let page_tokens = config.contract.cache.page_tokens as u64;
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let router = Arc::new(DpRouter::with_batch_capacities(
+            4,
+            config.limits.max_active,
+            vec![1, 4],
+        ));
+        let fleet_metrics =
+            Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4).with_router(router.clone()));
+        let stop = AtomicBool::new(false);
+
+        let mut workers = Vec::with_capacity(4);
+        let mut txs = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let (tx, rx) = mpsc::sync_channel(8);
+            let sched = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+            workers.push(new_dp_ep_worker(
+                &config, &frontend, &stop, &metrics, sched, rx, 8,
+            ));
+            txs.push(tx);
+        }
+
+        // Admit real multi-page prompts on ranks 0, 1, 3 (leaving rank 2 empty/healthy)
+        // plus a queued pending request on rank 0 that has not allocated KV pages yet.
+        // Rank 0: 960 tokens (+ 8 max_new_tokens = 968 <= 1024 -> 16 pages reserved),
+        //         1/17 free (5%, critical pressure bucket 3).
+        // Ranks 1 & 3: 896 tokens (+ 8 max_new_tokens = 904 -> 15 pages reserved),
+        //              2/17 free (11%, high pressure bucket 2).
+        // Rank 2: 0 tokens -> 0 pages used, 17/17 free (100%, healthy pressure bucket 0).
+        let mut gens = Vec::new();
+        for (rank, tok_len, tok_id) in [(0usize, 960usize, 65u32), (1, 896, 66), (3, 896, 67)] {
+            let prompt = plain_prompt(vec![tok_id; tok_len], 8, None);
+            let (_, guard) = router.reserve_among(&[rank], &prompt.tokens);
+            let (inc, stream) = make_incoming(prompt, metrics.clone(), guard);
+            gens.push(stream);
+            txs[rank].send(vec![inc]).unwrap();
+            assert!(matches!(
+                workers[rank].admit().unwrap(),
+                std::ops::ControlFlow::Continue(true)
+            ));
+            assert_eq!(
+                workers[rank].scheduler.stats().active_requests,
+                1,
+                "rank {rank} prompt ({tok_len} tokens) must be admitted into scheduler"
+            );
+        }
+        // Queue an unadmitted pending request on rank 0 (holding its router load guard `g_pend`,
+        // so rank 0 holds 2 guards total — 1 admitted + 1 pending — still lighter than ranks 1..3's
+        // 3 guards below) and verify it does NOT inflate physical KV token occupancy.
+        let p_pending = plain_prompt(vec![68; 256], 8, None);
+        let (_, g_pend) = router.reserve_among(&[0], &p_pending.tokens);
+        let (inc_pend, gen_pend) = make_incoming(p_pending, metrics.clone(), g_pend);
+        gens.push(gen_pend);
+        workers[0].pending.push_back(inc_pend);
+        drop(txs);
+
+        // Publish live worker state strictly through `DpEpFleetMetrics::update_worker`
+        // (zero manual `router.update_rank_kv_state` calls).
+        for (rank, worker) in workers.iter().enumerate() {
+            fleet_metrics.update_worker(rank, worker, false);
+        }
+
+        let stats0 = workers[0].scheduler.stats();
+        let stats1 = workers[1].scheduler.stats();
+        let stats2 = workers[2].scheduler.stats();
+        let stats3 = workers[3].scheduler.stats();
+        let (free0, total0, tokens0) = router.rank_kv_snapshot(0);
+        let (free1, total1, tokens1) = router.rank_kv_snapshot(1);
+        let (free2, total2, tokens2) = router.rank_kv_snapshot(2);
+        let (free3, total3, tokens3) = router.rank_kv_snapshot(3);
+
+        assert_eq!((total0, total1, total2, total3), (17, 17, 17, 17));
+        assert_eq!(free0, stats0.free_pages);
+        assert_eq!(free1, stats1.free_pages);
+        assert_eq!(free2, stats2.free_pages);
+        assert_eq!(free3, stats3.free_pages);
+        assert!(
+            free0 * 100 / total0 < 10,
+            "rank 0 must be in critical KV pressure (<10% free), got {free0}/{total0}"
+        );
+        assert!(
+            free1 * 100 / total1 < 20 && free3 * 100 / total3 < 20,
+            "ranks 1 and 3 must be in high/critical KV pressure (<20% free), got {free1}/{total1}, {free3}/{total3}"
+        );
+        assert_eq!(free2, 17, "idle rank 2 must keep full free page headroom");
+
+        // Physical KV token volume counts occupied non-snapshot KV pages only:
+        // queued `workers[0].pending` entries do NOT inflate physical KV tokens.
+        // Pin literal admission facts (`page_tokens = 64`: rank 0 occupies 16 pages = 1,024
+        // tokens; ranks 1 & 3 occupy 15 pages = 960 tokens; idle rank 2 occupies 0 pages)
+        // rather than mirroring the implementation formula.
+        assert_eq!(page_tokens, 64);
+        assert_eq!(stats0.free_pages, 1);
+        assert_eq!(stats1.free_pages, 2);
+        assert_eq!(stats2.free_pages, 17);
+        assert_eq!(stats3.free_pages, 2);
+        assert_eq!(
+            (
+                stats0.snapshot_backing_pages,
+                stats1.snapshot_backing_pages,
+                stats2.snapshot_backing_pages,
+                stats3.snapshot_backing_pages,
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(
+            tokens0,
+            16 * 64,
+            "rank 0 (960 prompt + 8 max_new -> 16 pages, plus unadmitted pending) must publish 1,024 physical KV tokens"
+        );
+        assert_eq!(
+            tokens1,
+            15 * 64,
+            "rank 1 (896 prompt + 8 max_new -> 15 pages) must publish 960 physical KV tokens"
+        );
+        assert_eq!(tokens2, 0);
+        assert_eq!(
+            tokens3,
+            15 * 64,
+            "rank 3 (896 prompt + 8 max_new -> 15 pages) must publish 960 physical KV tokens"
+        );
+
+        // Give ranks 1, 2, 3 slightly higher active load than rank 0 (within `kv_load_slack = 2`
+        // and inside the `B=4` decode bucket: loads `[2, 3, 3, 3]`, where rank 0 already holds
+        // 2 guards from its admitted + pending requests). Because `update_worker` published real
+        // KV pressure onto the live router, a fresh cold arrival must still steer to healthy rank 2.
+        let seed: Vec<u32> = vec![1, 2, 3, 4];
+        router.record_replicated_prefix(&seed);
+        let mut held = Vec::new();
+        for (r, extra) in [(1usize, 2usize), (2, 3), (3, 2)] {
+            for _ in 0..extra {
+                let (_, g) = router.reserve_among(&[r], &seed);
+                held.push(g);
+            }
+        }
+        assert_eq!(router.loads(), vec![2, 3, 3, 3]);
+        let fresh: Vec<u32> = (0u32..512).map(|j| 900_000 + j).collect();
+        let (chosen, guard_fresh) = router.route(&fresh);
+        assert_eq!(
+            chosen, 2,
+            "live `update_worker` KV publications must steer fresh cold arrivals end-to-end to healthy rank 2"
+        );
+        drop(guard_fresh);
+        drop(held);
+
+        // Shutdown publication keeps Prometheus `pending == 0` even when `workers[0].pending`
+        // still holds entries, publishes the shutdown `free_pages` and `total_pages`, and resets
+        // router physical KV token volume to 0.
+        let shutdown_stats = SchedulerStats {
+            free_pages: 13,
+            ..SchedulerStats::default()
+        };
+        fleet_metrics.publish_shutdown(0, shutdown_stats, config.limits.pages as usize);
+        let (free0_after, total0_after, tokens0_after) = router.rank_kv_snapshot(0);
+        assert_eq!(free0_after, 13, "publish_shutdown must publish shutdown free_pages");
+        assert_eq!(total0_after, 17);
+        assert_eq!(tokens0_after, 0);
+        assert_eq!(metrics.snapshot(false).pending, 0);
+        drop(gens);
+    }
+
+    #[test]
+    fn dual_ingress_atomic_queue_mirrors_match_wide_and_narrow_transitions() {
+        let (config, manifest, _) = dual_catalog_fixture(2);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let dual = DualModeIngress::new(router.clone(), 4, 16);
+
+        assert_eq!(dual.pending_queue_len.load(Ordering::Acquire), 0);
+        for r in 0..4 {
+            assert_eq!(dual.wide_queue_lens[r].load(Ordering::Acquire), 0);
+            assert!(dual.drain_wide_for_rank(r, &coordinator).is_empty());
+        }
+
+        // Enqueue 3 items (> narrow_lanes=2) -> mirror reflects pending queue length.
+        let mut handles = Vec::new();
+        for i in 0..3 {
+            let (inc, h) = make_dual_incoming(plain_prompt(vec![100 + i; 32], 2, None), metrics.clone());
+            handles.push(h);
+            dual.try_enqueue(vec![inc]).unwrap();
+        }
+        assert_eq!(dual.pending_queue_len.load(Ordering::Acquire), 3);
+
+        // Escalate via decide_narrow_leader -> pending drains to 0, wide mirrors sum to 3.
+        let decision = dual.decide_narrow_leader(
+            2,
+            NarrowSurvivingCounts::default(),
+            NarrowCancelMasks::default(),
+            None,
+            false,
+            NarrowStep::Idle,
+        );
+        assert!(matches!(decision, NarrowCycleDecision::TransitionToWide { .. }));
+        assert_eq!(dual.pending_queue_len.load(Ordering::Acquire), 0);
+        let wide_sum: usize = (0..4)
+            .map(|r| dual.wide_queue_lens[r].load(Ordering::Acquire))
+            .sum();
+        assert_eq!(wide_sum, 3);
+
+        // Drain each rank and verify per-rank atomic mirrors clear to 0.
+        let mut drained = 0usize;
+        for r in 0..4 {
+            drained += dual.drain_wide_for_rank(r, &coordinator).len();
+            assert_eq!(dual.wide_queue_lens[r].load(Ordering::Acquire), 0);
+        }
+        assert_eq!(drained, 3);
+
+        // Close clears all mirrors cleanly.
+        let (inc_last, _h_last) = make_dual_incoming(plain_prompt(vec![200; 16], 2, None), metrics);
+        dual.try_enqueue(vec![inc_last]).unwrap();
+        assert_eq!(dual.pending_queue_len.load(Ordering::Acquire), 1);
+        dual.close_and_fail_all(&Error::execution(ExecutionError::Closed, "test close"));
+        assert_eq!(dual.pending_queue_len.load(Ordering::Acquire), 0);
+        for r in 0..4 {
+            assert_eq!(dual.wide_queue_lens[r].load(Ordering::Acquire), 0);
+        }
+        drop(handles);
     }
 }
