@@ -76,8 +76,54 @@ def release_unused(*, generation=2):
     trim(0)
 
 
+_CGROUP_RECLAIMABLE_STAT_KEYS = frozenset({"inactive_file", "file_dirty", "file_writeback"})
+
+
+def _cgroup_reclaimable_file_bytes(directory: Path) -> int:
+    """Clean inactive file-backed page cache reclaimable under a cgroup-v2 directory.
+
+    Mirrors ``eos/src/unix.rs::clamp_cgroup_memory`` by degrading missing, unreadable,
+    malformed, or negative ``memory.stat`` entries to ``0`` credit so best-effort probes
+    (such as ``release_unused(generation=0)``) never fail hard. Preparation intentionally
+    subtracts ``file_dirty + file_writeback`` from ``inactive_file`` (stricter than
+    ``eos``'s raw ``inactive_file`` credit) so dirty checkpoint writeback is not treated as
+    immediately evictable during compiler worker admission.
+    """
+    try:
+        text = (directory / "memory.stat").read_text()
+    except OSError:
+        return 0
+    stats: dict[str, int] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or parts[0] not in _CGROUP_RECLAIMABLE_STAT_KEYS:
+            continue
+        if len(parts) != 2:
+            return 0
+        try:
+            value = int(parts[1])
+        except ValueError:
+            return 0
+        if value < 0:
+            return 0
+        stats[parts[0]] = value
+    return max(
+        0,
+        stats.get("inactive_file", 0)
+        - stats.get("file_dirty", 0)
+        - stats.get("file_writeback", 0),
+    )
+
+
 def _cgroup_available_bytes(cgroups=Path("/proc/self/cgroup"), mounts=Path("/proc/self/mountinfo")):
-    """Remaining memory under every visible finite cgroup-v2 ancestor limit."""
+    """Remaining memory under every visible finite cgroup-v2 ancestor limit.
+
+    Each ancestor's hierarchical ``memory.current`` is reduced by clean reclaimable
+    ``inactive_file`` bytes (``inactive_file - file_dirty - file_writeback`` clamped at
+    zero; see ``eos/src/unix.rs::clamp_cgroup_memory`` for the runtime counterpart) when
+    ``memory.stat`` is readable and well-formed, matching non-swap-backed cache that the
+    kernel can evict without swapping.
+    """
     group = next((Path(line.split(":", 2)[2]) for line in cgroups.read_text().splitlines()
                   if line.startswith("0::")), None)
     if group is None:
@@ -97,8 +143,10 @@ def _cgroup_available_bytes(cgroups=Path("/proc/self/cgroup"), mounts=Path("/pro
             try:
                 limit = (directory / "memory.max").read_text().strip()
                 if limit != "max":
+                    limit_bytes = int(limit)
                     used = int((directory / "memory.current").read_text())
-                    remaining.append(max(0, int(limit) - used))
+                    working_set = max(0, used - _cgroup_reclaimable_file_bytes(directory))
+                    remaining.append(max(0, limit_bytes - working_set))
             except FileNotFoundError:
                 pass
             if directory == mount:

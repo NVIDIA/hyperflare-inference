@@ -121,8 +121,8 @@ def test_cooperative_vision_validation_freezes_and_restores(tmp_path, monkeypatc
             assert all(not tuner.triton_meta.get('launch_pdl', False) for tuner in cooperative)
             super().register(bound)
 
-        def freeze(self, bound):
-            super().freeze(bound)
+        def freeze(self, bound, *, update_serialized=True):
+            super().freeze(bound, update_serialized=update_serialized)
             results = {}
             for identity, _, tuner in self.forwards[id(bound)][2].values():
                 result = inductor_tuning._selected(tuner)
@@ -597,7 +597,7 @@ def test_distributed_catalog_reconciles_real_conflicting_candidates(
             for identity, _, tuner in self.forwards[id(bound)][2].values():
                 self.candidates.setdefault(identity, [_portable(result) for result in tuner.compile_results])
 
-        def _reconcile_identities(self, bindings):
+        def _reconcile_identities(self, bindings, inventories=None):
             local = {key: tuner for key, _, tuner in bindings.values()}
             choices = self._gather({key: vars(inductor_tuning._selected(tuner).config)
                                    for key, tuner in local.items()})
@@ -612,7 +612,7 @@ def test_distributed_catalog_reconciles_real_conflicting_candidates(
                         self.injected += 1
                         break
                 assert self.injected == 1, 'fixture requires a real multi-candidate kernel'
-            return super()._reconcile_identities(bindings)
+            return super()._reconcile_identities(bindings, inventories=inventories)
 
     monkeypatch.setattr(inductor_tuning, 'InductorSelections', Probe)
     cache = ForwardCache(namespace={'model': 'shared-owner-tuning'},
