@@ -1048,6 +1048,65 @@ def main():
                     ),
                 ],
             )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::dsml_parameter_guard_worker_mask_recovery_protocol_stop_reasoning_cut_and_validate_prompt",
+                [
+                    (
+                        "dropped dsml_guard reasoning-cut advance",
+                        "        if let Some(guard) = &mut self.incoming.prompt.dsml_guard {\n"
+                        "            guard.advance_injected(close);\n"
+                        "        }",
+                        "        if let Some(_guard) = &mut self.incoming.prompt.dsml_guard {}",
+                        "reasoning-cut close must advance dsml_guard out of reasoning state",
+                    ),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/model/admission.rs",
+                "server::runtime::phase_tests::dsml_parameter_guard_worker_mask_recovery_protocol_stop_reasoning_cut_and_validate_prompt",
+                [
+                    (
+                        "dropped grammar + dsml_guard mutual exclusion",
+                        "    if prompt.grammar.is_some() && prompt.dsml_guard.is_some() {\n"
+                        "        return Err(\"request grammar cannot be combined with DSML parameter guarding\".into());\n"
+                        "    }",
+                        "    if false && prompt.grammar.is_some() && prompt.dsml_guard.is_some() {\n"
+                        "        return Err(\"request grammar cannot be combined with DSML parameter guarding\".into());\n"
+                        "    }",
+                        "validate_prompt must reject combining request grammar with dsml_guard",
+                    ),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/output/dsml.rs",
+                "output::dsml::",
+                [
+                    (
+                        "raised DSML guard MAX_INTERVENTIONS cap",
+                        "    const MAX_INTERVENTIONS: u8 = 16;",
+                        "    const MAX_INTERVENTIONS: u8 = u8::MAX;",
+                        "DsmlParameterGuard must terminate after MAX_INTERVENTIONS = 16 interventions",
+                    ),
+                    (
+                        "disabled DSML closed-schema exact key rejection",
+                        "            return declared_set.is_none_or(|set| !set.contains(key));",
+                        "            return false;",
+                        "closed_key_rejected must reject undeclared keys on closed-schema tools",
+                    ),
+                    (
+                        "disabled DSML oversize parameter duplicate check",
+                        "                            let sentinel = oversize_key_sentinel(nh1, nh2, nlen);\n"
+                        "                            if seen_keys.contains(&sentinel) {",
+                        "                            let sentinel = oversize_key_sentinel(nh1, nh2, nlen);\n"
+                        "                            if false && seen_keys.contains(&sentinel) {",
+                        "InOversizeParamName must reject duplicate >256 B parameter names",
+                    ),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[5][1], [
                 ("physical pending capacity", "lane.tokens.min(self.packed_token_capacity)", "lane.tokens",
                  "pending speculative advance must use physical capacity"),

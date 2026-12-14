@@ -395,6 +395,19 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   injects the unique legal control token (without logprobs) or parks for a
   single width-1 masked step (`one_shot_mask`), terminating cleanly via
   `Termination::ProtocolStop` on empty-frame spin or intervention-cap overflow.
+  Unconstrained DSML tool requests (without a request grammar or raw prompt,
+  with non-empty tools, `tool_choice != "none"`, and `｜DSML｜` present in
+  prepared `control_tokens`; disabled cleanly otherwise) attach a parallel lazy
+  `DsmlParameterGuard` with zero common-path device masking. Inside active
+  DSML invoke envelopes it blocks empty and duplicate parameter names for all
+  tools, and additionally enforces root-only declared parameter names for
+  inline closed-object schemas (`additionalProperties: false` without `$ref`,
+  combinators, `patternProperties`, or conditional/dependent keywords); on a
+  violation it parks for a single width-1 masked step (`one_shot_mask`), and
+  after `16` interventions (`MAX_INTERVENTIONS`) terminates via
+  `Termination::ProtocolStop` (buffered Chat/Messages responses omit the
+  unfinished call, while eagerly-streamed SSE responses end cleanly with
+  `"stop"`/`"end_turn"` after any already-streamed argument chunks).
 - **Multi-window vision & Anthropic specifics.** Accepts base64 PNG, JPEG,
   static WebP, and non-animated GIF (no remote fetch/animation). Images encode
   sequentially into bounded feature windows reused across chunked prefill via

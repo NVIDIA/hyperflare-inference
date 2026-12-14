@@ -224,6 +224,7 @@ impl Fixture {
             grammar: None,
             grammar_reasoning: None,
             tml_guard: None,
+            dsml_guard: None,
         }
     }
 
@@ -15249,4 +15250,412 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
         "Selene inbound pages should allocate in device VRAM after demotion"
     );
     worker.scheduler.cancel(handle).unwrap();
+}
+
+#[test]
+fn dsml_parameter_guard_worker_mask_recovery_protocol_stop_reasoning_cut_and_validate_prompt() {
+    use crate::model::contract::{GraphOperation, InputIndexing, ValueBinding, ValueSource};
+
+    let specials = &["<eos>", "</think>", "｜DSML｜"];
+    let texts = &[
+        "<",
+        "</",
+        "tool_calls>",
+        "invoke\u{0120}name=\"t\">",
+        "parameter\u{0120}name=\"",
+        "\">",
+        "parameter>",
+        "invoke>",
+    ];
+    let mut fixture = Fixture::with_template(b"{% mark %}{{ messages[0].content }}", specials, texts);
+    for graph in &mut fixture.config.contract.graphs {
+        if matches!(
+            graph.kind,
+            GraphOperation::Prefill
+                | GraphOperation::TerminalPrefill
+                | GraphOperation::ScoredPrefill
+                | GraphOperation::Decode
+                | GraphOperation::Speculative
+                | GraphOperation::Mixed
+                | GraphOperation::Resume
+        ) {
+            graph.inputs.push(ValueBinding {
+                buffer: "sampling_grammar_enabled".into(),
+                source: ValueSource::GrammarEnabled,
+                indexing: InputIndexing::RequestRow,
+                value_offset: 0,
+                padding: 0,
+                tensor: String::new(),
+                parameter: String::new(),
+            });
+        }
+    }
+    let tok = fixture.frontend.tokenizer();
+    let tid = |s: &str| tok.token_to_id(s).unwrap();
+    let eos = tid("<eos>");
+    let think_end = tid("</think>");
+    let dsml = tid("｜DSML｜");
+    let lt = tid("<");
+    let lt_slash = tid("</");
+    let calls_tail = tid("tool_calls>");
+    let invoke_open_tail = tid("invoke\u{0120}name=\"t\">");
+    let param_open_tail = tid("parameter\u{0120}name=\"");
+    let attr_close = tid("\">");
+    let param_close_tail = tid("parameter>");
+    let invoke_close_tail = tid("invoke>");
+    let tok_a = tid("a");
+    let tok_b = tid("b");
+    let controls = vec![
+        (think_end, "</think>".to_owned()),
+        (dsml, "｜DSML｜".to_owned()),
+    ];
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &controls,
+    )
+    .unwrap();
+    let make_guard = |start: crate::output::tagged::OutputStart| {
+        let mut declared = std::collections::HashMap::new();
+        declared.insert("t".to_owned(), vec!["a".to_owned()]);
+        let mut closed = std::collections::HashSet::new();
+        closed.insert("t".to_owned());
+        crate::output::dsml::DsmlParameterGuard::new(
+            compiler.tok_env(),
+            fixture.config.contract.vocabulary,
+            declared,
+            closed,
+            start,
+            &controls,
+            false,
+        )
+        .expect("controls include ｜DSML｜")
+    };
+
+    // 1. validate_prompt rejects combining request grammar or tml_guard with dsml_guard.
+    {
+        let (mut invalid, _) = fixture.incoming(vec![0], 8);
+        invalid.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+        invalid.prompt.dsml_guard = Some(make_guard(crate::output::tagged::OutputStart::Content));
+        let err = crate::model::admission::validate_prompt(&fixture.config, &invalid.prompt)
+            .err()
+            .expect("grammar + dsml_guard must be rejected");
+        assert!(err.to_string().contains("DSML parameter guarding"), "{err}");
+    }
+
+    // 2. Worker decode loop: undeclared closed-schema param triggers MaskSingleStep,
+    //    parks with one_shot_mask excluding `b` and allowing `a`, then recovers unconstrained.
+    {
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0], 32);
+        incoming.prompt.dsml_guard = Some(make_guard(crate::output::tagged::OutputStart::Content));
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let h0 = worker.active[0].as_ref().unwrap().request;
+        assert!(!worker.scheduler.request(h0).unwrap().grammar_constrained);
+
+        let mut seq = 1u64;
+        advance(&mut worker, GraphKind::Init, seq, None);
+        seq += 1;
+        advance(&mut worker, GraphKind::Prefill, seq, Some(lt));
+        seq += 1;
+        advance(&mut worker, GraphKind::Snapshot, seq, None);
+        seq += 1;
+        for &tok_id in &[dsml, calls_tail, lt, dsml, invoke_open_tail, lt, dsml, param_open_tail] {
+            advance(&mut worker, GraphKind::Decode, seq, Some(tok_id));
+            seq += 1;
+        }
+        // Undeclared parameter token `b` triggers MaskSingleStep and parks the request.
+        advance(&mut worker, GraphKind::Decode, seq, Some(tok_b));
+        seq += 1;
+        assert_eq!(worker.parked.len(), 1, "undeclared param must park with one_shot_mask");
+        let (parked_in, _) = worker.parked.front().unwrap();
+        let mask = parked_in
+            .one_shot_mask
+            .as_ref()
+            .expect("MaskSingleStep must install one_shot_mask");
+        let allowed = |id: u32| (mask[(id / 32) as usize] & (1i32 << (id % 32))) != 0;
+        assert!(!allowed(tok_b), "rejected undeclared param token `b` must be masked out");
+        assert!(allowed(tok_a), "declared param token `a` must remain allowed");
+
+        // Re-admit with one_shot_mask, emit declared `a`, verify recovery and EOS completion.
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let h1 = worker.active.iter().flatten().next().unwrap().request;
+        assert!(worker.scheduler.request(h1).unwrap().grammar_constrained);
+        advance(&mut worker, GraphKind::Restore, seq, None);
+        seq += 1;
+        advance(&mut worker, GraphKind::Prefill, seq, Some(tok_a));
+        seq += 1;
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, seq, None);
+            seq += 1;
+        }
+        for &tok_id in &[attr_close, tok_a, lt_slash, dsml, param_close_tail, lt_slash, dsml, invoke_close_tail, lt_slash, dsml, calls_tail] {
+            advance(&mut worker, GraphKind::Decode, seq, Some(tok_id));
+            seq += 1;
+        }
+        advance_eos(&mut worker, GraphKind::Decode, seq, eos);
+        seq += 1;
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, seq, None);
+        }
+        assert!(worker.publish().unwrap());
+
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            if let GenerationEvent::Finished { reason, termination, .. } = event {
+                finished = Some((reason, termination));
+            }
+        }
+        assert_eq!(finished, Some(("stop", crate::output::Termination::Eos)));
+    }
+
+    // 3. Repeated interventions reach MAX_INTERVENTIONS (16) and emit Termination::ProtocolStop
+    //    while flushing any held TextStops prefix.
+    {
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0], 64);
+        incoming.prompt.stop_strings = vec!["ax".to_owned()];
+        incoming.prompt.dsml_guard = Some(make_guard(crate::output::tagged::OutputStart::Content));
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let mut seq = 1u64;
+        advance(&mut worker, GraphKind::Init, seq, None);
+        seq += 1;
+        advance(&mut worker, GraphKind::Prefill, seq, Some(tok_a)); // "a" held by TextStops
+        seq += 1;
+        advance(&mut worker, GraphKind::Snapshot, seq, None);
+        seq += 1;
+        for &tok_id in &[lt, dsml, calls_tail, lt, dsml, invoke_open_tail, lt, dsml, param_open_tail] {
+            advance(&mut worker, GraphKind::Decode, seq, Some(tok_id));
+            seq += 1;
+        }
+        // 16 MaskSingleStep interventions + 17th Terminate -> ProtocolStop.
+        for i in 0..17 {
+            if i == 0 {
+                advance(&mut worker, GraphKind::Decode, seq, Some(tok_b));
+                seq += 1;
+            } else {
+                assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+                advance(&mut worker, GraphKind::Restore, seq, None);
+                seq += 1;
+                advance(&mut worker, GraphKind::Prefill, seq, Some(tok_b));
+                seq += 1;
+            }
+            if i < 16 {
+                assert_eq!(worker.parked.len(), 1, "intervention {i} must park");
+            } else {
+                assert!(worker.parked.is_empty(), "17th intervention must terminate");
+            }
+        }
+        let mut pieces = Vec::new();
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::Protocol(chunk) => pieces.extend(chunk),
+                GenerationEvent::Finished { reason, termination, .. } => {
+                    finished = Some((reason, termination));
+                }
+                GenerationEvent::ObservedToken { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(
+            pieces.iter().any(|p| matches!(p, crate::output::Piece::Text(t) if t.contains('a'))),
+            "held TextStops prefix must flush on ProtocolStop: {pieces:?}"
+        );
+        assert_eq!(finished, Some(("stop", crate::output::Termination::ProtocolStop)));
+    }
+
+    // 4. Active::close_reasoning injects `</think>` via dsml_guard.advance_injected so
+    //    DSML tool calls emitted after a thinking_token_budget cut are still guarded.
+    {
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, _generation) = fixture.incoming(vec![0], 1);
+        incoming.prompt.dsml_guard = Some(make_guard(crate::output::tagged::OutputStart::Reasoning));
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = Some(crate::model::contract::ReasoningParser {
+            kind: crate::model::contract::ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        incoming.prompt.reasoning_cut = Some(ReasoningCut {
+            close: vec![think_end],
+            after: 16,
+            output: Some(crate::output::OutputConfig {
+                syntax,
+                content: crate::output::tagged::OutputConfig {
+                    structured: false,
+                    start: crate::output::tagged::OutputStart::Reasoning,
+                    tools: vec![],
+                },
+                control_tokens: controls.clone(),
+            }),
+        });
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let mut seq = 0u64;
+        // Budget = 1 reasoning token (`a`) exhausts budget and injects `</think>`.
+        budget_pass(&mut worker, &mut seq, &[tok_a]);
+        assert_eq!(worker.parked.len(), 1, "reasoning cut must park into cut.after");
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let h1 = worker.active.iter().flatten().next().unwrap().request;
+        seq += 1;
+        advance(&mut worker, GraphKind::Restore, seq, None);
+        seq += 1;
+        advance(&mut worker, GraphKind::Prefill, seq, Some(lt));
+        seq += 1;
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, seq, None);
+            seq += 1;
+        }
+        for &tok_id in &[dsml, calls_tail, lt, dsml, invoke_open_tail, lt, dsml, param_open_tail] {
+            advance(&mut worker, GraphKind::Decode, seq, Some(tok_id));
+            seq += 1;
+        }
+        // Guard must have left `in_reasoning` via `advance_injected(think_end)` and catch `b`.
+        advance(&mut worker, GraphKind::Decode, seq, Some(tok_b));
+        assert_eq!(
+            worker.parked.len(),
+            1,
+            "dsml_guard must guard tool calls after reasoning_cut injects </think>"
+        );
+    }
+
+    // 5. Streaming Chat SSE vs buffered Chat semantics when `Termination::ProtocolStop`
+    //    halts an eagerly-streamed DSML tool call mid-arguments.
+    {
+        use crate::output::{Input, ModelOutput, dsml::DsmlOutput, tagged::OutputConfig};
+        use crate::server::inference::ToolChoice;
+        use crate::server::protocol::{Encoder, PromptUsage, Protocol};
+
+        let mut parser = DsmlOutput::<false>::new(OutputConfig {
+            structured: false,
+            start: crate::output::tagged::OutputStart::Content,
+            tools: vec![serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "t",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "a": { "type": "string" } }
+                    }
+                }
+            })],
+        });
+        let mut events = Vec::new();
+        for chunk in [
+            "<｜DSML｜tool_calls><｜DSML｜invoke name=\"t\">",
+            "<｜DSML｜parameter name=\"a\" string=\"true\">partial",
+        ] {
+            events.extend(parser.push(Input::Text(chunk)).unwrap());
+        }
+        events.extend(parser.finish(crate::output::Termination::ProtocolStop).unwrap());
+
+        let mut encoder = Encoder::new(
+            Protocol::Chat,
+            "chatcmpl-dsml-pstop".into(),
+            "test-model".into(),
+            0,
+            1,
+            vec![PromptUsage {
+                tokens: 1,
+                image_tokens: 0,
+            }],
+            vec![],
+            ToolChoice::Auto,
+            true,
+            false,
+            serde_json::Value::Null,
+        );
+        let mut streamed_frames = encoder.apply(0, events).unwrap();
+        streamed_frames.extend(
+            encoder
+                .finish(0, crate::output::Termination::ProtocolStop, 4, 0, None)
+                .unwrap(),
+        );
+        assert!(
+            streamed_frames
+                .iter()
+                .any(|f| f.data.to_string().contains("\"tool_calls\"")),
+            "streaming Chat SSE emits eager tool_calls delta before ProtocolStop"
+        );
+        assert!(
+            streamed_frames
+                .iter()
+                .any(|f| f.data["choices"][0]["finish_reason"] == "stop"),
+            "ProtocolStop terminates eagerly-streamed Chat SSE with finish_reason=stop"
+        );
+        let buffered = encoder.response();
+        assert_eq!(buffered["choices"][0]["finish_reason"], "stop");
+        assert!(
+            buffered["choices"][0]["message"].get("tool_calls").is_none(),
+            "buffered Chat omits unfinished DSML call on ProtocolStop"
+        );
+
+        // Verify matching `Protocol::Messages` buffered/streaming `ProtocolStop` semantics:
+        // unfinished first call closes with `stop_reason = "end_turn"` and omits the incomplete
+        // `tool_use` block; when an earlier call already completed, `stop_reason = "tool_use"`.
+        let mut msg_events = Vec::new();
+        let mut msg_parser = DsmlOutput::<false>::new(OutputConfig {
+            structured: false,
+            start: crate::output::tagged::OutputStart::Content,
+            tools: vec![serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "t",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "a": { "type": "string" } }
+                    }
+                }
+            })],
+        });
+        for chunk in [
+            "<｜DSML｜tool_calls><｜DSML｜invoke name=\"t\">",
+            "<｜DSML｜parameter name=\"a\" string=\"true\">partial",
+        ] {
+            msg_events.extend(msg_parser.push(Input::Text(chunk)).unwrap());
+        }
+        msg_events.extend(msg_parser.finish(crate::output::Termination::ProtocolStop).unwrap());
+        let mut msg_encoder = Encoder::new(
+            Protocol::Messages,
+            "msg-dsml-pstop".into(),
+            "test-model".into(),
+            0,
+            1,
+            vec![PromptUsage {
+                tokens: 1,
+                image_tokens: 0,
+            }],
+            vec![],
+            ToolChoice::Auto,
+            true,
+            false,
+            serde_json::Value::Null,
+        );
+        let _ = msg_encoder.apply(0, msg_events).unwrap();
+        let _ = msg_encoder
+            .finish(0, crate::output::Termination::ProtocolStop, 4, 0, None)
+            .unwrap();
+        let msg_buffered = msg_encoder.response();
+        assert_eq!(msg_buffered["stop_reason"], "end_turn");
+        assert!(
+            !msg_buffered["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["type"] == "tool_use"),
+            "buffered Messages must omit unfinished DSML tool_use on ProtocolStop"
+        );
+    }
 }

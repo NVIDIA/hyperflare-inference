@@ -184,6 +184,55 @@ pub(super) fn prepare_validated_inference(
     )
 }
 
+/// Returns the exact set of allowed parameter names when `schema` is an inline
+/// closed-object schema (`additionalProperties: false` without `$ref`, `$dynamicRef`,
+/// `$recursiveRef`, `patternProperties`, combinators, or conditional/dependent schemas
+/// that can declare or allow additional properties outside root `properties`).
+///
+/// Open or non-inline schemas return `None` so `DsmlParameterGuard` enforces only
+/// duplicate and empty parameter-key rejection without blocking valid schema-declared keys.
+fn inline_closed_schema_params(schema: &Value) -> Option<Vec<String>> {
+    let obj = schema.as_object()?;
+    if obj.get("additionalProperties").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    const NON_INLINE_SCHEMA_KEYWORDS: [&str; 12] = [
+        "$ref",
+        "$dynamicRef",
+        "$recursiveRef",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "patternProperties",
+        "dependentSchemas",
+        "dependencies",
+        "if",
+        "then",
+        "else",
+    ];
+    if NON_INLINE_SCHEMA_KEYWORDS
+        .iter()
+        .any(|key| obj.contains_key(*key))
+    {
+        return None;
+    }
+    match obj.get("properties") {
+        Some(Value::Object(props)) => {
+            if props
+                .keys()
+                .any(|k| k.len() > crate::output::dsml::MAX_KEY_BYTES)
+            {
+                return None;
+            }
+            Some(props.keys().cloned().collect())
+        }
+        // Absent `properties` on an explicit `"type": "object"` schema with no
+        // non-inline keywords is a zero-argument closed object schema.
+        None if obj.get("type").and_then(Value::as_str) == Some("object") => Some(Vec::new()),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_validated_inference_with_prefix(
     frontend: &Frontend,
@@ -516,6 +565,53 @@ pub(super) fn prepare_validated_inference_with_prefix(
     } else {
         None
     };
+    let dsml_guard = if grammar.is_none() && raw.is_none() {
+        output
+            .as_ref()
+            .filter(|out| {
+                out.syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::Dsml)
+                    && !request.tools.is_empty()
+                    && request.tool_choice != ToolChoice::None
+                    && out
+                        .control_tokens
+                        .iter()
+                        .any(|(_, text)| text == crate::output::dsml::CONTROL_MARKERS[1])
+            })
+            .and_then(|out| {
+                // `DsmlParameterGuard` enforces declared parameter names only for inline
+                // closed-object schemas (`additionalProperties: false` without `$ref`,
+                // combinators, `patternProperties`, or conditional/dependent schemas);
+                // skip per-property allocations for open or non-inline schemas.
+                let mut declared_params = std::collections::HashMap::new();
+                let mut closed_schema_tools = std::collections::HashSet::new();
+                for tool in &request.tools {
+                    if let Some(params) = inline_closed_schema_params(&tool.parameters) {
+                        let native_name = tool.native_name();
+                        declared_params.insert(native_name.clone(), params);
+                        closed_schema_tools.insert(native_name);
+                    }
+                }
+                let spaced = out
+                    .syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.tag_separator == " ");
+                crate::output::dsml::DsmlParameterGuard::new(
+                    compiler.tok_env(),
+                    config.contract.vocabulary,
+                    declared_params,
+                    closed_schema_tools,
+                    out.content.start,
+                    &out.control_tokens,
+                    spaced,
+                )
+            })
+    } else {
+        None
+    };
     let preserve_message_anchor = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
@@ -535,6 +631,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
             grammar,
             grammar_reasoning,
             tml_guard,
+            dsml_guard,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts
@@ -1339,3 +1436,315 @@ mod recipient_tests;
 #[cfg(test)]
 #[path = "request/tml_tests.rs"]
 mod tml_tests;
+
+#[cfg(test)]
+mod dsml_guard_tests {
+    use super::*;
+
+    #[test]
+    fn dsml_guard_preserves_open_vs_closed_schema_enforcement() {
+        use crate::frontend::{Asset, FrontendAssets};
+        use crate::server::inference::{Input, Message, Options, Part, Request, Role, Tool};
+        use sha2::{Digest, Sha256};
+
+        static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "flare-req-dsml-guard-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let tokenizer = crate::grammar::tests::byte_tokenizer_with(&[
+            "<think>",
+            "</think>",
+            "｜DSML｜",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+        ]);
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset(
+                    "tokenizer.json",
+                    tokenizer.to_string(false).unwrap().as_bytes(),
+                ),
+                tokens: Default::default(),
+                chat_template: Some(asset(
+                    "chat_template.jinja",
+                    "{% mark %}<｜User｜>{{ messages[0].content }}<｜Assistant｜>".as_bytes(),
+                )),
+            },
+            Map::new(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let mut contract: crate::model::PreparedContract = serde_json::from_str(include_str!(
+            "../../tests/support/contracts/deepseek41.json"
+        ))
+        .unwrap();
+        contract.frontend.image_layout = None;
+        contract.frontend.image_tokens = None;
+        contract.vocabulary = 320;
+        contract.input_vocabulary = 320;
+        contract.vision.max_images = 0;
+        let config = ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 4096,
+            contract,
+            model_id: "dsml-guard-fixture".into(),
+            identity: [0; 32],
+            limits: crate::scheduler::SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 4096,
+                pages: 8192,
+                snapshots: 16,
+            },
+            device_pages: None,
+            eos_token_ids: vec![256, 257],
+            sampling_ranges: Default::default(),
+            sampling_defaults: Default::default(),
+            max_new_tokens: 2048,
+            speculative_widths: vec![],
+            speculative_fixed_width: None,
+            speculative_token_capacity: 512,
+            decode_weight_bytes: 0,
+        };
+
+        let compiler =
+            crate::grammar::GrammarCompiler::new(frontend.tokenizer(), 320, &[256, 257], &[])
+                .unwrap();
+
+        let request = Request {
+            input: Input::Conversation(vec![Message {
+                role: Role::User,
+                parts: vec![Part::Text("hi".into())],
+                phase: None,
+            }]),
+            checkpoint_hints: vec![],
+            options: Options::default(),
+            tools: vec![
+                Tool {
+                    name: "open_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "open schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}, "b": {"type": "string"}}
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+                Tool {
+                    name: "closed_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "closed schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {"only": {"type": "string"}},
+                        "additionalProperties": false
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+                Tool {
+                    name: "ref_closed_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "non-inline $ref closed schema".into(),
+                    parameters: serde_json::json!({
+                        "$ref": "#/$defs/Args",
+                        "additionalProperties": false,
+                        "$defs": {
+                            "Args": {
+                                "type": "object",
+                                "properties": {"from_ref": {"type": "string"}}
+                            }
+                        }
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+                Tool {
+                    name: "allof_closed_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "combinator closed schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "allOf": [{"properties": {"from_allof": {"type": "string"}}}],
+                        "additionalProperties": false
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+                Tool {
+                    name: "pattern_closed_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "patternProperties closed schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {"fixed": {"type": "string"}},
+                        "patternProperties": {"^x_": {"type": "string"}},
+                        "additionalProperties": false
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+                Tool {
+                    name: "zero_arg_closed_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "zero-arg closed schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": false
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+            ],
+            tool_choice: ToolChoice::Auto,
+            parallel_tool_calls: true,
+            choices: 1,
+        };
+        let prepared = prepare_validated_inference(
+            &frontend, None, &compiler, &config, &request, 0, false, None,
+        )
+        .unwrap();
+        let mut guard = prepared.prompt.dsml_guard.expect("dsml guard enabled");
+        let dsml_id = frontend.encode("｜DSML｜", false).unwrap()[0];
+        let encode_dsml = |s: &str| -> Vec<u32> {
+            let mut out = Vec::new();
+            for (i, part) in s.split("｜DSML｜").enumerate() {
+                if i > 0 {
+                    out.push(dsml_id);
+                }
+                if !part.is_empty() {
+                    out.extend(frontend.encode(part, false).unwrap());
+                }
+            }
+            out
+        };
+        // Open-schema tool allows arbitrary unseen parameter names.
+        for tok in encode_dsml(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"open_tool\"><｜DSML｜ parameter name=\"extra\">ok</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ) {
+            assert!(matches!(
+                guard.check(tok),
+                crate::output::tml::TmlGuardDecision::Allow
+            ));
+        }
+        // Non-inline schemas ($ref, allOf, patternProperties) with `additionalProperties: false`
+        // must NOT block valid parameters declared outside root `properties`.
+        for invoke in [
+            "<｜DSML｜ invoke name=\"ref_closed_tool\"><｜DSML｜ parameter name=\"from_ref\">ok</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"allof_closed_tool\"><｜DSML｜ parameter name=\"from_allof\">ok</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"pattern_closed_tool\"><｜DSML｜ parameter name=\"x_dyn\">ok</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ] {
+            for tok in encode_dsml(invoke) {
+                assert!(
+                    matches!(guard.check(tok), crate::output::tml::TmlGuardDecision::Allow),
+                    "non-inline closed schema must not block valid parameter in {invoke}"
+                );
+            }
+        }
+        // Zero-arg closed schema allows immediate close without parameters, and masks any parameter attempt.
+        for tok in encode_dsml("<｜DSML｜ invoke name=\"zero_arg_closed_tool\"></｜DSML｜ invoke>") {
+            assert!(matches!(
+                guard.check(tok),
+                crate::output::tml::TmlGuardDecision::Allow
+            ));
+        }
+        // Closed-schema tool rejects undeclared parameter name `bad` before closing quote.
+        let mut masked = false;
+        for tok in
+            encode_dsml("<｜DSML｜ invoke name=\"closed_tool\"><｜DSML｜ parameter name=\"bad\"")
+        {
+            if matches!(
+                guard.check(tok),
+                crate::output::tml::TmlGuardDecision::MaskSingleStep(_)
+            ) {
+                masked = true;
+                break;
+            }
+        }
+        assert!(masked, "closed_tool must mask undeclared parameter name");
+    }
+
+    #[test]
+    fn inline_closed_schema_params_excludes_non_inline_keywords_and_accepts_simple_closed_objects() {
+        assert_eq!(
+            inline_closed_schema_params(&serde_json::json!({
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "additionalProperties": false
+            })),
+            Some(vec!["a".to_owned()])
+        );
+        assert_eq!(
+            inline_closed_schema_params(&serde_json::json!({
+                "type": "object",
+                "additionalProperties": false
+            })),
+            Some(Vec::new())
+        );
+        for non_inline in [
+            serde_json::json!({"$ref": "#/$defs/A", "additionalProperties": false}),
+            serde_json::json!({"$dynamicRef": "#A", "additionalProperties": false}),
+            serde_json::json!({"$recursiveRef": "#", "additionalProperties": false}),
+            serde_json::json!({"type": "object", "allOf": [{"properties": {"a": {}}}], "additionalProperties": false}),
+            serde_json::json!({"type": "object", "anyOf": [{"properties": {"a": {}}}], "additionalProperties": false}),
+            serde_json::json!({"type": "object", "oneOf": [{"properties": {"a": {}}}], "additionalProperties": false}),
+            serde_json::json!({"type": "object", "properties": {"a": {}}, "patternProperties": {"^x_": {}}, "additionalProperties": false}),
+            serde_json::json!({"type": "object", "dependentSchemas": {"a": {}}, "additionalProperties": false}),
+            serde_json::json!({"type": "object", "dependencies": {"a": {}}, "additionalProperties": false}),
+            serde_json::json!({"type": "object", "if": {}, "then": {}, "additionalProperties": false}),
+            serde_json::json!({"type": "object", "else": {}, "additionalProperties": false}),
+            serde_json::json!({"type": "object", "properties": "invalid", "additionalProperties": false}),
+            serde_json::json!({"additionalProperties": false}),
+            serde_json::json!({"type": "object", "properties": {"a": {}}, "additionalProperties": true}),
+            serde_json::json!({"type": "object", "properties": {"k".repeat(crate::output::dsml::MAX_KEY_BYTES + 1): {"type": "string"}}, "additionalProperties": false}),
+        ] {
+            assert_eq!(
+                inline_closed_schema_params(&non_inline),
+                None,
+                "schema must not be treated as inline closed-object: {non_inline}"
+            );
+        }
+    }
+}

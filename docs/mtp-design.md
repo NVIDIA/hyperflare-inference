@@ -138,6 +138,12 @@ decoding via `decide_grammar_transition` (in-place toggle on cores binding
 the slot is already preempted, failed, or finishing). On a singleton recovery
 it injects the legal control token and parks unconstrained; on empty-frame spin
 or intervention cap it terminates cleanly via `Termination::ProtocolStop`.
+Unconstrained DSML tool requests (when `｜DSML｜` is registered in prepared
+`control_tokens`) attach `DsmlParameterGuard` using the exact same lazy
+`one_shot_mask` park/toggle path (`grammar_constrained = false` on the common
+path; `MAX_INTERVENTIONS = 16 -> Termination::ProtocolStop`, omitting
+unfinished calls on buffered responses while closing eagerly-streamed SSE
+responses cleanly).
 
 Host-evaluated custom stops (stop strings and token sequences) run at full
 speculative widths with two-frame pipelining and no feedback barrier. On
