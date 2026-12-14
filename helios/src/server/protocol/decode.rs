@@ -650,7 +650,7 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
     };
     if let Some(effort) = effort.filter(|v| !v.is_null()) {
         let native = match effort.as_str() {
-            Some("none") => {
+            Some("none" | "disabled") => {
                 options
                     .template
                     .insert("enable_thinking".into(), false.into());
@@ -662,7 +662,7 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
                 Some(Effort::Medium)
             }
             Some("medium" | "high") => Some(Effort::High),
-            Some("xhigh" | "max") => Some(Effort::Max),
+            Some("xhigh" | "max" | "ultra" | "persistent") => Some(Effort::Max),
             _ if protocol == Protocol::Chat && !chat_nested_effort => None,
             _ => return Err("unsupported reasoning effort".into()),
         };
