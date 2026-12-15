@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use flare_helios::execution::roce_fabric::{Selection, Shape};
+use flare_helios::execution::roce_fabric::{MAX_RAILS, Selection, Shape};
 use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
@@ -1436,11 +1436,11 @@ pub struct ServingOptions {
     #[arg(long, help_heading = "Multi-host options")]
     pub roce_switch_only: bool,
 
-    /// Logical RoCE rails used when the core was prepared. Defaults to physical route count.
+    /// Logical RoCE rails used when the core was prepared. Must match the core's captured count.
     #[arg(
         long,
         value_name = "N",
-        value_parser = clap::value_parser!(u64).range(1..=2),
+        value_parser = clap::value_parser!(u64).range(1..=MAX_RAILS as u64),
         help_heading = "Multi-host options"
     )]
     pub roce_core_rails: Option<u64>,

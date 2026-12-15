@@ -100,13 +100,19 @@ is independent of the preparation fabric:
   cables only when LLDP identifies them); peers follow rank zero for distribution and abort
   on disagreement during transport connect.
 - `--roce-core-rails N` sets the logical rail count used by a prepared core (`1` or `2`).
-  Omitted, it matches the discovered physical route count. For a mesh core prepared with
-  two rails, `--roce-core-rails 2` can reuse one physical route for both logical rails;
-  each repeated route must identify the same local and remote HCA. All ranks must select
-  the same value. Reusing routes is not supported for ring or chain topologies. This
-  setting does not increase network bandwidth or change a core's captured kernels.
-- `Connect RoCE transport` logs local rail devices and an inferred `direct` marker per peer
-  based on subnet/LLDP evidence, not verified reachability.
+  Omitted, it matches the discovered physical route count. The core does not record the
+  count its kernels captured, so the operator must supply that exact count when it differs
+  from the discovered routes. A wrong count changes collective flag addresses and can
+  time out or produce incorrect data; serving cannot reject that mismatch at startup.
+  A two-rail mesh core can use one physical route with `--roce-core-rails 2`, provided
+  each repeated route identifies the same local and remote HCA. A one-rail core on a
+  two-port fabric can use `--roce-core-rails 1`, leaving the second route unused. All
+  ranks must select the same value. Route reuse is supported only for mesh topology.
+  It doubles per-peer work requests and completions on the shared HCA without increasing
+  network bandwidth or changing captured kernels.
+- `Connect RoCE transport` logs discovered physical route devices and an inferred `direct`
+  marker per peer based on subnet/LLDP evidence, not verified reachability. A listed device
+  may remain unused when the core has fewer logical rails than physical routes.
 
 ### RoCE devices and traffic class
 

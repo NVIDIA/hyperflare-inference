@@ -2627,11 +2627,21 @@ impl<B: VerbsBackend> RoceProxy<B> {
                         return Err(format!("invalid route to rank {p} rail {k}: {h} -> {r}"));
                     }
                     for j in 0..k {
-                        if c.rail_hca[p][j] == h as usize
-                            && routes[(p * n_rail + j) * 2 + 1] != r
-                        {
+                        let same_local = c.rail_hca[p][j] == h as usize;
+                        let same_remote = routes[(p * n_rail + j) * 2 + 1] == r;
+                        if same_local && !same_remote {
                             return Err(format!(
                                 "rank {p} rails {j} and {k} share HCA {h} with different remote HCAs"
+                            ));
+                        }
+                        if same_remote && !same_local {
+                            return Err(format!(
+                                "rank {p} rails {j} and {k} share remote HCA {r} with different local HCAs"
+                            ));
+                        }
+                        if same_local && (c.ring.is_some() || c.hairpin_pacing) {
+                            return Err(format!(
+                                "rank {p} rails {j} and {k} cannot reuse an HCA with ring or hairpin pacing"
                             ));
                         }
                     }
@@ -2756,6 +2766,20 @@ impl<B: VerbsBackend> RoceProxy<B> {
                     c.world,
                     peers.len()
                 ));
+            }
+            if c.n_rail > 1 {
+                for (p, &marked) in peers.iter().enumerate() {
+                    if p != c.rank
+                        && marked != 0
+                        && (1..c.n_rail).any(|k| {
+                            (0..k).any(|j| c.rail_hca[p][j] == c.rail_hca[p][k])
+                        })
+                    {
+                        return Err(format!(
+                            "rank {p} cannot enable hairpin pacing with reused HCAs"
+                        ));
+                    }
+                }
             }
             let mut any = false;
             for p in 0..c.world {

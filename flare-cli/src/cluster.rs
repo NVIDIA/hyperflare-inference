@@ -97,8 +97,9 @@ fn open(
 fn connected(transport: &RoceTransport) -> String {
     let topology = transport.topology();
     format!(
-        "{} core rails over {} physical rail{} per {}{}{}: {}",
+        "{} core rail{} over {} physical rail{} per {}{}{}; physical routes: {}",
         transport.core_rails(),
+        if transport.core_rails() == 1 { "" } else { "s" },
         topology.rails,
         if topology.rails == 1 { "" } else { "s" },
         match topology.shape {

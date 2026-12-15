@@ -72,7 +72,11 @@ fn routes_for_proxy(topology: &Topology, rank: usize, core_rails: usize) -> Resu
             let (local, remote) = if peer == rank || topology.shape.relays() && links.is_empty() {
                 (0, 0)
             } else {
-                links[rail % links.len()]
+                let count = links.len();
+                if count == 0 {
+                    return Err(failure(format!("RoCE topology has no route to rank {peer}")));
+                }
+                links[rail % count]
             };
             routes.extend([local as i32, remote as i32]);
         }
@@ -88,6 +92,7 @@ pub struct RoceTransport {
     seq_abi: RoceSeqAbi,
     topology: Topology,
     core_rails: usize,
+    routes: Vec<i32>,
     // Base pointer of the live control page (`ctrl_off`, 4 KiB for V14U32, 8 KiB for V15U64).
     control: *const u8,
 }
@@ -169,7 +174,7 @@ impl RoceTransport {
             }
         }
         let core_rails = core_rails.unwrap_or(topology.rails);
-        routes_for_proxy(topology, spec.rank, core_rails)?;
+        let routes = routes_for_proxy(topology, spec.rank, core_rails)?;
         if topology.direct.len() != spec.world {
             return Err(failure(format!(
                 "RoCE topology has {} direct-link flags for {} ranks",
@@ -244,6 +249,7 @@ impl RoceTransport {
             seq_abi,
             topology: topology.clone(),
             core_rails,
+            routes,
             control: (spec.region_address + spec.ctrl_offset) as *const u8,
         })
     }
@@ -275,9 +281,8 @@ impl RoceTransport {
     /// Connect every peer's rails from all ranks' records, in rank order, and start posting.
     pub fn connect(&mut self, records: &[Vec<u8>]) -> Result<()> {
         let joined = peer_blobs(records, self.spec.world, self.seq_abi.wire_abi())?;
-        let routes = routes_for_proxy(&self.topology, self.spec.rank, self.core_rails)?;
         self.proxy
-            .connect(&joined, &routes, self.core_rails)
+            .connect(&joined, &self.routes, self.core_rails)
             .map_err(|err| failure(format!("RoCE queue-pair connect failed: {err}")))?;
         self.proxy
             .start()
@@ -445,6 +450,10 @@ mod tests {
         ring.rails = 1;
         ring.routes = vec![vec![], vec![(0, 0)], vec![], vec![(0, 0)]];
         assert!(routes_for_proxy(&ring, 0, 2).is_err());
+        let mut mesh = topology.clone();
+        mesh.shape = Shape::Mesh;
+        mesh.routes[1].clear();
+        assert!(routes_for_proxy(&mesh, 0, 2).is_err());
     }
 
     fn specification_for_abi(proxy_abi: u32) -> (Vec<u8>, RoceSpec, Topology) {

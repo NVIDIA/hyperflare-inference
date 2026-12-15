@@ -937,15 +937,27 @@ fn oneshot_mesh_and_cpu_ring_relay_deliver_exact_bytes() {
     }
 }
 
-#[test]
-fn shared_local_hca_rejects_different_remote_hcas() {
+#[derive(Clone, Copy)]
+enum RouteMode {
+    Mesh,
+    Ring,
+    Hairpin,
+    HairpinAfterConnect,
+}
+
+fn route_error(
+    local_hcas: &[&str],
+    remote_hcas: &[&str],
+    peer_routes: [(i32, i32); 2],
+    mode: RouteMode,
+) -> String {
     let layout = roce_layout_for_abi(RoceSeqAbi::V14U32, 2, 4096, 0, 0).unwrap();
     let fabric = MockVerbs::new(false);
     let mut regions: Vec<_> = (0..2)
         .map(|_| AlignedRegion::new_zeroed(layout.total_bytes as usize))
         .collect();
     let mut proxies = Vec::new();
-    for (rank, hcas) in [(0, vec!["mlx5_0"]), (1, vec!["mlx5_0", "mlx5_1"])] {
+    for (rank, hcas) in [local_hcas, remote_hcas].into_iter().enumerate() {
         fabric.set_current_rank(rank);
         fabric.register_region_addr(regions[rank].as_ptr() as usize);
         let proxy = unsafe {
@@ -968,12 +980,68 @@ fn shared_local_hca_rejects_different_remote_hcas() {
         .unwrap();
         proxies.push(proxy);
     }
+    if matches!(mode, RouteMode::Ring) {
+        for proxy in &proxies {
+            proxy.enable_ring().unwrap();
+        }
+    }
+    if matches!(mode, RouteMode::Hairpin) {
+        proxies[0].set_hairpin_peers(&[0, 1]).unwrap();
+    }
     let blobs: Vec<_> = proxies.iter().flat_map(|proxy| proxy.local_blob().unwrap()).collect();
-    let error = proxies[0]
-        .connect(&blobs, &[0, 0, 0, 0, 0, 0, 0, 1], 2)
-        .unwrap_err();
+    let routes = [
+        0,
+        0,
+        0,
+        0,
+        peer_routes[0].0,
+        peer_routes[0].1,
+        peer_routes[1].0,
+        peer_routes[1].1,
+    ];
+    let error = if matches!(mode, RouteMode::HairpinAfterConnect) {
+        proxies[0].connect(&blobs, &routes, 2).unwrap();
+        proxies[0].set_hairpin_peers(&[0, 1]).unwrap_err()
+    } else {
+        proxies[0].connect(&blobs, &routes, 2).unwrap_err()
+    };
+    error
+}
+
+#[test]
+fn shared_local_hca_rejects_different_remote_hcas() {
+    let error = route_error(
+        &["mlx5_0"],
+        &["mlx5_0", "mlx5_1"],
+        [(0, 0), (0, 1)],
+        RouteMode::Mesh,
+    );
     assert!(error.contains("different remote HCAs"), "{error}");
-    drop(proxies);
+}
+
+#[test]
+fn shared_remote_hca_rejects_different_local_hcas() {
+    let error = route_error(
+        &["mlx5_0", "mlx5_1"],
+        &["mlx5_0"],
+        [(0, 0), (1, 0)],
+        RouteMode::Mesh,
+    );
+    assert!(error.contains("share remote HCA"), "{error}");
+}
+
+#[test]
+fn ring_rejects_reused_hca() {
+    let error = route_error(&["mlx5_0"], &["mlx5_0"], [(0, 0), (0, 0)], RouteMode::Ring);
+    assert!(error.contains("ring"), "{error}");
+}
+
+#[test]
+fn hairpin_rejects_reused_hca_before_and_after_connect() {
+    for mode in [RouteMode::Hairpin, RouteMode::HairpinAfterConnect] {
+        let error = route_error(&["mlx5_0"], &["mlx5_0"], [(0, 0), (0, 0)], mode);
+        assert!(error.contains("hairpin"), "{error}");
+    }
 }
 
 #[test]
@@ -1403,8 +1471,26 @@ fn enable_ring_partial_reg_mr_failure_deregisters_before_free() {
 
 #[test]
 fn pause_drain_reset_resume_supports_multiple_rollovers_across_mesh_ring_and_chain() {
-    for ring_mode in [None, Some(false), Some(true)] {
-        let cluster = MockCluster::new(4, 2, 4096, 8192, 4096, ring_mode, None, None, true);
+    for (ring_mode, hcas) in [(None, 2), (None, 1), (Some(false), 2), (Some(true), 2)] {
+        let cluster = if hcas == 1 {
+            MockCluster::build(
+                RoceSeqAbi::V14U32,
+                4,
+                2,
+                4096,
+                8192,
+                4096,
+                None,
+                None,
+                None,
+                true,
+                0,
+                None,
+                1,
+            )
+        } else {
+            MockCluster::new(4, 2, 4096, 8192, 4096, ring_mode, None, None, true)
+        };
 
         for cycle in 0..3usize {
             // Op 1: KIND_ONESHOT
@@ -1835,6 +1921,30 @@ fn run_abi15_oneshot(cluster: &MockCluster, world: usize, seq: u64, nbytes: u32,
 fn abi15_dual_rail_single_hca_delivers_exact_bytes() {
     let cluster = MockCluster::dual_rail_single_hca(RoceSeqAbi::V15U64, 4);
     run_abi15_oneshot(&cluster, 4, 1, 256, 0);
+}
+
+#[test]
+fn abi15_dual_rail_single_hca_handles_pipeline_varlen_and_backpressure() {
+    let cluster = MockCluster::build(
+        RoceSeqAbi::V15U64,
+        4,
+        2,
+        4096,
+        8192,
+        4096,
+        None,
+        None,
+        None,
+        true,
+        0,
+        None,
+        1,
+    );
+    run_abi15_oneshot(&cluster, 4, 1, 256, 1);
+    run_abi15_pipe(&cluster, 4, 2, KIND_REDUCE_SCATTER, 4096, 32, 2);
+    run_abi15_pipe(&cluster, 4, 3, KIND_TWOSHOT, 4096, 32, 2);
+    run_abi15_pipe(&cluster, 4, 4, KIND_GATHER_SHARDS, 4096, 32, 2);
+    run_abi15_varlen(&cluster, 4, 5, 3);
 }
 
 fn run_abi15_pipe(
