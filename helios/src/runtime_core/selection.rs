@@ -1287,7 +1287,7 @@ pub(super) struct PruneAllocation<'a> {
 /// deployment sizing from `RankBody` metadata, so both apply one keep rule
 /// ([`allocation_keep_masks`]).
 pub(super) struct PruneRank<'a> {
-    roots: Vec<&'a str>,
+    roots: HashSet<&'a str>,
     allocations: Vec<PruneAllocation<'a>>,
     /// Relocation targets of every allocation, concatenated in allocation order.
     relocation_targets: Vec<&'a str>,
@@ -1305,16 +1305,14 @@ impl<'a> PruneRank<'a> {
         reachability: impl IntoIterator<Item = &'a [String]>,
         roce_addresses: &'a [u64],
     ) -> Option<Self> {
-        let mut roots = Vec::new();
-        let mut any_graph = false;
+        let mut roots = HashSet::new();
         for allocations in reachability {
             if allocations.is_empty() {
                 return None;
             }
-            any_graph = true;
             roots.extend(allocations.iter().map(String::as_str));
         }
-        any_graph.then(|| Self {
+        (!roots.is_empty()).then(|| Self {
             roots,
             allocations: Vec::new(),
             relocation_targets: Vec::new(),
@@ -1346,7 +1344,7 @@ impl<'a> PruneRank<'a> {
 
     /// Keep the named allocation and, transitively, its relocation targets.
     pub(super) fn keep(&mut self, name: &'a str) {
-        self.roots.push(name);
+        self.roots.insert(name);
     }
 
     pub(super) fn add_allocation(
@@ -1371,9 +1369,8 @@ impl<'a> PruneRank<'a> {
 /// allocations; on a single-rank cluster member, every peer import and every device allocation
 /// exported to peers (`exported_peer_addresses`); and relocation targets of kept allocations,
 /// transitively. Across ranks, a kept peer import at an address keeps the device allocation at
-/// that address on every owning rank. An owner kept only that way that carries initialized data
-/// keeps every allocation on its rank, because its bytes can hold pointers that no retained local
-/// graph accounts for.
+/// that address on every owning rank. An initialized owner can hold raw pointers used only by
+/// peers, even when a local buffer also pins the owner. Keep its entire rank in that case.
 pub(super) fn allocation_keep_masks(
     ranks: &[PruneRank<'_>],
     single_rank_cluster: bool,
@@ -1434,6 +1431,11 @@ pub(super) fn allocation_keep_masks(
                             && allocation
                                 .address
                                 .is_some_and(|address| exported_peer_addresses.contains(&address))));
+                if pinned_cluster_peer && allocation.initialized {
+                    pending.clear();
+                    keep.fill(true);
+                    return keep;
+                }
                 if allocation.runtime_sized
                     || allocation.memory == Some(Memory::MappedHost)
                     || backs_roce
@@ -1458,28 +1460,24 @@ pub(super) fn allocation_keep_masks(
                 .collect();
             let mut changed = false;
             for ((rank, index), keep) in ranks.iter().zip(&indices).zip(&mut masks) {
-                let mut initialized_owner = false;
+                if keep.iter().all(|&kept| kept) {
+                    continue;
+                }
                 for (position, allocation) in rank.allocations.iter().enumerate() {
-                    if !keep[position]
-                        && allocation.memory == Some(Memory::Device)
-                        && allocation
-                            .address
-                            .is_some_and(|address| needed_peer_addresses.contains(&address))
+                    if allocation.memory == Some(Memory::Device)
+                        && allocation.address.is_some_and(|a| needed_peer_addresses.contains(&a))
                     {
-                        initialized_owner |= allocation.initialized;
+                        if allocation.initialized {
+                            keep.fill(true);
+                            pending.clear();
+                            changed = true;
+                            break;
+                        }
                         mark(keep, &mut pending, position);
                     }
                 }
-                if pending.is_empty() {
-                    continue;
-                }
-                changed = true;
-                if initialized_owner {
-                    keep.fill(true);
-                    pending.clear();
-                } else {
-                    close_relocations(rank, index, keep, &mut pending);
-                }
+                changed |= !pending.is_empty();
+                close_relocations(rank, index, keep, &mut pending);
             }
             if !changed {
                 break;
@@ -1770,6 +1768,37 @@ mod tests {
 
     fn config() -> Value {
         serde_json::json!({"speculative_token_capacity": 24, "speculative_widths": [1,2,3,4,5,6], "speculative_fixed_width": null})
+    }
+
+    #[test]
+    fn disabling_speculation_with_a_no_op_chunk_limit_keeps_draft_storage() {
+        let mut rank = core();
+        rank.execution.as_mut().unwrap().graphs.push(wire::ExecutionGraph {
+            name: "prefill".into(),
+            kind: "prefill".into(),
+            sampling_mode: "general".into(),
+            batch_capacity: 1,
+            token_capacity: 2048,
+            ..Default::default()
+        });
+        refresh_graph_resources(&mut rank);
+        for graph in &mut rank.graphs {
+            graph.allocations.push("weights".into());
+            if graph.name.starts_with("speculative") {
+                graph.allocations.push("mtp-weights".into());
+            }
+        }
+        let mut cfg = config();
+        cfg["prefill_chunk_size"] = 2048.into();
+        LoadOptions {
+            mtp_draft_tokens: Some(0),
+            max_prefill_chunk: Some(2048),
+            ..Default::default()
+        }
+        .select(std::slice::from_mut(&mut rank), &mut cfg)
+        .unwrap();
+        assert!(!rank.graphs.iter().any(|g| g.name.starts_with("speculative")));
+        assert!(rank.allocations.iter().any(|a| a.name == "mtp-weights"));
     }
 
     #[test]
@@ -4239,6 +4268,56 @@ mod modal_and_reachability_pruning_tests {
     }
 
     #[test]
+    #[ignore = "requires FLARE_PRUNING_TEST_CORE exported by pruning_core_fixture.py on the assigned GPU"]
+    fn exported_graph_pruning_releases_private_mappings_and_replays() {
+        use crate::runtime_core::{NativeResources, payload::Files, protection::AuthorizedKind, test_support};
+        use std::time::Duration;
+
+        let root = std::path::PathBuf::from(std::env::var_os("FLARE_PRUNING_TEST_CORE").unwrap());
+        for (no_vision, max_prefill_chunk) in [(false, None), (true, None), (false, Some(64)), (true, Some(64))] {
+            let AuthorizedKind::Payload(payload) = test_support::authorize(root.join("core")).kind else {
+                panic!("pruning fixture must publish a signed payload core");
+            };
+            let (files, mut ranks) = payload.into_parts();
+            let core = &ranks[0];
+            core.validate().unwrap();
+            files.validate(core).unwrap();
+            let mapping = |name: &str| {
+                let graph = core.graphs.iter().find(|g| g.name == name).unwrap();
+                let [allocation] = graph.allocations.as_slice() else {
+                    panic!("{name} must touch one mapping");
+                };
+                allocation.clone()
+            };
+            let targets = [
+                ("short", mapping("short"), 64, true),
+                ("long", mapping("long"), 128, max_prefill_chunk.is_none()),
+                ("image", mapping("image"), 64, !no_vision),
+            ];
+            let options = LoadOptions { no_vision, max_prefill_chunk, ..Default::default() };
+            options.select(&mut ranks, &mut serde_json::json!({"prefill_chunk_size": 128})).unwrap();
+            // SAFETY: the fixture owns the signed graphs and binds every kernel to its recorded VMM range.
+            let owner = unsafe { NativeResources::load_prepared(&files, ranks.remove(0), 0).unwrap() };
+            let worker = unsafe { crate::ReplayWorker::new(owner.graph_bundle(), 1).unwrap() };
+            for (name, allocation, bytes, retained) in targets {
+                let index = owner.graph_names().iter().position(|g| g == name);
+                assert_eq!(index.is_some(), retained, "{name}");
+                assert_eq!(owner.allocation(&allocation).is_ok(), retained, "{allocation}");
+                if let Some(index) = index {
+                    worker.submit(index, 2).unwrap();
+                    let result = worker.poll(Duration::from_secs(10)).unwrap().unwrap();
+                    assert!(result.error.is_none(), "{:?}", result.error);
+                    let data = owner.download(&allocation).unwrap();
+                    assert_eq!(data.len(), 12 << 20);
+                    assert!(data[..bytes].iter().all(|&value| value == 2));
+                    assert_eq!(data[bytes], 0);
+                }
+            }
+            assert!(worker.close().drained);
+        }
+    }
+
+    #[test]
     fn no_vision_and_max_prefill_chunk_prune_graphs_and_allocations_but_pin_strided_destinations() {
         let mut cores = [multimodal_core(true)];
         let mut cfg = multimodal_config();
@@ -4413,6 +4492,26 @@ mod modal_and_reachability_pruning_tests {
     }
 
     #[test]
+    fn one_missing_reachability_list_preserves_storage_and_peer_exports_on_every_rank() {
+        let mut ranks = [multimodal_core(true), multimodal_core(true)];
+        ranks[1].graphs.iter_mut().find(|g| g.name == "decode1").unwrap().allocations.clear();
+        let mut peers = vec![wire::PeerMemory {
+            owner: 0,
+            address: 0x3000_0000,
+            nbytes: 4096,
+            readers: vec![0, 1],
+        }];
+        LoadOptions { no_vision: true, ..Default::default() }
+            .select_with_topology(&mut ranks, &mut multimodal_config(), &[], Some(&mut peers))
+            .unwrap();
+        for rank in &ranks {
+            assert!(!rank.graphs.iter().any(|g| g.name == "vision_64"));
+            assert!(rank.allocations.iter().any(|a| a.name == "vision_w"));
+        }
+        assert_eq!(peers[0].address, 0x3000_0000);
+    }
+
+    #[test]
     fn legacy_cores_without_reachability_fail_closed_and_retain_all_allocations() {
         let mut cores = [multimodal_core(false)];
         let mut cfg = multimodal_config();
@@ -4493,6 +4592,41 @@ mod modal_and_reachability_pruning_tests {
         .select(&mut [multimodal_core(true)], &mut cfg)
         .unwrap();
         assert_eq!(cfg["prefill_chunk_size"], 2048);
+    }
+
+    #[test]
+    fn initialized_peer_exports_pin_raw_targets_even_when_local_storage_pins_the_owner() {
+        for cluster_rank in [None, Some(0)] {
+            let mut owner = multimodal_core(true);
+            let mut table = alloc("table", 0x7100_0000, Memory::Device);
+            table.data_spans.push([0, 64]);
+            owner.allocations.push(table);
+            owner.execution.as_mut().unwrap().buffers.push(wire::Buffer {
+                name: "table".into(),
+                reference: Some(wire::Reference { allocation: "table".into(), offset: 0 }),
+                ..Default::default()
+            });
+            let mut peers = vec![wire::PeerMemory {
+                owner: 0,
+                address: 0x7100_0000,
+                nbytes: 4096,
+                readers: vec![0, 1],
+            }];
+            let mut ranks = vec![owner];
+            if cluster_rank.is_none() {
+                let mut reader = multimodal_core(true);
+                reader.allocations.push(alloc("import", 0x7100_0000, Memory::Peer));
+                reader.graphs[0].allocations.push("import".into());
+                ranks.push(reader);
+            }
+            LoadOptions { cluster_rank, no_vision: true, ..Default::default() }
+                .select_with_topology(&mut ranks, &mut multimodal_config(), &[], Some(&mut peers))
+                .unwrap();
+            assert!(ranks[0].allocations.iter().any(|a| a.name == "vision_w"));
+            if let Some(reader) = ranks.get(1) {
+                assert!(!reader.allocations.iter().any(|a| a.name == "vision_w"));
+            }
+        }
     }
 
     #[test]

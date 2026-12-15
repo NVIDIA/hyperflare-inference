@@ -80,14 +80,33 @@ def check_export(tmp_path):
                 for index, segment in enumerate(storage.graph_pool.snapshot(include_traces=False)))
             package = RuntimeCore(allocations=allocations, modules={}, kernels=(),
                 recorder=images.native, owners=(bundle, storage))
-            package.write(path, bundle.graphs, execution=manifest, sources=True)
+            package.write(path, bundle.graphs, execution=manifest, sources=True, roots=("status",))
             index, _ = read_sources(path)
+            reachable = {graph.name: set(graph.allocations) for graph in index.ranks[0].graphs}
+            assert reachable["tune"] == {"selector", "status"}
+            assert {"source", "output", "status"} <= reachable["decode"]
+            assert "selector" not in reachable["decode"]
             flags_by_name = {value.name: value.flags for value in index.ranks[0].graphs}
             assert flags_by_name == {"decode": 9, "tune": 1}
             assert all(value.node_count > 0 for value in index.ranks[0].graphs)
             graph.reset()
             graph.reset()
             tuner.reset()
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires explicit CUDA test opt-in")
+def test_exported_graph_pruning_releases_private_mappings_and_replays(tmp_path):
+    assert os.environ.get("CUDA_VISIBLE_DEVICES"), "assign CUDA_VISIBLE_DEVICES before running GPU tests"
+    root = Path(__file__).resolve().parents[2]
+    subprocess.run([
+        sys.executable, str(root / "helios/tests/pruning_core_fixture.py"), str(tmp_path),
+    ], check=True, cwd=root, timeout=120, env={**os.environ, "PYTHONPATH": os.pathsep.join(
+        filter(None, [str(root), os.environ.get("PYTHONPATH")]))})
+    subprocess.run([
+        "cargo", "test", "--locked", "--release", "--manifest-path", str(root / "helios/Cargo.toml"),
+        "--features", "runtime-core,server", "--lib",
+        "exported_graph_pruning_releases_private_mappings_and_replays", "--", "--ignored",
+    ], check=True, cwd=root, timeout=300, env={**os.environ, "FLARE_PRUNING_TEST_CORE": str(tmp_path)})
 
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires explicit CUDA test opt-in")

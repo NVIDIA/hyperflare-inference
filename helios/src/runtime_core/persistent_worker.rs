@@ -5832,8 +5832,7 @@ extern "C" __global__ void write_slot(int* out, int slot) {
         }
         blobs.insert("g_first".to_string(), kernel_record(0, 0));
         blobs.insert("g_second".to_string(), kernel_record(1, 1));
-        // Launches function 2, which the graph's dependency index omits, so building this graph
-        // fails after both earlier graphs were uploaded on the compute green-context stream.
+        // The dependency index omits function 2, so this fails after the first two uploads.
         blobs.insert("g_invalid".to_string(), kernel_record(2, 2));
         let files = TestFiles(blobs);
         let graph = |name: &str, resource: &str, function: usize| Graph {
@@ -5907,17 +5906,42 @@ extern "C" __global__ void write_slot(int* out, int slot) {
             (owner, result)
         };
 
-        // A graph failing after two queued green-context uploads drains the compute stream and
-        // makes the owner's primary context current before the error reaches the caller.
-        let (mut failed, result) = load(&make_core(vec![
+        // Upload to both partitions before the third graph fails. No worker has started, so
+        // stopping a persistent worker cannot account for either stream's completion.
+        let mut broken = make_core(vec![
             graph("first", "g_first", 0),
             graph("second", "g_second", 1),
             graph("invalid", "g_invalid", 0),
-        ]));
+        ]);
+        broken.allocations.push(Allocation {
+            name: "stop_flag".into(),
+            memory: Memory::MappedHost,
+            address: Some(0xc30_0000_0000),
+            nbytes: 2 << 20,
+            alignment: 2 << 20,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            sizing: None,
+            disposable_scratch: false,
+        });
+        broken.execution = Some(wire::Execution {
+            persistent_workers: vec![wire::PersistentWorker {
+                graph: "first".into(),
+                worker_sm_count: 8,
+                stop_flag: Some(wire::Reference {
+                    allocation: "stop_flag".into(),
+                    offset: 0,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (mut failed, result) = load(&broken);
         let error = result.expect_err("graph launching an unindexed kernel must fail").to_string();
         assert!(error.contains("absent from its dependency index"), "{error}");
-        let compute_stream = failed.green_partition.as_ref().unwrap().compute_stream;
-        assert!(!compute_stream.is_null());
+        let partition = failed.green_partition.as_ref().unwrap();
         assert_eq!(failed.names, ["first", "second"]);
         unsafe {
             let mut current = std::ptr::null_mut();
@@ -5925,7 +5949,10 @@ extern "C" __global__ void write_slot(int* out, int slot) {
                 .check("cuCtxGetCurrent", (driver.context_get)(&mut current))
                 .unwrap();
             assert_eq!(current, failed.context);
-            assert_eq!((driver.stream_query)(compute_stream), 0);
+            for stream in [partition.worker_stream, partition.compute_stream] {
+                assert!(!stream.is_null());
+                assert_eq!((driver.stream_query)(stream), 0);
+            }
         }
         // Teardown synchronizes the green-context streams before destroying them.
         assert!(failed.drain_execution_context());
