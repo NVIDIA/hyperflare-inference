@@ -609,13 +609,17 @@ fn wait_backoff(spins: &mut u32) {
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 const PUBLISHED_WAIT_LIMIT_US: u64 = 100;
 
-/// Absolute deadline for one `WFET` park: `PUBLISHED_WAIT_LIMIT_US` from now on the generic
-/// timer, at least one tick. CNTFRQ is 32 bits wide, so the product cannot overflow.
+/// Counter ticks of one `WFET` park in `wait_published_*`, or 0 when the readers yield instead:
+/// parking needs FEAT_WFxT and a generic timer of at least 10 kHz (a `PUBLISHED_WAIT_LIMIT_US`
+/// deadline of zero ticks would end every park at once). CNTFRQ is 32 bits wide, so the product
+/// cannot overflow.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-fn published_wait_deadline() -> u64 {
+fn published_park_ticks() -> u64 {
     use crate::execution::host_wait;
-    let ticks = (host_wait::frequency() * PUBLISHED_WAIT_LIMIT_US).div_ceil(1_000_000);
-    host_wait::ticks().saturating_add(ticks.max(1))
+    if !host_wait::wfxt_available() {
+        return 0;
+    }
+    host_wait::frequency() * PUBLISHED_WAIT_LIMIT_US / 1_000_000
 }
 
 /// Test-only count of the `wait_published_*` steps a thread takes after the spin phase.
@@ -644,8 +648,8 @@ fn probe_published(count: impl Fn(&PublishedProbe) -> u64) {
 }
 
 /// Shared step of `wait_published_u64` and `wait_published_u32`. Spins like `wait_backoff` first.
-/// After that, on Linux aarch64 with FEAT_WFxT, it calls `park` with the deadline of one `WFET`
-/// park on the caller's word; elsewhere it yields.
+/// After that, on Linux aarch64 with FEAT_WFxT and a generic timer of at least 10 kHz, it calls
+/// `park` with the absolute deadline of one `WFET` park on the caller's word; elsewhere it yields.
 #[inline]
 fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
     if *spins < SPIN_ROUNDS {
@@ -656,11 +660,14 @@ fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
     #[cfg(test)]
     probe_published(|probe| probe.steps.fetch_add(1, Ordering::Relaxed));
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    if crate::execution::host_wait::wfxt_available() {
-        #[cfg(test)]
-        probe_published(|probe| probe.parks.fetch_add(1, Ordering::Relaxed));
-        park(published_wait_deadline());
-        return;
+    {
+        let ticks = published_park_ticks();
+        if ticks != 0 {
+            #[cfg(test)]
+            probe_published(|probe| probe.parks.fetch_add(1, Ordering::Relaxed));
+            park(crate::execution::host_wait::ticks().saturating_add(ticks));
+            return;
+        }
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
     let _ = park;
@@ -668,9 +675,9 @@ fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
 }
 
 /// One wait step for a 64-bit word the graph publishes from the GPU, after the caller saw `seen`.
-/// Past the spin phase, on Linux aarch64 with FEAT_WFxT, it parks in `WFET` with the exclusive
-/// monitor armed on `word`; the park returns at once if the whole word already differs from
-/// `seen`, and otherwise when a store may have changed it or the deadline
+/// Past the spin phase, where `published_park_ticks` allows it, it parks in `WFET` with the
+/// exclusive monitor armed on `word`; the park returns at once if the whole word already differs
+/// from `seen`, and otherwise when a store may have changed it or the deadline
 /// (`PUBLISHED_WAIT_LIMIT_US`) passes. Elsewhere it yields. It never decides readiness: the
 /// caller reloads the word with Acquire and rechecks cancellation after every step.
 #[inline]
@@ -3038,9 +3045,9 @@ mod tests {
 
     #[test]
     fn published_word_waits_park_and_observe_stores_cancellation_and_retirement() {
-        // With FEAT_WFxT, the step that ran on the unchanged word must have parked in WFET.
+        // Where the readers park, the step that ran on the unchanged word must have parked in WFET.
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        let parks_expected = crate::execution::host_wait::wfxt_available();
+        let parks_expected = published_park_ticks() != 0;
         #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
         let parks_expected = false;
         let check_parks = |probe: &PublishedProbe| {

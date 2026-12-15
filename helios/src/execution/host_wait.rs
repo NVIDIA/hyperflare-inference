@@ -335,6 +335,10 @@ mod gpu_store_tests {
         let _restore = RestoreAffinity(cpus.clone());
         assert!(pin(&cpus[..1]), "could not pin the parking thread");
         let driver = Driver::load().unwrap();
+        let Some(write64) = driver.stream_write_value64 else {
+            eprintln!("skipped: the 64-bit trials need cuStreamWriteValue64_v2");
+            return;
+        };
         let mut context = std::ptr::null_mut();
         // SAFETY: Driver signatures match cuda.h and the output pointers are valid.
         unsafe {
@@ -350,9 +354,6 @@ mod gpu_store_tests {
                 )
                 .unwrap();
         }
-        let write64 = driver
-            .stream_write_value64
-            .expect("the 64-bit trials need cuStreamWriteValue64_v2");
         let f = frequency();
         let us = |t: u64| t as f64 * 1e6 / f as f64;
         let slice = f / 1000; // the proxy's 1 ms park deadline
