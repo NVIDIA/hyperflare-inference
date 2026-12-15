@@ -1154,6 +1154,9 @@ impl super::payload::Files for Archive {
     ) -> Result<Box<dyn std::io::Read + 'a>> {
         Ok(Box::new(self.reader(core, key)?))
     }
+    fn is_legacy_archive(&self) -> bool {
+        true
+    }
 }
 
 /// SHA-256 digest of a legacy Flare archive's signed envelope read directly from `path` in O(1).
