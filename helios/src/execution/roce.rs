@@ -59,6 +59,27 @@ fn peer_blobs(records: &[Vec<u8>], world: usize, wire_abi: u32) -> Result<Vec<u8
         .collect())
 }
 
+fn routes_for_proxy(topology: &Topology, rank: usize, core_rails: usize) -> Result<Vec<i32>> {
+    if !(1..=super::roce_fabric::MAX_RAILS).contains(&core_rails) {
+        return Err(failure(format!("invalid core RoCE rail count {core_rails}")));
+    }
+    if core_rails > topology.rails && topology.shape != Shape::Mesh {
+        return Err(failure("reusing RoCE routes requires a mesh topology"));
+    }
+    let mut routes = Vec::with_capacity(topology.routes.len() * core_rails * 2);
+    for (peer, links) in topology.routes.iter().enumerate() {
+        for rail in 0..core_rails {
+            let (local, remote) = if peer == rank || topology.shape.relays() && links.is_empty() {
+                (0, 0)
+            } else {
+                links[rail % links.len()]
+            };
+            routes.extend([local as i32, remote as i32]);
+        }
+    }
+    Ok(routes)
+}
+
 /// One rank's connected transport. Dropping it stops the proxy and releases the HCAs; the region
 /// itself belongs to the core.
 pub struct RoceTransport {
@@ -66,6 +87,7 @@ pub struct RoceTransport {
     spec: RoceSpec,
     seq_abi: RoceSeqAbi,
     topology: Topology,
+    core_rails: usize,
     // Base pointer of the live control page (`ctrl_off`, 4 KiB for V14U32, 8 KiB for V15U64).
     control: *const u8,
 }
@@ -82,7 +104,11 @@ impl RoceTransport {
     /// `spec.region_address` must name `spec.region_bytes` of mapped, locked host memory that the
     /// core restored for this rank and that outlives the transport; no graph may run on it
     /// before `connect` returns.
-    pub unsafe fn open(spec: &RoceSpec, topology: &Topology) -> Result<Self> {
+    pub unsafe fn open(
+        spec: &RoceSpec,
+        topology: &Topology,
+        core_rails: Option<usize>,
+    ) -> Result<Self> {
         // ABI 9, 10, 11, and 14 share the 32-bit sequence and 4 KiB control-page layout
         // (`RoceSeqAbi::V14U32`, with automatic between-frame rollover). ABI 15 widens
         // sequences, readiness flags, and credits to 64-bit over an 8 KiB control page
@@ -142,6 +168,8 @@ impl RoceTransport {
                 )));
             }
         }
+        let core_rails = core_rails.unwrap_or(topology.rails);
+        routes_for_proxy(topology, spec.rank, core_rails)?;
         if topology.direct.len() != spec.world {
             return Err(failure(format!(
                 "RoCE topology has {} direct-link flags for {} ranks",
@@ -215,6 +243,7 @@ impl RoceTransport {
             spec: spec.clone(),
             seq_abi,
             topology: topology.clone(),
+            core_rails,
             control: (spec.region_address + spec.ctrl_offset) as *const u8,
         })
     }
@@ -225,6 +254,10 @@ impl RoceTransport {
 
     pub fn topology(&self) -> &Topology {
         &self.topology
+    }
+
+    pub fn core_rails(&self) -> usize {
+        self.core_rails
     }
 
     /// This rank's queue-pair record, sent to every peer.
@@ -242,22 +275,9 @@ impl RoceTransport {
     /// Connect every peer's rails from all ranks' records, in rank order, and start posting.
     pub fn connect(&mut self, records: &[Vec<u8>]) -> Result<()> {
         let joined = peer_blobs(records, self.spec.world, self.seq_abi.wire_abi())?;
-        let rails = self.topology.rails;
-        let mut routes = Vec::with_capacity(self.spec.world * rails * 2);
-        for (peer, links) in self.topology.routes.iter().enumerate() {
-            for rail in 0..rails {
-                let (local, remote) =
-                    if peer == self.spec.rank || self.topology.shape.relays() && links.is_empty() {
-                        (0, 0)
-                    } else {
-                        links[rail]
-                    };
-                routes.push(local as i32);
-                routes.push(remote as i32);
-            }
-        }
+        let routes = routes_for_proxy(&self.topology, self.spec.rank, self.core_rails)?;
         self.proxy
-            .connect(&joined, &routes, rails)
+            .connect(&joined, &routes, self.core_rails)
             .map_err(|err| failure(format!("RoCE queue-pair connect failed: {err}")))?;
         self.proxy
             .start()
@@ -399,6 +419,34 @@ mod tests {
     use super::super::roce_proxy::ROCE_ABI_VERSION_V14;
     use super::*;
 
+    #[test]
+    fn core_rails_reuse_a_single_physical_route() {
+        let (_, _, mut topology) = specification();
+        topology.shape = Shape::Mesh;
+        topology.hcas.truncate(1);
+        topology.gid_indices.truncate(1);
+        topology.rails = 1;
+        topology.routes = vec![vec![], vec![(0, 0)], vec![(0, 0)], vec![(0, 0)]];
+        let routes = routes_for_proxy(&topology, 0, 2).unwrap();
+        assert_eq!(routes, vec![0; 16]);
+        assert_eq!(routes_for_proxy(&topology, 0, 1).unwrap().len(), 8);
+        topology.hcas.push("rail1".into());
+        topology.routes[1] = vec![(1, 1)];
+        let routes = routes_for_proxy(&topology, 0, 2).unwrap();
+        assert_eq!(&routes[4..8], &[1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn core_rails_reject_invalid_count() {
+        let (_, _, topology) = specification();
+        assert!(routes_for_proxy(&topology, 0, 0).is_err());
+        assert!(routes_for_proxy(&topology, 0, 3).is_err());
+        let mut ring = topology.clone();
+        ring.rails = 1;
+        ring.routes = vec![vec![], vec![(0, 0)], vec![], vec![(0, 0)]];
+        assert!(routes_for_proxy(&ring, 0, 2).is_err());
+    }
+
     fn specification_for_abi(proxy_abi: u32) -> (Vec<u8>, RoceSpec, Topology) {
         let seq_abi = RoceSeqAbi::from_core_abi(proxy_abi).unwrap();
         let layout = roce_layout_for_abi(seq_abi, 4, 4096, 4096, 4096).unwrap();
@@ -455,7 +503,7 @@ mod tests {
             };
             spec.proxy_abi = abi;
             spec.ctrl_offset += 128;
-            let error = unsafe { RoceTransport::open(&spec, &topology) }
+            let error = unsafe { RoceTransport::open(&spec, &topology, None) }
                 .err()
                 .expect("invalid layout must fail")
                 .to_string();
@@ -474,7 +522,7 @@ mod tests {
         // ABI 15 8 KiB layout must both fail preflight before touching the region.
         let mut abi15_with_v14_layout = spec14.clone();
         abi15_with_v14_layout.proxy_abi = 15;
-        let err = unsafe { RoceTransport::open(&abi15_with_v14_layout, &topology) }
+        let err = unsafe { RoceTransport::open(&abi15_with_v14_layout, &topology, None) }
             .err()
             .expect("ABI 15 core with V14 layout must fail")
             .to_string();
@@ -483,7 +531,7 @@ mod tests {
 
         let mut abi14_with_v15_layout = spec15.clone();
         abi14_with_v15_layout.proxy_abi = 14;
-        let err = unsafe { RoceTransport::open(&abi14_with_v15_layout, &topology) }
+        let err = unsafe { RoceTransport::open(&abi14_with_v15_layout, &topology, None) }
             .err()
             .expect("ABI 14 core with V15 layout must fail")
             .to_string();
@@ -495,7 +543,7 @@ mod tests {
         for abi in [9, 10, 11, 14, 15] {
             let (_, mut spec, topo) = specification_for_abi(abi);
             spec.region_address = 0;
-            let err = unsafe { RoceTransport::open(&spec, &topo) }
+            let err = unsafe { RoceTransport::open(&spec, &topo, None) }
                 .err()
                 .expect("null address must fail after ABI and layout checks")
                 .to_string();
@@ -548,7 +596,7 @@ mod tests {
             let mut topo = topology.clone();
             topo.shape = shape;
             topo.routes = routes;
-            let err = unsafe { RoceTransport::open(&spec, &topo) }
+            let err = unsafe { RoceTransport::open(&spec, &topo, None) }
                 .err()
                 .expect("closed-ring core must not open without CPU ring proxy")
                 .to_string();
@@ -561,7 +609,7 @@ mod tests {
 
         let mut ring_spec = spec.clone();
         ring_spec.region_address = 0;
-        let err = unsafe { RoceTransport::open(&ring_spec, &topology) }
+        let err = unsafe { RoceTransport::open(&ring_spec, &topology, None) }
             .err()
             .expect("null address must fail after collective check")
             .to_string();
@@ -577,7 +625,7 @@ mod tests {
             vec![(0, 0), (1, 1)],
             vec![(0, 0), (1, 1)],
         ];
-        let err = unsafe { RoceTransport::open(&mesh_spec, &topology) }
+        let err = unsafe { RoceTransport::open(&mesh_spec, &topology, None) }
             .err()
             .expect("null address must fail after collective check")
             .to_string();
@@ -651,7 +699,7 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            let result = unsafe { RoceTransport::open(&spec, &topology) };
+            let result = unsafe { RoceTransport::open(&spec, &topology, None) };
             assert!(
                 result.is_err(),
                 "invalid transport case {case} passed preflight"
@@ -698,7 +746,7 @@ mod tests {
                 shape,
                 links: super::super::roce_fabric::Links::All,
             };
-            let err = unsafe { RoceTransport::open(&spec, &topology) }
+            let err = unsafe { RoceTransport::open(&spec, &topology, None) }
                 .err()
                 .expect("6-rank hairpin transport must be rejected")
                 .to_string();
@@ -727,7 +775,7 @@ mod tests {
             shape: Shape::Ring,
             links: super::super::roce_fabric::Links::All,
         };
-        let err = unsafe { RoceTransport::open(&ring_spec, &ring_topology) }
+        let err = unsafe { RoceTransport::open(&ring_spec, &ring_topology, None) }
             .err()
             .expect("null address must fail after world validation")
             .to_string();
@@ -1002,7 +1050,7 @@ mod tests {
             for &offset in offsets {
                 let mut spec = base_spec.clone();
                 spec.region_address += offset;
-                let err = unsafe { RoceTransport::open(&spec, &topology) }
+                let err = unsafe { RoceTransport::open(&spec, &topology, None) }
                     .err()
                     .expect("misaligned region_address must fail")
                     .to_string();

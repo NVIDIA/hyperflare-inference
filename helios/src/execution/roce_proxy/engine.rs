@@ -2627,8 +2627,12 @@ impl<B: VerbsBackend> RoceProxy<B> {
                         return Err(format!("invalid route to rank {p} rail {k}: {h} -> {r}"));
                     }
                     for j in 0..k {
-                        if c.rail_hca[p][j] == h as usize {
-                            return Err(format!("rank {p} rails {j} and {k} share HCA {h}"));
+                        if c.rail_hca[p][j] == h as usize
+                            && routes[(p * n_rail + j) * 2 + 1] != r
+                        {
+                            return Err(format!(
+                                "rank {p} rails {j} and {k} share HCA {h} with different remote HCAs"
+                            ));
                         }
                     }
                     c.rail_hca[p][k] = h as usize;
@@ -2669,6 +2673,9 @@ impl<B: VerbsBackend> RoceProxy<B> {
                     let r = routes[(p * n_rail + k) * 2 + 1] as usize;
                     c.peer_rkey[k][p] = all[p].rkey[r];
                     c.ring_rkey[k][p] = all[p].ring_rkey[r];
+                    if (0..k).any(|j| c.rail_hca[p][j] == h) {
+                        continue;
+                    }
                     for l in 0..c.n_lane {
                         let qp = c.hcas[h].qp[p][l].expect("initialized peer QP").0;
                         let params = QpConnectParams {

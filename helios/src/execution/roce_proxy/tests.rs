@@ -313,6 +313,9 @@ impl VerbsBackend for MockVerbs {
     fn connect_rc_qp(&self, qp: Self::QpHandle, params: &QpConnectParams) -> Result<(), String> {
         let mut g = self.inner.lock().unwrap();
         let entry = g.qps.get_mut(&qp).ok_or_else(|| "unknown mock QP".to_string())?;
+        if entry.dest_qp_num != 0 {
+            return Err("mock QP already connected".into());
+        }
         entry.dest_qp_num = params.dest_qp_num;
         Ok(())
     }
@@ -566,6 +569,7 @@ impl MockCluster {
             hold_completions,
             initial_seq,
             None,
+            n_rail,
         )
     }
 
@@ -592,6 +596,13 @@ impl MockCluster {
             false,
             0,
             Some(probe),
+            2,
+        )
+    }
+
+    fn dual_rail_single_hca(seq_abi: RoceSeqAbi, world: usize) -> Self {
+        Self::build(
+            seq_abi, world, 2, 4096, 0, 0, None, None, None, false, 0, None, 1,
         )
     }
 
@@ -609,6 +620,7 @@ impl MockCluster {
         hold_completions: bool,
         initial_seq: u64,
         probe: Option<Arc<IdleProbe>>,
+        n_hca: usize,
     ) -> Self {
         let layout =
             roce_layout_for_abi(seq_abi, world, slot_bytes, pipe_bytes, varlen_bytes).unwrap();
@@ -619,10 +631,10 @@ impl MockCluster {
         let mut regions: Vec<AlignedRegion> = (0..world)
             .map(|_| AlignedRegion::new_zeroed(layout.total_bytes as usize))
             .collect();
-        let hca_names: Vec<&str> = (0..n_rail)
+        let hca_names: Vec<&str> = (0..n_hca)
             .map(|k| if k == 0 { "mlx5_0" } else { "mlx5_1" })
             .collect();
-        let gids = vec![3i32; n_rail];
+        let gids = vec![3i32; n_hca];
 
         let mut proxies = Vec::with_capacity(world);
         for r in 0..world {
@@ -667,8 +679,8 @@ impl MockCluster {
         let mut routes = vec![0i32; world * n_rail * 2];
         for p in 0..world {
             for k in 0..n_rail {
-                routes[(p * n_rail + k) * 2] = k as i32;
-                routes[(p * n_rail + k) * 2 + 1] = k as i32;
+                routes[(p * n_rail + k) * 2] = (k % n_hca) as i32;
+                routes[(p * n_rail + k) * 2 + 1] = (k % n_hca) as i32;
             }
         }
         for (r, p) in proxies.iter().enumerate() {
@@ -865,8 +877,12 @@ fn credit_transition_matrix_matches_protocol() {
 
 #[test]
 fn oneshot_mesh_and_cpu_ring_relay_deliver_exact_bytes() {
-    for ring_mode in [None, Some(false), Some(true)] {
-        let cluster = MockCluster::new(4, 2, 4096, 0, 0, ring_mode, None, None, false);
+    for (ring_mode, n_hca) in [(None, 2), (None, 1), (Some(false), 2), (Some(true), 2)] {
+        let cluster = if n_hca == 1 {
+            MockCluster::dual_rail_single_hca(RoceSeqAbi::V14U32, 4)
+        } else {
+            MockCluster::new(4, 2, 4096, 0, 0, ring_mode, None, None, false)
+        };
         let seq = 1u32;
         let slot = (seq & 1) as usize;
         let nbytes = 256u32;
@@ -901,7 +917,9 @@ fn oneshot_mesh_and_cpu_ring_relay_deliver_exact_bytes() {
                     cluster.wait_u32(
                         cluster.flag_word(dst, flag_base + k as u64 * ROCE_FLAG_STRIDE),
                         seq,
-                        &format!("oneshot mode={ring_mode:?} dst={dst} src={src} rail={k}"),
+                        &format!(
+                            "oneshot mode={ring_mode:?} HCAs={n_hca} dst={dst} src={src} rail={k}"
+                        ),
                     );
                 }
                 let recv_off = cluster.layout.recv_off as usize + (src * ROCE_SLOTS + slot) * 4096;
@@ -917,6 +935,45 @@ fn oneshot_mesh_and_cpu_ring_relay_deliver_exact_bytes() {
             assert!(total_relayed > 0, "expected CPU ring relay forwards for {ring_mode:?}");
         }
     }
+}
+
+#[test]
+fn shared_local_hca_rejects_different_remote_hcas() {
+    let layout = roce_layout_for_abi(RoceSeqAbi::V14U32, 2, 4096, 0, 0).unwrap();
+    let fabric = MockVerbs::new(false);
+    let mut regions: Vec<_> = (0..2)
+        .map(|_| AlignedRegion::new_zeroed(layout.total_bytes as usize))
+        .collect();
+    let mut proxies = Vec::new();
+    for (rank, hcas) in [(0, vec!["mlx5_0"]), (1, vec!["mlx5_0", "mlx5_1"])] {
+        fabric.set_current_rank(rank);
+        fabric.register_region_addr(regions[rank].as_ptr() as usize);
+        let proxy = unsafe {
+            RoceProxy::create_with_backend_and_abi(
+                fabric.clone(),
+                RoceSeqAbi::V14U32,
+                2,
+                rank,
+                &hcas,
+                &vec![3; hcas.len()],
+                0,
+                4,
+                regions[rank].as_mut_ptr(),
+                layout.total_bytes,
+                4096,
+                0,
+                0,
+            )
+        }
+        .unwrap();
+        proxies.push(proxy);
+    }
+    let blobs: Vec<_> = proxies.iter().flat_map(|proxy| proxy.local_blob().unwrap()).collect();
+    let error = proxies[0]
+        .connect(&blobs, &[0, 0, 0, 0, 0, 0, 0, 1], 2)
+        .unwrap_err();
+    assert!(error.contains("different remote HCAs"), "{error}");
+    drop(proxies);
 }
 
 #[test]
@@ -1772,6 +1829,12 @@ fn run_abi15_oneshot(cluster: &MockCluster, world: usize, seq: u64, nbytes: u32,
             }
         }
     }
+}
+
+#[test]
+fn abi15_dual_rail_single_hca_delivers_exact_bytes() {
+    let cluster = MockCluster::dual_rail_single_hca(RoceSeqAbi::V15U64, 4);
+    run_abi15_oneshot(&cluster, 4, 1, 256, 0);
 }
 
 fn run_abi15_pipe(

@@ -99,6 +99,12 @@ is independent of the preparation fabric:
 - `--roce-switch-only` restricts routing to all-rank non-LLDP subnets (on 2 ranks, excluding
   cables only when LLDP identifies them); peers follow rank zero for distribution and abort
   on disagreement during transport connect.
+- `--roce-core-rails N` sets the logical rail count used by a prepared core (`1` or `2`).
+  Omitted, it matches the discovered physical route count. For a mesh core prepared with
+  two rails, `--roce-core-rails 2` can reuse one physical route for both logical rails;
+  each repeated route must identify the same local and remote HCA. All ranks must select
+  the same value. Reusing routes is not supported for ring or chain topologies. This
+  setting does not increase network bandwidth or change a core's captured kernels.
 - `Connect RoCE transport` logs local rail devices and an inferred `direct` marker per peer
   based on subnet/LLDP evidence, not verified reachability.
 
@@ -128,7 +134,8 @@ traffic_class = 106
   section; each rank's `flare run` reads its own host's file. Ranks exchange traffic classes
   during `Connect RoCE transport` and stop, naming the rank, when they differ, since mismatched
   ranks would carry each link's two directions in different switch priorities. The startup
-  line reports a nonzero class, e.g. `2 rails per peer, traffic class 106: rank 1 ...`.
+  line reports logical and physical rail counts and a nonzero class, e.g.
+  `2 core rails over 1 physical rail per peer, traffic class 106: rank 1 ...`.
 - **Distribution and preparation:** the same devices carry core distribution and Orbit
   prestaging (an agent reads the section at start; restart it after a change). Ignition
   preparation opens only the listed devices for RoCEnante collectives and checkpoint and export
