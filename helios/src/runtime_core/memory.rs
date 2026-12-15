@@ -462,14 +462,23 @@ pub(super) fn read_process_vm_swap() -> Option<u64> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn engram_swap_warning(vm_swap_bytes: u64, cache_bytes: u64) -> Option<String> {
+pub(super) fn engram_swap_warning(
+    vm_swap_bytes: u64,
+    cache_bytes: u64,
+    integrated: bool,
+) -> Option<String> {
     if cache_bytes == 0 || vm_swap_bytes < ENGRAM_SWAP_WARN_THRESHOLD {
         return None;
     }
     let swap_mib = vm_swap_bytes as f64 / (1u64 << 20) as f64;
     let cache_mib = cache_bytes as f64 / (1u64 << 20) as f64;
+    let hint = if integrated {
+        "lower --embedding-table-cache-size or raise --memory-limit reserve"
+    } else {
+        "lower --embedding-table-cache-size"
+    };
     Some(format!(
-        "warning: {swap_mib:.0} MiB of process memory was swapped to disk while holding a {cache_mib:.0} MiB embedding row cache; row-cache lookups may stall on swap-in (lower --embedding-table-cache-size or raise --memory-limit reserve)",
+        "warning: {swap_mib:.0} MiB of process memory was swapped to disk while holding a {cache_mib:.0} MiB embedding row cache; row-cache lookups may stall on swap-in ({hint})",
     ))
 }
 
@@ -5756,19 +5765,36 @@ Threads:\t48
         }
 
         // No warning when row cache is disabled or swap is below threshold.
-        assert_eq!(engram_swap_warning(1 << 30, 0), None);
-        assert_eq!(engram_swap_warning(0, 22 << 30), None);
+        assert_eq!(engram_swap_warning(1 << 30, 0, true), None);
+        assert_eq!(engram_swap_warning(0, 22 << 30, true), None);
         assert_eq!(
-            engram_swap_warning(ENGRAM_SWAP_WARN_THRESHOLD - 1, 22 << 30),
+            engram_swap_warning(ENGRAM_SWAP_WARN_THRESHOLD - 1, 22 << 30, true),
             None
         );
 
-        let warning = engram_swap_warning(1536 << 20, 22 << 30)
+        let integrated_warning = engram_swap_warning(1536 << 20, 22 << 30, true)
             .expect("expected warning when VmSwap meets threshold with active row cache");
-        assert!(warning.contains("1536 MiB"), "{warning}");
-        assert!(warning.contains("22528 MiB"), "{warning}");
-        assert!(warning.contains("--embedding-table-cache-size"), "{warning}");
-        assert!(warning.contains("--memory-limit"), "{warning}");
+        assert!(integrated_warning.contains("1536 MiB"), "{integrated_warning}");
+        assert!(integrated_warning.contains("22528 MiB"), "{integrated_warning}");
+        assert!(
+            integrated_warning.contains("--embedding-table-cache-size"),
+            "{integrated_warning}"
+        );
+        assert!(
+            integrated_warning.contains("--memory-limit"),
+            "{integrated_warning}"
+        );
+
+        let discrete_warning = engram_swap_warning(1536 << 20, 22 << 30, false)
+            .expect("expected discrete warning when VmSwap meets threshold");
+        assert!(
+            discrete_warning.contains("--embedding-table-cache-size"),
+            "{discrete_warning}"
+        );
+        assert!(
+            !discrete_warning.contains("--memory-limit"),
+            "{discrete_warning}"
+        );
     }
 
     #[test]

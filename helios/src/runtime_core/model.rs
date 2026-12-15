@@ -1577,28 +1577,41 @@ impl NativeModel {
                 );
             type LoadedEngramGroups = Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>;
             let attach_engram_groups = |model: &mut Self,
-                                        mut loaded_groups: LoadedEngramGroups,
+                                        loaded_groups: LoadedEngramGroups,
                                         phase: crate::startup::Phase|
              -> Result<()> {
-                if loaded_groups.len() > 1 {
-                    thread::scope(|scope| -> Result<()> {
-                        let mut handles = Vec::with_capacity(loaded_groups.len());
-                        for (group_idx, (_, _, prepared)) in loaded_groups.iter_mut().enumerate() {
-                            handles.push(
-                                thread::Builder::new()
+                let deferred_group_count = loaded_groups
+                    .iter()
+                    .filter(|(_, _, prepared)| prepared.has_deferred_caches())
+                    .count();
+                let loaded_groups = if deferred_group_count > 1 {
+                    thread::scope(|scope| -> Result<LoadedEngramGroups> {
+                        let mut slots: Vec<Option<(Vec<usize>, usize, crate::engram::PreparedReaders)>> =
+                            (0..loaded_groups.len()).map(|_| None).collect();
+                        let mut handles = Vec::with_capacity(deferred_group_count);
+                        for (group_idx, (ranks, tokens, prepared)) in
+                            loaded_groups.into_iter().enumerate()
+                        {
+                            if prepared.has_deferred_caches() {
+                                let handle = thread::Builder::new()
                                     .name(format!("flare-engram-cache-group-{group_idx}"))
                                     .spawn_scoped(scope, move || {
-                                        prepared.materialize_deferred_caches()
+                                        prepared
+                                            .materialize_deferred_caches()
+                                            .map(|materialized| (ranks, tokens, materialized))
                                     })
                                     .map_err(|e| {
                                         invalid(format!("start Engram cache allocator: {e}"))
-                                    })?,
-                            );
+                                    })?;
+                                handles.push((group_idx, handle));
+                            } else {
+                                slots[group_idx] = Some((ranks, tokens, prepared));
+                            }
                         }
                         let mut first_err: Option<crate::Error> = None;
-                        for handle in handles {
+                        for (group_idx, handle) in handles {
                             match handle.join() {
-                                Ok(Ok(())) => {}
+                                Ok(Ok(group)) => slots[group_idx] = Some(group),
                                 Ok(Err(err)) => {
                                     if first_err.is_none() {
                                         first_err = Some(err.into());
@@ -1614,9 +1627,14 @@ impl NativeModel {
                         if let Some(err) = first_err {
                             return Err(err);
                         }
-                        Ok(())
-                    })?;
-                }
+                        Ok(slots
+                            .into_iter()
+                            .map(|slot| slot.expect("every Engram group slot populated"))
+                            .collect())
+                    })?
+                } else {
+                    loaded_groups
+                };
                 let mut bindings = Vec::new();
                 // Reserve CPU 0 for OS IRQs and CPUs 1..=devices.len() as headroom for rank
                 // execution threads; each Engram worker receives a disjoint CPU slot when
@@ -2138,8 +2156,9 @@ impl NativeModel {
                 .filter(|(_, rank)| *rank == 0)
                 .map(|(shared, _)| shared.cache_bytes())
                 .sum();
+            let any_integrated = model.ranks.iter().any(|rank| rank.integrated);
             if let Some(warning) = super::memory::read_process_vm_swap().and_then(|vm_swap| {
-                super::memory::engram_swap_warning(vm_swap, engram_cache_bytes)
+                super::memory::engram_swap_warning(vm_swap, engram_cache_bytes, any_integrated)
             }) {
                 eprintln!("{warning}");
             }
