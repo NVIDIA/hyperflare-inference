@@ -261,9 +261,18 @@ const OUTCOME_COMPLETED: u8 = 3;
 const OUTCOME_CANCELLED: u8 = 4;
 const OUTCOME_FAILED: u8 = 5;
 
+struct StagedCompletion {
+    arrival_ns: u64,
+    record: super::metrics::RequestRecord,
+    completed: super::metrics::CompletedRequest,
+}
+
 struct DeliveryState {
     outcome: AtomicU8,
     completion: OnceLock<(RequestTimings, FinishReason)>,
+    /// Completion histogram payload staged until the single CAS transition that
+    /// increments `metrics.completed`, and dropped on failure or cancellation.
+    staged: Mutex<Option<StagedCompletion>>,
 }
 
 /// Atomic outcome state shared between the model worker (`Incoming`) and the
@@ -285,13 +294,17 @@ impl RequestOutcome {
             state: Arc::new(DeliveryState {
                 outcome: AtomicU8::new(OUTCOME_PENDING),
                 completion: OnceLock::new(),
+                staged: Mutex::new(None),
             }),
             metrics,
             defer_completion,
         }
     }
 
-    fn transition(&self, next: impl Fn(u8) -> Option<(u8, Option<FinishReason>)>) {
+    fn transition(
+        &self,
+        next: impl Fn(u8) -> Option<(u8, Option<FinishReason>)>,
+    ) -> Option<u8> {
         let mut current = self.state.outcome.load(Ordering::Acquire);
         while let Some((target, reason)) = next(current) {
             match self.state.outcome.compare_exchange_weak(
@@ -304,58 +317,126 @@ impl RequestOutcome {
                     if let Some(reason) = reason {
                         self.metrics.finish_request(reason);
                     }
-                    return;
+                    return Some(target);
                 }
                 Err(actual) => current = actual,
             }
         }
+        None
     }
 
+    fn flush_staged(&self) {
+        if let Some(staged) = self
+            .state
+            .staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            self.metrics
+                .request_completed(staged.arrival_ns, &staged.record, staged.completed);
+        }
+    }
+
+    fn drop_staged(&self) {
+        self.state
+            .staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    #[cfg(test)]
     fn record_generated(&self, reason: FinishReason) {
-        self.transition(|current| match current {
+        self.record_generated_with(reason, None);
+    }
+
+    fn record_generated_with(&self, reason: FinishReason, mut completion: Option<StagedCompletion>) {
+        if self.defer_completion {
+            *self
+                .state
+                .staged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = completion.take();
+        }
+        match self.transition(|current| match current {
             OUTCOME_PENDING if self.defer_completion => Some((OUTCOME_GENERATED, None)),
             OUTCOME_READER_DROPPED if self.defer_completion => {
                 Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
             }
             OUTCOME_PENDING | OUTCOME_READER_DROPPED => Some((OUTCOME_COMPLETED, Some(reason))),
             _ => None,
-        });
+        }) {
+            Some(OUTCOME_COMPLETED) => {
+                if self.defer_completion {
+                    self.flush_staged();
+                } else if let Some(staged) = completion {
+                    self.metrics.request_completed(
+                        staged.arrival_ns,
+                        &staged.record,
+                        staged.completed,
+                    );
+                }
+            }
+            Some(OUTCOME_GENERATED) => {}
+            _ => {
+                if self.defer_completion {
+                    self.drop_staged();
+                }
+            }
+        }
     }
 
     fn record_completed(&self, reason: FinishReason) {
-        self.transition(|current| match current {
+        if self.transition(|current| match current {
             OUTCOME_PENDING | OUTCOME_GENERATED => Some((OUTCOME_COMPLETED, Some(reason))),
             _ => None,
-        });
+        }) == Some(OUTCOME_COMPLETED)
+        {
+            self.flush_staged();
+        }
     }
 
     fn record_cancelled(&self) {
-        self.transition(|current| match current {
-            OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
-                Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
-            }
-            _ => None,
-        });
+        if self
+            .transition(|current| match current {
+                OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
+                    Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
+                }
+                _ => None,
+            })
+            .is_some()
+        {
+            self.drop_staged();
+        }
     }
 
     fn record_failed(&self) {
-        self.transition(|current| match current {
-            OUTCOME_PENDING | OUTCOME_GENERATED | OUTCOME_READER_DROPPED => {
-                Some((OUTCOME_FAILED, Some(FinishReason::Error)))
-            }
-            _ => None,
-        });
+        if self
+            .transition(|current| match current {
+                OUTCOME_PENDING | OUTCOME_GENERATED | OUTCOME_READER_DROPPED => {
+                    Some((OUTCOME_FAILED, Some(FinishReason::Error)))
+                }
+                _ => None,
+            })
+            .is_some()
+        {
+            self.drop_staged();
+        }
     }
 
     fn on_reader_drop(&self) {
-        self.transition(|current| match current {
+        if self.transition(|current| match current {
             OUTCOME_PENDING => Some((OUTCOME_READER_DROPPED, None)),
             // Deferred consumers confirm validated delivery explicitly;
             // dropping in `OUTCOME_GENERATED` means the response was
             // aborted or disconnected before validation.
             OUTCOME_GENERATED => Some((OUTCOME_CANCELLED, Some(FinishReason::Abort))),
             _ => None,
-        });
+        }) == Some(OUTCOME_CANCELLED)
+        {
+            self.drop_staged();
+        }
     }
 }
 
@@ -564,6 +645,8 @@ struct Incoming {
     observation: Option<bool>,
     // The worker owns these counters across requeues. Publish only the final snapshot.
     timings: std::cell::Cell<RequestTimings>,
+    /// Values for the completion histograms; preserved when a preempted request is parked.
+    record: super::metrics::RequestRecord,
     /// Consult the host prefix store at admission; cleared after a failed restore.
     host_lookup: bool,
     /// Admitted once already, so the admission counter is not advanced again.
@@ -883,7 +966,44 @@ impl Incoming {
     fn record_cancelled(&self) {
         self.outcome.record_cancelled();
     }
+    #[cfg(test)]
     fn emit_finished(&self, event: GenerationEvent) {
+        if self
+            .failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return;
+        }
+        let GenerationEvent::Finished { termination, .. } = &event else {
+            unreachable!("only a terminal completion can finish a generation");
+        };
+        let reason = FinishReason::from(*termination);
+        match self.events.try_reserve() {
+            Ok(permit) => {
+                let _ = self
+                    .outcome
+                    .state
+                    .completion
+                    .set((self.timings.get(), reason));
+                self.outcome.record_generated_with(reason, None);
+                permit.send(event);
+            }
+            Err(async_mpsc::error::TrySendError::Closed(())) => {
+                self.cancelled.store(true, Ordering::Release);
+                self.outcome.record_generated_with(reason, None);
+            }
+            Err(async_mpsc::error::TrySendError::Full(())) => {
+                self.event_budget_exceeded();
+            }
+        }
+    }
+    fn emit_finished_with(
+        &mut self,
+        event: GenerationEvent,
+        completed: super::metrics::CompletedRequest,
+    ) {
         if self
             .failure
             .lock()
@@ -906,14 +1026,24 @@ impl Incoming {
                     .state
                     .completion
                     .set((self.timings.get(), reason));
-                self.outcome.record_generated(reason);
+                let staged = StagedCompletion {
+                    arrival_ns: self.arrival_ns,
+                    record: std::mem::take(&mut self.record),
+                    completed,
+                };
+                self.outcome.record_generated_with(reason, Some(staged));
                 permit.send(event);
             }
             Err(async_mpsc::error::TrySendError::Closed(())) => {
                 self.cancelled.store(true, Ordering::Release);
                 // Settles `READER_DROPPED -> CANCELLED` when `defer_completion` is true
                 // and preserves `READER_DROPPED -> COMPLETED` for direct `generate`/`generate_many` callers.
-                self.outcome.record_generated(reason);
+                let staged = StagedCompletion {
+                    arrival_ns: self.arrival_ns,
+                    record: std::mem::take(&mut self.record),
+                    completed,
+                };
+                self.outcome.record_generated_with(reason, Some(staged));
             }
             Err(async_mpsc::error::TrySendError::Full(())) => {
                 self.event_budget_exceeded();
@@ -2061,6 +2191,7 @@ impl ModelRuntime {
                     worker.update_metrics();
                 }
                 worker_metrics.pending.store(0, Ordering::Relaxed);
+                worker_metrics.parked.store(0, Ordering::Relaxed);
                 if shutdown.error.is_none() {
                     shutdown.error = error;
                 }
@@ -2392,6 +2523,8 @@ impl ModelRuntime {
                 .clone()
                 .try_acquire_many_owned(count)
                 .map_err(|_| {
+                    self.metrics
+                        .admission_rejected(super::metrics::AdmissionLimit::GenerationCapacity);
                     Error::admission(
                         AdmissionError::Capacity,
                         "native generation capacity is full",
@@ -2451,6 +2584,7 @@ impl ModelRuntime {
                 metrics: self.metrics.clone(),
                 observation,
                 timings: Default::default(),
+                record: Default::default(),
                 host_lookup: true,
                 readmitted: false,
                 blocked: None,
@@ -2483,6 +2617,8 @@ impl ModelRuntime {
             .try_send(WorkerMessage::Text(incoming_group))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => {
+                    self.metrics
+                        .admission_rejected(super::metrics::AdmissionLimit::RequestQueue);
                     Error::admission(AdmissionError::Capacity, "native request queue is full")
                 }
                 mpsc::TrySendError::Disconnected(_) => Error::admission(
@@ -2898,6 +3034,9 @@ impl<'a> Worker<'a> {
         let pending = self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len());
         self.metrics.scheduler(stats);
         self.metrics.pending.store(pending as u64, Ordering::Relaxed);
+        self.metrics
+            .parked
+            .store(self.parked.len() as u64, Ordering::Relaxed);
     }
 
     fn update_offload_gate_urgency<E: RuntimeExecutor>(&mut self, executor: &E) {
@@ -4401,6 +4540,8 @@ impl<'a> Worker<'a> {
             }
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+                incoming.record.max_tokens = incoming.prompt.max_new_tokens
+                    + incoming.prompt.reasoning_cut.as_ref().map_or(0, |cut| cut.after);
             }
             if !pending_pool_answer {
                 incoming.clear_pool_lookup();
@@ -4734,6 +4875,9 @@ impl<'a> Worker<'a> {
         self.metrics
             .progress(prefill, generated.len(), accepted, draft_rounds,
                 verification_drafts, verification_rounds);
+        if kind.samples() {
+            self.metrics.model_step(prefill + generated.len() as u64);
+        }
         self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
         if prefill > 0 && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
@@ -4848,17 +4992,29 @@ impl<'a> Worker<'a> {
             } else {
                 (default_reason, default_termination)
             };
-            request.incoming.emit_finished(GenerationEvent::Finished {
-                prompt_tokens: request.carried.prompt_tokens.unwrap_or(prompt_tokens),
-                generated_tokens: request.carried.generated_tokens + emitted,
-                reused_prompt_tokens: request.carried.reused_prompt_tokens.unwrap_or(reused),
-                reason,
-                termination,
-                stop_sequence: request
-                    .text_stops
-                    .as_ref()
-                    .and_then(|s| s.matched().map(str::to_owned)),
-            });
+            let prompt_tokens = request.carried.prompt_tokens.unwrap_or(prompt_tokens);
+            let generated_tokens = request.carried.generated_tokens + emitted;
+            let reused_prompt_tokens = request.carried.reused_prompt_tokens.unwrap_or(reused);
+            let output_limit = reason == "length" && request.incoming.record.max_tokens > 0;
+            request.incoming.emit_finished_with(
+                GenerationEvent::Finished {
+                    prompt_tokens,
+                    generated_tokens,
+                    reused_prompt_tokens,
+                    reason,
+                    termination,
+                    stop_sequence: request
+                        .text_stops
+                        .as_ref()
+                        .and_then(|s| s.matched().map(str::to_owned)),
+                },
+                super::metrics::CompletedRequest {
+                    prompt_tokens,
+                    reused_prompt_tokens,
+                    generated_tokens,
+                    output_limit,
+                },
+            );
         };
         let mut stopped = Vec::new();
         let mut checkpoint_parks: Vec<(usize, RequestHandle, OneShotPark)> = Vec::new();
@@ -4937,6 +5093,9 @@ impl<'a> Worker<'a> {
                                 if let Some(guard) = &mut request.incoming.prompt.tml_guard {
                                     guard.advance_injected(injected);
                                 }
+                                if position == 0 {
+                                    request.incoming.record.tokens_committed(completed_at_ns);
+                                }
                                 request.incoming.observe_token(
                                     injected,
                                     request.carried.reused_prompt_tokens.unwrap_or(reused),
@@ -4970,25 +5129,35 @@ impl<'a> Worker<'a> {
                                         .published_output(token.request, completion.fence)?;
                                 }
                                 if stop {
-                                    request.incoming.emit_finished(GenerationEvent::Finished {
-                                        prompt_tokens: request
-                                            .carried
-                                            .prompt_tokens
-                                            .unwrap_or(prompt_tokens),
-                                        generated_tokens: request.carried.generated_tokens
-                                            + emitted
-                                            + 1,
-                                        reused_prompt_tokens: request
-                                            .carried
-                                            .reused_prompt_tokens
-                                            .unwrap_or(reused),
-                                        reason: "stop",
-                                        termination: crate::output::Termination::UserStop,
-                                        stop_sequence: request
-                                            .text_stops
-                                            .as_ref()
-                                            .and_then(|s| s.matched().map(str::to_owned)),
-                                    });
+                                    let prompt_tokens = request
+                                        .carried
+                                        .prompt_tokens
+                                        .unwrap_or(prompt_tokens);
+                                    let generated_tokens =
+                                        request.carried.generated_tokens + emitted + 1;
+                                    let reused_prompt_tokens = request
+                                        .carried
+                                        .reused_prompt_tokens
+                                        .unwrap_or(reused);
+                                    request.incoming.emit_finished_with(
+                                        GenerationEvent::Finished {
+                                            prompt_tokens,
+                                            generated_tokens,
+                                            reused_prompt_tokens,
+                                            reason: "stop",
+                                            termination: crate::output::Termination::UserStop,
+                                            stop_sequence: request
+                                                .text_stops
+                                                .as_ref()
+                                                .and_then(|s| s.matched().map(str::to_owned)),
+                                        },
+                                        super::metrics::CompletedRequest {
+                                            prompt_tokens,
+                                            reused_prompt_tokens,
+                                            generated_tokens,
+                                            output_limit: false,
+                                        },
+                                    );
                                     stopped.push(token.request);
                                 } else {
                                     if budget_after > 0 {
@@ -5071,6 +5240,11 @@ impl<'a> Worker<'a> {
                             continue;
                         }
                     }
+                }
+                // A step that commits several tokens for one request, such as a
+                // speculative round, adds one inter-token interval.
+                if position == 0 {
+                    request.incoming.record.tokens_committed(completed_at_ns);
                 }
                 request.incoming.observe_token_with(token.token, || {
                     Ok(match request.carried.reused_prompt_tokens {
@@ -5192,26 +5366,33 @@ impl<'a> Worker<'a> {
                 if stop {
                     let live = self.scheduler.request(token.request)?;
                     let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
-                    request
-                        .incoming
-                        .emit_finished(GenerationEvent::Finished {
-                            prompt_tokens: request
-                                .carried
-                                .prompt_tokens
-                                .unwrap_or(live.prompt_tokens),
-                            generated_tokens: request.carried.generated_tokens
-                                + live.generated_tokens.saturating_sub(skipped),
-                            reused_prompt_tokens: request
-                                .carried
-                                .reused_prompt_tokens
-                                .unwrap_or(live.reused_prompt_tokens()),
+                    let prompt_tokens =
+                        request.carried.prompt_tokens.unwrap_or(live.prompt_tokens);
+                    let generated_tokens = request.carried.generated_tokens
+                        + live.generated_tokens.saturating_sub(skipped);
+                    let reused_prompt_tokens = request
+                        .carried
+                        .reused_prompt_tokens
+                        .unwrap_or(live.reused_prompt_tokens());
+                    request.incoming.emit_finished_with(
+                        GenerationEvent::Finished {
+                            prompt_tokens,
+                            generated_tokens,
+                            reused_prompt_tokens,
                             reason: "stop",
                             termination: crate::output::Termination::UserStop,
                             stop_sequence: request
                                 .text_stops
                                 .as_ref()
                                 .and_then(|s| s.matched().map(str::to_owned)),
-                        });
+                        },
+                        super::metrics::CompletedRequest {
+                            prompt_tokens,
+                            reused_prompt_tokens,
+                            generated_tokens,
+                            output_limit: false,
+                        },
+                    );
                     stopped.push(token.request);
                 }
             }
@@ -5492,6 +5673,18 @@ impl<'a> Worker<'a> {
                         } else {
                             false
                         } || budget_stop;
+                        let prompt_tokens =
+                            request.carried.prompt_tokens.unwrap_or(prompt_tokens);
+                        let generated_tokens = request.carried.generated_tokens + generated;
+                        let reused_prompt_tokens =
+                            request.carried.reused_prompt_tokens.unwrap_or(reused);
+                        let eos = !request.incoming.prompt.ignore_eos
+                            && request
+                                .last_token
+                                .is_some_and(|token| self.config.eos_token_ids.contains(&token));
+                        let reason = if user_stop || eos { "stop" } else { "length" };
+                        let output_limit =
+                            reason == "length" && request.incoming.record.max_tokens > 0;
                         for token in request.stops.finish() {
                             request
                                 .incoming
@@ -5500,23 +5693,11 @@ impl<'a> Worker<'a> {
                                     None => GenerationEvent::Token(token),
                                 });
                         }
-                        let eos = !request.incoming.prompt.ignore_eos
-                            && request
-                                .last_token
-                                .is_some_and(|token| self.config.eos_token_ids.contains(&token));
-                        let reason = if user_stop || eos { "stop" } else { "length" };
-                        request
-                            .incoming
-                            .emit_finished(GenerationEvent::Finished {
-                                prompt_tokens: request
-                                    .carried
-                                    .prompt_tokens
-                                    .unwrap_or(prompt_tokens),
-                                generated_tokens: request.carried.generated_tokens + generated,
-                                reused_prompt_tokens: request
-                                    .carried
-                                    .reused_prompt_tokens
-                                    .unwrap_or(reused),
+                        request.incoming.emit_finished_with(
+                            GenerationEvent::Finished {
+                                prompt_tokens,
+                                generated_tokens,
+                                reused_prompt_tokens,
                                 reason,
                                 stop_sequence: request
                                     .text_stops
@@ -5529,7 +5710,14 @@ impl<'a> Worker<'a> {
                                 } else {
                                     crate::output::Termination::OutputLimit
                                 },
-                            });
+                            },
+                            super::metrics::CompletedRequest {
+                                prompt_tokens,
+                                reused_prompt_tokens,
+                                generated_tokens,
+                                output_limit,
+                            },
+                        );
                         if user_stop {
                             let handle = request.request;
                             self.scheduler.cancel(handle)?;
@@ -5567,13 +5755,9 @@ impl<'a> Worker<'a> {
         {
             return Ok(false);
         }
-        let remaining = self.active[slot]
-            .as_ref()
-            .unwrap()
-            .incoming
-            .prompt
-            .max_new_tokens
-            - live.generated_tokens;
+        let active = self.active[slot].as_mut().unwrap();
+        let remaining = active.incoming.prompt.max_new_tokens - live.generated_tokens;
+        active.incoming.record.preemptions += 1;
         self.park(slot, &[], remaining)?;
         Ok(true)
     }
@@ -5826,6 +6010,23 @@ impl<'a> Worker<'a> {
                 step,
                 &self.admissions,
             )?;
+        }
+        // Stamp after packing so the instant marks a step whose inputs were accepted,
+        // including requests driven through reserve_and_pack directly. A failed pack
+        // leaves first_scheduled_ns unset.
+        let scheduled_ns = super::observation::monotonic_ns();
+        for lane in &step.lanes {
+            if let Some(active) = self.active[lane.request.slot as usize]
+                .as_mut()
+                .filter(|a| a.request == lane.request)
+            {
+                active
+                    .incoming
+                    .record
+                    .times
+                    .first_scheduled_ns
+                    .get_or_insert(scheduled_ns);
+            }
         }
         Ok(())
     }
@@ -6610,6 +6811,12 @@ impl<'a> Worker<'a> {
         }
         incoming.clear_pre_token_submission();
         incoming.readmitted = true;
+        // A request requeued before committing any token has not started output
+        // yet, so its wait through the park and readmission is queue time. Once
+        // a token has been committed, preserve the original first_scheduled_ns.
+        if incoming.record.times.first_token_ns.is_none() {
+            incoming.record.times.first_scheduled_ns = None;
+        }
         self.parked.push_front((
             incoming,
             Parked {
@@ -7654,6 +7861,7 @@ mod tests {
             metrics,
             observation: None,
             timings: Default::default(),
+            record: Default::default(),
             host_lookup: true,
             readmitted: false,
             prompt_score_end: 0,
@@ -8263,6 +8471,72 @@ mod tests {
             Err(async_mpsc::error::TryRecvError::Empty)
         ));
         assert!(!incoming.cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn deferred_completion_histograms_follow_request_outcome_transitions() {
+        let finished_event = || GenerationEvent::Finished {
+            prompt_tokens: 12,
+            generated_tokens: 4,
+            reused_prompt_tokens: 0,
+            reason: "length",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+        };
+        let completed_req = || super::super::metrics::CompletedRequest {
+            prompt_tokens: 12,
+            reused_prompt_tokens: 0,
+            generated_tokens: 4,
+            output_limit: true,
+        };
+        let make_deferred = |budget: usize| {
+            let (mut incoming, mut generation) = stream(budget);
+            let outcome = RequestOutcome::new(incoming.metrics.clone(), true);
+            incoming.outcome = outcome.clone();
+            generation.outcome = outcome;
+            incoming.record.max_tokens = 4;
+            (incoming, generation)
+        };
+
+        // 1. Output validation failure after emit_finished_with must not record histograms.
+        let (mut incoming, generation) = make_deferred(4);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        generation.fail_output();
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_failed_total 1\n"));
+        assert!(text.contains("\nflare_requests_completed_total 0\n"));
+        assert!(text.contains("\nflare_requests_output_limited_total 0\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
+
+        // 2. Dropping generation after emit_finished_with cancels without recording histograms.
+        let (mut incoming, generation) = make_deferred(4);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        drop(generation);
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_cancelled_total 1\n"));
+        assert!(text.contains("\nflare_requests_completed_total 0\n"));
+        assert!(text.contains("\nflare_requests_output_limited_total 0\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
+
+        // 3. Terminal event-budget overflow fails without recording histograms.
+        let (mut incoming, _generation) = make_deferred(1);
+        incoming.emit_token(1);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_failed_total 1\n"));
+        assert!(text.contains("\nflare_requests_completed_total 0\n"));
+        assert!(text.contains("\nflare_requests_output_limited_total 0\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
+
+        // 4. Confirmed complete_output() flushes both completed counter and histograms once.
+        let (mut incoming, generation) = make_deferred(4);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        assert!(incoming.metrics.render().contains("\nflare_request_prompt_tokens_count 0\n"));
+        generation.complete_output();
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_completed_total 1\n"));
+        assert!(text.contains("\nflare_requests_output_limited_total 1\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 1\n"));
     }
 
     #[test]
