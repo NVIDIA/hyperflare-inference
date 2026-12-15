@@ -4473,9 +4473,7 @@ pub(crate) fn capture_rank(
     // globals, and allocation contents have been scanned. `Reachability` tracks one rank's
     // address space, so its results apply only to the single rank index this capture builds.
     assert_eq!(output.index.ranks.len(), 1, "rank capture builds exactly one rank index");
-    for graph in &mut output.index.ranks[0].graphs {
-        graph.allocations = reach.graph_allocations(&graph.name, &request.roots);
-    }
+    reach.populate_graph_allocations(&mut output.index.ranks[0].graphs, &request.roots);
     if !request.strided_initializers.is_empty() {
         output.strided_initializers =
             resolve_strided_initializers(&output.allocations, &request.strided_initializers)?;
@@ -7153,10 +7151,10 @@ mod tests {
             )?;
             let scratch = scratch_group(&allocations).name.clone();
             let mut reach = Reachability::new(&allocations, &[], &inactive, &[])?;
-            reach.pointer(RANK0_SCRATCH.0 + 0x40)?;
-            assert!(!reach.reached.contains(&scratch));
-            reach.pointer(0x7941_2bc0_0010)?;
-            assert_eq!(reach.reached.contains(&scratch), retained);
+            reach.pointer(RANK0_SCRATCH.0 + 0x40);
+            assert!(!reach.reached().contains(&scratch));
+            reach.pointer(0x7941_2bc0_0010);
+            assert_eq!(reach.reached().contains(&scratch), retained);
         }
         Ok(())
     }

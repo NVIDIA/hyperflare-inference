@@ -2716,7 +2716,9 @@ fn pruned_rank_allocations(
         .collect();
     // Whether an owner allocation carries initialized data matters only to the cross-rank peer
     // closure.
-    let initialized: Vec<std::collections::HashSet<&str>> = if ranks.len() > 1 {
+    let initialized: Vec<std::collections::HashSet<&str>> = if ranks.len() > 1
+        || options.cluster_rank.is_some()
+    {
         ranks
             .iter()
             .map(|rank| {
@@ -5999,6 +6001,35 @@ mod tests {
     }
 
     #[test]
+    fn preload_counts_all_storage_when_an_initialized_table_is_exported_to_another_host() {
+        let (deployment, mut rank) = selection_fixture(
+            rwire::ServingContract { max_active: Some(1), page_tokens: 128, ..Default::default() },
+            vec![selection_graph("decode", "decode", 1), selection_graph("image", "vision", 64)],
+        );
+        let table = &rank.allocations[0];
+        rank.peers.push(rwire::PeerMemory {
+            owner: 0,
+            address: table.address.unwrap(),
+            nbytes: table.nbytes,
+            readers: vec![0, 1],
+        });
+        let options = LoadOptions { no_vision: true, cluster_rank: Some(0), ..Default::default() };
+        let bytes = |rank: &pwire::RankBody| {
+            let caps = DeploymentCapabilities::from_bodies_with_options(
+                0, "gb202", &deployment, std::slice::from_ref(rank), None, Some(&options),
+            ).unwrap();
+            assert!(caps.option_incompatibility.is_none(), "{:?}", caps.option_incompatibility);
+            caps.ranks[0].fixed_device_bytes
+        };
+        assert_eq!(bytes(&rank), 13 * GIB);
+        rank.initializers.push(pwire::Initializer {
+            allocation: table.name.clone(),
+            ..Default::default()
+        });
+        assert_eq!(bytes(&rank), 14 * GIB);
+    }
+
+    #[test]
     fn preload_prefill_chunk_selection_requires_a_scored_prefill_graph_at_the_chunk() {
         let contract = rwire::ServingContract {
             page_tokens: 128,
@@ -6101,6 +6132,16 @@ mod tests {
             mtp_draft_tokens: Some(0),
             ..chunk.clone()
         };
+        let unchanged_chunk = LoadOptions {
+            max_prefill_chunk: Some(16384),
+            ..no_drafts.clone()
+        };
+        let retained = preload_capabilities(contract(None), serving.clone(), &unchanged_chunk);
+        retained.check_requested_capabilities(&unchanged_chunk).unwrap();
+        assert_eq!(retained.speculation_enabled, Some(false));
+        // Disabling speculation alone must not release any of the eleven graphs' scratch.
+        assert_eq!(retained.ranks[0].fixed_device_bytes, 19 * GIB);
+
         let pinned_zero = preload_capabilities(contract(None), serving, &no_drafts);
         pinned_zero.check_requested_capabilities(&no_drafts).unwrap();
         assert_eq!(pinned_zero.ranks[0].fixed_device_bytes, ordinary);

@@ -183,7 +183,7 @@ closure without reading other ranks' payloads. Roles (`PayloadUse`) attach to
 authenticated uses rather than content identity, so identical bytes shared
 across roles grant no extra authority.
 
-Two rank-body mechanisms support mixed residency and slab sharing:
+Rank bodies describe storage initialization, graph dependencies, and external data:
 
 - `StridedInitializer` scatters 2D or 3D (`inner_count`, `inner_source_stride`,
   `inner_destination_stride`) fixed-stride per-record fields from a `Weights` or
@@ -197,8 +197,9 @@ Two rank-body mechanisms support mixed residency and slab sharing:
   active Green Context partition or physical device SM count, and optional
   per-graph reachability (`allocations`): the names of every allocation the
   graph can reach, computed at export
-  ([graph reachability](runtime-core-design.md)). An empty list means the core
-  was exported without reachability metadata.
+  ([graph reachability](runtime-core-design.md)). An empty list cannot
+  distinguish a graph without allocation references from a core exported
+  without this field. Either case disables pruning if the graph is retained.
 - `ExternalExtentTable` binds an `Execution.async_transfers` channel name to a
   `Weights`-role directory payload and ordered `Weights`-role segment slices.
   Each directory entry is 24 little-endian bytes (`segment_index: u32`,

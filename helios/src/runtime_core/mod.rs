@@ -2748,7 +2748,6 @@ impl NativeResources {
                 phase.advance(1);
             }
             pending_uploads.finish()?;
-            driver.check("cuCtxSynchronize", (driver.context_sync)())?;
             if let Some(worker) = core
                 .execution
                 .as_ref()
@@ -4358,8 +4357,8 @@ fn apply_count_split_kernel_node_attributes(
 /// an unfinished set, which happens when the graph loop returns an error, synchronizes the same
 /// way and discards failures because the loop error is already being returned; teardown then
 /// synchronizes the partition streams again in `drain_execution_context` and retains all
-/// resources when that fails. Uploads on the primary context's null stream are not recorded:
-/// `prepare_graphs` and `drain_execution_context` both synchronize the primary context.
+/// resources when that fails. Synchronizing the primary context after restoring it covers
+/// uploads on its null stream, including a partially uploaded catalog on an error return.
 struct PendingGraphUploads {
     driver: Driver,
     primary: Handle,
@@ -4402,10 +4401,14 @@ impl PendingGraphUploads {
                 first_error.get_or_insert(error);
             }
         }
-        // SAFETY: `primary` is the owner's live context.
-        let restored =
-            unsafe { driver.check("cuCtxSetCurrent", (driver.context_set)(self.primary)) };
-        first_error.map_or(restored, Err)
+        // SAFETY: `primary` is the owner's live context. Never synchronize another context if
+        // restoring it fails, and always attempt restoration even after a stream error.
+        let primary = unsafe {
+            driver
+                .check("cuCtxSetCurrent", (driver.context_set)(self.primary))
+                .and_then(|()| driver.check("cuCtxSynchronize", (driver.context_sync)()))
+        };
+        first_error.map_or(primary, Err)
     }
 
     fn finish(mut self) -> Result<()> {

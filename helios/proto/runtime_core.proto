@@ -851,8 +851,8 @@ message GraphIndex {
   // Names of the allocations reachable from this graph, written at export. Empty on cores
   // exported without reachability metadata, which load every allocation.
   repeated string allocations = 9;
+  reserved 10;
 }
-
 
 message PeerMemory {
   uint32 owner = 1;
