@@ -112,7 +112,7 @@ impl LoadOptions {
 
     #[cfg(test)]
     pub(super) fn select(&self, cores: &mut [Core], config: &mut Value) -> Result<usize> {
-        self.select_with_topology(cores, config, &[], None)
+        self.select_with_topology(cores, config, &[], None, self.cluster_rank.is_some())
     }
 
     pub(super) fn select_with_topology(
@@ -121,6 +121,7 @@ impl LoadOptions {
         config: &mut Value,
         roce_pinned_addrs: &[Vec<u64>],
         peer_memory: Option<&mut Vec<super::protobuf::wire::PeerMemory>>,
+        single_rank_cluster: bool,
     ) -> Result<usize> {
         self.prefix_cache
             .validate_compression()
@@ -216,7 +217,7 @@ impl LoadOptions {
         if storage_options_dropped_graph {
             prune_allocations(
                 cores,
-                self.cluster_rank.is_some(),
+                single_rank_cluster,
                 roce_pinned_addrs,
                 peer_memory,
             );
@@ -236,7 +237,7 @@ impl LoadOptions {
         if self.no_vision && has_vision {
             disable_vision_in_config(object)?;
         }
-        if (self.no_vision || self.max_prefill_chunk.is_some()) && !selected_names.is_empty() {
+        if storage_options_dropped_graph && !selected_names.is_empty() {
             filter_model_contract_graphs(object, &selected_names)?;
         }
         object.insert("speculative_widths".into(), serde_json::json!(widths));
@@ -1190,46 +1191,33 @@ fn prune_allocations(
     roce_pinned_addrs: &[Vec<u64>],
     peer_memory: Option<&mut Vec<super::protobuf::wire::PeerMemory>>,
 ) {
+    let track_initialized = cores.len() > 1 || single_rank_cluster;
     let Some(ranks) = cores
         .iter()
         .enumerate()
         .map(|(rank_index, core)| {
-            let mut rank = PruneRank::from_graph_reachability(
+            PruneRank::from_metadata(
                 core.graphs.iter().map(|graph| graph.allocations.as_slice()),
                 roce_pinned_addrs.get(rank_index).map_or(&[], Vec::as_slice),
-            )?;
-            if let Some(execution) = &core.execution {
-                rank.keep_execution_storage(execution);
-            }
-            for module in &core.modules {
-                for global in &module.globals {
-                    for relocation in &global.relocations {
-                        rank.keep(&relocation.target.allocation);
-                    }
-                }
-            }
-            for strided in &core.strided_initializers {
-                for field in &strided.fields {
-                    rank.keep(&field.allocation);
-                }
-            }
-            for allocation in &core.allocations {
-                rank.add_allocation(
-                    PruneAllocation {
-                        name: &allocation.name,
-                        memory: Some(allocation.memory),
-                        address: allocation.address,
-                        extent: allocation.extent() as u64,
-                        runtime_sized: allocation.sizing.is_some(),
-                        initialized: !allocation.data_spans.is_empty(),
-                    },
-                    allocation
-                        .relocations
-                        .iter()
-                        .map(|relocation| relocation.target.allocation.as_str()),
-                );
-            }
-            Some(rank)
+                core.execution.as_ref(),
+                core.modules.iter().flat_map(|module| {
+                    module.globals.iter().flat_map(|global| {
+                        global
+                            .relocations
+                            .iter()
+                            .map(|relocation| relocation.target.allocation.as_str())
+                    })
+                }),
+                core.allocations
+                    .iter()
+                    .filter(|allocation| !allocation.data_spans.is_empty())
+                    .map(|allocation| allocation.name.as_str()),
+                core.strided_initializers.iter().flat_map(|strided| {
+                    strided.fields.iter().map(|field| field.allocation.as_str())
+                }),
+                &core.allocations,
+                track_initialized,
+            )
         })
         .collect::<Option<Vec<_>>>()
     else {
@@ -1279,8 +1267,60 @@ pub(super) struct PruneAllocation<'a> {
     pub extent: u64,
     /// Sized at load from a runtime capacity (`Allocation.sizing`).
     pub runtime_sized: bool,
-    /// Carries payload-initialized bytes.
+    /// Carries bytes from a contiguous or strided initializer.
     pub initialized: bool,
+}
+
+/// Allocation metadata supplied by either the decoded loader or authenticated wire format.
+pub(super) trait PruneAllocationSource<'a> {
+    fn prune_allocation(&'a self, initialized: &HashSet<&str>) -> PruneAllocation<'a>;
+    fn relocation_targets(&'a self) -> impl Iterator<Item = &'a str>;
+}
+
+impl<'a> PruneAllocationSource<'a> for super::format::Allocation {
+    fn prune_allocation(&'a self, initialized: &HashSet<&str>) -> PruneAllocation<'a> {
+        PruneAllocation {
+            name: &self.name,
+            memory: Some(self.memory),
+            address: self.address,
+            extent: self.extent() as u64,
+            runtime_sized: self.sizing.is_some(),
+            initialized: initialized.contains(self.name.as_str()),
+        }
+    }
+
+    fn relocation_targets(&'a self) -> impl Iterator<Item = &'a str> {
+        self.relocations
+            .iter()
+            .map(|relocation| relocation.target.allocation.as_str())
+    }
+}
+
+impl<'a> PruneAllocationSource<'a> for crate::core::schema::wire::Allocation {
+    fn prune_allocation(&'a self, initialized: &HashSet<&str>) -> PruneAllocation<'a> {
+        use super::protobuf::wire::Memory;
+
+        PruneAllocation {
+            name: &self.name,
+            memory: match Memory::try_from(self.memory) {
+                Ok(Memory::Device) => Some(super::format::Memory::Device),
+                Ok(Memory::MappedHost) => Some(super::format::Memory::MappedHost),
+                Ok(Memory::Peer) => Some(super::format::Memory::Peer),
+                Err(_) => None,
+            },
+            address: self.address,
+            extent: self.nbytes,
+            runtime_sized: self.sizing.is_some(),
+            initialized: initialized.contains(self.name.as_str()),
+        }
+    }
+
+    fn relocation_targets(&'a self) -> impl Iterator<Item = &'a str> {
+        self.relocations
+            .iter()
+            .filter_map(|relocation| relocation.target.as_ref())
+            .map(|target| target.allocation.as_str())
+    }
 }
 
 /// Allocation pruning input for one rank. Loading builds it from `format::Core` and pre-load
@@ -1298,10 +1338,46 @@ pub(super) struct PruneRank<'a> {
 }
 
 impl<'a> PruneRank<'a> {
+    /// Build the shared pruning view from loader or authenticated deployment metadata. Contiguous
+    /// and strided destinations are initialized storage for the peer-owner fail-closed rule.
+    pub(super) fn from_metadata<A>(
+        reachability: impl IntoIterator<Item = &'a [String]>,
+        roce_addresses: &'a [u64],
+        execution: Option<&'a super::protobuf::wire::Execution>,
+        module_global_targets: impl IntoIterator<Item = &'a str>,
+        contiguous_initialized: impl IntoIterator<Item = &'a str>,
+        strided_targets: impl IntoIterator<Item = &'a str> + Clone,
+        allocations: impl IntoIterator<Item = &'a A>,
+        track_initialized: bool,
+    ) -> Option<Self>
+    where
+        A: PruneAllocationSource<'a> + 'a,
+    {
+        let mut rank = Self::from_graph_reachability(reachability, roce_addresses)?;
+        rank.keep_execution_storage(execution?);
+        rank.roots.extend(module_global_targets);
+        rank.roots.extend(strided_targets.clone());
+        let initialized: HashSet<&str> = if track_initialized {
+            contiguous_initialized
+                .into_iter()
+                .chain(strided_targets)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        for allocation in allocations {
+            rank.add_allocation(
+                allocation.prune_allocation(&initialized),
+                allocation.relocation_targets(),
+            );
+        }
+        Some(rank)
+    }
+
     /// Start a rank from the reachability lists of its retained graphs. Returns `None`, which
     /// keeps every allocation, when the rank retains no graph or a retained graph carries no
     /// reachability.
-    pub(super) fn from_graph_reachability(
+    fn from_graph_reachability(
         reachability: impl IntoIterator<Item = &'a [String]>,
         roce_addresses: &'a [u64],
     ) -> Option<Self> {
@@ -4191,7 +4267,7 @@ mod modal_and_reachability_pruning_tests {
                 vision_w,
                 alloc("vision_reloc_leaf", 0x3100_0000, Memory::Device),
                 alloc("strided_pinned", 0x3200_0000, Memory::Device),
-                alloc("vision_arena", 0x3200_0000, Memory::Device),
+                alloc("vision_arena", 0x3300_0000, Memory::Device),
                 alloc("decode_scratch", 0x4000_0000, Memory::Device),
                 alloc("prefill_small", 0x5000_0000, Memory::Device),
                 alloc("prefill_large", 0x6000_0000, Memory::Device),
@@ -4502,7 +4578,7 @@ mod modal_and_reachability_pruning_tests {
             readers: vec![0, 1],
         }];
         LoadOptions { no_vision: true, ..Default::default() }
-            .select_with_topology(&mut ranks, &mut multimodal_config(), &[], Some(&mut peers))
+            .select_with_topology(&mut ranks, &mut multimodal_config(), &[], Some(&mut peers), false)
             .unwrap();
         for rank in &ranks {
             assert!(!rank.graphs.iter().any(|g| g.name == "vision_64"));
@@ -4523,6 +4599,57 @@ mod modal_and_reachability_pruning_tests {
         };
         opts.select(&mut cores, &mut cfg).unwrap();
         assert_eq!(cores[0].allocations.len(), before);
+    }
+
+    #[test]
+    fn noop_storage_option_does_not_filter_contract_graphs_dropped_by_concurrency() {
+        let mut core = multimodal_core(true);
+        let function = core.functions.len();
+        let mut decode2 = core.execution.as_ref().unwrap().graphs.iter()
+            .find(|graph| graph.name == "decode1")
+            .unwrap()
+            .clone();
+        decode2.name = "decode2".into();
+        decode2.batch_capacity = 2;
+        core.execution.as_mut().unwrap().graphs.push(decode2);
+        core.graphs.push(Graph {
+            name: "decode2".into(),
+            flags: 0,
+            resource: "decode2.graph".into(),
+            node_count: 1,
+            edge_count: 0,
+            functions: vec![function],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+            allocations: vec!["shared_w".into(), "decode_scratch".into()],
+        });
+        core.functions.push(Function {
+            id: function,
+            module: "decode2".into(),
+            symbol: "kern".into(),
+            parameter_sizes: vec![],
+            attributes: vec![],
+        });
+        core.modules.push(Module {
+            name: "decode2".into(),
+            file: "decode2.cubin".into(),
+            globals: vec![],
+        });
+        let mut cores = [core];
+        let mut cfg = multimodal_config();
+        cfg["model_contract"]["graphs"].as_array_mut().unwrap()
+            .push(serde_json::json!({"graph": "decode2"}));
+        LoadOptions {
+            max_concurrency: Some(1),
+            max_prefill_chunk: Some(16384),
+            ..Default::default()
+        }
+        .select(&mut cores, &mut cfg)
+        .unwrap();
+        assert!(!cores[0].execution.as_ref().unwrap().graphs.iter()
+            .any(|graph| graph.name == "decode2"));
+        assert!(cfg["model_contract"]["graphs"].as_array().unwrap().iter()
+            .any(|entry| entry["graph"] == "decode2"));
     }
 
     #[test]
@@ -4595,6 +4722,59 @@ mod modal_and_reachability_pruning_tests {
     }
 
     #[test]
+    fn strided_initialized_peer_exports_pin_raw_targets_even_when_local_storage_pins_the_owner() {
+        for (cluster_rank, single_rank_cluster, with_reader) in [
+            (None, false, true),
+            (Some(0), true, false),
+            (None, true, false),
+        ] {
+            let mut owner = multimodal_core(true);
+            owner.allocations.push(alloc("table", 0x7100_0000, Memory::Device));
+            owner.strided_initializers[0].fields.push(StridedField {
+                allocation: "table".into(),
+                destination_offset: 0,
+                destination_stride: 64,
+                source_offset: 128,
+                nbytes: 64,
+                inner_count: 1,
+                inner_source_stride: 0,
+                inner_destination_stride: 0,
+            });
+            owner.execution.as_mut().unwrap().buffers.push(wire::Buffer {
+                name: "table".into(),
+                reference: Some(wire::Reference { allocation: "table".into(), offset: 0 }),
+                ..Default::default()
+            });
+            let mut peers = vec![wire::PeerMemory {
+                owner: 0,
+                address: 0x7100_0000,
+                nbytes: 4096,
+                readers: vec![0, 1],
+            }];
+            let mut ranks = vec![owner];
+            if with_reader {
+                let mut reader = multimodal_core(true);
+                reader.allocations.push(alloc("import", 0x7100_0000, Memory::Peer));
+                reader.graphs[0].allocations.push("import".into());
+                ranks.push(reader);
+            }
+            LoadOptions { cluster_rank, no_vision: true, ..Default::default() }
+                .select_with_topology(
+                    &mut ranks,
+                    &mut multimodal_config(),
+                    &[],
+                    Some(&mut peers),
+                    single_rank_cluster,
+                )
+                .unwrap();
+            assert!(ranks[0].allocations.iter().any(|a| a.name == "vision_w"));
+            if let Some(reader) = ranks.get(1) {
+                assert!(!reader.allocations.iter().any(|a| a.name == "vision_w"));
+            }
+        }
+    }
+
+    #[test]
     fn initialized_peer_exports_pin_raw_targets_even_when_local_storage_pins_the_owner() {
         for cluster_rank in [None, Some(0)] {
             let mut owner = multimodal_core(true);
@@ -4620,7 +4800,13 @@ mod modal_and_reachability_pruning_tests {
                 ranks.push(reader);
             }
             LoadOptions { cluster_rank, no_vision: true, ..Default::default() }
-                .select_with_topology(&mut ranks, &mut multimodal_config(), &[], Some(&mut peers))
+                .select_with_topology(
+                    &mut ranks,
+                    &mut multimodal_config(),
+                    &[],
+                    Some(&mut peers),
+                    cluster_rank.is_some(),
+                )
                 .unwrap();
             assert!(ranks[0].allocations.iter().any(|a| a.name == "vision_w"));
             if let Some(reader) = ranks.get(1) {
@@ -4897,7 +5083,7 @@ mod modal_and_reachability_pruning_tests {
             no_vision: true,
             ..Default::default()
         }
-        .select_with_topology(&mut cores, &mut cfg, &roce_addrs, None)
+        .select_with_topology(&mut cores, &mut cfg, &roce_addrs, None, false)
         .unwrap();
         assert!(cores[0].allocations.iter().any(|a| a.name == "roce_counters"));
         assert!(!cores[0].allocations.iter().any(|a| a.name == "vision_w"));
@@ -4915,7 +5101,7 @@ mod modal_and_reachability_pruning_tests {
             no_vision: true,
             ..Default::default()
         }
-        .select_with_topology(&mut legacy, &mut legacy_cfg, &[], Some(&mut peers))
+        .select_with_topology(&mut legacy, &mut legacy_cfg, &[], Some(&mut peers), false)
         .unwrap();
         assert_eq!(peers.len(), 1, "legacy core must preserve peer_memory for fail-closed validation");
 
@@ -4939,7 +5125,7 @@ mod modal_and_reachability_pruning_tests {
             no_vision: true,
             ..Default::default()
         }
-        .select_with_topology(&mut pair, &mut pair_cfg, &[], None)
+        .select_with_topology(&mut pair, &mut pair_cfg, &[], None, false)
         .unwrap();
         assert!(pair[0].allocations.iter().any(|a| a.name == "peer_init_table"));
         assert!(pair[0].allocations.iter().any(|a| a.name == "vision_w"), "owner with initialized peer-only table fails closed");

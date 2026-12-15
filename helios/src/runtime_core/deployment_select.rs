@@ -262,7 +262,12 @@ impl DeploymentCapabilities {
         let surviving_exec_names = surviving_per_rank.and_then(|v| v.first());
         let speculation_enabled = selection.as_ref().map(|s| s.speculation_enabled);
         let kept_allocs_per_rank = match (options, selection.as_ref()) {
-            (Some(opts), Some(selected)) => pruned_rank_allocations(ranks, opts, selected),
+            (Some(_), Some(selected)) => pruned_rank_allocations(
+                ranks,
+                selected,
+                deployment.cluster.is_some()
+                    || options.is_some_and(|options| options.cluster_rank.is_some()),
+            ),
             _ => None,
         };
         let graph_in_execution = |graph: &rwire::GraphContract| -> Option<Option<&rwire::ExecutionGraph>> {
@@ -2757,10 +2762,10 @@ fn select_rank_graphs(
 /// carries no reachability.
 fn pruned_rank_allocations(
     ranks: &[pwire::RankBody],
-    options: &LoadOptions,
     selection: &RankGraphSelection,
+    single_rank_cluster: bool,
 ) -> Option<Vec<Vec<bool>>> {
-    use super::selection::{PruneAllocation, PruneRank};
+    use super::selection::PruneRank;
 
     if !selection.storage_options_dropped_graph {
         return None;
@@ -2779,77 +2784,37 @@ fn pruned_rank_allocations(
             })
         })
         .collect();
-    // Whether an owner allocation carries initialized data matters only to the cross-rank peer
-    // closure.
-    let initialized: Vec<std::collections::HashSet<&str>> = if ranks.len() > 1
-        || options.cluster_rank.is_some()
-    {
-        ranks
-            .iter()
-            .map(|rank| {
-                rank.initializers
-                    .iter()
-                    .map(|initializer| initializer.allocation.as_str())
-                    .collect()
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let track_initialized = ranks.len() > 1 || single_rank_cluster;
     let prune_ranks = ranks
         .iter()
         .zip(&selection.graphs)
         .zip(&roce_addresses)
-        .enumerate()
-        .map(|(rank_index, ((rank, selected), roce_addresses))| {
-            let execution = rank.execution.as_ref()?;
-            let mut prune = PruneRank::from_graph_reachability(
+        .map(|((rank, selected), roce_addresses)| {
+            PruneRank::from_metadata(
                 rank.graphs
                     .iter()
                     .filter(|graph| selected.contains(&graph.name))
                     .map(|graph| graph.allocations.as_slice()),
                 roce_addresses,
-            )?;
-            prune.keep_execution_storage(execution);
-            for module in &rank.modules {
-                for global in &module.globals {
-                    for target in global.relocations.iter().filter_map(|r| r.target.as_ref()) {
-                        prune.keep(&target.allocation);
-                    }
-                }
-            }
-            for strided in &rank.strided_initializers {
-                for field in &strided.fields {
-                    prune.keep(&field.allocation);
-                }
-            }
-            let initialized = initialized.get(rank_index);
-            for allocation in &rank.allocations {
-                prune.add_allocation(
-                    PruneAllocation {
-                        name: &allocation.name,
-                        memory: match rwire::Memory::try_from(allocation.memory) {
-                            Ok(rwire::Memory::Device) => Some(super::format::Memory::Device),
-                            Ok(rwire::Memory::MappedHost) => {
-                                Some(super::format::Memory::MappedHost)
-                            }
-                            Ok(rwire::Memory::Peer) => Some(super::format::Memory::Peer),
-                            Err(_) => None,
-                        },
-                        address: allocation.address,
-                        extent: allocation.nbytes,
-                        runtime_sized: allocation.sizing.is_some(),
-                        initialized: initialized
-                            .is_some_and(|names| names.contains(allocation.name.as_str())),
-                    },
-                    allocation
-                        .relocations
-                        .iter()
-                        .filter_map(|relocation| relocation.target.as_ref())
-                        .map(|target| target.allocation.as_str()),
-                );
-            }
-            Some(prune)
+                rank.execution.as_ref(),
+                rank.modules.iter().flat_map(|module| {
+                    module.globals.iter().flat_map(|global| {
+                        global
+                            .relocations
+                            .iter()
+                            .filter_map(|relocation| relocation.target.as_ref())
+                            .map(|target| target.allocation.as_str())
+                    })
+                }),
+                rank.initializers
+                    .iter()
+                    .map(|initializer| initializer.allocation.as_str()),
+                rank.strided_initializers.iter().flat_map(|strided| {
+                    strided.fields.iter().map(|field| field.allocation.as_str())
+                }),
+                &rank.allocations,
+                track_initialized,
+            )
         })
         .collect::<Option<Vec<_>>>()?;
     let exported_peer_addresses: std::collections::HashSet<u64> = ranks
@@ -2859,7 +2824,7 @@ fn pruned_rank_allocations(
         .collect();
     Some(super::selection::allocation_keep_masks(
         &prune_ranks,
-        options.cluster_rank.is_some(),
+        single_rank_cluster,
         &exported_peer_addresses,
     ))
 }
@@ -6445,6 +6410,43 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(bytes(&rank), 14 * GIB);
+    }
+
+    #[test]
+    fn preload_counts_all_storage_when_a_strided_initialized_table_is_exported_to_another_host() {
+        for cluster_rank in [Some(0), None] {
+            let (mut deployment, mut rank) = selection_fixture(
+                rwire::ServingContract { max_active: Some(1), page_tokens: 128, ..Default::default() },
+                vec![selection_graph("decode", "decode", 1), selection_graph("image", "vision", 64)],
+            );
+            if cluster_rank.is_none() {
+                deployment.cluster = Some(rwire::Cluster { world: 2, export_id: "cluster".into() });
+            }
+            let table = &rank.allocations[0];
+            rank.peers.push(rwire::PeerMemory {
+                owner: 0,
+                address: table.address.unwrap(),
+                nbytes: table.nbytes,
+                readers: vec![0, 1],
+            });
+            let options = LoadOptions { no_vision: true, cluster_rank, ..Default::default() };
+            let bytes = |rank: &pwire::RankBody| {
+                let caps = DeploymentCapabilities::from_bodies_with_options(
+                    0, "gb202", &deployment, std::slice::from_ref(rank), None, Some(&options),
+                ).unwrap();
+                assert!(caps.option_incompatibility.is_none(), "{:?}", caps.option_incompatibility);
+                caps.ranks[0].fixed_device_bytes
+            };
+            assert_eq!(bytes(&rank), 13 * GIB);
+            rank.strided_initializers.push(pwire::StridedInitializer {
+                fields: vec![pwire::StridedField {
+                    allocation: table.name.clone(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            assert_eq!(bytes(&rank), 14 * GIB);
+        }
     }
 
     #[test]
