@@ -1463,7 +1463,6 @@ mod native_prompt_tests {
                 prefix_key: crate::cache::PrefixKey { consumed_tokens: 64, digest: [1; 16] },
                 bucket_digest: [1; 16],
                 last_token_id,
-                core_params_hash: [0; 6],
                 flags,
             }),
         )

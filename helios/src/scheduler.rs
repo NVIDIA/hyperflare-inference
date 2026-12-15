@@ -235,7 +235,6 @@ pub struct ContinuationSpec {
 pub struct ContinuationHandle {
     pub prefix_key: PrefixKey,
     pub bucket_digest: [u8; 16],
-    pub consumed_tokens: u64,
     pub last_token_id: u32,
     pub flags: u8,
 }

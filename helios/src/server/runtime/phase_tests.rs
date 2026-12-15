@@ -19623,7 +19623,6 @@ fn continuation_token_restores_from_gpu_and_selene_and_returns_409_when_evicted(
     }
     let handle = handle.expect("Turn 1 completion must emit ContinuationHandle");
     assert_eq!(handle.prefix_key.consumed_tokens, 64);
-    assert_eq!(handle.consumed_tokens, 64);
     assert_eq!(handle.last_token_id, turn1_emitted);
 
     // Encode + verify <96-byte HMAC-SHA256 continuation_token.
@@ -19990,7 +19989,6 @@ async fn http_continuation_token_roundtrip_tamper_and_409_eviction() {
             digest: [0x33; 16],
         },
         bucket_digest: [0x44; 16],
-        consumed_tokens: 64,
         last_token_id: 1,
         flags: 0,
     };
@@ -20036,7 +20034,6 @@ async fn http_continuation_token_roundtrip_tamper_and_409_eviction() {
                 digest: [0x55; 16],
             },
             bucket_digest: [0x44; 16],
-            consumed_tokens: 65,
             last_token_id: 2,
             flags: 0,
         };
@@ -20411,7 +20408,6 @@ fn continuation_delta_chat_template_strips_turn0_preamble_preserves_separator_an
         },
         bucket_digest: [0x22; 16],
         last_token_id: eos_id,
-        core_params_hash: [0; 6],
         flags: crate::server::continuation::CONTINUATION_FLAG_ENDED_AT_EOS,
     };
     let req_delta = crate::server::protocol::decode(

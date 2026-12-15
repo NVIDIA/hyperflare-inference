@@ -206,6 +206,21 @@ impl Decoder<'_, crate::output::OutputPipeline> {
             .as_ref()
             .is_some_and(|parser| parser.reasoning_open())
     }
+    pub fn has_pending_state(&self) -> bool {
+        let decoder_pending = self.tracking.as_ref().map_or_else(
+            || {
+                self.decoder
+                    .pending_text()
+                    .map_or(true, |text| !text.is_empty())
+            },
+            super::token_spans::TokenSpans::has_pending_state,
+        );
+        decoder_pending
+            || self
+                .parser
+                .as_ref()
+                .is_some_and(crate::output::OutputPipeline::has_pending_state)
+    }
 }
 
 impl<'a, P: ModelOutput> Decoder<'a, P> {

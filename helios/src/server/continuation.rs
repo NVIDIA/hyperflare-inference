@@ -106,7 +106,6 @@ pub struct ContinuationAnchor {
     pub prefix_key: PrefixKey,
     pub bucket_digest: [u8; 16],
     pub last_token_id: u32,
-    pub core_params_hash: [u8; 6],
     pub flags: u8,
 }
 
@@ -157,13 +156,13 @@ pub fn encode_token(
             "continuation handle contains unsupported flags",
         ));
     }
-    let consumed = u32::try_from(handle.consumed_tokens).map_err(|_| {
+    let consumed = u32::try_from(handle.prefix_key.consumed_tokens).map_err(|_| {
         Error::admission(
             AdmissionError::Invalid,
             "continuation token consumed_tokens exceeds u32 range",
         )
     })?;
-    if consumed == 0 || handle.prefix_key.consumed_tokens != handle.consumed_tokens {
+    if consumed == 0 {
         return Err(Error::admission(
             AdmissionError::Invalid,
             "continuation token requires a nonempty checkpoint prefix",
@@ -241,7 +240,6 @@ pub fn decode_and_verify(
         },
         bucket_digest,
         last_token_id,
-        core_params_hash: params_hash,
         flags,
     })
 }
@@ -257,7 +255,6 @@ mod tests {
                 digest: [0xA5; 16],
             },
             bucket_digest: [0x5A; 16],
-            consumed_tokens: 4096,
             last_token_id: 42,
             flags: CONTINUATION_FLAG_ENDED_AT_EOS,
         }
@@ -280,7 +277,6 @@ mod tests {
         assert_eq!(decoded.prefix_key, handle.prefix_key);
         assert_eq!(decoded.bucket_digest, handle.bucket_digest);
         assert_eq!(decoded.last_token_id, handle.last_token_id);
-        assert_eq!(decoded.core_params_hash, params_hash);
     }
 
     #[test]

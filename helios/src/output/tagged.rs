@@ -611,6 +611,17 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
         // Nested reasoning/tool buffers cannot become content, even before their close marker.
         self.received - self.buffer.len()
     }
+    fn has_pending_state(&self) -> bool {
+        !self.buffer.is_empty()
+            || !self.reasoning.buffer.is_empty()
+            || !self.pending_text.is_empty()
+            || self.reasoning.trim_newlines > 0
+            || self.initial_close
+            || !self.pending_delimiters.is_empty()
+            || self.trim_newlines > 0
+            || self.outer_tool_pending
+            || self.tool.is_some()
+    }
     fn push(&mut self, input: Input<'_>) -> Result<Vec<Event>> {
         self.spans.clear();
         let text = match input {

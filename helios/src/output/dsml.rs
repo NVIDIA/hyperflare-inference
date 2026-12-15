@@ -333,6 +333,9 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
     fn consumed_bytes(&self) -> usize {
         self.consumed
     }
+    fn has_pending_state(&self) -> bool {
+        !self.pending.is_empty() || self.call.is_some() || self.last_token.is_some()
+    }
     fn push(&mut self, input: Input<'_>) -> Result<Vec<Event>> {
         self.spans.clear();
         if self.machine.is_none() {

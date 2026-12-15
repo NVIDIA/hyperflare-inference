@@ -327,6 +327,113 @@ fn native_responses_match_lifecycle_model() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn output_limit_suppresses_continuation_with_pending_decoder_or_parser_state() {
+    use axum::{Extension, body::to_bytes, extract::State};
+    use serde_json::{Value, json};
+
+    for pending in ["utf8", "reasoning"] {
+        let (fixture, token) = if pending == "utf8" {
+            let fixture = Fixture::with_template(
+                b"{% mark %}{{ messages[0].content }}",
+                &["<eos>"],
+                &["\u{00E2}", "\u{00AC}"],
+            );
+            fixture.frontend.prepare_token_bytes().unwrap();
+            let token = fixture.frontend.tokenizer().token_to_id("\u{00E2}").unwrap();
+            (fixture, token)
+        } else {
+            let mut fixture = Fixture::with_template(
+                b"a{% mark %}assistant<think>",
+                &[
+                    "<eos>",
+                    "<think>",
+                    "</think>",
+                    "<tool_call>",
+                    "</function>",
+                    "</tool_call>",
+                    "<parameter=n>",
+                    "</parameter>",
+                ],
+                &["</th", "<function=lookup>"],
+            );
+            fixture.config.contract.frontend.assistant_marker = "assistant".into();
+            fixture.config.contract.frontend.reasoning =
+                Some(crate::model::contract::ReasoningParser {
+                    kind: crate::model::contract::ReasoningParserKind::ThinkTags,
+                    open: "<think>".into(),
+                    close: "</think>".into(),
+                    wrapping_newlines: 0,
+                    terminal_markers: vec![],
+                });
+            for graph in &mut fixture.config.contract.graphs {
+                graph.inputs.retain(|binding| {
+                    !matches!(
+                        binding.source,
+                        crate::model::contract::ValueSource::ImageFeatureIndex
+                            | crate::model::contract::ValueSource::ImageFeatureSlot
+                    )
+                });
+            }
+            let token = fixture.frontend.tokenizer().token_to_id("</th").unwrap();
+            (fixture, token)
+        };
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let body = json!({"model":"qwen-worker-phases", "input":"a", "max_output_tokens":2,
+            "add_generation_prompt":true});
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let request_state = state.clone();
+        let response = tokio::spawn(async move {
+            super::super::super::http::generate(
+                State(request_state),
+                Extension(ingress),
+                request,
+            )
+            .await
+        });
+        let incoming = tokio::task::spawn_blocking(move || receiver.recv().unwrap())
+            .await
+            .unwrap()
+            .into_text()
+            .remove(0);
+        incoming.notify_admission(Ok(()));
+        incoming.emit_token(token);
+        incoming.emit_finished(GenerationEvent::Finished {
+            prompt_tokens: incoming.prompt.tokens.len(),
+            generated_tokens: 1,
+            reused_prompt_tokens: 0,
+            reason: "length",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+            continuation: Some(crate::scheduler::ContinuationHandle {
+                prefix_key: crate::cache::PrefixKey {
+                    consumed_tokens: 64,
+                    digest: [0x33; 16],
+                },
+                bucket_digest: [0x44; 16],
+                last_token_id: token,
+                flags: 0,
+            }),
+        });
+        drop(incoming);
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK, "{pending}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            body.get("continuation_token").is_none(),
+            "{pending} carry must suppress continuation: {body}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn terminal_stream_frames_retain_http_admission_after_native_retirement() {
     use axum::{Extension, extract::State};

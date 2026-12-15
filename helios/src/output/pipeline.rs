@@ -384,6 +384,21 @@ impl OutputPipeline {
     pub fn finish(&mut self, cause: Termination) -> Result<Vec<Event>> {
         dispatch!(self, parser => parser.finish(cause))
     }
+    pub fn has_pending_state(&self) -> bool {
+        match self {
+            OutputPipeline::FunctionTags(parser) => parser.has_pending_state(),
+            OutputPipeline::CompactFunctionTags(parser) => parser.has_pending_state(),
+            OutputPipeline::ArgumentTags(parser) => parser.has_pending_state(),
+            OutputPipeline::DelimitedArgsJson(_) => true,
+            OutputPipeline::Dsml(parser) => parser.has_pending_state(),
+            OutputPipeline::SpacedDsml(parser) => parser.has_pending_state(),
+            OutputPipeline::MiniMaxXml(parser) => parser.has_pending_state(),
+            OutputPipeline::GemmaCall(parser) => parser.has_pending_state(),
+            OutputPipeline::TaggedJson(parser) => parser.has_pending_state(),
+            OutputPipeline::Text(parser) => parser.has_pending_state(),
+            OutputPipeline::Xtml(_) | OutputPipeline::Recipient(_) | OutputPipeline::Tml(_) => false,
+        }
+    }
 }
 
 impl ModelOutput for OutputPipeline {
@@ -405,6 +420,9 @@ impl ModelOutput for OutputPipeline {
     }
     fn finish(&mut self, cause: Termination) -> Result<Vec<Event>> {
         OutputPipeline::finish(self, cause)
+    }
+    fn has_pending_state(&self) -> bool {
+        OutputPipeline::has_pending_state(self)
     }
 }
 

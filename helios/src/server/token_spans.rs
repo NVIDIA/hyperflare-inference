@@ -79,6 +79,9 @@ impl<'a> TokenSpans<'a> {
         self.revise(&text);
         Ok(self.span(text))
     }
+    pub fn has_pending_state(&self) -> bool {
+        !self.pending.is_empty()
+    }
     fn revise(&mut self, text: &str) {
         let common = self.provisional.chars().zip(text.chars()).take_while(|(a,b)| a == b)
             .map(|(c,_)| c.len_utf8()).sum::<usize>();

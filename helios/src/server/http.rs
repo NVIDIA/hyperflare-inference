@@ -935,6 +935,8 @@ pub(super) async fn start_generation(
                     if let Some(params_hash) = continuation_core_params_hash
                         && !encoder.tool_limit_reached(index)
                         && let Some(mut handle) = continuation
+                        && (termination == crate::output::Termination::Eos
+                            || !decoders[index].has_pending_state())
                         && request::continuation_syntax_error(
                             &state.frontend,
                             state.runtime.config(),
@@ -944,7 +946,8 @@ pub(super) async fn start_generation(
                     {
                         if termination == crate::output::Termination::Eos {
                             handle.flags |= super::continuation::CONTINUATION_FLAG_ENDED_AT_EOS;
-                        } else if decoders[index].reasoning_open() {
+                        }
+                        if decoders[index].reasoning_open() {
                             handle.flags |= super::continuation::CONTINUATION_FLAG_REASONING_OPEN;
                         }
                         if let Ok(tok) = super::continuation::encode_token(

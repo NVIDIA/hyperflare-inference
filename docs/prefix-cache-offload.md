@@ -476,8 +476,9 @@ logical eviction notices (including compaction lineage), refreshing recency via
 `reused`, submitting `store` (taking copy-out pins before the next admission),
 and retrying capacity deferrals after progress.
 
-Admission prices saved prefill time via the scheduler's read-only prefill-delta
-estimator over prepared graph timings (covering terminal/scored variants,
+Admission prices saved prefill time (for full prompts; see below for stateless
+continuations) via the scheduler's read-only prefill-delta estimator over prepared
+graph timings (covering terminal/scored variants,
 sliding-window tails, atomic spans, and partial fills, with a cold per-token
 fallback only before prefill graphs are measured) and compares it against
 active restore transfer time (`HostHit::estimated_seconds`, priced from active
@@ -912,7 +913,8 @@ change of default disk transport:
 gauges (`StoreStats.inbound_rate`, `StoreStats.pool_inbound_rates`) report
 **wall-clock** end-to-end transfer throughput so operators see live contention,
 while restore admission pricing (`HostHit::estimated_seconds`, `worth_restore`,
-`RestoreWait`), GDSF offload-cost hints (`StoreStats.active_inbound_rate`),
+`RestoreWait`; for full prompts, see above for stateless continuations), GDSF
+offload-cost hints (`StoreStats.active_inbound_rate`),
 pool-vs-local degradation ranking, and write-side spill profitability use
 **active** transfer time (`Reply::active_elapsed`, slowest participating rank
 from worker dequeue to reply—including codec and stream sync, excluding copier
