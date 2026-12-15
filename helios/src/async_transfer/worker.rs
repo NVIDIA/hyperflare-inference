@@ -21,6 +21,7 @@ use std::{
 
 use crate::{
     Error, ExecutionError, Result,
+    cuda::{BATCH_BYTES, BATCH_ENTRIES, CopyAttributes, MemcpyBatch, SOURCE_ORDER_STREAM},
     runtime_core::driver::{
         CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS, CU_MEMHOSTREGISTER_PORTABLE,
         CU_STREAM_NON_BLOCKING, CU_STREAM_WRITE_VALUE_DEFAULT, CUDA_ERROR_NOT_READY,
@@ -52,7 +53,43 @@ const DEFAULT_MAX_TOTAL_IO: usize = 16;
 const DEFAULT_MAX_BG_IO: usize = 4;
 const DEFAULT_MAX_TOTAL_DMA: usize = 16;
 const DEFAULT_MAX_BG_DMA: usize = 4;
+/// Total host RAM threshold at or above which `AsyncTransfer` scales up storage I/O and Copy
+/// Engine DMA concurrency to saturate NVMe arrays and PCIe Gen5 x16 links.
+const HIGH_RAM_THRESHOLD_BYTES: u64 = 64 << 30;
+const HIGH_RAM_MAX_TOTAL_IO: usize = 64;
+const HIGH_RAM_MAX_BG_IO: usize = 16;
+const HIGH_RAM_MAX_TOTAL_DMA: usize = 48;
+const HIGH_RAM_MAX_BG_DMA: usize = 16;
 const DEFAULT_MAX_D2H: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerQueueLimits {
+    pub(crate) max_total_io: usize,
+    pub(crate) max_bg_io: usize,
+    pub(crate) max_total_dma: usize,
+    pub(crate) max_bg_dma: usize,
+}
+
+/// Queue-depth limits for one `AsyncTransfer` worker based on effective host RAM.
+/// Hosts with at least 64 GiB of RAM scale up to QD 64 storage I/O and 48 in-flight H2D DMAs
+/// (16 background); smaller or unknown-RAM hosts retain conservative defaults.
+pub(crate) fn worker_queue_limits(total_host_ram: u64) -> WorkerQueueLimits {
+    if total_host_ram >= HIGH_RAM_THRESHOLD_BYTES {
+        WorkerQueueLimits {
+            max_total_io: HIGH_RAM_MAX_TOTAL_IO,
+            max_bg_io: HIGH_RAM_MAX_BG_IO,
+            max_total_dma: HIGH_RAM_MAX_TOTAL_DMA,
+            max_bg_dma: HIGH_RAM_MAX_BG_DMA,
+        }
+    } else {
+        WorkerQueueLimits {
+            max_total_io: DEFAULT_MAX_TOTAL_IO,
+            max_bg_io: DEFAULT_MAX_BG_IO,
+            max_total_dma: DEFAULT_MAX_TOTAL_DMA,
+            max_bg_dma: DEFAULT_MAX_BG_DMA,
+        }
+    }
+}
 const DEFAULT_BOUNCE_SLOTS: usize = 16;
 const MAX_BOUNCE_SLOTS: usize = 32;
 pub(crate) const MAX_BOUNCE_SLOT_BYTES: u64 = 32 << 20;
@@ -503,13 +540,48 @@ enum FaultedStreamKind {
     D2h,
 }
 
-struct PendingEventDma {
+struct PendingDmaOp {
     op_id: OpId,
-    event: Handle,
     completion_slot: Option<u32>,
     failed: bool,
     hardware_signaled: bool,
     completion_action: EventCompletionAction,
+}
+
+struct PendingEventDma {
+    event: Handle,
+    first: PendingDmaOp,
+    extra: Vec<PendingDmaOp>,
+}
+
+impl PendingEventDma {
+    fn single(event: Handle, op: PendingDmaOp) -> Self {
+        Self {
+            event,
+            first: op,
+            extra: Vec::new(),
+        }
+    }
+
+    fn batch(event: Handle, mut ops: Vec<PendingDmaOp>) -> Self {
+        let mut iter = ops.drain(..);
+        let first = iter.next().expect("DMA batch must contain at least one op");
+        let extra = iter.collect();
+        Self {
+            event,
+            first,
+            extra,
+        }
+    }
+
+    fn has_completion_slot(&self, slot: u32) -> bool {
+        self.first.completion_slot == Some(slot)
+            || self.extra.iter().any(|op| op.completion_slot == Some(slot))
+    }
+
+    fn into_ops(self) -> impl Iterator<Item = PendingDmaOp> {
+        std::iter::once(self.first).chain(self.extra)
+    }
 }
 
 struct UntrackedFaultedDma {
@@ -732,7 +804,14 @@ impl AsyncTransferRuntime {
         }
 
         let control = ControlRegionGuard::new(config.control_address);
-        let cuda = WorkerCudaOps::from_driver(&driver);
+        let mut cuda = WorkerCudaOps::from_driver(&driver);
+        // R580 drivers segfault inside `cuMemcpyBatchAsync_v2` when copying from a
+        // `cuMemHostGetDevicePointer` alias into a `cuMemMap` VMM range on a Green Context
+        // stream. A `copy_stream` created in a Green Context therefore submits every H2D
+        // transfer through `cuMemcpyHtoDAsync_v2`, matching `crate::cuda::Stream::copy_batch`.
+        if unsafe { stream_in_green_ctx(&driver, copy_stream) } {
+            cuda.memcpy_batch = None;
+        }
         Ok(Arc::new(Self {
             config,
             cuda,
@@ -908,6 +987,7 @@ impl AsyncTransferRuntime {
             bounce_pool_len: inner.bounce_pool.nbytes,
             bounce_slot_bytes: inner.bounce_slot_bytes,
             bounce_slots: inner.bounce_slots,
+            total_host_ram: total_host_ram_bytes(),
             use_write_value64: inner.use_write_value64,
             drain_mode: inner.drain_mode.clone(),
             atomic_state: self.atomic_state.clone(),
@@ -1185,6 +1265,21 @@ impl Drop for AsyncTransferRuntime {
     }
 }
 
+/// Report whether `stream` belongs to a CUDA Green Context according to `cuStreamGetGreenCtx`.
+/// Drivers that do not export `cuStreamGetGreenCtx` report no Green Context.
+///
+/// # Safety
+/// `stream` must be a live CUDA stream handle.
+unsafe fn stream_in_green_ctx(driver: &Driver, stream: Handle) -> bool {
+    let Some(get_green_ctx) = driver.stream_get_green_ctx else {
+        return false;
+    };
+    let mut green_ctx: Handle = null_mut();
+    // SAFETY: The caller guarantees `stream` is live; `green_ctx` is a valid output pointer.
+    let status = unsafe { get_green_ctx(stream, &mut green_ctx) };
+    status == 0 && !green_ctx.is_null()
+}
+
 #[derive(Clone, Copy)]
 struct WorkerCudaOps {
     context_set: unsafe extern "C" fn(Handle) -> std::ffi::c_int,
@@ -1201,6 +1296,7 @@ struct WorkerCudaOps {
         unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize, Handle) -> std::ffi::c_int,
     stream_write_value64:
         Option<unsafe extern "C" fn(Handle, u64, u64, std::ffi::c_uint) -> std::ffi::c_int>,
+    memcpy_batch: Option<MemcpyBatch>,
 }
 
 impl WorkerCudaOps {
@@ -1217,6 +1313,7 @@ impl WorkerCudaOps {
             upload_async: driver.upload_async,
             download_async: driver.download_async,
             stream_write_value64: driver.stream_write_value64,
+            memcpy_batch: driver.memcpy_batch,
         }
     }
 }
@@ -1234,6 +1331,7 @@ struct WorkerThreadArgs {
     bounce_pool_len: usize,
     bounce_slot_bytes: u64,
     bounce_slots: usize,
+    total_host_ram: u64,
     use_write_value64: bool,
     drain_mode: Arc<AtomicU8>,
     atomic_state: Arc<AtomicU32>,
@@ -1309,9 +1407,11 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         return WorkerExit::StartupFailed(args.io_backend);
     };
 
+    let limits = worker_queue_limits(args.total_host_ram);
+
     // Pre-create a bounded pool of CUDA events (CU_EVENT_DISABLE_TIMING = 0x2) before signaling
     // readiness so DMA dispatch cannot silently stall with an empty event pool.
-    let event_pool_cap = DEFAULT_MAX_TOTAL_DMA + DEFAULT_MAX_D2H;
+    let event_pool_cap = limits.max_total_dma + DEFAULT_MAX_D2H;
     let mut free_events: Vec<Handle> = Vec::with_capacity(event_pool_cap);
     for _ in 0..event_pool_cap {
         let mut ev = null_mut();
@@ -1357,11 +1457,32 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         0
     };
 
+    let host_pool_gpu_base = if args.host_pool_ptr != 0 && args.host_pool_len > 0 {
+        let mut gpu_ptr = 0u64;
+        if unsafe { (cuda.host_device)(&mut gpu_ptr, args.host_pool_ptr as Handle, 0) } == 0 {
+            gpu_ptr
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let bounce_pool_gpu_base = if args.bounce_pool_ptr != 0 && args.bounce_pool_len > 0 {
+        let mut gpu_ptr = 0u64;
+        if unsafe { (cuda.host_device)(&mut gpu_ptr, args.bounce_pool_ptr as Handle, 0) } == 0 {
+            gpu_ptr
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
     let mut scheduler = TransferScheduler::new(
-        DEFAULT_MAX_TOTAL_IO,
-        DEFAULT_MAX_BG_IO,
-        DEFAULT_MAX_TOTAL_DMA,
-        DEFAULT_MAX_BG_DMA,
+        limits.max_total_io,
+        limits.max_bg_io,
+        limits.max_total_dma,
+        limits.max_bg_dma,
         args.bounce_slots,
     )
     .with_max_d2h(DEFAULT_MAX_D2H);
@@ -1374,13 +1495,22 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let _ = args.ready_tx.send(Ok(()));
 
     let mut pending_dma_events: VecDeque<PendingEventDma> =
-        VecDeque::with_capacity(DEFAULT_MAX_TOTAL_DMA);
+        VecDeque::with_capacity(limits.max_total_dma);
     let mut pending_d2h_events: VecDeque<PendingEventDma> =
         VecDeque::with_capacity(DEFAULT_MAX_D2H);
     let mut untracked_faulted_dmas: Vec<UntrackedFaultedDma> = Vec::new();
     let mut leaked_events: Vec<Handle> = Vec::new();
-    let mut io_completions: Vec<IoCompletion> = Vec::with_capacity(32);
+    let mut io_completions: Vec<IoCompletion> = Vec::with_capacity(limits.max_total_io.max(32));
     let mut drained_cmds: Vec<ValidatedCommand> = Vec::with_capacity(64);
+    let mut h2d_batch_ops: Vec<(
+        super::scheduler::InflightDma,
+        *const std::ffi::c_void,
+        u64,
+        u64,
+    )> = Vec::with_capacity(limits.max_total_dma);
+    let mut h2d_batch_dsts: Vec<u64> = Vec::with_capacity(limits.max_total_dma);
+    let mut h2d_batch_srcs: Vec<u64> = Vec::with_capacity(limits.max_total_dma);
+    let mut h2d_batch_sizes: Vec<usize> = Vec::with_capacity(limits.max_total_dma);
     let worker_ordinal = NEXT_WORKER_ORDINAL.fetch_add(1, Ordering::Relaxed);
 
     let mut head = header.cmd_head.load(Ordering::Relaxed);
@@ -1401,7 +1531,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let wait_other_stream_on_slot =
         |target_stream: Handle, slot: u32, other: &VecDeque<PendingEventDma>| {
             for pending in other {
-                if pending.completion_slot == Some(slot) {
+                if pending.has_completion_slot(slot) {
                     let _ = unsafe { (cuda.stream_wait_event)(target_stream, pending.event, 0) };
                 }
             }
@@ -1706,38 +1836,42 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             did_work = true;
             if status == 0 {
                 free_events.push(done.event);
-                if !done.failed {
-                    match done.completion_action {
-                        EventCompletionAction::None => {}
-                        EventCompletionAction::HostOnly(slot, val) => {
-                            update_host_comp(slot, val);
+                for op in done.into_ops() {
+                    if !op.failed && !has_fatal_error() {
+                        let signaled_ok = match op.completion_action {
+                            EventCompletionAction::None => true,
+                            EventCompletionAction::HostOnly(slot, val) => {
+                                update_host_comp(slot, val);
+                                true
+                            }
+                            EventCompletionAction::HostAndDevice(slot, val) => {
+                                signal_completion_slot(slot, val, &pending_d2h_events)
+                            }
+                        };
+                        if let Some(notice) = scheduler.complete_dma(op.op_id, signaled_ok) {
+                            publish_notice(notice, !signaled_ok, &pending_d2h_events);
                         }
-                        EventCompletionAction::HostAndDevice(slot, val) => {
-                            let _ = signal_completion_slot(slot, val, &pending_d2h_events);
-                        }
+                    } else if let Some(notice) = scheduler.complete_dma(op.op_id, false) {
+                        publish_notice(notice, true, &pending_d2h_events);
                     }
-                    if let Some(notice) = scheduler.complete_dma(done.op_id, true) {
-                        publish_notice(notice, false, &pending_d2h_events);
-                    }
-                } else if let Some(notice) = scheduler.complete_dma(done.op_id, false) {
-                    publish_notice(notice, true, &pending_d2h_events);
                 }
             } else {
                 leaked_events.push(done.event);
-                if let Some(notice) =
-                    scheduler.mark_dma_faulted(done.op_id, done.hardware_signaled)
-                {
-                    publish_notice(notice, !done.hardware_signaled, &pending_d2h_events);
+                for op in done.into_ops() {
+                    if let Some(notice) = scheduler.mark_dma_faulted(op.op_id, op.hardware_signaled)
+                    {
+                        publish_notice(notice, !op.hardware_signaled, &pending_d2h_events);
+                    }
+                    untracked_faulted_dmas.push(UntrackedFaultedDma {
+                        op_id: op.op_id,
+                        kind: FaultedStreamKind::H2d,
+                        pending_notice: None,
+                        hardware_signaled: op.hardware_signaled,
+                        host_mirror_on_drain: op
+                            .completion_action
+                            .host_mirror_on_drain(op.hardware_signaled),
+                    });
                 }
-                untracked_faulted_dmas.push(UntrackedFaultedDma {
-                    op_id: done.op_id,
-                    kind: FaultedStreamKind::H2d,
-                    pending_notice: None,
-                    hardware_signaled: done.hardware_signaled,
-                    host_mirror_on_drain: done
-                        .completion_action
-                        .host_mirror_on_drain(done.hardware_signaled),
-                });
             }
         }
         loop {
@@ -1754,37 +1888,42 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             did_work = true;
             if status == 0 {
                 free_events.push(done.event);
-                if !done.failed {
-                    match done.completion_action {
-                        EventCompletionAction::None => {}
-                        EventCompletionAction::HostOnly(slot, val) => {
-                            update_host_comp(slot, val);
+                for op in done.into_ops() {
+                    if !op.failed && !has_fatal_error() {
+                        let signaled_ok = match op.completion_action {
+                            EventCompletionAction::None => true,
+                            EventCompletionAction::HostOnly(slot, val) => {
+                                update_host_comp(slot, val);
+                                true
+                            }
+                            EventCompletionAction::HostAndDevice(slot, val) => {
+                                signal_completion_slot(slot, val, &pending_d2h_events)
+                            }
+                        };
+                        if let Some(notice) = scheduler.complete_d2h(op.op_id, signaled_ok) {
+                            publish_notice(notice, !signaled_ok, &pending_d2h_events);
                         }
-                        EventCompletionAction::HostAndDevice(slot, val) => {
-                            let _ = signal_completion_slot(slot, val, &pending_d2h_events);
-                        }
+                    } else if let Some(notice) = scheduler.complete_d2h(op.op_id, false) {
+                        publish_notice(notice, true, &pending_d2h_events);
                     }
-                    if let Some(notice) = scheduler.complete_d2h(done.op_id, true) {
-                        publish_notice(notice, false, &pending_d2h_events);
-                    }
-                } else if let Some(notice) = scheduler.complete_d2h(done.op_id, false) {
-                    publish_notice(notice, true, &pending_d2h_events);
                 }
             } else {
                 leaked_events.push(done.event);
-                if let Some(notice) = scheduler.mark_d2h_faulted(done.op_id, done.hardware_signaled)
-                {
-                    publish_notice(notice, !done.hardware_signaled, &pending_d2h_events);
+                for op in done.into_ops() {
+                    if let Some(notice) = scheduler.mark_d2h_faulted(op.op_id, op.hardware_signaled)
+                    {
+                        publish_notice(notice, !op.hardware_signaled, &pending_d2h_events);
+                    }
+                    untracked_faulted_dmas.push(UntrackedFaultedDma {
+                        op_id: op.op_id,
+                        kind: FaultedStreamKind::D2h,
+                        pending_notice: None,
+                        hardware_signaled: op.hardware_signaled,
+                        host_mirror_on_drain: op
+                            .completion_action
+                            .host_mirror_on_drain(op.hardware_signaled),
+                    });
                 }
-                untracked_faulted_dmas.push(UntrackedFaultedDma {
-                    op_id: done.op_id,
-                    kind: FaultedStreamKind::D2h,
-                    pending_notice: None,
-                    hardware_signaled: done.hardware_signaled,
-                    host_mirror_on_drain: done
-                        .completion_action
-                        .host_mirror_on_drain(done.hardware_signaled),
-                });
             }
         }
         if !untracked_faulted_dmas.is_empty() {
@@ -1832,42 +1971,39 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             break;
         }
 
-        // 5. Submit highest-priority eligible H2D DMAs onto `copy_stream`.
+        // 5. Submit highest-priority eligible H2D DMAs onto `copy_stream`, batching ready
+        //    same-priority transfers via `cuMemcpyBatchAsync_v2` with single-copy fallback.
         let has_faulted_h2d = untracked_faulted_dmas
             .iter()
             .any(|f| f.kind == FaultedStreamKind::H2d);
-        while !has_faulted_h2d && !free_events.is_empty() && !has_fatal_error() {
-            let Some(dma) = scheduler.pop_next_dma() else {
-                break;
-            };
-            did_work = true;
-            let ev = free_events.pop().unwrap();
-            let src_ptr = match (dma.host_offset, dma.bounce_slot) {
-                (Some(off), _) => (args.host_pool_ptr + off as usize) as *const std::ffi::c_void,
-                (None, Some(slot)) => {
-                    (args.bounce_pool_ptr + slot * args.bounce_slot_bytes as usize)
-                        as *const std::ffi::c_void
-                }
-                (None, None) => {
-                    free_events.push(ev);
-                    if let Some(notice) = scheduler.complete_dma(dma.op_id, false) {
-                        publish_notice(notice, true, &pending_d2h_events);
+        let resolve_h2d_source =
+            |dma: &super::scheduler::InflightDma| -> Option<(*const std::ffi::c_void, u64)> {
+                match (dma.host_offset, dma.bounce_slot) {
+                    (Some(off), _) => {
+                        let host_ptr =
+                            (args.host_pool_ptr + off as usize) as *const std::ffi::c_void;
+                        let gpu_addr = if host_pool_gpu_base != 0 {
+                            host_pool_gpu_base.checked_add(off).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        Some((host_ptr, gpu_addr))
                     }
-                    continue;
+                    (None, Some(slot)) => {
+                        let byte_off = (slot as u64).saturating_mul(args.bounce_slot_bytes);
+                        let host_ptr =
+                            (args.bounce_pool_ptr + byte_off as usize) as *const std::ffi::c_void;
+                        let gpu_addr = if bounce_pool_gpu_base != 0 {
+                            bounce_pool_gpu_base.checked_add(byte_off).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        Some((host_ptr, gpu_addr))
+                    }
+                    (None, None) => None,
                 }
             };
-            let dst_addr = args.config.device_pool_base + dma.device_offset;
-            let copy_status = unsafe {
-                (cuda.upload_async)(dst_addr, src_ptr, dma.nbytes as usize, copy_stream)
-            };
-            if copy_status != 0 {
-                free_events.push(ev);
-                if let Some(notice) = scheduler.complete_dma(dma.op_id, false) {
-                    publish_notice(notice, true, &pending_d2h_events);
-                }
-                continue;
-            }
-
+        let signal_h2d_op = |dma: &super::scheduler::InflightDma| -> PendingDmaOp {
             let mut completion_action = EventCompletionAction::None;
             let mut signal_status = 0;
             let mut hardware_signaled = false;
@@ -1912,41 +2048,226 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     }
                 }
             }
-
             if signal_status != 0 {
                 record_fatal_error(ErrorCode::CudaFailure);
                 if let Some(slot) = dma.completion_slot {
                     update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
                 }
             }
-            let rec_status = unsafe { (cuda.event_record)(ev, copy_stream) };
-            if rec_status == 0 {
-                pending_dma_events.push_back(PendingEventDma {
-                    op_id: dma.op_id,
-                    event: ev,
-                    completion_slot: dma.completion_slot,
-                    failed: signal_status != 0,
-                    hardware_signaled,
-                    completion_action: if signal_status == 0 {
-                        completion_action
-                    } else {
-                        EventCompletionAction::None
-                    },
-                });
-            } else {
-                free_events.push(ev);
-                record_fatal_error(ErrorCode::CudaFailure);
-                let host_mirror_on_drain =
-                    completion_action.host_mirror_on_drain(hardware_signaled);
-                let pending_notice = scheduler.mark_dma_faulted(dma.op_id, hardware_signaled);
-                untracked_faulted_dmas.push(UntrackedFaultedDma {
-                    op_id: dma.op_id,
-                    kind: FaultedStreamKind::H2d,
-                    pending_notice,
-                    hardware_signaled,
-                    host_mirror_on_drain,
-                });
+            PendingDmaOp {
+                op_id: dma.op_id,
+                completion_slot: dma.completion_slot,
+                failed: signal_status != 0,
+                hardware_signaled,
+                completion_action: if signal_status == 0 {
+                    completion_action
+                } else {
+                    EventCompletionAction::None
+                },
+            }
+        };
+        while !has_faulted_h2d && !free_events.is_empty() && !has_fatal_error() {
+            let Some(first_dma) = scheduler.pop_next_dma() else {
                 break;
+            };
+            did_work = true;
+            let Some((first_ptr, first_gpu)) = resolve_h2d_source(&first_dma) else {
+                if let Some(notice) = scheduler.complete_dma(first_dma.op_id, false) {
+                    publish_notice(notice, true, &pending_d2h_events);
+                }
+                continue;
+            };
+            let first_dst = args.config.device_pool_base + first_dma.device_offset;
+            h2d_batch_ops.clear();
+            let batch_prio = first_dma.priority;
+            let mut batch_bytes = first_dma.nbytes as usize;
+            h2d_batch_ops.push((first_dma, first_ptr, first_gpu, first_dst));
+
+            // `cuda.memcpy_batch` is `None` when the driver lacks `cuMemcpyBatchAsync_v2` or
+            // `copy_stream` belongs to a Green Context (see `AsyncTransferRuntime::prepare`).
+            if cuda.memcpy_batch.is_some()
+                && first_gpu != 0
+                && batch_bytes > 0
+                && batch_bytes <= BATCH_BYTES
+            {
+                while h2d_batch_ops.len() < BATCH_ENTRIES {
+                    let Some((next_prio, next_device_offset, next_nbytes)) =
+                        scheduler.peek_next_dma_info()
+                    else {
+                        break;
+                    };
+                    let next_len = next_nbytes as usize;
+                    // Command validation bounds `device_offset + nbytes` by the device pool, so
+                    // destination arithmetic cannot overflow.
+                    let next_dst = args.config.device_pool_base + next_device_offset;
+                    let next_end = next_dst + next_nbytes;
+                    let overlaps_batch = h2d_batch_ops
+                        .iter()
+                        .any(|(op, _, _, dst)| next_dst < *dst + op.nbytes && *dst < next_end);
+                    if next_prio != batch_prio
+                        || next_len == 0
+                        || overlaps_batch
+                        || batch_bytes.saturating_add(next_len) > BATCH_BYTES
+                    {
+                        break;
+                    }
+                    // `pop_next_dma` applies the same eligibility rules as `peek_next_dma_info`,
+                    // so it returns the peeked op and `next_dst` describes its destination.
+                    let Some(next_dma) = scheduler.pop_next_dma() else {
+                        break;
+                    };
+                    debug_assert_eq!(next_dma.device_offset, next_device_offset);
+                    let Some((next_ptr, next_gpu)) = resolve_h2d_source(&next_dma) else {
+                        if let Some(notice) = scheduler.complete_dma(next_dma.op_id, false) {
+                            publish_notice(notice, true, &pending_d2h_events);
+                        }
+                        continue;
+                    };
+                    batch_bytes += next_len;
+                    h2d_batch_ops.push((next_dma, next_ptr, next_gpu, next_dst));
+                    if next_gpu == 0 {
+                        break;
+                    }
+                }
+            }
+
+            let all_gpu_aliased = h2d_batch_ops.iter().all(|(_, _, gpu, _)| *gpu != 0);
+            let mut batched_ok = false;
+            if h2d_batch_ops.len() >= 2
+                && all_gpu_aliased
+                && let Some(memcpy_batch) = cuda.memcpy_batch
+            {
+                h2d_batch_dsts.clear();
+                h2d_batch_srcs.clear();
+                h2d_batch_sizes.clear();
+                for (dma, _, src_gpu, dst_addr) in &h2d_batch_ops {
+                    h2d_batch_dsts.push(*dst_addr);
+                    h2d_batch_srcs.push(*src_gpu);
+                    h2d_batch_sizes.push(dma.nbytes as usize);
+                }
+                let attrs = CopyAttributes {
+                    source_order: SOURCE_ORDER_STREAM,
+                    source_location: [0; 2],
+                    destination_location: [0; 2],
+                    flags: 0,
+                };
+                let first_entry = [0usize];
+                let batch_status = unsafe {
+                    memcpy_batch(
+                        h2d_batch_dsts.as_ptr(),
+                        h2d_batch_srcs.as_ptr(),
+                        h2d_batch_sizes.as_ptr(),
+                        h2d_batch_sizes.len(),
+                        &attrs,
+                        first_entry.as_ptr(),
+                        1,
+                        copy_stream,
+                    )
+                };
+                if batch_status == 0 {
+                    batched_ok = true;
+                    let ev = free_events.pop().unwrap();
+                    let mut pending_ops = Vec::with_capacity(h2d_batch_ops.len());
+                    for (dma, _, _, _) in h2d_batch_ops.drain(..) {
+                        if has_fatal_error() {
+                            pending_ops.push(PendingDmaOp {
+                                op_id: dma.op_id,
+                                completion_slot: dma.completion_slot,
+                                completion_action: EventCompletionAction::None,
+                                failed: true,
+                                hardware_signaled: false,
+                            });
+                        } else {
+                            pending_ops.push(signal_h2d_op(&dma));
+                        }
+                    }
+                    let rec_status = unsafe { (cuda.event_record)(ev, copy_stream) };
+                    if rec_status == 0 {
+                        pending_dma_events.push_back(PendingEventDma::batch(ev, pending_ops));
+                    } else {
+                        free_events.push(ev);
+                        record_fatal_error(ErrorCode::CudaFailure);
+                        for op in pending_ops {
+                            let host_mirror_on_drain = op
+                                .completion_action
+                                .host_mirror_on_drain(op.hardware_signaled);
+                            let pending_notice =
+                                scheduler.mark_dma_faulted(op.op_id, op.hardware_signaled);
+                            untracked_faulted_dmas.push(UntrackedFaultedDma {
+                                op_id: op.op_id,
+                                kind: FaultedStreamKind::H2d,
+                                pending_notice,
+                                hardware_signaled: op.hardware_signaled,
+                                host_mirror_on_drain,
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if !batched_ok {
+                let mut iter = h2d_batch_ops.drain(..);
+                while let Some((dma, src_ptr, _, dst_addr)) = iter.next() {
+                    if has_fatal_error() {
+                        let _ = scheduler.complete_dma(dma.op_id, false);
+                        continue;
+                    }
+                    let Some(ev) = free_events.pop() else {
+                        // Event pool is sized to `max_total_dma + DEFAULT_MAX_D2H`; if a fallback
+                        // batch exhausts free events, fail any remainder cleanly without dropping.
+                        if let Some(notice) = scheduler.complete_dma(dma.op_id, false) {
+                            publish_notice(notice, true, &pending_d2h_events);
+                        }
+                        continue;
+                    };
+                    let copy_status = unsafe {
+                        (cuda.upload_async)(dst_addr, src_ptr, dma.nbytes as usize, copy_stream)
+                    };
+                    if copy_status != 0 {
+                        free_events.push(ev);
+                        if let Some(notice) = scheduler.complete_dma(dma.op_id, false) {
+                            publish_notice(notice, true, &pending_d2h_events);
+                        }
+                        if has_fatal_error() {
+                            for (rem, _, _, _) in iter {
+                                let _ = scheduler.complete_dma(rem.op_id, false);
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    let op = signal_h2d_op(&dma);
+                    let rec_status = unsafe { (cuda.event_record)(ev, copy_stream) };
+                    if rec_status == 0 {
+                        pending_dma_events.push_back(PendingEventDma::single(ev, op));
+                    } else {
+                        free_events.push(ev);
+                        record_fatal_error(ErrorCode::CudaFailure);
+                        let host_mirror_on_drain = op
+                            .completion_action
+                            .host_mirror_on_drain(op.hardware_signaled);
+                        let pending_notice =
+                            scheduler.mark_dma_faulted(op.op_id, op.hardware_signaled);
+                        untracked_faulted_dmas.push(UntrackedFaultedDma {
+                            op_id: op.op_id,
+                            kind: FaultedStreamKind::H2d,
+                            pending_notice,
+                            hardware_signaled: op.hardware_signaled,
+                            host_mirror_on_drain,
+                        });
+                        for (rem, _, _, _) in iter {
+                            let _ = scheduler.complete_dma(rem.op_id, false);
+                        }
+                        break;
+                    }
+                    if has_fatal_error() {
+                        for (rem, _, _, _) in iter {
+                            let _ = scheduler.complete_dma(rem.op_id, false);
+                        }
+                        break;
+                    }
+                }
             }
             if has_fatal_error() {
                 break;
@@ -2032,18 +2353,20 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             }
             let rec_status = unsafe { (cuda.event_record)(ev, d2h_stream) };
             if rec_status == 0 {
-                pending_d2h_events.push_back(PendingEventDma {
-                    op_id: d2h.op_id,
-                    event: ev,
-                    completion_slot: d2h.completion_slot,
-                    failed: signal_status != 0,
-                    hardware_signaled,
-                    completion_action: if signal_status == 0 {
-                        completion_action
-                    } else {
-                        EventCompletionAction::None
+                pending_d2h_events.push_back(PendingEventDma::single(
+                    ev,
+                    PendingDmaOp {
+                        op_id: d2h.op_id,
+                        completion_slot: d2h.completion_slot,
+                        failed: signal_status != 0,
+                        hardware_signaled,
+                        completion_action: if signal_status == 0 {
+                            completion_action
+                        } else {
+                            EventCompletionAction::None
+                        },
                     },
-                });
+                ));
             } else {
                 free_events.push(ev);
                 record_fatal_error(ErrorCode::CudaFailure);
@@ -2232,60 +2555,70 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         let empty_d2h: VecDeque<PendingEventDma> = VecDeque::new();
         let mut enqueued_copy_stream_work = false;
         while let Some(done) = pending_dma_events.pop_front() {
-            if latched_fatal_error().is_none() {
-                if !done.failed {
-                    match done.completion_action {
-                        EventCompletionAction::None => {}
-                        EventCompletionAction::HostOnly(slot, val) => {
-                            update_host_comp(slot, val);
-                        }
-                        EventCompletionAction::HostAndDevice(slot, val) => {
-                            if signal_completion_slot(slot, val, &empty_d2h)
-                                && (args.config.device_completions_base != 0
-                                    || host_comp_gpu_base != 0)
-                            {
-                                enqueued_copy_stream_work = true;
-                            }
-                        }
-                    }
-                    if let Some(notice) = scheduler.complete_dma(done.op_id, true) {
-                        publish_notice(notice, false, &empty_d2h);
-                    }
-                } else if let Some(notice) = scheduler.complete_dma(done.op_id, false) {
-                    publish_notice(notice, true, &empty_d2h);
-                }
-            } else {
-                let _ = scheduler.complete_dma(done.op_id, !done.failed);
-            }
             free_events.push(done.event);
+            for op in done.into_ops() {
+                if latched_fatal_error().is_none() {
+                    if !op.failed {
+                        let signaled_ok = match op.completion_action {
+                            EventCompletionAction::None => true,
+                            EventCompletionAction::HostOnly(slot, val) => {
+                                update_host_comp(slot, val);
+                                true
+                            }
+                            EventCompletionAction::HostAndDevice(slot, val) => {
+                                let signaled = signal_completion_slot(slot, val, &empty_d2h);
+                                if signaled
+                                    && (args.config.device_completions_base != 0
+                                        || host_comp_gpu_base != 0)
+                                {
+                                    enqueued_copy_stream_work = true;
+                                }
+                                signaled
+                            }
+                        };
+                        if let Some(notice) = scheduler.complete_dma(op.op_id, signaled_ok) {
+                            publish_notice(notice, !signaled_ok, &empty_d2h);
+                        }
+                    } else if let Some(notice) = scheduler.complete_dma(op.op_id, false) {
+                        publish_notice(notice, true, &empty_d2h);
+                    }
+                } else {
+                    let _ = scheduler.complete_dma(op.op_id, !op.failed);
+                }
+            }
         }
         while let Some(done) = pending_d2h_events.pop_front() {
-            if latched_fatal_error().is_none() {
-                if !done.failed {
-                    match done.completion_action {
-                        EventCompletionAction::None => {}
-                        EventCompletionAction::HostOnly(slot, val) => {
-                            update_host_comp(slot, val);
-                        }
-                        EventCompletionAction::HostAndDevice(slot, val) => {
-                            if signal_completion_slot(slot, val, &empty_d2h)
-                                && (args.config.device_completions_base != 0
-                                    || host_comp_gpu_base != 0)
-                            {
-                                enqueued_copy_stream_work = true;
-                            }
-                        }
-                    }
-                    if let Some(notice) = scheduler.complete_d2h(done.op_id, true) {
-                        publish_notice(notice, false, &empty_d2h);
-                    }
-                } else if let Some(notice) = scheduler.complete_d2h(done.op_id, false) {
-                    publish_notice(notice, true, &empty_d2h);
-                }
-            } else {
-                let _ = scheduler.complete_d2h(done.op_id, !done.failed);
-            }
             free_events.push(done.event);
+            for op in done.into_ops() {
+                if latched_fatal_error().is_none() {
+                    if !op.failed {
+                        let signaled_ok = match op.completion_action {
+                            EventCompletionAction::None => true,
+                            EventCompletionAction::HostOnly(slot, val) => {
+                                update_host_comp(slot, val);
+                                true
+                            }
+                            EventCompletionAction::HostAndDevice(slot, val) => {
+                                let signaled = signal_completion_slot(slot, val, &empty_d2h);
+                                if signaled
+                                    && (args.config.device_completions_base != 0
+                                        || host_comp_gpu_base != 0)
+                                {
+                                    enqueued_copy_stream_work = true;
+                                }
+                                signaled
+                            }
+                        };
+                        if let Some(notice) = scheduler.complete_d2h(op.op_id, signaled_ok) {
+                            publish_notice(notice, !signaled_ok, &empty_d2h);
+                        }
+                    } else if let Some(notice) = scheduler.complete_d2h(op.op_id, false) {
+                        publish_notice(notice, true, &empty_d2h);
+                    }
+                } else {
+                    let _ = scheduler.complete_d2h(op.op_id, !op.failed);
+                }
+            }
         }
         if let Some(code) = latched_fatal_error() {
             enqueued_copy_stream_work |=
@@ -2377,6 +2710,47 @@ mod cuda_tests {
         runtime_core::driver::CU_MEMHOSTREGISTER_DEVICEMAP,
     };
     use std::io::Write;
+
+    static DRIVER_MEMCPY_BATCH: std::sync::LazyLock<MemcpyBatch> = std::sync::LazyLock::new(|| {
+        Driver::load()
+            .expect("load CUDA driver")
+            .memcpy_batch
+            .expect("driver exports cuMemcpyBatchAsync_v2")
+    });
+    static OBSERVED_BATCH_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static OBSERVED_MAX_BATCH_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+    /// Forward to the driver's `cuMemcpyBatchAsync_v2` and record each successful call and its
+    /// entry count, so a live test can confirm that the worker coalesced H2D commands.
+    unsafe extern "C" fn observed_memcpy_batch(
+        destinations: *const u64,
+        sources: *const u64,
+        sizes: *const usize,
+        count: usize,
+        attributes: *const CopyAttributes,
+        attribute_indices: *const usize,
+        attribute_count: usize,
+        stream: Handle,
+    ) -> std::ffi::c_int {
+        // SAFETY: The worker passes the arguments it would pass to the driver entry point.
+        let status = unsafe {
+            (*DRIVER_MEMCPY_BATCH)(
+                destinations,
+                sources,
+                sizes,
+                count,
+                attributes,
+                attribute_indices,
+                attribute_count,
+                stream,
+            )
+        };
+        if status == 0 {
+            OBSERVED_BATCH_CALLS.fetch_add(1, Ordering::AcqRel);
+            OBSERVED_MAX_BATCH_ENTRIES.fetch_max(count, Ordering::AcqRel);
+        }
+        status
+    }
 
     #[test]
     fn live_cuda_async_transfer_end_to_end() {
@@ -3025,7 +3399,150 @@ mod cuda_tests {
             assert_eq!(header.active_inflight.load(Ordering::Acquire), 0);
         }
 
-        // 2. Test RAM=0 fused DISK_TO_DEV using internal pinned bounce pool (BOUNCE_HOST_OFFSET),
+        // 2. Batched H2D path: eight disjoint Demand `HostToDev` commands published with one
+        // ring-tail store coalesce into one real `cuMemcpyBatchAsync_v2` call behind one event.
+        {
+            unsafe {
+                driver
+                    .check(
+                        "cuMemsetD8_v2(comp)",
+                        (driver.zero)(dev_comp, 0, completion_slots as usize * 8),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemsetD8_v2(pool)",
+                        (driver.zero)(dev_pool, 0, dev_pool_bytes),
+                    )
+                    .unwrap();
+            }
+            let cfg = ChannelConfig {
+                name: "cuda-batched-h2d".into(),
+                rank: 0,
+                device_pool_base: dev_pool,
+                device_pool_bytes: dev_pool_bytes as u64,
+                host_pool_bytes: 2 << 20,
+                control_address: ctrl_ptr as usize,
+                control_bytes: ctrl_alloc_bytes,
+                device_completions_base: dev_comp,
+                completion_slots,
+                ring_capacity,
+                alignment: 4096,
+                extents: extents.clone(),
+            };
+            let mut rt = unsafe {
+                AsyncTransferRuntime::new(
+                    cfg,
+                    driver.clone(),
+                    context,
+                    device,
+                    make_backend(open_direct_file()),
+                )
+                .unwrap()
+            };
+            if driver.memcpy_batch.is_some() {
+                let runtime =
+                    Arc::get_mut(&mut rt).expect("runtime is uniquely owned before start");
+                assert!(
+                    runtime.cuda.memcpy_batch.is_some(),
+                    "a copy stream outside a Green Context must keep the batched H2D path"
+                );
+                runtime.cuda.memcpy_batch = Some(observed_memcpy_batch);
+
+                let batch_ops = 8usize;
+                let op_bytes = 64usize << 10;
+                let expected: Vec<Vec<u8>> = (0..batch_ops)
+                    .map(|op| {
+                        (0..op_bytes)
+                            .map(|i| (op as u8).wrapping_mul(29).wrapping_add((i % 251) as u8))
+                            .collect()
+                    })
+                    .collect();
+                let host_pool = rt.inner.lock().unwrap().host_pool.ptr;
+                for (op, bytes) in expected.iter().enumerate() {
+                    // SAFETY: The 2 MiB host pool holds all eight 64 KiB sources and the worker
+                    // has not started, so no transfer reads it concurrently.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            host_pool.add(op * op_bytes),
+                            op_bytes,
+                        );
+                    }
+                }
+                rt.start().unwrap();
+                let calls_before = OBSERVED_BATCH_CALLS.load(Ordering::Acquire);
+
+                // Publish every command with a single tail store so the worker drains all eight
+                // in one pass before submitting H2D work.
+                let header = unsafe { &*(ctrl_ptr as *const ControlHeader) };
+                let ring_base = (ctrl_ptr as usize + HEADER_BYTES) as *mut TransferCommand;
+                let tail = header.cmd_tail.load(Ordering::Relaxed);
+                for op in 0..batch_ops {
+                    let idx = ((tail + op as u64) & (ring_capacity as u64 - 1)) as usize;
+                    let cmd = TransferCommand {
+                        opcode: Opcode::HostToDev as u32,
+                        priority: Priority::Demand as u32,
+                        extent_id: 0,
+                        completion_slot: 10 + op as u32,
+                        host_offset: (op * op_bytes) as u64,
+                        device_offset: (op * op_bytes) as u64,
+                        nbytes: op_bytes as u64,
+                        epoch: 1,
+                        signal_value: 9000 + op as u64,
+                        _reserved: 0,
+                    };
+                    unsafe { std::ptr::write_volatile(ring_base.add(idx), cmd) };
+                }
+                header
+                    .cmd_tail
+                    .store(tail + batch_ops as u64, Ordering::Release);
+
+                for op in 0..batch_ops {
+                    let slot = 10 + op as u32;
+                    wait_dev_comp(slot, 9000 + op as u64);
+                    wait_host_comp(ctrl_ptr as usize, slot, 9000 + op as u64);
+                }
+                let mut readback = vec![0u8; op_bytes];
+                for (op, bytes) in expected.iter().enumerate() {
+                    unsafe {
+                        driver
+                            .check(
+                                "cuMemcpyDtoH_v2(batched)",
+                                (driver.download)(
+                                    readback.as_mut_ptr().cast(),
+                                    dev_pool + (op * op_bytes) as u64,
+                                    op_bytes,
+                                ),
+                            )
+                            .unwrap();
+                    }
+                    assert_eq!(&readback, bytes, "device bytes of batched op {op}");
+                }
+                assert_eq!(
+                    OBSERVED_BATCH_CALLS.load(Ordering::Acquire) - calls_before,
+                    1,
+                    "eight disjoint Demand H2D commands must be submitted as one batched copy"
+                );
+                assert_eq!(
+                    OBSERVED_MAX_BATCH_ENTRIES.load(Ordering::Acquire),
+                    batch_ops
+                );
+                let snap = rt.snapshot();
+                assert_eq!(snap.completed_cmds, batch_ops as u64);
+                assert_eq!(snap.bytes_host_to_dev, (batch_ops * op_bytes) as u64);
+                assert_eq!(snap.last_error, ErrorCode::Ok as u32);
+            } else {
+                eprintln!(
+                    "skipping batched H2D sub-test: the CUDA driver does not export \
+                     cuMemcpyBatchAsync_v2"
+                );
+            }
+            rt.stop().unwrap();
+            assert_eq!(rt.state(), ChannelState::Stopped);
+        }
+
+        // 3. Test RAM=0 fused DISK_TO_DEV using internal pinned bounce pool (BOUNCE_HOST_OFFSET),
         // verify explicit IoFailure completion sentinel instead of success cookie, and verify
         // `invalidate_control()` prevents UAF when `snapshot()` is called after munmap.
         let retained_rt = {
@@ -3446,16 +3963,34 @@ mod unit_tests {
 
         struct FakeCudaState {
             fail_write_value64: AtomicBool,
+            fail_memcpy_batch: AtomicBool,
+            fail_upload_on_call: AtomicUsize,
+            fail_event_record_on_call: AtomicUsize,
+            fail_write_value64_on_call: AtomicUsize,
             hold_events: AtomicBool,
             stream_queries: AtomicUsize,
+            batch_calls: AtomicUsize,
+            batch_entries: AtomicUsize,
+            single_upload_calls: AtomicUsize,
+            event_record_calls: AtomicUsize,
+            write_value64_calls: AtomicUsize,
         }
 
         impl FakeCudaState {
             fn new() -> Box<Self> {
                 Box::new(Self {
                     fail_write_value64: AtomicBool::new(false),
+                    fail_memcpy_batch: AtomicBool::new(false),
+                    fail_upload_on_call: AtomicUsize::new(0),
+                    fail_event_record_on_call: AtomicUsize::new(0),
+                    fail_write_value64_on_call: AtomicUsize::new(0),
                     hold_events: AtomicBool::new(false),
                     stream_queries: AtomicUsize::new(0),
+                    batch_calls: AtomicUsize::new(0),
+                    batch_entries: AtomicUsize::new(0),
+                    single_upload_calls: AtomicUsize::new(0),
+                    event_record_calls: AtomicUsize::new(0),
+                    write_value64_calls: AtomicUsize::new(0),
                 })
             }
         }
@@ -3475,6 +4010,14 @@ mod unit_tests {
             0
         }
         unsafe extern "C" fn fake_event_record(ev: Handle, stream: Handle) -> c_int {
+            if !stream.is_null() {
+                let state = unsafe { &*(stream as *const FakeCudaState) };
+                let call = state.event_record_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                let fail_on = state.fail_event_record_on_call.load(Ordering::Acquire);
+                if fail_on != 0 && call == fail_on {
+                    return 1;
+                }
+            }
             let ev = unsafe { &*(ev as *const FakeEvent) };
             ev.state.store(stream as usize, Ordering::Release);
             0
@@ -3520,10 +4063,52 @@ mod unit_tests {
             dst: u64,
             src: *const c_void,
             nbytes: usize,
-            _stream: Handle,
+            stream: Handle,
         ) -> c_int {
+            if !stream.is_null() {
+                let state = unsafe { &*(stream as *const FakeCudaState) };
+                let call = state.single_upload_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                let fail_on = state.fail_upload_on_call.load(Ordering::Acquire);
+                if fail_on != 0 && call == fail_on {
+                    return 1;
+                }
+            }
             unsafe {
                 std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst as *mut u8, nbytes);
+            }
+            0
+        }
+        unsafe extern "C" fn fake_memcpy_batch(
+            dsts: *const u64,
+            srcs: *const u64,
+            sizes: *const usize,
+            count: usize,
+            attrs: *const CopyAttributes,
+            attr_idxs: *const usize,
+            num_attrs: usize,
+            stream: Handle,
+        ) -> c_int {
+            assert_eq!(num_attrs, 1);
+            assert_eq!(unsafe { *attr_idxs }, 0);
+            assert_eq!(unsafe { (*attrs).source_order }, SOURCE_ORDER_STREAM);
+            if !stream.is_null() {
+                let state = unsafe { &*(stream as *const FakeCudaState) };
+                if state.fail_memcpy_batch.load(Ordering::Acquire) {
+                    return 1;
+                }
+            }
+            for i in 0..count {
+                let dst = unsafe { *dsts.add(i) } as *mut u8;
+                let src = unsafe { *srcs.add(i) } as *const u8;
+                let len = unsafe { *sizes.add(i) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src, dst, len);
+                }
+            }
+            if !stream.is_null() {
+                let state = unsafe { &*(stream as *const FakeCudaState) };
+                state.batch_entries.fetch_add(count, Ordering::Relaxed);
+                state.batch_calls.fetch_add(1, Ordering::Release);
             }
             0
         }
@@ -3545,7 +4130,15 @@ mod unit_tests {
             _flags: c_uint,
         ) -> c_int {
             let state = unsafe { &*(stream as *const FakeCudaState) };
-            if state.fail_write_value64.load(Ordering::Acquire) {
+            let call = if (value & crate::async_transfer::ring::COMPLETION_ERROR_BIT) == 0 {
+                state.write_value64_calls.fetch_add(1, Ordering::AcqRel) + 1
+            } else {
+                0
+            };
+            let fail_on = state.fail_write_value64_on_call.load(Ordering::Acquire);
+            if state.fail_write_value64.load(Ordering::Acquire)
+                || (call != 0 && fail_on != 0 && call == fail_on)
+            {
                 return 1;
             }
             unsafe {
@@ -3568,6 +4161,7 @@ mod unit_tests {
                 upload_async: fake_upload_async,
                 download_async: fake_download_async,
                 stream_write_value64: Some(fake_write_value64),
+                memcpy_batch: None,
             }
         }
 
@@ -3761,6 +4355,7 @@ mod unit_tests {
                     bounce_pool_len: self.bounce_pool.len(),
                     bounce_slot_bytes: 4096,
                     bounce_slots,
+                    total_host_ram: 0,
                     use_write_value64,
                     drain_mode: self.drain_mode.clone(),
                     atomic_state: self.atomic_state.clone(),
@@ -4369,6 +4964,496 @@ mod unit_tests {
             assert!(runtime.reset_control_for_wake().is_err());
             runtime.stop().unwrap();
             assert!(runtime.reset_control_for_wake().is_err());
+        }
+
+        #[test]
+        fn worker_queue_limits_scale_on_high_ram_hosts() {
+            let gib = 1u64 << 30;
+            let low = worker_queue_limits(32 * gib);
+            assert_eq!(low.max_total_io, DEFAULT_MAX_TOTAL_IO);
+            assert_eq!(low.max_bg_io, DEFAULT_MAX_BG_IO);
+            assert_eq!(low.max_total_dma, DEFAULT_MAX_TOTAL_DMA);
+            assert_eq!(low.max_bg_dma, DEFAULT_MAX_BG_DMA);
+
+            let unknown = worker_queue_limits(0);
+            assert_eq!(unknown, low);
+
+            let high = worker_queue_limits(64 * gib);
+            assert_eq!(high.max_total_io, 64);
+            assert_eq!(high.max_bg_io, 16);
+            assert_eq!(high.max_total_dma, 48);
+            assert_eq!(high.max_bg_dma, 16);
+        }
+
+        #[test]
+        fn batched_h2d_uses_memcpy_batch_single_event_and_falls_back_on_error() {
+            for fail_batch in [false, true] {
+                let mut rig = TestRig::new(64, 16);
+                for i in 0..8usize {
+                    let base = i * 4096;
+                    rig.host_pool[base..base + 4096].fill((0x20 + i) as u8);
+                }
+                rig.cuda_state
+                    .fail_memcpy_batch
+                    .store(fail_batch, Ordering::Release);
+                // Stage 6 same-priority Demand H2D commands BEFORE spawning the worker so the
+                // worker drains all 6 together and coalesces them into a single batch.
+                for i in 0..6u64 {
+                    rig.push_cmd(TransferCommand {
+                        opcode: Opcode::HostToDev as u32,
+                        priority: Priority::Demand as u32,
+                        extent_id: 0,
+                        completion_slot: i as u32,
+                        host_offset: i * 4096,
+                        device_offset: i * 4096,
+                        nbytes: 4096,
+                        epoch: 0,
+                        signal_value: 100 + i,
+                        _reserved: 0,
+                    });
+                }
+                let mut ops = fake_cuda_ops();
+                ops.memcpy_batch = Some(fake_memcpy_batch);
+                let stream_ptr = (&*rig.cuda_state as *const FakeCudaState) as usize;
+                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+                let cfg = ChannelConfig {
+                    name: "batch-test".into(),
+                    rank: 0,
+                    device_pool_base: rig.dev_pool.as_ptr() as u64,
+                    device_pool_bytes: rig.dev_pool.len() as u64,
+                    host_pool_bytes: rig.host_pool.len() as u64,
+                    control_address: rig.control_addr(),
+                    control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                        .unwrap() as usize,
+                    device_completions_base: rig.dev_comp.as_ptr() as u64,
+                    completion_slots: rig.completion_slots,
+                    ring_capacity: rig.ring_capacity,
+                    alignment: 4096,
+                    extents: vec![ExtentEntry {
+                        file_index: 0,
+                        offset: 0,
+                        nbytes: 4096,
+                    }],
+                };
+                let args = WorkerThreadArgs {
+                    config: cfg,
+                    cuda: ops,
+                    driver: None,
+                    context: 1,
+                    copy_stream: stream_ptr,
+                    d2h_stream: stream_ptr,
+                    host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                    host_pool_len: rig.host_pool.len(),
+                    bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                    bounce_pool_len: rig.bounce_pool.len(),
+                    bounce_slot_bytes: 4096,
+                    bounce_slots: 4,
+                    total_host_ram: 128 << 30,
+                    use_write_value64: true,
+                    drain_mode: rig.drain_mode.clone(),
+                    atomic_state: rig.atomic_state.clone(),
+                    fatal_error: rig.fatal_error.clone(),
+                    io_backend: Box::new(ScriptedIoBackend::new()),
+                    ready_tx,
+                };
+                let handle = thread::spawn(move || worker_main(args));
+                ready_rx.recv().unwrap().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while (0..6u32).any(|s| rig.dev_comp(s) < 100 + u64::from(s))
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_micros(50));
+                }
+                rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+                let exit = handle.join().unwrap();
+                assert!(matches!(exit, WorkerExit::Drained(true, _)));
+                for i in 0..6usize {
+                    assert_eq!(rig.dev_comp(i as u32), 100 + i as u64);
+                    assert_eq!(rig.host_comp(i as u32), 100 + i as u64);
+                    let base = i * 4096;
+                    assert!(
+                        rig.dev_pool[base..base + 4096]
+                            .iter()
+                            .all(|&b| b == (0x20 + i) as u8),
+                        "H2D data mismatch on op {i} (fail_batch={fail_batch})"
+                    );
+                }
+                if !fail_batch {
+                    assert_eq!(rig.cuda_state.batch_calls.load(Ordering::Acquire), 1);
+                    assert_eq!(rig.cuda_state.batch_entries.load(Ordering::Acquire), 6);
+                    assert_eq!(
+                        rig.cuda_state.single_upload_calls.load(Ordering::Acquire),
+                        0
+                    );
+                    assert_eq!(
+                        rig.cuda_state.event_record_calls.load(Ordering::Acquire),
+                        1,
+                        "batched H2D must record a single CUDA event for all 6 ops"
+                    );
+                } else {
+                    assert_eq!(rig.cuda_state.batch_calls.load(Ordering::Acquire), 0);
+                    assert_eq!(
+                        rig.cuda_state.single_upload_calls.load(Ordering::Acquire),
+                        6
+                    );
+                    assert_eq!(rig.cuda_state.event_record_calls.load(Ordering::Acquire), 6);
+                }
+            }
+        }
+
+        #[test]
+        fn batched_h2d_drains_cleanly_while_batch_event_is_held() {
+            let mut rig = TestRig::new(64, 16);
+            rig.cuda_state.hold_events.store(true, Ordering::Release);
+            for i in 0..4u64 {
+                let base = (i as usize) * 4096;
+                rig.host_pool[base..base + 4096].fill((0x40 + i) as u8);
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Prefetch as u32,
+                    extent_id: 0,
+                    completion_slot: i as u32,
+                    host_offset: i * 4096,
+                    device_offset: i * 4096,
+                    nbytes: 4096,
+                    epoch: 0,
+                    signal_value: 200 + i,
+                    _reserved: 0,
+                });
+            }
+            let mut ops = fake_cuda_ops();
+            ops.memcpy_batch = Some(fake_memcpy_batch);
+            let stream_ptr = (&*rig.cuda_state as *const FakeCudaState) as usize;
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let cfg = ChannelConfig {
+                name: "batch-drain".into(),
+                rank: 0,
+                device_pool_base: rig.dev_pool.as_ptr() as u64,
+                device_pool_bytes: rig.dev_pool.len() as u64,
+                host_pool_bytes: rig.host_pool.len() as u64,
+                control_address: rig.control_addr(),
+                control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                    .unwrap() as usize,
+                device_completions_base: rig.dev_comp.as_ptr() as u64,
+                completion_slots: rig.completion_slots,
+                ring_capacity: rig.ring_capacity,
+                alignment: 4096,
+                extents: vec![ExtentEntry {
+                    file_index: 0,
+                    offset: 0,
+                    nbytes: 4096,
+                }],
+            };
+            let args = WorkerThreadArgs {
+                config: cfg,
+                cuda: ops,
+                driver: None,
+                context: 1,
+                copy_stream: stream_ptr,
+                d2h_stream: stream_ptr,
+                host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                host_pool_len: rig.host_pool.len(),
+                bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                bounce_pool_len: rig.bounce_pool.len(),
+                bounce_slot_bytes: 4096,
+                bounce_slots: 4,
+                total_host_ram: 128 << 30,
+                use_write_value64: true,
+                drain_mode: rig.drain_mode.clone(),
+                atomic_state: rig.atomic_state.clone(),
+                fatal_error: rig.fatal_error.clone(),
+                io_backend: Box::new(ScriptedIoBackend::new()),
+                ready_tx,
+            };
+            let handle = thread::spawn(move || worker_main(args));
+            ready_rx.recv().unwrap().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rig.cuda_state.batch_calls.load(Ordering::Acquire) == 0
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_micros(50));
+            }
+            // Stop and join worker before asserting so TestRig buffers are never dropped while worker runs.
+            rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            assert_eq!(rig.cuda_state.batch_calls.load(Ordering::Acquire), 1);
+            assert_eq!(rig.cuda_state.batch_entries.load(Ordering::Acquire), 4);
+            for i in 0..4u32 {
+                assert_eq!(rig.dev_comp(i), 200 + u64::from(i));
+                assert_eq!(rig.host_comp(i), 200 + u64::from(i));
+            }
+        }
+
+        #[test]
+        fn batched_h2d_splits_overlapping_device_destinations() {
+            let mut rig = TestRig::new(64, 16);
+            rig.host_pool[0..4096].fill(0x11);
+            rig.host_pool[4096..8192].fill(0x22);
+            rig.host_pool[8192..12288].fill(0x33);
+            // Op 0 writes dev[0..4096], op 1 overlaps dev[0..4096], op 2 writes disjoint dev[4096..8192].
+            // Overlapping destinations must never be coalesced into one cuMemcpyBatchAsync_v2 call.
+            for (i, (hoff, doff, sig)) in [(0u64, 0u64, 10u64), (4096, 0, 11), (8192, 4096, 12)]
+                .into_iter()
+                .enumerate()
+            {
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 0,
+                    completion_slot: i as u32,
+                    host_offset: hoff,
+                    device_offset: doff,
+                    nbytes: 4096,
+                    epoch: 0,
+                    signal_value: sig,
+                    _reserved: 0,
+                });
+            }
+            let mut ops = fake_cuda_ops();
+            ops.memcpy_batch = Some(fake_memcpy_batch);
+            let stream_ptr = (&*rig.cuda_state as *const FakeCudaState) as usize;
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let cfg = ChannelConfig {
+                name: "batch-overlap".into(),
+                rank: 0,
+                device_pool_base: rig.dev_pool.as_ptr() as u64,
+                device_pool_bytes: rig.dev_pool.len() as u64,
+                host_pool_bytes: rig.host_pool.len() as u64,
+                control_address: rig.control_addr(),
+                control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                    .unwrap() as usize,
+                device_completions_base: rig.dev_comp.as_ptr() as u64,
+                completion_slots: rig.completion_slots,
+                ring_capacity: rig.ring_capacity,
+                alignment: 4096,
+                extents: vec![ExtentEntry {
+                    file_index: 0,
+                    offset: 0,
+                    nbytes: 4096,
+                }],
+            };
+            let args = WorkerThreadArgs {
+                config: cfg,
+                cuda: ops,
+                driver: None,
+                context: 1,
+                copy_stream: stream_ptr,
+                d2h_stream: stream_ptr,
+                host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                host_pool_len: rig.host_pool.len(),
+                bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                bounce_pool_len: rig.bounce_pool.len(),
+                bounce_slot_bytes: 4096,
+                bounce_slots: 4,
+                total_host_ram: 128 << 30,
+                use_write_value64: true,
+                drain_mode: rig.drain_mode.clone(),
+                atomic_state: rig.atomic_state.clone(),
+                fatal_error: rig.fatal_error.clone(),
+                io_backend: Box::new(ScriptedIoBackend::new()),
+                ready_tx,
+            };
+            let handle = thread::spawn(move || worker_main(args));
+            ready_rx.recv().unwrap().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rig.dev_comp(2) < 12 && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            // Op 0 runs alone (single upload), then ops 1 + 2 (disjoint) batch together.
+            assert_eq!(
+                rig.cuda_state.single_upload_calls.load(Ordering::Acquire),
+                1
+            );
+            assert_eq!(rig.cuda_state.batch_calls.load(Ordering::Acquire), 1);
+            assert_eq!(rig.cuda_state.batch_entries.load(Ordering::Acquire), 2);
+            // FIFO overwrite order preserved: dev[0..4096] holds op 1 (0x22), dev[4096..8192] holds op 2 (0x33).
+            assert!(rig.dev_pool[0..4096].iter().all(|&b| b == 0x22));
+            assert!(rig.dev_pool[4096..8192].iter().all(|&b| b == 0x33));
+        }
+
+        #[test]
+        fn batched_h2d_fallback_retires_remaining_ops_on_fatal_error() {
+            for fail_event_record in [false, true] {
+                let rig = TestRig::new(64, 16);
+                rig.cuda_state
+                    .fail_memcpy_batch
+                    .store(true, Ordering::Release);
+                if fail_event_record {
+                    rig.cuda_state
+                        .fail_event_record_on_call
+                        .store(1, Ordering::Release);
+                } else {
+                    rig.cuda_state
+                        .fail_upload_on_call
+                        .store(1, Ordering::Release);
+                }
+                for i in 0..4u64 {
+                    rig.push_cmd(TransferCommand {
+                        opcode: Opcode::HostToDev as u32,
+                        priority: Priority::Demand as u32,
+                        extent_id: 0,
+                        completion_slot: i as u32,
+                        host_offset: i * 4096,
+                        device_offset: i * 4096,
+                        nbytes: 4096,
+                        epoch: 0,
+                        signal_value: 300 + i,
+                        _reserved: 0,
+                    });
+                }
+                let mut ops = fake_cuda_ops();
+                ops.memcpy_batch = Some(fake_memcpy_batch);
+                let stream_ptr = (&*rig.cuda_state as *const FakeCudaState) as usize;
+                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+                let cfg = ChannelConfig {
+                    name: "batch-fallback-fatal".into(),
+                    rank: 0,
+                    device_pool_base: rig.dev_pool.as_ptr() as u64,
+                    device_pool_bytes: rig.dev_pool.len() as u64,
+                    host_pool_bytes: rig.host_pool.len() as u64,
+                    control_address: rig.control_addr(),
+                    control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                        .unwrap() as usize,
+                    device_completions_base: rig.dev_comp.as_ptr() as u64,
+                    completion_slots: rig.completion_slots,
+                    ring_capacity: rig.ring_capacity,
+                    alignment: 4096,
+                    extents: vec![ExtentEntry {
+                        file_index: 0,
+                        offset: 0,
+                        nbytes: 4096,
+                    }],
+                };
+                let args = WorkerThreadArgs {
+                    config: cfg,
+                    cuda: ops,
+                    driver: None,
+                    context: 1,
+                    copy_stream: stream_ptr,
+                    d2h_stream: stream_ptr,
+                    host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                    host_pool_len: rig.host_pool.len(),
+                    bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                    bounce_pool_len: rig.bounce_pool.len(),
+                    bounce_slot_bytes: 4096,
+                    bounce_slots: 4,
+                    total_host_ram: 128 << 30,
+                    use_write_value64: true,
+                    drain_mode: rig.drain_mode.clone(),
+                    atomic_state: rig.atomic_state.clone(),
+                    fatal_error: rig.fatal_error.clone(),
+                    io_backend: Box::new(ScriptedIoBackend::new()),
+                    ready_tx,
+                };
+                let handle = thread::spawn(move || worker_main(args));
+                ready_rx.recv().unwrap().unwrap();
+                let exit = handle.join().unwrap();
+                // Remaining pre-popped ops must be retired cleanly (no stranded inflight_dma ->
+                // clean drain `Drained(true, _)` rather than `FailedDrain`).
+                assert!(
+                    matches!(exit, WorkerExit::Drained(true, _)),
+                    "fail_event_record={fail_event_record}: expected clean drain without orphaned inflight ops"
+                );
+                assert_eq!(
+                    rig.cuda_state.single_upload_calls.load(Ordering::Acquire),
+                    1,
+                    "fail_event_record={fail_event_record}: must stop fallback submissions after fatal error"
+                );
+                assert_ne!(rig.fatal_error.load(Ordering::Acquire), 0);
+            }
+        }
+
+        #[test]
+        fn batched_h2d_stops_signaling_after_fatal_stream_write() {
+            let rig = TestRig::new(64, 16);
+            rig.cuda_state
+                .fail_write_value64_on_call
+                .store(1, Ordering::Release);
+            for i in 0..3u64 {
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 0,
+                    completion_slot: i as u32,
+                    host_offset: i * 4096,
+                    device_offset: i * 4096,
+                    nbytes: 4096,
+                    epoch: 0,
+                    signal_value: 400 + i,
+                    _reserved: 0,
+                });
+            }
+            let mut ops = fake_cuda_ops();
+            ops.memcpy_batch = Some(fake_memcpy_batch);
+            let stream_ptr = (&*rig.cuda_state as *const FakeCudaState) as usize;
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let cfg = ChannelConfig {
+                name: "batch-fatal-signal".into(),
+                rank: 0,
+                device_pool_base: rig.dev_pool.as_ptr() as u64,
+                device_pool_bytes: rig.dev_pool.len() as u64,
+                host_pool_bytes: rig.host_pool.len() as u64,
+                control_address: rig.control_addr(),
+                control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                    .unwrap() as usize,
+                device_completions_base: rig.dev_comp.as_ptr() as u64,
+                completion_slots: rig.completion_slots,
+                ring_capacity: rig.ring_capacity,
+                alignment: 4096,
+                extents: vec![ExtentEntry {
+                    file_index: 0,
+                    offset: 0,
+                    nbytes: 4096,
+                }],
+            };
+            let args = WorkerThreadArgs {
+                config: cfg,
+                cuda: ops,
+                driver: None,
+                context: 1,
+                copy_stream: stream_ptr,
+                d2h_stream: stream_ptr,
+                host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                host_pool_len: rig.host_pool.len(),
+                bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                bounce_pool_len: rig.bounce_pool.len(),
+                bounce_slot_bytes: 4096,
+                bounce_slots: 4,
+                total_host_ram: 128 << 30,
+                use_write_value64: true,
+                drain_mode: rig.drain_mode.clone(),
+                atomic_state: rig.atomic_state.clone(),
+                fatal_error: rig.fatal_error.clone(),
+                io_backend: Box::new(ScriptedIoBackend::new()),
+                ready_tx,
+            };
+            let handle = thread::spawn(move || worker_main(args));
+            ready_rx.recv().unwrap().unwrap();
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            assert_eq!(rig.cuda_state.batch_calls.load(Ordering::Acquire), 1);
+            // Op 0's stream_write_value64 failed and latched fatal error; ops 1 and 2 must NOT
+            // call stream_write_value64 or publish success cookies.
+            assert_eq!(
+                rig.cuda_state.write_value64_calls.load(Ordering::Acquire),
+                1
+            );
+            assert_ne!(
+                rig.dev_comp(0) & crate::async_transfer::ring::COMPLETION_ERROR_BIT,
+                0
+            );
+            assert_ne!(
+                rig.dev_comp(1) & crate::async_transfer::ring::COMPLETION_ERROR_BIT,
+                0
+            );
+            assert_ne!(
+                rig.dev_comp(2) & crate::async_transfer::ring::COMPLETION_ERROR_BIT,
+                0
+            );
         }
     }
 }
