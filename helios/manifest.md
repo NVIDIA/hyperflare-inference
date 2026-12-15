@@ -504,14 +504,12 @@ The executor allocates two pinned input frames and two pinned completion frames
 over a model stream and a copy stream synchronized by production and completion
 events. A frame stays occupied until its transfer finishes and its completion is
 consumed. `decode`, complete `speculative`, `diffusion_denoise` (when it
-declares no `output_bindings`), and non-terminal `prefill` (when no
-checkpoint capture barrier, prompt-logprobs barrier, or prompt/prefill-limit
-boundary exists) can occupy both frames. A non-terminal `prefill` frame
-follows only a non-blocking `prefill` frame or a non-blocking `decode`,
-`speculative`, or `prefill` frame on disjoint request slots, and while any
-age-priced stream is active at most one prefill frame (`prefill`,
-`terminal_prefill`, `scored_prefill`, or `mixed`) is in flight, so decoders
-chain behind each prefill chunk instead of a second chunk queuing ahead of them.
+declares no `output_bindings`), and non-terminal `prefill` can occupy both
+frames. Non-terminal `prefill` requires an empty window and blocks following
+work until completion while a decoder, resuming request, or terminal cleanup
+has a positive age price. This lets the scheduler compare prompt progress with
+observed decode service after every chunk. Checkpoint capture, prompt logprobs,
+and prompt or prefill-limit boundaries also require completion feedback.
 `terminal_prefill` and sampling `prefill` tail chunks block following steps
 until completion (`blocks_following = true`) but may chain behind an in-flight
 non-feedback `prefill` frame on single-rank `GraphExecutor`, same-process

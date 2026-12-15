@@ -1545,61 +1545,27 @@ impl RequestScheduler {
         self.cache.is_empty()
     }
 
-    pub(super) fn has_inflight_prefill(&self) -> bool {
-        self.submissions.values().any(|sub| {
-            sub.as_text()
-                .is_some_and(|step| step.kind.is_prefill() || step.kind == GraphKind::Mixed)
-        })
-    }
-
-    pub(super) fn prefill_blocked_by_age_priced_limit(&self) -> bool {
-        self.has_active_age_priced_stream() && self.has_inflight_prefill()
-    }
-
-    fn plan_slot_mask(plan: &ScheduledPlan) -> u64 {
-        plan.lanes
-            .iter()
-            .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot))
-    }
-
-    fn inflight_slot_mask(&self) -> u64 {
-        self.submissions
-            .values()
-            .fold(0u64, |mask, sub| match sub.as_text() {
-                Some(text) => text
-                    .step
-                    .lanes
-                    .iter()
-                    .fold(mask, |m, lane| m | (1u64 << lane.request.slot)),
-                None => u64::MAX,
-            })
-    }
-
-    fn all_inflight_nonblocking_text(&self) -> bool {
+    fn state_can_follow_inflight(&self, plan: &ScheduledPlan) -> bool {
+        let slots = plan.lanes.iter().fold(0u64, |mask, lane| {
+            mask | (1u64 << lane.request.slot)
+        });
         self.submissions.values().all(|sub| {
-            sub.as_text().is_some_and(|step| {
-                !sub.blocks_following
-                    && matches!(
+            !sub.blocks_following
+                && sub.as_text().is_some_and(|step| {
+                    matches!(
                         step.kind,
                         GraphKind::Decode | GraphKind::Speculative | GraphKind::Prefill
-                    )
-            })
+                    ) && step.lanes.iter().all(|lane| slots & (1u64 << lane.request.slot) == 0)
+                })
         })
-    }
-
-    fn all_inflight_nonblocking_prefill(&self) -> bool {
-        self.submissions.values().all(|sub| {
-            sub.as_text()
-                .is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)
-        })
-    }
-
-    fn plan_disjoint_from_inflight(&self, plan: &ScheduledPlan) -> bool {
-        self.all_inflight_nonblocking_text()
-            && (Self::plan_slot_mask(plan) & self.inflight_slot_mask()) == 0
     }
 
     fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
+        // A queued decode projects delivery at its expected finish. Wait for actual
+        // service before committing a prefill, then reprice every stream after the chunk.
+        if self.has_active_age_priced_stream() {
+            return true;
+        }
         if plan
             .checkpoint_plans
             .iter()
@@ -1619,9 +1585,30 @@ impl RequestScheduler {
         })
     }
 
+    fn has_completion_inputs(&self, plan: &ScheduledPlan) -> bool {
+        let geometry = (
+            plan.kind,
+            plan.batch_capacity,
+            plan.draft_tokens,
+            plan.token_capacity,
+            plan.packed_token_capacity,
+            plan.prefill_capacity(),
+        );
+        self.capabilities
+            .completion_inputs
+            .iter()
+            .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+    }
+
     pub fn plan_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
-        let geometry = (plan.kind, plan.batch_capacity, plan.draft_tokens, plan.token_capacity,
-            plan.packed_token_capacity, plan.prefill_capacity());
+        let geometry = (
+            plan.kind,
+            plan.batch_capacity,
+            plan.draft_tokens,
+            plan.token_capacity,
+            plan.packed_token_capacity,
+            plan.prefill_capacity(),
+        );
         let kind_requires_feedback = match plan.kind {
             GraphKind::Prefill => self.prefill_step_requires_feedback(plan),
             kind => !kind.pipelines(),
@@ -1726,6 +1713,9 @@ impl RequestScheduler {
     /// but may chain behind a single non-blocking text frame when their request slots are
     /// disjoint and no grammar, completion input, probe, or stale cost barrier applies.
     pub fn plan_requires_empty_queue(&self, plan: &ScheduledPlan) -> bool {
+        if !self.plan_requires_feedback(plan) {
+            return false;
+        }
         let geometry = (
             plan.kind,
             plan.batch_capacity,
@@ -1734,45 +1724,30 @@ impl RequestScheduler {
             plan.packed_token_capacity,
             plan.prefill_capacity(),
         );
-        let has_completion_inputs = self
-            .capabilities
-            .completion_inputs
-            .iter()
-            .any(|(key, inputs)| *key == geometry && !inputs.is_empty());
-        // Lazy prefill prewarming is always active, so stale prefill/terminal-prefill costs do not
-        // force an empty-queue drain barrier ahead of prefill chunks.
-        match plan.kind {
-            GraphKind::Prefill if !self.plan_requires_feedback(plan) => {
-                self.prefill_blocked_by_age_priced_limit()
-                    || (!self.submissions.is_empty()
-                        && !self.plan_disjoint_from_inflight(plan)
-                        && !self.all_inflight_nonblocking_prefill())
-            }
-            GraphKind::TerminalPrefill | GraphKind::Prefill if self.plan_requires_feedback(plan) => {
-                !self.all_inflight_nonblocking_prefill()
-                    || self.prefill_blocked_by_age_priced_limit()
-                    || has_completion_inputs
-                    || plan.lanes.iter().any(|lane| {
-                        self.request(lane.request).map_or(true, |request| {
-                            self.requires_sync_grammar(request, geometry)
-                                || request.prompt_logprobs
-                                || request.checkpoint_capture.is_some()
-                        })
+        let can_chain = match plan.kind {
+            GraphKind::TerminalPrefill | GraphKind::Prefill => {
+                !self.has_active_age_priced_stream()
+                    && self.submissions.values().all(|sub| {
+                        sub.as_text()
+                            .is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)
                     })
-                    || plan.origin.is_probe()
             }
             kind if kind.chains_on_disjoint_slots() => {
-                (!self.submissions.is_empty() && !self.plan_disjoint_from_inflight(plan))
-                    || has_completion_inputs
-                    || plan.lanes.iter().any(|lane| {
-                        self.request(lane.request)
-                            .map_or(true, |request| request.grammar_constrained)
-                    })
-                    || !self.costs.is_fresh(cost::Key::from_step(plan))
-                    || plan.origin.is_probe()
+                self.submissions.is_empty() || self.state_can_follow_inflight(plan)
             }
-            _ => self.plan_requires_feedback(plan),
-        }
+            _ => false,
+        };
+        !can_chain
+            || self.has_completion_inputs(plan)
+            || plan.lanes.iter().any(|lane| {
+                self.request(lane.request).map_or(true, |request| {
+                    self.requires_sync_grammar(request, geometry)
+                        || (plan.kind.is_prefill()
+                            && (request.prompt_logprobs || request.checkpoint_capture.is_some()))
+                })
+            })
+            || (!plan.kind.is_prefill() && !self.costs.is_fresh(cost::Key::from_step(plan)))
+            || plan.origin.is_probe()
     }
 
     fn selected_cost(&self, key: cost::Key) -> SelectedCost {

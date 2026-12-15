@@ -85,11 +85,10 @@ At most two steps are outstanding: a second step enters only after the first com
 non-blocking (`can_submit_pending_step` / `step_requires_empty_queue` in
 [`protocol.rs`](../helios/src/execution/threaded/protocol.rs) and `GraphKind::pipelines()` in
 [`manifest.rs`](../helios/src/execution/manifest.rs): `Decode`, `Speculative`, and `Prefill`).
-Non-terminal `Prefill` pipelines when `plan_requires_feedback`
-([`scheduler.rs`](../helios/src/scheduler.rs)) is false, subject to the disjoint-slot and
-age-priced single-prefill-frame admission rules in
-[planning and the execution queue](scheduling-runtime-design.md#planning-and-the-execution-queue);
-`TerminalPrefill` and sampling
+While an age-priced stream is active, `Prefill` requires an empty window and blocks following
+work until completion so the scheduler can reprice requests using observed service. Otherwise
+non-terminal `Prefill` pipelines when `plan_requires_feedback` in
+[`scheduler.rs`](../helios/src/scheduler.rs) is false. `TerminalPrefill` and sampling
 `Prefill` tail chunks set `blocks_following = true` (`plan_requires_feedback = true`) while
 setting `requires_empty_queue = false` (`plan_requires_empty_queue = false`) so they may chain
 behind a committed non-feedback `Prefill` frame when no grammar constraint, active age-priced

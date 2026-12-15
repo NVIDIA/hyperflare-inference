@@ -3666,11 +3666,8 @@ impl RequestScheduler {
         curves: &mut CurveCache,
     ) {
         output.clear();
-        let prefill_throttled = self.prefill_blocked_by_age_priced_limit();
         // Request and forecast state stay fixed within a candidate pass; evaluate each lane curve at most once.
-        if !prefill_throttled {
-            self.mixed_candidates_with_curves(output, values, age_price, false, None, curves);
-        }
+        self.mixed_candidates_with_curves(output, values, age_price, false, None, curves);
         self.packed_round_candidates_with_curves(output, values, age_price, false, curves);
         let mut discovery = self.costs.prefill_discovery_availability();
         let backoff_armed = age_price > 0.0
@@ -3727,9 +3724,6 @@ impl RequestScheduler {
             if backoff_armed && matches!(kind, GraphKind::Resume | GraphKind::Decode) {
                 continue;
             }
-            if prefill_throttled && kind.is_prefill() {
-                continue;
-            }
             let mask = self.eligible_mask(kind);
             if mask == 0 {
                 continue;
@@ -3776,22 +3770,17 @@ impl RequestScheduler {
             })
             .map(|c| c.capacity)
             .min();
-        if !prefill_throttled {
-            self.packed_prefill_candidates(
-                output,
-                values,
-                age_price,
-                discovery,
-                min_solo_ordinary_seed,
-                &mut prefill_plans,
-            );
-        }
+        self.packed_prefill_candidates(
+            output,
+            values,
+            age_price,
+            discovery,
+            min_solo_ordinary_seed,
+            &mut prefill_plans,
+        );
         // Liveness fallback: never leave a backed-off cold seed suppressed if no
-        // actual age-priced service candidate was emitted into `output`. The
-        // fallback is skipped only while `prefill_throttled` holds: an in-flight
-        // prefill frame then guarantees progress, and its completion clears the
-        // throttle so the next candidate pass re-evaluates the cold seed.
-        if !prefill_throttled && discovery.yield_backed_off_cold_seed
+        // actual age-priced service candidate was emitted into `output`.
+        if discovery.yield_backed_off_cold_seed
             && !output
                 .iter()
                 .any(|c| self.candidate_services_age_priced_lane(c))

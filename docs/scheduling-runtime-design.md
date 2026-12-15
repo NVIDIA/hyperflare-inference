@@ -458,27 +458,26 @@ score; `commit` verifies ownership, epochs, resources, and feedback
 dependencies without rerunning selection. Cancellation stops selection
 immediately while pinning pages and slots through the last submitted fence.
 
-The transport has two frame slots. Ordinary decode, complete speculative
-generation, and nonterminal `PREFILL` chunks that neither reach prompt
-completion or the conditioned-window limit nor arm or land on a checkpoint cut
-are non-blocking frames that may fill both. A non-blocking `PREFILL` chunk
-enters the second slot behind a non-blocking `PREFILL` frame, or behind a
-non-blocking `DECODE`, `SPECULATIVE`, or `PREFILL` frame whose request slots are
-disjoint from its own. While any age-priced stream is active, at most one
-prefill frame (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`, or `MIXED`) is
-in flight (`prefill_blocked_by_age_priced_limit`): while one is queued,
-candidate generation withholds `MIXED`, prefill, and packed-prefill candidates
-and skips the backed-off cold-seed liveness fallback, so decoders re-compete
-after every prefill chunk and chain behind it without a drain, but a second
-prefill chunk never queues ahead of them. Completing the prefill frame lifts
-the limit. `RequestScheduler` separates empty-queue admission
-(`plan_requires_empty_queue`) from trailing feedback barriers
-(`plan_requires_feedback`): `TERMINAL_PREFILL` and sampling `PREFILL` tail
-chunks still set `requires_feedback = true` so nothing can follow them until
-completion, but may chain behind a preceding non-feedback `PREFILL` chunk when
-no age-priced stream, grammar constraint, prompt-logprobs barrier,
-already-armed checkpoint capture, completion input, probe, or stale cost barrier
-is active. The state-lifecycle graphs `INIT`, `RESTORE`, `RESUME`, and
+The transport has two frame slots. Ordinary decode and complete speculative
+rounds can fill both. While any decoder, resuming request, or terminal cleanup
+has a positive age price, every `PREFILL` chunk requires an empty queue and
+blocks following work until completion. A queued decode projects delivery at
+its expected finish, so its projected age can be zero before it publishes
+output. If prefill wins at that projected time, the scheduler drains and
+replans using observed service rather than committing the chunk behind the
+decode. All streams compete again after the chunk completes.
+
+Without an active age-priced stream, nonterminal `PREFILL` chunks can pipeline
+unless they reach a prompt or conditioned-window boundary, arm or land on a
+checkpoint cut, or require other feedback. `RequestScheduler` separates
+empty-queue admission (`plan_requires_empty_queue`) from trailing feedback
+barriers (`plan_requires_feedback`): `TERMINAL_PREFILL` and sampling `PREFILL`
+tail chunks block following work until completion, but may chain behind a
+preceding non-feedback `PREFILL` chunk when no age-priced stream, grammar
+constraint, prompt-logprobs barrier, already-armed checkpoint capture,
+completion input, probe, or stale cost barrier is active.
+
+The state-lifecycle graphs `INIT`, `RESTORE`, `RESUME`, and
 `SNAPSHOT` (`GraphKind::chains_on_disjoint_slots`) also set
 `requires_feedback = true`, and may chain behind exactly one non-blocking
 `DECODE`, `SPECULATIVE`, or `PREFILL` frame whose request slots are disjoint
