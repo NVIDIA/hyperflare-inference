@@ -4078,6 +4078,165 @@ fn finish_inbound_existing_checkpoint_requires_live_fresh_waiter_for_promotion()
     assert!(scheduler.cache().checkpoint(existing).is_ok());
 }
 
+fn continuation_anchor(consumed: u64) -> ContinuationSpec {
+    let prefix = history(consumed as usize);
+    ContinuationSpec {
+        key: prefix.key_at(consumed).unwrap(),
+        bucket_digest: prefix.bucket_at(consumed).unwrap(),
+    }
+}
+
+#[test]
+fn continuation_admission_two_tier_counts_restore_and_private_pages() {
+    let mut s = host_scheduler(1, 12, 2);
+    s.set_device_pages(6);
+    // The anchor has three complete pages and a partial page. Seven more tokens
+    // cross a page boundary, so restore needs two writable pages beyond the three.
+    let anchor = continuation_anchor(250);
+    let delta = spec(7, 16);
+    let inbound = InboundRequest {
+        key: anchor.key,
+        consumed_tokens: 250,
+        pages: 3,
+    };
+    for creating in [true, false] {
+        let plan = s
+            .plan_admission_with_continuation(&delta, &Default::default(), Some(anchor))
+            .unwrap();
+        assert!(s.can_admit_planned(&delta, &plan, Some(&inbound)));
+        assert_eq!(
+            s.device_admission_demand_for_plan(&delta, &plan, Some(&inbound)),
+            Some(DeviceAdmissionDemand {
+                hit_checkpoint: None,
+                tail_pages: if creating { 5 } else { 2 },
+                promotable_host_pages: 0,
+            }),
+            "continuation demand must charge each complete anchor page once"
+        );
+        let admitted = s.admit_planned(delta.clone(), plan, Some(inbound.clone())).unwrap();
+        assert_eq!(admitted.ticket.is_some(), creating);
+        assert_eq!(free(&s), (7, 1));
+        if creating {
+            // A cancelled waiter leaves the restore in flight for another request.
+            s.cancel(admitted.handle).unwrap();
+            assert_eq!(free(&s), (9, 1));
+        } else {
+            assert!(s.finish_inbound(anchor.key, true).unwrap().is_empty());
+            let live = s.request(admitted.handle).unwrap();
+            assert_eq!(live.phase, RequestPhase::Restore);
+            assert_eq!(live.prompt_tokens, 257);
+            assert_eq!(live.consumed_tokens, 250);
+            s.cancel(admitted.handle).unwrap();
+        }
+    }
+    let migration = s.begin_device_demotion(2).unwrap().unwrap();
+    let checkpoint = migration.checkpoint;
+    assert_eq!(s.commit_device_demotion(migration).unwrap(), 2);
+    let plan = s
+        .plan_admission_with_continuation(&delta, &Default::default(), Some(anchor))
+        .unwrap();
+    assert!(s.can_admit_planned(&delta, &plan, None));
+    assert_eq!(
+        s.device_admission_demand_for_plan(&delta, &plan, None),
+        Some(DeviceAdmissionDemand {
+            hit_checkpoint: Some(checkpoint),
+            tail_pages: 2,
+            promotable_host_pages: 2,
+        })
+    );
+    let admitted = s.admit_planned(delta, plan, None).unwrap();
+    let live = s.request(admitted.handle).unwrap();
+    assert_eq!(live.prefix(), Some(checkpoint));
+    assert_eq!(live.prompt_tokens, 257);
+    assert_eq!(live.token_at(249), None);
+    assert_eq!(live.token_at(250), Some(0));
+    assert_eq!(live.token_at(256), Some(6));
+    assert_eq!(live.token_at(257), None);
+    assert_eq!(free(&s), (7, 1));
+}
+
+#[test]
+fn continuation_admission_rejects_nonmatching_inbound_before_eviction() {
+    let mut s = host_scheduler(1, 12, 2);
+    s.set_device_pages(6);
+    let anchor = continuation_anchor(250);
+    let delta = spec(7, 16);
+    let plan = s
+        .plan_admission_with_continuation(&delta, &Default::default(), Some(anchor))
+        .unwrap();
+    let mut wrong_digest = anchor.key;
+    wrong_digest.digest[0] ^= 1;
+    let before = s.stats();
+    for (key, pages) in [
+        (wrong_digest, 3),
+        (anchor.key, 2),
+        // Even a verifiable aligned ancestor cannot replace the exact anchor.
+        (plan.history().key_at(192).unwrap(), 3),
+    ] {
+        let inbound = InboundRequest { key, consumed_tokens: key.consumed_tokens, pages };
+        assert!(!s.can_admit_planned(&delta, &plan, Some(&inbound)));
+        assert_eq!(s.device_admission_demand_for_plan(&delta, &plan, Some(&inbound)), None);
+        let err = s.admit_planned(delta.clone(), plan.clone(), Some(inbound)).unwrap_err();
+        assert!(matches!(err, crate::Error::Execution(crate::ExecutionError::State(_))));
+        assert!(err.to_string().contains("inbound checkpoint"));
+        assert_eq!(s.stats(), before);
+    }
+}
+
+#[test]
+fn continuation_admission_refuses_evicted_anchor_before_migration() {
+    let mut s = scheduler(1, 8, 2);
+    s.set_device_pages(4);
+    seed_checkpoint(&mut s, 1);
+    let anchor = continuation_anchor(64);
+    let delta = spec(2, 16);
+    let stale = s
+        .plan_admission_with_continuation(&delta, &Default::default(), Some(anchor))
+        .unwrap();
+    assert_eq!(stale.resident_tokens(), 64);
+    s.reset_prefix_cache().unwrap();
+    let miss = s
+        .plan_admission_with_continuation(&delta, &Default::default(), Some(anchor))
+        .unwrap();
+    let before = s.stats();
+    for plan in [stale, miss] {
+        assert!(
+            !s.can_admit_planned(&delta, &plan, None),
+            "evicted continuation must not trigger page migration"
+        );
+        assert_eq!(s.device_admission_demand_for_plan(&delta, &plan, None), None);
+        assert!(matches!(
+            s.admit_planned(delta.clone(), plan, None),
+            Err(crate::Error::Admission(crate::AdmissionError::ContinuationEvicted(_)))
+        ));
+        assert_eq!(s.stats(), before);
+    }
+}
+
+#[test]
+fn continuation_admission_cannot_replay_without_its_anchor() {
+    let mut s = scheduler(1, 8, 1);
+    s.share_snapshot_pages(&[4..8]).unwrap();
+    let checkpoint = seed_checkpoint(&mut s, 1);
+    let delta = spec(256, 1);
+    let plan = s
+        .plan_admission_with_continuation(&delta, &Default::default(), Some(continuation_anchor(64)))
+        .unwrap();
+    // The five writable pages fit only after evicting the snapshot backing the anchor.
+    assert!(
+        matches!(
+            s.admit_planned(delta, plan, None),
+            Err(crate::Error::Admission(crate::AdmissionError::Capacity(_)))
+        ),
+        "delta-only admission must not retry cold"
+    );
+    assert_eq!(s.cache().checkpoint(checkpoint).unwrap().pin_count(), 0);
+    assert_eq!(free(&s), (3, 0));
+    let full = s.admit(spec(320, 1)).unwrap();
+    assert_eq!(s.request(full).unwrap().phase, RequestPhase::Initialize);
+    assert_eq!(s.stats().snapshot_backing_pages, 0);
+}
+
 #[test]
 fn invalid_inbound_requests_reserve_nothing_and_planned_admission_matches_admit() {
     let mut scheduler = host_scheduler(1, 8, 4);

@@ -540,15 +540,13 @@ pub(super) async fn start_generation(
         }
     };
     if count {
-        let total = prepared[0]
-            .prompt
-            .continuation
-            .map_or(0usize, |c| c.key.consumed_tokens as usize)
-            + prepared[0].prompt.tokens.len();
-        return StartGenerationResult::Count(total);
+        return StartGenerationResult::Count(prepared[0].prompt.token_count());
     }
-    let continuation_core_params_hash =
-        super::continuation::core_params_hash(&prepared[0].prompt.core_parameters);
+    let continuation_core_params_hash = (matches!(protocol, Protocol::Responses | Protocol::Chat)
+        && !is_websocket
+        && prepared.len() == 1
+        && request::continuation_options_error(&decoded.request).is_none())
+    .then(|| super::continuation::core_params_hash(&prepared[0].prompt.core_parameters));
     let captured_prefix = prepared
         .first_mut()
         .and_then(|p| p.prefix.take())
@@ -557,11 +555,7 @@ pub(super) async fn start_generation(
         .iter()
         .step_by(decoded.request.choices)
         .map(|p| PromptUsage {
-            tokens: p
-                .prompt
-                .continuation
-                .map_or(0usize, |c| c.key.consumed_tokens as usize)
-                + p.prompt.tokens.len(),
+            tokens: p.prompt.token_count(),
             image_tokens: p
                 .prompt
                 .conditioned_inputs
@@ -938,10 +932,15 @@ pub(super) async fn start_generation(
                     continuation,
                     ..
                 } => {
-                    if matches!(protocol, Protocol::Responses | Protocol::Chat)
-                        && size == 1
+                    if let Some(params_hash) = continuation_core_params_hash
                         && !encoder.tool_limit_reached(index)
                         && let Some(mut handle) = continuation
+                        && request::continuation_syntax_error(
+                            &state.frontend,
+                            state.runtime.config(),
+                            termination == crate::output::Termination::Eos,
+                            handle.last_token_id,
+                        ).is_none()
                     {
                         if termination == crate::output::Termination::Eos {
                             handle.flags |= super::continuation::CONTINUATION_FLAG_ENDED_AT_EOS;
@@ -951,7 +950,7 @@ pub(super) async fn start_generation(
                         if let Ok(tok) = super::continuation::encode_token(
                             &state.continuation_key,
                             &continuation_core_identity,
-                            continuation_core_params_hash,
+                            params_hash,
                             handle,
                         ) {
                             encoder.set_continuation_token(Some(tok));

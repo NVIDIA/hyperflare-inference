@@ -243,7 +243,10 @@ binding a 32-byte model/recipe identity into the root and every block and
 incorporating ordered 32-byte conditioning events at their absolute token
 positions (appending later tokens or images preserves earlier keys; exact
 partial endpoints hash the aligned parent plus remaining tokens and
-conditioning).
+conditioning). An [HTTP continuation](../docs/api.md#stateless-http-continuations)
+starts from an authenticated endpoint and retains only the suffix. See
+[stateless continuation keys](../docs/gpu-prefix-cache.md#stateless-continuation-keys)
+for the hash domain used when the anchor splits a block.
 
 `cache::PrefixCheckpointCache` tracks metadata for immutable exact checkpoints
 owning private tail pages and one state snapshot while sharing ancestor pages

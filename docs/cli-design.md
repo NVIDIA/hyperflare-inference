@@ -78,9 +78,10 @@ a multi-host core, `flare run` auto-targets a sole matching saved Orbit cluster
 or paired peer set. `flare orbit run` applies serving flags to all ranks and
 rank-0 flags (`--host`, `--port`, `--served-model-name`, `--no-advertise`,
 `--scheduler-policy`, `--sleep-on-idle`, `--sleep-on-idle-level`,
-`--wake-on-request`, `--no-wake-on-request`, and `--api-key-file` read on rank
-0) to rank 0. Retired scheduler/MTP flags found in saved `orbit.toml` groups are
-warned and dropped on load/apply.
+`--wake-on-request`, `--no-wake-on-request`, `--api-key-file`, and
+`--continuation-key-file`) to rank 0. Only rank 0 reads the key files.
+Retired scheduler/MTP flags found in saved `orbit.toml` groups are warned and
+removed on load/apply.
 `--transfer-streams N` (`1..=64`, default `8` or saved group value) sets
 parallel fabric TCP streams per destination file on `orbit push`/`orbit run`
 (`flare-cli/src/orbit/controller.rs` also forwards it to serving ranks) and per
@@ -491,7 +492,7 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
+| `[server]` | `host`, `port`, `api_key`, `continuation_key_file`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `hybrid`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `limit` (full `MemoryLimit`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
@@ -522,6 +523,17 @@ overrides). On `orbit run`, host `[memory] limit` or `[memory] reserve` applies
 when neither flags nor a saved group set `--memory-limit` and never persists
 into saved group definitions. Sampling defaults and bounds come from core
 metadata (only `[server] thinking_token_budget` is configurable).
+
+`flare run --continuation-key-file PATH` overrides `[server] continuation_key_file`.
+The server reads the file once at startup. Use a secret, randomly generated
+256-bit key distinct from the serving API key. The file must contain exactly
+64 hexadecimal digits after trimming surrounding whitespace. An unreadable,
+empty, malformed, or all-zero key file prevents startup. Without a file, the
+server generates a fresh key at each start and rejects tokens from earlier
+starts with HTTP 400. Servers with the same key can authenticate each other's
+continuation tokens, but sharing the key does not share checkpoints. If the
+matching checkpoint was evicted, the request returns HTTP 409. See the
+[HTTP API](api.md#stateless-http-continuations) for continuation requirements and recovery.
 
 ### 3.4 Configuration boundaries
 

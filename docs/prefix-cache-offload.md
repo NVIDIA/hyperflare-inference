@@ -500,8 +500,19 @@ as `enqueue_rejected` for busy inbound slots or `capacity_rejected` for GPU
 capacity, waiting without timeout spinning if recomputation also lacks room).
 Requests targeting a key that already has an active inbound ticket attach to
 that ticket immediately without needing another store fetch slot. Failed
-restores requeue waiters at the front of the pending queue with host lookup
-disabled for that attempt.
+restores requeue full prompts at the front with host lookup disabled for that
+attempt.
+
+[Stateless HTTP continuations](api.md#stateless-http-continuations) have no
+cold prefill alternative. They look up only the authenticated anchor, without
+pricing a hypothetical recomputation. Local stores can walk their own indexed
+parent links, rejecting any contradiction with the available history. The
+[pool client](../selene-manager/PROTOCOL.md#4-lookup) accepts only chains for
+which every key can be verified. A busy inbound slot can defer admission for
+up to five seconds per admission episode. Queue rejection without outstanding
+transfers, expiry, a failed transfer, or an unanswered or unusable pool offer
+returns `503` rather than retrying from an empty history. A completed lookup
+with no exact checkpoint returns `409 continuation_evicted`.
 
 **Pool lookup ticket ownership.** Each request owns one `LookupTicket`
 (`selene/src/pool/lookup.rs`); first lookups start even while capacity is

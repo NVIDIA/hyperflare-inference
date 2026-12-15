@@ -753,6 +753,7 @@ impl OrbitPush {
             api_key_file: None,
             video_dir: None,
             audio_voices_dir: None,
+            continuation_key_file: None,
             scheduler_policy: "balanced".into(),
             sleep_on_idle: None,
             sleep_on_idle_level: None,
@@ -892,6 +893,10 @@ pub struct OrbitRun {
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
 
+    /// File on rank zero containing 64 hex digits for signing continuation tokens. Overrides [server].continuation_key_file.
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub continuation_key_file: Option<String>,
+
     #[command(flatten)]
     pub scheduler: SchedulerOptions,
 
@@ -940,6 +945,9 @@ impl OrbitRun {
         if let Some(path) = &self.api_key_file {
             options.extend(["--api-key-file".into(), path.display().to_string()]);
         }
+        if let Some(path) = &self.continuation_key_file {
+            options.extend(["--continuation-key-file".into(), path.clone()]);
+        }
         if let Some(idle) = self.sleep_on_idle {
             let value = if idle.is_zero() {
                 "off".to_owned()
@@ -983,6 +991,7 @@ impl OrbitRun {
             api_key_file: self.api_key_file.clone(),
             video_dir: None,
             audio_voices_dir: None,
+            continuation_key_file: self.continuation_key_file.clone(),
             scheduler_policy: self
                 .scheduler_policy
                 .clone()
@@ -1157,6 +1166,10 @@ pub struct Run {
     /// Directory for /v1/audio/voices uploaded reference audio [default: paths.audio_voices_dir, else ~/.cache/flare/voices].
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub audio_voices_dir: Option<PathBuf>,
+
+    /// File on rank zero containing 64 hex digits for signing continuation tokens. Overrides [server].continuation_key_file.
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub continuation_key_file: Option<String>,
 
     /// Favor token throughput or balance it with output cadence; all retain token-service fairness.
     /// Interactive is balanced with a 50 ms first-token target.
@@ -1535,6 +1548,7 @@ impl Run {
             api_key_file: None,
             video_dir: None,
             audio_voices_dir: None,
+            continuation_key_file: None,
             scheduler_policy: "balanced".to_owned(),
             scheduler: SchedulerOptions::default(),
             bypass_performance_check: false,
@@ -2619,6 +2633,25 @@ mod tests {
             arguments.extend(flags);
             assert_eq!(run(&arguments).bind_address().to_string(), expected);
         }
+    }
+
+    #[test]
+    fn orbit_continuation_key_file_stays_on_rank_zero() {
+        use clap::{CommandFactory, FromArgMatches};
+        let matches = Cli::command().try_get_matches_from([
+            "flare", "orbit", "run", "model.safetensors", "--continuation-key-file", "shared.key",
+        ]).unwrap();
+        let Command::Orbit(OrbitArgs { command: OrbitCommand::Run(orbit), .. }) =
+            Cli::from_arg_matches(&matches).unwrap().command
+        else {
+            panic!("expected orbit run");
+        };
+        let run_matches = matches.subcommand_matches("orbit").unwrap().subcommand_matches("run").unwrap();
+        assert!(!orbit.rank_options(run_matches).iter().any(|arg| arg == "shared.key"));
+        let options = orbit.rank_zero_options();
+        let mut args = vec!["flare", "run", "model.safetensors"];
+        args.extend(options.iter().map(String::as_str));
+        assert_eq!(run(&args).continuation_key_file.as_deref(), Some("shared.key"));
     }
 
     #[test]

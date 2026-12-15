@@ -2986,7 +2986,15 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
     let oov_suffix = vec![1, 18, 18, 2, 7, 102];
     assert!(validate_continuation_prompt_data(&cfg, &oov_suffix, &cont_data, 4).is_err());
 
-    // Rejects invalid initial_prompt_tokens boundaries.
+    // A checkpoint past the prompt leaves only generated tokens, never image features.
+    let generated = PromptData {
+        positions: vec![[68; 3]],
+        vision_token_indices: vec![-1],
+        spans: vec![],
+    };
+    validate_continuation_prompt_data(&cfg, &[18], &generated, 0).unwrap();
+    assert!(validate_prompt_data(&cfg, &[18], &generated).is_err());
+    assert!(validate_continuation_prompt_data(&cfg, &[102], &generated, 0).is_err());
     assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &cont_data, 0).is_err());
     assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &cont_data, 7).is_err());
 

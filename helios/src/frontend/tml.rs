@@ -25,6 +25,7 @@ const EFFORTS: [(&str, f64); 7] = [
     ("xhigh", 0.99),
     ("max", 0.99),
 ];
+pub(super) const TURN_END: &str = "<|content_model_end_sampling|>";
 const DEFAULT_EFFORT: f64 = 0.9;
 const MAX_EFFORT: f64 = 1.0;
 const EFFORT_ERROR: &str =
@@ -216,7 +217,7 @@ impl Tokens {
             invoke: id("<|content_invoke_tool_json|>")?,
             tool_error: id("<|content_tool_error|>")?,
             end: id("<|end_message|>")?,
-            end_sampling: id("<|content_model_end_sampling|>")?,
+            end_sampling: id(TURN_END)?,
         })
     }
 }

@@ -248,30 +248,21 @@ impl PoolClient {
     /// Start a lookup for a queued request. Each ticket owns one wire
     /// lookup. The ticket has no answer when the pool is not ready.
     pub fn begin_lookup(&self, history: &dyn History, resident: u64) -> LookupTicket {
-        let mut boundaries: Vec<_> = history.key_at(0).into_iter().collect();
-        let before = if let Some(anchor) = history.anchor_tokens() {
-            // Continuation lookup targets only the exact authenticated anchor checkpoint;
-            // sending just root + anchor's aligned bucket avoids cap truncation and deeper hits.
+        let (boundaries, before) = if let Some(anchor) = history.anchor_tokens() {
+            // Scanning unrelated buckets can exhaust the manager's scan budget.
             let aligned = anchor - anchor % crate::HASH_BLOCK_TOKENS as u64;
-            if aligned > 0
-                && let Some(b) = history
-                    .aligned_boundaries()
-                    .iter()
-                    .find(|b| b.consumed_tokens == aligned)
-            {
-                boundaries.push(*b);
-            }
-            anchor.saturating_add(1)
+            let bucket = history.key_at(aligned).into_iter().collect();
+            (bucket, anchor.saturating_add(1))
         } else {
-            boundaries.extend_from_slice(history.aligned_boundaries());
-            history.token_count().saturating_add(1)
+            let boundaries = history
+                .key_at(0)
+                .into_iter()
+                .chain(history.aligned_boundaries().iter().copied())
+                .collect();
+            (boundaries, history.token_count().saturating_add(1))
         };
-        self.shared.begin_lookup(
-            std::time::Instant::now(),
-            boundaries,
-            before,
-            resident,
-        )
+        self.shared
+            .begin_lookup(std::time::Instant::now(), boundaries, before, resident)
     }
 
     /// Begin a restore from the pool. An error means nothing was accepted and
@@ -364,5 +355,38 @@ impl PoolClient {
 impl Drop for PoolClient {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TestHistory;
+
+    #[test]
+    fn continuation_lookup_sends_only_the_bucket_containing_the_anchor() {
+        let mut history = TestHistory::new([7; 32]);
+        history.append(&[1; 256], &[]).unwrap();
+        let wake = Arc::new(Notify::new());
+        let client = PoolClient {
+            shared: Shared::new(wake.clone()),
+            announce: Announcer::new(wake),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            next_fetch: 0,
+            next_put: 0,
+            registered: Vec::new(),
+        };
+        client.shared.set_status(PoolStatus::Ready);
+        for (anchor, boundary) in [(31, 0), (128, 128), (159, 128)] {
+            let _ticket = client.begin_lookup(&history.anchored_at(anchor), 0);
+            let commands = client.shared.take_commands();
+            let [Command::Lookup(lookup)] = commands.as_slice() else {
+                panic!("expected a single pool lookup");
+            };
+            assert_eq!(lookup.boundaries, [history.key_at(boundary).unwrap()]);
+            assert_eq!(lookup.before, anchor + 1);
+            client.shared.complete_lookup(lookup.id, Some(Vec::new()));
+        }
     }
 }

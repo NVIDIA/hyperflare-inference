@@ -11430,7 +11430,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
             .saturating_sub(generated)
             .max(1);
         worker
-            .park_with_tokens(resumed_slot, tokens, generated, remaining, false)
+            .park_with_tokens(resumed_slot, tokens, generated, remaining, ParkHistory::Rollback, None, false)
             .unwrap();
         assert_eq!(worker.parked.front().unwrap().1.carried.prompt_tokens, Some(60));
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -13221,7 +13221,7 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
         // live.reused_prompt_tokens() in the initial-miss case, then readmit and finish.
         let continuation = worker.scheduler.request(handle).unwrap().tokens().to_vec();
         worker
-            .park_with_tokens(0, continuation.clone(), 1, 2, false)
+            .park_with_tokens(0, continuation.clone(), 1, 2, ParkHistory::Rollback, None, false)
             .unwrap();
         if expected_cached == 0 {
             let (warm_cont, _warm_cont_gen) = worker_fixture.incoming(vec![1; 13], 1);
@@ -19757,6 +19757,107 @@ fn continuation_token_restores_from_gpu_and_selene_and_returns_409_when_evicted(
 }
 
 #[test]
+fn continuation_restore_failures_are_retryable_and_release_waiters() {
+    use flare_selene::StoreEvent;
+
+    enum Failure {
+        NoSlot,
+        WaitExpired,
+        Enqueue,
+        Transfer,
+        PoolRefused,
+        PoolBackoff,
+        PoolMiss,
+    }
+    for failure in [
+        Failure::NoSlot,
+        Failure::WaitExpired,
+        Failure::Enqueue,
+        Failure::Transfer,
+        Failure::PoolRefused,
+        Failure::PoolBackoff,
+        Failure::PoolMiss,
+    ] {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+        history.append(&[7; 64], &[]).unwrap();
+        let hit = host_hit(&history, 64);
+        let key = hit.key;
+        let mut store = FakeStore::new(Some(hit));
+        match failure {
+            Failure::NoSlot => store.max_inbound = Some(0),
+            Failure::WaitExpired => {
+                store.max_inbound = Some(1);
+                store.inbound_in_flight = 1;
+            }
+            Failure::Enqueue => store.reject_fetch = true,
+            Failure::Transfer => {}
+            Failure::PoolRefused | Failure::PoolBackoff | Failure::PoolMiss => {
+                store.hit = None;
+                store.pooled = true;
+                if matches!(failure, Failure::PoolRefused) {
+                    store.max_lookups = Some(0);
+                } else if matches!(failure, Failure::PoolBackoff) {
+                    store.pool_candidates.push(pool_dram_candidate(key));
+                }
+            }
+        }
+        worker.attach_store(Some(Box::new(store)));
+        let free_pages = worker.scheduler.free_page_count();
+        let free_snapshots = worker.scheduler.free_snapshot_count();
+        let submit = || {
+            let (mut incoming, generation) = fixture.incoming(vec![1], 1);
+            incoming.prompt.continuation = Some(crate::scheduler::ContinuationSpec {
+                key,
+                bucket_digest: key.digest,
+            });
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+            generation
+        };
+        let mut generations = vec![submit()];
+        if matches!(failure, Failure::Transfer) {
+            generations.push(submit());
+        }
+        let _ = worker.admit().unwrap();
+        if matches!(failure, Failure::WaitExpired) {
+            let incoming = &mut worker.pending[0];
+            assert!(matches!(incoming.blocked, Some(AdmissionBlock::StoreInbound)));
+            let expired = std::time::Instant::now() - std::time::Duration::from_secs(10);
+            incoming.restore_wait.started = Some(expired);
+            incoming.restore_wait.retry_at = Some(expired);
+            let _ = worker.admit().unwrap();
+        } else if matches!(failure, Failure::Transfer) {
+            assert_eq!(worker.scheduler.stats().inbound_waiting, 2);
+            let store = fake_store(&mut worker);
+            assert_eq!(store.fetched.len(), 1);
+            store.events.push_back(StoreEvent::Fetched {
+                key,
+                result: Err("transfer failed".into()),
+            });
+            worker.service_store().unwrap();
+        }
+        for mut generation in generations {
+            let GenerationEvent::AdmissionRejected(error) = generation.events.try_recv().unwrap() else {
+                panic!("a delta must never run without its anchor");
+            };
+            if matches!(failure, Failure::PoolMiss) {
+                assert_eq!(super::super::error_code(&error), "continuation_evicted");
+            } else {
+                assert_eq!(super::super::status(&error), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(super::super::error_code(&error), "server_unavailable");
+            }
+        }
+        assert!(worker.parked.is_empty());
+        assert!(worker.active.iter().all(Option::is_none));
+        assert_eq!(worker.scheduler.stats().inbound_waiting, 0);
+        assert_eq!(worker.scheduler.free_page_count(), free_pages);
+        assert_eq!(worker.scheduler.free_snapshot_count(), free_snapshots);
+    }
+}
+
+#[test]
 fn continuation_token_supports_sixteen_concurrent_forks_from_one_checkpoint() {
     let mut fixture = Fixture::new();
     fixture.config.limits.pages = 64;
@@ -19787,7 +19888,6 @@ fn continuation_token_supports_sixteen_concurrent_forks_from_one_checkpoint() {
     let spec = crate::scheduler::ContinuationSpec {
         key: handle.prefix_key,
         bucket_digest: handle.bucket_digest,
-        last_token_id: handle.last_token_id,
     };
 
     // Evict GPU cache so concurrent forks restore from Selene and reuse the restored checkpoint!
@@ -19921,7 +20021,6 @@ async fn http_continuation_token_roundtrip_tamper_and_409_eviction() {
         let cont = inc2.prompt.continuation.expect("continuation spec must be attached");
         assert_eq!(cont.key, fake_handle.prefix_key);
         assert_eq!(cont.bucket_digest, fake_handle.bucket_digest);
-        assert_eq!(cont.last_token_id, fake_handle.last_token_id);
         assert_eq!(
             inc2.prompt.tokens,
             vec![fake_handle.last_token_id],
@@ -20097,14 +20196,10 @@ fn continuation_park_3d_positions_boundaries_and_multimodal_suppression() {
     let spec = crate::scheduler::ContinuationSpec {
         key: handle.prefix_key,
         bucket_digest: handle.bucket_digest,
-        last_token_id: handle.last_token_id,
     };
 
-    // 3. Delta continuation with delta-local message_boundaries and 3D positions:
-    //    - Incoming::spec() shifts delta-local boundary 2 -> logical 66 (accepted by scheduler)
-    //    - park_grammar_transition / park_with_tokens_and_mask never panics OOB on live.tokens()
-    //    - re-parked continuation retains non-empty [last_token_id] with monotonic 3D positions.
-    let (mut inc2, _gen2) = fixture.incoming(vec![43, 1, 2, 3], 4);
+    // The grammar rollback retains the delta while usage and positions stay absolute.
+    let (mut inc2, mut gen2) = fixture.incoming(vec![43, 1, 2, 3], 4);
     inc2.prompt.continuation = Some(spec);
     inc2.prompt.message_boundaries = vec![2];
     inc2.prompt.data.positions = (64..68i64).map(|i| [i, i, i]).collect();
@@ -20123,12 +20218,68 @@ fn continuation_park_3d_positions_boundaries_and_multimodal_suppression() {
         drop_reasoning: false,
     };
     worker.park_grammar_transition(0, &park).unwrap();
-    let (parked_inc, _) = worker.parked.pop_front().expect("parked request");
-    assert_eq!(parked_inc.prompt.tokens, vec![43, 1, 2, 3, 44]);
-    assert_eq!(
-        parked_inc.prompt.data.positions,
-        vec![[64, 64, 64], [65, 65, 65], [66, 66, 66], [67, 67, 67], [68, 68, 68]]
+    let _ = worker.admit().unwrap();
+    let admission = worker.admissions[0].as_ref().expect("grammar rollback must readmit the delta");
+    assert_eq!(admission.prompt, [43, 1, 2, 3, 44]);
+    assert_eq!(admission.data.positions, [[64; 3], [65; 3], [66; 3], [67; 3], [68; 3]]);
+    budget_pass(&mut worker, &mut 8, &[1, 2, 3]);
+    assert_eq!(budget_events(&mut gen2).1, [(68, 4, "length")]);
+}
+
+#[test]
+fn continuation_park_readmits_only_unmodified_history_from_the_terminal_checkpoint() {
+    let mut fixture = Fixture::with_template(
+        b"{% mark %}{{ messages[0].content }}",
+        &["<eos>"],
+        &["\u{00E2}", "\u{00AC}"],
     );
+    fixture.frontend.prepare_token_bytes().unwrap();
+    let e2 = fixture.frontend.tokenizer().token_to_id("\u{00E2}").unwrap();
+    let ac = fixture.frontend.tokenizer().token_to_id("\u{00AC}").unwrap();
+    enable_vlm_image_tokens(&mut fixture.config, 3, None);
+    for rewrite in [false, true] {
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = prompt_capture_worker(&fixture, receiver);
+        let _seed = capture_store_prompt(&fixture, &mut worker, &sender, 0, 1, 1);
+        assert!(worker.publish().unwrap());
+        let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+        history.append(&[0; 64], &[]).unwrap();
+        let key = history.key_at(64).unwrap();
+        let (mut incoming, mut generation) = fixture.incoming(vec![1], 2);
+        incoming.prompt.continuation = Some(crate::scheduler::ContinuationSpec {
+            key,
+            bucket_digest: key.digest,
+        });
+        incoming.prompt.data.positions = vec![[64; 3]];
+        let mut cut = budget_cut(4, 3);
+        cut.close.push(2);
+        incoming.prompt.reasoning_cut = Some(cut);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let _ = worker.admit().unwrap();
+        let mut sequence = 3;
+        // The two incomplete bytes and the two forced tokens have equal lengths.
+        // Without rewriting, token 3 is generated text, not an image placeholder.
+        let samples = if rewrite { [e2, ac] } else { [4, 3] };
+        budget_pass(&mut worker, &mut sequence, &samples);
+        let next = next_admission(&worker.scheduler, &worker.parked, &worker.pending).unwrap();
+        assert_eq!(next.prompt_tokens, 67);
+        let _ = worker.admit().unwrap();
+        let admission = worker.admissions[0].as_ref().expect("checkpoint park must readmit generated tokens");
+        let live = worker.scheduler.request(admission.handle).unwrap();
+        if rewrite {
+            assert_eq!(live.consumed_tokens, 64, "rewritten suffix must retain its original anchor");
+            assert_eq!(admission.prompt, [1, 4, 2]);
+            assert_eq!(admission.data.positions, [[64; 3], [65; 3], [66; 3]]);
+            budget_pass(&mut worker, &mut sequence, &[1]);
+        } else {
+            assert_eq!(live.consumed_tokens, 66);
+            assert_eq!(admission.prompt, [3]);
+            assert_eq!(admission.data.vision_token_indices, [-1]);
+            assert_eq!(admission.data.positions, [[66; 3]]);
+            budget_pass(&mut worker, &mut sequence, &[1, 1, 1]);
+        }
+        assert_eq!(budget_events(&mut generation).1, [(65, 5, "length")]);
+    }
 }
 
 #[test]

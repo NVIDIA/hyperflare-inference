@@ -387,6 +387,7 @@ pub(crate) fn retry_once(failures: &mut u8) -> Retirement {
 /// held by transfers it cannot account for are never reused or released.
 pub trait HostStore {
     /// Deepest record chain extending `resident` and strictly below `before`.
+    /// An anchored history accepts only its exact anchor within those bounds.
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit>;
     /// Copy a published checkpoint. Only Queued promises an event and retains
     /// its GPU copy-out pin until Stored or Deferred.

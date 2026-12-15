@@ -175,7 +175,8 @@ body-read timeout (`helios/src/server/http.rs`). OpenAI/Responses errors use
 `max_completion_tokens` is omitted or `null` and zero context remains, while
 explicit `max_tokens: 0` keeps the output-limit range error—`unsupported_feature`,
 `invalid_grammar`, `invalid_image`), `401` `authentication_error`, `408`
-`REQUEST_TIMEOUT` (60 s body-read timeout), `413` `request_too_large`, `415`
+`REQUEST_TIMEOUT` (60 s body-read timeout), `409` `conflict_error` (including
+`continuation_evicted`), `413` `request_too_large`, `415`
 unsupported `Content-Encoding` (or compressed System One multipart), `429`
 `rate_limit_error` (HTTP admission slots full), `500` `server_error` /
 `api_error` (execution or tool/grammar validation failure), `503` (queue full,
@@ -599,6 +600,64 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   ([exact endpoint capture](gpu-prefix-cache.md#exact-endpoint-capture));
   thinking blocks carry a `flare-thinking-v1:` local round-trip check (readable
   thinking from other providers replays normally).
+
+## Stateless HTTP continuations
+
+`POST /v1/responses` and `POST /v1/chat/completions` accept an optional
+`continuation_token` string. This Flare extension lets a client send only the
+next input, without a stored conversation or an open socket. Keep the full
+conversation for recovery. A token authenticates a cache key and pending sample;
+it does not reserve cache space, save a response, or replace HTTP authentication.
+Treat it as sensitive: anyone able to submit it can continue or branch that
+history. The 95-character base64url token is signed, not encrypted.
+
+When an exact terminal checkpoint is available, a single-choice text response
+may include `continuation_token` at the top level. Responses includes it on
+`completed` or `incomplete` objects, including the terminal SSE event's
+`response` object, and still reports `store: false`. Chat includes it in the
+JSON response or final choice chunk and, if requested, the final usage chunk.
+Use the returned token for the next request. Reuse the same token to fork.
+Do not expect a token after a custom stop, on multimodal or non-linear position
+histories, for multiple choices, or when the output state cannot be resumed.
+
+- **New turn after natural EOS:** send only the new text messages, starting with
+  a user message. For example, `{"model":"model","continuation_token":"TOKEN",
+  "input":"Can you give an example?"}` on Responses, or use `"messages":
+  [{"role":"user","content":"Can you give an example?"}]` on Chat. The server
+  consumes the pending EOS once and preserves the template's turn separator.
+  Native DeepSeek V4, V4.1 and TMLv0 require their assistant closing token.
+  Templates whose closing sequence cannot be isolated reject the delta.
+- **Resume after an output limit:** omit `input` or `messages`, or pass an empty
+  array. For example, `{"model":"model","continuation_token":"TOKEN",
+  "max_output_tokens":128}` resumes a length-limited Responses output. The
+  server consumes the pending token once and restores open reasoning. A partial
+  TMLv0 frame or ATEM recipient header cannot be reconstructed from one token.
+
+Use the same core and resolved `core_parameters`. Prompt usage and context
+limits count the checkpoint plus the submitted suffix. Sampling starts from
+the request's settings and seed, not the preceding request's RNG stream.
+Repetition, presence and frequency penalties must be neutral (`1`, `0`, `0`).
+
+The token is HTTP-only. Do not combine it with `previous_response_id`,
+`generate: false`, prompt logprobs, non-null `instructions`, `system` or
+`developer`, system or developer messages, images, tool declarations, calls or
+results, non-auto tool choice, disabled parallel calls, structured output,
+grammars, reasoning effort, or template overrides other than
+`add_generation_prompt: true`. Checks run at decoding, prompt preparation and
+admission. Unsupported combinations return HTTP 400, not a silently modified
+prompt.
+
+| Result | Recovery |
+| --- | --- |
+| `400 invalid_request_error` | Correct the turn shape or unsupported fields. For a malformed token or a different key, core or parameter set, replay the full request without the token. |
+| `409 conflict_error`, `code: continuation_evicted` | No tier returned the exact [checkpoint](gpu-prefix-cache.md#stateless-continuation-keys). Resend the full history without the token. The server cannot reconstruct the omitted prefix. |
+| `503 server_error`, `code: server_unavailable` or `capacity_exhausted` | A lookup or transfer is unavailable, or capacity is exhausted. Retry the same token with backoff, or replay the full history. |
+
+After a stream starts, failures arrive as terminal SSE errors, not a changed
+HTTP status. By default a restart changes the signing key and invalidates
+previous tokens. A [shared signing key](cli-design.md#33-configuration-file)
+allows authentication across restarts or instances, but each server still needs
+access to the exact checkpoint. Rotate the key to invalidate outstanding tokens.
 
 ## Stateless Responses and WebSocket mode
 

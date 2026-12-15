@@ -3010,6 +3010,7 @@ impl Worker {
         loaded.server_config_mut().video_dir = Some(self.settings.video_directory.clone());
         loaded.server_config_mut().audio_voices_dir =
             Some(self.settings.audio_voices_directory.clone());
+        loaded.server_config_mut().continuation_key_file = self.settings.continuation_key_file.clone();
         phase.finish("Tokenizer loaded");
         loaded
             .server_config_mut()

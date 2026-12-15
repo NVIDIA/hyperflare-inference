@@ -23,20 +23,13 @@ pub struct ConditioningEvent {
 /// Events belong to token positions in the appended segment. Events at the same
 /// position retain caller order. A boundary at N contains positions less than N;
 /// appending conditioning at N cannot change that boundary's digest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ContinuationAnchorState {
-    root_digest: [u8; 16],
-    key: PrefixKey,
-    bucket: [u8; 16],
-}
-
 #[derive(Clone, Debug)]
 pub struct PrefixHistory {
     identity: [u8; 32],
-    anchor: Option<ContinuationAnchorState>,
+    root: PrefixKey,
+    anchor: Option<PrefixKey>,
+    // Consecutive aligned keys starting at the block containing the anchor, or zero.
     boundaries: Vec<PrefixKey>,
-    tail: Vec<u32>,
-    tail_events: Vec<ConditioningEvent>,
     tokens: Vec<u32>,
     events: Vec<ConditioningEvent>,
 }
@@ -72,23 +65,22 @@ impl PrefixHistory {
             hash.update((salt.len() as u64).to_le_bytes());
             hash.update(salt.as_bytes());
         }
+        let root = PrefixKey {
+            consumed_tokens: 0,
+            digest: hash.finalize().into(),
+        };
         Self {
             identity,
+            root,
             anchor: None,
-            boundaries: vec![PrefixKey {
-                consumed_tokens: 0,
-                digest: hash.finalize().into(),
-            }],
-            tail: Vec::with_capacity(HASH_BLOCK_TOKENS),
-            tail_events: Vec::new(),
+            boundaries: vec![root],
             tokens: Vec::new(),
             events: Vec::new(),
         }
     }
 
-    /// Construct a continuation-anchored prefix history starting at an authenticated checkpoint
-    /// `(anchor_key, anchor_bucket)` without materializing the preceding prefix tokens.
-    pub fn from_continuation(
+    #[cfg(test)]
+    fn from_continuation(
         identity: [u8; 32],
         anchor_key: PrefixKey,
         anchor_bucket: [u8; 16],
@@ -111,238 +103,107 @@ impl PrefixHistory {
         if anchor_key.consumed_tokens == 0 {
             return Err("continuation anchor requires positive consumed_tokens".into());
         }
-        let mut root_hash = Blake2b::<U16>::new();
-        root_hash.update(b"flare-prefix-root-v1\0");
-        root_hash.update(identity);
-        for (name, value) in parameters {
-            let value = crate::model::contract::canonical_core_parameter(value);
-            root_hash.update((name.len() as u64).to_le_bytes());
-            root_hash.update(name.as_bytes());
-            root_hash.update(value.to_bits().to_le_bytes());
+        let mut history = Self::with_core_parameters(identity, parameters);
+        let base = anchor_key.consumed_tokens;
+        let aligned = base - base % HASH_BLOCK_TOKENS as u64;
+        if (aligned == 0 && anchor_bucket != history.root.digest)
+            || (aligned == base && anchor_bucket != anchor_key.digest)
+        {
+            return Err("continuation bucket does not match its prefix boundary".into());
         }
-        let root_digest: [u8; 16] = root_hash.finalize().into();
-        let aligned = anchor_key.consumed_tokens
-            - anchor_key.consumed_tokens % HASH_BLOCK_TOKENS as u64;
-        let mut boundaries = Vec::new();
-        if aligned > 0 {
-            boundaries.push(PrefixKey {
-                consumed_tokens: aligned,
-                digest: anchor_bucket,
-            });
-        }
-        Ok(Self {
-            identity,
-            anchor: Some(ContinuationAnchorState {
-                root_digest,
-                key: anchor_key,
-                bucket: anchor_bucket,
-            }),
-            boundaries,
-            tail: Vec::with_capacity(HASH_BLOCK_TOKENS),
-            tail_events: Vec::new(),
-            tokens: Vec::new(),
-            events: Vec::new(),
-        })
+        history.anchor = Some(anchor_key);
+        history.boundaries[0] = PrefixKey {
+            consumed_tokens: aligned,
+            digest: anchor_bucket,
+        };
+        Ok(history)
     }
 
     pub fn identity(&self) -> [u8; 32] {
         self.identity
     }
 
+    fn offset(&self) -> u64 {
+        self.anchor.map_or(0, |key| key.consumed_tokens)
+    }
+
     pub fn token_count(&self) -> u64 {
-        if let Some(anchor) = self.anchor {
-            anchor.key.consumed_tokens + self.tokens.len() as u64
-        } else {
-            self.boundaries.last().unwrap().consumed_tokens + self.tail.len() as u64
-        }
+        self.offset() + self.tokens.len() as u64
     }
 
     pub fn key_at(&self, consumed_tokens: u64) -> Option<PrefixKey> {
-        if let Some(anchor) = self.anchor {
-            let base = anchor.key.consumed_tokens;
-            let aligned_base = base - base % HASH_BLOCK_TOKENS as u64;
-            if consumed_tokens == 0 {
-                return Some(PrefixKey {
-                    consumed_tokens: 0,
-                    digest: if aligned_base == 0 {
-                        anchor.bucket
-                    } else {
-                        anchor.root_digest
-                    },
-                });
-            }
-            if consumed_tokens == base {
-                return Some(anchor.key);
-            }
-            if consumed_tokens == aligned_base {
-                return Some(PrefixKey {
-                    consumed_tokens: aligned_base,
-                    digest: anchor.bucket,
-                });
-            }
-            if consumed_tokens < base || consumed_tokens > self.token_count() {
-                return None;
-            }
-            if base.is_multiple_of(HASH_BLOCK_TOKENS as u64) {
-                let rel_end = usize::try_from(consumed_tokens - base).ok()?;
-                let block_idx = rel_end / HASH_BLOCK_TOKENS;
-                let boundary_idx = usize::from(aligned_base > 0).saturating_sub(1) + block_idx;
-                let parent = if block_idx == 0 {
-                    anchor.key
-                } else {
-                    *self.boundaries.get(boundary_idx)?
-                };
-                if rel_end.is_multiple_of(HASH_BLOCK_TOKENS) {
-                    return Some(parent);
-                }
-                let rel_start = block_idx * HASH_BLOCK_TOKENS;
-                let abs_start = base + rel_start as u64;
-                let mut hash = Blake2b::<U16>::new();
-                hash.update(b"flare-prefix-tail-v1\0");
-                hash.update(self.identity);
-                hash.update(parent.digest);
-                hash.update(consumed_tokens.to_le_bytes());
-                for token in &self.tokens[rel_start..rel_end] {
-                    hash.update(token.to_le_bytes());
-                }
-                let first = self.events.partition_point(|e| e.position < abs_start);
-                let last = self
-                    .events
-                    .partition_point(|e| e.position < consumed_tokens);
-                hash.update(((last - first) as u64).to_le_bytes());
-                for event in &self.events[first..last] {
-                    hash.update(event.position.to_le_bytes());
-                    hash.update(event.identity);
-                }
-                return Some(PrefixKey {
-                    consumed_tokens,
-                    digest: hash.finalize().into(),
-                });
-            }
-            let block = HASH_BLOCK_TOKENS as u64;
-            let first_aligned = aligned_base + block;
-            if consumed_tokens < first_aligned {
-                let rel_end = usize::try_from(consumed_tokens - base).ok()?;
-                let mut hash = Blake2b::<U16>::new();
-                hash.update(b"flare-prefix-cont-tail-v1\0");
-                hash.update(self.identity);
-                hash.update(anchor.key.digest);
-                hash.update(base.to_le_bytes());
-                hash.update(consumed_tokens.to_le_bytes());
-                for token in &self.tokens[..rel_end] {
-                    hash.update(token.to_le_bytes());
-                }
-                let first = self.events.partition_point(|e| e.position < base);
-                let last = self
-                    .events
-                    .partition_point(|e| e.position < consumed_tokens);
-                hash.update(((last - first) as u64).to_le_bytes());
-                for event in &self.events[first..last] {
-                    hash.update(event.position.to_le_bytes());
-                    hash.update(event.identity);
-                }
-                return Some(PrefixKey {
-                    consumed_tokens,
-                    digest: hash.finalize().into(),
-                });
-            }
-            let aligned_target = consumed_tokens - consumed_tokens % block;
-            let parent = self
-                .boundaries
-                .iter()
-                .copied()
-                .find(|b| b.consumed_tokens == aligned_target)?;
-            if consumed_tokens == aligned_target {
-                return Some(parent);
-            }
-            let rel_start = usize::try_from(aligned_target - base).ok()?;
-            let rel_end = usize::try_from(consumed_tokens - base).ok()?;
-            let mut hash = Blake2b::<U16>::new();
-            hash.update(b"flare-prefix-tail-v1\0");
-            hash.update(self.identity);
-            hash.update(parent.digest);
-            hash.update(consumed_tokens.to_le_bytes());
-            for token in &self.tokens[rel_start..rel_end] {
-                hash.update(token.to_le_bytes());
-            }
-            let first = self.events.partition_point(|e| e.position < aligned_target);
-            let last = self
-                .events
-                .partition_point(|e| e.position < consumed_tokens);
-            hash.update(((last - first) as u64).to_le_bytes());
-            for event in &self.events[first..last] {
-                hash.update(event.position.to_le_bytes());
-                hash.update(event.identity);
-            }
-            return Some(PrefixKey {
-                consumed_tokens,
-                digest: hash.finalize().into(),
-            });
+        if consumed_tokens == 0 {
+            return Some(self.root);
         }
-        let end = usize::try_from(consumed_tokens).ok()?;
-        if end > self.tokens.len() {
+        if consumed_tokens == self.offset() {
+            return self.anchor;
+        }
+        if consumed_tokens > self.token_count() {
             return None;
         }
-        let index = end / HASH_BLOCK_TOKENS;
-        let parent = *self.boundaries.get(index)?;
-        if end.is_multiple_of(HASH_BLOCK_TOKENS) {
-            return Some(parent);
+        let distance = consumed_tokens.checked_sub(self.boundaries[0].consumed_tokens)?;
+        let index = usize::try_from(distance / HASH_BLOCK_TOKENS as u64).ok()?;
+        let boundary = *self.boundaries.get(index)?;
+        if consumed_tokens == boundary.consumed_tokens {
+            return Some(boundary);
         }
-        let start = index * HASH_BLOCK_TOKENS;
-        let mut hash = Blake2b::<U16>::new();
-        hash.update(b"flare-prefix-tail-v1\0");
-        hash.update(self.identity);
-        hash.update(parent.digest);
-        hash.update(consumed_tokens.to_le_bytes());
-        for token in &self.tokens[start..end] {
-            hash.update(token.to_le_bytes());
+        if consumed_tokens < self.offset() {
+            return None;
         }
-        let first = self.events.partition_point(|e| e.position < start as u64);
-        let last = self
-            .events
-            .partition_point(|e| e.position < consumed_tokens);
-        hash.update(((last - first) as u64).to_le_bytes());
-        for event in &self.events[first..last] {
-            hash.update(event.position.to_le_bytes());
-            hash.update(event.identity);
-        }
-        Some(PrefixKey {
-            consumed_tokens,
-            digest: hash.finalize().into(),
-        })
+        Some(self.hash_segment(boundary, consumed_tokens))
     }
 
     pub fn aligned_boundaries(&self) -> &[PrefixKey] {
-        if self.anchor.is_some() {
-            &self.boundaries[..]
-        } else {
-            &self.boundaries[1..]
-        }
+        &self.boundaries[usize::from(self.boundaries[0].consumed_tokens == 0)..]
     }
 
     /// Digest of the aligned boundary at or below `consumed_tokens`, which keys
     /// every endpoint inside that hash block in host-store buckets.
     pub fn bucket_at(&self, consumed_tokens: u64) -> Option<[u8; 16]> {
         let aligned = consumed_tokens - consumed_tokens % HASH_BLOCK_TOKENS as u64;
-        if let Some(anchor) = self.anchor {
-            let aligned_base = anchor.key.consumed_tokens
-                - anchor.key.consumed_tokens % HASH_BLOCK_TOKENS as u64;
-            if aligned == aligned_base {
-                return Some(anchor.bucket);
-            }
-            if aligned == 0 {
-                return Some(anchor.root_digest);
-            }
-            if aligned < aligned_base {
-                return None;
-            }
-            return self
-                .boundaries
-                .iter()
-                .find(|b| b.consumed_tokens == aligned)
-                .map(|b| b.digest);
-        }
         self.key_at(aligned).map(|key| key.digest)
+    }
+
+    /// Hash a complete block or a partial endpoint. Only the first block after an
+    /// unaligned anchor lacks the original token bytes between the boundary and
+    /// the anchor. Bind that segment to the exact anchor in a separate domain.
+    fn hash_segment(&self, boundary: PrefixKey, end: u64) -> PrefixKey {
+        let offset = self.offset();
+        let partial_start = boundary.consumed_tokens < offset;
+        let parent = if partial_start {
+            self.anchor.unwrap()
+        } else {
+            boundary
+        };
+        let start = parent.consumed_tokens;
+        let domain: &[u8] = match (partial_start, end.is_multiple_of(HASH_BLOCK_TOKENS as u64)) {
+            (false, true) => b"flare-prefix-block-v1\0",
+            (false, false) => b"flare-prefix-tail-v1\0",
+            (true, true) => b"flare-prefix-cont-block-v1\0",
+            (true, false) => b"flare-prefix-cont-tail-v1\0",
+        };
+        let mut hash = Blake2b::<U16>::new();
+        hash.update(domain);
+        hash.update(self.identity);
+        hash.update(parent.digest);
+        if partial_start {
+            hash.update(start.to_le_bytes());
+        }
+        hash.update(end.to_le_bytes());
+        for token in &self.tokens[(start - offset) as usize..(end - offset) as usize] {
+            hash.update(token.to_le_bytes());
+        }
+        let first = self.events.partition_point(|e| e.position < start);
+        let last = self.events.partition_point(|e| e.position < end);
+        hash.update(((last - first) as u64).to_le_bytes());
+        for event in &self.events[first..last] {
+            hash.update(event.position.to_le_bytes());
+            hash.update(event.identity);
+        }
+        PrefixKey {
+            consumed_tokens: end,
+            digest: hash.finalize().into(),
+        }
     }
 
     pub fn append(&mut self, tokens: &[u32], events: &[ConditioningEvent]) -> Result<()> {
@@ -361,132 +222,10 @@ impl PrefixHistory {
         }
         self.tokens.extend_from_slice(tokens);
         self.events.extend_from_slice(events);
-        if let Some(anchor) = self.anchor {
-            let base = anchor.key.consumed_tokens;
-            if base.is_multiple_of(HASH_BLOCK_TOKENS as u64) {
-                let mut event_index = 0;
-                for (index, token) in tokens.iter().enumerate() {
-                    let position = start + index as u64;
-                    while event_index < events.len() && events[event_index].position == position {
-                        self.tail_events.push(events[event_index]);
-                        event_index += 1;
-                    }
-                    self.tail.push(*token);
-                    if self.tail.len() == HASH_BLOCK_TOKENS {
-                        let parent = *self.boundaries.last().unwrap_or(&anchor.key);
-                        let consumed_tokens = parent.consumed_tokens + HASH_BLOCK_TOKENS as u64;
-                        let mut hash = Blake2b::<U16>::new();
-                        hash.update(b"flare-prefix-block-v1\0");
-                        hash.update(self.identity);
-                        hash.update(parent.digest);
-                        hash.update(consumed_tokens.to_le_bytes());
-                        for token in &self.tail {
-                            hash.update(token.to_le_bytes());
-                        }
-                        hash.update((self.tail_events.len() as u64).to_le_bytes());
-                        for event in &self.tail_events {
-                            hash.update(event.position.to_le_bytes());
-                            hash.update(event.identity);
-                        }
-                        self.boundaries.push(PrefixKey {
-                            consumed_tokens,
-                            digest: hash.finalize().into(),
-                        });
-                        self.tail.clear();
-                        self.tail_events.clear();
-                    }
-                }
-            } else {
-                let block = HASH_BLOCK_TOKENS as u64;
-                let first_aligned = (base - base % block) + block;
-                let mut event_index = 0;
-                for (index, token) in tokens.iter().enumerate() {
-                    let position = start + index as u64;
-                    while event_index < events.len() && events[event_index].position == position {
-                        self.tail_events.push(events[event_index]);
-                        event_index += 1;
-                    }
-                    self.tail.push(*token);
-                    let next_pos = position + 1;
-                    if next_pos == first_aligned {
-                        let mut hash = Blake2b::<U16>::new();
-                        hash.update(b"flare-prefix-cont-block-v1\0");
-                        hash.update(self.identity);
-                        hash.update(anchor.key.digest);
-                        hash.update(base.to_le_bytes());
-                        hash.update(next_pos.to_le_bytes());
-                        for tok in &self.tail {
-                            hash.update(tok.to_le_bytes());
-                        }
-                        hash.update((self.tail_events.len() as u64).to_le_bytes());
-                        for event in &self.tail_events {
-                            hash.update(event.position.to_le_bytes());
-                            hash.update(event.identity);
-                        }
-                        self.boundaries.push(PrefixKey {
-                            consumed_tokens: next_pos,
-                            digest: hash.finalize().into(),
-                        });
-                        self.tail.clear();
-                        self.tail_events.clear();
-                    } else if next_pos > first_aligned && self.tail.len() == HASH_BLOCK_TOKENS {
-                        let parent = *self.boundaries.last().unwrap_or(&anchor.key);
-                        let consumed_tokens = parent.consumed_tokens + block;
-                        let mut hash = Blake2b::<U16>::new();
-                        hash.update(b"flare-prefix-block-v1\0");
-                        hash.update(self.identity);
-                        hash.update(parent.digest);
-                        hash.update(consumed_tokens.to_le_bytes());
-                        for tok in &self.tail {
-                            hash.update(tok.to_le_bytes());
-                        }
-                        hash.update((self.tail_events.len() as u64).to_le_bytes());
-                        for event in &self.tail_events {
-                            hash.update(event.position.to_le_bytes());
-                            hash.update(event.identity);
-                        }
-                        self.boundaries.push(PrefixKey {
-                            consumed_tokens,
-                            digest: hash.finalize().into(),
-                        });
-                        self.tail.clear();
-                        self.tail_events.clear();
-                    }
-                }
-            }
-            return Ok(());
-        }
-        let mut event_index = 0;
-        for (index, token) in tokens.iter().enumerate() {
-            let position = start + index as u64;
-            while event_index < events.len() && events[event_index].position == position {
-                self.tail_events.push(events[event_index]);
-                event_index += 1;
-            }
-            self.tail.push(*token);
-            if self.tail.len() == HASH_BLOCK_TOKENS {
-                let parent = *self.boundaries.last().unwrap();
-                let consumed_tokens = parent.consumed_tokens + HASH_BLOCK_TOKENS as u64;
-                let mut hash = Blake2b::<U16>::new();
-                hash.update(b"flare-prefix-block-v1\0");
-                hash.update(self.identity);
-                hash.update(parent.digest);
-                hash.update(consumed_tokens.to_le_bytes());
-                for token in &self.tail {
-                    hash.update(token.to_le_bytes());
-                }
-                hash.update((self.tail_events.len() as u64).to_le_bytes());
-                for event in &self.tail_events {
-                    hash.update(event.position.to_le_bytes());
-                    hash.update(event.identity);
-                }
-                self.boundaries.push(PrefixKey {
-                    consumed_tokens,
-                    digest: hash.finalize().into(),
-                });
-                self.tail.clear();
-                self.tail_events.clear();
-            }
+        let block = HASH_BLOCK_TOKENS as u64;
+        for index in start / block + 1..=end / block {
+            let parent = *self.boundaries.last().unwrap();
+            self.boundaries.push(self.hash_segment(parent, index * block));
         }
         Ok(())
     }
@@ -506,7 +245,7 @@ impl flare_selene::History for PrefixHistory {
     }
 
     fn anchor_tokens(&self) -> Option<u64> {
-        self.anchor.map(|a| a.key.consumed_tokens)
+        self.anchor.map(|key| key.consumed_tokens)
     }
 }
 
@@ -515,14 +254,25 @@ mod continuation_hash_tests {
     use super::*;
 
     #[test]
-    fn continuation_history_matches_full_history_for_aligned_and_unaligned_anchors() {
+    fn continuation_rejects_a_bucket_contradicting_the_root_or_aligned_anchor() {
+        let identity = [2; 32];
+        let mut full = PrefixHistory::new(identity);
+        full.append(&[7; HASH_BLOCK_TOKENS], &[]).unwrap();
+        for end in [1, HASH_BLOCK_TOKENS as u64] {
+            let mut bucket = full.bucket_at(end).unwrap();
+            bucket[0] ^= 1;
+            assert!(PrefixHistory::from_continuation(identity, full.key_at(end).unwrap(), bucket).is_err());
+        }
+    }
+
+    #[test]
+    fn continuation_preserves_aligned_keys_and_separates_unaligned_extensions() {
         let identity = [0x42; 32];
         let block = HASH_BLOCK_TOKENS as u64;
         let full_tokens: Vec<u32> = (10..(10 + HASH_BLOCK_TOKENS * 2 + 16) as u32).collect();
         let mut full = PrefixHistory::new(identity);
         full.append(&full_tokens, &[]).unwrap();
 
-        // Aligned anchor (block = 64): delta extension must produce bit-exact keys, root, & buckets!
         let aligned_key = full.key_at(block).unwrap();
         let aligned_bucket = full.bucket_at(block).unwrap();
         let mut cont_aligned =
@@ -547,7 +297,6 @@ mod continuation_hash_tests {
             );
         }
 
-        // Unaligned anchor < HASH_BLOCK_TOKENS (5 tokens): key_at(0) and bucket_at(5) resolve anchor_bucket.
         let short_key = full.key_at(5).unwrap();
         let short_bucket = full.bucket_at(5).unwrap();
         let mut cont_short =
@@ -560,8 +309,6 @@ mod continuation_hash_tests {
         assert!(cont_short.key_at(7).is_some());
         assert_eq!(cont_short.bucket_at(7), Some(short_bucket));
 
-        // Unaligned anchor > HASH_BLOCK_TOKENS (block + 13): anchor key + bucket + root match full history,
-        // and multi-turn chaining past 2*block produces deterministic unique keys & boundaries.
         let unaligned_pos = block + 13;
         let unaligned_key = full.key_at(unaligned_pos).unwrap();
         let unaligned_bucket = full.bucket_at(unaligned_pos).unwrap();
@@ -570,11 +317,17 @@ mod continuation_hash_tests {
         let mut cont_u2 =
             PrefixHistory::from_continuation(identity, unaligned_key, unaligned_bucket).unwrap();
         assert_eq!(cont_u1.key_at(0), full.key_at(0));
-        let delta: Vec<u32> = (500..(500 + HASH_BLOCK_TOKENS as u32)).collect();
-        cont_u1.append(&delta, &[]).unwrap();
-        cont_u2.append(&delta, &[]).unwrap();
-        assert_eq!(cont_u1.key_at(unaligned_pos + block), cont_u2.key_at(unaligned_pos + block));
-        assert_eq!(cont_u1.bucket_at(unaligned_pos + block), cont_u2.bucket_at(unaligned_pos + block));
+        assert_eq!(cont_u1.key_at(block), full.key_at(block));
+        assert_eq!(cont_u1.key_at(unaligned_pos - 1), None);
+        let delta = &full_tokens[unaligned_pos as usize..];
+        cont_u1.append(delta, &[]).unwrap();
+        cont_u2.append(delta, &[]).unwrap();
+        for pos in [unaligned_pos + 1, 2 * block, 2 * block + 1] {
+            let key = cont_u1.key_at(pos).unwrap();
+            assert_ne!(Some(key), full.key_at(pos));
+            assert_eq!(Some(key), cont_u2.key_at(pos));
+            assert_eq!(cont_u1.bucket_at(pos), cont_u2.bucket_at(pos));
+        }
         assert_eq!(cont_u1.aligned_boundaries().len(), 2);
         assert_eq!(cont_u1.aligned_boundaries()[0].consumed_tokens, block);
         assert_eq!(cont_u1.aligned_boundaries()[1].consumed_tokens, block * 2);

@@ -22,7 +22,7 @@ DEFAULT_PATH = Path("~/.config/flare/config.toml")
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
     "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "advertise": bool,
-               "scheduler_policy": str, "thinking_token_budget": int,
+               "continuation_key_file": str, "scheduler_policy": str, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float),
                "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool},
     "defaults": {"model": str, "max_concurrency": int, "embedding_table_storage": str},
@@ -42,6 +42,7 @@ _MODEL_KEYS = {"max_concurrency": int, "served_model_name": str, "embedding_tabl
 # Empty prefix-cache values leave the decision to Flare, which derives them from the host.
 _BUILT_IN = {
     "server.host": "127.0.0.1", "server.port": 8000, "server.api_key": "", "server.api_key_file": "",
+    "server.continuation_key_file": None,
     "server.advertise": True,
     "server.scheduler_policy": "balanced",
     "server.thinking_token_budget": None,
@@ -380,6 +381,7 @@ class Configuration:
             f'# host = "{self.get("server.host").value}"',
             f'# port = {self.get("server.port").value}',
             '# api_key = ""                    # empty: no authentication',
+            '# continuation_key_file = "/etc/flare/continuation.key"  # omitted: random key per server',
             '# thinking_token_budget = 1536    # omitted: no default reasoning cap',
             "", "[defaults]",
             f'# model = "{model}"',

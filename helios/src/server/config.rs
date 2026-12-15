@@ -614,6 +614,11 @@ impl Bootstrap {
                     .ok_or("server configuration thinking_token_budget must be a positive 32-bit integer"))
                 .transpose()?,
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
+            continuation_key_file: match object.get("continuation_key_file") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(path)) => Some(path.into()),
+                Some(_) => return Err("server configuration continuation_key_file must be a string".into()),
+            },
             served_names,
             context_hint: optional_text("context_hint")?,
             capacity_hint: optional_text("capacity_hint")?,
@@ -1252,6 +1257,13 @@ mod tests {
         let loaded = Bootstrap::load(&legacy.to_string(), &manifest).unwrap();
         assert_eq!(loaded.frontend.prompt_encoder(), PromptEncoder::Jinja);
         assert_eq!(loaded.server.scheduling_policy.adaptive_verification_alpha, 1.0);
+        assert!(loaded.server.continuation_key_file.is_none());
+        let mut configured = legacy.clone();
+        configured["continuation_key_file"] = json!("shared.key");
+        let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
+        assert_eq!(loaded.server.continuation_key_file, Some(PathBuf::from("shared.key")));
+        configured["continuation_key_file"] = json!(false);
+        assert!(Bootstrap::load(&configured.to_string(), &manifest).is_err());
         for preference in ["balanced", "throughput"] {
             let mut configured = legacy.clone();
             configured["scheduler_policy"] = preference.into();

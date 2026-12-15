@@ -468,7 +468,8 @@ pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptD
 }
 
 /// Validates prompt metadata when `tokens[initial_prompt_tokens..]` holds generated continuation
-/// tokens appended after parking. Positions in `0..initial_prompt_tokens` retain strict
+/// tokens appended after parking. A checkpoint past the prompt leaves only generated tokens
+/// in the local slice. Positions in `0..initial_prompt_tokens` retain strict
 /// feature-token and atomic-span checks; continuation positions require `-1` feature indices and
 /// in-vocabulary tokens so decoded image feature or span tokens remain ordinary text.
 pub fn validate_continuation_prompt_data(
@@ -478,8 +479,7 @@ pub fn validate_continuation_prompt_data(
     initial_prompt_tokens: usize,
 ) -> Result<()> {
     let positions = config.contract.frontend.position_dimensions;
-    if (initial_prompt_tokens == 0 && !tokens.is_empty())
-        || initial_prompt_tokens > tokens.len()
+    if initial_prompt_tokens > tokens.len()
         || (positions == 0 && !data.positions.is_empty())
         || (positions == 3
             && (data.positions.len() != tokens.len()

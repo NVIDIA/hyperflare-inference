@@ -133,7 +133,14 @@ also exercises reuse of the same runtime.
 
 The runner separately drives worker completion through synthetic completion
 records to check that unread output releases model slots while retaining host
-admission, including a reasoning continuation. An HTTP test checks all four
+admission, including a reasoning continuation. Stateless continuation tests
+exercise park and readmission across a grammar rollback, an exact checkpoint,
+and a rewritten UTF-8 tail. They check that failed fetches release all waiters.
+Rust mutations exercise exact residency, cold retry exclusion, restored page
+accounting, the local prompt boundary, and the prohibition on resuming edited
+history from a checkpoint that consumed different tokens. Token contents and
+cache availability are outside the response ownership projection.
+An HTTP test checks all four
 streaming protocols while terminal frames retain ingress admission after native
 generation handles have been released. These checks exercise the production
 host paths without a GPU. HTTP encoder state is outside the TLA+ projection.

@@ -552,6 +552,43 @@ fn a_longer_pool_copy_is_the_only_source_even_when_a_local_prefix_is_closer() {
 }
 
 #[test]
+fn continuation_fetch_keeps_the_verified_offer_when_source_and_endpoint_repeat() {
+    let mut rig = rig();
+    let invalid = rig.candidate(Level::HostDram, 1, 0, 0, &[400, 800], 0);
+    let verified = rig.candidate(Level::HostDram, 1, 0, 0, &[768, 800], 0);
+    rig.answer(vec![invalid, verified.clone()]);
+    let history = rig.history.anchored_at(800);
+    let lookup = rig.store.begin_lookup(&history, 0).unwrap();
+    let hit = rig.store.lookup_for(Some(&lookup), &history, 0, 801).unwrap();
+    assert_eq!(hit.chain.nodes, [rig.key(768), rig.key(800)]);
+    let ticket = rig.ticket(&hit);
+    rig.store.fetch(hit, ticket).unwrap();
+    let state = rig.pool.lock().unwrap();
+    assert_eq!(state.fetches[0].part.candidate, verified);
+}
+
+#[test]
+fn continuation_keeps_a_native_local_chain_when_the_pool_cannot_verify_its_offer() {
+    let mut rig = rig();
+    rig.local_hit(800, Tier::Nvme);
+    let parent = rig.key(400);
+    {
+        let mut local = rig.local.0.lock().unwrap();
+        local.hit.as_mut().unwrap().chain.nodes.insert(0, parent);
+    }
+    rig.answer(vec![rig.candidate(Level::HostDram, 1, 0, 0, &[400, 800], 0)]);
+    let history = rig.history.anchored_at(800);
+    let lookup = rig.store.begin_lookup(&history, 0).unwrap();
+    let hit = rig.store.lookup_for(Some(&lookup), &history, 0, 801).unwrap();
+    assert!(!hit.pooled);
+    assert_eq!(hit.chain.nodes, [parent, rig.key(800)]);
+    let ticket = rig.ticket(&hit);
+    rig.store.fetch(hit, ticket).unwrap();
+    assert_eq!(rig.local.0.lock().unwrap().fetches.len(), 1);
+    assert!(rig.pool.lock().unwrap().fetches.is_empty());
+}
+
+#[test]
 fn a_longer_local_copy_wins_over_a_closer_pool_copy() {
     let mut rig = rig();
     rig.local_hit(1600, Tier::Nvme);

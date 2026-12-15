@@ -648,7 +648,8 @@ impl<L> Index<L> {
 
     /// Deepest usable chain whose endpoint exceeds `resident` tokens.
     ///
-    /// Every boundary from the longest down to the block containing `resident`
+    /// An anchored history probes only the exact anchor. For a full history,
+    /// every boundary from the longest down to the block containing `resident`
     /// is probed; each bucket's candidates are checked against the history with
     /// one hash of at most one block. A candidate is feasible when its parent
     /// links reach a node whose parent is at or below `resident`, so the chain's
@@ -673,8 +674,25 @@ impl<L> Index<L> {
         before: u64,
         usable: impl Fn(&Node<L>, bool) -> bool,
     ) -> Option<Match> {
-        let block = HASH_BLOCK_TOKENS as u64;
         let total = history.token_count().min(before.saturating_sub(1));
+        if let Some(anchor) = history.anchor_tokens() {
+            if anchor <= resident || anchor > total {
+                return None;
+            }
+            let key = history.key_at(anchor)?;
+            // These parent links belong to the local index, not a manager reply.
+            // A delta may omit a parent, but must not contradict a known key.
+            let found = self.chain(&key, resident, &|node, row| {
+                usable(node, row)
+                    && (row
+                        || history
+                            .key_at(node.key.consumed_tokens)
+                            .is_none_or(|k| k == node.key))
+            })?;
+            self.touch(&key);
+            return Some(found);
+        }
+        let block = HASH_BLOCK_TOKENS as u64;
         let root = history.key_at(0)?;
         let boundaries = history.aligned_boundaries();
         let probes = boundaries
@@ -1024,6 +1042,49 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn continuation_uses_local_parent_links_only_for_the_exact_anchor() {
+        let full = history(1000);
+        let anchored = full.anchored_at(800);
+        let mut index = Index::new(64);
+        insert(&mut index, &full, 400, None);
+        insert(&mut index, &full, 768, Some(400));
+        assert!(index.lookup_below(&anchored, 0, 801, |n| n.ready).is_none());
+        insert(&mut index, &full, 800, Some(768));
+        insert(&mut index, &full, 900, Some(800));
+        let found = index
+            .lookup_below(&anchored, 0, u64::MAX, |n| n.ready)
+            .unwrap();
+        assert_eq!(found.nodes, [400, 768, 800].map(|n| full.key_at(n).unwrap()));
+        assert!(index.lookup_below(&anchored, 0, 800, |n| n.ready).is_none());
+        assert!(index.lookup_below(&anchored, 800, 901, |n| n.ready).is_none());
+    }
+
+    #[test]
+    fn continuation_rejects_a_local_parent_that_contradicts_the_bucket_key() {
+        let full = history(801);
+        let mut foreign = history(700);
+        foreign.append(&[0; 68], &[]).unwrap();
+        let mut index = Index::new(64);
+        insert(&mut index, &foreign, 768, None);
+        index
+            .insert(
+                full.key_at(800).unwrap(),
+                foreign.key_at(768),
+                full.bucket_at(800).unwrap(),
+                0,
+                true,
+                true,
+                (),
+            )
+            .unwrap();
+        assert!(
+            index
+                .lookup_below(&full.anchored_at(800), 0, 801, |n| n.ready)
+                .is_none()
+        );
     }
 
     #[test]

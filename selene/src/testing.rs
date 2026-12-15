@@ -114,6 +114,39 @@ impl TestHistory {
         }
     }
 
+    /// A continuation exposes only its root, anchor bucket, anchor, and suffix.
+    #[cfg(test)]
+    pub(crate) fn anchored_at(&self, anchor: u64) -> impl History + '_ {
+        struct Anchored<'a> {
+            full: &'a TestHistory,
+            anchor: u64,
+            aligned: u64,
+        }
+        impl History for Anchored<'_> {
+            fn token_count(&self) -> u64 {
+                self.full.token_count()
+            }
+            fn key_at(&self, tokens: u64) -> Option<PrefixKey> {
+                if tokens == 0 || tokens == self.aligned || tokens >= self.anchor {
+                    self.full.key_at(tokens)
+                } else {
+                    None
+                }
+            }
+            fn aligned_boundaries(&self) -> &[PrefixKey] {
+                &self.full.boundaries[(self.aligned as usize / HASH_BLOCK_TOKENS).max(1)..]
+            }
+            fn anchor_tokens(&self) -> Option<u64> {
+                Some(self.anchor)
+            }
+        }
+        Anchored {
+            full: self,
+            anchor,
+            aligned: anchor - anchor % HASH_BLOCK_TOKENS as u64,
+        }
+    }
+
     /// Digest of the aligned boundary at or below `consumed_tokens`.
     pub fn bucket_at(&self, consumed_tokens: u64) -> Option<[u8; 16]> {
         let aligned = consumed_tokens - consumed_tokens % HASH_BLOCK_TOKENS as u64;

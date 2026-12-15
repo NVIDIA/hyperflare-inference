@@ -297,38 +297,6 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
 
     // ---- lookup ---------------------------------------------------------------
 
-    /// The local hit as a planner candidate.
-    fn local_candidate(&self, hit: &HostHit) -> Option<plan::Candidate> {
-        let pt = self.page_tokens;
-        let mut nodes = Vec::with_capacity(hit.chain.nodes.len());
-        let mut previous: Option<u64> = None;
-        for (index, key) in hit.chain.nodes.iter().enumerate() {
-            let end = key.consumed_tokens / pt;
-            let tail = match previous {
-                None => hit.chain.skip_pages as u64 + end.checked_sub(hit.resident_tokens / pt)?,
-                Some(before) => end.checked_sub(before)?,
-            };
-            nodes.push(plan::ChainNode {
-                key: *key,
-                tail_pages: tail as usize,
-            });
-            previous = Some(end);
-            let _ = index;
-        }
-        Some(plan::Candidate {
-            level: match hit.tier {
-                Tier::Gpu => return None,
-                Tier::Dram => Level::HostDram,
-                Tier::Nvme => Level::HostNvme,
-            },
-            source: LOCAL,
-            key: hit.key,
-            begin_tokens: hit.resident_tokens,
-            skip_pages: hit.chain.skip_pages,
-            nodes,
-        })
-    }
-
     fn usable(&self, now: Instant, candidate: &PoolCandidate) -> bool {
         self.skip
             .get(&(candidate.source.clone(), candidate.tier))
@@ -533,16 +501,34 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         let LookupState::Ready(answer) = ticket.state() else {
             return local;
         };
+        // Local tiers read their own index links. Do not turn them into pool
+        // claims: a continuation need not carry every locally stored parent key.
+        let local = local.filter(|hit| {
+            if let Some(anchor) = history.anchor_tokens() {
+                history.key_at(anchor) == Some(hit.key)
+            } else {
+                plan::matches_history(history, hit.key, hit.chain.nodes.iter().copied())
+            }
+        });
+        let local_priority = local.as_ref().map(|hit| {
+            let level = match hit.tier {
+                Tier::Dram => Level::HostDram,
+                Tier::Nvme => Level::HostNvme,
+                Tier::Gpu => Level::ThisGpu,
+            };
+            plan::priority(hit.key, level, LOCAL)
+        });
         let now = Instant::now();
-        let pool: Vec<_> = answer
+        let offers = answer
             .candidates
             .iter()
-            .filter(|c| self.usable(now, c))
-            .cloned()
-            .collect();
-        let mut candidates: Vec<_> = pool.iter().map(|c| c.plan.clone()).collect();
-        candidates.extend(local.as_ref().and_then(|hit| self.local_candidate(hit)));
-        let Some(plan) = plan::plan(
+            .filter(|c| {
+                local_priority.is_none_or(|rank| {
+                    plan::priority(c.plan.key, c.plan.level, c.plan.source) < rank
+                }) && self.usable(now, c)
+            })
+            .map(|c| (c, &c.plan));
+        let Some((candidate, plan)) = plan::select(
             &Request {
                 history,
                 identity: &self.identity,
@@ -550,17 +536,11 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                 resident,
                 before,
             },
-            &candidates,
+            offers,
         ) else {
-            return None;
-        };
-        if plan.part.source == LOCAL {
             return local;
-        }
+        };
         plan.validate(history, self.page_tokens).ok()?;
-        let candidate = pool
-            .into_iter()
-            .find(|c| c.plan.source == plan.part.source && c.plan.key == plan.endpoint())?;
         let bytes = plan.pages() as u64 * self.page_record_bytes + self.row_record_bytes;
         let estimated_seconds = self.active_rates.part_seconds(plan.part.level, bytes);
         if self.active_rates.is_degraded(plan.part.level)
@@ -596,7 +576,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             Planned {
                 plan,
                 local,
-                candidate,
+                candidate: candidate.clone(),
             },
         );
         Some(hit)

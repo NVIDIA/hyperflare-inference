@@ -2,7 +2,7 @@
 
 Helios retains immutable, content-addressed GPU checkpoints at exact consumed
 token endpoints: complete message boundaries, the final prompt boundary, and the
-terminal consumed boundary. Equal endpoints share one checkpoint through
+terminal consumed boundary. Endpoints with the same prefix key share one checkpoint through
 parent-linked complete-page chains, ancestor pinning, and fenced retirement.
 [Prefix-cache offload](prefix-cache-offload.md) extends this cache into host
 RAM, local disk, and shared pool tiers; live output page growth and preemption
@@ -121,6 +121,31 @@ occupies row `1 + C * W + i`, fixed while loaded. Metadata validation checks
 source count, epoch, transfer direction, needed page mappings, and cross-row
 aliases before state mutation. Snapshot and restore preserve committed state
 without allocating during replay.
+
+## Stateless continuation keys
+
+An [HTTP continuation token](api.md#stateless-http-continuations) authenticates
+an exact consumed endpoint, its enclosing 64-token bucket and the pending
+sample. The sample is not part of the checkpoint. The handle neither pins the
+checkpoint nor carries its contents. Admission requires the exact key in GPU
+memory or a verifiable [host restore](prefix-cache-offload.md#28-worker-integration).
+A shorter prefix is insufficient because the request omits the intervening tokens.
+
+`PrefixHistory` stores only suffix tokens and conditioning events, keeping
+positions absolute. It can verify the root, the aligned bucket boundary, the
+anchor and every subsequent endpoint, but no other omitted ancestor. When the
+anchor lies on a 64-token boundary, extending its digest produces the same keys
+as extending the history that published it. Otherwise, the token omits the
+bytes between the aligned boundary and the anchor. The first partial extension
+uses `flare-prefix-cont-tail-v1` and the first completed block uses
+`flare-prefix-cont-block-v1`, both binding the anchor digest and length.
+Subsequent blocks use ordinary hashing chained to that first block.
+
+The unaligned anchor itself remains reusable. Its descendants can be shared by
+forks taking the same continuation path, but not by full-history HTTP or
+WebSocket replay of identical text or by a different sequence of unaligned
+anchors. These paths can occupy separate cache entries. A later aligned cut
+preserves its inherited digest; it does not merge the two histories.
 
 ## Full prompt hits
 

@@ -105,10 +105,19 @@ candidate endpoint `E`:
 
 Replies are `LOOKUP_OK`, `LOOKUP_NOT_READY` (`retry_after_ms`), `LOOKUP_OVERLOADED` (immediate
 when `max_concurrent_lookups` wait), or `LOOKUP_INVALID`. Any non-OK reply, timeout, or session
-loss yields no pool candidates. On `LOOKUP_OK`, the client verifies every node with
-`history.key_at` and drops mismatches. Lookup reserves no export slot (transient `SOURCE_LIMIT`
-retries within the restore deadline); pending host writes are not announced as ready, though a
-GPU holding may be offered while its host copy runs.
+loss yields no pool candidates. On `LOOKUP_OK`, the client checks every node of each candidate
+against `history.key_at` before selection and verifies the selected chain before claiming it.
+An unknown key or a mismatch at any depth disqualifies the entire candidate. Lookup reserves no
+export slot (transient `SOURCE_LIMIT` retries within the restore deadline); pending host writes
+are not announced as ready, though a GPU holding may be offered while its host copy runs.
+
+For a continuation anchored at token count `A`, the client sends only the aligned bucket at
+`A - (A % 64)` (the root only for `A < 64`) and sets `before_tokens` to `A + 1`. It accepts only
+the authenticated anchor as the endpoint. A self-contained record at `A` qualifies, as does a
+chain whose parent key matches the authenticated aligned bucket. The anchor does not establish
+other ancestor keys omitted from the request history. A local host store can instead follow its
+own indexed parent links from the exact anchor, rejecting any link that contradicts a known
+history key. No parent link from a manager reply is used for a local restore.
 
 ## 5. The claim state machine
 

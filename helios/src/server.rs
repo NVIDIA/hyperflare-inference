@@ -143,6 +143,8 @@ pub struct ServerConfig {
     /// Serving key; Messages also accepts `x-api-key`. `/health` and `/metrics`
     /// are unauthenticated.
     pub api_key: Option<String>,
+    /// File containing a 256-bit hex signing key. Without one, each server start gets a fresh key.
+    pub continuation_key_file: Option<std::path::PathBuf>,
     /// Names requests may use for the model in addition to its identifier.
     pub served_names: Vec<String>,
     /// Default reasoning-token cap for conversational requests without a budget.
@@ -177,6 +179,7 @@ impl Default for ServerConfig {
             frontend_workers: 2,
             max_body_bytes: 32 * 1024 * 1024,
             api_key: None,
+            continuation_key_file: None,
             served_names: Vec::new(),
             thinking_token_budget: None,
             context_hint: String::new(),
@@ -712,6 +715,7 @@ impl Server {
             None
         };
         config.validate_thinking_budget(&frontend, &model)?;
+        let continuation_key = ContinuationKey::load(config.continuation_key_file.as_deref())?;
         let ingress_capacity = config
             .queue_capacity
             .checked_add(model.limits.max_active)
@@ -800,7 +804,7 @@ impl Server {
             shutdown_tx: shutdown_watch_tx,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
-            continuation_key: ContinuationKey::generate_random()?,
+            continuation_key,
         });
         let server_state = state.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);

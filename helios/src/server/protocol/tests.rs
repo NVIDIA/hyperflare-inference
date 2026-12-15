@@ -5039,6 +5039,34 @@ fn chat_multi_choice_decode_encoding_per_choice_tool_limit_and_streaming_headers
 }
 
 #[test]
+fn continuation_token_rejects_non_null_instructions_without_changing_response_history() {
+    for instructions in [json!("new policy"), json!(""), json!(false)] {
+        for input in [json!([]), json!("question")] {
+            let error = decode(
+                Protocol::Responses,
+                json!({"continuation_token":"token", "input":input, "instructions":instructions}),
+                false,
+            ).err().unwrap();
+            assert_eq!(super::super::status(&error), axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(Protocol::Responses.failure(&error)["error"]["code"], "unsupported_feature");
+            assert!(error.to_string().contains("instructions"));
+        }
+    }
+    let empty = decode(
+        Protocol::Responses,
+        json!({"continuation_token":"token", "instructions":null}),
+        false,
+    ).unwrap();
+    assert!(matches!(empty.request.input, Input::Conversation(m) if m.is_empty()));
+    let chained = decode(
+        Protocol::Responses,
+        json!({"previous_response_id":"response", "instructions":"policy"}),
+        false,
+    ).unwrap();
+    assert_eq!(chained.instructions.as_deref(), Some("policy"));
+}
+
+#[test]
 fn continuation_token_protocol_decode_encode_and_conflict_error() {
     // /v1/responses: accepts continuation_token with empty or omitted input and preserves store: false.
     let decoded = decode(

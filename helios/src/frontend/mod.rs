@@ -153,6 +153,17 @@ pub enum PromptEncoder {
 }
 
 impl PromptEncoder {
+    /// Native encoders close every completed assistant turn with one control
+    /// token. A Jinja template defines its own closing sequence.
+    #[cfg(feature = "server")]
+    pub(crate) fn assistant_turn_end(self) -> Option<&'static str> {
+        match self {
+            Self::DeepseekV4 | Self::DeepseekV41 => Some("<｜end▁of▁sentence｜>"),
+            Self::TmlV0 => Some(tml::TURN_END),
+            Self::Jinja | Self::RawText => None,
+        }
+    }
+
     /// Whether the encoder renders `tool_choice` and JSON response formats in its
     /// own syntax. Other encoders receive the shared instruction messages instead.
     pub fn renders_tool_choice(self) -> bool {

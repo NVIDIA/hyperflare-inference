@@ -867,6 +867,13 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     } else {
         None
     };
+    if continuation_token.is_some() {
+        for field in ["instructions", "system", "developer"] {
+            if present(&body, field) {
+                return Err(unsupported(format!("{field} cannot be combined with continuation_token")));
+            }
+        }
+    }
     let mut generate = true;
     if protocol == Protocol::Responses {
         reject(&body, &["conversation", "background", "store"])?;
@@ -1034,10 +1041,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
                 &body,
                 previous_response_id.is_some() || continuation_token.is_some(),
             )?;
-            if previous_response_id.is_none()
-                && continuation_token.is_none()
-                && let Some(ref text) = inst
-            {
+            if previous_response_id.is_none() && let Some(text) = &inst {
                 messages.insert(
                     0,
                     Message {
@@ -1371,6 +1375,10 @@ mod native_prompt_tests {
                     "<|media_end|>",
                     "<｜System｜>",
                     "<｜User｜>",
+                    "<|start|>",
+                    "<|message|>",
+                    "<|eom|>",
+                    "<|eot|>",
                 ]
                 .map(|s| AddedToken::from(s, true)),
             )
@@ -1436,6 +1444,176 @@ mod native_prompt_tests {
         )
         .unwrap();
         (frontend, compiler, config)
+    }
+
+    fn prepare_continuation(
+        frontend: &Frontend,
+        compiler: &GrammarCompiler,
+        config: &crate::model::ModelConfig,
+        protocol: Protocol,
+        mut body: Value,
+        flags: u8,
+        last_token_id: u32,
+    ) -> Result<crate::server::request::PreparedInference> {
+        body["continuation_token"] = json!("token");
+        let decoded = decode(protocol, body, false)?;
+        crate::server::request::prepare_validated_inference_with_continuation(
+            frontend, None, compiler, config, &decoded.request, 0, false, None, None, false,
+            Some(crate::server::continuation::ContinuationAnchor {
+                prefix_key: crate::cache::PrefixKey { consumed_tokens: 64, digest: [1; 16] },
+                bucket_digest: [1; 16],
+                last_token_id,
+                core_params_hash: [0; 6],
+                flags,
+            }),
+        )
+    }
+
+    #[test]
+    fn continuation_rejects_preamble_changes_before_shared_instruction_lowering() {
+        use crate::server::continuation::CONTINUATION_FLAG_ENDED_AT_EOS;
+        let (frontend, compiler, config) = native(PromptEncoder::Jinja);
+        let tool = json!({"type":"function","function":{"name":"lookup"}});
+        for options in [
+            json!({"tools":[tool]}),
+            json!({"tools":[tool], "tool_choice":"required"}),
+            json!({"tool_choice":"none"}),
+            json!({"response_format":{"type":"json_object"}}),
+            json!({"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object"}}}}),
+            json!({"grammar":"start: 'a'"}),
+            json!({"chat_template_kwargs":{"tools":[tool]}}),
+            json!({"chat_template_kwargs":{"system":"policy"}}),
+            json!({"reasoning_effort":"high"}),
+        ] {
+            for flags in [0, CONTINUATION_FLAG_ENDED_AT_EOS] {
+                let mut body = options.clone();
+                if flags != 0 {
+                    body["messages"] = json!([{"role":"user","content":"hello"}]);
+                }
+                let error = prepare_continuation(
+                    &frontend, &compiler, &config, Protocol::Chat, body, flags, config.eos_token_ids[0],
+                ).err().unwrap();
+                assert_eq!(crate::server::error_code(&error), "unsupported_feature", "{options}: {error}");
+                assert!(!error.to_string().contains("system"), "{error}");
+            }
+        }
+        for role in ["system", "developer"] {
+            let error = prepare_continuation(
+                &frontend, &compiler, &config, Protocol::Chat,
+                json!({"messages":[{"role":"user","content":"hello"},{"role":role,"content":"policy"}]}),
+                CONTINUATION_FLAG_ENDED_AT_EOS, config.eos_token_ids[0],
+            ).err().unwrap();
+            assert_eq!(crate::server::error_code(&error), "unsupported_feature");
+            assert!(error.to_string().contains("instructions"));
+        }
+    }
+
+    #[test]
+    fn native_continuation_delta_matches_the_complete_conversation_at_assistant_eos() {
+        use crate::server::continuation::CONTINUATION_FLAG_ENDED_AT_EOS;
+        for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41, PromptEncoder::TmlV0] {
+            let (frontend, compiler, config) = if encoder == PromptEncoder::TmlV0 {
+                tml_request_fixture()
+            } else {
+                native(encoder)
+            };
+            let eos = config.eos_token_ids[0];
+            let question = "Explain café, <think> and <|end_message|>.";
+            let history = decode(Protocol::Chat, json!({"messages":[
+                {"role":"system","content":"Policy"},
+                {"role":"user","content":"Hello"},
+                {"role":"assistant","content":"Greetings"},
+                {"role":"user","content":question}
+            ]}), false).unwrap();
+            let full = crate::server::request::prepare_inference(
+                &frontend, None, &compiler, &config, &history.request, 0, false,
+            ).unwrap();
+            let cut = full.prompt.tokens.iter().position(|&id| id == eos).unwrap();
+            let delta = prepare_continuation(
+                &frontend, &compiler, &config, Protocol::Responses, json!({"input":question}),
+                CONTINUATION_FLAG_ENDED_AT_EOS, eos,
+            ).unwrap();
+            assert_eq!(delta.prompt.tokens, full.prompt.tokens[cut..], "{encoder:?}");
+            let ends: Vec<_> = full.prompt.message_boundaries.iter()
+                .filter(|&&end| end > cut).map(|&end| end - cut).collect();
+            assert_eq!(delta.prompt.message_boundaries, ends, "{encoder:?}");
+            assert_eq!(delta.output.unwrap().content.start, full.output.unwrap().content.start);
+            assert_eq!(delta.prompt.tml_guard.is_some(), encoder == PromptEncoder::TmlV0);
+            let error = prepare_continuation(
+                &frontend, &compiler, &config, Protocol::Responses, json!({"input":question}),
+                CONTINUATION_FLAG_ENDED_AT_EOS, frontend.encode("a", false).unwrap()[0],
+            ).err().unwrap();
+            assert_eq!(crate::server::error_code(&error), "unsupported_feature");
+        }
+    }
+
+    #[test]
+    fn continuation_does_not_replay_an_assistant_header_that_uses_an_eos_id() {
+        let template = concat!(
+            "{% for m in messages %}{% if m.role == 'assistant' %}<|im_start|>{% endif %}",
+            "{{ m.content }}<|im_end|>{% mark %}{% endfor %}"
+        );
+        let (frontend, compiler, config) = renderer(
+            PromptEncoder::Jinja, Some(template), TemplateEncoding::Text,
+        );
+        let eos = frontend.tokenizer().token_to_id("<|im_start|>").unwrap();
+        let prepared = prepare_continuation(
+            &frontend, &compiler, &config, Protocol::Responses, json!({"input":"question"}),
+            crate::server::continuation::CONTINUATION_FLAG_ENDED_AT_EOS, eos,
+        ).unwrap();
+        assert_eq!(prepared.prompt.tokens, frontend.encode("<|im_start|>question<|im_end|>", false).unwrap());
+    }
+
+    #[test]
+    fn continuation_rejects_missing_frame_state_and_tool_call_bindings() {
+        use crate::server::continuation::{CONTINUATION_FLAG_ENDED_AT_EOS, CONTINUATION_FLAG_REASONING_OPEN};
+        let tml = tml_request_fixture();
+        let (frontend, _, mut config) = renderer(
+            PromptEncoder::Jinja,
+            Some(concat!(
+                "{% for m in messages %}<|start|>{{ m.role }} to=user<|message|>",
+                "{{ m.content }}<|eom|><|eot|>{% mark %}{% endfor %}",
+                "{% if add_generation_prompt %}<|start|>assistant{% endif %}"
+            )),
+            TemplateEncoding::Text,
+        );
+        config.contract.frontend = serde_json::from_value(json!({
+            "tools":{"kind":7,"wrapping_newlines":0,"tag_separator":""},
+            "reasoning":{"kind":5,"open":"<|start|>assistant to=self<|message|>",
+                "close":"<|eom|>","wrapping_newlines":0,"terminal_markers":[]},
+            "assistant_marker":"<|start|>assistant","message_end_markers":["<|eom|>","<|eot|>"],
+            "rejected_tokens":[],"position_dimensions":0
+        })).unwrap();
+        let eos = frontend.tokenizer().token_to_id("<|eot|>").unwrap();
+        config.eos_token_ids = vec![eos];
+        let compiler = GrammarCompiler::new(
+            frontend.tokenizer(), config.contract.vocabulary, &config.eos_token_ids, &[],
+        ).unwrap();
+        let delta = prepare_continuation(
+            &frontend, &compiler, &config, Protocol::Responses,
+            json!({"input":"question","add_generation_prompt":true}), CONTINUATION_FLAG_ENDED_AT_EOS, eos,
+        ).unwrap();
+        assert_eq!(delta.prompt.tokens[0], eos);
+        assert_eq!(delta.output.unwrap().content.start, crate::output::tagged::OutputStart::RecipientHeader);
+        let recipient = (frontend, compiler, config);
+        for (frontend, compiler, config) in [&tml, &recipient] {
+            for flags in [0, CONTINUATION_FLAG_REASONING_OPEN] {
+                let error = prepare_continuation(
+                    frontend, compiler, config, Protocol::Responses, json!({}), flags,
+                    frontend.encode("a", false).unwrap()[0],
+                ).err().unwrap();
+                assert_eq!(crate::server::error_code(&error), "unsupported_feature");
+                assert!(error.to_string().contains("frame"));
+            }
+        }
+        let (frontend, compiler, config) = tml;
+        let error = prepare_continuation(
+            &frontend, &compiler, &config, Protocol::Responses,
+            json!({"input":[{"type":"function_call_output","call_id":"id","output":"result"}]}),
+            CONTINUATION_FLAG_ENDED_AT_EOS, config.eos_token_ids[0],
+        ).err().unwrap();
+        assert_eq!(crate::server::error_code(&error), "unsupported_feature");
+        assert!(error.to_string().contains("tool"));
     }
 
     #[test]
@@ -2380,21 +2558,11 @@ mod native_prompt_tests {
         frontend
     }
 
-    #[test]
-    fn tml_content_headers_thinking_budget_prepares_close_and_optional_text_frame_tail() {
+    fn tml_request_fixture() -> (Frontend, GrammarCompiler, crate::model::ModelConfig) {
         let frontend = tml_frontend(false);
         let eos = frontend
             .tokenizer()
             .token_to_id("<|content_model_end_sampling|>")
-            .unwrap();
-        let end_message = frontend.tokenizer().token_to_id("<|end_message|>").unwrap();
-        let model_tok = frontend
-            .tokenizer()
-            .token_to_id("<|message_model|>")
-            .unwrap();
-        let text_tok = frontend
-            .tokenizer()
-            .token_to_id("<|content_text|>")
             .unwrap();
         let mut config =
             crate::frontend::test_support::model_config(crate::model::testing::metadata());
@@ -2414,6 +2582,18 @@ mod native_prompt_tests {
                 .unwrap(),
         )
         .unwrap();
+        (frontend, compiler, config)
+    }
+
+    #[test]
+    fn tml_content_headers_thinking_budget_prepares_close_and_optional_text_frame_tail() {
+        let (frontend, compiler, config) = tml_request_fixture();
+        let end_message = frontend.tokenizer().token_to_id("<|end_message|>").unwrap();
+        let model_tok = frontend
+            .tokenizer()
+            .token_to_id("<|message_model|>")
+            .unwrap();
+        let text_tok = frontend.tokenizer().token_to_id("<|content_text|>").unwrap();
         let prepare = |protocol: Protocol, body: Value| {
             let decoded = decode(protocol, body, false).unwrap();
             crate::server::request::prepare_inference(

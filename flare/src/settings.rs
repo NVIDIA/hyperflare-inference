@@ -25,6 +25,7 @@ pub struct Settings {
     pub state_file: PathBuf,
     pub bind: SocketAddr,
     pub api_key: Option<String>,
+    pub continuation_key_file: Option<PathBuf>,
     /// Whether the desktop application advertises a non-loopback HTTP endpoint over mDNS.
     pub advertise: bool,
     pub max_concurrency: Option<usize>,
@@ -321,6 +322,7 @@ impl Settings {
                 port,
             ),
             api_key: Some(resolved_api_key).filter(|key| !key.is_empty()),
+            continuation_key_file: configuration.server.continuation_key_file.map(PathBuf::from),
             // Settings has no control for the advertisement, so only the file enables it.
             advertise: configuration.server.advertise.unwrap_or(false),
             max_concurrency: configuration.defaults.max_concurrency.map(|v| v.get()),

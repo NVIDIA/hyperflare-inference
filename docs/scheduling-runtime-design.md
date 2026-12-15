@@ -563,6 +563,19 @@ pool end at that length. Image and conditioned requests retain reconstructible
 sources and re-plan image work from the restored endpoint
 ([multimodal identity](gpu-prefix-cache.md#multimodal-identity)).
 
+For a [stateless HTTP continuation](api.md#stateless-http-continuations),
+context limits, export headroom, page demand, positions, message boundaries
+and usage count the anchor plus the local suffix. Both the migration quote
+and admission deduct the complete pages supplied by the exact GPU or inbound
+checkpoint. A missing anchor cannot trigger migration or a cold retry.
+Readmission retains the original logical prompt length for usage, subtracting
+the active anchor only for indexing the local token and image metadata arrays.
+If a park publishes the exact consumed history, the pending sample alone may
+remain, with no initial prompt tokens in the local arrays. A rollback or
+forced reasoning close that changes the suffix instead replays the retained
+delta from its original anchor, even when truncation and injection cancel out
+in the token count.
+
 ### Online KV tiering at admission
 
 When host-backed CUDA VMM extends the KV pool beyond device VRAM

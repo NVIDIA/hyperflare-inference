@@ -351,6 +351,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "port"): "9001",
         ("server", "api_key"): '"secret"',
         ("server", "api_key_file"): '"/tmp/flare-api.key"',
+        ("server", "continuation_key_file"): '"/etc/flare/continuation.key"',
         ("server", "advertise"): "false",
         ("server", "thinking_token_budget"): "1024",
         ("server", "scheduler_policy"): '"throughput"',
@@ -403,6 +404,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
             lines.append(f"{field} = {sample_values[(section, field)]}")
         lines.append("")
     loaded = load(tmp_path, "\n".join(lines))
+    assert loaded.get("server.continuation_key_file") == Setting("/etc/flare/continuation.key", "[server]")
     assert loaded.get("memory.pool_vram") == Setting("12G", "[memory]")
     assert loaded.get("memory.pool_ram") == Setting("-16G", "[memory]")
     assert loaded.get("memory.kv_cache_extend") == Setting("auto", "[memory]")
@@ -414,13 +416,16 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
 
     overlay = load(
         tmp_path,
-        '[server]\napi_key_file = "/tmp/flare-api.key"\n[memory]\nlimit = "48G"\n',
+        '[server]\napi_key_file = "/tmp/flare-api.key"\ncontinuation_key_file = "/etc/flare/continuation.key"\n'
+        '[memory]\nlimit = "48G"\n',
     )
     assert overlay.get("server.api_key_file") == Setting("/tmp/flare-api.key", "[server]")
+    assert overlay.get("server.continuation_key_file") == Setting("/etc/flare/continuation.key", "[server]")
     assert overlay.get("memory.limit") == Setting("48G", "[memory]")
 
     empty_limit = load(tmp_path, '[memory]\nlimit = ""\nreserve = "0"\n')
     assert empty_limit.get("memory.limit") == Setting("", "[memory]")
+    assert empty_limit.get("server.continuation_key_file") == Setting(None, "default")
     assert empty_limit.reserve_bytes == 0
 
     with pytest.raises(UsageError, match="api_key and api_key_file"):

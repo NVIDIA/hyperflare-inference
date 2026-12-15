@@ -20,7 +20,9 @@
 //! - `tag` (16 B): truncated RFC 2104 HMAC-SHA256 over bytes `[0..55]`
 
 use base64::Engine;
+use ring::{hmac, rand::SystemRandom};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::{
     AdmissionError, Error, Result,
@@ -44,7 +46,7 @@ const HMAC_DOMAIN: &[u8] = b"flare-continuation-mac-v1\0";
 
 /// 256-bit secret key authenticating stateless continuation tokens for a server or cluster.
 #[derive(Clone)]
-pub struct ContinuationKey([u8; 32]);
+pub struct ContinuationKey(hmac::Key);
 
 impl std::fmt::Debug for ContinuationKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -53,57 +55,48 @@ impl std::fmt::Debug for ContinuationKey {
 }
 
 impl ContinuationKey {
-    /// Construct a key from explicit 32-byte cluster key material.
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(hmac::Key::new(hmac::HMAC_SHA256, &bytes))
     }
 
-    /// Parse a 64-hex-character 256-bit cluster key.
     pub fn from_hex(hex: &str) -> Result<Self> {
-        let trimmed = hex.trim();
-        if trimmed.len() != 64 || !trimmed.is_ascii() {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
-                "continuation key must be 64 hexadecimal characters (32 bytes)",
-            ));
+        let hex = hex.trim();
+        let invalid = || {
+            Error::from("continuation key must be 64 hexadecimal characters and not all zeros")
+        };
+        if hex.len() != 64 {
+            return Err(invalid());
         }
-        let mut bytes = [0u8; 32];
-        let raw = trimmed.as_bytes();
-        for i in 0..32 {
-            let hi = (raw[2 * i] as char).to_digit(16);
-            let lo = (raw[2 * i + 1] as char).to_digit(16);
-            match (hi, lo) {
-                (Some(h), Some(l)) => bytes[i] = ((h << 4) | l) as u8,
-                _ => {
-                    return Err(Error::admission(
-                        AdmissionError::Invalid,
-                        "continuation key must contain valid hexadecimal characters",
-                    ));
-                }
+        let mut bytes = [0; 32];
+        for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+            let hi = char::from(pair[0]).to_digit(16).ok_or_else(invalid)?;
+            let lo = char::from(pair[1]).to_digit(16).ok_or_else(invalid)?;
+            *byte = (hi << 4 | lo) as u8;
+        }
+        if bytes == [0; 32] {
+            return Err(invalid());
+        }
+        Ok(Self::from_bytes(bytes))
+    }
+
+    pub(super) fn load(file: Option<&std::path::Path>) -> Result<Self> {
+        match file {
+            Some(path) => {
+                let hex = std::fs::read_to_string(path)
+                    .map_err(|error| format!("cannot read continuation key file: {error}"))?;
+                Self::from_hex(&hex)
             }
+            None => hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
+                .map(Self)
+                .map_err(|_| Error::from("cannot generate continuation key")),
         }
-        if bytes == [0u8; 32] {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
-                "continuation key must not be all zeros",
-            ));
-        }
-        Ok(Self(bytes))
     }
 
-    /// Generate a fresh per-process key from OS randomness.
-    pub(super) fn generate_random() -> Result<Self> {
-        use ring::rand::{SecureRandom, SystemRandom};
-        let mut key = [0; 32];
-        SystemRandom::new()
-            .fill(&mut key)
-            .map_err(|_| Error::from("cannot generate continuation key"))?;
-        Ok(Self(key))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+    fn sign(&self, payload: &[u8]) -> hmac::Tag {
+        let mut context = hmac::Context::with_key(&self.0);
+        context.update(HMAC_DOMAIN);
+        context.update(payload);
+        context.sign()
     }
 }
 
@@ -130,39 +123,8 @@ impl ContinuationAnchor {
         ContinuationSpec {
             key: self.prefix_key,
             bucket_digest: self.bucket_digest,
-            last_token_id: self.last_token_id,
         }
     }
-}
-
-/// RFC 2104 HMAC-SHA256 over `domain || message`.
-fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for (i, &b) in key.iter().enumerate() {
-        ipad[i] ^= b;
-        opad[i] ^= b;
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(HMAC_DOMAIN);
-    inner.update(message);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    outer.finalize().into()
-}
-
-/// Constant-time 16-byte MAC comparison.
-#[inline]
-fn constant_time_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..16 {
-        diff |= a[i] ^ b[i];
-    }
-    std::hint::black_box(diff) == 0
 }
 
 /// Compute a 6-byte domain-separated digest of canonical resolved core parameters.
@@ -215,8 +177,8 @@ pub fn encode_token(
     raw[41..45].copy_from_slice(&consumed.to_be_bytes());
     raw[45..49].copy_from_slice(&handle.last_token_id.to_be_bytes());
     raw[49..55].copy_from_slice(&core_params_digest);
-    let mac = hmac_sha256(&key.0, &raw[..CONTINUATION_PAYLOAD_BYTES]);
-    raw[CONTINUATION_PAYLOAD_BYTES..].copy_from_slice(&mac[..CONTINUATION_TAG_BYTES]);
+    let mac = key.sign(&raw[..CONTINUATION_PAYLOAD_BYTES]);
+    raw[CONTINUATION_PAYLOAD_BYTES..].copy_from_slice(&mac.as_ref()[..CONTINUATION_TAG_BYTES]);
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
     debug_assert_eq!(encoded.len(), CONTINUATION_MAX_ENCODED_BYTES);
     Ok(encoded)
@@ -239,13 +201,10 @@ pub fn decode_and_verify(
     if bytes.len() != CONTINUATION_RAW_BYTES {
         return Err(invalid("invalid continuation_token length"));
     }
-    // Verify HMAC-SHA256 in constant time before inspecting any payload fields.
-    let expected_mac = hmac_sha256(&key.0, &bytes[..CONTINUATION_PAYLOAD_BYTES]);
-    let mut expected_tag = [0u8; CONTINUATION_TAG_BYTES];
-    expected_tag.copy_from_slice(&expected_mac[..CONTINUATION_TAG_BYTES]);
-    let mut provided_tag = [0u8; CONTINUATION_TAG_BYTES];
-    provided_tag.copy_from_slice(&bytes[CONTINUATION_PAYLOAD_BYTES..]);
-    if !constant_time_eq_16(&expected_tag, &provided_tag) {
+    // ring's verify requires a full tag. Compare the wire tag before parsing the payload.
+    let (payload, tag) = bytes.split_at(CONTINUATION_PAYLOAD_BYTES);
+    let mac = key.sign(payload);
+    if !bool::from(mac.as_ref()[..CONTINUATION_TAG_BYTES].ct_eq(tag)) {
         return Err(invalid("continuation_token authentication failed"));
     }
     let version = bytes[0] & 0x0F;
@@ -357,11 +316,11 @@ mod tests {
     }
 
     #[test]
-    fn random_keys_are_distinct_and_non_zero() {
-        let k1 = ContinuationKey::generate_random().unwrap();
-        let k2 = ContinuationKey::generate_random().unwrap();
-        assert_ne!(k1.as_bytes(), &[0u8; 32]);
-        assert_ne!(k1.as_bytes(), k2.as_bytes());
+    fn default_key_rejects_tokens_from_another_server_start() {
+        let first = ContinuationKey::load(None).unwrap();
+        let second = ContinuationKey::load(None).unwrap();
+        let token = encode_token(&first, &[1; 32], [2; 6], sample_handle()).unwrap();
+        assert!(decode_and_verify(&token, &second, &[1; 32], [2; 6]).is_err());
     }
 
     #[test]
@@ -392,12 +351,31 @@ mod tests {
 
     #[test]
     fn continuation_key_from_hex_validates_exact_32_byte_key() {
-        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let key = ContinuationKey::from_hex(hex).unwrap();
-        assert_eq!(key.as_bytes()[0], 0x01);
-        assert_eq!(key.as_bytes()[7], 0xef);
+        let key = ContinuationKey::from_hex(&"aB".repeat(32)).unwrap();
+        let expected = ContinuationKey::from_bytes([0xab; 32]);
+        assert_eq!(key.sign(b"test").as_ref(), expected.sign(b"test").as_ref());
         assert!(ContinuationKey::from_hex("0123").is_err());
         assert!(ContinuationKey::from_hex(&"00".repeat(32)).is_err());
         assert!(ContinuationKey::from_hex(&"zz".repeat(32)).is_err());
+        assert!(ContinuationKey::from_hex(&"+1".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn shared_key_file_authenticates_across_starts_and_never_falls_back() {
+        use std::fs;
+        let path = std::env::temp_dir().join(format!("flare-key-{}", crate::server::run_id()));
+        let load = || ContinuationKey::load(Some(&path));
+        fs::File::create_new(&path).unwrap();
+        assert!(load().is_err());
+        fs::write(&path, format!(" {}\r\n", "Af".repeat(32))).unwrap();
+        let token = encode_token(&load().unwrap(), &[1; 32], [2; 6], sample_handle()).unwrap();
+        let anchor = decode_and_verify(&token, &load().unwrap(), &[1; 32], [2; 6]).unwrap();
+        assert_eq!(anchor.prefix_key, sample_handle().prefix_key);
+        fs::write(&path, "invalid-secret").unwrap();
+        assert!(!load().unwrap_err().to_string().contains("invalid-secret"));
+        fs::write(&path, [0xff]).unwrap();
+        assert!(load().is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(load().is_err());
     }
 }

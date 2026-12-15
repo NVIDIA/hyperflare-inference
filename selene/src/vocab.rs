@@ -37,10 +37,11 @@ pub struct PrefixKey {
 pub trait History {
     fn token_count(&self) -> u64;
     fn key_at(&self, consumed_tokens: u64) -> Option<PrefixKey>;
-    /// Keys at every multiple of [`HASH_BLOCK_TOKENS`] up to the history's length.
+    /// Known positive multiples of [`HASH_BLOCK_TOKENS`], in ascending order.
+    /// Anchored histories omit blocks preceding the anchor's bucket.
     fn aligned_boundaries(&self) -> &[PrefixKey];
-    /// For continuation-anchored histories that omit tokens below an authenticated
-    /// checkpoint boundary, returns that anchor's consumed token count.
+    /// A continuation can restore only its authenticated anchor, not a shorter
+    /// checkpoint or an extension. Its history can omit keys below the anchor.
     fn anchor_tokens(&self) -> Option<u64> {
         None
     }

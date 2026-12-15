@@ -1280,6 +1280,7 @@ def debug_serve(args) -> int:
         local = plan.gpus
     environment.apply(configuration, local, plan.recipe.b12x_environment)
     options = _server_options(configuration, model, plan)
+    options["continuation_key_file"] = configuration.get("server.continuation_key_file").value
     options["thinking_token_budget"] = configuration.get("server.thinking_token_budget").value
     options["scheduler_checkpoint_extra_work_fraction"] = configuration.get("server.scheduler_checkpoint_extra_work_fraction").value
     print(json.dumps({"plan": plan.to_dict()}), file=sys.stderr, flush=True)

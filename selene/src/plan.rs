@@ -97,14 +97,7 @@ impl Plan {
             || !part.row
             || expected != Some(part.pages as u64)
             || part.end.consumed_tokens <= self.resident
-            || history.key_at(part.end.consumed_tokens) != Some(part.end)
-            || part.chain.last() != Some(&part.end)
-            || part.chain.iter().any(|key| {
-                history.key_at(key.consumed_tokens) != Some(*key)
-                    && !history
-                        .anchor_tokens()
-                        .is_some_and(|anchor| part.end.consumed_tokens == anchor && key.consumed_tokens < anchor)
-            })
+            || !matches_history(history, part.end, part.chain.iter().copied())
         {
             return Err(Error::new("restore source is inconsistent"));
         }
@@ -112,27 +105,62 @@ impl Plan {
     }
 }
 
+/// An authenticated endpoint does not authenticate the records offered as its parents.
+pub(crate) fn matches_history(
+    history: &dyn History,
+    end: PrefixKey,
+    keys: impl Iterator<Item = PrefixKey>,
+) -> bool {
+    if history
+        .anchor_tokens()
+        .is_some_and(|anchor| anchor != end.consumed_tokens)
+    {
+        return false;
+    }
+    let mut last = None;
+    for key in keys {
+        if last.is_some_and(|prev: PrefixKey| prev.consumed_tokens >= key.consumed_tokens)
+            || history.key_at(key.consumed_tokens) != Some(key)
+        {
+            return false;
+        }
+        last = Some(key);
+    }
+    last == Some(end)
+}
+
 pub fn plan(request: &Request, candidates: &[Candidate]) -> Option<Plan> {
-    let source = candidates
-        .iter()
-        .filter(|candidate| {
+    select(request, candidates.iter().enumerate()).map(|(_, plan)| plan)
+}
+
+pub(crate) fn priority(
+    key: PrefixKey,
+    level: Level,
+    source: SourceId,
+) -> (Reverse<u64>, usize, u64) {
+    (Reverse(key.consumed_tokens), level as usize, source.0)
+}
+
+/// Keep the selected offer with its plan. A reply can repeat a source and endpoint
+/// with different chains, only one of which passed validation.
+pub(crate) fn select<'a, T>(
+    request: &Request,
+    candidates: impl Iterator<Item = (T, &'a Candidate)>,
+) -> Option<(T, Plan)> {
+    let (offer, source) = candidates
+        .filter(|(_, candidate)| {
             candidate.begin_tokens <= request.resident
                 && candidate.key.consumed_tokens > request.resident
                 && candidate.key.consumed_tokens < request.before
                 && valid(request, candidate)
         })
-        .min_by_key(|candidate| {
-            (
-                Reverse(candidate.key.consumed_tokens),
-                candidate.level as usize,
-                candidate.source.0,
-            )
-        })?;
-    Some(Plan {
+        .min_by_key(|(_, c)| priority(c.key, c.level, c.source))?;
+    let plan = Plan {
         identity: request.identity.clone(),
         resident: request.resident,
         part: part(request, source, request.resident, 0, true),
-    })
+    };
+    Some((offer, plan))
 }
 
 /// The page where each node's tail starts, if the chain is consistent.
@@ -162,19 +190,8 @@ fn valid(request: &Request, c: &Candidate) -> bool {
     c.level != Level::ThisGpu
         && c.begin_tokens <= end
         && end <= request.history.token_count()
-        && request.history.key_at(end) == Some(c.key)
-        && c.nodes.last().is_some_and(|node| node.key == c.key)
-        && c.nodes
-            .windows(2)
-            .all(|w| w[0].key.consumed_tokens < w[1].key.consumed_tokens)
-        && c.nodes.iter().all(|n| {
-            request.history.key_at(n.key.consumed_tokens) == Some(n.key)
-                || request
-                    .history
-                    .anchor_tokens()
-                    .is_some_and(|anchor| end == anchor && n.key.consumed_tokens < anchor)
-        })
-        && starts[0] + c.skip_pages == (c.begin_tokens / pt) as usize
+        && matches_history(request.history, c.key, c.nodes.iter().map(|node| node.key))
+        && starts[0].checked_add(c.skip_pages) == Some((c.begin_tokens / pt) as usize)
 }
 
 /// The part reading `c` from token `begin`, which `c` must cover.
@@ -343,58 +360,39 @@ mod tests {
     }
 
     #[test]
-    fn continuation_anchor_accepts_multi_checkpoint_ancestor_chains_and_rejects_wrong_endpoints() {
-        struct AnchorHistory {
-            inner: TestHistory,
-            anchor: u64,
-        }
-        impl History for AnchorHistory {
-            fn token_count(&self) -> u64 {
-                self.inner.token_count()
-            }
-            fn key_at(&self, tokens: u64) -> Option<PrefixKey> {
-                if tokens == 0 || tokens >= self.anchor {
-                    self.inner.key_at(tokens)
-                } else {
-                    None
-                }
-            }
-            fn aligned_boundaries(&self) -> &[PrefixKey] {
-                &[]
-            }
-            fn anchor_tokens(&self) -> Option<u64> {
-                Some(self.anchor)
-            }
-        }
-
+    fn continuation_verifies_the_anchor_and_each_ancestor_before_selection_and_restore() {
         let f = Fixture::new();
-        let cont_history = AnchorHistory {
-            inner: f.history.clone(),
-            anchor: 800,
-        };
-        // Candidate spans two checkpoints [400, 800]; ancestor 400 is absent from cont_history.key_at.
-        let chain = f.candidate(Level::HostDram, 1, &[400, 800]);
-        let req = Request {
-            history: &cont_history,
-            identity: &f.identity,
-            page_tokens: 16,
-            resident: 0,
+        let history = f.history.anchored_at(800);
+        let request = Request {
+            history: &history,
             before: 801,
+            ..f.request(0)
         };
-        let planned = plan(&req, std::slice::from_ref(&chain))
-            .expect("multi-checkpoint chain ending at verified continuation anchor must plan");
-        planned.validate(&cont_history, 16).unwrap();
-        assert_eq!(planned.part.end, f.history.key_at(800).unwrap());
-        assert_eq!(planned.part.chain.len(), 2);
+        let root = f.candidate(Level::RemoteNvme, 2, &[800]);
+        let aligned = f.candidate(Level::HostDram, 1, &[768, 800]);
+        for candidate in [&root, &aligned] {
+            let p = plan(&request, std::slice::from_ref(candidate)).unwrap();
+            p.validate(&history, 16).unwrap();
+            assert_eq!(p.endpoint(), candidate.key);
+            assert_eq!(p.pages(), 50);
+        }
 
-        // Wrong endpoint key must still be rejected.
-        let mut bad_end = chain.clone();
-        bad_end.key.digest[0] ^= 0xFF;
-        bad_end.nodes[1].key.digest[0] ^= 0xFF;
-        assert!(plan(&req, &[bad_end]).is_none());
-
-        // Candidate ending below anchor (400 < 800) must be rejected.
-        let short = f.candidate(Level::HostDram, 1, &[400]);
-        assert!(plan(&req, &[short]).is_none());
+        let unknown = f.candidate(Level::HostDram, 1, &[400, 768, 800]);
+        let mut forged = aligned.clone();
+        forged.nodes[0].key.digest[0] ^= 1;
+        let mut wrong_end = aligned.clone();
+        wrong_end.key.digest[0] ^= 1;
+        wrong_end.nodes[1].key = wrong_end.key;
+        let short = f.candidate(Level::HostDram, 1, &[768]);
+        for bad in [unknown, forged, wrong_end, short] {
+            assert!(plan(&request, std::slice::from_ref(&bad)).is_none());
+            let mut p = plan(&request, std::slice::from_ref(&root)).unwrap();
+            p.part.chain = bad.nodes.iter().map(|node| node.key).collect();
+            p.part.end = bad.key;
+            p.part.pages = (bad.key.consumed_tokens / 16) as usize;
+            assert!(p.validate(&history, 16).is_err());
+            let fallback = plan(&request, &[bad, root.clone()]).unwrap();
+            assert_eq!(fallback.part.source, root.source);
+        }
     }
 }
