@@ -136,16 +136,20 @@ records to check that unread output releases model slots while retaining host
 admission, including a reasoning continuation. Stateless continuation tests
 exercise park and readmission across a grammar rollback, an exact checkpoint,
 and a rewritten UTF-8 tail. They check that failed fetches release all waiters.
-Rust mutations exercise exact residency, cold retry exclusion, restored page
-accounting, the local prompt boundary, the prohibition on resuming edited
-history from a checkpoint that consumed different tokens, admission of a
-pending output token as generated text, and the absence of a token after a
-forced reasoning close that the terminal checkpoint has not consumed. Token contents and
-cache availability are outside the response ownership projection.
-An HTTP test checks all four
-streaming protocols while terminal frames retain ingress admission after native
-generation handles have been released. These checks exercise the production
-host paths without a GPU. HTTP encoder state is outside the TLA+ projection.
+Continuation admission requires a matching GPU checkpoint at or beyond the
+anchor or an exact host restore. Rust mutations check rejection of cold retries,
+restored page accounting, the local prompt boundary, rejection of stale
+checkpoints after a history edit, and admission of a pending sample as generated
+output. Separate mutations verify that an unconsumed forced reasoning close,
+pending text decoding or a held token-stop prefix suppresses the continuation
+handle. The worker must still flush an unmatched prefix at the output limit.
+An HTTP test checks that DSML permits continuation only at EOS. Token contents
+and cache availability are outside the response ownership projection.
+
+A separate HTTP test checks that terminal frames retain ingress admission
+across all four streaming protocols after native generation handles have been
+released. These checks exercise the production host paths without a GPU.
+HTTP encoder state is outside the TLA+ projection.
 The non-streaming JSON path releases admission before its serialized body is
 consumed. The response ownership model does not cover that path.
 

@@ -94,16 +94,35 @@ impl PrefixHistory {
     }
 
     /// Construct a continuation-anchored prefix history with core parameters bound into the root key.
+    #[cfg(test)]
     pub fn from_continuation_with_core_parameters<'a>(
         identity: [u8; 32],
         parameters: impl IntoIterator<Item = (&'a str, f32)>,
         anchor_key: PrefixKey,
         anchor_bucket: [u8; 16],
     ) -> Result<Self> {
+        Self::from_continuation_with_core_parameters_and_salt(
+            identity,
+            parameters,
+            None,
+            anchor_key,
+            anchor_bucket,
+        )
+    }
+
+    /// Construct a continuation-anchored prefix history with core parameters and `cache_salt`
+    /// bound into the root key.
+    pub fn from_continuation_with_core_parameters_and_salt<'a>(
+        identity: [u8; 32],
+        parameters: impl IntoIterator<Item = (&'a str, f32)>,
+        cache_salt: Option<&str>,
+        anchor_key: PrefixKey,
+        anchor_bucket: [u8; 16],
+    ) -> Result<Self> {
         if anchor_key.consumed_tokens == 0 {
             return Err("continuation anchor requires positive consumed_tokens".into());
         }
-        let mut history = Self::with_core_parameters(identity, parameters);
+        let mut history = Self::with_core_parameters_and_salt(identity, parameters, cache_salt);
         let base = anchor_key.consumed_tokens;
         let aligned = base - base % HASH_BLOCK_TOKENS as u64;
         if (aligned == 0 && anchor_bucket != history.root.digest)
@@ -396,5 +415,42 @@ mod tests {
             unsalted.key_at(HASH_BLOCK_TOKENS as u64),
             salt_a1.key_at(HASH_BLOCK_TOKENS as u64)
         );
+    }
+
+    #[test]
+    fn from_continuation_salted_short_anchor_enforces_salt() {
+        let id = [7u8; 32];
+        let mut h = PrefixHistory::with_core_parameters_and_salt(
+            id,
+            std::iter::empty::<(&str, f32)>(),
+            Some("tenant-a"),
+        );
+        h.append(&[1u32; 16], &[]).unwrap();
+        let key = h.key_at(16).unwrap();
+        let bucket = h.bucket_at(16).unwrap();
+        assert!(PrefixHistory::from_continuation_with_core_parameters_and_salt(
+            id,
+            std::iter::empty::<(&str, f32)>(),
+            Some("tenant-a"),
+            key,
+            bucket,
+        )
+        .is_ok());
+        assert!(PrefixHistory::from_continuation_with_core_parameters_and_salt(
+            id,
+            std::iter::empty::<(&str, f32)>(),
+            Some("tenant-b"),
+            key,
+            bucket,
+        )
+        .is_err());
+        assert!(PrefixHistory::from_continuation_with_core_parameters_and_salt(
+            id,
+            std::iter::empty::<(&str, f32)>(),
+            None,
+            key,
+            bucket,
+        )
+        .is_err());
     }
 }

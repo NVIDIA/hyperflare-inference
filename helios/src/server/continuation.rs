@@ -127,7 +127,13 @@ impl ContinuationAnchor {
 }
 
 /// Compute a 6-byte domain-separated digest of canonical resolved core parameters.
+#[cfg(test)]
 pub fn core_params_hash(resolved: &CoreParameters) -> [u8; 6] {
+    core_params_and_salt_hash(resolved, None)
+}
+
+/// Compute a 6-byte domain-separated digest of canonical resolved core parameters and `cache_salt`.
+pub fn core_params_and_salt_hash(resolved: &CoreParameters, cache_salt: Option<&str>) -> [u8; 6] {
     let mut hasher = Sha256::new();
     hasher.update(CORE_PARAMS_DOMAIN);
     for (name, &value) in resolved {
@@ -135,6 +141,11 @@ pub fn core_params_hash(resolved: &CoreParameters) -> [u8; 6] {
         hasher.update((name.len() as u64).to_le_bytes());
         hasher.update(name.as_bytes());
         hasher.update(canonical.to_bits().to_le_bytes());
+    }
+    if let Some(salt) = cache_salt.filter(|s| !s.is_empty()) {
+        hasher.update(b"flare-continuation-salt-v1\0");
+        hasher.update((salt.len() as u64).to_le_bytes());
+        hasher.update(salt.as_bytes());
     }
     let digest = hasher.finalize();
     let mut out = [0u8; 6];
@@ -220,7 +231,7 @@ pub fn decode_and_verify(
     params_hash.copy_from_slice(&bytes[49..55]);
     if params_hash != expected_core_params_hash {
         return Err(invalid(
-            "continuation_token core parameters do not match this request",
+            "continuation_token core parameters or cache_salt do not match this request",
         ));
     }
     let consumed_tokens = u32::from_be_bytes([bytes[41], bytes[42], bytes[43], bytes[44]]);
@@ -373,5 +384,26 @@ mod tests {
         assert!(load().is_err());
         fs::remove_file(&path).unwrap();
         assert!(load().is_err());
+    }
+
+    #[test]
+    fn cache_salt_isolates_continuation_tokens() {
+        let key = ContinuationKey(hmac::Key::new(hmac::HMAC_SHA256, &[11u8; 32]));
+        let core_id = [22u8; 32];
+        let params = CoreParameters::default();
+        assert_eq!(
+            core_params_and_salt_hash(&params, None),
+            core_params_and_salt_hash(&params, Some(""))
+        );
+        let salt_a = core_params_and_salt_hash(&params, Some("tenant-a"));
+        let salt_b = core_params_and_salt_hash(&params, Some("tenant-b"));
+        let salt_none = core_params_and_salt_hash(&params, None);
+        assert_ne!(salt_a, salt_b);
+        assert_ne!(salt_a, salt_none);
+
+        let token = encode_token(&key, &core_id, salt_a, sample_handle()).unwrap();
+        assert!(decode_and_verify(&token, &key, &core_id, salt_a).is_ok());
+        assert!(decode_and_verify(&token, &key, &core_id, salt_b).is_err());
+        assert!(decode_and_verify(&token, &key, &core_id, salt_none).is_err());
     }
 }

@@ -2991,6 +2991,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         positions: vec![[68; 3]],
         vision_token_indices: vec![-1],
         spans: vec![],
+        ..Default::default()
     };
     validate_continuation_prompt_data(&cfg, &[18], &generated, 0).unwrap();
     assert!(validate_prompt_data(&cfg, &[18], &generated).is_err());

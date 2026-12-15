@@ -685,31 +685,17 @@ impl PrefixCheckpointCache {
         Ok(PublishResult::Created { id, ready })
     }
 
-    /// O(1) exact lookup of a ready checkpoint by its `PrefixKey` (covering both GPU VRAM
-    /// and Two-Tier Host-VMM checkpoints without requiring the full prefix token array).
-    pub fn lookup_exact(&self, key: PrefixKey) -> Result<Lookup> {
-        let Some(&id) = self.prefixes.get(&key) else {
-            return Ok(Lookup::default());
-        };
-        let node = &self.nodes[&id];
-        if !node.ready {
-            return Ok(Lookup::default());
-        }
-        Ok(Lookup {
-            checkpoint: Some(id),
-            consumed_tokens: node.prefix.consumed_tokens,
-            pages: self.page_chain(id)?,
-            snapshot: Some(node.snapshot),
-        })
-    }
-
     pub fn lookup(&self, history: &PrefixHistory) -> Result<Lookup> {
+        use flare_selene::History;
         self.history_matches(history)?;
+        let min_tokens = history.anchor_tokens().unwrap_or(0);
         let selected = self
             .nodes
             .values()
             .filter(|node| {
-                node.ready && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
+                node.ready
+                    && node.prefix.consumed_tokens >= min_tokens
+                    && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
             })
             .max_by_key(|node| node.prefix.consumed_tokens)
             .map(|node| node.id);

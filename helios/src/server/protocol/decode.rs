@@ -1653,6 +1653,7 @@ mod native_prompt_tests {
             patch_capacities: vec![256],
             patch_features: 0,
         };
+        config.contract.frontend.tools = None;
         config.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
         config.contract.frontend.position_dimensions = 3;
         config.contract.frontend.image_tokens = Some(ImageTokenLayout {
@@ -4189,12 +4190,20 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
                 "continue_final_message": true
             }),
         );
-        assert_eq!(
-            cont_content.output.unwrap().content.start,
-            crate::output::tagged::OutputStart::Content
-        );
+        let output = cont_content.output.unwrap();
+        assert_eq!(output.content.start, crate::output::tagged::OutputStart::Content);
         assert!(cont_content.rendered_prompt.ends_with("Answer: "));
         assert!(!cont_content.prompt.tokens.contains(&eos));
+
+        // Unlike a rendered assistant prefix, a handle cannot restore a partial tool frame.
+        assert!(crate::output::OutputPipeline::new(output).has_pending_state());
+        let error = prepare_continuation(
+            &frontend, &compiler, &config, Protocol::Responses, json!({}), 0, tok("[ARGS]"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(crate::server::error_code(&error), "unsupported_feature");
+        assert!(error.to_string().contains("frame"));
 
         // 6. Incremental prefix-cache reuse with TokenSegments marks.
         let turn1 = vec![json!({"role": "user", "content": "Turn 1"})];

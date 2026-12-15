@@ -127,9 +127,15 @@ without allocating during replay.
 An [HTTP continuation token](api.md#stateless-http-continuations) authenticates
 an exact consumed endpoint, its enclosing 64-token bucket and the pending
 sample. The sample is not part of the checkpoint. The handle neither pins the
-checkpoint nor carries its contents. Admission requires the exact key in GPU
-memory or a verifiable [host restore](prefix-cache-offload.md#28-worker-integration).
-A shorter prefix is insufficient because the request omits the intervening tokens.
+checkpoint nor carries its contents. Both the token and the prefix-history root
+bind the resolved core parameters and nonempty `cache_salt`.
+
+GPU lookup selects the longest ready checkpoint whose key matches the extended
+history at or beyond the authenticated endpoint (the anchor). A matching
+descendant remains usable after the anchor is compacted away, including a
+prompt-end checkpoint shared by fan-out followers. A shorter prefix cannot
+supply the omitted tokens. Without a GPU match, admission requires a verifiable
+[host restore](prefix-cache-offload.md#28-worker-integration) of the exact anchor.
 
 `PrefixHistory` stores only suffix tokens and conditioning events, keeping
 positions absolute. It can verify the root, the aligned bucket boundary, the

@@ -620,6 +620,9 @@ Use the returned token for the next request. Reuse the same token to fork.
 Do not expect a token after a custom stop, on multimodal or non-linear position
 histories, for multiple choices, when a thinking budget's forced reasoning close
 ends the output, or when the output state cannot be resumed.
+If the output limit falls partway through a `stop_token_sequences` entry, the
+server flushes the held prefix as visible output but withholds `continuation_token`.
+Resuming with just the last token would lose the stop matcher's state.
 
 - **New turn after natural EOS:** send only the new text messages, starting with
   a user message. For example, `{"model":"model","continuation_token":"TOKEN",
@@ -632,13 +635,16 @@ ends the output, or when the output state cannot be resumed.
   array. For example, `{"model":"model","continuation_token":"TOKEN",
   "max_output_tokens":128}` resumes a length-limited Responses output. The
   server consumes the pending token once and restores open reasoning, even when
-  that token's ID is an image placeholder. Length-limited TMLv0, ATEM and XTML
-  outputs return no token because one token cannot reconstruct their frame,
-  recipient header or channel state.
+  that token's ID is an image placeholder. DSML, TMLv0, ATEM, XTML and
+  `DELIMITED_ARGS_JSON` require a natural EOS: the server neither issues nor
+  accepts a continuation token for a partial turn because the token cannot
+  reconstruct parser state.
 
-Use the same core and resolved `core_parameters`. Prompt usage and context
-limits count the checkpoint plus the submitted suffix. Sampling starts from
-the request's settings and seed, not the preceding request's RNG stream.
+Use the same core, resolved `core_parameters` and `cache_salt`. The token binds
+the cache namespace, so changing or omitting a nonempty salt returns HTTP 400.
+Prompt usage and context limits count the checkpoint plus the submitted suffix.
+Sampling starts from the request's settings and seed, not the preceding
+request's RNG stream.
 Repetition, presence and frequency penalties must be neutral (`1`, `0`, `0`).
 
 The token is HTTP-only. Do not combine it with `previous_response_id`,
@@ -652,15 +658,17 @@ prompt.
 
 | Result | Recovery |
 | --- | --- |
-| `400 invalid_request_error` | Correct the turn shape or unsupported fields. For a malformed token or a different key, core or parameter set, replay the full request without the token. |
-| `409 conflict_error`, `code: continuation_evicted` | No tier returned the exact [checkpoint](gpu-prefix-cache.md#stateless-continuation-keys). Resend the full history without the token. The server cannot reconstruct the omitted prefix. |
+| `400 invalid_request_error` | Correct the turn shape or unsupported fields. For a malformed token or a different key, core, parameter set or salt, replay the full request without the token. |
+| `409 conflict_error`, `code: continuation_evicted` | No [usable checkpoint](gpu-prefix-cache.md#stateless-continuation-keys) covers the omitted prefix. Resend the full history without the token. |
 | `503 server_error`, `code: server_unavailable` or `capacity_exhausted` | A lookup or transfer is unavailable, or capacity is exhausted. Retry the same token with backoff, or replay the full history. |
 
 After a stream starts, failures arrive as terminal SSE errors, not a changed
 HTTP status. By default a restart changes the signing key and invalidates
 previous tokens. A [shared signing key](cli-design.md#33-configuration-file)
-allows authentication across restarts or instances, but each server still needs
-access to the exact checkpoint. Rotate the key to invalidate outstanding tokens.
+allows authentication across restarts or instances, but does not share cached
+state. A server can reuse the token's anchor checkpoint or a matching GPU
+descendant that also covers part or all of the submitted suffix. A host restore
+requires the exact anchor. Rotate the key to invalidate outstanding tokens.
 
 ## Stateless Responses and WebSocket mode
 

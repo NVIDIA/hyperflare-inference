@@ -389,14 +389,16 @@ impl OutputPipeline {
             OutputPipeline::FunctionTags(parser) => parser.has_pending_state(),
             OutputPipeline::CompactFunctionTags(parser) => parser.has_pending_state(),
             OutputPipeline::ArgumentTags(parser) => parser.has_pending_state(),
-            OutputPipeline::DelimitedArgsJson(_) => true,
-            OutputPipeline::Dsml(parser) => parser.has_pending_state(),
-            OutputPipeline::SpacedDsml(parser) => parser.has_pending_state(),
             OutputPipeline::MiniMaxXml(parser) => parser.has_pending_state(),
             OutputPipeline::GemmaCall(parser) => parser.has_pending_state(),
             OutputPipeline::TaggedJson(parser) => parser.has_pending_state(),
             OutputPipeline::Text(parser) => parser.has_pending_state(),
-            OutputPipeline::Xtml(_) | OutputPipeline::Recipient(_) | OutputPipeline::Tml(_) => false,
+            OutputPipeline::DelimitedArgsJson(_)
+            | OutputPipeline::Dsml(_)
+            | OutputPipeline::SpacedDsml(_)
+            | OutputPipeline::Xtml(_)
+            | OutputPipeline::Recipient(_)
+            | OutputPipeline::Tml(_) => true,
         }
     }
 }

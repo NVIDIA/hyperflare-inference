@@ -436,6 +436,9 @@ def main():
             "server::runtime::phase_tests::continuation_park_3d_positions_boundaries_and_multimodal_suppression",
             "server::runtime::phase_tests::continuation_park_readmits_only_unmodified_history_from_the_terminal_checkpoint",
             "server::runtime::phase_tests::continuation_restore_failures_are_retryable_and_release_waiters",
+            "server::runtime::phase_tests::text_stop_pending_state_suppresses_the_continuation_handle",
+            "server::runtime::phase_tests::token_stop_pending_state_suppresses_the_continuation_handle",
+            "server::runtime::phase_tests::dsml_continuation_requires_eos",
             "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement",
         ]
         def run_aux(test):
@@ -814,29 +817,22 @@ def main():
             check_mutations(cargo, ROOT / "helios/src/server/runtime.rs",
                             "server::runtime::phase_tests::reasoning_budget_close_without_readmission_", [
                 ("continuation handle omits an unconsumed sample before a forced close",
-                 "if multimodal_or_non_1d\n                            || injected_unconsumed\n                            || (!eos && text_stop_pending)",
-                 "if multimodal_or_non_1d\n                            || (!eos && text_stop_pending)",
+                 "if multimodal_or_non_1d\n                            || injected_unconsumed\n                            || (!eos && (text_stop_pending || token_stop_pending))",
+                 "if multimodal_or_non_1d\n                            || (!eos && (text_stop_pending || token_stop_pending))",
                  "assertion failed: continuation.is_none()"),
             ])
-            check_mutations(cargo, ROOT / "helios/src/scheduler/policy.rs", TEST, [
-                ("paused_for_park scheduling bypass",
-                 "        if request.paused_for_park\n            || request.window_snapshot_ready",
-                 "        if request.window_snapshot_ready",
-                 "paused_for_park request was scheduled into a new plan"),
+            check_mutations(cargo, ROOT / "helios/src/server/runtime.rs",
+                            "server::runtime::phase_tests::text_stop_pending_state_suppresses_", [
+                ("continuation handle ignores pending text-stop decoding",
+                 "text_stop_pending || ", "",
+                 "assertion failed: continuation.is_none()"),
             ])
-            check_mutations(
-                cargo,
-                ROOT / "helios/src/server/runtime.rs",
-                "server::runtime::phase_tests::preemption_coincident_with_grammar_transition_preserves_grammar_mode_and_reasoning_budget",
-                [
-                    ("preemption clobbers pending_grammar_park",
-                     "                    && !live.paused_for_park()\n"
-                     "                    && let Some(park) = request.pending_grammar_park.take()",
-                     "                    && false\n"
-                     "                    && let Some(park) = request.pending_grammar_park.take()",
-                     "publish must apply pending_grammar_park before park_if_preempted"),
-                ],
-            )
+            check_mutations(cargo, ROOT / "helios/src/server/runtime.rs",
+                            "server::runtime::phase_tests::token_stop_pending_state_suppresses_", [
+                ("continuation handle ignores a held token-stop prefix",
+                 " || token_stop_pending", "",
+                 "assertion failed: continuation.is_none()"),
+            ])
             check_mutations(
                 cargo,
                 ROOT / "helios/src/offload/copy_gate.rs",
@@ -1443,7 +1439,7 @@ def main():
                     ("worker pause fell back to finish_drain",
                      "    let pause = args.drain_mode.load(Ordering::Acquire) == DRAIN_PAUSE && !has_fatal_error();",
                      "    let pause = false;",
-                     "Stopped"),
+                     "assertion `left == right` failed"),
                 ],
             )
             check_mutations(

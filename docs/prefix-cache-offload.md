@@ -490,8 +490,8 @@ bulk bandwidth. A distinct restore key can wait for an inbound slot when the
 store has reached its concurrency limit (`!scheduler.has_inbound_ticket(&hit.key)`
 and `!store.can_fetch(&hit)` while `store.inbound_in_flight() > 0`). It can also
 wait for GPU restore buffers while active work, tickets, pins, or retirement
-fences can still free them. In either case, admission waits within one shared
-per-request `RestoreWait` budget as long as
+fences can still free them. In either case, admission waits for full prompts
+within one shared per-request `RestoreWait` budget as long as
 `wait + transfer < 0.5 × saved_prefill`. Expiry is checked even when resource
 counts stay unchanged. Store-inbound waiters remain asleep across GPU steps and
 unrelated store events until `StoreEvent::Fetched` or expiry, while other

@@ -2083,7 +2083,10 @@ impl RequestScheduler {
         if let Some(cont) = plan.continuation {
             // Planning does not pin the anchor. Its checkpoint may have retired since lookup.
             let matched_gpu = lookup.checkpoint.is_some()
-                && self.cache.ready_by_prefix(&cont.key) == lookup.checkpoint;
+                && lookup.consumed_tokens >= cont.key.consumed_tokens
+                && plan.history.key_at(lookup.consumed_tokens).is_some_and(|key| {
+                    self.cache.ready_by_prefix(&key) == lookup.checkpoint
+                });
             if !matched_gpu && inbound.is_none() {
                 return Err(crate::Error::admission(
                     crate::AdmissionError::ContinuationEvicted,
@@ -2876,6 +2879,7 @@ impl RequestScheduler {
     /// Validates the request, resolved core parameters, and optional verified stateless
     /// continuation anchor, building either a full or continuation-anchored `PrefixHistory`
     /// and querying the GPU/Host-VMM checkpoint cache without reserving anything.
+    #[cfg(test)]
     pub fn plan_admission_with_continuation(
         &mut self,
         spec: &RequestSpec,
@@ -2944,33 +2948,28 @@ impl RequestScheduler {
             ));
         }
         self.free_slot()?;
-        let (history, lookup) = if let Some(cont) = continuation {
-            let mut history = PrefixHistory::from_continuation_with_core_parameters_and_salt(
+        let parameter_values = parameters.iter().map(|parameter| {
+            let name = parameter.name.as_str();
+            (name, core_parameters[name])
+        });
+        let mut history = if let Some(cont) = continuation {
+            PrefixHistory::from_continuation_with_core_parameters_and_salt(
                 self.identity,
-                self.capabilities
-                    .core_parameters
-                    .iter()
-                    .map(|p| (p.name.as_str(), core_parameters.get(&p.name).copied().unwrap_or(p.default_value))),
+                parameter_values,
                 cache_salt,
                 cont.key,
                 cont.bucket_digest,
-            )?;
-            history.append(&spec.prompt, &spec.conditioning)?;
-            let lookup = self.cache.lookup(&history)?;
-            (history, lookup)
+            )?
         } else {
-            let parameter_values = parameters.iter().map(|parameter| {
-                (
-                    parameter.name.as_str(),
-                    core_parameters[parameter.name.as_str()],
-                )
-            });
-            let mut history =
-                PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt);
-            history.append(&spec.prompt, &spec.conditioning)?;
-            if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
-                return Err(crate::Error::admission(crate::AdmissionError::Invalid,
-                    "prompt logprobs are not available in this model core"));
+            PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt)
+        };
+        history.append(&spec.prompt, &spec.conditioning)?;
+        let lookup = if spec.prompt_logprobs {
+            if self.scored_prefill_catalog.is_empty() {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Invalid,
+                    "prompt logprobs are not available in this model core",
+                ));
             }
             Lookup::default()
         } else {
@@ -2987,11 +2986,7 @@ impl RequestScheduler {
     /// Recheck GPU residency in place without cloning the queued history or core parameters.
     #[cfg(any(feature = "server", test))]
     pub(crate) fn refresh_admission_plan_in_place(&mut self, plan: &mut AdmissionPlan) -> Result<()> {
-        plan.lookup = if let Some(cont) = plan.continuation {
-            self.cache.lookup_exact(cont.key)?
-        } else {
-            self.cache.lookup(&plan.history)?
-        };
+        plan.lookup = self.cache.lookup(&plan.history)?;
         Ok(())
     }
 

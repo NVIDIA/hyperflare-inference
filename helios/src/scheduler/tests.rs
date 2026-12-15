@@ -5504,3 +5504,55 @@ fn request_kv_pages_tracks_inbound_restore_tickets_existing_adoption_and_cancell
     assert_eq!(s4.stats().request_kv_pages, 0);
     assert_eq!(s4.stats().reserved_kv_pages, 0);
 }
+
+#[test]
+fn continuation_descendant_checkpoint_reuses_prompt_end_under_single_snapshot() {
+    let mut s = host_scheduler(1, 32, 2);
+    s.set_device_pages(32);
+    let anchor = continuation_anchor(64);
+    let mut full = history(64);
+    let cp64 = s
+        .cache
+        .publish(
+            &full,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(0),
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let delta = spec(64, 1);
+    full.append(&delta.prompt, &[]).unwrap();
+    let _cp128 = s
+        .cache
+        .publish(
+            &full,
+            &Publication {
+                parent: Some(cp64),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: SnapshotId(1),
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    s.cache.evict(EvictionTarget { pages: 0, snapshots: 1 });
+    assert_eq!(s.cache.ready_by_prefix(&anchor.key), None);
+
+    let plan = s
+        .plan_admission_with_continuation(&delta, &Default::default(), Some(anchor))
+        .unwrap();
+    assert_eq!(plan.resident_tokens(), 128);
+    let _admitted = s.admit_planned(delta, plan, None).unwrap();
+}

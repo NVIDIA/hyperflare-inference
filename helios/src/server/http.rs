@@ -406,7 +406,10 @@ pub(super) async fn start_generation(
                 .contract
                 .resolve_core_parameters(&decoded.request.options.core_parameters)
                 .map_err(preparation_error)?;
-            let params_hash = super::continuation::core_params_hash(&resolved_params);
+            let params_hash = super::continuation::core_params_and_salt_hash(
+                &resolved_params,
+                decoded.request.options.cache_salt.as_deref(),
+            );
             let anchor = super::continuation::decode_and_verify(
                 raw_token,
                 &prepare_state.continuation_key,
@@ -546,7 +549,12 @@ pub(super) async fn start_generation(
         && !is_websocket
         && prepared.len() == 1
         && request::continuation_options_error(&decoded.request).is_none())
-    .then(|| super::continuation::core_params_hash(&prepared[0].prompt.core_parameters));
+    .then(|| {
+        super::continuation::core_params_and_salt_hash(
+            &prepared[0].prompt.core_parameters,
+            prepared[0].prompt.cache_salt(),
+        )
+    });
     let captured_prefix = prepared
         .first_mut()
         .and_then(|p| p.prefix.take())

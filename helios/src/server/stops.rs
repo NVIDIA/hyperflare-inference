@@ -55,6 +55,10 @@ impl TokenStops {
             .unwrap_or(0);
         (self.held.drain(..self.held.len() - retain).collect(), false)
     }
+    pub fn has_pending(&self) -> bool {
+        !self.held.is_empty()
+    }
+
     pub fn finish(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.held)
     }

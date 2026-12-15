@@ -9451,7 +9451,7 @@ fn async_grammar_preemption_error_isolates_affected_request_without_crashing_wor
     // Parking slot 0 must isolate the error to request A without returning Err to worker.run,
     // and must leave slot 1 active and healthy.
     worker
-        .park_with_tokens_and_mask(0, vec![0, 1], 0, 4, false, None)
+        .park_with_tokens_and_mask(0, vec![0, 1], 0, 4, ParkHistory::Rollback, None)
         .unwrap();
     assert!(worker.active[0].is_none());
     assert!(worker.parked.is_empty());
@@ -9498,7 +9498,7 @@ fn async_grammar_missing_evaluator_fails_closed_on_preemption_and_reasoning_cut(
     controller.unregister_slot(0, handle.generation);
 
     worker
-        .park_with_tokens_and_mask(0, vec![0, 1], 0, 4, false, None)
+        .park_with_tokens_and_mask(0, vec![0, 1], 0, 4, ParkHistory::Rollback, None)
         .unwrap();
     assert!(worker.active[0].is_none());
     assert!(worker.parked.is_empty());
@@ -11430,7 +11430,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
             .saturating_sub(generated)
             .max(1);
         worker
-            .park_with_tokens(resumed_slot, tokens, generated, remaining, ParkHistory::Rollback, None, false)
+            .park_with_tokens(resumed_slot, tokens, generated, remaining, ParkHistory::Rollback)
             .unwrap();
         assert_eq!(worker.parked.front().unwrap().1.carried.prompt_tokens, Some(60));
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -13221,7 +13221,7 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
         // live.reused_prompt_tokens() in the initial-miss case, then readmit and finish.
         let continuation = worker.scheduler.request(handle).unwrap().tokens().to_vec();
         worker
-            .park_with_tokens(0, continuation.clone(), 1, 2, ParkHistory::Rollback, None, false)
+            .park_with_tokens(0, continuation.clone(), 1, 2, ParkHistory::Rollback)
             .unwrap();
         if expected_cached == 0 {
             let (warm_cont, _warm_cont_gen) = worker_fixture.incoming(vec![1; 13], 1);
@@ -15760,6 +15760,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
             &Default::default(),
             None,
             None,
+            None,
             Some(&mut migrate),
         )
         .is_err()
@@ -15784,6 +15785,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         &mut worker.scheduler,
         short_hit_spec,
         &Default::default(),
+        None,
         None,
         None,
         Some(&mut migrate),
@@ -15813,6 +15815,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         &Default::default(),
         None,
         None,
+        None,
         Some(&mut migrate),
     )
     .unwrap();
@@ -15829,6 +15832,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         &mut worker.scheduler,
         concurrent_spec,
         &Default::default(),
+        None,
         None,
         None,
         Some(&mut migrate),
@@ -19320,7 +19324,7 @@ fn intra_batch_fanout_reuses_prompt_checkpoint_across_anchor_budget_and_failure_
         let mut extended = prompt.clone();
         extended.push(1);
         worker
-            .park_with_tokens_and_mask(leader_slot, extended, 1, 3, false, None)
+            .park_with_tokens_and_mask(leader_slot, extended, 1, 3, ParkHistory::Rollback, None)
             .unwrap();
         assert_eq!(worker.parked.len(), 1);
         assert!(
@@ -19497,6 +19501,7 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         Some("salt-a"),
         None,
         None,
+        None,
     )
     .unwrap();
     assert_eq!(w_reused(&worker, h1), 0);
@@ -19595,6 +19600,9 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
     assert!(lookup_hit(&mut store_worker, Some("tenant-a")));
     assert!(!lookup_hit(&mut store_worker, Some("tenant-b")));
     assert!(!lookup_hit(&mut store_worker, None));
+}
+
+#[test]
 fn continuation_token_restores_from_gpu_and_selene_and_returns_409_when_evicted() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
@@ -19702,7 +19710,7 @@ fn continuation_token_restores_from_gpu_and_selene_and_returns_409_when_evicted(
             turn2_handle = continuation;
         }
     }
-    assert_eq!(reused_gpu, Some(64));
+    assert_eq!(reused_gpu, Some(65));
     let turn2_handle = turn2_handle.expect("Turn 2 must chain a fresh ContinuationHandle");
     assert_eq!(turn2_handle.prefix_key.consumed_tokens, 66);
     assert_eq!(turn2_handle.last_token_id, 57);
@@ -20203,21 +20211,16 @@ fn continuation_park_3d_positions_boundaries_and_multimodal_suppression() {
     inc2.prompt.continuation = Some(spec);
     inc2.prompt.message_boundaries = vec![2];
     inc2.prompt.data.positions = (64..68i64).map(|i| [i, i, i]).collect();
-    let spec2 = inc2.spec(false);
+    let spec2 = inc2.spec();
     assert_eq!(spec2.message_boundaries, vec![66]);
     sender.send(WorkerMessage::Text(vec![inc2])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     advance(&mut worker, GraphKind::Restore, 7, None);
     advance(&mut worker, GraphKind::Prefill, 8, Some(44));
-    // Park via grammar transition using logical exact_len = 64 + 4 + 1 = 69 (local_len = 5).
-    let park = GrammarPark {
-        exact_len: 69,
-        emitted: 1,
-        remaining: 3,
-        speculative_reasoning: false,
-        drop_reasoning: false,
-    };
-    worker.park_grammar_transition(0, &park).unwrap();
+    // Park via grammar transition using local_len = 69 - 64 = 5.
+    worker
+        .park_with_tokens(0, vec![43, 1, 2, 3, 44], 1, 3, ParkHistory::Rollback)
+        .unwrap();
     let _ = worker.admit().unwrap();
     let admission = worker.admissions[0].as_ref().expect("grammar rollback must readmit the delta");
     assert_eq!(admission.prompt, [43, 1, 2, 3, 44]);
@@ -20268,7 +20271,8 @@ fn continuation_park_readmits_only_unmodified_history_from_the_terminal_checkpoi
         let admission = worker.admissions[0].as_ref().expect("checkpoint park must readmit generated tokens");
         let live = worker.scheduler.request(admission.handle).unwrap();
         if rewrite {
-            assert_eq!(live.consumed_tokens, 64, "rewritten suffix must retain its original anchor");
+            assert_eq!(live.token_offset(), 64, "rewritten suffix must retain its original anchor");
+            assert_eq!(live.consumed_tokens, 65);
             assert_eq!(admission.prompt, [1, 4, 2]);
             assert_eq!(admission.data.positions, [[64; 3], [65; 3], [66; 3]]);
             budget_pass(&mut worker, &mut sequence, &[1]);
@@ -20361,6 +20365,129 @@ fn reasoning_budget_close_without_readmission_suppresses_the_continuation_handle
             assert_eq!(handle.prefix_key.consumed_tokens, 66);
         }
         assert!(worker.parked.is_empty());
+    }
+}
+
+#[test]
+fn text_stop_pending_state_suppresses_the_continuation_handle() {
+    let mut fixture = Fixture::with_template(
+        b"{% mark %}{{ messages[0].content }}",
+        &["<eos>"],
+        &["\u{00E2}", "DO"],
+    );
+    fixture.frontend.prepare_token_bytes().unwrap();
+    fixture.config.max_top_logprobs = 20;
+    for (text, logprobs) in [
+        ("\u{00E2}", false),
+        ("\u{00E2}", true),
+        ("DO", false),
+    ] {
+        let token = fixture.frontend.tokenizer().token_to_id(text).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = prompt_capture_worker(&fixture, receiver);
+        let (mut incoming, mut generation) = fixture.incoming(vec![8; 64], 1);
+        incoming.prompt.stop_strings = vec!["DONE".into()];
+        incoming.prompt.logprobs = logprobs;
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        budget_pass(&mut worker, &mut 0, &[token]);
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            if let GenerationEvent::Finished { continuation, .. } = event {
+                finished = Some(continuation);
+            }
+        }
+        // A terminal checkpoint cannot resume decoder bytes or a held stop prefix.
+        let continuation = finished.expect("request must finish");
+        assert!(continuation.is_none());
+        assert!(worker.parked.is_empty());
+    }
+}
+
+#[test]
+fn token_stop_pending_state_suppresses_the_continuation_handle() {
+    const A: u32 = 0;
+    const B: u32 = 1;
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, receiver);
+    let (mut incoming, mut generation) = fixture.incoming(vec![8; 64], 1);
+    incoming.prompt.stop_sequences = vec![vec![A, B]];
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(A));
+    assert!(matches!(
+        generation.events.try_recv(),
+        Ok(GenerationEvent::ObservedToken { token: A, .. })
+    ));
+    assert!(generation.events.try_recv().is_err(), "stop prefix must be held");
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    assert!(worker.publish().unwrap());
+    assert!(matches!(generation.events.try_recv(), Ok(GenerationEvent::Token(A))));
+    let GenerationEvent::Finished {
+        generated_tokens: 1,
+        termination: crate::output::Termination::OutputLimit,
+        continuation,
+        ..
+    } = generation.events.try_recv().unwrap() else {
+        panic!("expected the output limit after flushing the stop prefix");
+    };
+    assert!(continuation.is_none());
+}
+
+#[tokio::test]
+async fn dsml_continuation_requires_eos() {
+    use crate::model::contract::{ToolParser, ToolParserKind};
+    use crate::server::request;
+
+    let mut fixture = text_http_fixture();
+    fixture.config.contract.frontend.tools = Some(ToolParser {
+        kind: ToolParserKind::Dsml,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
+    });
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, sender, None, &[]);
+    let (model, grammar) = state.text_runtime().unwrap();
+    let path = "/v1/chat/completions";
+    let body = plain_request_body(path, false, 1);
+    let prepared = request::prepare(&state.frontend, None, grammar, model.config(), body.clone())
+        .unwrap();
+    let parser = crate::output::OutputPipeline::new(prepared.output);
+    assert!(parser.has_pending_state());
+
+    let stop = AtomicBool::new(false);
+    let mut worker = worker_for_http_state(&state, &stop, receiver);
+    let mut sequence = 0;
+    for (text, ended_at_eos) in [("b", false), ("<eos>", true)] {
+        let token = state.frontend.tokenizer().token_to_id(text).unwrap();
+        let error = request::continuation_syntax_error(
+            &state.frontend,
+            model.config(),
+            ended_at_eos,
+            token,
+        );
+        assert_eq!(error.is_none(), ended_at_eos, "{text}: {error:?}");
+
+        let response = send_http_generate(&state, path, body.clone()).await;
+        wait_for_admitted(&mut worker, 1).await;
+        budget_pass(&mut worker, &mut sequence, &[token]);
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if ended_at_eos {
+            assert!(result["continuation_token"].is_string(), "{result}");
+        } else {
+            assert_eq!(result["choices"][0]["message"]["content"], text);
+            assert!(result.get("continuation_token").is_none(), "{result}");
+        }
     }
 }
 

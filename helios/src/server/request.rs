@@ -294,12 +294,11 @@ pub(super) fn continuation_options_error(request: &super::inference::Request) ->
 
 fn framed_output(config: &ModelConfig) -> bool {
     use crate::model::contract::ToolParserKind;
-    config.contract.frontend.tools.as_ref().is_some_and(|tool| {
-        matches!(
-            tool.kind,
-            ToolParserKind::TmlJson | ToolParserKind::Atem | ToolParserKind::Xtml
-        )
-    })
+    let syntax = &config.contract.frontend;
+    !crate::output::OutputPipeline::gates_reasoning_tokens(syntax)
+        || syntax.tools.as_ref().is_some_and(|parser| {
+            matches!(parser.kind, ToolParserKind::Dsml | ToolParserKind::DelimitedArgsJson)
+        })
 }
 
 pub(super) fn continuation_syntax_error(
@@ -423,7 +422,10 @@ fn render_continuation_delta(
         }
         let eos = prefix.token_ids[body_end..common].iter()
             .rposition(|&id| id == last_token_id).map(|pos| body_end + pos);
-        if eos.is_none() && (common < prefix.token_ids.len() || framed_output(config)) {
+        if eos.is_none()
+            && (common < prefix.token_ids.len()
+                || !crate::output::OutputPipeline::gates_reasoning_tokens(&config.contract.frontend))
+        {
             return Err(incompatible());
         }
         let mut bytes = prefix.text.bytes().zip(rendered.text.bytes())

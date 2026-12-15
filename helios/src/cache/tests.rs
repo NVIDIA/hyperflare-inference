@@ -2203,3 +2203,25 @@ fn pinned_and_idle_cached_pages_track_pins_compaction_and_eviction() {
     assert_eq!(st.pinned_cached_pages, 0);
     assert_eq!(st.idle_cached_pages, 5);
 }
+
+#[test]
+fn lookup_ignores_checkpoints_below_anchor_tokens() {
+    let mut cache = cache();
+    let full = history(2, 0);
+    let _cp64 = cache
+        .publish(&full, &proposal(None, 64, &[0], 0, 0))
+        .unwrap()
+        .id();
+    let key128 = full.key_at(128).unwrap();
+    let mut anchored = PrefixHistory::from_continuation_with_core_parameters(
+        full.identity(),
+        std::iter::empty::<(&str, f32)>(),
+        key128,
+        full.bucket_at(128).unwrap(),
+    )
+    .unwrap();
+    anchored.append(&vec![9u32; 64], &[]).unwrap();
+    let hit = cache.lookup(&anchored).unwrap();
+    assert_eq!(hit.checkpoint, None);
+    assert_eq!(hit.consumed_tokens, 0);
+}

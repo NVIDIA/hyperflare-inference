@@ -5321,8 +5321,6 @@ impl<'a> Worker<'a> {
                 transition.emitted,
                 transition.remaining,
                 ParkHistory::Rollback,
-                None,
-                false,
                 one_shot_mask,
             )?;
         }
@@ -5393,8 +5391,6 @@ impl<'a> Worker<'a> {
                             park.emitted,
                             park.remaining,
                             ParkHistory::Exact,
-                            Some(park.speculative_reasoning),
-                            park.drop_reasoning,
                         )?;
                     }
                     progress = true;
@@ -5573,6 +5569,7 @@ impl<'a> Worker<'a> {
                         } else {
                             false
                         } || budget_stop;
+                        let token_stop_pending = request.stops.has_pending();
                         for token in request.stops.finish() {
                             request
                                 .incoming
@@ -5637,7 +5634,7 @@ impl<'a> Worker<'a> {
                         let published_cp = self.scheduler.finish(handle)?;
                         let continuation = if multimodal_or_non_1d
                             || injected_unconsumed
-                            || (!eos && text_stop_pending)
+                            || (!eos && (text_stop_pending || token_stop_pending))
                         {
                             None
                         } else {
@@ -5739,7 +5736,7 @@ impl<'a> Worker<'a> {
             tokens.extend_from_slice(appended);
             ParkHistory::Rewritten
         };
-        self.park_with_tokens(slot, tokens, live.generated_tokens, remaining, history, None, false)
+        self.park_with_tokens(slot, tokens, live.generated_tokens, remaining, history)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5750,19 +5747,8 @@ impl<'a> Worker<'a> {
         generated: u32,
         remaining: u32,
         history: ParkHistory,
-        grammar_reasoning_mode: Option<bool>,
-        drop_reasoning: bool,
     ) -> Result<()> {
-        self.park_with_tokens_and_mask(
-            slot,
-            tokens,
-            generated,
-            remaining,
-            history,
-            grammar_reasoning_mode,
-            drop_reasoning,
-            None,
-        )
+        self.park_with_tokens_and_mask(slot, tokens, generated, remaining, history, None)
     }
 
     fn park_with_tokens_and_mask(
@@ -5772,8 +5758,6 @@ impl<'a> Worker<'a> {
         generated: u32,
         remaining: u32,
         history: ParkHistory,
-        grammar_reasoning_mode: Option<bool>,
-        drop_reasoning: bool,
         one_shot_mask: Option<Vec<i32>>,
     ) -> Result<()> {
         let handle = self.active[slot].as_ref().unwrap().request;
@@ -5807,7 +5791,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let mut active = self.clear_active_slot(slot).unwrap();
+        let active = self.clear_active_slot(slot).unwrap();
         let last_output_ns = live_last_output_ns
             .into_iter()
             .chain(active.carried.last_output_ns)

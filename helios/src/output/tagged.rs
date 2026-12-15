@@ -509,8 +509,6 @@ impl<D: ToolDialect> TaggedOutput<D> {
         if let Some(syntax) = syntax {
             self.reasoning.open.clone_from(&syntax.open);
             self.reasoning.close.clone_from(&syntax.close);
-            self.initial_close = matches!(self.mode, Mode::Content)
-                && syntax.kind == crate::model::contract::ReasoningParserKind::MmThink;
             self.delimiter_tokens = control_tokens
                 .iter()
                 .filter(|(_, marker)| *marker == syntax.open || *marker == syntax.close)
@@ -522,6 +520,8 @@ impl<D: ToolDialect> TaggedOutput<D> {
                 .delimiter_tokens
                 .iter()
                 .any(|(_, m)| *m == syntax.close);
+            self.initial_close = matches!(self.mode, Mode::Content)
+                && syntax.kind == crate::model::contract::ReasoningParserKind::MmThink;
         }
         self.reasoning.trim_wrap = syntax.is_some_and(|s| s.wrapping_newlines > 0);
         self.reasoning.tool_ends_reasoning = !self.tool_open.is_empty()
