@@ -281,8 +281,11 @@ has malformed `.nv.info` stack records, an unbounded stack sentinel, an
 invalid symbol table, a stack layout that Helios static stack analysis
 rejects as a whole, or a kernel without a Helios static stack bound of at most
 1 MiB per thread. Each linked, debug-stripped fat cubin must preserve every
-member kernel's entry section, `.nv.shared.<fn>` size, `.nv.info`
-frame/stack/register attributes, and a Helios static stack bound of at most
+member kernel's entry section, static shared memory (an unchanged
+`.nv.shared.<fn>` size for finalized inputs; for relocatable inputs, the input
+size plus the `.nv.reservedSmem.cap` that link finalization adds to each kernel
+using shared memory), `.nv.info` frame/stack/register attributes, and a Helios
+static stack bound of at most
 1 MiB, equal to the standalone bound for finalized inputs and not lower for
 relocatable inputs; a bucket that
 fails linking or this verification keeps its modules standalone, and export
@@ -290,8 +293,10 @@ proceeds without consolidation when no linker is found. Which buckets link
 depends on the linker version: libnvJitLink 13.2, 13.3, and 13.4 drop
 `.nv.shared.<fn>` sizes when re-linking finalized cubins that use shared
 memory, so those buckets fail verification and stay standalone while finalized
-cubins without shared memory and relocatable objects still link; libnvJitLink
-13.5 links both. Every executable
+cubins without shared memory and relocatable objects, including relocatable
+objects with static shared memory, still link; libnvJitLink 13.5 links both. A
+relocatable object that declares an `extern __shared__` array carries it as an
+undefined global symbol and stays standalone. Every executable
 resource (cubin or graph) is one zstd level-3 frame addressed by
 `ExecutableResource.stored` with signed `decoded_nbytes`, `chunk_nbytes` equal
 to 4 MiB, and `chunk_sha256` covering each compressed chunk

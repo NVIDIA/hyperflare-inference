@@ -1731,8 +1731,8 @@ impl NvJitLinkBackend {
         let mut paths = Vec::new();
         #[cfg(windows)]
         {
-            paths.push("nvJitLink64_130_0.dll".to_owned());
-            paths.push("nvJitLink64_120_0.dll".to_owned());
+            paths.push("nvJitLink_130_0.dll".to_owned());
+            paths.push("nvJitLink_120_0.dll".to_owned());
         }
         #[cfg(not(windows))]
         {
@@ -2162,7 +2162,7 @@ fn helios_stack_need_preserved(
 /// without per-node recovery. Attribute `8` (`MAX_DYNAMIC_SHARED_SIZE_BYTES`) is raised
 /// per graph node in `prepare_graphs`, while `[9, 14, 15]` (and any future attributes)
 /// remain sticky on the shared `CUfunction` handle.
-pub(crate) fn sticky_function_attributes(attributes: &[wire::FunctionAttribute]) -> Vec<(i32, i32)> {
+fn sticky_function_attributes(attributes: &[wire::FunctionAttribute]) -> Vec<(i32, i32)> {
     let mut sticky: Vec<(i32, i32)> = attributes
         .iter()
         .filter(|attr| attr.id != 8)
@@ -2170,6 +2170,58 @@ pub(crate) fn sticky_function_attributes(attributes: &[wire::FunctionAttribute])
         .collect();
     sticky.sort_unstable();
     sticky
+}
+
+/// Parameter sizes and sticky load-time attributes of one exported function. Two modules can
+/// serve the same symbol through one `CUfunction` only when these agree.
+pub(crate) type FunctionSignature = (Vec<u64>, Vec<(i32, i32)>);
+
+/// Function signatures of every symbol each module exports, and the modules that export one
+/// symbol under two different signatures. Module deduplication and fat-cubin linking leave a
+/// self-conflicting module standalone because one `CUfunction` cannot carry both signatures.
+pub(crate) fn module_function_signatures(
+    functions: &[wire::Function],
+) -> (HashMap<&str, HashMap<String, FunctionSignature>>, HashSet<&str>) {
+    let mut module_symbols: HashMap<&str, HashMap<String, FunctionSignature>> = HashMap::new();
+    let mut self_conflicting: HashSet<&str> = HashSet::new();
+    for function in functions {
+        let sig = (
+            function.parameter_sizes.clone(),
+            sticky_function_attributes(&function.attributes),
+        );
+        let entry = module_symbols.entry(function.module.as_str()).or_default();
+        if let Some(existing) = entry.get(&function.symbol) {
+            if existing != &sig {
+                self_conflicting.insert(function.module.as_str());
+            }
+        } else {
+            entry.insert(function.symbol.clone(), sig);
+        }
+    }
+    (module_symbols, self_conflicting)
+}
+
+/// Whether a linked kernel keeps the static shared memory of its standalone module.
+///
+/// A finalized `ET_EXEC` input's `.nv.shared.<fn>` size already includes
+/// `.nv.reservedSmem.cap`, so the linked size must equal it. A relocatable `ET_REL` input's
+/// section holds only the kernel's own static shared memory and is absent when the kernel
+/// declares none; link finalization adds the linked image's `.nv.reservedSmem.cap` to each such
+/// section, so the linked size must equal the input size plus `linked_cap`, and a kernel without
+/// an input section must have none after linking.
+fn shared_size_preserved(
+    input_e_type: u16,
+    linked_cap: u64,
+    input: Option<&u64>,
+    linked: Option<&u64>,
+) -> bool {
+    if input_e_type == ET_EXEC {
+        return input == linked;
+    }
+    match input {
+        None => linked.is_none(),
+        Some(&size) => size.checked_add(linked_cap).is_some_and(|after| linked == Some(&after)),
+    }
 }
 
 /// Static per-thread stack requirement of every kernel in one cubin as computed by Helios core
@@ -2191,8 +2243,8 @@ struct ConsolidationCandidate {
 /// module state or unresolved globals, a well-formed symbol table and `.nv.info`, no unbounded
 /// stack sentinel, and a module the Helios stack analyzer accepts as a whole. Buckets of converted
 /// `ET_EXEC` inputs additionally require an output free of `.nv.prototype` sections, stack frames,
-/// and call edges. Every required kernel must keep its entry section, `.nv.shared.<fn>` size,
-/// `.nv.info` frame/stack/register attributes, and Helios stack bound.
+/// and call edges. Every required kernel must keep its entry section, static shared memory
+/// (`shared_size_preserved`), `.nv.info` frame/stack/register attributes, and Helios stack bound.
 fn fat_cubin_matches_inputs(
     linked: &[u8],
     sm_arch: u32,
@@ -2224,8 +2276,12 @@ fn fat_cubin_matches_inputs(
             linked_info.defined_global_functions.contains(sym)
                 && (!item.info.finalized_text_functions.contains(sym)
                     || linked_info.finalized_text_functions.contains(sym))
-                && linked_info.shared_section_sizes.get(sym)
-                    == item.info.shared_section_sizes.get(sym)
+                && shared_size_preserved(
+                    item.info.e_type,
+                    linked_info.reserved_smem_cap,
+                    item.info.shared_section_sizes.get(sym),
+                    linked_info.shared_section_sizes.get(sym),
+                )
                 && nv_info_parity_matches(
                     item.info.e_type,
                     item.info.nv_info_attrs.get(sym),
@@ -2287,45 +2343,16 @@ fn link_verified_fat_cubin(
 /// remain standalone. Modules link only with modules of the same architecture, ELF type, ELF
 /// flags, and reserved shared-memory profile. A module the Helios stack analyzer rejects stays
 /// standalone, and every fat cubin passes `fat_cubin_matches_inputs`, so consolidation never
-/// turns kernels Helios loads into kernels it rejects. If `linker` is `None` or linking or
-/// post-link verification fails for a bucket, those modules remain standalone without failing
-/// export.
+/// turns kernels Helios loads into kernels it rejects. If linking or post-link verification fails
+/// for a bucket, those modules remain standalone without failing export.
 pub(crate) fn consolidate_stateless_modules(
     discovered: &[String],
     modules: &mut BTreeMap<String, Arc<[u8]>>,
     kernels: &mut [Kernel],
     functions: &mut [wire::Function],
-    linker: Option<&dyn CubinLinker>,
+    linker: &dyn CubinLinker,
 ) -> ExportResult<ConsolidationStats> {
-    let Some(linker) = linker else {
-        return Ok(ConsolidationStats::default());
-    };
-
-    // Track required function symbols and detect any self-conflicting module.
-    let mut module_required_symbols: HashMap<&str, BTreeSet<String>> = HashMap::new();
-    let mut module_symbol_sigs: HashMap<&str, HashMap<String, (Vec<u64>, Vec<(i32, i32)>)>> =
-        HashMap::new();
-    let mut self_conflicting: HashSet<&str> = HashSet::new();
-    for function in functions.iter() {
-        module_required_symbols
-            .entry(function.module.as_str())
-            .or_default()
-            .insert(function.symbol.clone());
-        let sig = (
-            function.parameter_sizes.clone(),
-            sticky_function_attributes(&function.attributes),
-        );
-        let entry = module_symbol_sigs
-            .entry(function.module.as_str())
-            .or_default();
-        if let Some(existing) = entry.get(&function.symbol) {
-            if existing != &sig {
-                self_conflicting.insert(function.module.as_str());
-            }
-        } else {
-            entry.insert(function.symbol.clone(), sig);
-        }
-    }
+    let (module_symbols, self_conflicting) = module_function_signatures(functions);
 
     // `(sm_arch, e_type, e_flags, reserved_smem_profile)`: converted `ET_EXEC` modules and
     // genuine `ET_REL` objects never share a bucket.
@@ -2372,9 +2399,9 @@ pub(crate) fn consolidate_stateless_modules(
         {
             continue;
         }
-        let required_symbols = module_required_symbols
+        let required_symbols: BTreeSet<String> = module_symbols
             .get(name.as_str())
-            .cloned()
+            .map(|symbols| symbols.keys().cloned().collect())
             .unwrap_or_default();
         if required_symbols.is_empty()
             || !required_symbols
@@ -3626,18 +3653,6 @@ mod tests {
         })
         .collect();
 
-        // When linker is None, clean no-op fallback leaves all modules untouched.
-        let noop = consolidate_stateless_modules(
-            &discovered,
-            &mut modules,
-            &mut kernels,
-            &mut functions,
-            None,
-        )
-        .unwrap();
-        assert_eq!(noop, ConsolidationStats::default());
-        assert_eq!(modules.len(), 6);
-
         let linker = MockMergeLinker {
             fail_on_symbol: None,
             drop_symbol: None,
@@ -3647,7 +3662,7 @@ mod tests {
             &mut modules,
             &mut kernels,
             &mut functions,
-            Some(&linker),
+            &linker,
         )
         .unwrap();
 
@@ -3708,7 +3723,7 @@ mod tests {
                 &mut modules,
                 &mut kernels,
                 &mut functions,
-                Some(&linker),
+                &linker,
             )
             .unwrap();
             assert_eq!(stats.fat_cubins, 0);
@@ -4128,7 +4143,7 @@ mod tests {
             &mut modules,
             &mut kernels,
             &mut functions,
-            Some(&linker),
+            &linker,
         )
         .unwrap();
         assert_eq!(stats.fat_cubins, 0);
@@ -4220,7 +4235,7 @@ mod tests {
                 &mut modules,
                 &mut kernels,
                 &mut functions,
-                Some(&linker),
+                &linker,
             )
             .unwrap();
             assert_eq!(stats.fat_cubins, 0);
@@ -4339,7 +4354,7 @@ mod tests {
             &mut modules,
             &mut kernels,
             &mut functions,
-            Some(&linker),
+            &linker,
         )
         .unwrap();
         assert_eq!(
@@ -4394,7 +4409,7 @@ mod tests {
             &mut modules,
             &mut kernels,
             &mut functions,
-            Some(&FixedLinker(linked)),
+            &FixedLinker(linked),
         )
         .unwrap();
         assert_eq!(
@@ -4438,7 +4453,7 @@ mod tests {
                 &mut modules,
                 &mut kernels,
                 &mut functions,
-                Some(&FixedLinker(output)),
+                &FixedLinker(output),
             )
             .unwrap();
             (stats, modules, functions)
@@ -4495,7 +4510,7 @@ mod tests {
             &mut modules,
             &mut kernels,
             &mut functions,
-            Some(&FixedLinker(linked(0, &[], &[]))),
+            &FixedLinker(linked(0, &[], &[])),
         )
         .unwrap();
         assert_eq!(
@@ -4506,6 +4521,58 @@ mod tests {
             }
         );
         assert_eq!(functions[0].module, "m0");
+    }
+
+    #[test]
+    fn et_rel_shared_memory_parity_accounts_for_the_reserved_cap_added_by_link_finalization() {
+        let e_flags = 0x0600_7802;
+        // Relocatable inputs reference `.nv.reservedSmem.cap` as an undefined weak symbol. `ka`
+        // declares 0x40 bytes of static shared memory; `kb` declares none.
+        let input_cap = [(".nv.reservedSmem.cap", (STB_WEAK << 4) | 1, 0, 0x400, 4)];
+        let linked_cap = [(".nv.reservedSmem.cap", (STB_GLOBAL << 4) | 1, 0, 0x400, 4)];
+        let fat_cubins = |ka_linked: Option<u64>, kb_linked: Option<u64>| {
+            let (discovered, mut modules, mut kernels, mut functions) = two_module_fixture(
+                rich_cubin_fixture(
+                    ET_REL,
+                    e_flags,
+                    &[("ka", Some(0x40), Some((0, 0, 12)))],
+                    &[],
+                    &input_cap,
+                ),
+                rich_cubin_fixture(ET_REL, e_flags, &[("kb", None, Some((0, 0, 14)))], &[], &input_cap),
+            );
+            let linked = rich_cubin_fixture(
+                ET_EXEC,
+                e_flags,
+                &[("ka", ka_linked, Some((0, 0, 12))), ("kb", kb_linked, Some((0, 0, 14)))],
+                &[],
+                &linked_cap,
+            );
+            consolidate_stateless_modules(
+                &discovered,
+                &mut modules,
+                &mut kernels,
+                &mut functions,
+                &FixedLinker(linked),
+            )
+            .unwrap()
+            .fat_cubins
+        };
+        // Finalization adds the cap once to `ka`'s static region; `kb` keeps no section.
+        assert_eq!(fat_cubins(Some(0x440), None), 1);
+        // A missing or doubled cap, a dropped section, or a section `kb` did not declare.
+        for (ka, kb) in [
+            (Some(0x40), None),
+            (Some(0x840), None),
+            (None, None),
+            (Some(0x440), Some(0x400)),
+            (Some(0x440), Some(0)),
+        ] {
+            assert_eq!(fat_cubins(ka, kb), 0, "ka {ka:?}, kb {kb:?}");
+        }
+        // Finalized inputs already include the cap and must keep their exact size.
+        assert!(shared_size_preserved(ET_EXEC, 0x400, Some(&0x440), Some(&0x440)));
+        assert!(!shared_size_preserved(ET_EXEC, 0x400, Some(&0x40), Some(&0x440)));
     }
 
     /// Driver entry points for loading and launching cubins in the real-linker test.
@@ -4635,8 +4702,9 @@ mod tests {
 
     /// Requires `FLARE_RUN_CUDA_TESTS=1`, a loadable `libnvJitLink` and `libnvrtc`, and an SM120
     /// device 0. Each fat cubin must pass Helios stack analysis, load through the CUDA driver with
-    /// the shared-memory, local-memory, and register attributes of the standalone module, and
-    /// compute the standalone kernel's output.
+    /// the shared-memory, local-memory, and register attributes of the standalone module (only
+    /// shared memory for kernels linked from relocatable objects, whose register allocation the
+    /// link redoes), and compute the standalone kernel's output.
     #[test]
     fn real_nvjitlink_consolidates_sm120_cubins_offline_with_smem_and_stack_parity() {
         if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
@@ -4767,7 +4835,7 @@ mod tests {
             &mut mods_plain,
             &mut kerns_plain,
             &mut funcs_plain,
-            Some(&linker),
+            &linker,
         )
         .unwrap();
         assert_eq!(stats_plain.consolidated_modules, 2);
@@ -4829,7 +4897,7 @@ mod tests {
             &mut modules,
             &mut kernels,
             &mut functions,
-            Some(&linker),
+            &linker,
         )
         .unwrap();
         assert!(
@@ -4902,7 +4970,7 @@ mod tests {
             &mut mods_rel,
             &mut kerns_rel,
             &mut funcs_rel,
-            Some(&linker),
+            &linker,
         )
         .unwrap();
         assert_eq!(stats_rel.consolidated_modules, 2);
@@ -4928,5 +4996,83 @@ mod tests {
         );
         assert!(fat_rel_info.finalized_text_functions.contains("fat_plain"));
         assert!(fat_rel_info.finalized_text_functions.contains("fat_frame"));
+
+        // Relocatable static shared-memory kernels consolidate on every tested linker version:
+        // link finalization adds `.nv.reservedSmem.cap` once to the 64 B and 128 B static
+        // regions, so both keep the static shared size of their whole-program standalone
+        // builds. A relocatable `extern __shared__` array is an undefined global symbol until
+        // the link resolves it, so the dynamic shared-memory kernel stays standalone.
+        let stat128_src = r#"extern "C" __global__ void fat_stat128(int *x) {
+            __shared__ int smem[32];
+            smem[threadIdx.x & 31] = 2 * threadIdx.x;
+            __syncthreads();
+            x[threadIdx.x] = smem[threadIdx.x & 31];
+        }"#;
+        let img_stat128 = strip_debug(&compile_cubin(stat128_src, "sm_120a", false)).unwrap();
+        let rel_dyn = compile_cubin(dyn99_src, "sm_120a", true);
+        let rel_stat = compile_cubin(stat64_src, "sm_120a", true);
+        let rel_stat128 = compile_cubin(stat128_src, "sm_120a", true);
+        let in_rel_dyn_info = inspect_for_consolidation(&rel_dyn).unwrap();
+        assert_eq!(in_rel_dyn_info.e_type, ET_REL);
+        assert!(in_rel_dyn_info.has_undef_global_symbols);
+        assert_eq!(
+            inspect_for_consolidation(&rel_stat).unwrap().shared_section_sizes.get("fat_stat64"),
+            Some(&0x40)
+        );
+        assert_eq!(
+            inspect_for_consolidation(&rel_stat128)
+                .unwrap()
+                .shared_section_sizes
+                .get("fat_stat128"),
+            Some(&0x80)
+        );
+        let disc_rel_smem = vec!["r_dyn".to_owned(), "r_stat".to_owned(), "r_stat128".to_owned()];
+        let mut mods_rel_smem: BTreeMap<String, Arc<[u8]>> = BTreeMap::from([
+            ("r_dyn".to_owned(), Arc::from(rel_dyn)),
+            ("r_stat".to_owned(), Arc::from(rel_stat)),
+            ("r_stat128".to_owned(), Arc::from(rel_stat128)),
+        ]);
+        let mut kerns_rel_smem = vec![
+            Kernel { function: 1, module: "r_dyn".into(), arguments: vec![] },
+            Kernel { function: 2, module: "r_stat".into(), arguments: vec![] },
+            Kernel { function: 3, module: "r_stat128".into(), arguments: vec![] },
+        ];
+        let mut funcs_rel_smem = vec![
+            wire::Function { module: "r_dyn".into(), symbol: "fat_dyn99".into(), parameter_sizes: vec![8], attributes: vec![] },
+            wire::Function { module: "r_stat".into(), symbol: "fat_stat64".into(), parameter_sizes: vec![8], attributes: vec![] },
+            wire::Function { module: "r_stat128".into(), symbol: "fat_stat128".into(), parameter_sizes: vec![8], attributes: vec![] },
+        ];
+        let stats_rel_smem = consolidate_stateless_modules(
+            &disc_rel_smem,
+            &mut mods_rel_smem,
+            &mut kerns_rel_smem,
+            &mut funcs_rel_smem,
+            &linker,
+        )
+        .unwrap();
+        assert_eq!(
+            (stats_rel_smem.eligible_modules, stats_rel_smem.consolidated_modules),
+            (2, 2),
+            "{stats_rel_smem:?}"
+        );
+        assert_eq!(stats_rel_smem.fat_cubins, 1);
+        assert_eq!(funcs_rel_smem[0].module, "r_dyn");
+        assert_helios_bounds_every_function(&mods_rel_smem, &funcs_rel_smem);
+        let fat_rel_smem = &mods_rel_smem["fat-cubin-sm120-0"];
+        let fat_rel_smem_info = inspect_for_consolidation(fat_rel_smem).unwrap();
+        assert_eq!(fat_rel_smem_info.shared_section_sizes.get("fat_stat64"), Some(&0x440));
+        assert_eq!(fat_rel_smem_info.shared_section_sizes.get("fat_stat128"), Some(&0x480));
+        let whole_program_stat64: &[u8] = &standalone_smem["m_stat"];
+        for (symbol, block, standalone, expected) in [
+            ("fat_stat64", 16, whole_program_stat64, threads(16, |t| t)),
+            ("fat_stat128", 32, img_stat128.as_slice(), threads(32, |t| 2 * t)),
+        ] {
+            let ((standalone_shared, _, _), standalone_output) =
+                driver.run(standalone, symbol, block, 0, None);
+            let ((fat_shared, _, _), output) = driver.run(fat_rel_smem, symbol, block, 0, None);
+            assert_eq!(fat_shared, standalone_shared, "{symbol} static shared bytes");
+            assert_eq!(standalone_output, expected, "{symbol} standalone output");
+            assert_eq!(output, expected, "{symbol} fat cubin output");
+        }
     }
 }

@@ -3588,8 +3588,6 @@ fn validate_external_extents(
     Ok(())
 }
 
-type FunctionSignature = (Vec<u64>, Vec<(i32, i32)>);
-
 fn next_unique_module_name(
     modules: &BTreeMap<String, Arc<[u8]>>,
     next_module_index: &mut usize,
@@ -3647,25 +3645,10 @@ fn deduplicate_discovered_modules(
     struct CanonicalModule {
         name: String,
         image: Arc<[u8]>,
-        symbol_sigs: HashMap<String, FunctionSignature>,
+        symbol_sigs: HashMap<String, cubin::FunctionSignature>,
     }
 
-    let mut module_symbols: HashMap<&str, HashMap<String, FunctionSignature>> = HashMap::new();
-    let mut self_conflicting: HashSet<&str> = HashSet::new();
-    for function in functions.iter() {
-        let sig = (
-            function.parameter_sizes.clone(),
-            cubin::sticky_function_attributes(&function.attributes),
-        );
-        let entry = module_symbols.entry(function.module.as_str()).or_default();
-        if let Some(existing) = entry.get(&function.symbol) {
-            if existing != &sig {
-                self_conflicting.insert(function.module.as_str());
-            }
-        } else {
-            entry.insert(function.symbol.clone(), sig);
-        }
-    }
+    let (module_symbols, self_conflicting) = cubin::module_function_signatures(functions);
 
     let mut by_digest: HashMap<[u8; 32], Vec<CanonicalModule>> = HashMap::new();
     let mut remap: HashMap<String, String> = HashMap::new();
@@ -4217,13 +4200,16 @@ pub(crate) fn capture_rank(
         &mut output.index.ranks[0].functions,
     )?;
     let linker = cubin::discover_cubin_linker();
-    let consolidation = cubin::consolidate_stateless_modules(
-        &discovered_modules,
-        &mut stripped_modules,
-        &mut kernels,
-        &mut output.index.ranks[0].functions,
-        linker.as_deref(),
-    )?;
+    let consolidation = match linker.as_deref() {
+        Some(linker) => cubin::consolidate_stateless_modules(
+            &discovered_modules,
+            &mut stripped_modules,
+            &mut kernels,
+            &mut output.index.ranks[0].functions,
+            linker,
+        )?,
+        None => cubin::ConsolidationStats::default(),
+    };
     for (index, (name, exported)) in stripped_modules.into_iter().enumerate() {
         let file = format!("module-{index}.cubin");
         let global_symbols = cubin::global_symbols(&exported)?;
