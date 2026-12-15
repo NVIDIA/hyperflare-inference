@@ -2926,6 +2926,10 @@ impl Worker {
         if let Some(fraction) = self.settings.scheduler_checkpoint_extra_work_fraction {
             config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
         }
+        if !self.settings.exclude_prefill_tokens.is_empty() {
+            config["exclude_prefill_tokens"] =
+                serde_json::json!(self.settings.exclude_prefill_tokens);
+        }
         if let Some(idle) = self.settings.sleep_on_idle {
             config["sleep_on_idle_seconds"] = idle.as_secs().into();
             config["sleep_on_idle_level"] = self.settings.sleep_on_idle_level.to_string().into();

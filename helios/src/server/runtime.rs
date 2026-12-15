@@ -1410,6 +1410,60 @@ impl Drop for SleepTransitionGuard<'_> {
     }
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PrefillGraphCatalogs {
+    scored: Vec<usize>,
+    terminal: Vec<usize>,
+    prefill: Vec<usize>,
+    packed: Vec<(GraphKind, usize, usize, usize)>,
+}
+
+/// Partition prepared prefill graphs into scheduler catalogs, omitting any capacity listed
+/// in `exclude_prefill_tokens`. The core's maximum `prefill_chunk_size` cannot be excluded
+/// because scheduler chunking requires a full-chunk prefill graph.
+fn collect_prefill_graphs(
+    graphs: &[crate::execution::GraphDescriptor],
+    exclude_prefill_tokens: &[usize],
+    max_prefill_chunk: usize,
+) -> Result<PrefillGraphCatalogs> {
+    if max_prefill_chunk > 0 && exclude_prefill_tokens.contains(&max_prefill_chunk) {
+        return Err(format!(
+            "exclude_prefill_tokens cannot exclude the core's maximum prefill chunk size ({max_prefill_chunk})"
+        )
+        .into());
+    }
+    let mut catalogs = PrefillGraphCatalogs::default();
+    for graph in graphs {
+        let effective_tokens = if graph.batch_capacity >= 2 && graph.packed_token_capacity > 0 {
+            graph.packed_token_capacity
+        } else {
+            graph.token_capacity
+        };
+        let excluded = !exclude_prefill_tokens.is_empty()
+            && matches!(
+                graph.kind,
+                GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill
+            )
+            && exclude_prefill_tokens.contains(&effective_tokens);
+        if excluded {
+            continue;
+        }
+        match (graph.kind, graph.batch_capacity) {
+            (GraphKind::ScoredPrefill, 1) => catalogs.scored.push(graph.token_capacity),
+            (GraphKind::TerminalPrefill, 1) => catalogs.terminal.push(graph.token_capacity),
+            (GraphKind::Prefill, 1) => catalogs.prefill.push(graph.token_capacity),
+            (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => catalogs.packed.push((
+                graph.kind,
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.packed_token_capacity,
+            )),
+            _ => {}
+        }
+    }
+    Ok(catalogs)
+}
+
 fn validate_rank_process_offload(
     peers: Option<&crate::execution::RankPeers>,
     offload: Option<&crate::offload::Binding>,
@@ -1450,6 +1504,7 @@ impl ModelRuntime {
                 peers,
                 policy,
                 crate::scheduler::DiffusionPolicyConfig::default(),
+                &[],
                 true,
             )
         }
@@ -1469,6 +1524,7 @@ impl ModelRuntime {
         peers: Option<crate::execution::RankPeers>,
         policy: crate::scheduler::PolicyConfig,
         diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
+        exclude_prefill_tokens: &[usize],
         log_to_stderr: bool,
     ) -> std::result::Result<Self, super::StartFailure> {
         let engram = collect_engram_stats(&manifest, peers.as_ref());
@@ -1489,6 +1545,7 @@ impl ModelRuntime {
             frontend,
             policy,
             diffusion_policy,
+            exclude_prefill_tokens.to_vec(),
             engram,
             async_transfer_health,
             persistent_worker,
@@ -1571,6 +1628,7 @@ impl ModelRuntime {
             diffusion_policy,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             None,
             None,
             move |manifest, _| Ok((make_executor(manifest)?, None)),
@@ -1586,6 +1644,7 @@ impl ModelRuntime {
         frontend: Arc<crate::frontend::Frontend>,
         policy: crate::scheduler::PolicyConfig,
         diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
+        exclude_prefill_tokens: Vec<usize>,
         engram: Vec<Arc<crate::engram::Stats>>,
         async_transfer_health: Vec<crate::execution::AsyncTransferHealth>,
         persistent_worker: Option<crate::execution::PersistentWorkerReader>,
@@ -1721,31 +1780,15 @@ impl ModelRuntime {
                         )
                     })
                     .and_then(|()| {
-                        let mut scored = Vec::new();
-                        let mut terminal = Vec::new();
-                        let mut prefill = Vec::new();
-                        let mut packed = Vec::new();
-                        for graph in &executor.manifest().graphs {
-                            match (graph.kind, graph.batch_capacity) {
-                                (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
-                                (GraphKind::TerminalPrefill, 1) => {
-                                    terminal.push(graph.token_capacity)
-                                }
-                                (GraphKind::Prefill, 1) => prefill.push(graph.token_capacity),
-                                (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => packed
-                                    .push((
-                                        graph.kind,
-                                        graph.batch_capacity,
-                                        graph.token_capacity,
-                                        graph.packed_token_capacity,
-                                    )),
-                                _ => {}
-                            }
-                        }
-                        scheduler.scored_prefill_graphs(&scored)?;
-                        scheduler.terminal_prefill_graphs(&terminal)?;
-                        scheduler.prefill_graphs(&prefill)?;
-                        scheduler.packed_prefill_graphs(&packed)
+                        let catalogs = collect_prefill_graphs(
+                            &executor.manifest().graphs,
+                            &exclude_prefill_tokens,
+                            worker_config.limits.prefill_chunk_size,
+                        )?;
+                        scheduler.scored_prefill_graphs(&catalogs.scored)?;
+                        scheduler.terminal_prefill_graphs(&catalogs.terminal)?;
+                        scheduler.prefill_graphs(&catalogs.prefill)?;
+                        scheduler.packed_prefill_graphs(&catalogs.packed)
                     })
                     .and_then(|()| {
                         scheduler.speculative_graphs(
@@ -8378,6 +8421,64 @@ mod tests {
             validate_channel_health("experts", 2, ChannelState::Stopped, None)
                 .expect_err("unexpectedly stopped channel must fail step health check");
         assert!(stopped_err.to_string().contains("Stopped"));
+    }
+
+    #[test]
+    fn collect_prefill_graphs_excludes_requested_capacities_and_guards_max_chunk() {
+        let make = |kind, batch_capacity, token_capacity, packed_token_capacity| {
+            crate::execution::GraphDescriptor {
+                name: format!("{kind:?}_{batch_capacity}_{token_capacity}_{packed_token_capacity}"),
+                kind,
+                sampling_mode: crate::execution::SamplingMode::General,
+                handle: 0,
+                batch_capacity,
+                token_capacity,
+                packed_token_capacity,
+                prefill_capacity: 0,
+                confidence_width: 0,
+                draft_tokens: 0,
+                estimated_duration_ns: 0,
+                input_bindings: Vec::new(),
+                tuned_bindings: Vec::new(),
+                output_bindings: Vec::new(),
+            }
+        };
+        let graphs = vec![
+            make(GraphKind::Prefill, 1, 4096, 0),
+            make(GraphKind::Prefill, 1, 6144, 0),
+            make(GraphKind::Prefill, 1, 8192, 0),
+            make(GraphKind::TerminalPrefill, 1, 4096, 0),
+            make(GraphKind::TerminalPrefill, 1, 6144, 0),
+            make(GraphKind::TerminalPrefill, 1, 8192, 0),
+            make(GraphKind::ScoredPrefill, 1, 6144, 0),
+            make(GraphKind::ScoredPrefill, 1, 8192, 0),
+            make(GraphKind::Prefill, 4, 2048, 6144),
+            make(GraphKind::Prefill, 4, 2048, 8192),
+            make(GraphKind::Decode, 32, 1, 0),
+        ];
+        let catalogs = collect_prefill_graphs(&graphs, &[6144], 8192).unwrap();
+        assert_eq!(catalogs.prefill, vec![4096, 8192]);
+        assert_eq!(catalogs.terminal, vec![4096, 8192]);
+        assert_eq!(catalogs.scored, vec![8192]);
+        assert_eq!(catalogs.packed, vec![(GraphKind::Prefill, 4, 2048, 8192)]);
+
+        // Excluding a capacity absent from the core is a harmless no-op; packed prefill
+        // graphs match on `packed_token_capacity`, not per-request `token_capacity`.
+        let untouched = collect_prefill_graphs(&graphs, &[2048], 8192).unwrap();
+        assert_eq!(untouched.prefill, vec![4096, 6144, 8192]);
+        assert_eq!(untouched.terminal, vec![4096, 6144, 8192]);
+        assert_eq!(untouched.scored, vec![6144, 8192]);
+        assert_eq!(
+            untouched.packed,
+            vec![
+                (GraphKind::Prefill, 4, 2048, 6144),
+                (GraphKind::Prefill, 4, 2048, 8192),
+            ]
+        );
+
+        // Excluding the core's maximum prefill chunk size is rejected explicitly.
+        let err = collect_prefill_graphs(&graphs, &[8192], 8192).unwrap_err();
+        assert!(err.to_string().contains("maximum prefill chunk size"));
     }
 }
 

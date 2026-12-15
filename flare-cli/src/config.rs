@@ -73,6 +73,13 @@ impl Configuration {
                 if run.scheduler_checkpoint_extra_work_fraction.is_none() {
                     run.scheduler_checkpoint_extra_work_fraction = self.server.scheduler_checkpoint_extra_work_fraction;
                 }
+                if run.exclude_prefill_tokens.is_none() {
+                    run.exclude_prefill_tokens = self
+                        .server
+                        .exclude_prefill_tokens
+                        .clone()
+                        .map(cli::PrefillTokenExclusions::from_config);
+                }
                 if run.sleep_on_idle.is_none() {
                     run.sleep_on_idle = self.sleep_on_idle()?;
                 }
@@ -358,6 +365,27 @@ mod tests {
             let text = format!("[server]\nscheduler_checkpoint_extra_work_fraction={invalid}");
             assert!(Configuration::parse(&text).is_err());
         }
+    }
+
+    #[test]
+    fn exclude_prefill_tokens_configuration_and_flag_precedence() {
+        let args = ["flare", "run", "model.safetensors"];
+        assert_eq!(configured("", &args, &[]).1.exclude_prefill_tokens, None);
+        let text = "[server]\nexclude_prefill_tokens = [6144, 4096, 6144]";
+        assert_eq!(
+            configured(text, &args, &[]).1.exclude_prefill_tokens,
+            Some(cli::PrefillTokenExclusions(vec![4096, 6144]))
+        );
+        let cleared = ["flare", "run", "model.safetensors", "--exclude-prefill-tokens", "none"];
+        assert_eq!(
+            configured(text, &cleared, &[]).1.exclude_prefill_tokens,
+            Some(cli::PrefillTokenExclusions(Vec::new()))
+        );
+        let overridden = ["flare", "run", "model.safetensors", "--exclude-prefill-tokens", "2048"];
+        assert_eq!(
+            configured(text, &overridden, &[]).1.exclude_prefill_tokens,
+            Some(cli::PrefillTokenExclusions(vec![2048]))
+        );
     }
 
     #[test]

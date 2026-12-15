@@ -260,6 +260,21 @@ def test_checkpoint_extra_work_fraction_rejects_invalid_configuration(tmp_path, 
         load(tmp_path, f"[server]\nscheduler_checkpoint_extra_work_fraction = {value}\n")
 
 
+@pytest.mark.parametrize("value", [[], [6144], [6144, 4096]])
+def test_exclude_prefill_tokens_configuration(tmp_path, value):
+    key = "server.exclude_prefill_tokens"
+    assert load(tmp_path, "").get(key) == Setting((), "default")
+    configuration = load(tmp_path, f"[server]\nexclude_prefill_tokens = {value}\n")
+    assert configuration.get(key) == Setting(value, "[server]")
+    assert configuration.get(key, [4096]) == Setting([4096], "flag")
+
+
+@pytest.mark.parametrize("value", ["[0]", "[-64]", "[100]", "[true]", '["6144"]', "6144"])
+def test_exclude_prefill_tokens_rejects_invalid_configuration(tmp_path, value):
+    with pytest.raises(UsageError, match="exclude_prefill_tokens"):
+        load(tmp_path, f"[server]\nexclude_prefill_tokens = {value}\n")
+
+
 @pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
 @pytest.mark.parametrize("value", ["", "  ", "0", "0G", "0.0", "12G", "-8G", "-0KiB", "0.25", "1", "1.0", "1.5GiB", "0.001K"])
 def test_pool_memory_limits_accept_valid_values(tmp_path, key, value):
@@ -352,6 +367,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "advertise"): "false",
         ("server", "thinking_token_budget"): "1024",
         ("server", "scheduler_checkpoint_extra_work_fraction"): "0.1",
+        ("server", "exclude_prefill_tokens"): "[6144]",
         ("server", "sleep_on_idle"): '"5m"',
         ("server", "sleep_on_idle_level"): '"auto"',
         ("server", "wake_on_request"): "true",
@@ -388,6 +404,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
             lines.append(f"{field} = {sample_values[(section, field)]}")
         lines.append("")
     loaded = load(tmp_path, "\n".join(lines))
+    assert loaded.get("server.exclude_prefill_tokens") == Setting([6144], "[server]")
     assert loaded.get("memory.pool_vram") == Setting("12G", "[memory]")
     assert loaded.get("memory.pool_ram") == Setting("-16G", "[memory]")
     assert loaded.get("memory.kv_cache_extend") == Setting("auto", "[memory]")

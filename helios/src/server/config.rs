@@ -472,6 +472,44 @@ impl Bootstrap {
                 .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
                 .ok_or("scheduler_checkpoint_extra_work_fraction must be finite and between zero and one")?;
         }
+        let exclude_prefill_tokens = match object.get("exclude_prefill_tokens").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut excluded = Vec::with_capacity(items.len());
+                for item in items {
+                    let capacity = item
+                        .as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .filter(|&v| v > 0 && v.is_multiple_of(64))
+                        .ok_or("server configuration exclude_prefill_tokens entries must be positive multiples of 64")?;
+                    excluded.push(capacity);
+                }
+                if !excluded.is_empty() {
+                    reject_for_diffusion(
+                        model.contract.is_diffusion_only(),
+                        "exclude_prefill_tokens",
+                    )?;
+                    excluded.sort_unstable();
+                    excluded.dedup();
+                    if model.limits.prefill_chunk_size > 0
+                        && excluded.contains(&model.limits.prefill_chunk_size)
+                    {
+                        return Err(format!(
+                            "server configuration exclude_prefill_tokens cannot exclude the core's maximum prefill chunk size ({})",
+                            model.limits.prefill_chunk_size
+                        )
+                        .into());
+                    }
+                }
+                excluded
+            }
+            Some(_) => {
+                return Err(
+                    "server configuration exclude_prefill_tokens must be an array of positive multiples of 64"
+                        .into(),
+                );
+            }
+        };
         if let Some(value) = object.get("mtp_adaptive_verification_alpha") {
             reject_for_diffusion(
                 model.contract.is_diffusion_only(),
@@ -526,6 +564,7 @@ impl Bootstrap {
             log_to_stderr: true,
             scheduling_policy,
             diffusion_scheduling_policy,
+            exclude_prefill_tokens,
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
@@ -1084,6 +1123,37 @@ mod tests {
                 let mut overrides = configured.clone();
                 overrides["scheduler_checkpoint_extra_work_fraction"] = invalid;
                 assert!(Bootstrap::load(&overrides.to_string(), &manifest).err().unwrap().to_string().contains("scheduler_checkpoint_extra_work_fraction"));
+            }
+            {
+                let mut overrides = configured.clone();
+                overrides["exclude_prefill_tokens"] = json!([128, 64, 128]);
+                let loaded = Bootstrap::load(&overrides.to_string(), &manifest).unwrap();
+                assert_eq!(loaded.server.exclude_prefill_tokens, vec![64, 128]);
+            }
+            {
+                let mut overrides = configured.clone();
+                overrides["exclude_prefill_tokens"] = json!([]);
+                let loaded = Bootstrap::load(&overrides.to_string(), &manifest).unwrap();
+                assert!(loaded.server.exclude_prefill_tokens.is_empty());
+            }
+            for invalid in [
+                json!(64),
+                json!("64"),
+                json!([0]),
+                json!([100]),
+                json!([-64]),
+                json!(["64"]),
+                json!([model.limits.prefill_chunk_size]),
+            ] {
+                let mut overrides = configured.clone();
+                overrides["exclude_prefill_tokens"] = invalid;
+                assert!(
+                    Bootstrap::load(&overrides.to_string(), &manifest)
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("exclude_prefill_tokens")
+                );
             }
             for key in ["scheduler_terminal_value", "scheduler_terminal_age_price"] {
                 for number in [0.0, 0.5, 512.0] {

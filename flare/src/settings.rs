@@ -32,6 +32,7 @@ pub struct Settings {
     pub publisher_keys: Vec<PathBuf>,
     pub thinking_token_budget: Option<u32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub exclude_prefill_tokens: Vec<usize>,
     pub sleep_on_idle: Option<std::time::Duration>,
     pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
     pub wake_on_request: bool,
@@ -76,6 +77,19 @@ mod tests {
             let configuration = Configuration::parse(&text).unwrap();
             let settings = Settings::resolve(configuration, Path::new("user"), Path::new("config.toml")).unwrap();
             assert_eq!(settings.scheduler_checkpoint_extra_work_fraction, fraction);
+        }
+    }
+
+    #[test]
+    fn exclude_prefill_tokens_reaches_application_settings() {
+        for (text, expected) in [
+            ("", vec![]),
+            ("[server]\nexclude_prefill_tokens=[]", vec![]),
+            ("[server]\nexclude_prefill_tokens=[6144, 4096, 6144]", vec![4096, 6144]),
+        ] {
+            let configuration = Configuration::parse(text).unwrap();
+            let settings = Settings::resolve(configuration, Path::new("user"), Path::new("config.toml")).unwrap();
+            assert_eq!(settings.exclude_prefill_tokens, expected);
         }
     }
 
@@ -239,6 +253,12 @@ impl Settings {
             .filter(|d| !d.is_zero());
         let sleep_on_idle_level = configuration.sleep_on_idle_level()?.unwrap_or_default();
         let wake_on_request = configuration.wake_on_request();
+        let mut exclude_prefill_tokens = configuration
+            .server
+            .exclude_prefill_tokens
+            .unwrap_or_default();
+        exclude_prefill_tokens.sort_unstable();
+        exclude_prefill_tokens.dedup();
         let model_concurrency = configuration
             .models
             .into_iter()
@@ -293,6 +313,7 @@ impl Settings {
             publisher_keys: Vec::new(),
             thinking_token_budget,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
+            exclude_prefill_tokens,
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,

@@ -23,6 +23,7 @@ _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
     "server": {"host": str, "port": int, "api_key": str, "advertise": bool, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float),
+               "exclude_prefill_tokens": list,
                "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool},
     "defaults": {"model": str, "max_concurrency": int},
     "memory": {"reserve": str, "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
@@ -42,6 +43,7 @@ _BUILT_IN = {
     "server.advertise": True,
     "server.thinking_token_budget": None,
     "server.scheduler_checkpoint_extra_work_fraction": 0.05,
+    "server.exclude_prefill_tokens": (),
     "server.sleep_on_idle": "off",
     "server.sleep_on_idle_level": "auto",
     "server.wake_on_request": False,
@@ -205,6 +207,12 @@ class Configuration:
                 raise UsageError(f"{path}: {key} in [{section}] must be {name}")
             if key == "scheduler_checkpoint_extra_work_fraction" and not (0 <= value <= 1 and math.isfinite(value)):
                 raise UsageError(f"{path}: {key} in [{section}] must be finite and between zero and one")
+            if key == "exclude_prefill_tokens":
+                for token_count in value:
+                    if type(token_count) is not int or token_count <= 0 or token_count % 64 != 0:
+                        raise UsageError(
+                            f"{path}: {key} in [{section}] entries must be positive multiples of 64"
+                        )
             if key == "sleep_on_idle":
                 text = value.strip()
                 if text in ("", "off"):

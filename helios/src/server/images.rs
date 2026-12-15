@@ -2862,6 +2862,7 @@ mod tests {
             ("mtp_adaptive_verification_alpha", json!(0.25)),
             ("scheduler_terminal_value", json!(1.0)),
             ("scheduler_checkpoint_extra_work_fraction", json!(0.1)),
+            ("exclude_prefill_tokens", json!([6144])),
             ("sleep_on_idle_seconds", json!(60)),
             ("wake_on_request", json!(true)),
         ] {
@@ -2877,6 +2878,7 @@ mod tests {
         }
         let mut wake_false = base_config.clone();
         wake_false["wake_on_request"] = json!(false);
+        wake_false["exclude_prefill_tokens"] = json!([]);
         assert!(crate::server::Bootstrap::load(&wake_false.to_string(), &manifest).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -395,6 +395,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(fraction) = args.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
+    if let Some(excluded) = &args.exclude_prefill_tokens {
+        if !excluded.0.is_empty() {
+            config["exclude_prefill_tokens"] = serde_json::json!(excluded.0);
+        }
+    }
     if let Some(idle) = args.sleep_on_idle.filter(|d| !d.is_zero()) {
         config["sleep_on_idle_seconds"] = idle.as_secs().into();
     }

@@ -143,6 +143,8 @@ pub struct ServerConfig {
     pub capacity_hint: String,
     pub scheduling_policy: crate::scheduler::PolicyConfig,
     pub diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig,
+    /// Prefill graph token capacities omitted from scheduler selection (positive multiples of 64).
+    pub exclude_prefill_tokens: Vec<usize>,
     /// Put the server to sleep automatically after this idle duration with no active requests.
     pub sleep_on_idle: Option<Duration>,
     /// Sleep level used by automatic idle sleep (`Auto` selects level 2 on integrated GPUs and
@@ -167,6 +169,7 @@ impl Default for ServerConfig {
             capacity_hint: String::new(),
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
             diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig::default(),
+            exclude_prefill_tokens: Vec::new(),
             sleep_on_idle: None,
             sleep_on_idle_level: IdleSleepLevel::Auto,
             wake_on_request: false,
@@ -635,6 +638,7 @@ impl Server {
                     peers,
                     config.scheduling_policy,
                     config.diffusion_scheduling_policy,
+                    &config.exclude_prefill_tokens,
                     config.log_to_stderr,
                 )?
             });

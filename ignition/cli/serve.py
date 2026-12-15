@@ -865,6 +865,9 @@ def debug_serve(args) -> int:
     options = _server_options(configuration, model, plan)
     options["thinking_token_budget"] = configuration.get("server.thinking_token_budget").value
     options["scheduler_checkpoint_extra_work_fraction"] = configuration.get("server.scheduler_checkpoint_extra_work_fraction").value
+    exclude_prefill_tokens = sorted(set(configuration.get("server.exclude_prefill_tokens").value))
+    if exclude_prefill_tokens:
+        options["exclude_prefill_tokens"] = exclude_prefill_tokens
     print(json.dumps({"plan": plan.to_dict()}), file=sys.stderr, flush=True)
     preparation_options = {}
     storage = None

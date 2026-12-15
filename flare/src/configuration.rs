@@ -38,6 +38,7 @@ pub struct Server {
     pub advertise: Option<bool>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub exclude_prefill_tokens: Option<Vec<usize>>,
     pub sleep_on_idle: Option<String>,
     pub sleep_on_idle_level: Option<String>,
     pub wake_on_request: Option<bool>,
@@ -116,6 +117,13 @@ impl Configuration {
             .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
         {
             return Err("server.scheduler_checkpoint_extra_work_fraction must be finite and between zero and one".into());
+        }
+        if let Some(excluded) = &configuration.server.exclude_prefill_tokens {
+            if excluded.iter().any(|&v| v == 0 || !v.is_multiple_of(64)) {
+                return Err(
+                    "server.exclude_prefill_tokens entries must be positive multiples of 64".into(),
+                );
+            }
         }
         configuration.sleep_on_idle()?;
         configuration.sleep_on_idle_level()?;
@@ -266,5 +274,19 @@ checkout = "  ~/src/hyperflare-inference  "
             cfg.preparation_checkout(home),
             Some(home.join("src/hyperflare-inference"))
         );
+    }
+
+    #[test]
+    fn exclude_prefill_tokens_validates_alignment() {
+        let cfg = Configuration::parse("[server]\nexclude_prefill_tokens = [6144, 4096]\n").unwrap();
+        assert_eq!(cfg.server.exclude_prefill_tokens, Some(vec![6144, 4096]));
+        assert!(Configuration::parse("[server]\nexclude_prefill_tokens = []\n").is_ok());
+        for bad in ["[0]", "[100]", "[-64]", "'6144'"] {
+            assert!(
+                Configuration::parse(&format!("[server]\nexclude_prefill_tokens = {bad}\n"))
+                    .is_err(),
+                "{bad}"
+            );
+        }
     }
 }

@@ -66,7 +66,7 @@ peers. `flare orbit run` applies serving flags (including `--roce-switch-only`)
 to all ranks and rank-0 flags (`--host`, `--port`, `--served-model-name`,
 `--no-advertise`, `--scheduler-policy`, `--scheduler-terminal-value`,
 `--scheduler-terminal-age-price`, `--scheduler-checkpoint-extra-work-fraction`,
-`--api-key-file` read on rank 0) to rank 0. `--transfer-streams N` (`1..=64`,
+`--exclude-prefill-tokens`, `--api-key-file` read on rank 0) to rank 0. `--transfer-streams N` (`1..=64`,
 default `8` or saved group value) sets parallel fabric TCP streams per
 destination file on `orbit push`/`orbit run` (`flare-cli/src/orbit/controller.rs`
 also forwards it to serving ranks) and per peer on `flare run` / multi-host
@@ -195,6 +195,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   fraction > 0); zero snapshot capacity disables all cuts. A distinct terminal
   endpoint earns allowance from completed decode (at most one zero-priced
   discovery copy before snapshot cost is measured).
+  `--exclude-prefill-tokens TOKENS|none` (comma-separated positive multiples of
+  `64`, or `none`/`off` to clear; overrides `[server] exclude_prefill_tokens`)
+  omits matching prepared `Prefill`, `TerminalPrefill`, `ScoredPrefill`, and
+  packed prefill graph capacities from scheduler selection. Excluding the core's
+  maximum `prefill_chunk_size` is rejected at startup.
 - **Load-time capacity reductions.** `--max-concurrency` and `--mtp-draft-tokens`
   must fit prepared capacities (concurrency 3 uses batch-4). Actual `D` is
   never inferred from `W`; uncaptured draft reductions fail before GPU
@@ -440,7 +445,7 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_checkpoint_extra_work_fraction` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_checkpoint_extra_work_fraction`, `exclude_prefill_tokens` |
 | `[defaults]` | `model`, `max_concurrency` | — |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |

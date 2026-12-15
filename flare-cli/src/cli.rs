@@ -749,6 +749,7 @@ impl OrbitPush {
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
+            exclude_prefill_tokens: None,
             sleep_on_idle: None,
             sleep_on_idle_level: None,
             wake_on_request: false,
@@ -876,6 +877,10 @@ pub struct OrbitRun {
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
 
+    /// Prefill graph token capacities to omit from scheduling (comma-separated multiples of 64, or none/off) [default: server.exclude_prefill_tokens, else none].
+    #[arg(long, value_name = "TOKENS|none", help_heading = "Serving options")]
+    pub exclude_prefill_tokens: Option<PrefillTokenExclusions>,
+
     /// Put the server to sleep automatically after this whole-second idle duration (e.g. 5m, 300s, off) [default: server.sleep_on_idle, else off].
     #[arg(long, value_name = "DURATION|off", value_parser = flare_helios::execution::parse_sleep_on_idle, help_heading = "Serving options")]
     pub sleep_on_idle: Option<std::time::Duration>,
@@ -947,6 +952,9 @@ impl OrbitRun {
         if let Some(fraction) = self.scheduler_checkpoint_extra_work_fraction {
             options.extend(["--scheduler-checkpoint-extra-work-fraction".into(), fraction.to_string()]);
         }
+        if let Some(excluded) = &self.exclude_prefill_tokens {
+            options.extend(["--exclude-prefill-tokens".into(), excluded.to_string()]);
+        }
         if let Some(path) = &self.api_key_file {
             options.extend(["--api-key-file".into(), path.display().to_string()]);
         }
@@ -997,6 +1005,7 @@ impl OrbitRun {
             scheduler_terminal_value: self.scheduler_terminal_value,
             scheduler_terminal_age_price: self.scheduler_terminal_age_price,
             scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
+            exclude_prefill_tokens: self.exclude_prefill_tokens.clone(),
             sleep_on_idle: self.sleep_on_idle,
             sleep_on_idle_level: self.sleep_on_idle_level,
             wake_on_request: self.wake_on_request,
@@ -1167,6 +1176,10 @@ pub struct Run {
     /// Terminal checkpoints also earn allowance from completed decode work.
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+
+    /// Prefill graph token capacities to omit from scheduling (comma-separated multiples of 64, or none/off) [default: server.exclude_prefill_tokens, else none].
+    #[arg(long, value_name = "TOKENS|none", help_heading = "Serving options")]
+    pub exclude_prefill_tokens: Option<PrefillTokenExclusions>,
 
     /// Put the server to sleep automatically after this whole-second idle duration (e.g. 5m, 300s, off) [default: server.sleep_on_idle, else off].
     #[arg(long, value_name = "DURATION|off", value_parser = flare_helios::execution::parse_sleep_on_idle, help_heading = "Serving options")]
@@ -1451,6 +1464,63 @@ fn scheduler_coefficient(value: &str) -> Result<f64, String> {
         .ok_or_else(|| "scheduler coefficient must be finite and nonnegative".into())
 }
 
+/// Comma-separated prefill graph token capacities omitted from scheduler selection.
+/// `none` or `off` clears inherited host configuration or saved Orbit group values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefillTokenExclusions(pub Vec<usize>);
+
+impl PrefillTokenExclusions {
+    pub fn from_config(mut values: Vec<usize>) -> Self {
+        values.sort_unstable();
+        values.dedup();
+        Self(values)
+    }
+}
+
+impl std::str::FromStr for PrefillTokenExclusions {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+            return Ok(Self(Vec::new()));
+        }
+        if trimmed.is_empty() {
+            return Err("exclude-prefill-tokens must be comma-separated positive multiples of 64, or none".into());
+        }
+        let mut parsed = Vec::new();
+        for part in trimmed.split(',') {
+            let token = part.trim();
+            let capacity = token
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v > 0 && v.is_multiple_of(64))
+                .ok_or_else(|| {
+                    format!("exclude-prefill-tokens entry {token:?} must be a positive multiple of 64")
+                })?;
+            parsed.push(capacity);
+        }
+        parsed.sort_unstable();
+        parsed.dedup();
+        Ok(Self(parsed))
+    }
+}
+
+impl std::fmt::Display for PrefillTokenExclusions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("none");
+        }
+        for (idx, capacity) in self.0.iter().enumerate() {
+            if idx > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{capacity}")?;
+        }
+        Ok(())
+    }
+}
+
 fn checkpoint_extra_work_fraction(value: &str) -> Result<f64, String> {
     value.parse::<f64>().ok()
         .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
@@ -1499,6 +1569,7 @@ impl Run {
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
+            exclude_prefill_tokens: None,
             bypass_performance_check: false,
             wake_on_request: false,
             no_wake_on_request: false,
@@ -1876,6 +1947,23 @@ mod tests {
     }
 
     #[test]
+    fn exclude_prefill_tokens_parses_and_validates() {
+        for bad in ["", "0", "-64", "100", "6144,", "6144,100", "abc"] {
+            assert!(Cli::try_parse_from(["flare", "run", "model", "--exclude-prefill-tokens", bad]).is_err(), "{bad}");
+            assert!(Cli::try_parse_from(["flare", "orbit", "run", "model", "--exclude-prefill-tokens", bad]).is_err(), "{bad}");
+        }
+        let Command::Run(run) = Cli::try_parse_from([
+            "flare", "run", "model", "--exclude-prefill-tokens", "6144,4096,6144",
+        ]).unwrap().command else { panic!() };
+        assert_eq!(run.exclude_prefill_tokens, Some(PrefillTokenExclusions(vec![4096, 6144])));
+
+        let Command::Run(cleared) = Cli::try_parse_from([
+            "flare", "run", "model", "--exclude-prefill-tokens", "6144", "--exclude-prefill-tokens", "none",
+        ]).unwrap().command else { panic!() };
+        assert_eq!(cleared.exclude_prefill_tokens, Some(PrefillTokenExclusions(Vec::new())));
+    }
+
+    #[test]
     fn persistent_orbit_options_preserve_saved_values_and_allow_explicit_defaults() {
         use clap::{CommandFactory, FromArgMatches};
         assert!(Cli::try_parse_from(["flare", "orbit", "run", "model", "--persistent"]).is_err());
@@ -1895,6 +1983,8 @@ mod tests {
                     "0",
                     "--scheduler-checkpoint-extra-work-fraction",
                     "0",
+                    "--exclude-prefill-tokens",
+                    "none",
                     "--mtp-adaptive-verification-alpha",
                     "1.0",
                     "--kv-cache-limit",
@@ -1934,6 +2024,8 @@ mod tests {
                 "2".into(),
                 "--scheduler-checkpoint-extra-work-fraction".into(),
                 "0.25".into(),
+                "--exclude-prefill-tokens".into(),
+                "6144".into(),
                 "--mtp-adaptive-verification-alpha".into(),
                 "0.5".into(),
                 "--kv-cache-limit".into(),
@@ -1949,6 +2041,11 @@ mod tests {
             assert_eq!(effective.port, if explicit { 8000 } else { 8001 });
             assert_eq!(effective.scheduler_checkpoint_extra_work_fraction, Some(if explicit { 0.0 } else { 0.25 }));
             assert_eq!(orbit.run_args().scheduler_checkpoint_extra_work_fraction, orbit.scheduler_checkpoint_extra_work_fraction);
+            assert_eq!(
+                effective.exclude_prefill_tokens,
+                Some(PrefillTokenExclusions(if explicit { Vec::new() } else { vec![6144] }))
+            );
+            assert_eq!(orbit.run_args().exclude_prefill_tokens, orbit.exclude_prefill_tokens);
             assert_eq!(
                 effective.scheduler_terminal_value,
                 Some(if explicit { 256.0 } else { 512.0 })
