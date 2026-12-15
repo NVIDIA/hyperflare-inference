@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use super::{
     Allocation, Argument, CaptureRequest, DeviceIdentity, ExportResult, FilePart, FileSource,
     Kernel, RankOutput, Relocation, WeightPayloadGroup, WeightPayloadSourceSpan,
-    WeightPayloadSources, cubin, invalid, weight_payload,
+    WeightPayloadSources, cubin, cubin::CubinLinker, invalid, weight_payload,
     reachability::{Reachability, merge_ranges, subtract_ranges},
     recorder::Recorder,
     wire,
@@ -4199,15 +4199,15 @@ pub(crate) fn capture_rank(
         &mut kernels,
         &mut output.index.ranks[0].functions,
     )?;
-    let linker = cubin::discover_cubin_linker();
-    let consolidation = match linker.as_deref() {
+    let linker = cubin::NvJitLinkBackend::load();
+    let consolidation = match &linker {
         Some(linker) => cubin::consolidate_stateless_modules(
             &discovered_modules,
             &mut stripped_modules,
             &mut kernels,
             &mut output.index.ranks[0].functions,
             linker,
-        )?,
+        ),
         None => cubin::ConsolidationStats::default(),
     };
     for (index, (name, exported)) in stripped_modules.into_iter().enumerate() {
@@ -4325,7 +4325,7 @@ pub(crate) fn capture_rank(
     } else {
         String::new()
     };
-    let consolidation_note = match linker.as_deref() {
+    let consolidation_note = match linker {
         None => ", no offline cubin linker found (stateless modules stay standalone)".to_owned(),
         Some(linker) if consolidation.eligible_modules > 0 => format!(
             ", {} of {} eligible stateless modules linked into {} fat cubins with {} ({} without a link partner and {} in {} failed link buckets stay standalone{})",
@@ -7305,6 +7305,45 @@ mod tests {
         for (kernel, function) in kernels.iter().zip(&functions) {
             assert_eq!(kernel.module, function.module);
             assert!(stripped.contains_key(&kernel.module));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn consolidation_remaps_functions_of_deduplicated_modules() -> ExportResult<()> {
+        use cubin::tests::{FixedLinker, executable, two_module_fixture};
+
+        let (mut discovered, mut modules, mut kernels, mut functions) =
+            two_module_fixture(executable(&["ka"]), executable(&["kb"]));
+        discovered.push("duplicate".into());
+        modules.insert("duplicate".into(), Arc::clone(&modules["m0"]));
+        kernels.push(Kernel {
+            function: 3,
+            module: "duplicate".into(),
+            arguments: vec![],
+        });
+        functions.push(wire::Function {
+            module: "duplicate".into(),
+            ..functions[0].clone()
+        });
+
+        deduplicate_discovered_modules(&discovered, &mut modules, &mut kernels, &mut functions)?;
+        assert!(!modules.contains_key("duplicate"));
+        let stats = cubin::consolidate_stateless_modules(
+            &discovered,
+            &mut modules,
+            &mut kernels,
+            &mut functions,
+            &FixedLinker(executable(&["ka", "kb"])),
+        );
+        assert_eq!(stats.consolidated_modules, 2);
+        assert_eq!(modules.len(), 1);
+        let (name, image) = modules.first_key_value().unwrap();
+        let info = cubin::inspect_for_consolidation(image)?;
+        for (kernel, function) in kernels.iter().zip(&functions) {
+            assert_eq!(&kernel.module, name);
+            assert_eq!(&function.module, name);
+            assert!(info.defined_global_functions.contains(&function.symbol));
         }
         Ok(())
     }

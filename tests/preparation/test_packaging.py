@@ -75,7 +75,13 @@ def test_pyproject_tracks_flashinfer_main_and_exact_pins_main_deps():
     assert len(nvjitlink_matches) == 1, f"expected one exact nvidia-nvjitlink override, got {overrides!r}"
     nvjitlink_version, nvjitlink_marker = nvjitlink_matches[0]
     assert nvjitlink_version >= (13, 5), f"nvidia-nvjitlink pin {nvjitlink_version} is below 13.5"
-    for clause in ("sys_platform == 'linux'", "sys_platform == 'win32'", "platform_machine == 'AMD64'"):
+    for clause in (
+        "sys_platform == 'linux'",
+        "platform_machine == 'x86_64'",
+        "platform_machine == 'aarch64'",
+        "sys_platform == 'win32'",
+        "platform_machine == 'AMD64'",
+    ):
         assert clause in nvjitlink_marker
 
 

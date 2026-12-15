@@ -7,7 +7,6 @@
 
 use super::{ExportResult, Kernel, invalid, wire};
 use libloading::Library;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CString, OsStr, c_char, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
@@ -1259,20 +1258,6 @@ fn is_cuda_reserved_smem_symbol(name: &str) -> bool {
     name.starts_with(".nv.reservedSmem.") || name.starts_with("__nv_reservedSMEM_")
 }
 
-fn is_cuda_et_rel_linker_symbol(name: &str) -> bool {
-    matches!(
-        name,
-        "__UFT"
-            | "__UFT_END"
-            | "__UFT_OFFSET"
-            | "__UFT_CANONICAL"
-            | "__UDT"
-            | "__UDT_END"
-            | "__UDT_OFFSET"
-            | "__UDT_CANONICAL"
-    )
-}
-
 /// Per-function `.nv.info` metadata verified for strict parity across offline linking.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FunctionNvInfoAttrs {
@@ -1301,11 +1286,6 @@ impl FunctionNvInfoAttrs {
         self.frame_size.is_some_and(|v| v != 0)
             || self.min_stack_size.is_some_and(|v| v != 0)
             || self.max_stack_size.is_some_and(|v| v != 0)
-    }
-
-    fn has_unbounded_stack(&self) -> bool {
-        [self.frame_size, self.min_stack_size, self.max_stack_size]
-            .contains(&Some(UNBOUNDED_STACK_SENTINEL))
     }
 }
 
@@ -1340,9 +1320,22 @@ pub(crate) struct StatelessCubinInfo {
 }
 
 impl StatelessCubinInfo {
-    /// `SHT_CUDA_PROTOTYPE` sections or invalid symbol layouts.
-    fn has_non_relocatable_layout(&self) -> bool {
-        self.has_cuda_prototype || self.has_invalid_symbol_layout
+    /// Relinking a finalized cubin can discard stack frames and internal calls.
+    fn validate_relink_input(&self) -> Result<(), &'static str> {
+        if self.e_type != ET_EXEC
+            || self.is_pure_mercury
+            || self.has_cuda_prototype
+            || self.has_invalid_symbol_layout
+        {
+            return Err("expected a finalized cubin with a relocatable layout");
+        }
+        if self.has_malformed_nv_info || self.has_conflicting_nv_info() || self.has_unbounded_stack {
+            return Err("cannot relink cubin with invalid .nv.info");
+        }
+        if self.has_nonzero_stack_or_calls {
+            return Err("cannot relink cubin with stack frames or callees");
+        }
+        Ok(())
     }
 
     /// Any symbol with differing duplicate frame, stack, or register records, including records
@@ -1527,7 +1520,8 @@ pub(crate) fn inspect_for_consolidation(image: &[u8]) -> ExportResult<StatelessC
         if bind != STB_GLOBAL && bind != STB_WEAK {
             continue;
         }
-        if is_cuda_reserved_smem_symbol(name_str) {
+        let reserved_smem = is_cuda_reserved_smem_symbol(name_str);
+        if reserved_smem {
             reserved_smem_profile.push((
                 format!("sym:{name_str}"),
                 sym_val,
@@ -1538,20 +1532,14 @@ pub(crate) fn inspect_for_consolidation(image: &[u8]) -> ExportResult<StatelessC
             }
         }
         if shndx == 0 {
-            // Allow ONLY CUDA reserved-SMEM symbols (and standard CUDA UFT/UDT weak
-            // linker placeholders on unlinked ET_REL inputs) to remain undefined; any other
-            // global or weak undefined symbol blocks consolidation.
-            let allow_undef = is_cuda_reserved_smem_symbol(name_str)
-                || (e_type == ET_REL && bind == STB_WEAK && is_cuda_et_rel_linker_symbol(name_str));
-            if !allow_undef {
+            if !reserved_smem {
                 has_undef_global_symbols = true;
             }
             continue;
         }
         // Track all global and weak definitions for bucket collision avoidance;
         // ONLY weak non-function CUDA reserved-SMEM aliases may coalesce across cubins.
-        let allow_reserved_weak_merge =
-            bind == STB_WEAK && sym_type != STT_FUNC && is_cuda_reserved_smem_symbol(name_str);
+        let allow_reserved_weak_merge = bind == STB_WEAK && sym_type != STT_FUNC && reserved_smem;
         if !allow_reserved_weak_merge {
             defined_global_symbols.insert(name_str.to_owned());
         }
@@ -1600,10 +1588,7 @@ pub(crate) fn inspect_for_consolidation(image: &[u8]) -> ExportResult<StatelessC
             FunctionNvInfoAttrs::record(slot, &mut entry.has_conflicting_duplicate, value);
         }
     }
-    if nv_info_attrs
-        .values()
-        .any(|attrs| attrs.has_nonzero_stack() || attrs.has_conflicting_duplicate)
-    {
+    if nv_info_attrs.values().any(FunctionNvInfoAttrs::has_nonzero_stack) {
         has_nonzero_stack_or_calls = true;
     }
 
@@ -1637,56 +1622,24 @@ pub(crate) fn inspect_for_consolidation(image: &[u8]) -> ExportResult<StatelessC
 /// `nvJitLink` retains and links its entry-point sections instead of skipping
 /// executable images.
 ///
-/// `info` is the `inspect_for_consolidation` result for `image`. Relocatable (`ET_REL`) inputs are
-/// borrowed unchanged. Standalone `ET_EXEC` cubins are rejected when they are pure Mercury images,
-/// use non-relocatable layouts (`.nv.prototype` / `SHN_XINDEX`), or carry non-zero stack frames /
-/// internal callees (which `libnvJitLink` would zero on `ET_EXEC` re-linking). For finalized
-/// `ET_EXEC` cubins whose `.nv.shared.<fn>` section headers already bake in `.nv.reservedSmem.cap`
-/// (e.g. `0x400` B on SM120), that cap is subtracted before re-linking so finalization adds it
-/// exactly once instead of double-counting it.
-pub(crate) fn prepare_relocatable_cubin<'a>(
-    image: &'a [u8],
-    info: &StatelessCubinInfo,
-) -> ExportResult<Cow<'a, [u8]>> {
-    match info.e_type {
-        ET_REL => Ok(Cow::Borrowed(image)),
-        ET_EXEC => {
-            if info.is_pure_mercury {
-                return Err(invalid(
-                    "pure Mercury ET_EXEC cubin cannot be converted to ET_REL for offline linking",
-                ));
-            }
-            if info.has_non_relocatable_layout() || info.has_malformed_nv_info {
-                return Err(invalid(
-                    "cubin layout is not safely relocatable for offline linking",
-                ));
-            }
-            if info.has_nonzero_stack_or_calls {
-                return Err(invalid(
-                    "ET_EXEC cubin with non-zero stack frame or callees stays standalone",
-                ));
-            }
-            let mut rel = image.to_vec();
-            put(&mut rel, 16, u64::from(ET_REL), 2);
-            // Clear program header table fields on ET_REL objects.
-            put(&mut rel, 32, 0, 8); // e_phoff
-            put(&mut rel, 54, 0, 2); // e_phentsize
-            put(&mut rel, 56, 0, 2); // e_phnum
-
-            if info.reserved_smem_cap > 0 {
-                for &(size_offset, sh_size) in &info.shared_section_headers {
-                    let adjusted = sh_size.checked_sub(info.reserved_smem_cap).ok_or_else(|| {
-                        invalid("cubin .nv.shared section is smaller than .nv.reservedSmem.cap")
-                    })?;
-                    put(&mut rel, size_offset, adjusted, 8);
-                }
-            }
-            Ok(Cow::Owned(rel))
+/// Finalized `.nv.shared.<fn>` sizes include `.nv.reservedSmem.cap`. Subtract it before
+/// linking so finalization adds it exactly once.
+fn prepare_relocatable_cubin(image: &[u8], info: &StatelessCubinInfo) -> ExportResult<Vec<u8>> {
+    info.validate_relink_input().map_err(invalid)?;
+    let mut rel = image.to_vec();
+    put(&mut rel, 16, u64::from(ET_REL), 2);
+    put(&mut rel, 32, 0, 8); // e_phoff
+    put(&mut rel, 54, 0, 2); // e_phentsize
+    put(&mut rel, 56, 0, 2); // e_phnum
+    if info.reserved_smem_cap > 0 {
+        for &(size_offset, sh_size) in &info.shared_section_headers {
+            let adjusted = sh_size.checked_sub(info.reserved_smem_cap).ok_or_else(|| {
+                invalid("cubin .nv.shared section is smaller than .nv.reservedSmem.cap")
+            })?;
+            put(&mut rel, size_offset, adjusted, 8);
         }
-        other => Err(invalid(format!(
-            "unsupported cubin ELF type {other} for offline linking"
-        ))),
     }
+    Ok(rel)
 }
 
 /// Offline CUDA cubin linker interface (implemented by `NvJitLinkBackend`).
@@ -1854,13 +1807,18 @@ fn ambient_nvjitlink_candidates(
     paths
 }
 
-/// Index of the highest `(major, minor)` version, keeping the earliest index on ties. A library
-/// that does not report its version ranks below every library that does.
-fn highest_version_index(versions: &[Option<(u32, u32)>]) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for (index, version) in versions.iter().enumerate() {
-        if best.is_none_or(|best| *version > versions[best]) {
-            best = Some(index);
+/// Keep the first library on ties. An unreported version ranks below any reported one.
+fn highest_version<T>(
+    candidates: impl Iterator<Item = T>,
+    version: impl Fn(&T) -> Option<(u32, u32)>,
+) -> Option<T> {
+    let mut best: Option<T> = None;
+    for candidate in candidates {
+        if best
+            .as_ref()
+            .is_none_or(|current| version(&candidate) > version(current))
+        {
+            best = Some(candidate);
         }
     }
     best
@@ -1913,15 +1871,13 @@ impl NvJitLinkBackend {
         let search_path = std::env::var_os("PATH");
         #[cfg(not(windows))]
         let search_path: Option<std::ffi::OsString> = None;
+        #[cfg(target_os = "linux")]
         let maps = std::fs::read_to_string("/proc/self/maps").ok();
-        let mut loaded: Vec<Self> =
-            ambient_nvjitlink_candidates(&toolkit_roots, search_path.as_deref(), maps.as_deref())
-                .iter()
-                .filter_map(|path| Self::open(path))
-                .collect();
-        let versions: Vec<_> = loaded.iter().map(|backend| backend.version).collect();
-        let best = highest_version_index(&versions)?;
-        Some(loaded.swap_remove(best))
+        #[cfg(not(target_os = "linux"))]
+        let maps: Option<String> = None;
+        let paths =
+            ambient_nvjitlink_candidates(&toolkit_roots, search_path.as_deref(), maps.as_deref());
+        highest_version(paths.iter().filter_map(|path| Self::open(path)), Self::version)
     }
 
     /// Open `path` (a file path or a bare library name for the dynamic loader) and resolve the
@@ -2050,11 +2006,6 @@ impl CubinLinker for NvJitLinkBackend {
     }
 }
 
-/// Discover the offline cubin linker (`NvJitLinkBackend::load`).
-pub(crate) fn discover_cubin_linker() -> Option<Box<dyn CubinLinker>> {
-    NvJitLinkBackend::load().map(|linker| Box::new(linker) as Box<dyn CubinLinker>)
-}
-
 /// Summary statistics emitted after stateless fat-cubin consolidation. Every eligible module is
 /// counted exactly once as consolidated, singleton, or fallback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2071,15 +2022,15 @@ pub(crate) struct ConsolidationStats {
     pub fallback_modules: usize,
     /// Buckets whose link or post-link verification failed.
     pub failed_buckets: usize,
-    /// Failure of the first failed bucket, whitespace-collapsed and at most
-    /// `MAX_FAILURE_CHARS` characters long.
+    /// First bucket failure with whitespace collapsed. Truncation appends an ellipsis
+    /// after `MAX_FAILURE_CHARS` characters, for at most 241 characters in total.
     pub first_failure: Option<String>,
 }
 
-/// Longest bucket failure description kept in `ConsolidationStats::first_failure`.
+/// Maximum number of failure characters retained before the optional ellipsis.
 const MAX_FAILURE_CHARS: usize = 240;
 
-/// `reason` with whitespace runs collapsed to single spaces, truncated to `MAX_FAILURE_CHARS`.
+/// Collapse whitespace and mark truncated failure descriptions with an ellipsis.
 fn concise_failure(reason: &str) -> String {
     let collapsed = reason.split_whitespace().collect::<Vec<_>>().join(" ");
     match collapsed.char_indices().nth(MAX_FAILURE_CHARS) {
@@ -2097,85 +2048,6 @@ fn target_arch_candidates_for_sm(sm: u32) -> Vec<String> {
     } else {
         vec![format!("sm_{sm}")]
     }
-}
-
-fn nv_info_parity_matches(
-    input_e_type: u16,
-    input: Option<&FunctionNvInfoAttrs>,
-    linked: Option<&FunctionNvInfoAttrs>,
-) -> bool {
-    let rejected = |attrs: &FunctionNvInfoAttrs| {
-        attrs.has_conflicting_duplicate || attrs.has_unbounded_stack()
-    };
-    if input.is_some_and(rejected) || linked.is_some_and(rejected) {
-        return false;
-    }
-    let (Some(inp), Some(out)) = (input, linked) else {
-        return false;
-    };
-    if inp.frame_size != out.frame_size {
-        return false;
-    }
-    if input_e_type == ET_REL {
-        // Genuine ET_REL objects propagate callee regcounts and finalize call-tree stack bounds
-        // during link finalization, so register counts and maximum stack sizes may grow, and a
-        // placeholder 0 maximum may be omitted. Helios requires at least one finalized bound
-        // (EIATTR_MIN_STACK_SIZE or EIATTR_MAX_STACK_SIZE) so frame-only records are never
-        // accepted; `helios_stack_need_preserved` bounds the finalized need.
-        let reg_ok = match (inp.regcount, out.regcount) {
-            (Some(in_r), Some(out_r)) => out_r >= in_r,
-            (None, _) => true,
-            (Some(_), None) => false,
-        };
-        let has_finalized_bound = out.min_stack_size.is_some() || out.max_stack_size.is_some();
-        let max_ok = match (inp.max_stack_size, out.max_stack_size) {
-            (None, _) | (Some(0), None) => true,
-            (Some(in_m), Some(out_m)) => out_m >= in_m,
-            (Some(_), None) => false,
-        };
-        let min_floor = inp
-            .frame_size
-            .unwrap_or(0)
-            .max(inp.min_stack_size.unwrap_or(0));
-        let min_ok = match (inp.min_stack_size, out.min_stack_size) {
-            (Some(_), None) => false,
-            (_, Some(min_s)) => min_s >= min_floor,
-            (None, None) => out.max_stack_size.is_some_and(|max_s| max_s >= min_floor),
-        };
-        reg_ok && has_finalized_bound && max_ok && min_ok
-    } else {
-        inp.max_stack_size == out.max_stack_size
-            && inp.regcount == out.regcount
-            && inp.min_stack_size == out.min_stack_size
-    }
-}
-
-/// Whether a kernel's stack need in its standalone module is one that Helios automatic stack
-/// sizing accepts: a stack record with a static bound of at most `MAX_KERNEL_STACK_BYTES`.
-fn helios_stack_need_admissible(need: Option<&Option<u64>>) -> bool {
-    matches!(need, Some(&Some(bytes)) if bytes <= helios_core::runtime_core::MAX_KERNEL_STACK_BYTES)
-}
-
-/// Whether a linked cubin preserves the Helios stack analysis of one kernel. Helios automatic
-/// stack sizing rejects a kernel without a stack record, with an unbounded call tree, or with a
-/// bound above `MAX_KERNEL_STACK_BYTES`, so both the standalone and the linked need must be
-/// bounded and the linked bound must not exceed that ceiling. The linked bound must equal the
-/// standalone bound for finalized `ET_EXEC` inputs and must not be lower for `ET_REL` inputs whose
-/// call-tree bounds the link finalizes.
-fn helios_stack_need_preserved(
-    input_e_type: u16,
-    input: Option<&Option<u64>>,
-    linked: Option<&Option<u64>>,
-) -> bool {
-    let (Some(&Some(before)), Some(&Some(after))) = (input, linked) else {
-        return false;
-    };
-    let order_ok = if input_e_type == ET_EXEC {
-        after == before
-    } else {
-        after >= before
-    };
-    order_ok && after <= helios_core::runtime_core::MAX_KERNEL_STACK_BYTES
 }
 
 /// Load-time `CUfunction` attributes that `helios::runtime_core` applies sequentially
@@ -2221,29 +2093,6 @@ pub(crate) fn module_function_signatures(
     (module_symbols, self_conflicting)
 }
 
-/// Whether a linked kernel keeps the static shared memory of its standalone module.
-///
-/// A finalized `ET_EXEC` input's `.nv.shared.<fn>` size already includes
-/// `.nv.reservedSmem.cap`, so the linked size must equal it. A relocatable `ET_REL` input's
-/// section holds only the kernel's own static shared memory and is absent when the kernel
-/// declares none; link finalization adds the linked image's `.nv.reservedSmem.cap` to each such
-/// section, so the linked size must equal the input size plus `linked_cap`, and a kernel without
-/// an input section must have none after linking.
-fn shared_size_preserved(
-    input_e_type: u16,
-    linked_cap: u64,
-    input: Option<&u64>,
-    linked: Option<&u64>,
-) -> bool {
-    if input_e_type == ET_EXEC {
-        return input == linked;
-    }
-    match input {
-        None => linked.is_none(),
-        Some(&size) => size.checked_add(linked_cap).is_some_and(|after| linked == Some(&after)),
-    }
-}
-
 /// Static per-thread stack requirement of every kernel in one cubin as computed by Helios core
 /// loading (`None` marks a kernel whose call tree is not statically bounded).
 type HeliosStackNeeds = HashMap<String, Option<u64>>;
@@ -2262,14 +2111,12 @@ struct ConsolidationCandidate {
 ///
 /// Every bucket requires a finalized `ET_EXEC` image with the inputs' architecture and flags, no
 /// module state or unresolved globals, a well-formed symbol table and `.nv.info`, no unbounded
-/// stack sentinel, and a module the Helios stack analyzer accepts as a whole. Buckets of converted
-/// `ET_EXEC` inputs additionally require an output free of `.nv.prototype` sections, stack frames,
-/// and call edges. Every required kernel must keep its entry section, static shared memory
-/// (`shared_size_preserved`), `.nv.info` frame/stack/register attributes, and Helios stack bound.
+/// stack sentinel, and no `.nv.prototype` sections, stack frames or call edges. Every required
+/// kernel must keep its entry section, static shared memory, `.nv.info` frame/stack/register
+/// attributes and Helios stack bound.
 fn verify_fat_cubin(
     linked: &[u8],
     sm_arch: u32,
-    input_e_type: u16,
     input_e_flags: u32,
     items: &[ConsolidationCandidate],
 ) -> Result<(), String> {
@@ -2284,14 +2131,12 @@ fn verify_fat_cubin(
         (linked_info.has_undef_global_symbols, "linked image has unresolved globals"),
         (linked_info.is_stateful, "linked image carries module state"),
         (linked_info.has_malformed_nv_info, "linked image has malformed .nv.info"),
+        (linked_info.has_conflicting_nv_info(), "linked image has conflicting .nv.info"),
         (linked_info.has_invalid_symbol_layout, "linked image has an invalid symbol table"),
         (linked_info.has_unbounded_stack, "linked image has an unbounded stack sentinel"),
+        (linked_info.has_cuda_prototype, "linked image has .nv.prototype"),
         (
-            input_e_type == ET_EXEC && linked_info.has_cuda_prototype,
-            "linked image has .nv.prototype",
-        ),
-        (
-            input_e_type == ET_EXEC && linked_info.has_nonzero_stack_or_calls,
+            linked_info.has_nonzero_stack_or_calls,
             "linked image has stack frames or call edges",
         ),
     ];
@@ -2306,28 +2151,13 @@ fn verify_fat_cubin(
             let linked_shared = linked_info.shared_section_sizes.get(sym);
             let failure = if !linked_info.defined_global_functions.contains(sym) {
                 "is not defined".to_owned()
-            } else if item.info.finalized_text_functions.contains(sym)
-                && !linked_info.finalized_text_functions.contains(sym)
-            {
+            } else if !linked_info.finalized_text_functions.contains(sym) {
                 "lost its .text section".to_owned()
-            } else if !shared_size_preserved(
-                item.info.e_type,
-                linked_info.reserved_smem_cap,
-                input_shared,
-                linked_shared,
-            ) {
+            } else if input_shared != linked_shared {
                 format!("changed static shared memory from {input_shared:?} to {linked_shared:?}")
-            } else if !nv_info_parity_matches(
-                item.info.e_type,
-                item.info.nv_info_attrs.get(sym),
-                linked_info.nv_info_attrs.get(sym),
-            ) {
+            } else if item.info.nv_info_attrs.get(sym) != linked_info.nv_info_attrs.get(sym) {
                 "changed .nv.info frame, stack, or register attributes".to_owned()
-            } else if !helios_stack_need_preserved(
-                item.info.e_type,
-                item.stack_needs.get(sym),
-                linked_stack.get(sym),
-            ) {
+            } else if item.stack_needs.get(sym) != linked_stack.get(sym) {
                 format!(
                     "changed its Helios stack bound from {:?} to {:?}",
                     item.stack_needs.get(sym),
@@ -2348,10 +2178,9 @@ fn verify_fat_cubin(
 /// Each target is verified inside the loop so a baseline link that succeeds with mismatched
 /// e_flags (for example linking sm_120a inputs under sm_120) retries the accelerated target
 /// before failing closed. Verification reads the debug-stripped bytes that export writes.
-fn link_verified_fat_cubin(
-    linker: &dyn CubinLinker,
+fn link_verified_fat_cubin<L: CubinLinker>(
+    linker: &L,
     sm_arch: u32,
-    input_e_type: u16,
     input_e_flags: u32,
     items: &[ConsolidationCandidate],
 ) -> Result<Vec<u8>, String> {
@@ -2365,11 +2194,11 @@ fn link_verified_fat_cubin(
                 prepare_relocatable_cubin(&item.image, &item.info)?,
             ))
         })
-        .collect::<ExportResult<Vec<(String, Cow<'_, [u8]>)>>>()
+        .collect::<ExportResult<Vec<_>>>()
         .map_err(|error| format!("input conversion failed: {error}"))?;
     let input_refs: Vec<(&str, &[u8])> = prepared
         .iter()
-        .map(|(name, bytes)| (name.as_str(), bytes.as_ref()))
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
         .collect();
     let mut failures = Vec::new();
     for arch in target_arch_candidates_for_sm(sm_arch) {
@@ -2378,8 +2207,7 @@ fn link_verified_fat_cubin(
             .and_then(|linked| strip_debug(&linked))
             .map_err(|error| error.to_string())
             .and_then(|cleaned| {
-                verify_fat_cubin(&cleaned, sm_arch, input_e_type, input_e_flags, items)
-                    .map(|()| cleaned)
+                verify_fat_cubin(&cleaned, sm_arch, input_e_flags, items).map(|()| cleaned)
             });
         match attempt {
             Ok(cleaned) => return Ok(cleaned),
@@ -2394,23 +2222,21 @@ fn link_verified_fat_cubin(
 ///
 /// Stateful modules (carrying `.nv.global*`, non-parameter `.nv.constant*`, `.bss*`, `.data*`,
 /// texture/surface/sampler refs, or Mercury state sections) and explicit non-discovered modules
-/// remain standalone. Modules link only with modules of the same architecture, ELF type, ELF
-/// flags, and reserved shared-memory profile. A module the Helios stack analyzer rejects stays
+/// remain standalone. Only finalized `ET_EXEC` modules of the same architecture, ELF flags
+/// and reserved shared-memory profile can link. A module the Helios stack analyzer rejects stays
 /// standalone, and every fat cubin passes `verify_fat_cubin`, so consolidation never
 /// turns kernels Helios loads into kernels it rejects. If linking or post-link verification fails
 /// for a bucket, those modules remain standalone without failing export.
-pub(crate) fn consolidate_stateless_modules(
+pub(crate) fn consolidate_stateless_modules<L: CubinLinker>(
     discovered: &[String],
     modules: &mut BTreeMap<String, Arc<[u8]>>,
     kernels: &mut [Kernel],
     functions: &mut [wire::Function],
-    linker: &dyn CubinLinker,
-) -> ExportResult<ConsolidationStats> {
+    linker: &L,
+) -> ConsolidationStats {
     let (module_symbols, self_conflicting) = module_function_signatures(functions);
 
-    // `(sm_arch, e_type, e_flags, reserved_smem_profile)`: converted `ET_EXEC` modules and
-    // genuine `ET_REL` objects never share a bucket.
-    type BucketKey = (u32, u16, u32, Vec<(String, u64, u64)>);
+    type BucketKey = (u32, u32, Vec<(String, u64, u64)>);
     let mut seen_discovered: BTreeSet<&str> = BTreeSet::new();
     let mut by_arch: BTreeMap<BucketKey, Vec<ConsolidationCandidate>> = BTreeMap::new();
     for name in discovered {
@@ -2431,26 +2257,11 @@ pub(crate) fn consolidate_stateless_modules(
         };
         if info.is_stateful
             || info.has_undef_global_symbols
-            || !matches!(info.e_type, ET_REL | ET_EXEC)
-            || info.defined_global_functions.is_empty()
-            || info.has_malformed_nv_info
-            || info.has_conflicting_nv_info()
-            || info.has_invalid_symbol_layout
-            || info.has_unbounded_stack
-        {
-            continue;
-        }
-        // `ET_EXEC` conversion subtracts `.nv.reservedSmem.cap` from every `.nv.shared.<fn>`
-        // size, so a module with a smaller section stays standalone instead of failing its
-        // whole bucket.
-        if info.e_type == ET_EXEC
-            && (info.is_pure_mercury
-                || info.has_cuda_prototype
-                || info.has_nonzero_stack_or_calls
-                || info
-                    .shared_section_headers
-                    .iter()
-                    .any(|&(_, size)| size < info.reserved_smem_cap))
+            || info.validate_relink_input().is_err()
+            || info
+                .shared_section_headers
+                .iter()
+                .any(|&(_, size)| size < info.reserved_smem_cap)
         {
             continue;
         }
@@ -2459,16 +2270,8 @@ pub(crate) fn consolidate_stateless_modules(
             .map(|symbols| symbols.keys().cloned().collect())
             .unwrap_or_default();
         if required_symbols.is_empty()
-            || !required_symbols
-                .iter()
-                .all(|sym| info.defined_global_functions.contains(sym))
-        {
-            continue;
-        }
-        if info.e_type == ET_EXEC
-            && !required_symbols
-                .iter()
-                .all(|sym| info.finalized_text_functions.contains(sym))
+            || !required_symbols.is_subset(&info.defined_global_functions)
+            || !required_symbols.is_subset(&info.finalized_text_functions)
         {
             continue;
         }
@@ -2477,21 +2280,14 @@ pub(crate) fn consolidate_stateless_modules(
         let Ok(stack_needs) = helios_core::runtime_core::cubin_kernel_stack_needs(image) else {
             continue;
         };
-        // A module with a kernel that Helios automatic stack sizing rejects stays standalone
-        // instead of failing post-link verification for its whole bucket.
-        if !required_symbols
-            .iter()
-            .all(|sym| helios_stack_need_admissible(stack_needs.get(sym)))
-        {
+        // Helios also counts `.nv.local.<fn>` bytes, even for a zero-byte frame.
+        if !required_symbols.iter().all(|sym| {
+            matches!(stack_needs.get(sym), Some(&Some(bytes)) if bytes <= helios_core::runtime_core::MAX_KERNEL_STACK_BYTES)
+        }) {
             continue;
         }
         by_arch
-            .entry((
-                sm_arch,
-                info.e_type,
-                info.e_flags,
-                info.reserved_smem_profile.clone(),
-            ))
+            .entry((sm_arch, info.e_flags, info.reserved_smem_profile.clone()))
             .or_default()
             .push(ConsolidationCandidate {
                 name: name.clone(),
@@ -2508,7 +2304,7 @@ pub(crate) fn consolidate_stateless_modules(
     let mut consumed_modules: Vec<String> = Vec::new();
     let mut fat_counter = 0usize;
 
-    for ((sm_arch, input_e_type, input_e_flags, _reserved_profile), mut candidates) in by_arch {
+    for ((sm_arch, input_e_flags, _reserved_profile), mut candidates) in by_arch {
         candidates.sort_by(|a, b| a.name.cmp(&b.name));
         stats.eligible_modules += candidates.len();
 
@@ -2556,7 +2352,6 @@ pub(crate) fn consolidate_stateless_modules(
             let cleaned = match link_verified_fat_cubin(
                 linker,
                 sm_arch,
-                input_e_type,
                 input_e_flags,
                 &bucket.items,
             ) {
@@ -2607,12 +2402,16 @@ pub(crate) fn consolidate_stateless_modules(
         }
     }
 
-    Ok(stats)
+    stats
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(crate) fn executable(symbols: &[&str]) -> Vec<u8> {
+        consolidation_fixture_cubin(ET_EXEC, 120, &[], symbols)
+    }
 
     fn cubin() -> Vec<u8> {
         let names = b"\0.strtab\0.symtab\0.text.descriptive_kernel\0.shstrtab\0.nv.global\0.debug_info\0.nv.info.descriptive_kernel\0";
@@ -3580,7 +3379,7 @@ mod tests {
 
     fn prepare_for_link(image: &[u8]) -> ExportResult<Vec<u8>> {
         let info = inspect_for_consolidation(image)?;
-        prepare_relocatable_cubin(image, &info).map(Cow::into_owned)
+        prepare_relocatable_cubin(image, &info)
     }
 
     /// Assert that Helios core loading statically bounds every exported function in the module
@@ -3676,6 +3475,9 @@ mod tests {
 
     #[test]
     fn nvjitlink_selection_prefers_the_highest_reported_version() {
+        let highest_version_index = |versions: &[Option<(u32, u32)>]| {
+            highest_version(0..versions.len(), |&index| versions[index])
+        };
         assert_eq!(highest_version_index(&[]), None);
         assert_eq!(highest_version_index(&[None, None]), Some(0));
         assert_eq!(
@@ -3688,9 +3490,18 @@ mod tests {
             Some(0)
         );
         assert_eq!(highest_version_index(&[None, Some((12, 0))]), Some(1));
+
+        // Only the winner so far may still hold a handle when the next library opens.
+        let handles = Arc::new(());
+        let candidates = [2, 5, 4, 3].into_iter().map(|minor| {
+            assert!(Arc::strong_count(&handles) <= 2);
+            (minor, Arc::clone(&handles))
+        });
+        let best = highest_version(candidates, |(minor, _)| Some((13, *minor))).unwrap();
+        assert_eq!(best.0, 5);
     }
 
-    struct FixedLinker(Vec<u8>);
+    pub(crate) struct FixedLinker(pub(crate) Vec<u8>);
 
     impl CubinLinker for FixedLinker {
         fn label(&self) -> String {
@@ -3702,7 +3513,7 @@ mod tests {
         }
     }
 
-    fn two_module_fixture(
+    pub(crate) fn two_module_fixture(
         in_a: Vec<u8>,
         in_b: Vec<u8>,
     ) -> (Vec<String>, BTreeMap<String, Arc<[u8]>>, Vec<Kernel>, Vec<wire::Function>) {
@@ -3758,11 +3569,11 @@ mod tests {
 
     #[test]
     fn consolidate_stateless_modules_links_stateless_and_preserves_stateful_and_explicit() {
-        let m0 = consolidation_fixture_cubin(ET_EXEC, 120, &[], &["kern_a"]);
-        let m1 = consolidation_fixture_cubin(ET_EXEC, 120, &[], &["kern_b"]);
+        let m0 = executable(&["kern_a"]);
+        let m1 = executable(&["kern_b"]);
         // Colliding global symbol `kern_a` must split into a separate bucket instead of colliding.
-        let m2_collide = consolidation_fixture_cubin(ET_EXEC, 120, &[], &["kern_a"]);
-        let m3 = consolidation_fixture_cubin(ET_EXEC, 120, &[], &["kern_c"]);
+        let m2_collide = executable(&["kern_a"]);
+        let m3 = executable(&["kern_c"]);
         // Stateful module with .nv.global must remain standalone.
         let m_stateful = consolidation_fixture_cubin(
             ET_EXEC,
@@ -3823,8 +3634,7 @@ mod tests {
             &mut kernels,
             &mut functions,
             &linker,
-        )
-        .unwrap();
+        );
 
         // mod-0, mod-1, mod-3 pack into one fat cubin (kern_a, kern_b, kern_c);
         // mod-2 (colliding kern_a) stays standalone (bucket of 1 < min_modules_to_link=2);
@@ -3897,8 +3707,7 @@ mod tests {
                 &mut kernels,
                 &mut functions,
                 &linker,
-            )
-            .unwrap();
+            );
             assert_eq!(
                 stats,
                 ConsolidationStats {
@@ -4177,7 +3986,8 @@ mod tests {
         );
         assert!(prepare_for_link(&underflow).is_err());
 
-        // Non-zero stack frame on ET_EXEC must be rejected (ET_REL is allowed).
+        // A second conversion must not subtract the reserved shared memory twice.
+        assert!(prepare_for_link(&rel).is_err());
         let stack_exec = rich_cubin_fixture(
             ET_EXEC,
             e_flags,
@@ -4186,14 +3996,6 @@ mod tests {
             &[],
         );
         assert!(prepare_for_link(&stack_exec).is_err());
-        let stack_rel = rich_cubin_fixture(
-            ET_REL,
-            e_flags,
-            &[("k_frame", None, Some((0x100, 0x100, 24)))],
-            &[],
-            &[],
-        );
-        assert!(prepare_for_link(&stack_rel).is_ok());
 
         // Pure Mercury cubin (EF_CUDA_MERCURY or SHT_CUDA_MERC_SYMTAB) must be rejected.
         let merc_flag = rich_cubin_fixture(
@@ -4227,54 +4029,6 @@ mod tests {
         assert_eq!(sm89_info.sm_arch, Some(89));
         assert!(!sm89_info.is_pure_mercury);
         assert!(prepare_for_link(&legacy_sm89).is_ok());
-
-        // ET_REL parity MUST reject frame-only output (missing both min_stack_size and max_stack_size).
-        let inp_rel = FunctionNvInfoAttrs {
-            frame_size: Some(0x80),
-            min_stack_size: None,
-            max_stack_size: Some(0),
-            regcount: Some(24),
-            has_conflicting_duplicate: false,
-        };
-        let frame_only_out = FunctionNvInfoAttrs {
-            frame_size: Some(0x80),
-            min_stack_size: None,
-            max_stack_size: None,
-            regcount: Some(24),
-            has_conflicting_duplicate: false,
-        };
-        assert!(!nv_info_parity_matches(ET_REL, Some(&inp_rel), Some(&frame_only_out)));
-
-        // ET_REL link finalization may raise or first record the maximum call-tree stack size
-        // and may omit a placeholder 0 maximum, but never lowers or drops a recorded one.
-        let with_max = |max_stack_size| FunctionNvInfoAttrs {
-            frame_size: Some(0x80),
-            min_stack_size: Some(0x80),
-            max_stack_size,
-            regcount: Some(24),
-            has_conflicting_duplicate: false,
-        };
-        for (before, after, accepted) in [
-            (Some(0), Some(0x200), true),
-            (None, Some(0x200), true),
-            (Some(0x100), Some(0x200), true),
-            (Some(0x100), Some(0x100), true),
-            (Some(0), None, true),
-            (Some(0x200), Some(0x100), false),
-            (Some(0x100), None, false),
-        ] {
-            assert_eq!(
-                nv_info_parity_matches(ET_REL, Some(&with_max(before)), Some(&with_max(after))),
-                accepted,
-                "max stack {before:?} -> {after:?}"
-            );
-        }
-        // Finalized inputs keep every attribute exactly.
-        assert!(!nv_info_parity_matches(
-            ET_EXEC,
-            Some(&with_max(Some(0))),
-            Some(&with_max(Some(0x200)))
-        ));
     }
 
     #[test]
@@ -4354,8 +4108,7 @@ mod tests {
             &mut kernels,
             &mut functions,
             &linker,
-        )
-        .unwrap();
+        );
         assert_eq!(
             stats,
             ConsolidationStats {
@@ -4453,8 +4206,7 @@ mod tests {
                 &mut kernels,
                 &mut functions,
                 &linker,
-            )
-            .unwrap();
+            );
             assert_eq!(stats.fat_cubins, 0);
             assert_eq!((stats.fallback_modules, stats.failed_buckets), (2, 1));
             assert!(modules.contains_key("m0") && modules.contains_key("m1"));
@@ -4479,7 +4231,7 @@ mod tests {
         let e_flags = 0x0600_7802;
         let with_extra = |section: &str, data: &[u8]| {
             rich_cubin_fixture(
-                ET_REL,
+                ET_EXEC,
                 e_flags,
                 &[("ka", None, Some((0, 0, 12)))],
                 &[(section, SHT_CUDA_INFO, 0, data, 0)],
@@ -4535,21 +4287,6 @@ mod tests {
             assert_eq!(needs.get("ka"), Some(&None));
         }
 
-        let bounded = FunctionNvInfoAttrs {
-            frame_size: Some(0x100),
-            min_stack_size: Some(0x100),
-            max_stack_size: Some(0),
-            regcount: Some(24),
-            has_conflicting_duplicate: false,
-        };
-        let unbounded_min = FunctionNvInfoAttrs {
-            min_stack_size: Some(UNBOUNDED_STACK_SENTINEL),
-            ..bounded.clone()
-        };
-        assert!(nv_info_parity_matches(ET_REL, Some(&bounded), Some(&bounded)));
-        assert!(!nv_info_parity_matches(ET_REL, Some(&bounded), Some(&unbounded_min)));
-        assert!(!nv_info_parity_matches(ET_EXEC, Some(&unbounded_min), Some(&unbounded_min)));
-
         // Differing duplicate records keep the largest value, as Helios does, and mark the
         // symbol conflicting on either side of a link.
         let regcount_conflict = with_extra(
@@ -4559,18 +4296,11 @@ mod tests {
         let info = inspect_for_consolidation(&regcount_conflict).unwrap();
         assert!(info.has_conflicting_nv_info() && !info.has_malformed_nv_info);
         assert_eq!(info.nv_info_attrs["ka"].regcount, Some(64));
-        let conflicting = FunctionNvInfoAttrs {
-            has_conflicting_duplicate: true,
-            ..bounded.clone()
-        };
-        assert!(!nv_info_parity_matches(ET_REL, Some(&conflicting), Some(&bounded)));
-        assert!(!nv_info_parity_matches(ET_REL, Some(&bounded), Some(&conflicting)));
 
-        // A relocatable module with conflicting records stays standalone before linking, so
-        // its sibling has no link partner and no link is attempted.
+        // Conflicting records exclude the input without failing its sibling's bucket.
         let (discovered, mut modules, mut kernels, mut functions) = two_module_fixture(
             regcount_conflict,
-            rich_cubin_fixture(ET_REL, e_flags, &[("kb", None, Some((0, 0, 14)))], &[], &[]),
+            rich_cubin_fixture(ET_EXEC, e_flags, &[("kb", None, Some((0, 0, 14)))], &[], &[]),
         );
         let linker = FixedLinker(Vec::new());
         let stats = consolidate_stateless_modules(
@@ -4579,8 +4309,7 @@ mod tests {
             &mut kernels,
             &mut functions,
             &linker,
-        )
-        .unwrap();
+        );
         assert_eq!(
             stats,
             ConsolidationStats {
@@ -4593,41 +4322,27 @@ mod tests {
     }
 
     #[test]
-    fn bucketing_separates_elf_types_and_excludes_undersized_shared_sections() {
-        struct CountingLinker(std::sync::atomic::AtomicUsize);
-        impl CubinLinker for CountingLinker {
-            fn label(&self) -> String {
-                "counting test linker".to_owned()
-            }
-
-            fn link_cubins(&self, _arch: &str, _inputs: &[(&str, &[u8])]) -> ExportResult<Vec<u8>> {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Err(invalid("singleton buckets are never linked"))
-            }
-        }
+    fn bucketing_excludes_non_executables_and_undersized_shared_sections() {
         let e_flags = 0x0600_7802;
-        let (discovered, mut modules, mut kernels, mut functions) = two_module_fixture(
-            rich_cubin_fixture(ET_REL, e_flags, &[("ka", None, Some((0, 0, 12)))], &[], &[]),
-            rich_cubin_fixture(ET_EXEC, e_flags, &[("kb", None, Some((0, 0, 14)))], &[], &[]),
-        );
-        let linker = CountingLinker(std::sync::atomic::AtomicUsize::new(0));
-        let stats = consolidate_stateless_modules(
-            &discovered,
-            &mut modules,
-            &mut kernels,
-            &mut functions,
-            &linker,
-        )
-        .unwrap();
-        assert_eq!(
-            stats,
-            ConsolidationStats {
-                eligible_modules: 2,
-                singleton_modules: 2,
-                ..ConsolidationStats::default()
-            }
-        );
-        assert_eq!(linker.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        const ET_DYN: u16 = 3;
+        for kind in [ET_REL, ET_DYN] {
+            let (discovered, mut modules, mut kernels, mut functions) = two_module_fixture(
+                rich_cubin_fixture(kind, e_flags, &[("ka", None, Some((0, 0, 12)))], &[], &[]),
+                rich_cubin_fixture(kind, e_flags, &[("kb", None, Some((0, 0, 14)))], &[], &[]),
+            );
+            let original = modules.clone();
+            let stats = consolidate_stateless_modules(
+                &discovered,
+                &mut modules,
+                &mut kernels,
+                &mut functions,
+                &FixedLinker(Vec::new()),
+            );
+            assert_eq!(stats, ConsolidationStats::default());
+            assert_eq!(modules, original);
+            assert_eq!(kernels[0].module, "m0");
+            assert_eq!(functions[1].module, "m1");
+        }
 
         // A `.nv.shared.kc` section smaller than `.nv.reservedSmem.cap` keeps only its own
         // module standalone; its siblings still link.
@@ -4673,8 +4388,7 @@ mod tests {
             &mut kernels,
             &mut functions,
             &FixedLinker(linked),
-        )
-        .unwrap();
+        );
         assert_eq!(
             stats,
             ConsolidationStats {
@@ -4691,7 +4405,7 @@ mod tests {
     }
 
     #[test]
-    fn post_link_verification_checks_structure_and_helios_stack_bounds_for_et_rel_buckets() {
+    fn post_link_verification_checks_structure_and_helios_stack_bounds() {
         let e_flags = 0x0600_7802;
         let crs_unbounded =
             sval_records(&[(EIATTR_CRS_STACK_SIZE, &UNBOUNDED_STACK_SENTINEL.to_le_bytes())]);
@@ -4708,8 +4422,8 @@ mod tests {
         };
         let run = |output: Vec<u8>| {
             let (discovered, mut modules, mut kernels, mut functions) = two_module_fixture(
-                rich_cubin_fixture(ET_REL, e_flags, &[("ka", None, Some((0, 0, 12)))], &[], &[]),
-                rich_cubin_fixture(ET_REL, e_flags, &[("kb", None, Some((0, 0, 14)))], &[], &[]),
+                rich_cubin_fixture(ET_EXEC, e_flags, &[("ka", None, Some((0, 0, 12)))], &[], &[]),
+                rich_cubin_fixture(ET_EXEC, e_flags, &[("kb", None, Some((0, 0, 14)))], &[], &[]),
             );
             let stats = consolidate_stateless_modules(
                 &discovered,
@@ -4717,19 +4431,30 @@ mod tests {
                 &mut kernels,
                 &mut functions,
                 &FixedLinker(output),
-            )
-            .unwrap();
+            );
             (stats, modules, functions)
         };
 
-        // A linked call-tree bound may grow up to the 1 MiB Helios stack ceiling.
-        let ceiling = helios_core::runtime_core::MAX_KERNEL_STACK_BYTES as u32;
-        for ka_min in [0, ceiling] {
-            let (stats, modules, functions) = run(linked(ka_min, &[], &[]));
-            assert_eq!(stats.fat_cubins, 1);
-            assert_eq!(functions[0].module, "fat-cubin-sm120-0");
-            assert_helios_bounds_every_function(&modules, &functions);
-        }
+        let (stats, modules, functions) = run(linked(0, &[], &[]));
+        assert_eq!(stats.fat_cubins, 1);
+        assert_helios_bounds_every_function(&modules, &functions);
+
+        // Conflicts outside the requested entry points invalidate the entire image.
+        let conflict = sval_records(&[
+            (EIATTR_REGCOUNT, &symbol_value(3, 12)),
+            (EIATTR_REGCOUNT, &symbol_value(3, 16)),
+        ]);
+        let (stats, modules, functions) = run(linked(
+            0,
+            &[(".nv.info", SHT_CUDA_INFO, 0, &conflict, 0)],
+            &[("extra", (STB_GLOBAL << 4) | STT_FUNC, 4, 0, 0)],
+        ));
+        assert_eq!(stats.fallback_modules, 2);
+        assert!(
+            stats.first_failure.unwrap().contains("linked image has conflicting .nv.info")
+        );
+        assert_eq!(functions[0].module, "m0");
+        assert_eq!(modules.len(), 2);
 
         // `.nv.prototype` without a `CG_ICALL` call-graph subsection: Helios rejects the module.
         let prototype = linked(0, &[(".nv.prototype", SHT_CUDA_PROTOTYPE, 0, &[0; 8], 0)], &[]);
@@ -4742,8 +4467,8 @@ mod tests {
         // Unbounded minimum stack and CRS stack sentinels.
         let min_unbounded = linked(UNBOUNDED_STACK_SENTINEL, &[], &[]);
         let crs = linked(0, &[(".nv.info.ka", SHT_CUDA_INFO, 0, &crs_unbounded, 0)], &[]);
-        // A linked bound above the Helios stack ceiling.
-        let over_ceiling = linked(ceiling + 1, &[], &[]);
+        // Local memory changes the Helios bound without changing `.nv.info`.
+        let local = linked(0, &[(".nv.local.ka", SHT_NOBITS, 0, &[], 16)], &[]);
         // A linked kernel without a stack record.
         let kb_unrecorded = rich_cubin_fixture(
             ET_EXEC,
@@ -4752,7 +4477,9 @@ mod tests {
             &[],
             &[],
         );
-        for output in [prototype, xindex, min_unbounded, crs, over_ceiling, kb_unrecorded] {
+        for output in [
+            prototype, xindex, min_unbounded, crs, local, linked(1, &[], &[]), kb_unrecorded,
+        ] {
             let (stats, modules, functions) = run(output);
             assert_eq!(stats.fat_cubins, 0);
             assert_eq!((stats.fallback_modules, stats.failed_buckets), (2, 1));
@@ -4760,83 +4487,33 @@ mod tests {
             assert_eq!(functions[0].module, "m0");
         }
 
-        // A standalone kernel without a Helios stack bound fails verification, so its module
-        // stays out of every bucket instead of failing the link of its siblings.
-        assert!(!helios_stack_need_preserved(ET_REL, None, Some(&Some(0))));
-        assert!(!helios_stack_need_preserved(ET_REL, Some(&None), Some(&Some(0))));
-        let (discovered, mut modules, mut kernels, mut functions) = two_module_fixture(
-            rich_cubin_fixture(ET_REL, e_flags, &[("ka", None, None)], &[], &[]),
-            rich_cubin_fixture(ET_REL, e_flags, &[("kb", None, Some((0, 0, 14)))], &[], &[]),
-        );
-        let stats = consolidate_stateless_modules(
-            &discovered,
-            &mut modules,
-            &mut kernels,
-            &mut functions,
-            &FixedLinker(linked(0, &[], &[])),
-        )
-        .unwrap();
-        assert_eq!(
-            stats,
-            ConsolidationStats {
-                eligible_modules: 1,
-                singleton_modules: 1,
-                ..ConsolidationStats::default()
-            }
-        );
-        assert_eq!(functions[0].module, "m0");
-    }
-
-    #[test]
-    fn et_rel_shared_memory_parity_accounts_for_the_reserved_cap_added_by_link_finalization() {
-        let e_flags = 0x0600_7802;
-        // Relocatable inputs reference `.nv.reservedSmem.cap` as an undefined weak symbol. `ka`
-        // declares 0x40 bytes of static shared memory; `kb` declares none.
-        let input_cap = [(".nv.reservedSmem.cap", (STB_WEAK << 4) | 1, 0, 0x400, 4)];
-        let linked_cap = [(".nv.reservedSmem.cap", (STB_GLOBAL << 4) | 1, 0, 0x400, 4)];
-        let fat_cubins = |ka_linked: Option<u64>, kb_linked: Option<u64>| {
-            let (discovered, mut modules, mut kernels, mut functions) = two_module_fixture(
-                rich_cubin_fixture(
-                    ET_REL,
-                    e_flags,
-                    &[("ka", Some(0x40), Some((0, 0, 12)))],
-                    &[],
-                    &input_cap,
-                ),
-                rich_cubin_fixture(ET_REL, e_flags, &[("kb", None, Some((0, 0, 14)))], &[], &input_cap),
-            );
-            let linked = rich_cubin_fixture(
+        // A missing or excessive standalone bound excludes only that module.
+        let excessive = helios_core::runtime_core::MAX_KERNEL_STACK_BYTES + 1;
+        for input in [
+            rich_cubin_fixture(ET_EXEC, e_flags, &[("ka", None, None)], &[], &[]),
+            rich_cubin_fixture(
                 ET_EXEC,
                 e_flags,
-                &[("ka", ka_linked, Some((0, 0, 12))), ("kb", kb_linked, Some((0, 0, 14)))],
+                &[("ka", None, Some((0, 0, 12)))],
+                &[(".nv.local.ka", SHT_NOBITS, 0, &[], excessive)],
                 &[],
-                &linked_cap,
+            ),
+        ] {
+            let (discovered, mut modules, mut kernels, mut functions) = two_module_fixture(
+                input,
+                rich_cubin_fixture(ET_EXEC, e_flags, &[("kb", None, Some((0, 0, 14)))], &[], &[]),
             );
-            consolidate_stateless_modules(
+            let stats = consolidate_stateless_modules(
                 &discovered,
                 &mut modules,
                 &mut kernels,
                 &mut functions,
-                &FixedLinker(linked),
-            )
-            .unwrap()
-            .fat_cubins
-        };
-        // Finalization adds the cap once to `ka`'s static region; `kb` keeps no section.
-        assert_eq!(fat_cubins(Some(0x440), None), 1);
-        // A missing or doubled cap, a dropped section, or a section `kb` did not declare.
-        for (ka, kb) in [
-            (Some(0x40), None),
-            (Some(0x840), None),
-            (None, None),
-            (Some(0x440), Some(0x400)),
-            (Some(0x440), Some(0)),
-        ] {
-            assert_eq!(fat_cubins(ka, kb), 0, "ka {ka:?}, kb {kb:?}");
+                &FixedLinker(linked(0, &[], &[])),
+            );
+            assert_eq!(stats.eligible_modules, 1);
+            assert_eq!(stats.singleton_modules, 1);
+            assert_eq!(functions[0].module, "m0");
         }
-        // Finalized inputs already include the cap and must keep their exact size.
-        assert!(shared_size_preserved(ET_EXEC, 0x400, Some(&0x440), Some(&0x440)));
-        assert!(!shared_size_preserved(ET_EXEC, 0x400, Some(&0x40), Some(&0x440)));
     }
 
     /// Driver entry points for loading and launching cubins in the real-linker test.
@@ -4908,14 +4585,13 @@ mod tests {
 
         /// Load `image`, then return `(shared bytes, local bytes, registers)` of `symbol` and its
         /// `int` output after one launch with `threads` threads, `dynamic_shared` bytes of
-        /// dynamic shared memory, and an optional trailing `int` argument.
+        /// dynamic shared memory.
         fn run(
             &self,
             image: &[u8],
             symbol: &str,
             threads: u32,
             dynamic_shared: u32,
-            scalar: Option<i32>,
         ) -> ((c_int, c_int, c_int), Vec<i32>) {
             unsafe {
                 let mut module = std::ptr::null_mut();
@@ -4933,11 +4609,7 @@ mod tests {
                 let bytes = threads as usize * 4;
                 let mut output = 0u64;
                 assert_eq!((self.alloc)(&mut output, bytes), 0);
-                let mut scalar_value = scalar.unwrap_or(0);
-                let mut params: Vec<*mut c_void> = vec![(&raw mut output).cast()];
-                if scalar.is_some() {
-                    params.push((&raw mut scalar_value).cast());
-                }
+                let mut params: [*mut c_void; 1] = [(&raw mut output).cast()];
                 assert_eq!(
                     (self.launch)(
                         function,
@@ -4966,9 +4638,8 @@ mod tests {
 
     /// Requires `FLARE_RUN_CUDA_TESTS=1`, a loadable `libnvJitLink` and `libnvrtc`, and an SM120
     /// device 0. Each fat cubin must pass Helios stack analysis, load through the CUDA driver with
-    /// the shared-memory, local-memory, and register attributes of the standalone module (only
-    /// shared memory for kernels linked from relocatable objects, whose register allocation the
-    /// link redoes), and compute the standalone kernel's output.
+    /// the shared-memory, local-memory, and register attributes of the standalone module,
+    /// and compute the standalone kernel's output.
     #[test]
     fn real_nvjitlink_consolidates_sm120_cubins_offline_with_smem_and_stack_parity() {
         if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
@@ -4979,7 +4650,7 @@ mod tests {
         let version = nvjitlink
             .version()
             .expect("libnvJitLink must report its version through nvJitLinkVersion");
-        let linker: &dyn CubinLinker = &nvjitlink;
+        let linker = &nvjitlink;
         let driver = TestDriver::current_device_zero();
         type NvrtcCreateFn = unsafe extern "C" fn(
             *mut *mut c_void,
@@ -5006,13 +4677,13 @@ mod tests {
                                     block: u32,
                                     dynamic_shared: u32,
                                     expected: &[i32]| {
-            let (attributes, output) = driver.run(standalone, symbol, block, dynamic_shared, None);
-            let (fat_attributes, fat_output) = driver.run(fat, symbol, block, dynamic_shared, None);
+            let (attributes, output) = driver.run(standalone, symbol, block, dynamic_shared);
+            let (fat_attributes, fat_output) = driver.run(fat, symbol, block, dynamic_shared);
             assert_eq!(fat_attributes, attributes, "{symbol} driver attributes");
             assert_eq!(output, expected, "{symbol} standalone output");
             assert_eq!(fat_output, expected, "{symbol} fat cubin output");
         };
-        let compile_cubin = |src: &str, arch: &str, reloc: bool| -> Vec<u8> {
+        let compile_cubin = |src: &str| -> Vec<u8> {
             let create = *unsafe { nvrtc.get::<NvrtcCreateFn>(b"nvrtcCreateProgram\0").unwrap() };
             let compile = *unsafe { nvrtc.get::<NvrtcCompileFn>(b"nvrtcCompileProgram\0").unwrap() };
             let get_sz = *unsafe { nvrtc.get::<NvrtcGetSizeFn>(b"nvrtcGetCUBINSize\0").unwrap() };
@@ -5034,12 +4705,8 @@ mod tests {
                 },
                 0
             );
-            let mut opts_owned = vec![CString::new(format!("--gpu-architecture={arch}")).unwrap()];
-            if reloc {
-                opts_owned.push(CString::new("--relocatable-device-code=true").unwrap());
-            }
-            let opts: Vec<*const c_char> = opts_owned.iter().map(|s| s.as_ptr()).collect();
-            assert_eq!(unsafe { compile(prog, opts.len() as c_int, opts.as_ptr()) }, 0);
+            let opts = [c"--gpu-architecture=sm_120a".as_ptr()];
+            assert_eq!(unsafe { compile(prog, 1, opts.as_ptr()) }, 0);
             let mut sz = 0usize;
             assert_eq!(unsafe { get_sz(prog, &mut sz) }, 0);
             let mut buf = vec![0u8; sz];
@@ -5071,9 +4738,9 @@ mod tests {
 
         let plain_a_src = r#"extern "C" __global__ void fat_plain_a(int *x) { x[threadIdx.x] = threadIdx.x + 1; }"#;
         let plain_b_src = r#"extern "C" __global__ void fat_plain_b(int *x) { x[threadIdx.x] = threadIdx.x + 2; }"#;
-        let img_pa = strip_debug(&compile_cubin(plain_a_src, "sm_120a", false)).unwrap();
-        let img_pb = strip_debug(&compile_cubin(plain_b_src, "sm_120a", false)).unwrap();
-        let img_frame = strip_debug(&compile_cubin(frame_src, "sm_120a", false)).unwrap();
+        let img_pa = strip_debug(&compile_cubin(plain_a_src)).unwrap();
+        let img_pb = strip_debug(&compile_cubin(plain_b_src)).unwrap();
+        let img_frame = strip_debug(&compile_cubin(frame_src)).unwrap();
         let in_frame_info = inspect_for_consolidation(&img_frame).unwrap();
         assert!(in_frame_info.has_nonzero_stack_or_calls);
 
@@ -5101,8 +4768,7 @@ mod tests {
             &mut kerns_plain,
             &mut funcs_plain,
             linker,
-        )
-        .unwrap();
+        );
         assert_eq!(
             (stats_plain.consolidated_modules, stats_plain.fat_cubins),
             (2, 1),
@@ -5141,8 +4807,8 @@ mod tests {
         //    with exact 0x400 / 0x440 .nv.shared parity (never doubled to 0x800 / 0x840) on
         //    linker version 13.5 or later. Earlier libnvJitLink versions drop .nv.shared sections
         //    when re-linking converted ET_EXEC inputs, so the bucket must stay standalone.
-        let img_dyn = strip_debug(&compile_cubin(dyn99_src, "sm_120a", false)).unwrap();
-        let img_stat = strip_debug(&compile_cubin(stat64_src, "sm_120a", false)).unwrap();
+        let img_dyn = strip_debug(&compile_cubin(dyn99_src)).unwrap();
+        let img_stat = strip_debug(&compile_cubin(stat64_src)).unwrap();
         let in_dyn_info = inspect_for_consolidation(&img_dyn).unwrap();
         let in_stat_info = inspect_for_consolidation(&img_stat).unwrap();
         assert_eq!(in_dyn_info.shared_section_sizes.get("fat_dyn99"), Some(&0x400));
@@ -5167,8 +4833,7 @@ mod tests {
             &mut kernels,
             &mut functions,
             linker,
-        )
-        .unwrap();
+        );
         assert_eq!(
             stats.fat_cubins == 1,
             version >= (13, 5),
@@ -5215,139 +4880,6 @@ mod tests {
             assert_eq!(stats.consolidated_modules, 0);
             assert_eq!(stats.fallback_modules, 2);
             assert!(modules.contains_key("m_dyn") && modules.contains_key("m_stat"));
-        }
-
-        // Genuine ET_REL stack-frame cubin consolidates cleanly with matching reserved-SMEM
-        // profile and preserves exact frame/stack parity (unlike ET_EXEC re-linking)!
-        let plain_src = r#"extern "C" __global__ void fat_plain(int *x) { x[threadIdx.x] = threadIdx.x; }"#;
-        let rel_plain = compile_cubin(plain_src, "sm_120a", true);
-        let rel_frame = compile_cubin(frame_src, "sm_120a", true);
-        let in_rel_frame_info = inspect_for_consolidation(&rel_frame).unwrap();
-        let disc_rel = vec!["r_plain".to_owned(), "r_frame".to_owned()];
-        let mut mods_rel: BTreeMap<String, Arc<[u8]>> = BTreeMap::from([
-            ("r_plain".to_owned(), Arc::from(rel_plain)),
-            ("r_frame".to_owned(), Arc::from(rel_frame)),
-        ]);
-        let mut kerns_rel = vec![
-            Kernel { function: 1, module: "r_plain".into(), arguments: vec![] },
-            Kernel { function: 2, module: "r_frame".into(), arguments: vec![] },
-        ];
-        let mut funcs_rel = vec![
-            wire::Function { module: "r_plain".into(), symbol: "fat_plain".into(), parameter_sizes: vec![8], attributes: vec![] },
-            wire::Function { module: "r_frame".into(), symbol: "fat_frame".into(), parameter_sizes: vec![8, 4], attributes: vec![] },
-        ];
-        let stats_rel = consolidate_stateless_modules(
-            &disc_rel,
-            &mut mods_rel,
-            &mut kerns_rel,
-            &mut funcs_rel,
-            linker,
-        )
-        .unwrap();
-        assert_eq!(
-            (stats_rel.consolidated_modules, stats_rel.fat_cubins),
-            (2, 1),
-            "{} {stats_rel:?}",
-            linker.label()
-        );
-        assert_helios_bounds_every_function(&mods_rel, &funcs_rel);
-        let fat_rel = mods_rel.get("fat-cubin-sm120-0").unwrap();
-        // Relocatable inputs cannot load standalone, so outputs are checked against the kernel
-        // definitions: `fat_frame(x, n)` stores `2 * (n + t)` for thread `t` because
-        // `stack_helper(v)` returns `v + (v & 63)` and `v < 64`.
-        let (_, plain_output) = driver.run(fat_rel, "fat_plain", 32, 0, None);
-        assert_eq!(plain_output, threads(32, |t| t));
-        let ((_, frame_local_bytes, _), frame_output) =
-            driver.run(fat_rel, "fat_frame", 32, 0, Some(5));
-        assert_eq!(frame_output, threads(32, |t| 2 * (5 + t)));
-        assert!(frame_local_bytes >= 0x100);
-        let fat_rel_info = inspect_for_consolidation(fat_rel).unwrap();
-        let fat_frame_attrs = fat_rel_info.nv_info_attrs.get("fat_frame").unwrap();
-        let in_frame_attrs = in_rel_frame_info.nv_info_attrs.get("fat_frame").unwrap();
-        assert_eq!(fat_frame_attrs.frame_size, in_frame_attrs.frame_size);
-        assert!(fat_frame_attrs.min_stack_size.is_some_and(|v| v >= 0x100));
-        assert!(
-            fat_frame_attrs.regcount.unwrap() >= in_frame_attrs.regcount.unwrap()
-        );
-        assert!(fat_rel_info.finalized_text_functions.contains("fat_plain"));
-        assert!(fat_rel_info.finalized_text_functions.contains("fat_frame"));
-
-        // Relocatable static shared-memory kernels consolidate on every tested linker version:
-        // link finalization adds `.nv.reservedSmem.cap` once to the 64 B and 128 B static
-        // regions, so both keep the static shared size of their whole-program standalone
-        // builds. A relocatable `extern __shared__` array is an undefined global symbol until
-        // the link resolves it, so the dynamic shared-memory kernel stays standalone.
-        let stat128_src = r#"extern "C" __global__ void fat_stat128(int *x) {
-            __shared__ int smem[32];
-            smem[threadIdx.x & 31] = 2 * threadIdx.x;
-            __syncthreads();
-            x[threadIdx.x] = smem[threadIdx.x & 31];
-        }"#;
-        let img_stat128 = strip_debug(&compile_cubin(stat128_src, "sm_120a", false)).unwrap();
-        let rel_dyn = compile_cubin(dyn99_src, "sm_120a", true);
-        let rel_stat = compile_cubin(stat64_src, "sm_120a", true);
-        let rel_stat128 = compile_cubin(stat128_src, "sm_120a", true);
-        let in_rel_dyn_info = inspect_for_consolidation(&rel_dyn).unwrap();
-        assert_eq!(in_rel_dyn_info.e_type, ET_REL);
-        assert!(in_rel_dyn_info.has_undef_global_symbols);
-        assert_eq!(
-            inspect_for_consolidation(&rel_stat).unwrap().shared_section_sizes.get("fat_stat64"),
-            Some(&0x40)
-        );
-        assert_eq!(
-            inspect_for_consolidation(&rel_stat128)
-                .unwrap()
-                .shared_section_sizes
-                .get("fat_stat128"),
-            Some(&0x80)
-        );
-        let disc_rel_smem = vec!["r_dyn".to_owned(), "r_stat".to_owned(), "r_stat128".to_owned()];
-        let mut mods_rel_smem: BTreeMap<String, Arc<[u8]>> = BTreeMap::from([
-            ("r_dyn".to_owned(), Arc::from(rel_dyn)),
-            ("r_stat".to_owned(), Arc::from(rel_stat)),
-            ("r_stat128".to_owned(), Arc::from(rel_stat128)),
-        ]);
-        let mut kerns_rel_smem = vec![
-            Kernel { function: 1, module: "r_dyn".into(), arguments: vec![] },
-            Kernel { function: 2, module: "r_stat".into(), arguments: vec![] },
-            Kernel { function: 3, module: "r_stat128".into(), arguments: vec![] },
-        ];
-        let mut funcs_rel_smem = vec![
-            wire::Function { module: "r_dyn".into(), symbol: "fat_dyn99".into(), parameter_sizes: vec![8], attributes: vec![] },
-            wire::Function { module: "r_stat".into(), symbol: "fat_stat64".into(), parameter_sizes: vec![8], attributes: vec![] },
-            wire::Function { module: "r_stat128".into(), symbol: "fat_stat128".into(), parameter_sizes: vec![8], attributes: vec![] },
-        ];
-        let stats_rel_smem = consolidate_stateless_modules(
-            &disc_rel_smem,
-            &mut mods_rel_smem,
-            &mut kerns_rel_smem,
-            &mut funcs_rel_smem,
-            linker,
-        )
-        .unwrap();
-        assert_eq!(
-            (stats_rel_smem.eligible_modules, stats_rel_smem.consolidated_modules),
-            (2, 2),
-            "{stats_rel_smem:?}"
-        );
-        assert_eq!(stats_rel_smem.fat_cubins, 1);
-        assert_eq!(funcs_rel_smem[0].module, "r_dyn");
-        assert_helios_bounds_every_function(&mods_rel_smem, &funcs_rel_smem);
-        let fat_rel_smem = &mods_rel_smem["fat-cubin-sm120-0"];
-        let fat_rel_smem_info = inspect_for_consolidation(fat_rel_smem).unwrap();
-        assert_eq!(fat_rel_smem_info.shared_section_sizes.get("fat_stat64"), Some(&0x440));
-        assert_eq!(fat_rel_smem_info.shared_section_sizes.get("fat_stat128"), Some(&0x480));
-        let whole_program_stat64: &[u8] = &standalone_smem["m_stat"];
-        for (symbol, block, standalone, expected) in [
-            ("fat_stat64", 16, whole_program_stat64, threads(16, |t| t)),
-            ("fat_stat128", 32, img_stat128.as_slice(), threads(32, |t| 2 * t)),
-        ] {
-            let ((standalone_shared, _, _), standalone_output) =
-                driver.run(standalone, symbol, block, 0, None);
-            let ((fat_shared, _, _), output) = driver.run(fat_rel_smem, symbol, block, 0, None);
-            assert_eq!(fat_shared, standalone_shared, "{symbol} static shared bytes");
-            assert_eq!(standalone_output, expected, "{symbol} standalone output");
-            assert_eq!(output, expected, "{symbol} fat cubin output");
         }
     }
 }

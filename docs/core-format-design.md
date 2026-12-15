@@ -267,8 +267,10 @@ strips debug sections and assertion paths, prunes unreferenced kernel
 sections and companion metadata from standard ELF64 cubins, and deduplicates
 stateless discovered modules (no module-level state sections or global/constant
 object symbols, matching parameter sizes and sticky function attributes) both
-before and after stripping/pruning. It then links the remaining stateless
-discovered modules offline into fat cubins named `fat-cubin-sm{N}-{index}`
+before and after stripping/pruning. Only finalized (`ET_EXEC`) stateless
+modules discovered during capture are eligible for offline linking. Relocatable
+(`ET_REL`) inputs stay standalone. Export converts eligible executables to
+temporary relocatable objects for linking into `fat-cubin-sm{N}-{index}`
 using `libnvJitLink`; every function and kernel of a linked module is
 remapped to its fat cubin. On Linux, export uses the first loadable
 `libnvJitLink` file that the dynamic-loader overrides name explicitly: an
@@ -280,7 +282,7 @@ does not substitute for them. Without such a file, and always on Windows,
 export opens every `libnvJitLink` below `CUDA_HOME` and `CUDA_PATH` (`lib64`,
 `lib`, and `targets/*/lib`; `bin/x64` and `bin` on Windows), every
 `nvJitLink_130_0.dll` or `nvJitLink_120_0.dll` in a Windows `PATH` directory,
-every one already mapped into the process,
+libraries listed in `/proc/self/maps` on Linux only,
 `/usr/local/cuda/lib64/libnvJitLink.so`, `/opt/cuda/lib64/libnvJitLink.so`,
 and the bare library names, and links with the one whose `nvJitLinkVersion`
 is highest; on equal versions the earlier location in that order wins, so a
@@ -292,40 +294,32 @@ module capture progress line names the linker and its version and counts the
 eligible modules, the modules linked into fat cubins, the modules left
 without a link partner, and the modules and buckets whose link failed,
 together with the first bucket failure. Modules share a fat cubin only when
-their SM architecture, ELF type, ELF flags, and reserved shared-memory profile
-match and their defined symbols are disjoint, with at most 256 modules and
-16 MiB of input per fat cubin. A finalized (`ET_EXEC`) module stays standalone
-when it has stack frames, call edges, `.nv.prototype`, or a `.nv.shared.<fn>`
-section smaller than its `.nv.reservedSmem.cap`; any module stays standalone
-when it has malformed `.nv.info` stack records, differing duplicate
-frame/stack/register records for one symbol name, an unbounded stack
-sentinel, an invalid symbol table, a stack layout that Helios static stack
-analysis rejects as a whole, or a kernel without a Helios static stack bound
-of at most 1 MiB per thread. Each linked, debug-stripped fat cubin must
-preserve every member kernel's entry section, static shared memory (an
-unchanged `.nv.shared.<fn>` size for finalized inputs; for relocatable inputs,
-the input size plus the `.nv.reservedSmem.cap` that link finalization adds to
-each kernel using shared memory), `.nv.info` attributes (identical for
-finalized inputs; for relocatable inputs, an unchanged frame size and
-register counts, minimum stack sizes, and maximum stack sizes that may grow
-as link finalization bounds the call tree), and a Helios static stack bound
-of at most 1 MiB, equal to the standalone bound for finalized inputs and not
-lower for relocatable inputs. A module alone in its bucket, and every module
-of a bucket that fails linking or this verification, stays standalone, and
-export proceeds without consolidation when no linker is found. A relocatable
-object that declares an `extern __shared__` array carries it as an undefined
-global symbol and stays standalone.
+their SM architecture, ELF flags, and reserved shared-memory profile match
+and their defined symbols are disjoint, with at most 256 modules and 16 MiB
+of input per fat cubin. A module stays standalone if it has stack frames,
+call edges, `.nv.prototype`, a `.nv.shared.<fn>` section smaller than its
+`.nv.reservedSmem.cap`, or a required kernel without a Helios static stack
+bound of at most 1 MiB per thread. Both inputs and linked images must have
+valid symbol tables and `.nv.info` records, no conflicting frame, stack or
+register records for any symbol, and no unbounded stack sentinel. Helios
+must accept the module's stack layout. Each linked, debug-stripped `ET_EXEC`
+image must preserve every required kernel's entry section, `.nv.shared.<fn>`
+size, `.nv.info` frame, stack and register attributes, and Helios stack bound
+exactly. A module alone in its bucket, and every module of a bucket that fails
+linking or verification, stays standalone. Export proceeds without
+consolidation when no linker is found.
 
-Which buckets link depends on the linker version. Linking sm_120a cubins on
-SM120 qualifies the following behavior; other architectures are not
-qualified. `libnvJitLink` rejects cubins produced by a newer `ptxas` as bad
-input, so libnvJitLink 13.2 does not link the cubins that Triton 3.8 compiles
-with its bundled `ptxas-blackwell` 13.3. libnvJitLink 13.2, 13.3, and 13.4
-drop `.nv.shared.<fn>` sizes when re-linking finalized cubins that use shared
-memory, so those buckets fail verification and stay standalone, while
-finalized cubins without shared memory and relocatable objects, including
-relocatable objects with static shared memory, link. libnvJitLink 13.5 links
-both.
+The SM120 linker test compiles `sm_120a` cubins with NVRTC. For
+`libnvJitLink` 13.3 and 13.4, qualification comes from this test, not full
+model exports. Other architectures are not qualified. The results exclude
+cubins rejected by the linker's `ptxas` version check: `libnvJitLink` 13.2
+rejects cubins that Triton 3.8 compiles with `ptxas-blackwell` 13.3, even
+when they use no shared memory.
+
+For compatible inputs, `libnvJitLink` 13.2 through 13.4 link kernels without
+shared memory but drop `.nv.shared.<fn>` sizes when relinking finalized
+kernels that use shared memory. Those buckets fail verification and stay
+standalone. `libnvJitLink` 13.5 links both cases with exact size parity.
 
 Every executable resource (cubin or graph) is one zstd level-3 frame addressed
 by `ExecutableResource.stored` with signed `decoded_nbytes`, `chunk_nbytes` equal
