@@ -1030,7 +1030,6 @@ impl NativeModel {
                 reserve_codec_partition,
                 codec_cubin,
                 free_before_upload,
-                cores.len(),
             )
         })?;
         let summary = super::stack_limit::format_kernel_stack_summary(

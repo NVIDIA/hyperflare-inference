@@ -3732,6 +3732,27 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
 }
 
 #[test]
+fn no_vision_rejects_image_spans_in_initial_and_continued_prompts() {
+    let config = config();
+    let mut data = PromptData {
+        positions: vec![[0; 3], [1; 3], [2; 3]],
+        ..Default::default()
+    };
+    let tokens = [7, 8, 9];
+    validate_prompt_data(&config, &tokens, &data).unwrap();
+    validate_continuation_prompt_data(&config, &tokens, &data, 2).unwrap();
+
+    data.spans.push(0..2);
+    for result in [
+        validate_prompt_data(&config, &tokens, &data),
+        validate_continuation_prompt_data(&config, &tokens, &data, 2),
+    ] {
+        let error = result.expect_err("a text-only prompt cannot contain image spans");
+        assert!(error.to_string().contains("prompt arrays violate prepared geometry"));
+    }
+}
+
+#[test]
 fn no_vision_prefill_packs_negative_one_for_empty_vision_token_indices() {
     let mut disabled = config();
     disabled.contract.vision = crate::model::VisionCapabilities::disabled();
