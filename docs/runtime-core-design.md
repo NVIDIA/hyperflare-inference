@@ -430,8 +430,8 @@ diagnostics; qualification of that contribution is tracked in [TODO.txt](TODO.tx
 [persistent worker graphs](../helios/manifest.md#persistent-worker-graphs) and
 [asynchronous extent transfers](../helios/manifest.md#asynchronous-extent-transfers)
 for ABI rules, SM splitting (`cuDevSmResourceSplit` / CUDA 13.0
-`cuDevSmResourceSplitByCount`), and channel protocols. Two driver and teardown
-constraints govern native loading:
+`cuDevSmResourceSplitByCount`), and channel protocols. Native loading and
+shutdown obey these driver and lifetime constraints:
 
 - `Stream::open` and `Stream::open_lowest_priority` query `cuStreamGetGreenCtx`
   once and route Green Context streams through `cuMemcpyAsync` inside
@@ -445,6 +445,11 @@ constraints govern native loading:
   count individual transfers, not batches. `ModelRuntime` opens the host prefix store
   before constructing `RankExecutor` so `cuModuleLoadData` for embedded GPU
   codec kernels finishes before any persistent worker graph launches.
+- Graph uploads on each rank are batched. On success and on a partial load
+  failure, Helios synchronizes every queued Green Context stream in its own
+  context, restores the primary context, and synchronizes it for null-stream
+  uploads. One stream failure does not prevent attempts on the others.
+  Teardown checks both partition streams again even if no worker started.
 - Multi-rank teardown runs a three-phase cross-rank barrier: (1) every rank
   stops persistent workers and async-transfer workers without short-circuiting
   and synchronizes its CUDA context before freeing shared memory; (2) while
@@ -539,13 +544,15 @@ always keeps:
   runtime-sized (`sizing`) allocations, mapped-host allocations, and
   allocations backing RoCE regions or counters;
 - when a host loads one rank of a multi-host core, every peer allocation and
-  every device allocation exported to peers;
+  every device allocation exported to peers. An export with initialized data
+  keeps the entire owner rank because remote pointer use is not visible locally;
 - relocation targets of kept allocations, transitively.
 
 On multi-rank loads, a device allocation owned by one rank is kept while any
 other rank keeps a peer import of it; when such an allocation carries
-initialized data, its owner rank keeps all of its allocations. `peer_memory`
-entries whose owner allocation was pruned are removed.
+initialized data, its owner rank keeps all of its allocations even if a local
+buffer already pins the owner. `peer_memory` entries whose owner allocation
+was pruned are removed.
 
 Automatic concurrency uses the ordinary KV minimum on resident-only deployments
 and with explicit device-pool limits in named KV modes. For automatic device

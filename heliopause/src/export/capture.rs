@@ -4559,9 +4559,7 @@ pub(crate) fn capture_rank(
     // globals, and allocation contents have been scanned. `Reachability` tracks one rank's
     // address space, so its results apply only to the single rank index this capture builds.
     assert_eq!(output.index.ranks.len(), 1, "rank capture builds exactly one rank index");
-    for graph in &mut output.index.ranks[0].graphs {
-        graph.allocations = reach.graph_allocations(&graph.name, &request.roots);
-    }
+    reach.populate_graph_allocations(&mut output.index.ranks[0].graphs, &request.roots);
     if !request.strided_initializers.is_empty() {
         output.strided_initializers =
             resolve_strided_initializers(&output.allocations, &request.strided_initializers)?;
@@ -4627,13 +4625,18 @@ pub(crate) fn capture_rank(
     super::binding::finish_rank(request, &mut output)?;
     {
         let rank_bundle = &mut output.index.ranks[0];
+        let direct_graph_targets = reach.direct_graph_target_names();
+        let graph_targets = reach.graph_target_names();
+        let module_global_targets = reach.module_global_target_names();
+        let indirect_allocation_targets = reach.indirect_allocation_target_names();
+        let tensor_map_targets = reach.tensor_map_target_names();
         let evidence = DisposableScratchEvidence {
             explicit_roots: &explicit_roots,
-            direct_graph_targets: &reach.direct_graph_targets,
-            graph_targets: &reach.graph_targets,
-            module_global_targets: &reach.module_global_targets,
-            indirect_allocation_targets: &reach.indirect_allocation_targets,
-            tensor_map_targets: &reach.tensor_map_targets,
+            direct_graph_targets: &direct_graph_targets,
+            graph_targets: &graph_targets,
+            module_global_targets: &module_global_targets,
+            indirect_allocation_targets: &indirect_allocation_targets,
+            tensor_map_targets: &tensor_map_targets,
             peer_addresses: &request.peer_addresses,
             peer_mappings: &request.peer_mappings,
             peer_memory: &output.index.peer_memory,
@@ -7431,10 +7434,10 @@ mod tests {
             )?;
             let scratch = scratch_group(&allocations).name.clone();
             let mut reach = Reachability::new(&allocations, &[], &inactive, &[])?;
-            reach.pointer(RANK0_SCRATCH.0 + 0x40)?;
-            assert!(!reach.reached.contains(&scratch));
-            reach.pointer(0x7941_2bc0_0010)?;
-            assert_eq!(reach.reached.contains(&scratch), retained);
+            reach.pointer(RANK0_SCRATCH.0 + 0x40);
+            assert!(!reach.reached().contains(&scratch));
+            reach.pointer(0x7941_2bc0_0010);
+            assert_eq!(reach.reached().contains(&scratch), retained);
         }
         Ok(())
     }
