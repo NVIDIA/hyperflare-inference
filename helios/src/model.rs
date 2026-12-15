@@ -497,6 +497,7 @@ pub fn validate_continuation_prompt_data(
                                     || position >= initial_prompt_tokens
                                     || *i as usize >= initial_prompt_tokens))
                     })))
+        || (!data.spans.is_empty() && !config.contract.vision.enabled())
         || data.spans.windows(2).any(|p| p[0].end > p[1].start)
         || data.spans.iter().any(|s| {
             s.start >= s.end

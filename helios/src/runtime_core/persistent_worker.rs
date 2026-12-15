@@ -4421,7 +4421,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
             owner.load_payload(&files, &core, &phase, 1).unwrap();
             owner
                 .prepare_kernels_with_codec(
-                    &files, &core, &phase, None, true, Some(&codec_cubin), None, 1,
+                    &files, &core, &phase, None, true, Some(&codec_cubin), None,
                 )
                 .unwrap();
             owner.prepare_graphs(&files, &core, &phase).unwrap();
@@ -4982,7 +4982,6 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     true,
                     Some(&codec_cubin),
                     None,
-                    1,
                 )
                 .expect_err("min_compute_sms == total_sms must fail 2-way codec split")
         }
@@ -5020,7 +5019,6 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     true,
                     Some(&codec_cubin),
                     None,
-                    1,
                 )
                 .unwrap();
             owner.prepare_graphs(&files, &core, &phase).unwrap();
@@ -5792,10 +5790,10 @@ extern "C" __global__ void write_slot(int* out, int slot) {
         let _ = std::fs::remove_file(&cu_path);
         let _ = std::fs::remove_file(&cubin_path);
 
-        let kernel_record = |function: u64, slot: i32| {
+        let kernel_record = |slot: i32| {
             let bytes = wire::Node {
                 operation: Some(wire::node::Operation::Kernel(wire::Kernel {
-                    function,
+                    function: 0,
                     grid: vec![1, 1, 1],
                     block: vec![32, 1, 1],
                     shared: 0,
@@ -5825,23 +5823,18 @@ extern "C" __global__ void write_slot(int* out, int slot) {
             record.extend_from_slice(&bytes);
             record
         };
-        // Three modules hold the same cubin so cubin preparation runs on several threads.
         let mut blobs = HashMap::new();
-        for module in 0..3 {
-            blobs.insert(format!("m{module}.cubin"), cubin_bytes.clone());
-        }
-        blobs.insert("g_first".to_string(), kernel_record(0, 0));
-        blobs.insert("g_second".to_string(), kernel_record(1, 1));
-        // The dependency index omits function 2, so this fails after the first two uploads.
-        blobs.insert("g_invalid".to_string(), kernel_record(2, 2));
+        blobs.insert("write_slot.cubin".into(), cubin_bytes);
+        blobs.insert("g_first".to_string(), kernel_record(0));
+        blobs.insert("g_second".to_string(), kernel_record(1));
         let files = TestFiles(blobs);
-        let graph = |name: &str, resource: &str, function: usize| Graph {
+        let graph = |name: &str, resource: &str, functions: Vec<usize>| Graph {
             name: name.into(),
             flags: 0,
             resource: resource.into(),
             node_count: 1,
             edge_count: 0,
-            functions: vec![function],
+            functions,
             min_compute_sms: 0,
             max_cluster_size: 0,
             allocations: vec![],
@@ -5863,22 +5856,18 @@ extern "C" __global__ void write_slot(int* out, int slot) {
                 sizing: None,
                 disposable_scratch: false,
             }],
-            modules: (0..3)
-                .map(|module| Module {
-                    name: format!("m{module}"),
-                    file: format!("m{module}.cubin"),
-                    globals: vec![],
-                })
-                .collect(),
-            functions: (0..3)
-                .map(|id| Function {
-                    id,
-                    module: format!("m{id}"),
-                    symbol: "write_slot".into(),
-                    parameter_sizes: vec![8, 4],
-                    attributes: vec![],
-                })
-                .collect(),
+            modules: vec![Module {
+                name: "slots".into(),
+                file: "write_slot.cubin".into(),
+                globals: vec![],
+            }],
+            functions: vec![Function {
+                id: 0,
+                module: "slots".into(),
+                symbol: "write_slot".into(),
+                parameter_sizes: vec![8, 4],
+                attributes: vec![],
+            }],
             events: vec![],
             graphs,
             context: Context {
@@ -5909,9 +5898,9 @@ extern "C" __global__ void write_slot(int* out, int slot) {
         // Upload to both partitions before the third graph fails. No worker has started, so
         // stopping a persistent worker cannot account for either stream's completion.
         let mut broken = make_core(vec![
-            graph("first", "g_first", 0),
-            graph("second", "g_second", 1),
-            graph("invalid", "g_invalid", 0),
+            graph("first", "g_first", vec![0]),
+            graph("second", "g_second", vec![0]),
+            graph("invalid", "g_first", vec![]),
         ]);
         broken.allocations.push(Allocation {
             name: "stop_flag".into(),
@@ -5944,11 +5933,6 @@ extern "C" __global__ void write_slot(int* out, int slot) {
         let partition = failed.green_partition.as_ref().unwrap();
         assert_eq!(failed.names, ["first", "second"]);
         unsafe {
-            let mut current = std::ptr::null_mut();
-            driver
-                .check("cuCtxGetCurrent", (driver.context_get)(&mut current))
-                .unwrap();
-            assert_eq!(current, failed.context);
             for stream in [partition.worker_stream, partition.compute_stream] {
                 assert!(!stream.is_null());
                 assert_eq!((driver.stream_query)(stream), 0);
@@ -5957,11 +5941,19 @@ extern "C" __global__ void write_slot(int* out, int slot) {
         // Teardown synchronizes the green-context streams before destroying them.
         assert!(failed.drain_execution_context());
         drop(failed);
+        // A failed graph can leave its partition current. Teardown must clear it before reload.
+        unsafe {
+            let mut current = std::ptr::null_mut();
+            driver
+                .check("cuCtxGetCurrent", (driver.context_get)(&mut current))
+                .unwrap();
+            assert!(current.is_null());
+        }
 
-        // Without a failure, both uploads complete behind one synchronization and replay.
+        // Both graphs replay after reloading the valid catalog.
         let (owner, result) = load(&make_core(vec![
-            graph("first", "g_first", 0),
-            graph("second", "g_second", 1),
+            graph("first", "g_first", vec![0]),
+            graph("second", "g_second", vec![0]),
         ]));
         result.unwrap();
         let worker = unsafe { crate::ReplayWorker::new(owner.graph_bundle(), 2).unwrap() };
@@ -6100,7 +6092,7 @@ extern "C" __global__ void stack_256(int* out, int i) {
             owner.allocate(&core, &phase).unwrap();
             owner.load_payload(&files, &core, &phase, 1).unwrap();
             owner
-                .prepare_kernels_with_codec(&files, &core, &phase, None, false, None, None, 1)
+                .prepare_kernels_with_codec(&files, &core, &phase, None, false, None, None)
                 .unwrap();
         }
         let applied = owner
