@@ -2645,7 +2645,8 @@ mod tests {
         encoder
             .apply(0, [call("call_1"), call("call_2")].concat())
             .unwrap();
-        assert!(encoder.tool_limit_reached);
+        assert!(encoder.tool_limit_reached(0));
+        assert!(!encoder.tool_limit_reached(1));
         // The runtime completes choice 1 at EOS; choice 0 reached the tool limit
         // and must be treated as cancelled even if natural EOS wins the race.
         encoder.finish(1, Termination::Eos, 5, 0, None).unwrap();
