@@ -643,14 +643,11 @@ fn probe_published(count: impl Fn(&PublishedProbe) -> u64) {
     });
 }
 
-/// One wait step for a 64-bit word the graph publishes from the GPU, after the caller saw `seen`.
-/// Spins like `wait_backoff` first. After that, on Linux aarch64 with FEAT_WFxT, it parks in `WFET`
-/// with the exclusive monitor armed on `word`; the park returns at once if the whole word already
-/// differs from `seen`, and otherwise when a store may have changed it or the deadline
-/// (`PUBLISHED_WAIT_LIMIT_US`) passes. Elsewhere it yields. It never decides readiness: the
-/// caller reloads the word with Acquire and rechecks cancellation after every step.
+/// Shared step of `wait_published_u64` and `wait_published_u32`. Spins like `wait_backoff` first.
+/// After that, on Linux aarch64 with FEAT_WFxT, it calls `park` with the deadline of one `WFET`
+/// park on the caller's word; elsewhere it yields.
 #[inline]
-fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
+fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
     if *spins < SPIN_ROUNDS {
         std::hint::spin_loop();
         *spins += 1;
@@ -662,54 +659,48 @@ fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
     if crate::execution::host_wait::wfxt_available() {
         #[cfg(test)]
         probe_published(|probe| probe.parks.fetch_add(1, Ordering::Relaxed));
-        // SAFETY: `word` borrows a live AtomicU64, so it stays allocated for the call and is
-        // naturally aligned; the callers document why it is Normal, CPU-coherent memory. WFxT is
-        // available. The park only delays the caller's next Acquire load; the graph's publication
-        // protocol still orders the GPU's stores.
-        unsafe {
-            crate::execution::host_wait::wait_change_wfet_u64(
-                word.as_ptr(),
-                seen,
-                published_wait_deadline(),
-            )
-        };
+        park(published_wait_deadline());
         return;
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
-    let _ = (word, seen);
+    let _ = park;
     thread::yield_now();
+}
+
+/// One wait step for a 64-bit word the graph publishes from the GPU, after the caller saw `seen`.
+/// Past the spin phase, on Linux aarch64 with FEAT_WFxT, it parks in `WFET` with the exclusive
+/// monitor armed on `word`; the park returns at once if the whole word already differs from
+/// `seen`, and otherwise when a store may have changed it or the deadline
+/// (`PUBLISHED_WAIT_LIMIT_US`) passes. Elsewhere it yields. It never decides readiness: the
+/// caller reloads the word with Acquire and rechecks cancellation after every step.
+#[inline]
+fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
+    published_wait_step(spins, |deadline| {
+        // SAFETY: `word` borrows a live AtomicU64, so it stays allocated for the call and is
+        // naturally aligned; the callers document why it is Normal, CPU-coherent memory. The
+        // step calls this only when WFxT is available. The park only delays the caller's next
+        // Acquire load; the graph's publication protocol still orders the GPU's stores.
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        unsafe {
+            crate::execution::host_wait::wait_change_wfet_u64(word.as_ptr(), seen, deadline)
+        };
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        let _ = (word, seen, deadline);
+    });
 }
 
 /// `wait_published_u64` for a 32-bit word.
 #[inline]
 fn wait_published_u32(word: &AtomicU32, seen: u32, spins: &mut u32) {
-    if *spins < SPIN_ROUNDS {
-        std::hint::spin_loop();
-        *spins += 1;
-        return;
-    }
-    #[cfg(test)]
-    probe_published(|probe| probe.steps.fetch_add(1, Ordering::Relaxed));
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    if crate::execution::host_wait::wfxt_available() {
-        #[cfg(test)]
-        probe_published(|probe| probe.parks.fetch_add(1, Ordering::Relaxed));
-        // SAFETY: `word` borrows a live AtomicU32, so it stays allocated for the call and is
-        // naturally aligned; the callers document why it is Normal, CPU-coherent memory. WFxT is
-        // available. The park only delays the caller's next Acquire load; the graph's publication
-        // protocol still orders the GPU's stores.
+    published_wait_step(spins, |deadline| {
+        // SAFETY: as in `wait_published_u64`, for a live, naturally aligned AtomicU32.
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         unsafe {
-            crate::execution::host_wait::wait_change_wfet(
-                word.as_ptr(),
-                seen,
-                published_wait_deadline(),
-            )
+            crate::execution::host_wait::wait_change_wfet(word.as_ptr(), seen, deadline)
         };
-        return;
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
-    let _ = (word, seen);
-    thread::yield_now();
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        let _ = (word, seen, deadline);
+    });
 }
 
 /// Rows warmed per advisory disk micro-batch before re-checking for a ready real gather.
