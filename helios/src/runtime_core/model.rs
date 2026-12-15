@@ -738,6 +738,7 @@ impl LoadCatalog {
             &mut server_config,
             &roce_pinned_addrs,
             Some(&mut peer_memory),
+            cluster.is_some(),
         )?;
         let catalog = Self {
             core_envelope_digest,
