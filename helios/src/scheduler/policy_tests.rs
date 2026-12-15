@@ -3385,7 +3385,7 @@ fn execute_phase(s: &mut RequestScheduler, kind: GraphKind, handle: RequestHandl
 }
 
 #[test]
-fn terminal_snapshot_drains_queued_decode_before_another_submission() {
+fn terminal_snapshot_chains_behind_disjoint_decode_and_blocks_following_submissions() {
     let mut s = engine(2, false);
     s.configure_policy(PolicyConfig::throughput()).unwrap();
     let terminal = add(&mut s, 1, 64, 2);
@@ -3641,7 +3641,7 @@ fn feedback_prefill_tails_progress_before_existing_generations_finish() {
 }
 
 #[test]
-fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
+fn higher_value_init_chains_behind_disjoint_decode_but_never_crosses_its_barrier() {
     let mut s = feedback_window_engine(None, PolicyConfig::throughput());
     set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
     let existing = add(&mut s, 1, 64, 128);
@@ -3674,6 +3674,51 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         gpu_time(plan.estimated_duration_ns()),
     );
     assert!(s.plan().is_none(), "in-flight Init still blocks following work after Decode finishes");
+}
+
+#[test]
+fn grammar_constrained_init_drains_inflight_decode_and_never_crosses_its_barrier() {
+    // Grammar-constrained lanes need an exclusive feedback window, so an Init that would
+    // otherwise chain on a disjoint slot waits for the queue to drain instead.
+    let mut s = feedback_window_engine(None, PolicyConfig::throughput());
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+    let existing = add(&mut s, 1, 64, 128);
+    ready(&mut s, &[existing]);
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Decode);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&plan, fence).unwrap();
+    for capacity in [64, 128, 256, 512] {
+        set_cost(&mut s, GraphKind::Prefill, 1, capacity, MS);
+    }
+    let waiting = add(&mut s, 2, 54, 128);
+    s.request_mut(waiting).unwrap().grammar_constrained = true;
+    let init = s.phase_plan(GraphKind::Init, Some(waiting));
+    assert!(s.plan_requires_feedback(&init));
+    assert!(
+        s.plan_requires_empty_queue(&init),
+        "grammar-constrained Init must drain the in-flight Decode"
+    );
+    assert!(
+        s.plan().is_none(),
+        "refilling decode hides higher-value feedback work"
+    );
+    let finish = s.submissions[&fence].expected_finish_ns;
+    s.advance_to(finish).unwrap();
+    complete_timed(
+        &mut s,
+        &plan,
+        fence,
+        0,
+        true,
+        gpu_time(plan.estimated_duration_ns()),
+    );
+    let feedback = s.plan().unwrap();
+    assert_eq!(feedback.kind, GraphKind::Init);
+    assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
+    let next = Fence(s.submitted.0 + 1);
+    s.commit(&feedback, next).unwrap();
+    assert!(s.plan().is_none(), "feedback still owns the entire window");
 }
 
 #[test]
@@ -8340,11 +8385,11 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
     {
         steps += 1;
         let plan = s.plan().unwrap();
-        // Under age pricing, nonterminal prefill overlaps disjoint decode without draining,
-        // while still capping in-flight prefill frames to 1.
-        if plan.kind == GraphKind::Prefill && !s.plan_requires_feedback(&plan) {
-            assert!(!s.plan_requires_empty_queue(&plan));
-        }
+        // Each step commits and completes before the next plan, so the queue is empty here;
+        // overlap behind in-flight decode is covered by
+        // `disjoint_decode_prefill_ping_pong_chains_without_drain_and_caps_inflight_prefill_at_one`.
+        assert!(s.submissions.is_empty());
+        let throttles_prefill = plan.kind == GraphKind::Prefill && !s.plan_requires_feedback(&plan);
         // Deferred prefill invariant: Prefill(128) must never execute while deferred_prefill is set.
         if plan.kind == GraphKind::Prefill && plan.token_capacity == 128 {
             let req = s.request(plan.lanes[0].request).unwrap();
@@ -8362,6 +8407,12 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
         }
         let fence = Fence(s.submitted.0 + 1);
         s.commit(&plan, fence).unwrap();
+        if throttles_prefill {
+            // Active decoders are age-priced throughout the storm, so the committed
+            // nonterminal Prefill must block any second prefill frame until it completes.
+            assert!(s.prefill_blocked_by_age_priced_limit());
+            assert!(s.plan_requires_empty_queue(&plan));
+        }
         s.advance_to(s.now_ns + dur_ns).unwrap();
         let emitted = if plan.kind.is_prefill() {
             let lane = &plan.lanes[0];

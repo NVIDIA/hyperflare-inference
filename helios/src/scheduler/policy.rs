@@ -3787,7 +3787,10 @@ impl RequestScheduler {
             );
         }
         // Liveness fallback: never leave a backed-off cold seed suppressed if no
-        // actual age-priced service candidate was emitted into `output`.
+        // actual age-priced service candidate was emitted into `output`. The
+        // fallback is skipped only while `prefill_throttled` holds: an in-flight
+        // prefill frame then guarantees progress, and its completion clears the
+        // throttle so the next candidate pass re-evaluates the cold seed.
         if !prefill_throttled && discovery.yield_backed_off_cold_seed
             && !output
                 .iter()

@@ -459,22 +459,39 @@ dependencies without rerunning selection. Cancellation stops selection
 immediately while pinning pages and slots through the last submitted fence.
 
 The transport has two frame slots. Ordinary decode, complete speculative
-generation, and consecutive nonterminal `PREFILL` chunks may fill both only
-when neither reaching prompt completion/conditioned-window limit nor arming or
-landing on a checkpoint cut, and only with no active age-priced stream so
-decoders re-compete after every prefill chunk. `RequestScheduler` separates
-empty-queue admission (`plan_requires_empty_queue`) from trailing feedback
-barriers (`plan_requires_feedback`): `TERMINAL_PREFILL` and sampling `PREFILL`
-tail chunks still set `requires_feedback = true` so nothing can follow them
-until completion, but may chain behind a preceding non-feedback `PREFILL` chunk
-when no age-priced stream, grammar constraint, prompt-logprobs barrier,
+generation, and nonterminal `PREFILL` chunks that neither reach prompt
+completion or the conditioned-window limit nor arm or land on a checkpoint cut
+are non-blocking frames that may fill both. A non-blocking `PREFILL` chunk
+enters the second slot behind a non-blocking `PREFILL` frame, or behind a
+non-blocking `DECODE`, `SPECULATIVE`, or `PREFILL` frame whose request slots are
+disjoint from its own. While any age-priced stream is active, at most one
+prefill frame (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`, or `MIXED`) is
+in flight (`prefill_blocked_by_age_priced_limit`): while one is queued,
+candidate generation withholds `MIXED`, prefill, and packed-prefill candidates
+and skips the backed-off cold-seed liveness fallback, so decoders re-compete
+after every prefill chunk and chain behind it without a drain, but a second
+prefill chunk never queues ahead of them. Completing the prefill frame lifts
+the limit. `RequestScheduler` separates empty-queue admission
+(`plan_requires_empty_queue`) from trailing feedback barriers
+(`plan_requires_feedback`): `TERMINAL_PREFILL` and sampling `PREFILL` tail
+chunks still set `requires_feedback = true` so nothing can follow them until
+completion, but may chain behind a preceding non-feedback `PREFILL` chunk when
+no age-priced stream, grammar constraint, prompt-logprobs barrier,
 already-armed checkpoint capture, completion input, probe, or stale cost barrier
-is active. Armed checkpoint captures record their arming fence so completing an
+is active. The state-lifecycle graphs `INIT`, `RESTORE`, `RESUME`, and
+`SNAPSHOT` (`GraphKind::chains_on_disjoint_slots`) also set
+`requires_feedback = true`, and may chain behind exactly one non-blocking
+`DECODE`, `SPECULATIVE`, or `PREFILL` frame whose request slots are disjoint
+from theirs when no lane is grammar-constrained and no completion input, probe,
+or stale cost barrier applies. Per-request state rows and snapshot rows of
+disjoint slots do not overlap, and both frames replay in submission order on
+the model stream. Armed checkpoint captures record their arming fence so completing an
 earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
 chunk (while still releasing unconsumed captures whose fence has completed).
-`SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, `DIFFUSION_ENCODE`,
-`DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state
-ops, unknown/stale costs, synchronous host-uploaded grammar constraints,
+`SCORED_PREFILL`, `MIXED`, `VISION`, `DIFFUSION_ENCODE`,
+`DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state-lifecycle graphs
+that share a request slot with the queued frame or follow a non-text or
+blocking frame, unknown/stale costs, synchronous host-uploaded grammar constraints,
 copy-only proposals, host-fed pending tokens/committed cursors, history inputs,
 and phase transitions drain the window before replay (graphs declaring
 `ExecutionGraph.grammar_delivery = true` serve asynchronous-grammar requests at
