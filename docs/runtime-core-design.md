@@ -445,11 +445,10 @@ shutdown obey these driver and lifetime constraints:
   count individual transfers, not batches. `ModelRuntime` opens the host prefix store
   before constructing `RankExecutor` so `cuModuleLoadData` for embedded GPU
   codec kernels finishes before any persistent worker graph launches.
-- Graph uploads on each rank are batched. On success and on a partial load
-  failure, Helios synchronizes every queued Green Context stream in its own
-  context, restores the primary context, and synchronizes it for null-stream
-  uploads. One stream failure does not prevent attempts on the others.
-  Teardown checks both partition streams again even if no worker started.
+- Each rank waits for each graph upload to finish before destroying its
+  template and preparing the next graph. Because primary-context synchronization
+  does not cover Green Context streams, teardown checks both partition streams
+  in their own contexts even if loading failed before the worker started.
 - Multi-rank teardown runs a three-phase cross-rank barrier: (1) every rank
   stops persistent workers and async-transfer workers without short-circuiting
   and synchronizes its CUDA context before freeing shared memory; (2) while

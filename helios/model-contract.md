@@ -48,7 +48,7 @@ Under `--no-vision`, the loaded contract replaces `vision` with the disabled
 capability, strips frontend image settings and image token ids, and removes
 dropped vision graphs from `graphs`; text prefill graphs binding an
 `ImageFeatureIndex` input then receive `-1` at every token position (requests
-carrying non-negative vision indices are rejected). Under
+carrying image spans or non-negative vision indices are rejected). Under
 `--max-prefill-chunk`, `prefill_chunk_size` becomes the largest batch-1 general
 prefill capacity not above the limit that a batch-1 scored prefill graph also
 covers when the core captures scored prefill, and graphs exceeding it are

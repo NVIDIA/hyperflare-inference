@@ -168,6 +168,11 @@ matching retained view fail closed); `--no-weights` requires exact cached
 stored-data blobs; neither falls back on missing or incompatible metadata. See
 [native export transfers](runtime-core-design.md#native-export-transfers-and-progress).
 
+`RuntimeCore.write(..., roots=None)` retains every supplied allocation as a
+root of every graph. Passing a narrower set of allocation names lets export
+omit storage unreachable from those roots, captured graphs, module globals,
+and execution bindings.
+
 ## Persistent model tensor storage
 
 Weights and immutable constants use `persistent_empty`, `persistent_zeros`,

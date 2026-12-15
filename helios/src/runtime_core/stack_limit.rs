@@ -996,7 +996,6 @@ pub(super) fn automatic_stack_limit(
 /// Cores without a recorded `CU_LIMIT_STACK_SIZE` entry return `StackNeed::Empty` immediately
 /// without walking ELF sections. Reserving a GPU codec partition without supplying its cubin
 /// fails closed with `StackNeed::Unbounded`.
-#[cfg(test)]
 pub(super) fn analyze_core_stack_need_from_images(
     core: &super::Core,
     module_images: &HashMap<&str, &[u8]>,
@@ -1005,6 +1004,9 @@ pub(super) fn analyze_core_stack_need_from_images(
 ) -> StackNeed {
     if recorded_stack_limit(&core.context.limits).is_none() {
         return StackNeed::Empty;
+    }
+    if reserve_codec_partition && shared_codec_cubin.is_none() {
+        return StackNeed::Unbounded("GPU codec partition reserved without codec cubin".to_owned());
     }
     let used_modules: HashSet<&str> = core
         .functions
@@ -1020,33 +1022,9 @@ pub(super) fn analyze_core_stack_need_from_images(
         };
         stack_needs.insert(module_name, parsed);
     }
-    analyze_core_stack_need_from_parsed(
-        core,
-        &stack_needs,
-        reserve_codec_partition,
-        shared_codec_cubin,
-    )
-}
-
-pub(super) fn analyze_core_stack_need_from_parsed(
-    core: &super::Core,
-    stack_needs: &HashMap<&str, Result<StackNeeds, String>>,
-    reserve_codec_partition: bool,
-    shared_codec_cubin: Option<&[u8]>,
-) -> StackNeed {
-    if recorded_stack_limit(&core.context.limits).is_none() {
-        return StackNeed::Empty;
-    }
-    if reserve_codec_partition && shared_codec_cubin.is_none() {
-        return StackNeed::Unbounded("GPU codec partition reserved without codec cubin".to_owned());
-    }
-    let missing = Err("module is missing from loaded cubins".to_owned());
     let mut uses_vprintf = false;
     let mut peak = match registered_stack_need(core.functions.iter().map(|function| {
-        let entry = stack_needs
-            .get(function.module.as_str())
-            .unwrap_or(&missing)
-            .as_ref();
+        let entry = stack_needs[function.module.as_str()].as_ref();
         (function.symbol.as_str(), entry)
     })) {
         StackNeed::Empty => None,
