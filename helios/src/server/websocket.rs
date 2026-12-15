@@ -8,14 +8,15 @@
 //! continuation state (`previous_response_id`) dropped on disconnect.
 
 use super::{
-    HttpState, admit_generation_with_wake, http, protocol::Protocol, responses::CachedResponse,
+    HttpState, admit_generation_with_wake, http, otlp, protocol::Protocol,
+    responses::CachedResponse,
 };
 use axum::{
     extract::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
@@ -40,15 +41,36 @@ pub(super) fn non_websocket_error() -> Response {
 
 pub(super) async fn responses_websocket(
     State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
     upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    responses_websocket_with_cache_limit(state, upgrade, WEBSOCKET_LOCAL_MAX_BYTES).await
+    let trace_context = state
+        .tracer
+        .as_ref()
+        .and_then(|_| otlp::extract_from_headers(&headers));
+    responses_websocket_with_cache_limit_and_context(
+        state,
+        upgrade,
+        WEBSOCKET_LOCAL_MAX_BYTES,
+        trace_context,
+    )
+    .await
 }
 
+#[cfg(test)]
 pub(super) async fn responses_websocket_with_cache_limit(
     state: Arc<HttpState>,
     upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     local_max_bytes: usize,
+) -> Response {
+    responses_websocket_with_cache_limit_and_context(state, upgrade, local_max_bytes, None).await
+}
+
+async fn responses_websocket_with_cache_limit_and_context(
+    state: Arc<HttpState>,
+    upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    local_max_bytes: usize,
+    trace_context: Option<otlp::IncomingTraceContext>,
 ) -> Response {
     let Ok(ws) = upgrade else {
         return non_websocket_error();
@@ -67,7 +89,7 @@ pub(super) async fn responses_websocket_with_cache_limit(
     let limit = state.max_body_bytes;
     ws.max_message_size(limit)
         .max_frame_size(limit)
-        .on_upgrade(move |socket| serve_socket(state, socket, local_max_bytes))
+        .on_upgrade(move |socket| serve_socket(state, socket, local_max_bytes, trace_context))
 }
 
 fn ws_error_event(status: StatusCode, mut body: Value) -> Value {
@@ -87,7 +109,12 @@ async fn send_ws_error(socket: &mut WebSocket, status: StatusCode, body: Value) 
     socket.send(Message::Text(text.into())).await.is_ok()
 }
 
-async fn serve_socket(state: Arc<HttpState>, mut socket: WebSocket, local_max_bytes: usize) {
+async fn serve_socket(
+    state: Arc<HttpState>,
+    mut socket: WebSocket,
+    local_max_bytes: usize,
+    trace_context: Option<otlp::IncomingTraceContext>,
+) {
     let mut shutdown = state.shutdown_tx.subscribe();
     let mut local_cache: Option<Arc<CachedResponse>> = None;
     loop {
@@ -114,6 +141,7 @@ async fn serve_socket(state: Arc<HttpState>, mut socket: WebSocket, local_max_by
                     &mut local_cache,
                     local_max_bytes,
                     text.into(),
+                    trace_context.as_ref(),
                 )
                 .await
                 {
@@ -152,6 +180,7 @@ async fn handle_text_frame(
     local_cache: &mut Option<Arc<CachedResponse>>,
     local_max_bytes: usize,
     raw_bytes: axum::body::Bytes,
+    trace_context: Option<&otlp::IncomingTraceContext>,
 ) -> bool {
     let parsed: Value = match serde_json::from_slice(&raw_bytes) {
         Ok(value) => value,
@@ -234,6 +263,19 @@ async fn handle_text_frame(
         .first_response
         .observe(admitted_at, state.runtime.metrics_handle());
     let ingress_ns = super::observation::monotonic_ns();
+    let trace = state.tracer.as_ref().map(|tracer| {
+        otlp::ActiveRequestTrace::new(
+            tracer.clone(),
+            Protocol::Responses,
+            true,
+            "/v1/responses",
+            "GET",
+            true,
+            ingress_ns,
+            state.response_model.clone(),
+            trace_context,
+        )
+    });
     let started = match http::start_generation(
         state.clone(),
         Protocol::Responses,
@@ -244,6 +286,7 @@ async fn handle_text_frame(
         local_cache.clone(),
         admitted_at,
         ingress_ns,
+        trace,
     )
     .await
     {

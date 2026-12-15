@@ -100,6 +100,15 @@ impl Configuration {
                 if run.serving.memory_limit.is_none() {
                     run.config_memory_limit = self.memory_limit()?;
                 }
+                if run.otlp_traces_endpoint.is_none() {
+                    run.otlp_traces_endpoint = self.otlp_traces_endpoint().map(str::to_owned);
+                }
+                if run.otlp_traces_protocol.is_none() {
+                    run.otlp_traces_protocol = self.otlp_traces_protocol()?;
+                }
+                if run.otlp_service_name.is_none() {
+                    run.otlp_service_name = self.otlp_service_name()?;
+                }
                 let serving = &mut run.serving;
                 if matches.value_source("kv_cache_limit") != Some(ValueSource::CommandLine) {
                     if let Some(limit) = self.kv_cache_limit()? {
@@ -1473,5 +1482,92 @@ embedding_table_storage = "ram"
             &["recipe"],
         );
         assert_eq!(run_cli.prefix_cache_background_batch_bytes, Some(8 << 20));
+    }
+
+    #[test]
+    fn otlp_trace_configuration_applies_to_run_and_headers_are_preserved() {
+        let text = r#"
+[server]
+otlp_traces_endpoint = "http://collector:4318"
+otlp_traces_protocol = "grpc"
+otlp_service_name = "flare-config"
+
+[server.otlp_traces_headers]
+Authorization = "Bearer token"
+X-Trace = "one"
+"#;
+        let args = ["flare", "run", "model.safetensors"];
+        let (config, run) = configured(text, &args, &[]);
+        assert_eq!(run.otlp_traces_endpoint.as_deref(), Some("http://collector:4318"));
+        assert_eq!(
+            run.otlp_traces_protocol,
+            Some(flare_helios::server::OtlpProtocol::Grpc)
+        );
+        assert_eq!(run.otlp_service_name.as_deref(), Some("flare-config"));
+        assert_eq!(
+            config.otlp_traces_headers().unwrap(),
+            vec![
+                ("Authorization".into(), "Bearer token".into()),
+                ("X-Trace".into(), "one".into()),
+            ]
+        );
+
+        let override_args = [
+            "flare",
+            "run",
+            "model.safetensors",
+            "--otlp-traces-endpoint",
+            "http://override:4318",
+            "--otlp-traces-protocol",
+            "http",
+            "--otlp-service-name",
+            "override",
+            "--otlp-traces-header",
+            "Authorization=CLI",
+            "--otlp-traces-header",
+            "X-Trace=two",
+        ];
+        let (_, overridden) = configured(text, &override_args, &[]);
+        assert_eq!(
+            overridden.otlp_traces_endpoint.as_deref(),
+            Some("http://override:4318")
+        );
+        assert_eq!(
+            overridden.otlp_traces_protocol,
+            Some(flare_helios::server::OtlpProtocol::HttpProtobuf)
+        );
+        assert_eq!(overridden.otlp_service_name.as_deref(), Some("override"));
+        assert_eq!(
+            overridden.otlp_traces_header,
+            vec![
+                ("Authorization".into(), "CLI".into()),
+                ("X-Trace".into(), "two".into()),
+            ]
+        );
+
+        let independent = Configuration::parse(
+            "[server]\notlp_traces_protocol = 'http'\notlp_service_name = 'flare-named'\n",
+        )
+        .unwrap();
+        assert!(independent.otlp_traces().unwrap().is_none());
+        assert_eq!(
+            independent.otlp_traces_protocol().unwrap(),
+            Some(flare_helios::server::OtlpProtocol::HttpProtobuf)
+        );
+        assert_eq!(
+            independent.otlp_service_name().unwrap().as_deref(),
+            Some("flare-named")
+        );
+
+        for invalid in [
+            "[server]\notlp_traces_protocol = 'bogus'\n",
+            "[server]\notlp_service_name = '   '\n",
+            "[server]\notlp_traces_headers = { 'Content-Type' = 'x' }\n",
+            "[server]\notlp_traces_headers = { Authorization = \"bad\\nvalue\" }\n",
+            "[server]\notlp_traces_endpoint = 'grpc://collector:4317'\notlp_traces_protocol = 'http/protobuf'\n",
+            "[server]\notlp_traces_endpoint = 'http://collector:4318'\notlp_traces_headers = { 'Bad Name' = 'x' }\n",
+        ] {
+            assert!(Configuration::parse(invalid).is_err(), "{invalid}");
+        }
     }
 }

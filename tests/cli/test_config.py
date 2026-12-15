@@ -28,6 +28,10 @@ def test_absent_default_file_yields_built_in_values(tmp_path, monkeypatch):
     assert configuration.get("server.port") == Setting(8000, "default")
     assert configuration.get("server.thinking_token_budget") == Setting(None, "default")
     assert configuration.get("server.advertise") == Setting(True, "default")
+    assert configuration.get("server.otlp_traces_endpoint") == Setting("", "default")
+    assert configuration.get("server.otlp_traces_protocol") == Setting("", "default")
+    assert configuration.get("server.otlp_service_name") == Setting("flare", "default")
+    assert configuration.get("server.otlp_traces_headers") == Setting({}, "default")
     assert configuration.reserve_bytes == 0 and configuration.model is None
     assert configuration.directory("hub_cache") == tmp_path / ".cache/huggingface/hub"
     assert configuration.directory("kernel_cache") == tmp_path / ".cache/flare/kernels"
@@ -200,6 +204,47 @@ def test_invalid_files_are_usage_errors(tmp_path, text, message):
         load(tmp_path, text)
 
 
+def test_otlp_trace_settings_defaults_and_validation(tmp_path):
+    configuration = load(tmp_path, "")
+    assert configuration.get("server.otlp_traces_endpoint") == Setting("", "default")
+    assert configuration.get("server.otlp_traces_protocol") == Setting("", "default")
+    assert configuration.get("server.otlp_service_name") == Setting("flare", "default")
+    assert configuration.get("server.otlp_traces_headers") == Setting({}, "default")
+
+    for protocol in ("", "http/protobuf", "http", "grpc", "HTTP/PROTOBUF", " GRPC "):
+        config = load(tmp_path, f'[server]\notlp_traces_protocol = "{protocol}"\n')
+        assert config.get("server.otlp_traces_protocol").value == protocol
+    for protocol in ("bogus", "http/grpc", "grpcs", "https"):
+        with pytest.raises(UsageError, match="otlp_traces_protocol"):
+            load(tmp_path, f'[server]\notlp_traces_protocol = "{protocol}"\n')
+
+    for name in ("", "flare", "flare-test"):
+        config = load(tmp_path, f'[server]\notlp_service_name = "{name}"\n')
+        assert config.get("server.otlp_service_name").value == name
+    with pytest.raises(UsageError, match="otlp_service_name"):
+        load(tmp_path, '[server]\notlp_service_name = "   "\n')
+
+    config = load(
+        tmp_path,
+        '[server]\notlp_traces_headers = { Authorization = "Bearer token", "X-Tenant" = "acme" }\n',
+    )
+    assert config.get("server.otlp_traces_headers").value == {
+        "Authorization": "Bearer token",
+        "X-Tenant": "acme",
+    }
+    for text in (
+        '[server]\notlp_traces_headers = { Authorization = "" }\n',
+        '[server]\notlp_traces_headers = { "" = "token" }\n',
+        '[server]\notlp_traces_headers = { Authorization = 123 }\n',
+        '[server]\notlp_traces_headers = { "Bad\\nKey" = "token" }\n',
+        '[server]\notlp_traces_headers = { Authorization = "Bad\\nValue" }\n',
+    ):
+        with pytest.raises(UsageError, match="otlp_traces_headers"):
+            load(tmp_path, text)
+    with pytest.raises(UsageError, match="must be dict"):
+        load(tmp_path, '[server]\notlp_traces_headers = "Authorization=Bearer"\n')
+
+
 @pytest.mark.parametrize("text, expected", [
     ("0", 0), ("4096", 4096), ("16G", 16 << 30), ("16g", 16 << 30), ("1.5G", 3 << 29), ("512M", 512 << 20),
     ("8 GiB", 8 << 30), ("2T", 2 << 40), ("64K", 64 << 10),
@@ -358,6 +403,10 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "sleep_on_idle"): '"5m"',
         ("server", "sleep_on_idle_level"): '"auto"',
         ("server", "wake_on_request"): "true",
+        ("server", "otlp_traces_endpoint"): '"http://127.0.0.1:4318"',
+        ("server", "otlp_traces_protocol"): '"http/protobuf"',
+        ("server", "otlp_service_name"): '"flare-test"',
+        ("server", "otlp_traces_headers"): '{"Authorization" = "Bearer token"}',
         ("defaults", "max_concurrency"): "4",
         ("defaults", "embedding_table_storage"): '"auto"',
         ("models", "max_concurrency"): "2",

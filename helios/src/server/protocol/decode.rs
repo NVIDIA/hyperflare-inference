@@ -849,6 +849,7 @@ fn generation_logprobs(protocol: Protocol, body: &Value) -> Result<Option<Logpro
 
 pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Decoded> {
     body.as_object().ok_or("request must be a JSON object")?;
+    let requested_model = body.get("model").and_then(Value::as_str).map(str::to_owned);
     reject(
         &body,
         &["logit_bias", "guided_json"],
@@ -1057,6 +1058,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     }
     Ok(Decoded {
         request,
+        requested_model,
         stream: flag(&body, "stream", false)?,
         echo: flag(&body, "echo", false)?,
         observation,

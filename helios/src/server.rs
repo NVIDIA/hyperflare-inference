@@ -19,6 +19,7 @@ mod metrics;
 mod models;
 mod observation;
 mod process;
+mod otlp;
 pub(crate) mod output;
 mod logprobs;
 mod protocol;
@@ -46,6 +47,10 @@ pub use diffusion_runtime::{
 };
 pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
+pub use otlp::{
+    DEFAULT_OTLP_SERVICE_NAME, OtlpProtocol, OtlpTraceConfig, ResolvedOtlpConfig,
+    load_otlp_headers_file, parse_otlp_header, parse_otlp_protocol,
+};
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
 pub use crate::execution::{
     CacheResetReport, IdleSleepLevel, PersistentWorkerSnapshot, SleepController, SleepLevel,
@@ -165,6 +170,8 @@ pub struct ServerConfig {
     pub sleep_on_idle_level: IdleSleepLevel,
     /// Automatically wake a sleeping server when an inference HTTP request arrives.
     pub wake_on_request: bool,
+    /// Native OTLP trace export target; absent disables tracing.
+    pub otlp_traces: Option<OtlpTraceConfig>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -187,6 +194,7 @@ impl Default for ServerConfig {
             sleep_on_idle: None,
             sleep_on_idle_level: IdleSleepLevel::Auto,
             wake_on_request: false,
+            otlp_traces: None,
         }
     }
 }
@@ -405,6 +413,7 @@ struct HttpState {
     sleep_on_idle: Option<Duration>,
     sleep_on_idle_level: IdleSleepLevel,
     wake_on_request: bool,
+    tracer: Option<Arc<otlp::OtlpTracer>>,
     /// Monotonic milliseconds since `started` of the most recent request activity or wake.
     last_activity_ms: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
@@ -711,6 +720,11 @@ impl Server {
             None
         };
         config.validate_thinking_budget(&frontend, &model)?;
+        let resolved_otlp = config
+            .otlp_traces
+            .as_ref()
+            .map(OtlpTraceConfig::validate)
+            .transpose()?;
         let ingress_capacity = config
             .queue_capacity
             .checked_add(model.limits.max_active)
@@ -766,6 +780,13 @@ impl Server {
                 grammar,
             }
         };
+        let (tracer, exporter_task) = match resolved_otlp {
+            Some(resolved) => {
+                let (tracer, task) = otlp::OtlpTracer::prepare(resolved, config.log_to_stderr);
+                (Some(tracer), Some(task))
+            }
+            None => (None, None),
+        };
         let (shutdown_watch_tx, _) = watch::channel(false);
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
@@ -796,6 +817,7 @@ impl Server {
             sleep_on_idle: config.sleep_on_idle,
             sleep_on_idle_level: config.sleep_on_idle_level,
             wake_on_request: config.wake_on_request,
+            tracer,
             last_activity_ms: AtomicU64::new(0),
             shutdown_tx: shutdown_watch_tx,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -854,6 +876,9 @@ impl Server {
                         config.log_to_stderr,
                         max_connections,
                     );
+                    if let Some(task) = exporter_task {
+                        task.spawn();
+                    }
                     worker_alive.store(true, Ordering::Release);
                     let _ = ready_tx.send(Ok(address));
                     let (drain_tx, drain_rx) = oneshot::channel();
@@ -864,24 +889,34 @@ impl Server {
                             })
                             .await
                     });
-                    tokio::select! {
-                        result=&mut serving=>{runtime_model.request_stop();return result.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))));},
-                        _=shutdown_rx=>{}
-                    }
-                    shutdown_state.frontend_slots.close();
-                    shutdown_state.ingress_slots.close();
-                    let _ = shutdown_state.shutdown_tx.send(true);
-                    let _ = drain_tx.send(());
-                    match tokio::time::timeout(Duration::from_secs(5), &mut serving).await {
-                        Ok(result) => result
-                            .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?
-                            .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error)))),
-                        Err(_) => {
-                            serving.abort();
-                            let _ = serving.await;
-                            Ok(())
+                    let result = tokio::select! {
+                        result=&mut serving=>{
+                            runtime_model.request_stop();
+                            result
+                                .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))
+                                .and_then(|inner| inner.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error)))))
+                        },
+                        _=shutdown_rx=>{
+                            shutdown_state.frontend_slots.close();
+                            shutdown_state.ingress_slots.close();
+                            let _ = shutdown_state.shutdown_tx.send(true);
+                            let _ = drain_tx.send(());
+                            match tokio::time::timeout(Duration::from_secs(5), &mut serving).await {
+                                Ok(result) => result
+                                    .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))
+                                    .and_then(|inner| inner.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))),
+                                Err(_) => {
+                                    serving.abort();
+                                    let _ = serving.await;
+                                    Ok(())
+                                }
+                            }
                         }
+                    };
+                    if let Some(tracer) = &shutdown_state.tracer {
+                        tracer.flush(Duration::from_secs(3)).await;
                     }
+                    result
                 })
             }) {
             Ok(thread) => thread,

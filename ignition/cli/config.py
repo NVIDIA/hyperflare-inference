@@ -24,7 +24,9 @@ _SECTIONS = {
     "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "advertise": bool,
                "scheduler_policy": str, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float),
-               "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool},
+               "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool,
+               "otlp_traces_endpoint": str, "otlp_traces_protocol": str, "otlp_service_name": str,
+               "otlp_traces_headers": dict},
     "defaults": {"model": str, "max_concurrency": int, "embedding_table_storage": str},
     "memory": {"reserve": str, "limit": str, "kv_cache_limit": str,
                "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
@@ -49,6 +51,10 @@ _BUILT_IN = {
     "server.sleep_on_idle": "off",
     "server.sleep_on_idle_level": "auto",
     "server.wake_on_request": False,
+    "server.otlp_traces_endpoint": "",
+    "server.otlp_traces_protocol": "",
+    "server.otlp_service_name": "flare",
+    "server.otlp_traces_headers": {},
     "defaults.embedding_table_storage": "auto",
     "memory.reserve": "0",
     "memory.limit": "",
@@ -262,6 +268,30 @@ class Configuration:
             if not (1 << 20) <= batch_bytes <= (16 << 20):
                 raise UsageError(
                     f"prefix_cache background_batch_bytes {background_batch!r} must be between 1M and 16M"
+                )
+        protocol = configuration.get("server.otlp_traces_protocol").value.strip().lower()
+        if protocol not in ("", "http/protobuf", "http", "grpc"):
+            raise UsageError(
+                "server.otlp_traces_protocol must be empty, http/protobuf, http, or grpc"
+            )
+        service_name = configuration.get("server.otlp_service_name").value
+        if service_name and not service_name.strip():
+            raise UsageError("server.otlp_service_name must not be whitespace-only")
+        headers = configuration.get("server.otlp_traces_headers").value
+        for key, value in headers.items():
+            if (
+                not isinstance(key, str)
+                or not key
+                or not isinstance(value, str)
+                or not value
+                or "\r" in key
+                or "\n" in key
+                or "\r" in value
+                or "\n" in value
+            ):
+                raise UsageError(
+                    "server.otlp_traces_headers in [server] must map non-empty string keys and "
+                    "values without CR or LF"
                 )
         return configuration
 

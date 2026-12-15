@@ -5331,15 +5331,36 @@ fn http_state_for(
     api_key: Option<String>,
     served_names: &[String],
 ) -> Arc<super::super::HttpState> {
-    http_state_for_manifest(fixture, None, sender, api_key, served_names)
+    http_state_for_manifest_with_tracer(fixture, None, sender, api_key, served_names, None)
 }
 
 fn http_state_for_manifest(
+    fixture: Fixture,
+    manifest: Option<crate::execution::ExecutionManifest>,
+    sender: mpsc::SyncSender<WorkerMessage>,
+    api_key: Option<String>,
+    served_names: &[String],
+) -> Arc<super::super::HttpState> {
+    http_state_for_manifest_with_tracer(fixture, manifest, sender, api_key, served_names, None)
+}
+
+fn http_state_for_with_tracer(
+    fixture: Fixture,
+    sender: mpsc::SyncSender<WorkerMessage>,
+    api_key: Option<String>,
+    served_names: &[String],
+    tracer: Option<Arc<crate::server::otlp::OtlpTracer>>,
+) -> Arc<super::super::HttpState> {
+    http_state_for_manifest_with_tracer(fixture, None, sender, api_key, served_names, tracer)
+}
+
+fn http_state_for_manifest_with_tracer(
     mut fixture: Fixture,
     manifest: Option<crate::execution::ExecutionManifest>,
     sender: mpsc::SyncSender<WorkerMessage>,
     api_key: Option<String>,
     served_names: &[String],
+    tracer: Option<Arc<crate::server::otlp::OtlpTracer>>,
 ) -> Arc<super::super::HttpState> {
     use super::super::HttpState;
     use tokio::sync::Semaphore;
@@ -5418,6 +5439,7 @@ fn http_state_for_manifest(
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
+        tracer,
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: tokio::sync::watch::channel(false).0,
     })
@@ -12436,14 +12458,36 @@ async fn send_http_generate(
     path: &str,
     body: serde_json::Value,
 ) -> tokio::task::JoinHandle<axum::response::Response> {
+    send_http_generate_with_headers(state, path, body, &[]).await
+}
+
+async fn send_http_generate_with_headers(
+    state: &Arc<super::super::HttpState>,
+    path: &str,
+    body: serde_json::Value,
+    headers: &[(&str, &str)],
+) -> tokio::task::JoinHandle<axum::response::Response> {
+    send_http_generate_bytes(state, path, body.to_string(), headers).await
+}
+
+async fn send_http_generate_bytes(
+    state: &Arc<super::super::HttpState>,
+    path: &str,
+    body: String,
+    headers: &[(&str, &str)],
+) -> tokio::task::JoinHandle<axum::response::Response> {
     use axum::{Extension, extract::State};
     let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
-    let request = axum::http::Request::builder()
+    let mut builder = axum::http::Request::builder()
         .method("POST")
         .uri(path)
         .header("content-type", "application/json")
-        .header("anthropic-version", "2023-06-01")
-        .body(axum::body::Body::from(body.to_string()))
+        .header("anthropic-version", "2023-06-01");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = builder
+        .body(axum::body::Body::from(body))
         .unwrap();
     tokio::spawn(super::super::http::generate(
         State(state.clone()),
@@ -15717,6 +15761,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
+        tracer: None,
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: tokio::sync::watch::channel(false).0,
     });
@@ -16062,6 +16107,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
+        tracer: None,
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: tokio::sync::watch::channel(false).0,
     });
@@ -16526,6 +16572,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         sleep_on_idle: Some(Duration::from_millis(80)),
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: true,
+        tracer: None,
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -16844,6 +16891,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         sleep_on_idle: Some(Duration::from_secs(60)),
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: true,
+        tracer: None,
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -17028,6 +17076,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         sleep_on_idle: Some(Duration::from_millis(50)),
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
         wake_on_request: false,
+        tracer: None,
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx,
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -17333,6 +17382,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         sleep_on_idle: Some(idle_timeout),
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
         wake_on_request: true,
+        tracer: None,
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -17945,6 +17995,7 @@ impl ControlledWakeHarness {
             sleep_on_idle: None,
             sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
             wake_on_request,
+            tracer: None,
             last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: shutdown_tx.clone(),
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -20703,4 +20754,444 @@ fn async_kv_migration_budgets_host_store_inbound_pages_before_restore_admission(
         store.fetched[0].1.pages.iter().all(|p| p.0 < 4),
         "host-store inbound pages must land in device VRAM"
     );
+}
+
+#[tokio::test]
+async fn otlp_tracing_exports_http_protocols_trace_context_and_errors() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+    let collector = crate::server::otlp::test_support::start_http_collector(200).await;
+    let config = crate::server::OtlpTraceConfig {
+        endpoint: format!("http://{}", collector.address),
+        protocol: None,
+        service_name: "flare-e2e".into(),
+        headers: vec![("X-E2E".into(), "header".into())],
+    };
+    let tracer = crate::server::otlp::OtlpTracer::start(config.validate().unwrap(), false);
+    const TRACEPARENT: &str =
+        "00-11111111111111111111111111111111-2222222222222222-01";
+    let paths = [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/messages",
+        "/v1/responses",
+    ];
+    let mut prompt_tokens_by_path = Vec::new();
+    for path in paths {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let fixture = if path == "/v1/chat/completions" {
+            chatml_tool_fixture()
+        } else {
+            Fixture::new()
+        };
+        let state = http_state_for_with_tracer(
+            fixture,
+            sender,
+            None,
+            &[],
+            Some(tracer.clone()),
+        );
+        let mut body = plain_request_body(path, false, 8);
+        if path == "/v1/chat/completions" {
+            body["messages"] = serde_json::json!([
+                {"role": "system", "content": "a"},
+                {"role": "user", "content": "a"},
+            ]);
+            body["tools"] = serde_json::json!([{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "Look up a value.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"n": {"type": "string"}}
+                    }
+                }
+            }]);
+            body["temperature"] = serde_json::json!(0.5);
+            body["top_p"] = serde_json::json!(0.8);
+            body["seed"] = serde_json::json!(7);
+            body["stop"] = serde_json::json!(["END"]);
+        }
+        let response_task = send_http_generate_with_headers(
+            &state,
+            path,
+            body,
+            &[("traceparent", TRACEPARENT), ("tracestate", "rojo=state")],
+        )
+        .await;
+        let incoming = tokio::task::spawn_blocking(move || {
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .into_text()
+                .remove(0)
+        })
+        .await
+        .unwrap();
+        let prompt_tokens = incoming.prompt.tokens.len() as u64;
+        prompt_tokens_by_path.push(prompt_tokens);
+        let first_step = crate::server::observation::monotonic_ns();
+        incoming.record_submission(first_step);
+        let first_token = first_step + 5_000_000;
+        incoming.record_generated(first_token);
+        let last_token = first_token + 2_000_000;
+        incoming.record_generated(last_token);
+        incoming.record_drafts(2, 1);
+        incoming.notify_admission(Ok(()));
+        incoming.observe_token(1, 1);
+        incoming.emit_token(1);
+        incoming.emit_token(1);
+        incoming.emit_finished(GenerationEvent::Finished {
+            prompt_tokens: prompt_tokens as usize,
+            generated_tokens: 2,
+            reused_prompt_tokens: 1,
+            reason: "stop",
+            termination: crate::output::Termination::Eos,
+            stop_sequence: None,
+        });
+        let response = response_task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert!(!bytes.is_empty(), "{path}");
+    }
+    tracer.flush(Duration::from_secs(5)).await;
+    assert_eq!(tracer.exported_spans(), 4);
+    {
+        use crate::server::otlp::test_support::{
+            attr_f64, attr_i64, attr_string, attr_strings, span_name, span_parent_span_id,
+            span_status_code, span_trace_id, span_trace_state,
+        };
+        let collected = collector
+            .collected
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert_eq!(collected.spans.len(), 4);
+        assert!(collected
+            .service_names
+            .iter()
+            .all(|name| name == "flare-e2e"));
+        assert!(collected.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("x-e2e") && value == "header"
+        }));
+        assert!(collected.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type") && value == "application/x-protobuf"
+        }));
+        for (index, span) in collected.spans.iter().enumerate() {
+            let path = paths[index];
+            let prompt_tokens = prompt_tokens_by_path[index];
+            let expected_name = if path == "/v1/completions" {
+                "text_completion qwen-worker-phases"
+            } else {
+                "chat qwen-worker-phases"
+            };
+            assert_eq!(span_name(span), expected_name);
+            assert_eq!(span_trace_id(span), vec![0x11; 16]);
+            assert_eq!(span_parent_span_id(span), vec![0x22; 8]);
+            assert_eq!(span_trace_state(span), "rojo=state");
+            assert_eq!(span_status_code(span), Some(0));
+            assert_eq!(attr_string(span, "gen_ai.provider.name"), Some("flare"));
+            assert_eq!(attr_string(span, "gen_ai.system"), Some("flare"));
+            let expected_operation = if path == "/v1/completions" {
+                "text_completion"
+            } else {
+                "chat"
+            };
+            assert_eq!(
+                attr_string(span, "gen_ai.operation.name"),
+                Some(expected_operation)
+            );
+            assert_eq!(
+                attr_string(span, "gen_ai.request.model"),
+                Some("qwen-worker-phases")
+            );
+            assert_eq!(
+                attr_string(span, "gen_ai.response.model"),
+                Some("qwen-worker-phases")
+            );
+            assert!(attr_string(span, "gen_ai.response.id").is_some());
+            assert_eq!(
+                attr_strings(span, "gen_ai.response.finish_reasons"),
+                Some(vec!["stop".into()])
+            );
+            assert_eq!(
+                attr_i64(span, "gen_ai.usage.input_tokens"),
+                Some(prompt_tokens as i64)
+            );
+            assert_eq!(attr_i64(span, "gen_ai.usage.output_tokens"), Some(2));
+            assert_eq!(
+                attr_i64(span, "gen_ai.usage.cache_read.input_tokens"),
+                Some(1)
+            );
+            assert_eq!(
+                attr_i64(span, "flare.cache.reused_prompt_tokens"),
+                Some(1)
+            );
+            assert_eq!(
+                attr_string(span, "http.request.method"),
+                Some("POST")
+            );
+            assert_eq!(attr_string(span, "url.path"), Some(path));
+            assert_eq!(
+                attr_i64(span, "http.response.status_code"),
+                Some(200)
+            );
+            let expected_protocol = match path {
+                "/v1/chat/completions" => "chat",
+                "/v1/completions" => "completions",
+                "/v1/messages" => "messages",
+                "/v1/responses" => "responses",
+                _ => unreachable!(),
+            };
+            assert_eq!(attr_string(span, "flare.protocol"), Some(expected_protocol));
+            assert_eq!(
+                crate::server::otlp::test_support::attr_bool(span, "flare.stream"),
+                Some(false)
+            );
+            let input_messages = serde_json::from_str::<serde_json::Value>(
+                attr_string(span, "gen_ai.input.messages").unwrap(),
+            )
+            .unwrap();
+            let output_messages = serde_json::from_str::<serde_json::Value>(
+                attr_string(span, "gen_ai.output.messages").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(output_messages[0]["role"], "assistant");
+            assert_eq!(output_messages[0]["finish_reason"], "stop");
+            assert!(output_messages[0]["parts"].as_array().unwrap().len() > 0);
+            if path == "/v1/chat/completions" {
+                assert_eq!(input_messages[0]["role"], "system");
+                assert_eq!(input_messages[1]["role"], "user");
+                let tools = serde_json::from_str::<serde_json::Value>(
+                    attr_string(span, "gen_ai.tool.definitions").unwrap(),
+                )
+                .unwrap();
+                assert_eq!(tools[0]["name"], "lookup");
+                assert_eq!(attr_i64(span, "gen_ai.request.max_tokens"), Some(8));
+                assert!(attr_f64(span, "gen_ai.request.temperature") == Some(0.5));
+                assert!(attr_f64(span, "gen_ai.request.top_p") == Some(0.8));
+                assert_eq!(attr_i64(span, "gen_ai.request.seed"), Some(7));
+                assert_eq!(
+                    attr_strings(span, "gen_ai.request.stop_sequences"),
+                    Some(vec!["END".into()])
+                );
+            } else {
+                assert_eq!(input_messages[0]["role"], "user");
+                assert!(attr_string(span, "gen_ai.tool.definitions").is_none());
+            }
+            let queue_ms = attr_f64(span, "flare.timing.queue_ms").unwrap();
+            assert!(queue_ms >= 0.0);
+            assert!((attr_f64(span, "flare.timing.prompt_ms").unwrap() - 5.0).abs() < 1e-9);
+            assert!((attr_f64(span, "flare.timing.decode_ms").unwrap() - 2.0).abs() < 1e-9);
+            assert!(attr_f64(span, "flare.timing.total_ms").unwrap() > 0.0);
+            assert!(
+                attr_f64(span, "gen_ai.server.time_to_first_token").unwrap() >= 0.005
+            );
+            assert!((attr_f64(span, "flare.timing.decode_tokens_per_second").unwrap() - 500.0).abs() < 1e-9);
+            if prompt_tokens > 1 {
+                assert!((attr_f64(span, "flare.timing.prompt_tokens_per_second").unwrap()
+                    - (prompt_tokens - 1) as f64 * 1000.0 / 5.0)
+                    .abs()
+                    < 1e-9);
+            }
+            assert_eq!(attr_i64(span, "flare.speculation.draft_tokens"), Some(2));
+            assert_eq!(attr_i64(span, "flare.speculation.accepted_tokens"), Some(1));
+            assert_eq!(
+                crate::server::otlp::test_support::attr_bool(
+                    span,
+                    "flare.trace.content_truncated"
+                ),
+                None
+            );
+            assert_eq!(
+                crate::server::otlp::test_support::attr_bool(span, "flare.cancelled"),
+                None
+            );
+            assert_eq!(attr_string(span, "error.type"), None);
+        }
+    }
+
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let count_state = http_state_for_with_tracer(
+        Fixture::new(),
+        sender,
+        None,
+        &[],
+        Some(tracer.clone()),
+    );
+    let count_task = send_http_generate(
+        &count_state,
+        "/v1/messages/count_tokens",
+        serde_json::json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 4
+        }),
+    )
+    .await;
+    let count_response = count_task.await.unwrap();
+    assert_eq!(count_response.status(), StatusCode::OK);
+    tracer.flush(Duration::from_secs(2)).await;
+    assert_eq!(
+        collector
+            .collected
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .spans
+            .len(),
+        4,
+        "count_tokens must not emit a span"
+    );
+
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let error_state = http_state_for_with_tracer(
+        Fixture::new(),
+        sender,
+        None,
+        &[],
+        Some(tracer.clone()),
+    );
+    let error_task = send_http_generate_bytes(
+        &error_state,
+        "/v1/chat/completions",
+        "{not-json".into(),
+        &[("traceparent", TRACEPARENT)],
+    )
+    .await;
+    let error_response = error_task.await.unwrap();
+    assert_eq!(error_response.status(), StatusCode::BAD_REQUEST);
+    tracer.flush(Duration::from_secs(2)).await;
+    {
+        use crate::server::otlp::test_support::{
+            attr_i64, attr_string, attr_strings, span_parent_span_id, span_status_code,
+            span_status_message, span_trace_id,
+        };
+        let collected = collector
+            .collected
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert_eq!(collected.spans.len(), 5);
+        let span = &collected.spans[4];
+        assert_eq!(span_status_code(span), Some(2));
+        assert!(span_status_message(span)
+            .unwrap_or_default()
+            .contains("invalid JSON request"));
+        assert_eq!(span_trace_id(span), vec![0x11; 16]);
+        assert_eq!(span_parent_span_id(span), vec![0x22; 8]);
+        assert_eq!(attr_string(span, "error.type"), Some("invalid_request_error"));
+        assert_eq!(attr_i64(span, "http.response.status_code"), Some(400));
+        assert_eq!(attr_string(span, "http.request.method"), Some("POST"));
+        assert_eq!(
+            attr_string(span, "url.path"),
+            Some("/v1/chat/completions")
+        );
+        assert_eq!(attr_string(span, "flare.protocol"), Some("chat"));
+        assert_eq!(attr_string(span, "gen_ai.operation.name"), Some("chat"));
+        assert_eq!(attr_strings(span, "gen_ai.response.finish_reasons"), None);
+    }
+}
+
+#[tokio::test]
+async fn otlp_tracing_captures_http_stream_disconnect_cancellation() {
+    use axum::http::StatusCode;
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    let collector = crate::server::otlp::test_support::start_http_collector(200).await;
+    let config = crate::server::OtlpTraceConfig {
+        endpoint: format!("http://{}", collector.address),
+        protocol: None,
+        service_name: "flare-e2e".into(),
+        headers: Vec::new(),
+    };
+    let tracer = crate::server::otlp::OtlpTracer::start(config.validate().unwrap(), false);
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for_with_tracer(
+        Fixture::new(),
+        sender,
+        None,
+        &[],
+        Some(tracer.clone()),
+    );
+    let body = plain_request_body("/v1/chat/completions", true, 8);
+    let response_task = send_http_generate_with_headers(
+        &state,
+        "/v1/chat/completions",
+        body,
+        &[
+            (
+                "traceparent",
+                "00-33333333333333333333333333333333-4444444444444444-01",
+            ),
+            ("tracestate", "rojo=stream"),
+        ],
+    )
+    .await;
+    let incoming = tokio::task::spawn_blocking(move || {
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .into_text()
+            .remove(0)
+    })
+    .await
+    .unwrap();
+    let prompt_tokens = incoming.prompt.tokens.len() as u64;
+    let first_step = crate::server::observation::monotonic_ns();
+    incoming.record_submission(first_step);
+    incoming.record_generated(first_step + 2_000_000);
+    incoming.record_drafts(1, 0);
+    incoming.notify_admission(Ok(()));
+    incoming.observe_token(1, 1);
+    incoming.emit_token(1);
+    let response = response_task.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body_stream = response.into_body().into_data_stream();
+    for _ in 0..2 {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), body_stream.next())
+            .await
+            .expect("timed out reading SSE chunk")
+            .expect("SSE stream ended unexpectedly")
+            .unwrap();
+        assert!(!chunk.is_empty());
+    }
+    drop(body_stream);
+    drop(incoming);
+    tracer.flush(Duration::from_secs(2)).await;
+    assert_eq!(tracer.exported_spans(), 1);
+    {
+        use crate::server::otlp::test_support::{
+            attr_bool, attr_f64, attr_i64, attr_string, attr_strings, span_parent_span_id,
+            span_status_code, span_trace_id, span_trace_state,
+        };
+        let collected = collector
+            .collected
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert_eq!(collected.spans.len(), 1);
+        let span = &collected.spans[0];
+        assert_eq!(span_trace_id(span), vec![0x33; 16]);
+        assert_eq!(span_parent_span_id(span), vec![0x44; 8]);
+        assert_eq!(span_trace_state(span), "rojo=stream");
+        assert_eq!(span_status_code(span), Some(0));
+        assert_eq!(attr_bool(span, "flare.cancelled"), Some(true));
+        assert_eq!(attr_string(span, "flare.protocol"), Some("chat"));
+        assert_eq!(attr_bool(span, "flare.stream"), Some(true));
+        assert_eq!(attr_string(span, "http.request.method"), Some("POST"));
+        assert_eq!(attr_string(span, "url.path"), Some("/v1/chat/completions"));
+        assert_eq!(attr_i64(span, "http.response.status_code"), Some(200));
+        assert_eq!(
+            attr_strings(span, "gen_ai.response.finish_reasons"),
+            Some(vec!["cancelled".into()])
+        );
+        assert_eq!(attr_i64(span, "gen_ai.usage.input_tokens"), Some(prompt_tokens as i64));
+        let output = serde_json::from_str::<serde_json::Value>(
+            attr_string(span, "gen_ai.output.messages").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(output[0]["role"], "assistant");
+        assert!(output[0]["parts"].as_array().unwrap().len() > 0);
+        assert!(attr_f64(span, "flare.timing.total_ms").unwrap() > 0.0);
+    }
 }

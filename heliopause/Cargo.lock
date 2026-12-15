@@ -756,6 +756,7 @@ dependencies = [
  "base64 0.22.1",
  "blake2",
  "brotli",
+ "bytes",
  "crossterm",
  "deepseek-recipe",
  "deepseek-recipe-core",
@@ -765,7 +766,11 @@ dependencies = [
  "flate2",
  "futures-util",
  "gif",
+ "http",
+ "http-body-util",
  "httpdate",
+ "hyper",
+ "hyper-util",
  "image-webp",
  "io-uring",
  "libc",
@@ -777,6 +782,8 @@ dependencies = [
  "ratatui",
  "rayon",
  "ring",
+ "rustls",
+ "rustls-pki-types",
  "ryu",
  "serde",
  "serde_json",
@@ -785,8 +792,11 @@ dependencies = [
  "tinymp4",
  "tokenizers",
  "tokio",
+ "tokio-rustls",
+ "tower-service",
  "turbojpeg",
  "twox-hash",
+ "webpki-roots",
  "windows-sys 0.61.2",
  "zstd",
 ]
@@ -3266,6 +3276,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

@@ -315,6 +315,24 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `--wake-on-request` fails on pure-diffusion runtimes; host-configured
   `[server] sleep_on_idle` warns and skips on pure-diffusion cores. `flare orbit
   run` forwards these flags to rank zero.
+- **OTLP trace export.** `--otlp-traces-endpoint URL` enables OpenTelemetry
+  trace export through OTLP/HTTP (`http/protobuf`) or OTLP/gRPC (`grpc`);
+  tracing is disabled when the option and `[server] otlp_traces_endpoint` are
+  unset. `--otlp-traces-protocol http/protobuf|grpc` (`[server] otlp_traces_protocol`)
+  overrides transport inference: `grpc://` and `grpcs://`
+  endpoints select gRPC with HTTP/HTTPS wire transport, `http://` or `https://`
+  on port `4317` with no path select gRPC, and other HTTP endpoints select
+  `http/protobuf`. `--otlp-service-name NAME` (`[server] otlp_service_name`,
+  default `flare`) sets the OpenTelemetry `service.name` resource attribute.
+  Repeatable `--otlp-traces-header KEY=VALUE` and
+  `--otlp-traces-headers-file PATH` (ignoring blank lines and `#` comments)
+  supply export request headers; `content-type`, `content-length`, `host`, `te`,
+  and `transfer-encoding` are reserved, and case-insensitive header names
+  override in the order `[server] otlp_traces_headers`,
+  `--otlp-traces-headers-file`, then `--otlp-traces-header`. No `OTEL_*`
+  environment variables are read. `flare orbit run` forwards the five flags to
+  rank zero. Span fields, W3C `traceparent`/`tracestate` propagation, and export
+  buffering are specified in [OTLP LLM trace export](api.md#otlp-llm-trace-export).
 - **Host prefix cache and pool.** See
   [tiered prefix cache offload](prefix-cache-offload.md) and
   `flare-cli/src/cli.rs` for `--lossless-kv-compression off|cpu|gpu`,
@@ -515,7 +533,7 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request`, `otlp_traces_endpoint`, `otlp_traces_protocol` (`http/protobuf`, `http`, `grpc`), `otlp_service_name`, `otlp_traces_headers` (header name to value table) |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `limit` (full `MemoryLimit`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |

@@ -761,6 +761,11 @@ impl OrbitPush {
             no_wake_on_request: false,
             sleep_on_idle_from_config: false,
             wake_on_request_from_config: false,
+            otlp_traces_endpoint: None,
+            otlp_traces_protocol: None,
+            otlp_service_name: None,
+            otlp_traces_header: Vec::new(),
+            otlp_traces_headers_file: None,
             bypass_performance_check: false,
             config_memory_limit: None,
             scheduler: SchedulerOptions::default(),
@@ -899,6 +904,26 @@ pub struct OrbitRun {
     #[arg(long, overrides_with = "wake_on_request", help_heading = "Serving options")]
     pub no_wake_on_request: bool,
 
+    /// Export LLM traces over OTLP to this collector endpoint [default: server.otlp_traces_endpoint, else disabled].
+    #[arg(long, value_name = "URL", help_heading = "Serving options")]
+    pub otlp_traces_endpoint: Option<String>,
+
+    /// OTLP transport: http/protobuf or grpc [default: inferred from endpoint scheme and port].
+    #[arg(long, value_name = "http/protobuf|grpc", value_parser = flare_helios::server::parse_otlp_protocol, help_heading = "Serving options")]
+    pub otlp_traces_protocol: Option<flare_helios::server::OtlpProtocol>,
+
+    /// OpenTelemetry service.name resource attribute [default: server.otlp_service_name, else flare].
+    #[arg(long, value_name = "NAME", help_heading = "Serving options")]
+    pub otlp_service_name: Option<String>,
+
+    /// Export request header as KEY=VALUE; repeatable and overrides configuration and file headers.
+    #[arg(long, value_name = "KEY=VALUE", action = clap::ArgAction::Append, value_parser = flare_helios::server::parse_otlp_header, help_heading = "Serving options")]
+    pub otlp_traces_header: Vec<(String, String)>,
+
+    /// File of KEY=VALUE export request headers, ignoring blank lines and # comments.
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub otlp_traces_headers_file: Option<PathBuf>,
+
     /// File on rank zero's node containing the serving API key; overrides its [server].api_key.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
@@ -971,6 +996,21 @@ impl OrbitRun {
             options.push("--no-wake-on-request".into());
         }
         options.extend(self.scheduler.options());
+        if let Some(endpoint) = &self.otlp_traces_endpoint {
+            options.extend(["--otlp-traces-endpoint".into(), endpoint.clone()]);
+        }
+        if let Some(protocol) = self.otlp_traces_protocol {
+            options.extend(["--otlp-traces-protocol".into(), protocol.to_string()]);
+        }
+        if let Some(name) = &self.otlp_service_name {
+            options.extend(["--otlp-service-name".into(), name.clone()]);
+        }
+        for (key, value) in &self.otlp_traces_header {
+            options.extend(["--otlp-traces-header".into(), format!("{key}={value}")]);
+        }
+        if let Some(path) = &self.otlp_traces_headers_file {
+            options.extend(["--otlp-traces-headers-file".into(), path.display().to_string()]);
+        }
         options
     }
 
@@ -1008,6 +1048,11 @@ impl OrbitRun {
             no_wake_on_request: self.no_wake_on_request,
             sleep_on_idle_from_config: false,
             wake_on_request_from_config: false,
+            otlp_traces_endpoint: self.otlp_traces_endpoint.clone(),
+            otlp_traces_protocol: self.otlp_traces_protocol,
+            otlp_service_name: self.otlp_service_name.clone(),
+            otlp_traces_header: self.otlp_traces_header.clone(),
+            otlp_traces_headers_file: self.otlp_traces_headers_file.clone(),
             bypass_performance_check: false,
             config_memory_limit: self.config_memory_limit,
             scheduler: self.scheduler.clone(),
@@ -1212,6 +1257,26 @@ pub struct Run {
     /// Whether `wake_on_request` originated from host `config.toml` rather than the CLI.
     #[arg(skip)]
     pub wake_on_request_from_config: bool,
+
+    /// Export LLM traces over OTLP to this collector endpoint [default: server.otlp_traces_endpoint, else disabled].
+    #[arg(long, value_name = "URL", help_heading = "Serving options")]
+    pub otlp_traces_endpoint: Option<String>,
+
+    /// OTLP transport: http/protobuf or grpc [default: inferred from endpoint scheme and port].
+    #[arg(long, value_name = "http/protobuf|grpc", value_parser = flare_helios::server::parse_otlp_protocol, help_heading = "Serving options")]
+    pub otlp_traces_protocol: Option<flare_helios::server::OtlpProtocol>,
+
+    /// OpenTelemetry service.name resource attribute [default: server.otlp_service_name, else flare].
+    #[arg(long, value_name = "NAME", help_heading = "Serving options")]
+    pub otlp_service_name: Option<String>,
+
+    /// Export request header as KEY=VALUE; repeatable and overrides configuration and file headers.
+    #[arg(long, value_name = "KEY=VALUE", action = clap::ArgAction::Append, value_parser = flare_helios::server::parse_otlp_header, help_heading = "Serving options")]
+    pub otlp_traces_header: Vec<(String, String)>,
+
+    /// File of KEY=VALUE export request headers, ignoring blank lines and # comments.
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub otlp_traces_headers_file: Option<PathBuf>,
 
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
     #[arg(long, help_heading = "Serving options")]
@@ -1594,6 +1659,11 @@ impl Run {
             no_wake_on_request: false,
             sleep_on_idle_from_config: false,
             wake_on_request_from_config: false,
+            otlp_traces_endpoint: None,
+            otlp_traces_protocol: None,
+            otlp_service_name: None,
+            otlp_traces_header: Vec::new(),
+            otlp_traces_headers_file: None,
             sleep_on_idle: None,
             sleep_on_idle_level: None,
             serving: ServingOptions {
@@ -3932,5 +4002,147 @@ mod cache_cli_tests {
                 .windows(2)
                 .any(|w| w == ["--embedding-table-storage", "auto"])
         );
+    }
+
+    #[test]
+    fn otlp_trace_flags_parse_and_orbit_forwards_them() {
+        let parse_run = |arguments: &[&str]| -> Run {
+            let Command::Run(run_args) = Cli::try_parse_from(arguments).unwrap().command
+            else {
+                panic!("expected run");
+            };
+            *run_args
+        };
+        let run = parse_run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--otlp-traces-endpoint",
+            "http://collector:4318",
+            "--otlp-traces-protocol",
+            "http/protobuf",
+            "--otlp-service-name",
+            "flare-cli",
+            "--otlp-traces-header",
+            "Authorization=Bearer token",
+            "--otlp-traces-header",
+            "X-Trace=a=b",
+            "--otlp-traces-headers-file",
+            "/tmp/headers.txt",
+        ]);
+        assert_eq!(run.otlp_traces_endpoint.as_deref(), Some("http://collector:4318"));
+        assert_eq!(
+            run.otlp_traces_protocol,
+            Some(flare_helios::server::OtlpProtocol::HttpProtobuf)
+        );
+        assert_eq!(run.otlp_service_name.as_deref(), Some("flare-cli"));
+        assert_eq!(
+            run.otlp_traces_header,
+            vec![
+                ("Authorization".into(), "Bearer token".into()),
+                ("X-Trace".into(), "a=b".into()),
+            ]
+        );
+        assert_eq!(
+            run.otlp_traces_headers_file.as_deref(),
+            Some(std::path::Path::new("/tmp/headers.txt"))
+        );
+
+        let orbit = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--otlp-traces-endpoint",
+            "http://collector:4318",
+            "--otlp-traces-protocol",
+            "http/protobuf",
+            "--otlp-service-name",
+            "flare-cli",
+            "--otlp-traces-header",
+            "Authorization=Bearer token",
+            "--otlp-traces-header",
+            "X-Trace=a=b",
+            "--otlp-traces-headers-file",
+            "/tmp/headers.txt",
+        ])
+        .unwrap();
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Run(orbit_run),
+            ..
+        }) = orbit.command
+        else {
+            panic!("expected orbit run");
+        };
+        let rank_zero = orbit_run.rank_zero_options();
+        for expected in [
+            ["--otlp-traces-endpoint", "http://collector:4318"],
+            ["--otlp-traces-protocol", "http/protobuf"],
+            ["--otlp-service-name", "flare-cli"],
+            ["--otlp-traces-header", "Authorization=Bearer token"],
+            ["--otlp-traces-header", "X-Trace=a=b"],
+            ["--otlp-traces-headers-file", "/tmp/headers.txt"],
+        ] {
+            assert!(
+                rank_zero.windows(2).any(|pair| pair == expected),
+                "missing {expected:?} in {rank_zero:?}"
+            );
+        }
+        let args = orbit_run.run_args();
+        assert_eq!(args.otlp_traces_endpoint.as_deref(), Some("http://collector:4318"));
+        assert_eq!(
+            args.otlp_traces_protocol,
+            Some(flare_helios::server::OtlpProtocol::HttpProtobuf)
+        );
+        assert_eq!(args.otlp_service_name.as_deref(), Some("flare-cli"));
+        assert_eq!(args.otlp_traces_header, orbit_run.otlp_traces_header);
+        assert_eq!(
+            args.otlp_traces_headers_file.as_deref(),
+            Some(std::path::Path::new("/tmp/headers.txt"))
+        );
+        let mut forwarded = vec![
+            "flare".to_owned(),
+            "run".to_owned(),
+            "model.safetensors".to_owned(),
+        ];
+        forwarded.extend(rank_zero.iter().cloned());
+        let forwarded_refs: Vec<&str> = forwarded.iter().map(String::as_str).collect();
+        let effective = parse_run(&forwarded_refs);
+        assert_eq!(
+            effective.otlp_traces_endpoint,
+            orbit_run.otlp_traces_endpoint
+        );
+        assert_eq!(effective.otlp_traces_protocol, orbit_run.otlp_traces_protocol);
+        assert_eq!(effective.otlp_service_name, orbit_run.otlp_service_name);
+        assert_eq!(effective.otlp_traces_header, orbit_run.otlp_traces_header);
+        assert_eq!(
+            effective.otlp_traces_headers_file,
+            orbit_run.otlp_traces_headers_file
+        );
+
+        assert!(Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--otlp-traces-protocol",
+            "bogus",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--otlp-traces-header",
+            "missing-equals",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--otlp-traces-header",
+            "Content-Type=application/json",
+        ])
+        .is_err());
     }
 }
