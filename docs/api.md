@@ -223,16 +223,19 @@ offload, and async-transfer series. Key invariants:
   - *Host prefix-store:* `flare_host_cache_retirement_seconds`,
     `flare_host_cache_missing_tokens`, `flare_host_cache_estimated_transfer_ns`,
     and `flare_host_cache_estimated_prefill_ns`.
-  - *HTTP delivery (excluding `/v1/messages/count_tokens` and `generate: false`
-    WebSocket warmups):* `flare_request_e2e_seconds` (once per successful
-    generation response that delivers at least one choice; streams on body
-    drain, non-streaming when body is ready), `flare_request_choices` and
-    `flare_request_max_choice_generated_tokens` (per prompt across delivered
-    choices; a choice stopped at the `parallel_tool_calls: false` tool limit is
-    counted as cancelled even if generation completed naturally before delivery
-    stopped, so it enters neither choice histogram), and
-    `flare_time_to_first_response_seconds` (HTTP admission to first offered
-    answer or reasoning text, including streams that later fail).
+  - *HTTP and WebSocket delivery (excluding `/v1/messages/count_tokens` and
+    `generate: false` WebSocket warmups):* `flare_request_e2e_seconds` (once per
+    successful generation response that delivers at least one choice; HTTP SSE
+    on body drain, non-streaming when the body is ready, and WebSocket
+    `GET /v1/responses` turns immediately after writing the terminal
+    `response.completed` or `response.incomplete` frame),
+    `flare_request_choices` and `flare_request_max_choice_generated_tokens` (per
+    prompt across delivered choices; a choice stopped at the
+    `parallel_tool_calls: false` tool limit is counted as cancelled even if
+    generation completed naturally before delivery stopped, so it enters neither
+    choice histogram), and `flare_time_to_first_response_seconds` (server-side
+    generation admission to first offered answer or reasoning text on HTTP or
+    WebSocket, including streams that later fail).
   - *Runtime per-request (recorded on the same completion transition as
     `flare_requests_completed_total`, so cancelled and failed requests—including
     deferred output-validation failures, unread stream drops, and event-budget
@@ -251,7 +254,7 @@ offload, and async-transfer series. Key invariants:
     omitted for zero-limit prompt-scoring requests), and
     `flare_request_preemptions`. A zero-token prompt-scoring completion enters
     `flare_request_queue_seconds`, token-count, and preemption histograms (and
-    not `flare_request_max_tokens` or `flare_requests_output_limited_total`).
+    not `flare_request_max_tokens`).
   - *Model steps:* `flare_model_step_tokens` (computed prompt tokens plus
     committed generated tokens for each progressing prefill, resume, decode,
     speculative, or mixed graph; idle/failed steps and init/restore/vision/snapshot
@@ -261,14 +264,15 @@ offload, and async-transfer series. Key invariants:
   `process_open_fds`, and `process_start_time_seconds` series. Open-descriptor
   counts exclude the descriptor used to read procfs. Each series is omitted when
   its source is unavailable; the JSON metrics snapshot has no process fields.
-- **Queue, lookup, and completion counters/gauges.**
-  `flare_requests_output_limited_total` (completed requests with `max_tokens > 0`
-  that stopped at their output token limit), `flare_cache_lookup_tokens_total`
-  (prompt tokens offered to GPU prefix lookups, paired with
-  `flare_cache_reused_tokens_total`), `flare_pending_requests` (waiting for
-  first admission), `flare_parked_requests` (waiting for readmission after
-  preemption, reasoning budget cut, speculative-grammar transition, or
-  failed/retried host restore), and `flare_admission_rejections_total{reason}`
+- **Queue, lookup, and admission counters/gauges.**
+  `flare_cache_lookup_tokens_total` (prompt tokens offered to GPU prefix
+  lookups, paired with `flare_cache_reused_tokens_total`),
+  `flare_pending_requests` (waiting for first admission),
+  `flare_parked_requests` (live RAII count of requests waiting for readmission
+  after preemption, reasoning budget cut, speculative-grammar transition, TML
+  frame guard transition, or failed/retried host restore;
+  `flare_swapped_requests` is its KV-page preemption subset, so do not sum
+  `parked + swapped`), and `flare_admission_rejections_total{reason}`
   (`http_slots`, `generation_capacity`, `request_queue`).
 - **Terminal counters.** Every request increments at most one of
   `flare_requests_completed_total`, `flare_requests_cancelled_total`, or

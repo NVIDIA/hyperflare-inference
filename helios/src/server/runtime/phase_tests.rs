@@ -1398,10 +1398,9 @@ fn reasoning_budget_does_not_readmit_eos_or_user_stops() {
         );
         assert!(worker.parked.is_empty());
         assert_eq!(worker.metrics.snapshot(false).reasoning_budget_cuts, 0);
-        // EOS, a text stop, and a token stop each complete without an output limit.
+        // EOS, a text stop, and a token stop each complete normally.
         let text = worker.metrics.render();
         assert!(text.contains("\nflare_requests_completed_total 1\n"));
-        assert!(text.contains("\nflare_requests_output_limited_total 0\n"));
     }
 }
 
@@ -1972,7 +1971,6 @@ fn ignored_eos_at_the_output_limit_finishes_for_length() {
     // the decode step commits one; initialization and snapshots are no text steps.
     let text = fixture.metrics.render();
     for expected in [
-        "\nflare_requests_output_limited_total 1\n",
         "\nflare_model_step_tokens_count 2\n",
         "\nflare_model_step_tokens_sum 3\n",
     ] {

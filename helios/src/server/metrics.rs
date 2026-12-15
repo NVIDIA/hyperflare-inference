@@ -6,7 +6,9 @@
 
 //! Serving metrics and their Prometheus text exposition. Every histogram observed
 //! in this process is a [`Histogram`] over a [`Buckets`] preset, which renders
-//! `# HELP`, cumulative buckets, `_sum`, then `_count`.
+//! `# HELP`, cumulative buckets, `_sum`, then `_count` (the store-owned
+//! `flare_host_cache_retirement_seconds` histogram mirrors cumulative counts
+//! from `flare_selene` directly in the same format).
 
 use std::{
     fmt::Write,
@@ -92,11 +94,12 @@ impl From<crate::output::Termination> for FinishReason {
     }
 }
 
-/// Stays with the continuation across failed admission attempts, including
-/// temporary removal from the queue to check available resources.
-pub(super) struct SwappedRequest<'a>(&'a AtomicU64);
+/// RAII guard for a live queue-depth gauge (`flare_parked_requests` or
+/// `flare_swapped_requests`), kept with the continuation across failed admission
+/// attempts and decremented automatically on readmission, cancellation, or drop.
+pub(super) struct GaugeGuard<'a>(&'a AtomicU64);
 
-impl Drop for SwappedRequest<'_> {
+impl Drop for GaugeGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
@@ -266,7 +269,7 @@ const S: u64 = 1_000_000_000;
 /// observations, ending at `u64::MAX`, which renders as `+Inf`. `per_unit`
 /// observations make one exposed unit: nanoseconds per second, or 1 when the
 /// exposed unit is the observed one.
-pub(super) struct Buckets<const N: usize> {
+struct Buckets<const N: usize> {
     bounds: [u64; N],
     per_unit: u64,
 }
@@ -279,16 +282,16 @@ impl<const N: usize> Buckets<N> {
             .unwrap_or(N - 1)
     }
 
-    fn exposed(&self, value: u64) -> String {
+    fn write_exposed(&self, text: &mut String, value: u64) {
         if self.per_unit == 1 {
-            value.to_string()
+            let _ = write!(text, "{value}");
         } else {
-            (value as f64 / self.per_unit as f64).to_string()
+            let _ = write!(text, "{}", value as f64 / self.per_unit as f64);
         }
     }
 }
 
-pub(super) const REQUEST_SECONDS: Buckets<21> = Buckets {
+const REQUEST_SECONDS: Buckets<21> = Buckets {
     bounds: [
         MS, 5 * MS, 10 * MS, 25 * MS, 50 * MS, 100 * MS, 250 * MS, 500 * MS, S, 2500 * MS,
         5 * S, 10 * S, 20 * S, 40 * S, 80 * S, 160 * S, 320 * S, 640 * S, 1280 * S, 2560 * S,
@@ -297,7 +300,7 @@ pub(super) const REQUEST_SECONDS: Buckets<21> = Buckets {
     per_unit: S,
 };
 
-pub(super) const TOKEN_SECONDS: Buckets<19> = Buckets {
+const TOKEN_SECONDS: Buckets<19> = Buckets {
     bounds: [
         MS, 2500 * US, 5 * MS, 7500 * US, 10 * MS, 15 * MS, 20 * MS, 30 * MS, 40 * MS, 50 * MS,
         75 * MS, 100 * MS, 150 * MS, 200 * MS, 300 * MS, 500 * MS, S, 2500 * MS, u64::MAX,
@@ -305,7 +308,7 @@ pub(super) const TOKEN_SECONDS: Buckets<19> = Buckets {
     per_unit: S,
 };
 
-pub(super) const TOKEN_COUNTS: Buckets<21> = Buckets {
+const TOKEN_COUNTS: Buckets<21> = Buckets {
     bounds: [
         1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072,
         262144, 524288, 1048576, 2097152, u64::MAX,
@@ -315,13 +318,13 @@ pub(super) const TOKEN_COUNTS: Buckets<21> = Buckets {
 
 /// vLLM's preemption-count bounds with a leading zero bound, so never-preempted
 /// requests stay separate from requests preempted once.
-pub(super) const PREEMPTION_COUNTS: Buckets<9> = Buckets {
+const PREEMPTION_COUNTS: Buckets<9> = Buckets {
     bounds: [0, 1, 2, 3, 4, 5, 10, 20, u64::MAX],
     per_unit: 1,
 };
 
 /// vLLM's bounds for the `n` request parameter.
-pub(super) const CHOICE_COUNTS: Buckets<6> = Buckets {
+const CHOICE_COUNTS: Buckets<6> = Buckets {
     bounds: [1, 2, 5, 10, 20, u64::MAX],
     per_unit: 1,
 };
@@ -339,7 +342,7 @@ const HOST_TOKEN_COUNTS: Buckets<8> = Buckets {
 
 /// Fixed-bucket Prometheus histogram: per-bucket observations and the sum of the
 /// observed values, both in observation units.
-pub(super) struct Histogram<const N: usize> {
+struct Histogram<const N: usize> {
     counts: [AtomicU64; N],
     sum: AtomicU64,
 }
@@ -354,7 +357,7 @@ impl<const N: usize> Default for Histogram<N> {
 }
 
 impl<const N: usize> Histogram<N> {
-    pub(super) fn observe(&self, buckets: &Buckets<N>, value: u64) {
+    fn observe(&self, buckets: &Buckets<N>, value: u64) {
         let index = buckets.index(value);
         self.counts[index].fetch_add(1, Ordering::Relaxed);
         self.sum.fetch_add(value, Ordering::Relaxed);
@@ -371,7 +374,7 @@ impl<const N: usize> Histogram<N> {
         self.sum.fetch_add(sum, Ordering::Relaxed);
     }
 
-    pub(super) fn render(&self, text: &mut String, name: &str, help: &str, buckets: &Buckets<N>) {
+    fn render(&self, text: &mut String, name: &str, help: &str, buckets: &Buckets<N>) {
         let _ = writeln!(
             text,
             "# HELP flare_{name} {help}\n# TYPE flare_{name} histogram"
@@ -379,22 +382,17 @@ impl<const N: usize> Histogram<N> {
         let mut cumulative = 0;
         for (count, &bound) in self.counts.iter().zip(&buckets.bounds) {
             cumulative += count.load(Ordering::Relaxed);
-            let bound = if bound == u64::MAX {
-                "+Inf".to_string()
+            let _ = write!(text, "flare_{name}_bucket{{le=\"");
+            if bound == u64::MAX {
+                text.push_str("+Inf");
             } else {
-                buckets.exposed(bound)
-            };
-            let _ = writeln!(
-                text,
-                "flare_{name}_bucket{{le=\"{bound}\"}} {cumulative}"
-            );
+                buckets.write_exposed(text, bound);
+            }
+            let _ = writeln!(text, "\"}} {cumulative}");
         }
-        let _ = writeln!(
-            text,
-            "flare_{name}_sum {}",
-            buckets.exposed(self.sum.load(Ordering::Relaxed))
-        );
-        let _ = writeln!(text, "flare_{name}_count {cumulative}");
+        let _ = write!(text, "flare_{name}_sum ");
+        buckets.write_exposed(text, self.sum.load(Ordering::Relaxed));
+        let _ = writeln!(text, "\nflare_{name}_count {cumulative}");
     }
 }
 
@@ -455,14 +453,12 @@ impl RequestRecord {
     }
 }
 
-/// Token counts and termination of one successfully completed request.
+/// Token counts of one successfully completed request.
 pub(super) struct CompletedRequest {
     pub prompt_tokens: usize,
     /// Prompt tokens supplied by GPU or host prefix reuse at first admission.
     pub reused_prompt_tokens: u64,
     pub generated_tokens: u32,
-    /// The request ended at its output token limit, not at EOS or a stop.
-    pub output_limit: bool,
 }
 
 /// Queue limits that reject a generation request before the model scheduler
@@ -532,7 +528,6 @@ pub(super) struct Metrics {
     request_max_tokens: Histogram<21>,
     request_preemptions: Histogram<9>,
     model_step_tokens: Histogram<21>,
-    output_limited: AtomicU64,
     admission_rejections: [AtomicU64; AdmissionLimit::ALL.len()],
     pub reasoning_budget_cuts: AtomicU64,
     pub cancelled: AtomicU64,
@@ -582,7 +577,7 @@ pub(super) struct Metrics {
     /// always read consistently in one load.
     request_and_reserved_pages: AtomicU64,
     pub pending: AtomicU64,
-    pub parked: AtomicU64,
+    parked: AtomicU64,
     host_lookups: AtomicU64,
     host_hits: AtomicU64,
     host_reused_tokens: AtomicU64,
@@ -680,9 +675,14 @@ impl Metrics {
         self
     }
 
-    pub(super) fn swap_request(&self) -> SwappedRequest<'_> {
+    pub(super) fn park_request(&self) -> GaugeGuard<'_> {
+        self.parked.fetch_add(1, Ordering::Relaxed);
+        GaugeGuard(&self.parked)
+    }
+
+    pub(super) fn swap_request(&self) -> GaugeGuard<'_> {
         self.swapped_requests.fetch_add(1, Ordering::Relaxed);
-        SwappedRequest(&self.swapped_requests)
+        GaugeGuard(&self.swapped_requests)
     }
 
     pub(super) fn finish_request(&self, reason: FinishReason) {
@@ -716,8 +716,8 @@ impl Metrics {
         }
     }
 
-    /// Records one completed generation in the output-limit counter and
-    /// per-request histograms; `RequestOutcome` owns `completed`.
+    /// Records one completed generation in the per-request histograms;
+    /// `RequestOutcome` owns `completed`.
     pub(super) fn request_completed(
         &self,
         arrival_ns: u64,
@@ -728,12 +728,8 @@ impl Metrics {
             prompt_tokens,
             reused_prompt_tokens,
             generated_tokens,
-            output_limit,
         } = completed;
         let times = record.times;
-        if output_limit {
-            self.output_limited.fetch_add(1, Ordering::Relaxed);
-        }
         self.request_prompt_tokens
             .observe(&TOKEN_COUNTS, prompt_tokens as u64);
         self.request_prefill_computed_tokens.observe(
@@ -1699,11 +1695,6 @@ impl Metrics {
                 &self.failed,
             ),
             (
-                "requests_output_limited_total",
-                "Completed requests that stopped at their output token limit; the rest of flare_requests_completed_total stopped at EOS or a stop.",
-                &self.output_limited,
-            ),
-            (
                 "mixed_grammar_decode_steps_total",
                 "Successful decode and speculative submissions containing both grammar-constrained and unconstrained request lanes.",
                 &self.mixed_grammar_decode_steps,
@@ -1878,7 +1869,7 @@ impl Metrics {
             (
                 &self.request_e2e,
                 "request_e2e_seconds",
-                "Server-side HTTP admission to the completed response of a successful generation request.",
+                "Server-side generation admission to the completed response of a successful HTTP or WebSocket generation request.",
             ),
             (
                 &self.request_queue,
@@ -1908,7 +1899,7 @@ impl Metrics {
             (
                 &self.time_to_first_response,
                 "time_to_first_response_seconds",
-                "Server-side HTTP admission to the first offered answer or reasoning text.",
+                "Server-side generation admission to the first offered answer or reasoning text on HTTP or WebSocket.",
             ),
         ] {
             histogram.render(&mut text, name, help, &REQUEST_SECONDS);
@@ -1951,7 +1942,7 @@ impl Metrics {
             (
                 &self.request_max_choice_generated_tokens,
                 "request_max_choice_generated_tokens",
-                "Largest generated-token count among the delivered choices of one prompt, for successful HTTP generation responses.",
+                "Largest generated-token count among the delivered choices of one prompt, for successful HTTP or WebSocket generation responses.",
             ),
         ] {
             histogram.render(&mut text, name, help, &TOKEN_COUNTS);
@@ -1959,7 +1950,7 @@ impl Metrics {
         self.request_choices.render(
             &mut text,
             "request_choices",
-            "Choices (the n parameter) per prompt in successful HTTP generation responses, excluding choices cancelled by the parallel-tool-call limit.",
+            "Choices (the n parameter) per prompt in successful HTTP or WebSocket generation responses, excluding choices cancelled by the parallel-tool-call limit.",
             &CHOICE_COUNTS,
         );
         self.request_preemptions.render(
@@ -2055,7 +2046,7 @@ impl Metrics {
             ),
             (
                 "parked_requests",
-                "Requests waiting inside the model scheduler for readmission after a preemption, a reasoning budget cut, a speculative-grammar transition, or a host-store restore that failed or was retried.",
+                "Requests waiting inside the model scheduler for readmission after a preemption, a reasoning budget cut, a speculative-grammar transition, a TML frame guard transition, or a host-store restore that failed or was retried. Includes flare_swapped_requests as its KV-page preemption subset.",
                 &self.parked,
             ),
             (
@@ -2450,7 +2441,6 @@ mod tests {
                 prompt_tokens: 3000,
                 reused_prompt_tokens: 1000,
                 generated_tokens: 101,
-                output_limit: true,
             },
         );
         let text = metrics.render();
@@ -2499,7 +2489,6 @@ mod tests {
                 prompt_tokens: 3000,
                 reused_prompt_tokens: 0,
                 generated_tokens: 0,
-                output_limit: false,
             },
         );
         let text = metrics.render();
@@ -2517,7 +2506,6 @@ mod tests {
             "flare_request_generated_tokens_bucket{le=\"1\"} 1",
             "flare_request_generated_tokens_sum 0",
             "flare_request_preemptions_bucket{le=\"0\"} 1",
-            "flare_requests_output_limited_total 0",
         ] {
             assert!(
                 text.contains(&format!("\n{expected}\n")),
@@ -2541,7 +2529,6 @@ mod tests {
                 prompt_tokens: 10,
                 reused_prompt_tokens: 0,
                 generated_tokens: 2,
-                output_limit: false,
             },
         );
         let text = metrics.render();
@@ -2577,7 +2564,6 @@ mod tests {
                 prompt_tokens: 1,
                 reused_prompt_tokens: 0,
                 generated_tokens: intervals.len() as u32 + 1,
-                output_limit: false,
             },
         );
         let direct = Metrics::new(0, 0, 0, 16);
@@ -3124,7 +3110,7 @@ mod tests {
             ..SchedulerStats::default()
         });
         metrics.launched(GraphKind::Restore);
-        metrics.parked.store(2, Ordering::Relaxed);
+        let _parked = [metrics.park_request(), metrics.park_request()];
         metrics.model_step(3);
         metrics.model_step(20);
         // A step in which no lane made progress is not observed.

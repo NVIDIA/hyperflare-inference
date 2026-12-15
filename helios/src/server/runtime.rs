@@ -968,41 +968,24 @@ impl Incoming {
     }
     #[cfg(test)]
     fn emit_finished(&self, event: GenerationEvent) {
-        if self
-            .failure
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        {
-            return;
-        }
-        let GenerationEvent::Finished { termination, .. } = &event else {
-            unreachable!("only a terminal completion can finish a generation");
-        };
-        let reason = FinishReason::from(*termination);
-        match self.events.try_reserve() {
-            Ok(permit) => {
-                let _ = self
-                    .outcome
-                    .state
-                    .completion
-                    .set((self.timings.get(), reason));
-                self.outcome.record_generated_with(reason, None);
-                permit.send(event);
-            }
-            Err(async_mpsc::error::TrySendError::Closed(())) => {
-                self.cancelled.store(true, Ordering::Release);
-                self.outcome.record_generated_with(reason, None);
-            }
-            Err(async_mpsc::error::TrySendError::Full(())) => {
-                self.event_budget_exceeded();
-            }
-        }
+        self.emit_finished_inner(event, None);
     }
     fn emit_finished_with(
         &mut self,
         event: GenerationEvent,
         completed: super::metrics::CompletedRequest,
+    ) {
+        let staged = StagedCompletion {
+            arrival_ns: self.arrival_ns,
+            record: std::mem::take(&mut self.record),
+            completed,
+        };
+        self.emit_finished_inner(event, Some(staged));
+    }
+    fn emit_finished_inner(
+        &self,
+        event: GenerationEvent,
+        staged: Option<StagedCompletion>,
     ) {
         if self
             .failure
@@ -1026,24 +1009,14 @@ impl Incoming {
                     .state
                     .completion
                     .set((self.timings.get(), reason));
-                let staged = StagedCompletion {
-                    arrival_ns: self.arrival_ns,
-                    record: std::mem::take(&mut self.record),
-                    completed,
-                };
-                self.outcome.record_generated_with(reason, Some(staged));
+                self.outcome.record_generated_with(reason, staged);
                 permit.send(event);
             }
             Err(async_mpsc::error::TrySendError::Closed(())) => {
                 self.cancelled.store(true, Ordering::Release);
                 // Settles `READER_DROPPED -> CANCELLED` when `defer_completion` is true
                 // and preserves `READER_DROPPED -> COMPLETED` for direct `generate`/`generate_many` callers.
-                let staged = StagedCompletion {
-                    arrival_ns: self.arrival_ns,
-                    record: std::mem::take(&mut self.record),
-                    completed,
-                };
-                self.outcome.record_generated_with(reason, Some(staged));
+                self.outcome.record_generated_with(reason, staged);
             }
             Err(async_mpsc::error::TrySendError::Full(())) => {
                 self.event_budget_exceeded();
@@ -1242,8 +1215,11 @@ fn trim_incomplete_utf8_tail(
 }
 
 /// Output state retained across readmission, including non-preemptive continuations.
+/// `swapped` is declared before `parked` so drop order decrements `swapped_requests`
+/// before `parked_requests`, preserving `flare_swapped_requests <= flare_parked_requests`.
 struct Parked<'a> {
-    swapped: Option<super::metrics::SwappedRequest<'a>>,
+    swapped: Option<super::metrics::GaugeGuard<'a>>,
+    parked: Option<super::metrics::GaugeGuard<'a>>,
     last_token: Option<u32>,
     stops: super::stops::TokenStops,
     text_stops: Option<super::stops::TextStops<'a>>,
@@ -2191,7 +2167,6 @@ impl ModelRuntime {
                     worker.update_metrics();
                 }
                 worker_metrics.pending.store(0, Ordering::Relaxed);
-                worker_metrics.parked.store(0, Ordering::Relaxed);
                 if shutdown.error.is_none() {
                     shutdown.error = error;
                 }
@@ -3034,9 +3009,6 @@ impl<'a> Worker<'a> {
         let pending = self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len());
         self.metrics.scheduler(stats);
         self.metrics.pending.store(pending as u64, Ordering::Relaxed);
-        self.metrics
-            .parked
-            .store(self.parked.len() as u64, Ordering::Relaxed);
     }
 
     fn update_offload_gate_urgency<E: RuntimeExecutor>(&mut self, executor: &E) {
@@ -4500,6 +4472,7 @@ impl<'a> Worker<'a> {
                     };
                     Parked {
                         swapped: None,
+                        parked: None,
                         stops,
                         text_stops,
                         last_token: None,
@@ -4995,7 +4968,6 @@ impl<'a> Worker<'a> {
             let prompt_tokens = request.carried.prompt_tokens.unwrap_or(prompt_tokens);
             let generated_tokens = request.carried.generated_tokens + emitted;
             let reused_prompt_tokens = request.carried.reused_prompt_tokens.unwrap_or(reused);
-            let output_limit = reason == "length" && request.incoming.record.max_tokens > 0;
             request.incoming.emit_finished_with(
                 GenerationEvent::Finished {
                     prompt_tokens,
@@ -5012,7 +4984,6 @@ impl<'a> Worker<'a> {
                     prompt_tokens,
                     reused_prompt_tokens,
                     generated_tokens,
-                    output_limit,
                 },
             );
         };
@@ -5155,7 +5126,6 @@ impl<'a> Worker<'a> {
                                             prompt_tokens,
                                             reused_prompt_tokens,
                                             generated_tokens,
-                                            output_limit: false,
                                         },
                                     );
                                     stopped.push(token.request);
@@ -5390,7 +5360,6 @@ impl<'a> Worker<'a> {
                             prompt_tokens,
                             reused_prompt_tokens,
                             generated_tokens,
-                            output_limit: false,
                         },
                     );
                     stopped.push(token.request);
@@ -5683,8 +5652,6 @@ impl<'a> Worker<'a> {
                                 .last_token
                                 .is_some_and(|token| self.config.eos_token_ids.contains(&token));
                         let reason = if user_stop || eos { "stop" } else { "length" };
-                        let output_limit =
-                            reason == "length" && request.incoming.record.max_tokens > 0;
                         for token in request.stops.finish() {
                             request
                                 .incoming
@@ -5715,7 +5682,6 @@ impl<'a> Worker<'a> {
                                 prompt_tokens,
                                 reused_prompt_tokens,
                                 generated_tokens,
-                                output_limit,
                             },
                         );
                         if user_stop {
@@ -5838,6 +5804,11 @@ impl<'a> Worker<'a> {
         incoming.prompt.max_new_tokens = remaining;
         incoming.one_shot_mask = one_shot_mask;
         incoming.readmitted = true;
+        // A request parked before committing any token has not started output
+        // yet, so its wait through the park and readmission is queue time.
+        if incoming.record.times.first_token_ns.is_none() {
+            incoming.record.times.first_scheduled_ns = None;
+        }
         incoming.blocked = None;
         incoming.fanout_leader = None;
         incoming.clear_pool_lookup();
@@ -5846,8 +5817,13 @@ impl<'a> Worker<'a> {
         let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
         let generated_tokens = active.carried.generated_tokens + generated;
         incoming.prompt.sampling.seed = continuation_seed(seed, generated_tokens);
+        // Acquire `parked` before `swapped` so `flare_swapped_requests <= flare_parked_requests`
+        // holds across concurrent scrapes.
+        let parked_guard = self.metrics.park_request();
+        let swapped = preempted.then(|| self.metrics.swap_request());
         let parked = Parked {
-            swapped: preempted.then(|| self.metrics.swap_request()),
+            swapped,
+            parked: Some(parked_guard),
             checkpoint_accounting,
             last_token: active.last_token,
             stops: active.stops,
@@ -6821,6 +6797,7 @@ impl<'a> Worker<'a> {
             incoming,
             Parked {
                 swapped: None,
+                parked: Some(self.metrics.park_request()),
                 checkpoint_accounting: active.checkpoint_accounting,
                 last_token: active.last_token,
                 stops: active.stops,
@@ -6863,6 +6840,7 @@ impl<'a> Worker<'a> {
         }
         for (request, parked) in &mut self.parked {
             parked.swapped = None;
+            parked.parked = None;
             request.fail(error.clone());
         }
         for request in &self.pending {
@@ -8487,7 +8465,6 @@ mod tests {
             prompt_tokens: 12,
             reused_prompt_tokens: 0,
             generated_tokens: 4,
-            output_limit: true,
         };
         let make_deferred = |budget: usize| {
             let (mut incoming, mut generation) = stream(budget);
@@ -8505,7 +8482,6 @@ mod tests {
         let text = incoming.metrics.render();
         assert!(text.contains("\nflare_requests_failed_total 1\n"));
         assert!(text.contains("\nflare_requests_completed_total 0\n"));
-        assert!(text.contains("\nflare_requests_output_limited_total 0\n"));
         assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
 
         // 2. Dropping generation after emit_finished_with cancels without recording histograms.
@@ -8515,7 +8491,6 @@ mod tests {
         let text = incoming.metrics.render();
         assert!(text.contains("\nflare_requests_cancelled_total 1\n"));
         assert!(text.contains("\nflare_requests_completed_total 0\n"));
-        assert!(text.contains("\nflare_requests_output_limited_total 0\n"));
         assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
 
         // 3. Terminal event-budget overflow fails without recording histograms.
@@ -8525,7 +8500,6 @@ mod tests {
         let text = incoming.metrics.render();
         assert!(text.contains("\nflare_requests_failed_total 1\n"));
         assert!(text.contains("\nflare_requests_completed_total 0\n"));
-        assert!(text.contains("\nflare_requests_output_limited_total 0\n"));
         assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
 
         // 4. Confirmed complete_output() flushes both completed counter and histograms once.
@@ -8535,7 +8509,6 @@ mod tests {
         generation.complete_output();
         let text = incoming.metrics.render();
         assert!(text.contains("\nflare_requests_completed_total 1\n"));
-        assert!(text.contains("\nflare_requests_output_limited_total 1\n"));
         assert!(text.contains("\nflare_request_prompt_tokens_count 1\n"));
     }
 
