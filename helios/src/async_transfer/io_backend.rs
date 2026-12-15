@@ -94,7 +94,7 @@ pub mod linux_uring {
     use io_uring::{IoUring, opcode, types};
     use std::{collections::HashMap, os::fd::AsRawFd};
 
-    const RING_ENTRIES: u32 = 256;
+    const RING_ENTRIES: u32 = 128;
     /// Maximum size of a single `IORING_REGISTER_BUFFERS` iovec (`SZ_1G` kernel limit).
     const FIXED_BUF_CHUNK_BYTES: usize = 1 << 30;
     /// Maximum total bytes registered via `IORING_REGISTER_BUFFERS` per worker ring.

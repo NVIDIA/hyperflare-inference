@@ -178,20 +178,24 @@ graphs) to fail active requests before publishing step completions. Malformed
 commands fail validation and increment `rejected_cmds` without stopping the
 channel.
 
-Each channel worker sizes its queue limits from effective total host RAM
-(physical RAM clamped to active Linux cgroup memory limits). Hosts with at
-least 64 GiB allow 64 in-flight storage reads (16 of them background) and 48
-in-flight H2D DMAs (16 of them background). Hosts below 64 GiB, and hosts whose
-RAM cannot be determined, allow 16 storage reads (4 background) and 16 H2D DMAs
-(4 background). Every host allows 2 in-flight D2H copies, and the worker
-pre-creates one CUDA event per in-flight H2D DMA and D2H copy. On Linux every
-channel submits storage reads through a 256-entry `io_uring` ring regardless of
-host RAM.
+Each channel allows up to 16 in-flight storage reads and 16 in-flight H2D
+transfers, with at most 4 background operations of each kind, plus 2 in-flight
+D2H transfers. Linux uses a 128-entry `io_uring` submission ring per channel.
+The worker reserves 18 CUDA events so that every in-flight transfer can use
+its own event even when a batch falls back to individual copies.
 
-When the CUDA driver exports `cuMemcpyBatchAsync_v2`, the worker coalesces
-consecutive eligible H2D DMAs of the same priority whose `DEVICE_POOL`
-destination ranges are pairwise disjoint into one stream-ordered batched copy
-of at most 16 MiB and 4096 entries, recorded behind a single CUDA event. Every
+While the channel's CUDA context is current, the worker queries
+`cuStreamGetGreenCtx` on the H2D stream immediately after creation. Only a
+successful query returning a null Green Context handle permits batching.
+Green Context streams, missing entry points and query failures use individual
+copies. R580 drivers can fault inside `cuMemcpyBatchAsync_v2` when copying
+from a mapped host alias into a `cuMemMap` VMM range on a Green Context stream.
+
+When batching is available, the worker coalesces consecutive eligible H2D
+transfers of the same priority with pairwise disjoint `DEVICE_POOL` destinations
+into one stream-ordered `cuMemcpyBatchAsync_v2` call behind one CUDA event.
+The CUDA wrapper limits batches to 16 MiB and 4096 entries. The channel's
+in-flight limit further restricts each batch to at most 16 commands. Every
 coalesced command keeps its own completion slot, signal cookie, byte telemetry,
 and fault reporting. Coalescing stops at the first DMA with a different
 priority, an overlapping destination, or a size that would exceed the batch
@@ -200,11 +204,7 @@ FIFO overwrite order. Batched sources use the device alias that
 `cuMemHostGetDevicePointer` returns for the pinned pool. A group containing a
 source without a device alias, a group of one DMA, and a batch whose submission
 fails are issued as individual `cuMemcpyHtoDAsync_v2` copies with one event
-each. A channel whose H2D Copy Engine stream belongs to a CUDA Green Context,
-detected once through `cuStreamGetGreenCtx` when the stream is created, never
-uses the batched copy: R580 drivers fault inside `cuMemcpyBatchAsync_v2` when
-copying from a mapped host alias into a `cuMemMap` VMM range on a Green Context
-stream.
+each.
 
 Startup waits for every channel worker to bind its CUDA context, initialize its
 I/O backend, create its Copy Engine streams and event pool, and publish

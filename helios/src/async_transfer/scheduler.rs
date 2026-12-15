@@ -892,54 +892,31 @@ impl TransferScheduler {
         })
     }
 
-    /// Peek `(priority, device_offset, nbytes)` of the next eligible non-stale H2D DMA without
-    /// popping it, allowing the worker to coalesce disjoint same-priority transfers into one batch.
-    pub fn peek_next_dma_info(&self) -> Option<(Priority, u64, u64)> {
-        if self.state != ChannelState::Running || self.inflight_dma.len() >= self.max_total_dma {
-            return None;
-        }
-        let bg_used = self.bg_dma_inflight();
-        let dem_active = self.dem_dma_inflight() > 0;
-        let bg_blocked = dem_active || bg_used >= self.max_bg_dma;
-        for prio in [Priority::Demand, Priority::Prefetch, Priority::Warm] {
-            if prio.is_background() && bg_blocked {
-                continue;
-            }
-            for op in &self.dma_queues[prio.index()] {
-                if prio.is_background() && op.epoch() < self.active_epoch {
-                    continue;
-                }
-                if let QueuedOp::HostToDev {
-                    device_offset,
-                    nbytes,
-                    ..
-                } = *op
-                {
-                    return Some((prio, device_offset, nbytes));
-                }
-            }
-        }
-        None
-    }
-
     /// Pop the highest-priority eligible H2D DMA allowed by total and background DMA caps.
     pub fn pop_next_dma(&mut self) -> Option<InflightDma> {
+        self.pop_next_dma_if(|_| true)
+    }
+
+    /// A batch must stop at the first incompatible DMA, not skip it or take its bounce slot.
+    pub(super) fn pop_next_dma_if(
+        &mut self,
+        accept: impl FnOnce(&InflightDma) -> bool,
+    ) -> Option<InflightDma> {
         if self.state != ChannelState::Running || self.inflight_dma.len() >= self.max_total_dma {
             return None;
         }
         let bg_used = self.bg_dma_inflight();
-        let dem_active = self.dem_dma_inflight() > 0;
+        let dem_active = bg_used < self.inflight_dma.len();
         for prio in [Priority::Demand, Priority::Prefetch, Priority::Warm] {
             if prio.is_background() && (dem_active || bg_used >= self.max_bg_dma) {
-                continue;
+                break;
             }
             let queue = &mut self.dma_queues[prio.index()];
-            while let Some(op) = queue.pop_front() {
-                if prio.is_background() && op.bounce_slot().is_some() {
-                    self.bg_bounce_in_qdma -= 1;
-                }
+            while let Some(&op) = queue.front() {
                 if prio.is_background() && op.epoch() < self.active_epoch {
+                    queue.pop_front();
                     if let Some(slot) = op.bounce_slot() {
+                        self.bg_bounce_in_qdma -= 1;
                         self.free_bounce_slots.push(slot);
                     }
                     self.canceled_cmds = self.canceled_cmds.saturating_add(1);
@@ -978,6 +955,13 @@ impl TransferScheduler {
                     faulted: false,
                     hardware_signaled: false,
                 };
+                if !accept(&inflight) {
+                    return None;
+                }
+                queue.pop_front();
+                if prio.is_background() && bounce_slot.is_some() {
+                    self.bg_bounce_in_qdma -= 1;
+                }
                 self.inflight_dma.push(inflight);
                 return Some(inflight);
             }
@@ -1675,9 +1659,14 @@ mod tests {
         assert!(dem_io.bounce_slot.is_some());
         assert_eq!(sched.free_bounce_count(), 0);
 
-        // Clean up active Demand DMA so background bounce DMA can drain.
+        // A background transfer cannot join a Demand batch even after Demand retires.
         let _ = sched.complete_dma(dem_dma.op_id, true);
+        assert!(sched.pop_next_dma_if(|op| op.priority == Priority::Demand).is_none());
+        assert_eq!(sched.bg_bounce_in_qdma(), 1);
+        assert_eq!(sched.bg_bounce_in_dma(), 0);
         let bg_dma = sched.pop_next_dma().unwrap();
+        assert_eq!(bg_dma.op_id, bg_io1.op_id);
+        assert_eq!(bg_dma.bounce_slot, bg_io1.bounce_slot);
         assert_eq!(bg_dma.priority, Priority::Prefetch);
         assert_eq!(sched.bg_bounce_in_qdma(), 0);
         assert_eq!(sched.bg_bounce_in_dma(), 1);

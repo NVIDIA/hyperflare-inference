@@ -387,10 +387,12 @@ constraints govern native loading:
   once and route Green Context streams through `cuMemcpyAsync` inside
   `Stream::copy_batch` to avoid R580 driver faults on `cuMemcpyBatchAsync_v2`
   against `cuMemMap` VMM ranges. `AsyncTransferRuntime` applies the same rule
-  to its H2D Copy Engine stream: it queries `cuStreamGetGreenCtx` once when
-  creating the stream and, for a Green Context stream, issues one
-  `cuMemcpyHtoDAsync_v2` per command instead of coalescing commands into
-  `cuMemcpyBatchAsync_v2`. `ModelRuntime` opens the host prefix store
+  to its H2D Copy Engine stream. When the driver exports `cuMemcpyBatchAsync_v2`,
+  the worker queries `cuStreamGetGreenCtx` immediately after stream creation,
+  before restoring the caller's CUDA context. It uses `cuMemcpyHtoDAsync_v2`
+  per command unless the query succeeds and returns a null Green Context handle.
+  The [channel limits](../helios/manifest.md#asynchronous-extent-transfers)
+  count individual transfers, not batches. `ModelRuntime` opens the host prefix store
   before constructing `RankExecutor` so `cuModuleLoadData` for embedded GPU
   codec kernels finishes before any persistent worker graph launches.
 - Multi-rank teardown runs a three-phase cross-rank barrier: (1) every rank
