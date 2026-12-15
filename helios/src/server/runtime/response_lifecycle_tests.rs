@@ -332,8 +332,13 @@ async fn output_limit_suppresses_continuation_with_pending_decoder_or_parser_sta
     use axum::{Extension, body::to_bytes, extract::State};
     use serde_json::{Value, json};
 
-    for pending in ["utf8", "reasoning"] {
-        let (fixture, token) = if pending == "utf8" {
+    for (pending, logprobs) in [
+        ("utf8", false),
+        ("utf8", true),
+        ("reasoning", false),
+        ("reasoning", true),
+    ] {
+        let (mut fixture, token) = if pending == "utf8" {
             let fixture = Fixture::with_template(
                 b"{% mark %}{{ messages[0].content }}",
                 &["<eos>"],
@@ -378,19 +383,31 @@ async fn output_limit_suppresses_continuation_with_pending_decoder_or_parser_sta
             let token = fixture.frontend.tokenizer().token_to_id("</th").unwrap();
             (fixture, token)
         };
+        fixture.config.max_top_logprobs = 20;
         let (sender, receiver) = mpsc::sync_channel(4);
         let state = http_state_for(fixture, sender, None, &[]);
         let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
-        let body = json!({"model":"qwen-worker-phases", "input":"a", "max_output_tokens":2,
-            "add_generation_prompt":true});
+        let (uri, body) = if logprobs {
+            (
+                "/v1/chat/completions",
+                json!({"model":"qwen-worker-phases", "messages":[{"role":"user", "content":"a"}],
+                    "max_tokens":2, "add_generation_prompt":true, "stop":["DONE"], "logprobs":true}),
+            )
+        } else {
+            (
+                "/v1/responses",
+                json!({"model":"qwen-worker-phases", "input":"a", "max_output_tokens":2,
+                    "add_generation_prompt":true, "stop":["DONE"]}),
+            )
+        };
         let request = axum::http::Request::builder()
             .method("POST")
-            .uri("/v1/responses")
+            .uri(uri)
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.to_string()))
             .unwrap();
         let request_state = state.clone();
-        let response = tokio::spawn(async move {
+        let mut response = tokio::spawn(async move {
             super::super::super::http::generate(
                 State(request_state),
                 Extension(ingress),
@@ -398,11 +415,19 @@ async fn output_limit_suppresses_continuation_with_pending_decoder_or_parser_sta
             )
             .await
         });
-        let incoming = tokio::task::spawn_blocking(move || receiver.recv().unwrap())
-            .await
-            .unwrap()
-            .into_text()
-            .remove(0);
+        let mut received = tokio::task::spawn_blocking(move || receiver.recv());
+        let incoming = tokio::select! {
+            result = &mut received => result.unwrap().unwrap().into_text().remove(0),
+            result = &mut response => {
+                let response = result.unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                panic!(
+                    "request returned before worker admission: {status} {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+        };
         incoming.notify_admission(Ok(()));
         incoming.emit_token(token);
         incoming.emit_finished(GenerationEvent::Finished {
@@ -424,12 +449,16 @@ async fn output_limit_suppresses_continuation_with_pending_decoder_or_parser_sta
         });
         drop(incoming);
         let response = response.await.unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::OK, "{pending}");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::OK,
+            "{pending} logprobs={logprobs}"
+        );
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(
             body.get("continuation_token").is_none(),
-            "{pending} carry must suppress continuation: {body}"
+            "{pending} logprobs={logprobs} carry must suppress continuation: {body}"
         );
     }
 }

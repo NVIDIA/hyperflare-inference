@@ -20,9 +20,8 @@
 //! - `tag` (16 B): truncated RFC 2104 HMAC-SHA256 over bytes `[0..55]`
 
 use base64::Engine;
-use ring::{hmac, rand::SystemRandom};
+use ring::{constant_time::verify_slices_are_equal, hmac, rand::SystemRandom};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
 use crate::{
     AdmissionError, Error, Result,
@@ -201,10 +200,10 @@ pub fn decode_and_verify(
     if bytes.len() != CONTINUATION_RAW_BYTES {
         return Err(invalid("invalid continuation_token length"));
     }
-    // ring's verify requires a full tag. Compare the wire tag before parsing the payload.
+    // Authenticate the truncated wire tag before parsing the payload.
     let (payload, tag) = bytes.split_at(CONTINUATION_PAYLOAD_BYTES);
     let mac = key.sign(payload);
-    if !bool::from(mac.as_ref()[..CONTINUATION_TAG_BYTES].ct_eq(tag)) {
+    if verify_slices_are_equal(&mac.as_ref()[..CONTINUATION_TAG_BYTES], tag).is_err() {
         return Err(invalid("continuation_token authentication failed"));
     }
     let version = bytes[0] & 0x0F;

@@ -486,19 +486,19 @@ inbound rates excluding copier queue, `CopyEngineGate`, and host poll wait so
 both sides of `worth_restore` share the same uncontended service-time basis),
 fetching when effective transfer time is below half the saved prefill time;
 row-only restores (`pages == 0`) track setup/transfer latency separately from
-bulk bandwidth. If
-a distinct restore key cannot start immediately because the store has reached
-its inbound concurrency limit (`!scheduler.has_inbound_ticket(&hit.key)` and
-`!store.can_fetch(&hit)` while `store.inbound_in_flight() > 0`), or if GPU
-capacity cannot reserve restore buffers while active work, tickets, pins, or
-retirement fences can still free them, admission waits within one shared
+bulk bandwidth. A distinct restore key can wait for an inbound slot when the
+store has reached its concurrency limit (`!scheduler.has_inbound_ticket(&hit.key)`
+and `!store.can_fetch(&hit)` while `store.inbound_in_flight() > 0`). It can also
+wait for GPU restore buffers while active work, tickets, pins, or retirement
+fences can still free them. In either case, admission waits within one shared
 per-request `RestoreWait` budget as long as
-`wait + transfer < 0.5 × saved_prefill` (checking expiry even when resource
-counts stay unchanged, keeping store-inbound waiters asleep across GPU steps
-and unrelated store events until `StoreEvent::Fetched` or expiry, admitting
-other runnable requests meanwhile, and falling back to recomputation on expiry
-as `enqueue_rejected` for busy inbound slots or `capacity_rejected` for GPU
-capacity, waiting without timeout spinning if recomputation also lacks room).
+`wait + transfer < 0.5 × saved_prefill`. Expiry is checked even when resource
+counts stay unchanged. Store-inbound waiters remain asleep across GPU steps and
+unrelated store events until `StoreEvent::Fetched` or expiry, while other
+runnable requests continue. Expiry falls back to recomputation, reported as
+`enqueue_rejected` for busy inbound slots or `capacity_rejected` for GPU
+capacity. If recomputation also lacks room, the request waits for resources
+without polling host lookups again.
 Requests targeting a key that already has an active inbound ticket attach to
 that ticket immediately without needing another store fetch slot. Failed
 restores requeue full prompts at the front with host lookup disabled for that

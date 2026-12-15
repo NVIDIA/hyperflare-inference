@@ -147,6 +147,17 @@ impl<'a> TextStops<'a> {
     pub fn matched(&self) -> Option<&str> {
         self.stops.matched.as_deref()
     }
+    pub fn has_pending_decoder_state(&self) -> bool {
+        let decoder_pending = self.tracked.as_ref().map_or_else(
+            || {
+                self.decoder
+                    .pending_text()
+                    .map_or(true, |text| !text.is_empty())
+            },
+            super::token_spans::TokenSpans::has_pending_state,
+        );
+        decoder_pending || !self.stops.held.is_empty()
+    }
     pub fn new(frontend: &'a crate::frontend::Frontend, strings: Vec<String>) -> Result<Self> {
         Ok(Self {
             decoder: frontend.incremental_decoder(false),
@@ -443,8 +454,11 @@ pub(super) mod string_tests {
         assert_eq!(push_text(&mut stops, 0), ("before".into(), false));
         assert_eq!(push_text(&mut stops, 1), (String::new(), true));
         let mut stops = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        assert!(!stops.has_pending_decoder_state());
         assert_eq!(push_text(&mut stops, 9), (String::new(), false));
+        assert!(stops.has_pending_decoder_state());
         assert_eq!(finish_text(&mut stops), ("ST".into(), false));
+        assert!(!stops.has_pending_decoder_state());
         let mut stops = TextStops::new(&frontend, vec!["\u{fffd}".into()]).unwrap();
         assert_eq!(push_text(&mut stops, 2), (String::new(), false));
         assert_eq!(finish_text(&mut stops), (String::new(), true));

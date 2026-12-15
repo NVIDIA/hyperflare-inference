@@ -814,7 +814,8 @@ def main():
             check_mutations(cargo, ROOT / "helios/src/server/runtime.rs",
                             "server::runtime::phase_tests::reasoning_budget_close_without_readmission_", [
                 ("continuation handle omits an unconsumed sample before a forced close",
-                 "if multimodal_or_non_1d || injected_unconsumed {", "if multimodal_or_non_1d {",
+                 "if multimodal_or_non_1d\n                            || injected_unconsumed\n                            || (!eos && text_stop_pending)",
+                 "if multimodal_or_non_1d\n                            || (!eos && text_stop_pending)",
                  "assertion failed: continuation.is_none()"),
             ])
             check_mutations(cargo, ROOT / "helios/src/scheduler/policy.rs", TEST, [
