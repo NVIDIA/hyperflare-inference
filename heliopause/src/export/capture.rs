@@ -4328,12 +4328,19 @@ pub(crate) fn capture_rank(
     let consolidation_note = match linker.as_deref() {
         None => ", no offline cubin linker found (stateless modules stay standalone)".to_owned(),
         Some(linker) if consolidation.eligible_modules > 0 => format!(
-            ", {} of {} eligible stateless modules linked into {} fat cubins with {} ({} in failed link buckets stay standalone)",
+            ", {} of {} eligible stateless modules linked into {} fat cubins with {} ({} without a link partner and {} in {} failed link buckets stay standalone{})",
             consolidation.consolidated_modules,
             consolidation.eligible_modules,
             consolidation.fat_cubins,
             linker.label(),
+            consolidation.singleton_modules,
             consolidation.fallback_modules,
+            consolidation.failed_buckets,
+            consolidation
+                .first_failure
+                .as_deref()
+                .map(|reason| format!("; first failure: {reason}"))
+                .unwrap_or_default(),
         ),
         Some(_) => String::new(),
     };

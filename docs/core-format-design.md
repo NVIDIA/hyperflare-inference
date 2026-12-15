@@ -268,59 +268,67 @@ sections and companion metadata from standard ELF64 cubins, and deduplicates
 stateless discovered modules (no module-level state sections or global/constant
 object symbols, matching parameter sizes and sticky function attributes) both
 before and after stripping/pruning. It then links the remaining stateless
-discovered modules offline into fat cubins named `fat-cubin-sm{N}-{index}`,
-using `libnvJitLink` or, when it is absent and a CUDA context is current, the
-driver's `cuLinkCreate_v2`; every function and kernel of a linked module is
-remapped to its fat cubin. Export uses the first loadable `libnvJitLink` file
-that the dynamic-loader configuration names explicitly: an `LD_PRELOAD` entry
-whose file name contains `libnvJitLink`, then `libnvJitLink.so`,
-`libnvJitLink.so.13`, or `libnvJitLink.so.12` in an `LD_LIBRARY_PATH`
-directory (on Windows, `nvJitLink_130_0.dll` or `nvJitLink_120_0.dll` in a
-`PATH` directory). These are opened by file path, so a different
+discovered modules offline into fat cubins named `fat-cubin-sm{N}-{index}`
+using `libnvJitLink`; every function and kernel of a linked module is
+remapped to its fat cubin. On Linux, export uses the first loadable
+`libnvJitLink` file that the dynamic-loader overrides name explicitly: an
+`LD_PRELOAD` entry whose file name contains `libnvJitLink`, then
+`libnvJitLink.so`, `libnvJitLink.so.13`, or `libnvJitLink.so.12` in an
+`LD_LIBRARY_PATH` directory. These are opened by file path, so a different
 `libnvJitLink` that PyTorch or Triton already loaded under the same SONAME
-does not substitute for them. Without such a file, export opens every
-`libnvJitLink` below `CUDA_HOME` and `CUDA_PATH` (`lib64`, `lib`, and
-`targets/*/lib`; `bin/x64` and `bin` on Windows), every one already mapped into
-the process, `/usr/local/cuda/lib64/libnvJitLink.so`,
-`/opt/cuda/lib64/libnvJitLink.so`, and the bare library names, and links with
-the one whose `nvJitLinkVersion` is highest. The module capture progress line
-names the linker and its version. Modules share a fat cubin only when their SM
-architecture, ELF type, ELF flags, and reserved shared-memory profile match and
-their defined symbols are disjoint, with at most 256 modules and 16 MiB of
-input per fat cubin. A finalized (`ET_EXEC`) module stays standalone when it
-has stack frames, call edges, `.nv.prototype`, or a `.nv.shared.<fn>` section
-smaller than its `.nv.reservedSmem.cap`; any module stays standalone when it
-has malformed `.nv.info` stack records, an unbounded stack sentinel, an
-invalid symbol table, a stack layout that Helios static stack analysis
-rejects as a whole, or a kernel without a Helios static stack bound of at most
-1 MiB per thread. Each linked, debug-stripped fat cubin must preserve every
-member kernel's entry section, static shared memory (an unchanged
-`.nv.shared.<fn>` size for finalized inputs; for relocatable inputs, the input
-size plus the `.nv.reservedSmem.cap` that link finalization adds to each kernel
-using shared memory), `.nv.info` frame/stack/register attributes, and a Helios
-static stack bound of at most
-1 MiB, equal to the standalone bound for finalized inputs and not lower for
-relocatable inputs; a bucket that
-fails linking or this verification keeps its modules standalone, and export
-proceeds without consolidation when no linker is found. Which buckets link
-depends on the linker version. `libnvJitLink` rejects cubins produced by a
-newer `ptxas` as bad input, so libnvJitLink 13.2 links none of the SM100 and
-newer cubins that Triton 3.8 compiles with its bundled `ptxas-blackwell` 13.3.
-libnvJitLink 13.2, 13.3, and 13.4 drop `.nv.shared.<fn>` sizes when re-linking
-finalized cubins that use shared memory, so those buckets fail verification
-and stay standalone while finalized cubins without shared memory and
-relocatable objects, including relocatable objects with static shared memory,
-still link; libnvJitLink 13.5 links both. On SM120, a TP1 gemma-4-e2b export
-whose Triton kernels come from Triton 3.8 links 604 of its 643 eligible
-modules into 41 fat cubins with libnvJitLink 13.5, reducing the core from
-1,608 modules and 192,371,643 cubin bytes to 1,045 modules and 186,421,773
-bytes, and links none with libnvJitLink 13.2; `flare run` kernel preparation
-time and process VRAM for that core are unchanged at the 0.1-second
-progress-log resolution. A
-relocatable object that declares an `extern __shared__` array carries it as an
-undefined global symbol and stays standalone. Every executable
-resource (cubin or graph) is one zstd level-3 frame addressed by
-`ExecutableResource.stored` with signed `decoded_nbytes`, `chunk_nbytes` equal
+does not substitute for them. Without such a file, and always on Windows,
+export opens every `libnvJitLink` below `CUDA_HOME` and `CUDA_PATH` (`lib64`,
+`lib`, and `targets/*/lib`; `bin/x64` and `bin` on Windows), every
+`nvJitLink_130_0.dll` or `nvJitLink_120_0.dll` in a Windows `PATH` directory,
+every one already mapped into the process,
+`/usr/local/cuda/lib64/libnvJitLink.so`, `/opt/cuda/lib64/libnvJitLink.so`,
+and the bare library names, and links with the one whose `nvJitLinkVersion`
+is highest; on equal versions the earlier location in that order wins, so a
+Windows `PATH` library never displaces an equal-version library of the
+toolkit that `[paths] cuda` selects. The preparation environment pins
+`nvidia-nvjitlink` 13.5.79 ([model preparation](model-preparation.md#environment-setup)),
+the version that PyTorch and Triton then load into the export process. The
+module capture progress line names the linker and its version and counts the
+eligible modules, the modules linked into fat cubins, the modules left
+without a link partner, and the modules and buckets whose link failed,
+together with the first bucket failure. Modules share a fat cubin only when
+their SM architecture, ELF type, ELF flags, and reserved shared-memory profile
+match and their defined symbols are disjoint, with at most 256 modules and
+16 MiB of input per fat cubin. A finalized (`ET_EXEC`) module stays standalone
+when it has stack frames, call edges, `.nv.prototype`, or a `.nv.shared.<fn>`
+section smaller than its `.nv.reservedSmem.cap`; any module stays standalone
+when it has malformed `.nv.info` stack records, differing duplicate
+frame/stack/register records for one symbol name, an unbounded stack
+sentinel, an invalid symbol table, a stack layout that Helios static stack
+analysis rejects as a whole, or a kernel without a Helios static stack bound
+of at most 1 MiB per thread. Each linked, debug-stripped fat cubin must
+preserve every member kernel's entry section, static shared memory (an
+unchanged `.nv.shared.<fn>` size for finalized inputs; for relocatable inputs,
+the input size plus the `.nv.reservedSmem.cap` that link finalization adds to
+each kernel using shared memory), `.nv.info` attributes (identical for
+finalized inputs; for relocatable inputs, an unchanged frame size and
+register counts, minimum stack sizes, and maximum stack sizes that may grow
+as link finalization bounds the call tree), and a Helios static stack bound
+of at most 1 MiB, equal to the standalone bound for finalized inputs and not
+lower for relocatable inputs. A module alone in its bucket, and every module
+of a bucket that fails linking or this verification, stays standalone, and
+export proceeds without consolidation when no linker is found. A relocatable
+object that declares an `extern __shared__` array carries it as an undefined
+global symbol and stays standalone.
+
+Which buckets link depends on the linker version. Linking sm_120a cubins on
+SM120 qualifies the following behavior; other architectures are not
+qualified. `libnvJitLink` rejects cubins produced by a newer `ptxas` as bad
+input, so libnvJitLink 13.2 does not link the cubins that Triton 3.8 compiles
+with its bundled `ptxas-blackwell` 13.3. libnvJitLink 13.2, 13.3, and 13.4
+drop `.nv.shared.<fn>` sizes when re-linking finalized cubins that use shared
+memory, so those buckets fail verification and stay standalone, while
+finalized cubins without shared memory and relocatable objects, including
+relocatable objects with static shared memory, link. libnvJitLink 13.5 links
+both.
+
+Every executable resource (cubin or graph) is one zstd level-3 frame addressed
+by `ExecutableResource.stored` with signed `decoded_nbytes`, `chunk_nbytes` equal
 to 4 MiB, and `chunk_sha256` covering each compressed chunk
 (`ceil(stored.nbytes / 4 MiB)` entries). Stored and decoded lengths are each
 capped at 4 TiB. The decoder caps its window at 8 MiB and rejects truncated or

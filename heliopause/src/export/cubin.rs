@@ -19,6 +19,7 @@ const PT_PHDR: u32 = 6;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
+#[cfg(test)]
 const SHT_PROGBITS: u32 = 1;
 const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
@@ -1247,9 +1248,6 @@ const EIATTR_REGCOUNT: u8 = 0x2f;
 const UNBOUNDED_STACK_SENTINEL: u32 = 0xffff_ffff;
 const NVJITLINK_INPUT_CUBIN: c_int = 1;
 const NVJITLINK_SUCCESS: c_int = 0;
-const CU_JIT_INPUT_CUBIN: c_int = 0;
-const CU_JIT_TARGET: c_int = 9;
-const CU_COMPUTE_ACCELERATED_TARGET_BASE: usize = 0x10000;
 /// Upper bound on input modules linked into one fat cubin.
 const MAX_MODULES_PER_FAT_CUBIN: usize = 256;
 /// Upper bound on summed input cubin bytes linked into one fat cubin.
@@ -1286,10 +1284,13 @@ pub(crate) struct FunctionNvInfoAttrs {
 }
 
 impl FunctionNvInfoAttrs {
+    /// Record one attribute value. Duplicates keep the largest value, as Helios stack analysis
+    /// does, and differing duplicates set `conflict`.
     fn record(slot: &mut Option<u32>, conflict: &mut bool, value: u32) {
         if let Some(prev) = *slot {
             if prev != value {
                 *conflict = true;
+                *slot = Some(prev.max(value));
             }
         } else {
             *slot = Some(value);
@@ -1342,6 +1343,12 @@ impl StatelessCubinInfo {
     /// `SHT_CUDA_PROTOTYPE` sections or invalid symbol layouts.
     fn has_non_relocatable_layout(&self) -> bool {
         self.has_cuda_prototype || self.has_invalid_symbol_layout
+    }
+
+    /// Any symbol with differing duplicate frame, stack, or register records, including records
+    /// of a local and a global function that share one name.
+    fn has_conflicting_nv_info(&self) -> bool {
+        self.nv_info_attrs.values().any(|attrs| attrs.has_conflicting_duplicate)
     }
 }
 
@@ -1627,7 +1634,7 @@ pub(crate) fn inspect_for_consolidation(image: &[u8]) -> ExportResult<StatelessC
 }
 
 /// Convert a standalone linked cubin (`ET_EXEC`) into a relocatable ELF object (`ET_REL`) so
-/// `nvJitLink` / `cuLinkCreate` retains and links its entry-point sections instead of skipping
+/// `nvJitLink` retains and links its entry-point sections instead of skipping
 /// executable images.
 ///
 /// `info` is the `inspect_for_consolidation` result for `image`. Relocatable (`ET_REL`) inputs are
@@ -1682,7 +1689,7 @@ pub(crate) fn prepare_relocatable_cubin<'a>(
     }
 }
 
-/// Offline CUDA cubin linker interface (implemented by `NvJitLinkBackend` and `CuLinkBackend`).
+/// Offline CUDA cubin linker interface (implemented by `NvJitLinkBackend`).
 pub(crate) trait CubinLinker {
     fn link_cubins(&self, arch: &str, inputs: &[(&str, &[u8])]) -> ExportResult<Vec<u8>>;
     /// Linker name for progress reporting, with its version when known (`libnvJitLink 13.5`).
@@ -1748,22 +1755,21 @@ fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-/// Existing `libnvJitLink` files that the process's dynamic-loader configuration names
-/// explicitly, in loader precedence order: `LD_PRELOAD` entries whose file name contains
-/// `libnvJitLink`, then the `NVJITLINK_FILE_NAMES` present in each directory of the library
-/// search path (`LD_LIBRARY_PATH`, or `PATH` on Windows).
+/// Existing `libnvJitLink` files that the Unix dynamic-loader overrides name explicitly, in
+/// loader precedence order: `LD_PRELOAD` entries whose file name contains `libnvJitLink`, then
+/// the `NVJITLINK_FILE_NAMES` present in each `LD_LIBRARY_PATH` directory.
 ///
 /// Candidates are concrete file paths because the dynamic loader resolves a bare SONAME to any
 /// already loaded library with that SONAME (for example a CUDA wheel's `libnvJitLink` loaded by
 /// PyTorch or Triton) rather than to the file the override names.
+#[cfg(unix)]
 fn explicit_nvjitlink_candidates(
     preload: Option<&OsStr>,
-    library_search_path: Option<&OsStr>,
+    library_path: Option<&OsStr>,
 ) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
     let mut paths = Vec::new();
-    #[cfg(unix)]
     if let Some(preload) = preload {
-        use std::os::unix::ffi::OsStrExt;
         for entry in preload
             .as_bytes()
             .split(|byte| *byte == b':' || byte.is_ascii_whitespace())
@@ -1777,26 +1783,32 @@ fn explicit_nvjitlink_candidates(
             }
         }
     }
-    #[cfg(not(unix))]
-    let _ = preload;
-    if let Some(search_path) = library_search_path {
-        for dir in std::env::split_paths(search_path) {
-            for name in NVJITLINK_FILE_NAMES {
-                let path = dir.join(name);
-                if path.is_file() {
-                    push_unique(&mut paths, path);
-                }
-            }
-        }
-    }
+    push_search_path_candidates(&mut paths, library_path);
     paths
 }
 
-/// `libnvJitLink` candidates outside the explicit loader overrides, in discovery order: existing
-/// files in each toolkit root's `NVJITLINK_TOOLKIT_DIRS` and `targets/<platform>/lib`, existing
-/// mapped files listed in `maps` (the `/proc/self/maps` text), the default Linux toolkit
-/// locations, and finally the bare library names resolved by the dynamic loader.
-fn ambient_nvjitlink_candidates(toolkit_roots: &[PathBuf], maps: Option<&str>) -> Vec<PathBuf> {
+/// Append the existing `NVJITLINK_FILE_NAMES` files of each directory in `search_path`.
+fn push_search_path_candidates(paths: &mut Vec<PathBuf>, search_path: Option<&OsStr>) {
+    for dir in search_path.into_iter().flat_map(std::env::split_paths) {
+        for name in NVJITLINK_FILE_NAMES {
+            let path = dir.join(name);
+            if path.is_file() {
+                push_unique(paths, path);
+            }
+        }
+    }
+}
+
+/// `libnvJitLink` candidates for highest-version selection, in discovery order: existing files
+/// in each toolkit root's `NVJITLINK_TOOLKIT_DIRS` and `targets/<platform>/lib`, existing files
+/// in each `search_path` directory (`PATH` on Windows), existing mapped files listed in `maps`
+/// (the `/proc/self/maps` text), the default Linux toolkit locations, and finally the bare
+/// library names resolved by the dynamic loader. Discovery order breaks version ties.
+fn ambient_nvjitlink_candidates(
+    toolkit_roots: &[PathBuf],
+    search_path: Option<&OsStr>,
+    maps: Option<&str>,
+) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for root in toolkit_roots {
         let mut dirs: Vec<PathBuf> = NVJITLINK_TOOLKIT_DIRS.iter().map(|dir| root.join(dir)).collect();
@@ -1817,6 +1829,7 @@ fn ambient_nvjitlink_candidates(toolkit_roots: &[PathBuf], maps: Option<&str>) -
             }
         }
     }
+    push_search_path_candidates(&mut paths, search_path);
     for line in maps.into_iter().flat_map(str::lines) {
         if let Some(idx) = line.find('/') {
             let path = Path::new(line[idx..].trim());
@@ -1872,21 +1885,20 @@ impl NvJitLinkBackend {
         None
     }
 
-    /// Load `libnvJitLink` for offline linking. The first loadable file named by the dynamic
-    /// loader overrides (`explicit_nvjitlink_candidates`) wins; otherwise every loadable
+    /// Load `libnvJitLink` for offline linking. On Unix, the first loadable file named by the
+    /// dynamic loader overrides (`explicit_nvjitlink_candidates`) wins. Otherwise every loadable
     /// `ambient_nvjitlink_candidates` library is opened and the one reporting the highest
-    /// version is kept, because which cubins link depends on the `libnvJitLink` version.
+    /// version is kept, because which cubins link depends on the `libnvJitLink` version. Windows
+    /// `PATH` is only an ambient location, so it never overrides the toolkit that `[paths] cuda`
+    /// selects through `CUDA_HOME` and `CUDA_PATH`.
     pub(crate) fn load() -> Option<Self> {
         #[cfg(unix)]
-        let preload = std::env::var_os("LD_PRELOAD");
-        #[cfg(not(unix))]
-        let preload: Option<std::ffi::OsString> = None;
-        let search_path =
-            std::env::var_os(if cfg!(windows) { "PATH" } else { "LD_LIBRARY_PATH" });
-        if let Some(backend) =
-            explicit_nvjitlink_candidates(preload.as_deref(), search_path.as_deref())
-                .iter()
-                .find_map(|path| Self::open(path))
+        if let Some(backend) = explicit_nvjitlink_candidates(
+            std::env::var_os("LD_PRELOAD").as_deref(),
+            std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+        )
+        .iter()
+        .find_map(|path| Self::open(path))
         {
             return Some(backend);
         }
@@ -1897,11 +1909,16 @@ impl NvJitLinkBackend {
                 push_unique(&mut toolkit_roots, PathBuf::from(root));
             }
         }
+        #[cfg(windows)]
+        let search_path = std::env::var_os("PATH");
+        #[cfg(not(windows))]
+        let search_path: Option<std::ffi::OsString> = None;
         let maps = std::fs::read_to_string("/proc/self/maps").ok();
-        let mut loaded: Vec<Self> = ambient_nvjitlink_candidates(&toolkit_roots, maps.as_deref())
-            .iter()
-            .filter_map(|path| Self::open(path))
-            .collect();
+        let mut loaded: Vec<Self> =
+            ambient_nvjitlink_candidates(&toolkit_roots, search_path.as_deref(), maps.as_deref())
+                .iter()
+                .filter_map(|path| Self::open(path))
+                .collect();
         let versions: Vec<_> = loaded.iter().map(|backend| backend.version).collect();
         let best = highest_version_index(&versions)?;
         Some(loaded.swap_remove(best))
@@ -2033,148 +2050,13 @@ impl CubinLinker for NvJitLinkBackend {
     }
 }
 
-type CuCtxGetCurrentFn = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
-type CuLinkCreateFn =
-    unsafe extern "C" fn(c_uint, *mut c_int, *mut *mut c_void, *mut *mut c_void) -> c_int;
-type CuLinkAddDataFn = unsafe extern "C" fn(
-    *mut c_void,
-    c_int,
-    *mut c_void,
-    usize,
-    *const c_char,
-    c_uint,
-    *mut c_int,
-    *mut *mut c_void,
-) -> c_int;
-type CuLinkCompleteFn = unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut usize) -> c_int;
-type CuLinkDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-
-/// Secondary cubin linker fallback using the CUDA driver API (`cuLinkCreate_v2`) when
-/// `libnvJitLink` is unavailable and a CUDA context is current on the exporting thread.
-pub(crate) struct CuLinkBackend {
-    _library: Library,
-    create: CuLinkCreateFn,
-    add_data: CuLinkAddDataFn,
-    complete: CuLinkCompleteFn,
-    destroy: CuLinkDestroyFn,
-}
-
-struct CuLinkGuard {
-    state: *mut c_void,
-    destroy: CuLinkDestroyFn,
-}
-
-impl Drop for CuLinkGuard {
-    fn drop(&mut self) {
-        if !self.state.is_null() {
-            unsafe {
-                (self.destroy)(self.state);
-            }
-        }
-    }
-}
-
-/// `CU_JIT_TARGET` value for a `target_arch_candidates_for_sm` string (`sm_{N}` or `sm_{N}a`).
-fn cu_jit_target_for_arch(arch: &str) -> Option<usize> {
-    let rest = arch.strip_prefix("sm_")?;
-    if let Some(digits) = rest.strip_suffix('a') {
-        let sm: usize = digits.parse().ok()?;
-        Some(CU_COMPUTE_ACCELERATED_TARGET_BASE + sm)
-    } else {
-        rest.parse().ok()
-    }
-}
-
-impl CuLinkBackend {
-    pub(crate) fn load_if_context_active() -> Option<Self> {
-        #[cfg(windows)]
-        let library: Library = unsafe {
-            libloading::os::windows::Library::load_with_flags("nvcuda.dll", 0x800).ok()?.into()
-        };
-        #[cfg(not(windows))]
-        let library = unsafe { Library::new("libcuda.so.1").ok()? };
-
-        let ctx_get = *unsafe { library.get::<CuCtxGetCurrentFn>(b"cuCtxGetCurrent\0").ok()? };
-        let mut current = std::ptr::null_mut();
-        if unsafe { ctx_get(&mut current) } != 0 || current.is_null() {
-            return None;
-        }
-        let create = *unsafe { library.get::<CuLinkCreateFn>(b"cuLinkCreate_v2\0").ok()? };
-        let add_data = *unsafe { library.get::<CuLinkAddDataFn>(b"cuLinkAddData_v2\0").ok()? };
-        let complete = *unsafe { library.get::<CuLinkCompleteFn>(b"cuLinkComplete\0").ok()? };
-        let destroy = *unsafe { library.get::<CuLinkDestroyFn>(b"cuLinkDestroy\0").ok()? };
-        Some(Self {
-            _library: library,
-            create,
-            add_data,
-            complete,
-            destroy,
-        })
-    }
-}
-
-impl CubinLinker for CuLinkBackend {
-    fn label(&self) -> String {
-        "cuLink".to_owned()
-    }
-
-    fn link_cubins(&self, arch: &str, inputs: &[(&str, &[u8])]) -> ExportResult<Vec<u8>> {
-        let target = cu_jit_target_for_arch(arch)
-            .ok_or_else(|| invalid(format!("unsupported cuLink target architecture {arch}")))?;
-        let mut opt = CU_JIT_TARGET;
-        let mut val = target as *mut c_void;
-        let mut state = std::ptr::null_mut();
-        let rc = unsafe { (self.create)(1, &mut opt, &mut val, &mut state) };
-        if rc != 0 || state.is_null() {
-            return Err(invalid(format!("cuLinkCreate_v2 failed with CUDA {rc}")));
-        }
-        let guard = CuLinkGuard {
-            state,
-            destroy: self.destroy,
-        };
-        for &(name, data) in inputs {
-            let cname = CString::new(name).map_err(|_| invalid("invalid input name"))?;
-            let rc = unsafe {
-                (self.add_data)(
-                    guard.state,
-                    CU_JIT_INPUT_CUBIN,
-                    data.as_ptr() as *mut c_void,
-                    data.len(),
-                    cname.as_ptr(),
-                    0,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
-            if rc != 0 {
-                return Err(invalid(format!(
-                    "cuLinkAddData_v2({name}) failed with CUDA {rc}"
-                )));
-            }
-        }
-        let mut cubin_ptr = std::ptr::null_mut();
-        let mut cubin_size = 0usize;
-        let rc = unsafe { (self.complete)(guard.state, &mut cubin_ptr, &mut cubin_size) };
-        if rc != 0 || cubin_ptr.is_null() || cubin_size == 0 {
-            return Err(invalid(format!("cuLinkComplete failed with CUDA {rc}")));
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(cubin_ptr.cast::<u8>(), cubin_size) };
-        Ok(bytes.to_vec())
-    }
-}
-
-/// Discover an available offline cubin linker (`libnvJitLink` first, then driver `cuLinkCreate_v2`).
+/// Discover the offline cubin linker (`NvJitLinkBackend::load`).
 pub(crate) fn discover_cubin_linker() -> Option<Box<dyn CubinLinker>> {
-    if let Some(nvjit) = NvJitLinkBackend::load() {
-        return Some(Box::new(nvjit));
-    }
-    if let Some(culink) = CuLinkBackend::load_if_context_active() {
-        return Some(Box::new(culink));
-    }
-    None
+    NvJitLinkBackend::load().map(|linker| Box::new(linker) as Box<dyn CubinLinker>)
 }
 
-/// Summary statistics emitted after stateless fat-cubin consolidation.
+/// Summary statistics emitted after stateless fat-cubin consolidation. Every eligible module is
+/// counted exactly once as consolidated, singleton, or fallback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ConsolidationStats {
     /// Discovered stateless modules admitted to a linker bucket.
@@ -2182,9 +2064,28 @@ pub(crate) struct ConsolidationStats {
     /// Modules replaced by a fat cubin.
     pub consolidated_modules: usize,
     pub fat_cubins: usize,
+    /// Modules alone in their bucket; they remain standalone without a link attempt.
+    pub singleton_modules: usize,
     /// Modules in buckets of two or more whose link or post-link verification failed; they
     /// remain standalone.
     pub fallback_modules: usize,
+    /// Buckets whose link or post-link verification failed.
+    pub failed_buckets: usize,
+    /// Failure of the first failed bucket, whitespace-collapsed and at most
+    /// `MAX_FAILURE_CHARS` characters long.
+    pub first_failure: Option<String>,
+}
+
+/// Longest bucket failure description kept in `ConsolidationStats::first_failure`.
+const MAX_FAILURE_CHARS: usize = 240;
+
+/// `reason` with whitespace runs collapsed to single spaces, truncated to `MAX_FAILURE_CHARS`.
+fn concise_failure(reason: &str) -> String {
+    let collapsed = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    match collapsed.char_indices().nth(MAX_FAILURE_CHARS) {
+        Some((end, _)) => format!("{}…", &collapsed[..end]),
+        None => collapsed,
+    }
 }
 
 /// Candidate linker target strings for `sm_arch`: always try baseline `sm_{sm}` first so
@@ -2203,9 +2104,10 @@ fn nv_info_parity_matches(
     input: Option<&FunctionNvInfoAttrs>,
     linked: Option<&FunctionNvInfoAttrs>,
 ) -> bool {
-    if input.is_some_and(FunctionNvInfoAttrs::has_unbounded_stack)
-        || linked.is_some_and(|a| a.has_conflicting_duplicate || a.has_unbounded_stack())
-    {
+    let rejected = |attrs: &FunctionNvInfoAttrs| {
+        attrs.has_conflicting_duplicate || attrs.has_unbounded_stack()
+    };
+    if input.is_some_and(rejected) || linked.is_some_and(rejected) {
         return false;
     }
     let (Some(inp), Some(out)) = (input, linked) else {
@@ -2215,18 +2117,22 @@ fn nv_info_parity_matches(
         return false;
     }
     if input_e_type == ET_REL {
-        // Genuine ET_REL objects propagate callee regcounts and replace placeholder 0 max_stack
-        // with finalized call-tree stack bounds during link finalization. Helios requires at
-        // least one finalized bound (EIATTR_MIN_STACK_SIZE or EIATTR_MAX_STACK_SIZE) so
-        // frame-only records are never accepted.
+        // Genuine ET_REL objects propagate callee regcounts and finalize call-tree stack bounds
+        // during link finalization, so register counts and maximum stack sizes may grow, and a
+        // placeholder 0 maximum may be omitted. Helios requires at least one finalized bound
+        // (EIATTR_MIN_STACK_SIZE or EIATTR_MAX_STACK_SIZE) so frame-only records are never
+        // accepted; `helios_stack_need_preserved` bounds the finalized need.
         let reg_ok = match (inp.regcount, out.regcount) {
             (Some(in_r), Some(out_r)) => out_r >= in_r,
             (None, _) => true,
             (Some(_), None) => false,
         };
         let has_finalized_bound = out.min_stack_size.is_some() || out.max_stack_size.is_some();
-        let max_ok = inp.max_stack_size == out.max_stack_size
-            || (inp.max_stack_size == Some(0) && out.max_stack_size.is_none());
+        let max_ok = match (inp.max_stack_size, out.max_stack_size) {
+            (None, _) | (Some(0), None) => true,
+            (Some(in_m), Some(out_m)) => out_m >= in_m,
+            (Some(_), None) => false,
+        };
         let min_floor = inp
             .frame_size
             .unwrap_or(0)
@@ -2351,7 +2257,8 @@ struct ConsolidationCandidate {
     stack_needs: HeliosStackNeeds,
 }
 
-/// Verify a debug-stripped linked cubin against the bucket it was linked from.
+/// Verify a debug-stripped linked cubin against the bucket it was linked from, returning the
+/// first violated requirement.
 ///
 /// Every bucket requires a finalized `ET_EXEC` image with the inputs' architecture and flags, no
 /// module state or unresolved globals, a well-formed symbol table and `.nv.info`, no unbounded
@@ -2359,59 +2266,84 @@ struct ConsolidationCandidate {
 /// `ET_EXEC` inputs additionally require an output free of `.nv.prototype` sections, stack frames,
 /// and call edges. Every required kernel must keep its entry section, static shared memory
 /// (`shared_size_preserved`), `.nv.info` frame/stack/register attributes, and Helios stack bound.
-fn fat_cubin_matches_inputs(
+fn verify_fat_cubin(
     linked: &[u8],
     sm_arch: u32,
     input_e_type: u16,
     input_e_flags: u32,
     items: &[ConsolidationCandidate],
-) -> bool {
-    let Ok(linked_info) = inspect_for_consolidation(linked) else {
-        return false;
-    };
-    let structural_ok = linked_info.e_type == ET_EXEC
-        && linked_info.e_flags == input_e_flags
-        && linked_info.sm_arch == Some(sm_arch)
-        && !linked_info.has_undef_global_symbols
-        && !linked_info.is_stateful
-        && !linked_info.has_malformed_nv_info
-        && !linked_info.has_invalid_symbol_layout
-        && !linked_info.has_unbounded_stack
-        && (input_e_type != ET_EXEC
-            || (!linked_info.has_cuda_prototype && !linked_info.has_nonzero_stack_or_calls));
-    if !structural_ok {
-        return false;
+) -> Result<(), String> {
+    let linked_info = inspect_for_consolidation(linked)
+        .map_err(|error| format!("linked image is not a valid cubin: {error}"))?;
+    let structural = [
+        (linked_info.e_type != ET_EXEC, "linked image is not ET_EXEC"),
+        (
+            linked_info.e_flags != input_e_flags || linked_info.sm_arch != Some(sm_arch),
+            "linked ELF flags differ from the inputs",
+        ),
+        (linked_info.has_undef_global_symbols, "linked image has unresolved globals"),
+        (linked_info.is_stateful, "linked image carries module state"),
+        (linked_info.has_malformed_nv_info, "linked image has malformed .nv.info"),
+        (linked_info.has_invalid_symbol_layout, "linked image has an invalid symbol table"),
+        (linked_info.has_unbounded_stack, "linked image has an unbounded stack sentinel"),
+        (
+            input_e_type == ET_EXEC && linked_info.has_cuda_prototype,
+            "linked image has .nv.prototype",
+        ),
+        (
+            input_e_type == ET_EXEC && linked_info.has_nonzero_stack_or_calls,
+            "linked image has stack frames or call edges",
+        ),
+    ];
+    if let Some(&(_, reason)) = structural.iter().find(|(failed, _)| *failed) {
+        return Err(reason.to_owned());
     }
-    let Ok(linked_stack) = helios_core::runtime_core::cubin_kernel_stack_needs(linked) else {
-        return false;
-    };
-    items.iter().all(|item| {
-        item.required_symbols.iter().all(|sym| {
-            linked_info.defined_global_functions.contains(sym)
-                && (!item.info.finalized_text_functions.contains(sym)
-                    || linked_info.finalized_text_functions.contains(sym))
-                && shared_size_preserved(
-                    item.info.e_type,
-                    linked_info.reserved_smem_cap,
-                    item.info.shared_section_sizes.get(sym),
-                    linked_info.shared_section_sizes.get(sym),
-                )
-                && nv_info_parity_matches(
-                    item.info.e_type,
-                    item.info.nv_info_attrs.get(sym),
-                    linked_info.nv_info_attrs.get(sym),
-                )
-                && helios_stack_need_preserved(
-                    item.info.e_type,
+    let linked_stack = helios_core::runtime_core::cubin_kernel_stack_needs(linked)
+        .map_err(|error| format!("Helios stack analysis rejects the linked image: {error}"))?;
+    for item in items {
+        for sym in &item.required_symbols {
+            let input_shared = item.info.shared_section_sizes.get(sym);
+            let linked_shared = linked_info.shared_section_sizes.get(sym);
+            let failure = if !linked_info.defined_global_functions.contains(sym) {
+                "is not defined".to_owned()
+            } else if item.info.finalized_text_functions.contains(sym)
+                && !linked_info.finalized_text_functions.contains(sym)
+            {
+                "lost its .text section".to_owned()
+            } else if !shared_size_preserved(
+                item.info.e_type,
+                linked_info.reserved_smem_cap,
+                input_shared,
+                linked_shared,
+            ) {
+                format!("changed static shared memory from {input_shared:?} to {linked_shared:?}")
+            } else if !nv_info_parity_matches(
+                item.info.e_type,
+                item.info.nv_info_attrs.get(sym),
+                linked_info.nv_info_attrs.get(sym),
+            ) {
+                "changed .nv.info frame, stack, or register attributes".to_owned()
+            } else if !helios_stack_need_preserved(
+                item.info.e_type,
+                item.stack_needs.get(sym),
+                linked_stack.get(sym),
+            ) {
+                format!(
+                    "changed its Helios stack bound from {:?} to {:?}",
                     item.stack_needs.get(sym),
-                    linked_stack.get(sym),
+                    linked_stack.get(sym)
                 )
-        })
-    })
+            } else {
+                continue;
+            };
+            return Err(format!("kernel {sym} of {} {failure}", item.name));
+        }
+    }
+    Ok(())
 }
 
-/// Link one bucket and return its verified, debug-stripped fat cubin, or `None` when conversion,
-/// linking, or verification fails for every candidate target architecture.
+/// Link one bucket and return its verified, debug-stripped fat cubin, or the failure of every
+/// candidate target architecture when conversion, linking, or verification fails for all of them.
 ///
 /// Each target is verified inside the loop so a baseline link that succeeds with mismatched
 /// e_flags (for example linking sm_120a inputs under sm_120) retries the accelerated target
@@ -2422,7 +2354,7 @@ fn link_verified_fat_cubin(
     input_e_type: u16,
     input_e_flags: u32,
     items: &[ConsolidationCandidate],
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, String> {
     // Admission already rejected every input `prepare_relocatable_cubin` refuses; an error here
     // leaves the bucket standalone.
     let prepared = items
@@ -2434,29 +2366,37 @@ fn link_verified_fat_cubin(
             ))
         })
         .collect::<ExportResult<Vec<(String, Cow<'_, [u8]>)>>>()
-        .ok()?;
+        .map_err(|error| format!("input conversion failed: {error}"))?;
     let input_refs: Vec<(&str, &[u8])> = prepared
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_ref()))
         .collect();
-    target_arch_candidates_for_sm(sm_arch)
-        .iter()
-        .find_map(|arch| {
-            let linked = linker.link_cubins(arch, &input_refs).ok()?;
-            let cleaned = strip_debug(&linked).ok()?;
-            fat_cubin_matches_inputs(&cleaned, sm_arch, input_e_type, input_e_flags, items)
-                .then_some(cleaned)
-        })
+    let mut failures = Vec::new();
+    for arch in target_arch_candidates_for_sm(sm_arch) {
+        let attempt = linker
+            .link_cubins(&arch, &input_refs)
+            .and_then(|linked| strip_debug(&linked))
+            .map_err(|error| error.to_string())
+            .and_then(|cleaned| {
+                verify_fat_cubin(&cleaned, sm_arch, input_e_type, input_e_flags, items)
+                    .map(|()| cleaned)
+            });
+        match attempt {
+            Ok(cleaned) => return Ok(cleaned),
+            Err(reason) => failures.push(format!("{arch}: {reason}")),
+        }
+    }
+    Err(failures.join("; "))
 }
 
 /// Consolidate auto-discovered stateless cubin modules into arch-matched, symbol-disjoint fat
-/// cubins via `nvJitLink` / `cuLinkCreate`.
+/// cubins via `nvJitLink`.
 ///
 /// Stateful modules (carrying `.nv.global*`, non-parameter `.nv.constant*`, `.bss*`, `.data*`,
 /// texture/surface/sampler refs, or Mercury state sections) and explicit non-discovered modules
 /// remain standalone. Modules link only with modules of the same architecture, ELF type, ELF
 /// flags, and reserved shared-memory profile. A module the Helios stack analyzer rejects stays
-/// standalone, and every fat cubin passes `fat_cubin_matches_inputs`, so consolidation never
+/// standalone, and every fat cubin passes `verify_fat_cubin`, so consolidation never
 /// turns kernels Helios loads into kernels it rejects. If linking or post-link verification fails
 /// for a bucket, those modules remain standalone without failing export.
 pub(crate) fn consolidate_stateless_modules(
@@ -2494,6 +2434,7 @@ pub(crate) fn consolidate_stateless_modules(
             || !matches!(info.e_type, ET_REL | ET_EXEC)
             || info.defined_global_functions.is_empty()
             || info.has_malformed_nv_info
+            || info.has_conflicting_nv_info()
             || info.has_invalid_symbol_layout
             || info.has_unbounded_stack
         {
@@ -2609,17 +2550,25 @@ pub(crate) fn consolidate_stateless_modules(
 
         for bucket in buckets {
             if bucket.items.len() < MIN_MODULES_TO_LINK {
+                stats.singleton_modules += bucket.items.len();
                 continue;
             }
-            let Some(cleaned) = link_verified_fat_cubin(
+            let cleaned = match link_verified_fat_cubin(
                 linker,
                 sm_arch,
                 input_e_type,
                 input_e_flags,
                 &bucket.items,
-            ) else {
-                stats.fallback_modules += bucket.items.len();
-                continue;
+            ) {
+                Ok(cleaned) => cleaned,
+                Err(reason) => {
+                    stats.fallback_modules += bucket.items.len();
+                    stats.failed_buckets += 1;
+                    stats
+                        .first_failure
+                        .get_or_insert_with(|| concise_failure(&reason));
+                    continue;
+                }
             };
             let mut fat_name = format!("fat-cubin-sm{sm_arch}-{fat_counter}");
             while modules.contains_key(&fat_name)
@@ -3652,7 +3601,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     #[test]
     fn nvjitlink_candidates_name_existing_override_files_before_ambient_locations() {
         let root = tempfile::tempdir().unwrap();
@@ -3669,6 +3618,7 @@ mod tests {
         let legacy = touch("search/libnvJitLink.so.12");
         let toolkit_lib64 = touch("toolkit/lib64/libnvJitLink.so.13");
         let toolkit_target = touch("toolkit/targets/x86_64-linux/lib/libnvJitLink.so");
+        let path_lib = touch("path/libnvJitLink.so.13");
         let mapped = touch("mapped/libnvJitLink.so.13");
 
         let preload = format!(
@@ -3701,7 +3651,12 @@ mod tests {
             root.path().join("gone/libnvJitLink.so.13").display(),
             toolkit_lib64.display(),
         );
-        let mut expected = vec![toolkit_lib64, toolkit_target, mapped];
+        // Ambient search-path directories (Windows `PATH`) follow the toolkit roots, so a
+        // library they hold competes on version and wins ties only after the toolkit's.
+        let ambient_path =
+            std::env::join_paths([root.path().join("path"), root.path().join("toolkit/lib64")])
+                .unwrap();
+        let mut expected = vec![toolkit_lib64, toolkit_target, path_lib, mapped];
         expected.extend(
             ["/usr/local/cuda/lib64/libnvJitLink.so", "/opt/cuda/lib64/libnvJitLink.so"]
                 .map(PathBuf::from)
@@ -3710,7 +3665,11 @@ mod tests {
         );
         expected.extend(NVJITLINK_FILE_NAMES.map(PathBuf::from));
         assert_eq!(
-            ambient_nvjitlink_candidates(&[root.path().join("toolkit")], Some(&maps)),
+            ambient_nvjitlink_candidates(
+                &[root.path().join("toolkit")],
+                Some(&ambient_path),
+                Some(&maps)
+            ),
             expected
         );
     }
@@ -3870,10 +3829,16 @@ mod tests {
         // mod-0, mod-1, mod-3 pack into one fat cubin (kern_a, kern_b, kern_c);
         // mod-2 (colliding kern_a) stays standalone (bucket of 1 < min_modules_to_link=2);
         // mod-stateful and explicit-mod stay standalone.
-        assert_eq!(stats.eligible_modules, 4);
-        assert_eq!(stats.consolidated_modules, 3);
-        assert_eq!(stats.fat_cubins, 1);
-        assert_eq!(stats.fallback_modules, 0);
+        assert_eq!(
+            stats,
+            ConsolidationStats {
+                eligible_modules: 4,
+                consolidated_modules: 3,
+                fat_cubins: 1,
+                singleton_modules: 1,
+                ..ConsolidationStats::default()
+            }
+        );
         assert!(modules.contains_key("fat-cubin-sm120-0"));
         assert!(modules.contains_key("mod-2"));
         assert!(modules.contains_key("mod-stateful"));
@@ -3896,15 +3861,22 @@ mod tests {
 
     #[test]
     fn consolidate_stateless_modules_falls_back_cleanly_on_linker_or_verification_failure() {
-        for linker in [
-            MockMergeLinker {
-                fail_on_symbol: Some("kern_b".into()),
-                drop_symbol: None,
-            },
-            MockMergeLinker {
-                fail_on_symbol: None,
-                drop_symbol: Some("kern_b".into()),
-            },
+        for (linker, failure) in [
+            (
+                MockMergeLinker {
+                    fail_on_symbol: Some("kern_b".into()),
+                    drop_symbol: None,
+                },
+                "sm_120: simulated linker failure; sm_120a: simulated linker failure",
+            ),
+            (
+                MockMergeLinker {
+                    fail_on_symbol: None,
+                    drop_symbol: Some("kern_b".into()),
+                },
+                "sm_120: kernel kern_b of m1 is not defined; \
+                 sm_120a: kernel kern_b of m1 is not defined",
+            ),
         ] {
             let discovered = vec!["m0".to_owned(), "m1".to_owned()];
             let mut modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::from([
@@ -3927,14 +3899,26 @@ mod tests {
                 &linker,
             )
             .unwrap();
-            assert_eq!(stats.fat_cubins, 0);
-            assert_eq!(stats.consolidated_modules, 0);
-            assert_eq!(stats.fallback_modules, 2);
+            assert_eq!(
+                stats,
+                ConsolidationStats {
+                    eligible_modules: 2,
+                    fallback_modules: 2,
+                    failed_buckets: 1,
+                    first_failure: Some(failure.to_owned()),
+                    ..ConsolidationStats::default()
+                }
+            );
             assert!(modules.contains_key("m0"));
             assert!(modules.contains_key("m1"));
             assert_eq!(functions[0].module, "m0");
             assert_eq!(functions[1].module, "m1");
         }
+        let long = format!("first\n\n  second {}", "x".repeat(MAX_FAILURE_CHARS));
+        let concise = concise_failure(&long);
+        assert!(concise.starts_with("first second x"));
+        assert_eq!(concise.chars().count(), MAX_FAILURE_CHARS + 1);
+        assert!(concise.ends_with('…'));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4260,20 +4244,41 @@ mod tests {
             has_conflicting_duplicate: false,
         };
         assert!(!nv_info_parity_matches(ET_REL, Some(&inp_rel), Some(&frame_only_out)));
+
+        // ET_REL link finalization may raise or first record the maximum call-tree stack size
+        // and may omit a placeholder 0 maximum, but never lowers or drops a recorded one.
+        let with_max = |max_stack_size| FunctionNvInfoAttrs {
+            frame_size: Some(0x80),
+            min_stack_size: Some(0x80),
+            max_stack_size,
+            regcount: Some(24),
+            has_conflicting_duplicate: false,
+        };
+        for (before, after, accepted) in [
+            (Some(0), Some(0x200), true),
+            (None, Some(0x200), true),
+            (Some(0x100), Some(0x200), true),
+            (Some(0x100), Some(0x100), true),
+            (Some(0), None, true),
+            (Some(0x200), Some(0x100), false),
+            (Some(0x100), None, false),
+        ] {
+            assert_eq!(
+                nv_info_parity_matches(ET_REL, Some(&with_max(before)), Some(&with_max(after))),
+                accepted,
+                "max stack {before:?} -> {after:?}"
+            );
+        }
+        // Finalized inputs keep every attribute exactly.
+        assert!(!nv_info_parity_matches(
+            ET_EXEC,
+            Some(&with_max(Some(0))),
+            Some(&with_max(Some(0x200)))
+        ));
     }
 
     #[test]
     fn bucketing_isolates_reserved_smem_profiles_and_strict_weak_symbols_and_arch_targets() {
-        assert_eq!(cu_jit_target_for_arch("sm_80"), Some(80));
-        assert_eq!(cu_jit_target_for_arch("sm_90"), Some(90));
-        assert_eq!(
-            cu_jit_target_for_arch("sm_90a"),
-            Some(CU_COMPUTE_ACCELERATED_TARGET_BASE + 90)
-        );
-        assert_eq!(
-            cu_jit_target_for_arch("sm_120a"),
-            Some(CU_COMPUTE_ACCELERATED_TARGET_BASE + 120)
-        );
         assert_eq!(target_arch_candidates_for_sm(80), vec!["sm_80"]);
         assert_eq!(target_arch_candidates_for_sm(120), vec!["sm_120", "sm_120a"]);
 
@@ -4351,7 +4356,14 @@ mod tests {
             &linker,
         )
         .unwrap();
-        assert_eq!(stats.fat_cubins, 0);
+        assert_eq!(
+            stats,
+            ConsolidationStats {
+                eligible_modules: 2,
+                singleton_modules: 2,
+                ..ConsolidationStats::default()
+            }
+        );
         assert_eq!(linker.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -4444,7 +4456,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(stats.fat_cubins, 0);
-            assert_eq!(stats.fallback_modules, 2);
+            assert_eq!((stats.fallback_modules, stats.failed_buckets), (2, 1));
             assert!(modules.contains_key("m0") && modules.contains_key("m1"));
         }
     }
@@ -4537,6 +4549,47 @@ mod tests {
         assert!(nv_info_parity_matches(ET_REL, Some(&bounded), Some(&bounded)));
         assert!(!nv_info_parity_matches(ET_REL, Some(&bounded), Some(&unbounded_min)));
         assert!(!nv_info_parity_matches(ET_EXEC, Some(&unbounded_min), Some(&unbounded_min)));
+
+        // Differing duplicate records keep the largest value, as Helios does, and mark the
+        // symbol conflicting on either side of a link.
+        let regcount_conflict = with_extra(
+            ".nv.info",
+            &sval_records(&[(EIATTR_REGCOUNT, &symbol_value(1, 64))]),
+        );
+        let info = inspect_for_consolidation(&regcount_conflict).unwrap();
+        assert!(info.has_conflicting_nv_info() && !info.has_malformed_nv_info);
+        assert_eq!(info.nv_info_attrs["ka"].regcount, Some(64));
+        let conflicting = FunctionNvInfoAttrs {
+            has_conflicting_duplicate: true,
+            ..bounded.clone()
+        };
+        assert!(!nv_info_parity_matches(ET_REL, Some(&conflicting), Some(&bounded)));
+        assert!(!nv_info_parity_matches(ET_REL, Some(&bounded), Some(&conflicting)));
+
+        // A relocatable module with conflicting records stays standalone before linking, so
+        // its sibling has no link partner and no link is attempted.
+        let (discovered, mut modules, mut kernels, mut functions) = two_module_fixture(
+            regcount_conflict,
+            rich_cubin_fixture(ET_REL, e_flags, &[("kb", None, Some((0, 0, 14)))], &[], &[]),
+        );
+        let linker = FixedLinker(Vec::new());
+        let stats = consolidate_stateless_modules(
+            &discovered,
+            &mut modules,
+            &mut kernels,
+            &mut functions,
+            &linker,
+        )
+        .unwrap();
+        assert_eq!(
+            stats,
+            ConsolidationStats {
+                eligible_modules: 1,
+                singleton_modules: 1,
+                ..ConsolidationStats::default()
+            }
+        );
+        assert_eq!((functions[0].module.as_str(), functions[1].module.as_str()), ("m0", "m1"));
     }
 
     #[test]
@@ -4570,6 +4623,7 @@ mod tests {
             stats,
             ConsolidationStats {
                 eligible_modules: 2,
+                singleton_modules: 2,
                 ..ConsolidationStats::default()
             }
         );
@@ -4627,7 +4681,7 @@ mod tests {
                 eligible_modules: 2,
                 consolidated_modules: 2,
                 fat_cubins: 1,
-                fallback_modules: 0,
+                ..ConsolidationStats::default()
             }
         );
         assert_eq!(functions[0].module, "fat-cubin-sm120-0");
@@ -4701,7 +4755,7 @@ mod tests {
         for output in [prototype, xindex, min_unbounded, crs, over_ceiling, kb_unrecorded] {
             let (stats, modules, functions) = run(output);
             assert_eq!(stats.fat_cubins, 0);
-            assert_eq!(stats.fallback_modules, 2);
+            assert_eq!((stats.fallback_modules, stats.failed_buckets), (2, 1));
             assert!(modules.contains_key("m0") && modules.contains_key("m1"));
             assert_eq!(functions[0].module, "m0");
         }
@@ -4726,6 +4780,7 @@ mod tests {
             stats,
             ConsolidationStats {
                 eligible_modules: 1,
+                singleton_modules: 1,
                 ..ConsolidationStats::default()
             }
         );
@@ -4919,11 +4974,12 @@ mod tests {
         if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
             return;
         }
-        let linker =
+        let nvjitlink =
             NvJitLinkBackend::load().expect("FLARE_RUN_CUDA_TESTS=1 requires a loadable libnvJitLink");
-        let version = linker
+        let version = nvjitlink
             .version()
             .expect("libnvJitLink must report its version through nvJitLinkVersion");
+        let linker: &dyn CubinLinker = &nvjitlink;
         let driver = TestDriver::current_device_zero();
         type NvrtcCreateFn = unsafe extern "C" fn(
             *mut *mut c_void,
@@ -5044,11 +5100,15 @@ mod tests {
             &mut mods_plain,
             &mut kerns_plain,
             &mut funcs_plain,
-            &linker,
+            linker,
         )
         .unwrap();
-        assert_eq!(stats_plain.consolidated_modules, 2);
-        assert_eq!(stats_plain.fat_cubins, 1);
+        assert_eq!(
+            (stats_plain.consolidated_modules, stats_plain.fat_cubins),
+            (2, 1),
+            "{} {stats_plain:?}",
+            linker.label()
+        );
         assert_helios_bounds_every_function(&mods_plain, &funcs_plain);
         let fat_plain_image = &mods_plain["fat-cubin-sm120-0"];
         assert_driver_parity(
@@ -5079,8 +5139,8 @@ mod tests {
 
         // 2. Dynamic-SMEM (0x400 reserved) + 64 B static-SMEM (0x440) ET_EXEC kernels consolidate
         //    with exact 0x400 / 0x440 .nv.shared parity (never doubled to 0x800 / 0x840) on
-        //    libnvJitLink 13.5 or later. Earlier libraries may drop .nv.shared sections when
-        //    re-linking converted ET_EXEC inputs; the bucket must then stay standalone.
+        //    linker version 13.5 or later. Earlier libnvJitLink versions drop .nv.shared sections
+        //    when re-linking converted ET_EXEC inputs, so the bucket must stay standalone.
         let img_dyn = strip_debug(&compile_cubin(dyn99_src, "sm_120a", false)).unwrap();
         let img_stat = strip_debug(&compile_cubin(stat64_src, "sm_120a", false)).unwrap();
         let in_dyn_info = inspect_for_consolidation(&img_dyn).unwrap();
@@ -5106,12 +5166,14 @@ mod tests {
             &mut modules,
             &mut kernels,
             &mut functions,
-            &linker,
+            linker,
         )
         .unwrap();
-        assert!(
-            stats.fat_cubins == 1 || version < (13, 5),
-            "libnvJitLink {}.{} must consolidate reserved-SMEM cubins: {stats:?}",
+        assert_eq!(
+            stats.fat_cubins == 1,
+            version >= (13, 5),
+            "{} at version {}.{} must consolidate reserved-SMEM cubins exactly from 13.5: {stats:?}",
+            linker.label(),
             version.0,
             version.1
         );
@@ -5179,11 +5241,15 @@ mod tests {
             &mut mods_rel,
             &mut kerns_rel,
             &mut funcs_rel,
-            &linker,
+            linker,
         )
         .unwrap();
-        assert_eq!(stats_rel.consolidated_modules, 2);
-        assert_eq!(stats_rel.fat_cubins, 1);
+        assert_eq!(
+            (stats_rel.consolidated_modules, stats_rel.fat_cubins),
+            (2, 1),
+            "{} {stats_rel:?}",
+            linker.label()
+        );
         assert_helios_bounds_every_function(&mods_rel, &funcs_rel);
         let fat_rel = mods_rel.get("fat-cubin-sm120-0").unwrap();
         // Relocatable inputs cannot load standalone, so outputs are checked against the kernel
@@ -5256,7 +5322,7 @@ mod tests {
             &mut mods_rel_smem,
             &mut kerns_rel_smem,
             &mut funcs_rel_smem,
-            &linker,
+            linker,
         )
         .unwrap();
         assert_eq!(

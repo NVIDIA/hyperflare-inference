@@ -21,7 +21,9 @@ Python. See [core format](core-format-design.md),
 `pyproject.toml` exact-pins (`==`) the listed PyPI and CUDA preparation
 dependencies (`torch`, `torchvision`, `transformers`, `nvidia-cutlass-dsl`,
 `cuda-python`, `cuda-tile`, `safetensors`, `tokenizers`, `huggingface-hub`,
-`accelerate`, `Pillow`, and the Linux `nvidia-cublas` override), tracks
+`accelerate`, `Pillow`, the Linux `nvidia-cublas` override, and the Linux and
+Windows `nvidia-nvjitlink` override that fixes the `libnvJitLink` version used
+for [fat-cubin linking](core-format-design.md)), tracks
 `branch = "main"` of `local-inference-lab/flashinfer` in `[tool.uv.sources]`,
 and provides the recipe-free `ignition-core` CLI. Official model recipes and
 the `ignition` CLI live in
