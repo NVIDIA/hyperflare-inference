@@ -123,6 +123,7 @@ impl ContinuationAnchor {
         ContinuationSpec {
             key: self.prefix_key,
             bucket_digest: self.bucket_digest,
+            output_only: !self.ended_at_eos(),
         }
     }
 }

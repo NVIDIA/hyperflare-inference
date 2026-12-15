@@ -618,7 +618,8 @@ may include `continuation_token` at the top level. Responses includes it on
 JSON response or final choice chunk and, if requested, the final usage chunk.
 Use the returned token for the next request. Reuse the same token to fork.
 Do not expect a token after a custom stop, on multimodal or non-linear position
-histories, for multiple choices, or when the output state cannot be resumed.
+histories, for multiple choices, when a thinking budget's forced reasoning close
+ends the output, or when the output state cannot be resumed.
 
 - **New turn after natural EOS:** send only the new text messages, starting with
   a user message. For example, `{"model":"model","continuation_token":"TOKEN",
@@ -630,8 +631,10 @@ histories, for multiple choices, or when the output state cannot be resumed.
 - **Resume after an output limit:** omit `input` or `messages`, or pass an empty
   array. For example, `{"model":"model","continuation_token":"TOKEN",
   "max_output_tokens":128}` resumes a length-limited Responses output. The
-  server consumes the pending token once and restores open reasoning. A partial
-  TMLv0 frame or ATEM recipient header cannot be reconstructed from one token.
+  server consumes the pending token once and restores open reasoning, even when
+  that token's ID is an image placeholder. Length-limited TMLv0, ATEM and XTML
+  outputs return no token because one token cannot reconstruct their frame,
+  recipient header or channel state.
 
 Use the same core and resolved `core_parameters`. Prompt usage and context
 limits count the checkpoint plus the submitted suffix. Sampling starts from

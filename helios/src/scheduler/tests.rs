@@ -4083,6 +4083,7 @@ fn continuation_anchor(consumed: u64) -> ContinuationSpec {
     ContinuationSpec {
         key: prefix.key_at(consumed).unwrap(),
         bucket_digest: prefix.bucket_at(consumed).unwrap(),
+        output_only: false,
     }
 }
 

@@ -1596,7 +1596,29 @@ mod native_prompt_tests {
         assert_eq!(delta.prompt.tokens[0], eos);
         assert_eq!(delta.output.unwrap().content.start, crate::output::tagged::OutputStart::RecipientHeader);
         let recipient = (frontend, compiler, config);
-        for (frontend, compiler, config) in [&tml, &recipient] {
+        let (frontend, compiler, mut config) = renderer(
+            PromptEncoder::Jinja,
+            Some(include_str!("../../../tests/fixtures/templates/kimi31/chat_template.jinja")),
+            TemplateEncoding::TokenSegments,
+        );
+        config.contract.frontend.tools = Some(crate::model::contract::ToolParser {
+            kind: crate::model::contract::ToolParserKind::Xtml,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        config.contract.frontend.reasoning = Some(crate::model::contract::ReasoningParser {
+            kind: crate::model::contract::ReasoningParserKind::XtmlThink,
+            open: "<|open|>think<|sep|>".into(),
+            close: "<|close|>think<|sep|>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        let xtml = (frontend, compiler, config);
+        for (frontend, compiler, config) in [&tml, &recipient, &xtml] {
             for flags in [0, CONTINUATION_FLAG_REASONING_OPEN] {
                 let error = prepare_continuation(
                     frontend, compiler, config, Protocol::Responses, json!({}), flags,
@@ -1614,6 +1636,42 @@ mod native_prompt_tests {
         ).err().unwrap();
         assert_eq!(crate::server::error_code(&error), "unsupported_feature");
         assert!(error.to_string().contains("tool"));
+    }
+
+    #[test]
+    fn output_limit_resume_prepares_a_pending_image_or_rejected_token_as_generated_output() {
+        use crate::model::contract::{ImageLayoutKind, ImageTokenLayout};
+        let (frontend, compiler, mut config) =
+            renderer(PromptEncoder::Jinja, None, TemplateEncoding::Text);
+        let token = |text: &str| frontend.tokenizer().token_to_id(text).unwrap();
+        let feature = token("<|media_pad|>");
+        let rejected = token("<|vision_start|>");
+        config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 2,
+            features_per_request: 64,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![256],
+            patch_features: 0,
+        };
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        config.contract.frontend.position_dimensions = 3;
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: feature,
+            span: None,
+        });
+        config.contract.frontend.rejected_tokens = vec![rejected];
+        for last_token_id in [feature, rejected] {
+            let prepared = prepare_continuation(
+                &frontend, &compiler, &config, Protocol::Responses, json!({}), 0, last_token_id,
+            )
+            .unwrap();
+            assert_eq!(prepared.prompt.tokens, [last_token_id]);
+            assert_eq!(prepared.prompt.data.vision_token_indices, [-1]);
+            assert_eq!(prepared.prompt.data.positions, [[64; 3]]);
+            assert!(prepared.prompt.continuation.unwrap().output_only);
+            crate::model::admission::validate_prompt(&config, &prepared.prompt).unwrap();
+        }
     }
 
     #[test]

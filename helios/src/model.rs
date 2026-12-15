@@ -463,6 +463,19 @@ pub fn validate_completion(
     Ok(())
 }
 
+/// Metadata for `tokens` generated tokens fed back as input from absolute position
+/// `start`: linear positions and no image feature indices.
+pub fn generated_prompt_data(config: &ModelConfig, start: i64, tokens: usize) -> PromptData {
+    let mut data = PromptData::default();
+    if config.contract.frontend.position_dimensions == 3 {
+        data.positions = (start..).take(tokens).map(|p| [p; 3]).collect();
+    }
+    if config.contract.frontend.image_tokens.is_some() {
+        data.vision_token_indices = vec![-1; tokens];
+    }
+    data
+}
+
 pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptData) -> Result<()> {
     validate_continuation_prompt_data(config, tokens, data, tokens.len())
 }

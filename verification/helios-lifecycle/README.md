@@ -137,8 +137,10 @@ admission, including a reasoning continuation. Stateless continuation tests
 exercise park and readmission across a grammar rollback, an exact checkpoint,
 and a rewritten UTF-8 tail. They check that failed fetches release all waiters.
 Rust mutations exercise exact residency, cold retry exclusion, restored page
-accounting, the local prompt boundary, and the prohibition on resuming edited
-history from a checkpoint that consumed different tokens. Token contents and
+accounting, the local prompt boundary, the prohibition on resuming edited
+history from a checkpoint that consumed different tokens, admission of a
+pending output token as generated text, and the absence of a token after a
+forced reasoning close that the terminal checkpoint has not consumed. Token contents and
 cache availability are outside the response ownership projection.
 An HTTP test checks all four
 streaming protocols while terminal frames retain ingress admission after native

@@ -805,6 +805,18 @@ def main():
                  "if history == ParkHistory::Exact", "if history != ParkHistory::Rollback",
                  "rewritten suffix must retain its original anchor"),
             ])
+            check_mutations(cargo, ROOT / "helios/src/server/runtime.rs",
+                            "server::runtime::phase_tests::continuation_resume_feeds_back_", [
+                ("pending output token validated as rendered prompt input",
+                 "if incoming.prompt.continuation.is_some_and(|c| c.output_only) {", "if false {",
+                 "pending feature token must be admitted"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/server/runtime.rs",
+                            "server::runtime::phase_tests::reasoning_budget_close_without_readmission_", [
+                ("continuation handle omits an unconsumed sample before a forced close",
+                 "if multimodal_or_non_1d || injected_unconsumed {", "if multimodal_or_non_1d {",
+                 "assertion failed: continuation.is_none()"),
+            ])
             check_mutations(cargo, ROOT / "helios/src/scheduler/policy.rs", TEST, [
                 ("paused_for_park scheduling bypass",
                  "        if request.paused_for_park\n            || request.window_snapshot_ready",

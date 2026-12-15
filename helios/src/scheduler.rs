@@ -225,6 +225,9 @@ impl SchedulerStats {
 pub struct ContinuationSpec {
     pub key: PrefixKey,
     pub bucket_digest: [u8; 16],
+    /// Local tokens hold only generated output: the anchor's pending sample
+    /// and any later samples, never rendered prompt text.
+    pub output_only: bool,
 }
 
 /// Checkpoint descriptor emitted upon turn completion for HMAC continuation signing.

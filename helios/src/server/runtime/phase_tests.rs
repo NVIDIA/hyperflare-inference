@@ -19812,6 +19812,7 @@ fn continuation_restore_failures_are_retryable_and_release_waiters() {
             incoming.prompt.continuation = Some(crate::scheduler::ContinuationSpec {
                 key,
                 bucket_digest: key.digest,
+                output_only: false,
             });
             sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
             generation
@@ -19888,6 +19889,7 @@ fn continuation_token_supports_sixteen_concurrent_forks_from_one_checkpoint() {
     let spec = crate::scheduler::ContinuationSpec {
         key: handle.prefix_key,
         bucket_digest: handle.bucket_digest,
+        output_only: false,
     };
 
     // Evict GPU cache so concurrent forks restore from Selene and reuse the restored checkpoint!
@@ -20196,6 +20198,7 @@ fn continuation_park_3d_positions_boundaries_and_multimodal_suppression() {
     let spec = crate::scheduler::ContinuationSpec {
         key: handle.prefix_key,
         bucket_digest: handle.bucket_digest,
+        output_only: false,
     };
 
     // The grammar rollback retains the delta while usage and positions stay absolute.
@@ -20249,6 +20252,7 @@ fn continuation_park_readmits_only_unmodified_history_from_the_terminal_checkpoi
         incoming.prompt.continuation = Some(crate::scheduler::ContinuationSpec {
             key,
             bucket_digest: key.digest,
+            output_only: false,
         });
         incoming.prompt.data.positions = vec![[64; 3]];
         let mut cut = budget_cut(4, 3);
@@ -20279,6 +20283,87 @@ fn continuation_park_readmits_only_unmodified_history_from_the_terminal_checkpoi
             budget_pass(&mut worker, &mut sequence, &[1, 1, 1]);
         }
         assert_eq!(budget_events(&mut generation).1, [(65, 5, "length")]);
+    }
+}
+
+#[test]
+fn continuation_resume_feeds_back_a_pending_image_feature_token_as_generated_output() {
+    let mut fixture = Fixture::new();
+    enable_vlm_image_tokens(&mut fixture.config, 3, None);
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, receiver);
+    let _seed = capture_store_prompt(&fixture, &mut worker, &sender, 0, 1, 1);
+    assert!(worker.publish().unwrap());
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(&[0; 64], &[]).unwrap();
+    let key = history.key_at(64).unwrap();
+    let data = crate::model::generated_prompt_data(&fixture.config, 64, 1);
+    let (mut incoming, mut generation) = fixture.incoming_for(vec![3], 2, data);
+    let mut spec = crate::scheduler::ContinuationSpec {
+        key,
+        bucket_digest: key.digest,
+        output_only: false,
+    };
+    // As rendered prompt text, a feature token without an image is invalid.
+    incoming.prompt.continuation = Some(spec);
+    assert!(crate::model::admission::validate_prompt(&fixture.config, &incoming.prompt).is_err());
+    spec.output_only = true;
+    incoming.prompt.continuation = Some(spec);
+    crate::model::admission::validate_prompt(&fixture.config, &incoming.prompt).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let _ = worker.admit().unwrap();
+    let admission = worker.admissions[0].as_ref().expect("pending feature token must be admitted");
+    assert_eq!(admission.prompt, [3]);
+    assert_eq!(admission.data.vision_token_indices, [-1]);
+    budget_pass(&mut worker, &mut 3, &[1, 1]);
+    assert_eq!(budget_events(&mut generation).1, [(65, 2, "length")]);
+}
+
+#[test]
+fn reasoning_budget_close_without_readmission_suppresses_the_continuation_handle() {
+    // The forced close token follows the pending sample, which the terminal
+    // checkpoint has not consumed; one pending token cannot represent both.
+    for cut in [None, Some(budget_cut(4, 1))] {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = prompt_capture_worker(&fixture, receiver);
+        let (mut incoming, mut generation) = fixture.incoming(vec![8; 64], 3);
+        let forced = cut.is_some();
+        incoming.prompt.reasoning_cut = cut;
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        budget_pass(&mut worker, &mut 0, &[1, 1, 1]);
+        let mut tokens = vec![];
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::Token(token) => tokens.push(token),
+                GenerationEvent::Protocol(pieces) => tokens.extend(pieces.into_iter().filter_map(
+                    |piece| match piece {
+                        crate::output::Piece::Token(token) => Some(token),
+                        _ => None,
+                    },
+                )),
+                GenerationEvent::Finished {
+                    generated_tokens,
+                    continuation,
+                    ..
+                } => finished = Some((generated_tokens, continuation)),
+                _ => {}
+            }
+        }
+        let (generated_tokens, continuation) = finished.expect("request must finish");
+        if forced {
+            assert_eq!(tokens, [1, 1, 1, 4]);
+            assert_eq!(generated_tokens, 4);
+            assert!(continuation.is_none());
+        } else {
+            assert_eq!(tokens, [1, 1, 1]);
+            let handle = continuation.expect("an unmodified output limit returns a handle");
+            assert_eq!(handle.last_token_id, 1);
+            assert_eq!(handle.prefix_key.consumed_tokens, 66);
+        }
+        assert!(worker.parked.is_empty());
     }
 }
 

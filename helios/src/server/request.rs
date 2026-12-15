@@ -295,7 +295,10 @@ pub(super) fn continuation_options_error(request: &super::inference::Request) ->
 fn framed_output(config: &ModelConfig) -> bool {
     use crate::model::contract::ToolParserKind;
     config.contract.frontend.tools.as_ref().is_some_and(|tool| {
-        matches!(tool.kind, ToolParserKind::TmlJson | ToolParserKind::Atem)
+        matches!(
+            tool.kind,
+            ToolParserKind::TmlJson | ToolParserKind::Atem | ToolParserKind::Xtml
+        )
     })
 }
 
@@ -714,14 +717,26 @@ fn prepare_inference_inner(
         }
     };
     let mut message_boundaries = rendered.message_boundaries.clone();
+    let continuation_spec = continuation.map(|a| a.into_spec());
+    // A length-limited resume feeds back the pending sample, which is generated
+    // output even when its ID is an image feature, span, or rejected input token.
     let crate::model::PreparedInput {
         tokens,
         token_expansions,
         mut data,
         conditioning,
         conditioned_inputs,
-    } = crate::model::prepare_image_inputs(config, frontend, processor, &rendered, images)?;
-    let continuation_spec = continuation.map(|a| a.into_spec());
+    } = if continuation_spec.is_some_and(|c| c.output_only) {
+        crate::model::PreparedInput {
+            data: crate::model::generated_prompt_data(config, 0, rendered.token_ids.len()),
+            tokens: rendered.token_ids,
+            token_expansions: vec![],
+            conditioning: vec![],
+            conditioned_inputs: vec![],
+        }
+    } else {
+        crate::model::prepare_image_inputs(config, frontend, processor, &rendered, images)?
+    };
     if let Some(cont) = continuation_spec
         && !data.positions.is_empty()
     {
