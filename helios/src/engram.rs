@@ -1983,7 +1983,7 @@ pub(crate) struct PreparedReaders {
 
 /// Run indexed tasks in parallel scoped threads, returning outputs in index order and
 /// propagating the first error (cancelling siblings when `cancel` is provided) or panic.
-fn run_scoped_indexed<T: Send>(
+pub(crate) fn run_scoped_indexed<T: Send>(
     prefix: &str,
     label: &str,
     cancel: Option<&AtomicBool>,

@@ -1585,53 +1585,47 @@ impl NativeModel {
                     .filter(|(_, _, prepared)| prepared.has_deferred_caches())
                     .count();
                 let loaded_groups = if deferred_group_count > 1 {
-                    thread::scope(|scope| -> Result<LoadedEngramGroups> {
-                        let mut slots: Vec<Option<(Vec<usize>, usize, crate::engram::PreparedReaders)>> =
-                            (0..loaded_groups.len()).map(|_| None).collect();
-                        let mut handles = Vec::with_capacity(deferred_group_count);
-                        for (group_idx, (ranks, tokens, prepared)) in
-                            loaded_groups.into_iter().enumerate()
-                        {
-                            if prepared.has_deferred_caches() {
-                                let handle = thread::Builder::new()
-                                    .name(format!("flare-engram-cache-group-{group_idx}"))
-                                    .spawn_scoped(scope, move || {
-                                        prepared
-                                            .materialize_deferred_caches()
-                                            .map(|materialized| (ranks, tokens, materialized))
-                                    })
-                                    .map_err(|e| {
-                                        invalid(format!("start Engram cache allocator: {e}"))
-                                    })?;
-                                handles.push((group_idx, handle));
-                            } else {
-                                slots[group_idx] = Some((ranks, tokens, prepared));
-                            }
+                    let mut slots: Vec<Option<(Vec<usize>, usize, crate::engram::PreparedReaders)>> =
+                        (0..loaded_groups.len()).map(|_| None).collect();
+                    let mut tasks: Vec<(
+                        usize,
+                        Box<
+                            dyn FnOnce()
+                                    -> std::result::Result<
+                                        (Vec<usize>, usize, crate::engram::PreparedReaders),
+                                        crate::Error,
+                                    >
+                                + Send,
+                        >,
+                    )> = Vec::with_capacity(deferred_group_count);
+                    for (group_idx, (ranks, tokens, prepared)) in
+                        loaded_groups.into_iter().enumerate()
+                    {
+                        if prepared.has_deferred_caches() {
+                            tasks.push((
+                                group_idx,
+                                Box::new(move || {
+                                    prepared
+                                        .materialize_deferred_caches()
+                                        .map(|materialized| (ranks, tokens, materialized))
+                                }),
+                            ));
+                        } else {
+                            slots[group_idx] = Some((ranks, tokens, prepared));
                         }
-                        let mut first_err: Option<crate::Error> = None;
-                        for (group_idx, handle) in handles {
-                            match handle.join() {
-                                Ok(Ok(group)) => slots[group_idx] = Some(group),
-                                Ok(Err(err)) => {
-                                    if first_err.is_none() {
-                                        first_err = Some(err.into());
-                                    }
-                                }
-                                Err(_) => {
-                                    if first_err.is_none() {
-                                        first_err = Some(invalid("Engram cache allocator panicked"));
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(err) = first_err {
-                            return Err(err);
-                        }
-                        Ok(slots
-                            .into_iter()
-                            .map(|slot| slot.expect("every Engram group slot populated"))
-                            .collect())
-                    })?
+                    }
+                    for (group_idx, group) in crate::engram::run_scoped_indexed(
+                        "flare-engram-cache-group",
+                        "Engram cache allocator",
+                        None,
+                        tasks,
+                    )? {
+                        slots[group_idx] = Some(group);
+                    }
+                    slots
+                        .into_iter()
+                        .map(|slot| slot.expect("every Engram group slot populated"))
+                        .collect()
                 } else {
                     loaded_groups
                 };
