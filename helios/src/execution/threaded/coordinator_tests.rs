@@ -245,15 +245,12 @@ impl ThreadedRankEngine for FakeRankEngine {
                 requires_empty_queue,
                 blocks_following,
             );
-        let pending_matches_predecessor =
-            super::protocol::allows_trailing_barrier_chain(descriptor.kind)
-                && self.in_flight.iter().all(|&(_, g, is_barrier)| {
-                    !is_barrier
-                        && super::protocol::trailing_barrier_accepts_predecessor(
-                            descriptor.kind,
-                            self.manifest.graphs[g].kind,
-                        )
-                });
+        let pending_matches_predecessor = super::protocol::pending_matches_predecessor(
+            descriptor.kind,
+            self.in_flight
+                .iter()
+                .map(|&(_, g, is_barrier)| (is_barrier, self.manifest.graphs[g].kind)),
+        );
         let must_be_empty = super::protocol::step_requires_empty_queue(
             descriptor.kind,
             requires_empty_queue,
@@ -305,25 +302,7 @@ impl ThreadedRankEngine for FakeRankEngine {
         if let Some(hook) = self.on_validate.as_mut() {
             return hook(call_index, graph, fence, requires_empty_queue || blocks_following);
         }
-        let descriptor = &self.manifest.graphs[graph];
-        let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();
-        let blocks_following = blocks_following || !descriptor.can_pipeline();
-        let pending_matches_predecessor =
-            super::protocol::allows_trailing_barrier_chain(descriptor.kind)
-                && self.in_flight.iter().all(|&(_, g, is_barrier)| {
-                    !is_barrier
-                        && super::protocol::trailing_barrier_accepts_predecessor(
-                            descriptor.kind,
-                            self.manifest.graphs[g].kind,
-                        )
-                });
-        let must_be_empty = super::protocol::step_requires_empty_queue(
-            descriptor.kind,
-            requires_empty_queue,
-            blocks_following,
-            pending_matches_predecessor,
-        );
-        if !self.default_can_submit(must_be_empty) {
+        if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
             return Ok(None);
         }
         Ok(Some(fence))

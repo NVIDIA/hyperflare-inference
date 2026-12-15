@@ -473,33 +473,39 @@ checkpoint cut, or require other feedback. `RequestScheduler` separates
 empty-queue admission (`plan_requires_empty_queue`) from trailing feedback
 barriers (`plan_requires_feedback`): `TERMINAL_PREFILL` and sampling `PREFILL`
 tail chunks block following work until completion, but may chain behind a
-preceding non-feedback `PREFILL` chunk when no age-priced stream, grammar
-constraint, prompt-logprobs barrier, already-armed checkpoint capture,
-completion input, probe, or stale cost barrier is active.
+preceding non-feedback `PREFILL` chunk when no age-priced stream, synchronous
+grammar constraint, prompt-logprobs barrier, already-armed checkpoint capture,
+completion input, or probe is active. Lazy prefill prewarming lets a tail
+chain even when its cost is stale.
 
 The state-lifecycle graphs `INIT`, `RESTORE`, `RESUME`, and
 `SNAPSHOT` (`GraphKind::chains_on_disjoint_slots`) also set
 `requires_feedback = true`, and may chain behind exactly one non-blocking
-`DECODE`, `SPECULATIVE`, or `PREFILL` frame whose request slots are disjoint
-from theirs when no lane is grammar-constrained and no completion input, probe,
-or stale cost barrier applies. Per-request state rows and snapshot rows of
-disjoint slots do not overlap, and both frames replay in submission order on
-the model stream. Armed checkpoint captures record their arming fence so completing an
-earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
-chunk (while still releasing unconsumed captures whose fence has completed).
+`DECODE`, `SPECULATIVE`, or `PREFILL` frame on disjoint request slots.
+Chaining requires a fresh state step cost, no completion inputs, no probe,
+and no synchronous grammar constraint on the state step's lanes. Disjoint
+slots use separate state and snapshot rows, and both frames replay in
+submission order on the model stream. Armed checkpoint captures record their
+arming fence so completing an earlier `PREFILL` chunk preserves captures
+armed for a chained tail chunk while releasing unconsumed captures whose
+fence has completed.
+
 `SCORED_PREFILL`, `MIXED`, `VISION`, `DIFFUSION_ENCODE`,
-`DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state-lifecycle graphs
-that share a request slot with the queued frame or follow a non-text or
-blocking frame, unknown/stale costs, grammar, copy-only proposals, host-fed
-pending tokens/committed cursors, history inputs, and phase transitions drain the
-window before replay (and graphs declaring `output_bindings` also set a
-trailing barrier so single-buffered readback storage cannot be overwritten
-before host copy completion; `DIFFUSION_DENOISE` without `output_bindings`
-pipelines and may chain a trailing barrier behind non-barrier
-`DIFFUSION_DENOISE` in the transport layer). Tail chaining applies across
-single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and multi-process
-/ cross-node `RankPeers::Processes` (`TensorParallelExecutor`, over rank-control
-protocol version 12's split step barrier flags). Checkpoint cuts budget
+`DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`,
+state-lifecycle graphs that cannot chain, costs requiring isolated measurement,
+synchronous host-uploaded grammar constraints, copy-only proposals, host-fed
+pending tokens/committed cursors, history inputs, and phase transitions drain
+the window before replay (graphs declaring
+`ExecutionGraph.grammar_delivery = true` serve asynchronous-grammar requests at
+full speculative widths with two-frame pipelining, while `MIXED` graphs without
+`grammar_delivery` exclude asynchronous-grammar lanes; graphs declaring
+`output_bindings` also set a trailing barrier so single-buffered readback
+storage cannot be overwritten before host copy completion; `DIFFUSION_DENOISE`
+without `output_bindings` pipelines and may chain a trailing barrier behind
+non-barrier `DIFFUSION_DENOISE` in the transport layer). Tail chaining applies
+across single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and
+multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`,
+over rank-control protocol version 12's split step barrier flags). Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
 durations (skipping unmeasured extras while keeping the anchor, allowing at

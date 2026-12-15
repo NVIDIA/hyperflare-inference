@@ -310,15 +310,13 @@ impl ParallelRankEngine for MockEngine {
         let (requires_empty_queue, blocks_following) =
             protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
         let state = self.control.state.lock().unwrap();
-        let pending_matches_predecessor =
-            protocol::allows_trailing_barrier_chain(descriptor.kind)
-                && state.outstanding_frames.iter().all(|&(_, g, blocks)| {
-                    !blocks
-                        && protocol::trailing_barrier_accepts_predecessor(
-                            descriptor.kind,
-                            self.manifest.graphs[g].kind,
-                        )
-                });
+        let pending_matches_predecessor = protocol::pending_matches_predecessor(
+            descriptor.kind,
+            state
+                .outstanding_frames
+                .iter()
+                .map(|&(_, g, blocks)| (blocks, self.manifest.graphs[g].kind)),
+        );
         let must_be_empty = protocol::step_requires_empty_queue(
             descriptor.kind,
             requires_empty_queue,
@@ -362,15 +360,13 @@ impl ParallelRankEngine for MockEngine {
         {
             return result.clone();
         }
-        let pending_matches_predecessor =
-            protocol::allows_trailing_barrier_chain(self.manifest.graphs[graph].kind)
-                && state.outstanding_frames.iter().all(|&(_, g, blocks)| {
-                    !blocks
-                        && protocol::trailing_barrier_accepts_predecessor(
-                            self.manifest.graphs[graph].kind,
-                            self.manifest.graphs[g].kind,
-                        )
-                });
+        let pending_matches_predecessor = protocol::pending_matches_predecessor(
+            self.manifest.graphs[graph].kind,
+            state
+                .outstanding_frames
+                .iter()
+                .map(|&(_, g, blocks)| (blocks, self.manifest.graphs[g].kind)),
+        );
         let must_be_empty = protocol::step_requires_empty_queue(
             self.manifest.graphs[graph].kind,
             requires_empty_queue,
@@ -410,15 +406,13 @@ impl ParallelRankEngine for MockEngine {
             {
                 return result.clone();
             }
-            let pending_matches_predecessor =
-                protocol::allows_trailing_barrier_chain(self.manifest.graphs[graph].kind)
-                    && state.outstanding_frames.iter().all(|&(_, g, blocks)| {
-                        !blocks
-                            && protocol::trailing_barrier_accepts_predecessor(
-                                self.manifest.graphs[graph].kind,
-                                self.manifest.graphs[g].kind,
-                            )
-                    });
+            let pending_matches_predecessor = protocol::pending_matches_predecessor(
+                self.manifest.graphs[graph].kind,
+                state
+                    .outstanding_frames
+                    .iter()
+                    .map(|&(_, g, blocks)| (blocks, self.manifest.graphs[g].kind)),
+            );
             let must_be_empty = protocol::step_requires_empty_queue(
                 self.manifest.graphs[graph].kind,
                 requires_empty_queue,

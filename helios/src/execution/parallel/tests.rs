@@ -1319,15 +1319,12 @@ mod coordinator_tests {
                 requires_empty_queue,
                 blocks_following,
             );
-            let pending_matches_predecessor =
-                protocol::allows_trailing_barrier_chain(descriptor.kind)
-                    && self.in_flight.iter().all(|&(_, g, blocks)| {
-                        !blocks
-                            && protocol::trailing_barrier_accepts_predecessor(
-                                descriptor.kind,
-                                self.manifest.graphs[g].kind,
-                            )
-                    });
+            let pending_matches_predecessor = protocol::pending_matches_predecessor(
+                descriptor.kind,
+                self.in_flight
+                    .iter()
+                    .map(|&(_, g, blocks)| (blocks, self.manifest.graphs[g].kind)),
+            );
             let must_be_empty = protocol::step_requires_empty_queue(
                 descriptor.kind,
                 requires_empty_queue,
@@ -2659,15 +2656,12 @@ mod handoff_perf_tests {
                 requires_empty_queue,
                 blocks_following,
             );
-            let pending_matches_predecessor =
-                protocol::allows_trailing_barrier_chain(descriptor.kind)
-                    && self.pending.iter().all(|frame| {
-                        !frame.blocks_following
-                            && protocol::trailing_barrier_accepts_predecessor(
-                                descriptor.kind,
-                                self.manifest.graphs[frame.graph].kind,
-                            )
-                    });
+            let pending_matches_predecessor = protocol::pending_matches_predecessor(
+                descriptor.kind,
+                self.pending
+                    .iter()
+                    .map(|frame| (frame.blocks_following, self.manifest.graphs[frame.graph].kind)),
+            );
             let must_be_empty = protocol::step_requires_empty_queue(
                 descriptor.kind,
                 requires_empty_queue,

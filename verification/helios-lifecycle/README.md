@@ -147,8 +147,8 @@ fail the corresponding Rust assertion or TLA+ admission invariant.
 
 ## Rank coordination
 
-`RankProtocol.tla` checks two submissions, six graph identities (`0 = Decode`,
-`1 = Prefill`, `2 = TerminalPrefill`, `3 = DiffusionDenoise`,
+`RankProtocol.tla` checks two submissions, six graph identities (`0 = Decode` or
+`Speculative`, `1 = Prefill`, `2 = TerminalPrefill`, `3 = DiffusionDenoise`,
 `4 = DiffusionDenoise` declaring `output_bindings`, and `5` = a state-lifecycle
 graph: `Init`, `Restore`, `Resume`, or `Snapshot`), and three ranks.
 Readiness is tracked for both peers; completion is tracked for every rank.
@@ -160,7 +160,7 @@ queue slot 2 behind a matching committed non-blocking predecessor: `Prefill` or
 `TerminalPrefill` behind `Prefill` (`graph = 1, barrier = 0`),
 `DiffusionDenoise` without `output_bindings` (`graph = 3`) behind
 `DiffusionDenoise` (`graph = 3, barrier = 0`), or a state-lifecycle graph
-(`graph = 5`, always `barrier = 1`) behind `Decode` or `Prefill`
+(`graph = 5`, always `barrier = 1`) behind `Decode`, `Speculative`, or `Prefill`
 (`graph \in {0, 1}, barrier = 0`). The protocol model admits the
 state-lifecycle chain whenever its predecessor matches; request-slot
 disjointness is a scheduler precondition (`plan_requires_empty_queue`) checked

@@ -48,6 +48,17 @@ pub(in crate::execution) fn trailing_barrier_accepts_predecessor(
     }
 }
 
+/// Whether every pending frame is a compatible non-blocking predecessor for `kind`.
+pub(in crate::execution) fn pending_matches_predecessor(
+    kind: GraphKind,
+    pending: impl IntoIterator<Item = (bool, GraphKind)>,
+) -> bool {
+    allows_trailing_barrier_chain(kind)
+        && pending.into_iter().all(|(blocks_following, pending_kind)| {
+            !blocks_following && trailing_barrier_accepts_predecessor(kind, pending_kind)
+        })
+}
+
 /// Whether submitting a graph of `kind` requires an empty execution queue ahead of it.
 ///
 /// Ordinary pipelining steps (`kind.pipelines() && !blocks_following`) overlap freely
@@ -121,15 +132,12 @@ pub(crate) fn can_submit_pending_step<P: PendingFrame>(
     };
     let (requires_empty_queue, blocks_following) =
         effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
-    let pending_matches_predecessor =
-        allows_trailing_barrier_chain(descriptor.kind)
-            && pending.iter().all(|frame| {
-                !frame.blocks_following()
-                    && trailing_barrier_accepts_predecessor(
-                        descriptor.kind,
-                        manifest.graphs[frame.graph()].kind,
-                    )
-            });
+    let pending_matches_predecessor = pending_matches_predecessor(
+        descriptor.kind,
+        pending
+            .iter()
+            .map(|frame| (frame.blocks_following(), manifest.graphs[frame.graph()].kind)),
+    );
     let must_be_empty = step_requires_empty_queue(
         descriptor.kind,
         requires_empty_queue,

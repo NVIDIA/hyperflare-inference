@@ -91,14 +91,17 @@ non-terminal `Prefill` pipelines when `plan_requires_feedback` in
 [`scheduler.rs`](../helios/src/scheduler.rs) is false. `TerminalPrefill` and sampling
 `Prefill` tail chunks set `blocks_following = true` (`plan_requires_feedback = true`) while
 setting `requires_empty_queue = false` (`plan_requires_empty_queue = false`) so they may chain
-behind a committed non-feedback `Prefill` frame when no grammar constraint, active age-priced
-stream, prompt-logprobs barrier, already-armed checkpoint capture, completion input, stale/probe
-cost, or other barrier is active. The state-lifecycle graphs `Init`, `Restore`, `Resume`, and
-`Snapshot` (`GraphKind::chains_on_disjoint_slots`) always set `blocks_following = true`; the
-scheduler clears `requires_empty_queue` for them only when the single committed frame is a
-non-blocking `Decode`, `Speculative`, or `Prefill` frame on disjoint request slots and no
-grammar constraint, completion input, or stale/probe cost applies, and the protocol then accepts
-them behind that predecessor (`trailing_barrier_accepts_predecessor`). A chained frame passes
+behind a committed non-feedback `Prefill` frame when no synchronous grammar constraint,
+active age-priced stream, prompt-logprobs barrier, already-armed checkpoint capture,
+completion input, or probe is active. A stale prefill cost alone does not force a drain.
+
+The state-lifecycle graphs `Init`, `Restore`, `Resume`, and `Snapshot`
+(`GraphKind::chains_on_disjoint_slots`) always set `blocks_following = true`. To chain
+behind one committed non-blocking `Decode`, `Speculative`, or `Prefill` frame, the scheduler
+requires disjoint request slots, a fresh state step cost, no completion inputs, no probe,
+and no synchronous grammar constraint on the state step's lanes. The scheduler clears
+`requires_empty_queue` and the protocol checks the predecessor kind
+(`trailing_barrier_accepts_predecessor`). A chained frame passes
 through the same peer readiness and `Commit` publication as any other step before rank zero
 launches it, and every rank replays both frames in order on its model stream. All other
 blocking operations require an empty window;

@@ -514,20 +514,22 @@ and prompt or prefill-limit boundaries also require completion feedback.
 until completion (`blocks_following = true`) but may chain behind an in-flight
 non-feedback `prefill` frame on single-rank `GraphExecutor`, same-process
 `ThreadedExecutor`, and multi-process `TensorParallelExecutor` when no
-age-priced stream, grammar, prompt-logprobs, already-armed checkpoint capture,
-completion-input, probe, or stale-cost barrier is active. The state-lifecycle
-graphs `init`, `restore`, `resume`, and `snapshot` also block following steps
-until completion, and may chain on the same executors behind one in-flight
-non-blocking `decode`, `speculative`, or `prefill` frame whose request slots
-are disjoint from theirs when no grammar, completion-input, probe, or
-stale-cost barrier is active. `scored_prefill`, `mixed`, `vision`,
+age-priced stream, synchronous grammar constraint, prompt-logprobs barrier,
+already-armed checkpoint capture, completion input, or probe is active. A stale
+prefill cost alone does not force a drain. The state-lifecycle graphs `init`,
+`restore`, `resume`, and `snapshot` also block following steps until completion
+and may chain on the same executors behind one non-blocking `decode`,
+`speculative`, or `prefill` frame on disjoint request slots. Chaining requires
+a fresh state step cost, no completion inputs, no probe, and no synchronous
+grammar constraint on the state step's lanes. `scored_prefill`, `mixed`, `vision`,
 `audio_encode`, `diffusion_encode`, `diffusion_decode`, any graph with non-empty
-`output_bindings`, and state-lifecycle graphs that cannot chain drain the window before replay. Among stop constraints, synchronous host-uploaded device grammar enforcement
+`output_bindings`, and state-lifecycle graphs that cannot chain drain the
+window before replay. Synchronous host-uploaded device grammar enforcement
 requires an empty window, whereas asynchronous mid-graph grammar delivery
 (`Execution.grammar_delivery`) and host string or token-sequence stops keep
-two-frame pipelining active on participating graphs. Scheduler dependencies also serialize host-fed
-pending tokens, committed cursors, history inputs, unknown or stale costs,
-probes, and phase transitions.
+two-frame pipelining active on participating graphs. Scheduler dependencies
+also serialize host-fed pending tokens, committed cursors, history inputs,
+timing probes requiring isolated measurement, and phase transitions.
 
 `ExecutionGraph.estimated_duration_ns` uses `0` for indeterminate duration
 (Ignition leaves it `0`; Helios learns and refreshes costs as specified in
