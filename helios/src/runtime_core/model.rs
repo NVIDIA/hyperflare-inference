@@ -1438,13 +1438,179 @@ impl NativeModel {
                 host_payload_bytes = host_payload_bytes
                     .saturating_add(core.strided_read_bytes_for(Memory::MappedHost));
             }
-            let overlap_host_alloc = host_bytes > 0
+            let legacy_reloc_mode = model.ranks.iter().any(|rank| !rank.vmm_supported);
+            let overlap_host_alloc = !legacy_reloc_mode
+                && host_bytes > 0
                 && device_payload_bytes > 0
                 && model.ranks.iter().any(|rank| !rank.host_vmm);
             let mut reserved_mapped_host: Vec<Option<super::ReservedMappedHostVmas>> =
                 (0..devices.len()).map(|_| None).collect();
-            // Reservations cover all ranks and must exist before parallel mapping.
-            if overlap_host_alloc {
+            let mut prealloc_cushions = Vec::new();
+            let mut legacy_planned = if legacy_reloc_mode {
+                if files.is_legacy_archive() {
+                    return Err(invalid(
+                        "legacy format-4/6 archives are not supported in non-VMM (TCC) mode; \
+                         use a payload-format (.safetensors) core",
+                    ));
+                }
+                if !engram.is_empty() {
+                    return Err(invalid(
+                        "embedding table offload is not supported in non-VMM (TCC) mode",
+                    ));
+                }
+                if host_bytes > 0 {
+                    return Err(invalid(
+                        "mapped host core allocations are not supported in non-VMM (TCC) mode",
+                    ));
+                }
+                for rank in &model.ranks {
+                    crate::cuda::set_legacy_host_fallback(rank.context as usize, true);
+                }
+                // On Windows TCC, pre-allocating pinned host staging BEFORE large multi-GPU
+                // cuMemAlloc_v2 calls avoids both Start Server cuMemHostAlloc OOM and Rank 1
+                // cuGraphInstantiateWithFlags (701, LAUNCH_OUT_OF_RESOURCES).
+                {
+                    let pre_phase = progress.phase("Pre-allocate pinned host", None);
+                    // Match `payload::choose_io_plan`'s upper-bound staging slot size
+                    // (`MAX_CHUNK + 2 * BLOCK`) so `Staging::new` reuses pre-allocated slots at
+                    // any rank count, tagged separately from runtime transport/readback buffers.
+                    let staging_slot_bytes = super::payload::max_device_staging_slot_bytes();
+                    let staging_sizes = [staging_slot_bytes; 4];
+                    let mut total_pinned = 0u64;
+                    let mut prealloc_ok = true;
+                    for (rank, core) in model.ranks.iter().zip(cores.iter()) {
+                        let input_bytes = core
+                            .execution
+                            .as_ref()
+                            .map(|ex| ex.input_frame_bytes as usize)
+                            .unwrap_or(0);
+                        let mut runtime_sizes = Vec::new();
+                        if input_bytes > 0 {
+                            runtime_sizes.push(input_bytes);
+                            runtime_sizes.push(input_bytes);
+                        }
+                        // Output, logprobs, confidence, survival, and tuning readback buffers.
+                        for _ in 0..10 {
+                            runtime_sizes.push(1usize << 20);
+                        }
+                        let prealloc_rank = crate::cuda::preallocate_pinned_pool(
+                            rank.context as usize,
+                            &runtime_sizes,
+                        )
+                        .and_then(|runtime_bytes| {
+                            crate::cuda::preallocate_pinned_staging(
+                                rank.context as usize,
+                                &staging_sizes,
+                            )
+                            .map(|staging_bytes| runtime_bytes + staging_bytes)
+                        });
+                        match prealloc_rank {
+                            Ok(bytes) => {
+                                total_pinned += bytes;
+                                // Reserve a 32 MiB temporary pinned cushion per rank that is
+                                // released right before Prepare kernels / Prepare execution so
+                                // cuGraphInstantiateWithFlags has fresh TCC pinned headroom.
+                                if let Ok(cushion) = crate::cuda::alloc_pinned_cushion(
+                                    rank.context as usize,
+                                    32usize << 20,
+                                ) {
+                                    total_pinned += 32u64 << 20;
+                                    prealloc_cushions.push(cushion);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "warning: pinned host pre-allocation failed ({err}); falling back to runtime host allocation"
+                                );
+                                prealloc_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if prealloc_ok {
+                        pre_phase.finish(format!(
+                            "{:.1} MiB pinned before VRAM allocation",
+                            total_pinned as f64 / (1u64 << 20) as f64,
+                        ));
+                    } else {
+                        prealloc_cushions.clear();
+                        for rank in &model.ranks {
+                            crate::cuda::clear_preallocated_pinned(rank.context as usize);
+                        }
+                        pre_phase.finish("skipped (fallback active)");
+                    }
+                }
+                if model.ranks.len() > 1 {
+                    let p2p_phase = progress.phase("Enable peer access", None);
+                    let driver = model.ranks[0].driver.clone();
+                    for i in 0..model.ranks.len() {
+                        driver.check(
+                            "cuCtxSetCurrent",
+                            (driver.context_set)(model.ranks[i].context),
+                        )?;
+                        for j in 0..model.ranks.len() {
+                            if i == j {
+                                continue;
+                            }
+                            let mut can_access = 0;
+                            driver.check(
+                                "cuDeviceCanAccessPeer",
+                                (driver.device_can_access_peer)(
+                                    &mut can_access,
+                                    model.ranks[i].device,
+                                    model.ranks[j].device,
+                                ),
+                            )?;
+                            if can_access == 0 {
+                                return Err(invalid(format!(
+                                    "CUDA peer-to-peer access is not available between GPU {} and GPU {} \
+                                     (verify both GPUs are in TCC mode and on a P2P-capable PCIe topology)",
+                                    devices[i], devices[j],
+                                )));
+                            }
+                            let status =
+                                (driver.context_enable_peer_access)(model.ranks[j].context, 0);
+                            if !is_peer_access_enable_ok(status) {
+                                driver.check("cuCtxEnablePeerAccess", status)?;
+                            }
+                        }
+                    }
+                    p2p_phase.finish(format!(
+                        "{} GPUs · P2P enabled (non-VMM TCC)",
+                        model.ranks.len()
+                    ));
+                }
+                let phase =
+                    progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
+                let reloc_entries = std::sync::Mutex::new(Vec::new());
+                model.parallel(cores, files, |rank, core, _| {
+                    let entries = rank.allocate_legacy(core, &phase)?;
+                    reloc_entries.lock().unwrap().extend(entries);
+                    Ok(())
+                })?;
+                phase.finish(format!(
+                    "{:.1} GiB GPU (non-VMM TCC)",
+                    gpu_bytes as f64 / (1u64 << 30) as f64,
+                ));
+                let (cache_entries, planned) = model.allocate_caches_legacy(
+                    cores,
+                    progress,
+                    active,
+                    agree,
+                    options,
+                    &initial,
+                )?;
+                let mut all_entries = reloc_entries.into_inner().unwrap();
+                all_entries.extend(cache_entries);
+                let reloc_map =
+                    std::sync::Arc::new(super::reloc::RelocMap::from_entries(all_entries)?);
+                for rank in &mut model.ranks {
+                    rank.resolve_legacy_peers(&reloc_map)?;
+                    rank.legacy_reloc = Some(reloc_map.clone());
+                }
+                Some(planned)
+            } else if overlap_host_alloc {
+                // Reservations cover all ranks and must exist before parallel mapping.
                 let phase = progress.phase("Allocate model memory", Some(gpu_bytes));
                 model.ranks[0].reserve(&cores[0])?;
                 model.parallel(cores, files, |rank, core, _| {
@@ -1464,7 +1630,9 @@ impl NativeModel {
                     gpu_bytes as f64 / (1u64 << 30) as f64,
                     host_bytes as f64 / (1u64 << 30) as f64,
                 ));
+                None
             } else {
+                // Reservations cover all ranks and must exist before parallel mapping.
                 let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
                 model.ranks[0].reserve(&cores[0])?;
                 model.parallel(cores, files, |rank, core, _| {
@@ -1476,7 +1644,8 @@ impl NativeModel {
                     gpu_bytes as f64 / (1u64 << 30) as f64,
                     host_bytes as f64 / (1u64 << 30) as f64,
                 ));
-            }
+                None
+            };
             // Spawn the background Engram loader only after all fixed `Memory::Device` and
             // `Memory::MappedHost` VAs are claimed and unified-DRAM `allocate_device()`
             // headroom checks have completed, while keeping full overlap with device/host
@@ -1552,9 +1721,20 @@ impl NativeModel {
                     Ok(())
                 })?;
             }
+            // Release any unused payload-staging buffers (tagged separately from runtime
+            // transport/readback pre-allocations) and temporary pinned cushions right before CUBIN
+            // loading and CUDA graph instantiation so TCC's internal pinned pool has fresh
+            // launch-resource headroom.
+            if legacy_reloc_mode {
+                for rank in &model.ranks {
+                    crate::cuda::clear_preallocated_pinned_staging(rank.context as usize);
+                }
+            }
+            drop(prealloc_cushions);
             // A changing embedding staging size, shared DRAM, or coordinated prefix-pool
             // registration can change the budget between catalogs. Those paths size a cold load.
             let progressive = active > 1
+                && legacy_planned.is_none()
                 && options.max_concurrency.is_none()
                 && options.pool_vram_limit.is_none()
                 && !options.prefix_cache.enabled()
@@ -1734,74 +1914,80 @@ impl NativeModel {
                     ControlFlow::Continue(upper) => return Ok(ControlFlow::Continue(upper)),
                     ControlFlow::Break(slots) => slots,
                 };
-                let planned = loop {
-                    let mut commit = true;
-                    if options.max_concurrency.is_none()
-                        && slots > 1
-                        && (model.cluster().is_some() || options.prefix_cache.pool.is_some())
-                    {
-                        let CacheSizing::CandidateFits(local) = model.size_caches(
-                            cores,
-                            &prepared,
-                            stage_progress,
-                            slots,
-                            CacheSizingMode::Probe {
-                                additional_device_bytes: 0,
-                            },
-                            agree,
-                            options,
-                            &initial,
-                            embedding_host_bytes,
-                        )?
-                        else {
-                            unreachable!()
+                let planned = if let Some(planned) = legacy_planned.take() {
+                    planned
+                } else {
+                    let planned = loop {
+                        let mut commit = true;
+                        if options.max_concurrency.is_none()
+                            && slots > 1
+                            && (model.cluster().is_some() || options.prefix_cache.pool.is_some())
+                        {
+                            let CacheSizing::CandidateFits(local) = model.size_caches(
+                                cores,
+                                &prepared,
+                                stage_progress,
+                                slots,
+                                CacheSizingMode::Probe {
+                                    additional_device_bytes: 0,
+                                },
+                                agree,
+                                options,
+                                &initial,
+                                embedding_host_bytes,
+                            )?
+                            else {
+                                unreachable!()
+                            };
+                            commit = match model.cluster() {
+                                Some(cluster) => agree.all_ranks_accept(local, cluster.world)?,
+                                None => local,
+                            };
+                        }
+                        if commit
+                            && let CacheSizing::Allocated(planned) = model.size_caches(
+                                cores,
+                                &prepared,
+                                stage_progress,
+                                slots,
+                                CacheSizingMode::Allocate,
+                                agree,
+                                options,
+                                &initial,
+                                embedding_host_bytes,
+                            )?
+                        {
+                            break planned;
+                        }
+                        slots -= 1;
+                        let mut smaller_catalog = false;
+                        for core in cores.iter_mut() {
+                            smaller_catalog |= super::selection::reduce_batch_catalog(
+                                core,
+                                slots,
+                                codec_gpu_module.as_deref(),
+                            )?;
+                        }
+                        let reuse =
+                            !smaller_catalog && !(commit && options.prefix_cache.pool.is_some());
+                        let reuse = match model.cluster() {
+                            Some(cluster) => agree.all_ranks_accept(reuse, cluster.world)?,
+                            None => reuse,
                         };
-                        commit = match model.cluster() {
-                            Some(cluster) => agree.all_ranks_accept(local, cluster.world)?,
-                            None => local,
-                        };
-                    }
-                    if commit
-                        && let CacheSizing::Allocated(planned) = model.size_caches(
-                            cores,
-                            &prepared,
-                            stage_progress,
-                            slots,
-                            CacheSizingMode::Allocate,
-                            agree,
-                            options,
-                            &initial,
-                            embedding_host_bytes,
-                        )?
-                    {
-                        break planned;
-                    }
-                    slots -= 1;
-                    let mut smaller_catalog = false;
-                    for core in cores.iter_mut() {
-                        smaller_catalog |= super::selection::reduce_batch_catalog(
-                            core,
-                            slots,
-                            codec_gpu_module.as_deref(),
-                        )?;
-                    }
-                    let reuse = !smaller_catalog && !(commit && options.prefix_cache.pool.is_some());
-                    let reuse = match model.cluster() {
-                        Some(cluster) => agree.all_ranks_accept(reuse, cluster.world)?,
-                        None => reuse,
+                        if !reuse {
+                            return Ok(ControlFlow::Continue(slots));
+                        }
                     };
-                    if !reuse {
-                        return Ok(ControlFlow::Continue(slots));
+                    if slots != prepared_active {
+                        model.server_config["max_active"] = slots.into();
+                        stage_progress
+                            .phase("Select concurrency", None)
+                            .finish(format!(
+                                "automatic {slots} of {prepared_active} for KV cache"
+                            ));
                     }
+                    planned
                 };
-                if slots != prepared_active {
-                    model.server_config["max_active"] = slots.into();
-                    stage_progress
-                        .phase("Select concurrency", None)
-                        .finish(format!(
-                            "automatic {slots} of {prepared_active} for KV cache"
-                        ));
-                }
                 model.prepare_offload(
                     options,
                     stage_progress,
@@ -2033,12 +2219,14 @@ impl NativeModel {
                 options.pool_ram_limit.is_none(),
                 progress,
             )?;
-            model.initialize_vmm_sleep(
-                files.path(),
-                &cores,
-                device_plans,
-                &prepared.capacity_publication,
-            )?;
+            if !legacy_reloc_mode {
+                model.initialize_vmm_sleep(
+                    files.path(),
+                    &cores,
+                    device_plans,
+                    &prepared.capacity_publication,
+                )?;
+            }
         }
         #[cfg(feature = "server")]
         {
@@ -4555,4 +4743,20 @@ mod identity_tests {
 
         assert!(resolve_wake_tuning_graphs(&exec, &names, &executables[..1], &allocations).is_empty());
     }
+
+    #[test]
+    fn peer_access_enable_guard_accepts_only_success_and_already_enabled() {
+        assert!(is_peer_access_enable_ok(0));
+        assert!(is_peer_access_enable_ok(
+            super::super::driver::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
+        ));
+        assert!(!is_peer_access_enable_ok(1));
+        assert!(!is_peer_access_enable_ok(703));
+        assert!(!is_peer_access_enable_ok(705));
+    }
+}
+
+#[inline]
+fn is_peer_access_enable_ok(status: i32) -> bool {
+    status == 0 || status == super::driver::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
 }

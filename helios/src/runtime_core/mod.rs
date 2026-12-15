@@ -54,6 +54,7 @@ mod model;
 mod payload;
 mod peer_access;
 mod persistent_worker;
+mod reloc;
 pub use persistent_worker::WorkerState;
 pub mod preparation;
 mod protection;
@@ -305,6 +306,8 @@ pub struct NativeResources {
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
     kernel_stack: stack_limit::StackNeed,
+    vmm_supported: bool,
+    legacy_reloc: Option<Arc<reloc::RelocMap>>,
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -432,6 +435,49 @@ fn collect_peer_referencing_allocations(
     (peer_refs, intervals)
 }
 
+/// Inspect kernel argument/attribute bytes (already relocated by `bind()` when in non-VMM mode)
+/// together with explicit relocations and module peer membership.
+fn kernel_peer_usage(
+    function: &usize,
+    arguments: &[Blob],
+    bound_arguments: Option<&[Vec<u8>]>,
+    attributes: &[format::Attribute],
+    bound_attributes: Option<&[Vec<u8>]>,
+    function_modules: &HashMap<usize, &str>,
+    peer_refs: &HashSet<String>,
+    peer_ref_intervals: &[(u64, u64)],
+    peer_modules: &HashSet<String>,
+) -> bool {
+    let module_peer = function_modules
+        .get(function)
+        .is_some_and(|module| peer_modules.contains(*module));
+    let blob_references_peer = |blob: &Blob, bytes: &[u8]| {
+        blob.relocations
+            .iter()
+            .any(|rel| peer_refs.contains(&rel.target.allocation))
+            || contains_interval_address(bytes, peer_ref_intervals, None)
+    };
+    let arg_peer = match bound_arguments {
+        Some(bound) => arguments
+            .iter()
+            .zip(bound.iter())
+            .any(|(blob, bytes)| blob_references_peer(blob, bytes)),
+        None => arguments
+            .iter()
+            .any(|blob| blob_references_peer(blob, &blob.data)),
+    };
+    let attr_peer = match bound_attributes {
+        Some(bound) => attributes
+            .iter()
+            .zip(bound.iter())
+            .any(|(attr, bytes)| blob_references_peer(&attr.value, bytes)),
+        None => attributes
+            .iter()
+            .any(|attr| blob_references_peer(&attr.value, &attr.value.data)),
+    };
+    module_peer || arg_peer || attr_peer
+}
+
 /// Inspect one graph node and return `(has_peer_copy_node, has_peer_access)`.
 ///
 /// `has_peer_copy_node` is true strictly for `Node::Copy` with a `Memory::Peer` endpoint.
@@ -452,12 +498,6 @@ fn node_peer_usage(
             .get(&reference.allocation)
             .is_some_and(|storage| matches!(storage.memory, Memory::Peer))
     };
-    let blob_references_peer = |blob: &Blob| {
-        blob.relocations
-            .iter()
-            .any(|rel| peer_refs.contains(&rel.target.allocation))
-            || contains_interval_address(&blob.data, peer_ref_intervals, None)
-    };
     match node {
         Node::Copy {
             source,
@@ -476,16 +516,20 @@ fn node_peer_usage(
             arguments,
             attributes,
             ..
-        } => {
-            let module_peer = function_modules
-                .get(function)
-                .is_some_and(|module| peer_modules.contains(*module));
-            let arg_peer = arguments.iter().any(blob_references_peer)
-                || attributes
-                    .iter()
-                    .any(|attr| blob_references_peer(&attr.value));
-            (false, module_peer || arg_peer)
-        }
+        } => (
+            false,
+            kernel_peer_usage(
+                function,
+                arguments,
+                None,
+                attributes,
+                None,
+                function_modules,
+                peer_refs,
+                peer_ref_intervals,
+                peer_modules,
+            ),
+        ),
         Node::Empty | Node::EventWait { .. } => (false, false),
         Node::BatchMemOp { ops, .. } => (
             false,
@@ -495,6 +539,12 @@ fn node_peer_usage(
             }),
         ),
     }
+}
+
+fn allocation_initialized_bytes(core: &Core, allocation: &format::Allocation) -> usize {
+    allocation
+        .stored_bytes()
+        .saturating_add(core.strided_destination_bytes(&allocation.name))
 }
 
 unsafe fn device_sm_count(driver: &Driver, device: i32) -> Result<u32> {
@@ -903,6 +953,13 @@ impl NativeResources {
                 "cuDeviceGetAttribute(INTEGRATED)",
                 (driver.device_attribute)(&mut integrated, driver::CU_DEVICE_ATTRIBUTE_INTEGRATED, device),
             )?;
+            let mut vmm = 0;
+            let vmm_status = (driver.device_attribute)(
+                &mut vmm,
+                driver::CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+                device,
+            );
+            let vmm_supported = vmm_status == 0 && vmm != 0;
             let host_vmm = host::use_host_vmm(&driver, device)?;
             if let Some(execution) = core.execution.as_ref()
                 && execution.persistent_workers.len() > 1
@@ -1006,6 +1063,8 @@ impl NativeResources {
                 shared_cache_plan: None,
                 vmm_sleep: None,
                 kernel_stack: stack_limit::StackNeed::Empty,
+                vmm_supported,
+                legacy_reloc: None,
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
@@ -1088,7 +1147,158 @@ impl NativeResources {
         for relocation in &blob.relocations {
             self.relocate(&mut data, relocation, relocation.offset)?;
         }
+        if let Some(reloc) = &self.legacy_reloc {
+            if blob.relocations.is_empty() {
+                reloc.relocate_kernel_arg(&self.driver, &mut data)?;
+            } else {
+                let covered: Vec<(usize, usize)> = blob
+                    .relocations
+                    .iter()
+                    .map(|r| (r.offset, r.offset + r.width()))
+                    .collect();
+                reloc.relocate_slice_excluding_in_place(&mut data, &covered);
+            }
+        }
         Ok(data)
+    }
+
+    unsafe fn allocate_legacy(
+        &mut self,
+        core: &Core,
+        phase: &Phase,
+    ) -> Result<Vec<reloc::RelocEntry>> {
+        let driver = self.driver.clone();
+        let mut entries = Vec::new();
+        unsafe {
+            driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
+            let footprint = core
+                .allocations
+                .iter()
+                .filter(|allocation| {
+                    matches!(allocation.memory, Memory::Device)
+                        && allocation.sizing.is_none()
+                        && !self
+                            .allocations
+                            .get(&allocation.name)
+                            .is_some_and(|a| a.nbytes > 0)
+                })
+                .try_fold(0usize, |total, allocation| {
+                    total.checked_add(allocation.nbytes)
+                })
+                .ok_or_else(|| invalid("core device footprint overflows address space"))?;
+            let free = self.available_memory()?;
+            if footprint > free {
+                return Err(invalid(format!(
+                    "core needs {footprint} device bytes; only {free} are free"
+                )));
+            }
+            for allocation in &core.allocations {
+                if self
+                    .allocations
+                    .get(&allocation.name)
+                    .is_some_and(|a| a.nbytes > 0)
+                {
+                    continue;
+                }
+                if allocation.sizing.is_some() {
+                    self.allocations.insert(
+                        allocation.name.clone(),
+                        Storage {
+                            base: 0,
+                            address: allocation.address.unwrap_or(0),
+                            nbytes: 0,
+                            memory: allocation.memory,
+                            fixed: false,
+                            mappings: Vec::new(),
+                        },
+                    );
+                    continue;
+                }
+                match allocation.memory {
+                    Memory::MappedHost => {
+                        return Err(invalid(
+                            "mapped host core allocations are not supported in non-VMM (TCC) mode",
+                        ));
+                    }
+                    Memory::Peer => {
+                        let old_addr = allocation
+                            .address
+                            .ok_or_else(|| invalid("peer allocation lacks a recorded address"))?;
+                        self.allocations.insert(
+                            allocation.name.clone(),
+                            Storage {
+                                base: 0,
+                                address: old_addr,
+                                nbytes: allocation.nbytes,
+                                memory: Memory::Peer,
+                                fixed: false,
+                                mappings: Vec::new(),
+                            },
+                        );
+                    }
+                    Memory::Device => {
+                        let align = memory::legacy_align(allocation.alignment);
+                        let mut base = 0u64;
+                        let size = allocation
+                            .nbytes
+                            .checked_add((align - 1) as usize)
+                            .ok_or_else(|| invalid("allocation size overflow"))?;
+                        driver.check("cuMemAlloc_v2", (driver.allocate)(&mut base, size))?;
+                        let address = base
+                            .checked_add(align - 1)
+                            .ok_or_else(|| invalid("aligned device address overflow"))?
+                            & !(align - 1);
+                        self.allocations.insert(
+                            allocation.name.clone(),
+                            Storage {
+                                base,
+                                address,
+                                nbytes: allocation.nbytes,
+                                memory: Memory::Device,
+                                fixed: false,
+                                mappings: Vec::new(),
+                            },
+                        );
+                        let initialized_bytes = allocation_initialized_bytes(core, allocation);
+                        if let Some(old_addr) = allocation.address {
+                            let old_end = old_addr
+                                .checked_add(allocation.nbytes as u64)
+                                .ok_or_else(|| invalid("recorded allocation range overflow"))?;
+                            entries.push(reloc::RelocEntry {
+                                old_start: old_addr,
+                                old_end,
+                                new_start: address,
+                                pure_scratch: initialized_bytes == 0,
+                            });
+                        }
+                        if initialized_bytes < allocation.nbytes {
+                            driver.check(
+                                "cuMemsetD8_v2",
+                                (driver.zero)(address, 0, allocation.nbytes),
+                            )?;
+                        }
+                        phase.advance(allocation.nbytes as u64);
+                    }
+                }
+            }
+            driver.check("cuCtxSynchronize", (driver.context_sync)())?;
+        }
+        Ok(entries)
+    }
+
+    fn resolve_legacy_peers(&mut self, reloc: &reloc::RelocMap) -> Result<()> {
+        for (name, storage) in &mut self.allocations {
+            if matches!(storage.memory, Memory::Peer) {
+                let mapped = reloc.translate(storage.address).ok_or_else(|| {
+                    invalid(format!(
+                        "peer allocation {name:?} at {:#x} could not be relocated",
+                        storage.address
+                    ))
+                })?;
+                storage.address = mapped;
+            }
+        }
+        Ok(())
     }
 
     unsafe fn reserve(&mut self, core: &Core) -> Result<()> {
@@ -1770,6 +1980,9 @@ impl NativeResources {
                             &effective_context,
                             Some(stack_attribution),
                         )?;
+                        if self.legacy_reloc.is_some() {
+                            crate::cuda::set_legacy_host_fallback(worker_context as usize, true);
+                        }
                     }
                     apply_context_settings(
                         &driver,
@@ -1778,6 +1991,9 @@ impl NativeResources {
                         &effective_context,
                         Some(stack_attribution),
                     )?;
+                    if self.legacy_reloc.is_some() {
+                        crate::cuda::set_legacy_host_fallback(compute_context as usize, true);
+                    }
                     if !codec_context.is_null() {
                         apply_context_settings(
                             &driver,
@@ -1786,6 +2002,9 @@ impl NativeResources {
                             &effective_context,
                             Some(stack_attribution),
                         )?;
+                        if self.legacy_reloc.is_some() {
+                            crate::cuda::set_legacy_host_fallback(codec_context as usize, true);
+                        }
                     }
                 }
             }
@@ -1855,6 +2074,14 @@ impl NativeResources {
                             global.symbol
                         )));
                     }
+                    // Apply explicit global relocations before peer-interval scanning and upload.
+                    // Undeclared `module.globals` are intentionally NOT heuristically scanned in
+                    // non-VMM mode: constant tables such as cuRAND's `precalc_xorwow_offset_matrix`
+                    // contain random 64-bit constants whose bit patterns collide with recorded
+                    // device address ranges.
+                    for relocation in &global.relocations {
+                        self.relocate(&mut contents, relocation, relocation.offset)?;
+                    }
                     if !peer_ref_intervals.is_empty()
                         && (global
                             .relocations
@@ -1863,9 +2090,6 @@ impl NativeResources {
                             || contains_interval_address(&contents, &peer_ref_intervals, Some(0)))
                     {
                         module_uses_peer = true;
-                    }
-                    for relocation in &global.relocations {
-                        self.relocate(&mut contents, relocation, relocation.offset)?;
                     }
                     driver.check(
                         "cuMemcpyHtoD_v2",
@@ -2063,16 +2287,18 @@ impl NativeResources {
                             ));
                         }
                     }
-                    let (node_copy_peer, node_access_peer) = node_peer_usage(
-                        &node,
-                        &function_modules,
-                        &self.allocations,
-                        &peer_refs,
-                        &peer_ref_intervals,
-                        &self.peer_modules,
-                    );
-                    has_peer_copies |= node_copy_peer;
-                    has_peer_access |= node_access_peer;
+                    if !matches!(node, Node::Kernel { .. }) {
+                        let (node_copy_peer, node_access_peer) = node_peer_usage(
+                            &node,
+                            &function_modules,
+                            &self.allocations,
+                            &peer_refs,
+                            &peer_ref_intervals,
+                            &self.peer_modules,
+                        );
+                        has_peer_copies |= node_copy_peer;
+                        has_peer_access |= node_access_peer;
+                    }
                     let node = &node;
                     let mut result = null_mut();
                     match node {
@@ -2106,6 +2332,23 @@ impl NativeResources {
                                 .iter()
                                 .map(|a| self.bind(a))
                                 .collect::<Result<Vec<_>>>()?;
+                            let bound_attributes = attributes
+                                .iter()
+                                .map(|attr| self.bind(&attr.value))
+                                .collect::<Result<Vec<_>>>()?;
+                            // Inspect peer usage on post-bind bytes so non-VMM relocated inline
+                            // peer addresses match live `peer_ref_intervals` for CopyEngineGate.
+                            has_peer_access |= kernel_peer_usage(
+                                function,
+                                arguments,
+                                Some(&storage),
+                                attributes,
+                                Some(&bound_attributes),
+                                &function_modules,
+                                &peer_refs,
+                                &peer_ref_intervals,
+                                &self.peer_modules,
+                            );
                             let mut pointers: Vec<_> =
                                 storage.iter_mut().map(|a| a.as_mut_ptr().cast()).collect();
                             let mut params = KernelParams {
@@ -2140,9 +2383,8 @@ impl NativeResources {
                             let count_compute_partition = partition_cluster
                                 .filter(|p| !p.structured_split && p.compute_coscheduled.is_some());
                             if let Some(count_partition) = count_compute_partition {
-                                let mut bound_attributes = Vec::with_capacity(attributes.len());
-                                for attribute in attributes {
-                                    let bytes = self.bind(&attribute.value)?;
+                                let mut parsed_attributes = Vec::with_capacity(attributes.len());
+                                for (attribute, bytes) in attributes.iter().zip(bound_attributes.iter()) {
                                     let mut value = [0u64; 8];
                                     std::ptr::copy_nonoverlapping(
                                         bytes.as_ptr(),
@@ -2153,14 +2395,14 @@ impl NativeResources {
                                         CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION => {
                                             // Per-node check also covers legacy cores whose
                                             // manifest leaves max_cluster_size at 0.
-                                            cluster_dims_from_bytes(&bytes)?
+                                            cluster_dims_from_bytes(bytes)?
                                         }
                                         CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION => {
-                                            preferred_cluster_dims_from_bytes(&bytes)?
+                                            preferred_cluster_dims_from_bytes(bytes)?
                                         }
                                         _ => None,
                                     };
-                                    bound_attributes.push(BoundKernelAttribute {
+                                    parsed_attributes.push(BoundKernelAttribute {
                                         id: attribute.id,
                                         value,
                                         cluster,
@@ -2169,7 +2411,7 @@ impl NativeResources {
                                 let compile_time_cluster = resolve_cached_required_cluster_dims(
                                     &mut required_cluster_cache,
                                     function_handle as usize,
-                                    &bound_attributes,
+                                    &parsed_attributes,
                                     || {
                                         query_function_required_cluster_dims(
                                             &driver,
@@ -2185,7 +2427,7 @@ impl NativeResources {
                                 };
                                 let node_confirmed = apply_count_split_kernel_node_attributes(
                                     attr_ctx,
-                                    &bound_attributes,
+                                    &parsed_attributes,
                                     &mut params,
                                     |id, value| {
                                         (driver.graph_attribute)(result, id, value.as_ptr().cast())
@@ -2247,8 +2489,7 @@ impl NativeResources {
                                 // Unpartitioned loads, worker graphs, and structured-split
                                 // partitions preserve recorded attribute order and existing
                                 // cooperative clamping without count-split probes.
-                                for attribute in attributes {
-                                    let bytes = self.bind(&attribute.value)?;
+                                for (attribute, bytes) in attributes.iter().zip(bound_attributes.iter()) {
                                     let mut value = [0u64; 8];
                                     std::ptr::copy_nonoverlapping(
                                         bytes.as_ptr(),
@@ -2256,7 +2497,7 @@ impl NativeResources {
                                         64,
                                     );
                                     if attribute.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
-                                        let cluster_size = kernel_cluster_size_from_bytes(&bytes)?;
+                                        let cluster_size = kernel_cluster_size_from_bytes(bytes)?;
                                         if let Some(partition) = partition_cluster {
                                             debug_assert!(
                                                 partition.compute_coscheduled.is_none()
@@ -3389,6 +3630,17 @@ impl NativeResources {
             }
             self.async_transfers.clear();
             self.persistent_worker = None;
+            crate::cuda::clear_preallocated_pinned(self.context as usize);
+            crate::cuda::set_legacy_host_fallback(self.context as usize, false);
+            if let Some(partition) = self.green_partition.as_ref() {
+                if !partition.worker_context.is_null() {
+                    crate::cuda::set_legacy_host_fallback(partition.worker_context as usize, false);
+                }
+                crate::cuda::set_legacy_host_fallback(partition.compute_context as usize, false);
+                if !partition.codec_context.is_null() {
+                    crate::cuda::set_legacy_host_fallback(partition.codec_context as usize, false);
+                }
+            }
             if had_previous && previous != self.context {
                 (self.driver.context_set)(previous);
             }
@@ -5430,6 +5682,93 @@ mod peer_usage_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn kernel_peer_usage_uses_relocated_bound_bytes_for_non_vmm_copy_gate() {
+        let recorded_peer = 0x0000_0900_0000_0000u64;
+        let live_peer = 0x0000_7f10_0000_0000u64;
+        let peer_ref_intervals = vec![(live_peer, live_peer + 4096)];
+        let peer_refs = HashSet::new();
+        let peer_modules = HashSet::new();
+        let function_modules: HashMap<usize, &str> = [(0usize, "mod0")].into_iter().collect();
+
+        // Raw blob still holds recorded VMM address (does not match live intervals).
+        let raw_arg = Blob {
+            data: (recorded_peer + 256).to_le_bytes().to_vec(),
+            relocations: vec![],
+        };
+        assert!(!kernel_peer_usage(
+            &0,
+            std::slice::from_ref(&raw_arg),
+            None,
+            &[],
+            None,
+            &function_modules,
+            &peer_refs,
+            &peer_ref_intervals,
+            &peer_modules,
+        ));
+
+        // Post-bind relocated bytes hold live peer address and MUST trigger CopyEngineGate.
+        let bound_args = vec![(live_peer + 256).to_le_bytes().to_vec()];
+        assert!(kernel_peer_usage(
+            &0,
+            std::slice::from_ref(&raw_arg),
+            Some(&bound_args),
+            &[],
+            None,
+            &function_modules,
+            &peer_refs,
+            &peer_ref_intervals,
+            &peer_modules,
+        ));
+
+        // Post-bind attribute bytes also trigger peer access.
+        let raw_attr = Attribute {
+            id: 1,
+            value: Blob {
+                data: (recorded_peer + 512).to_le_bytes().to_vec(),
+                relocations: vec![],
+            },
+        };
+        let bound_attrs = vec![(live_peer + 512).to_le_bytes().to_vec()];
+        assert!(kernel_peer_usage(
+            &0,
+            &[],
+            Some(&[]),
+            std::slice::from_ref(&raw_attr),
+            Some(&bound_attrs),
+            &function_modules,
+            &peer_refs,
+            &peer_ref_intervals,
+            &peer_modules,
+        ));
+    }
+
+    #[test]
+    fn allocation_initialized_bytes_counts_strided_initializers() {
+        let weight_alloc = alloc_desc("strided_weights", 0x8000_0000_000, 4096, Memory::Device, vec![]);
+        let scratch_alloc = alloc_desc("pure_scratch", 0x8000_0010_000, 4096, Memory::Device, vec![]);
+        let mut core = minimal_core(vec![weight_alloc, scratch_alloc], vec![]);
+        core.strided_initializers.push(format::StridedInitializer {
+            resource: "weights-0".into(),
+            offset: 0,
+            record_stride: 64,
+            record_count: 8,
+            fields: vec![format::StridedField {
+                allocation: "strided_weights".into(),
+                destination_offset: 0,
+                destination_stride: 64,
+                source_offset: 0,
+                nbytes: 32,
+                inner_count: 2,
+                inner_source_stride: 32,
+                inner_destination_stride: 32,
+            }],
+        });
+        assert_eq!(allocation_initialized_bytes(&core, &core.allocations[0]), 512);
+        assert_eq!(allocation_initialized_bytes(&core, &core.allocations[1]), 0);
     }
 
     #[test]

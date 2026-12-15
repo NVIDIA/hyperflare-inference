@@ -939,6 +939,7 @@ impl Drop for TempFile {
     }
 }
 
+#[cfg(unix)]
 fn sync_parent(path: &Path) -> Result<()> {
     let parent = path
         .parent()

@@ -164,8 +164,9 @@ memory and obtainable commit at maximum page-file size, minus reserves and
 headroom. Raising a custom page-file maximum expands commit without consuming
 RAM.
 
-The runtime preserves recorded virtual addresses without relocating graphs.
-Windows backs mapped graph storage with host-backed CUDA VMM (requiring
+On VMM-capable GPUs (`CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED`
+nonzero), the runtime preserves recorded virtual addresses without relocating
+graphs. Windows backs mapped graph storage with host-backed CUDA VMM (requiring
 host-NUMA VMM support), rounding and merging Linux host allocations to Windows
 granularity without changing buffer addresses or graph parameters:
 
@@ -185,6 +186,100 @@ granularity without changing buffer addresses or graph parameters:
   if out of range. This covers Heliopause device windows and Helios device/host
   core reservations, excluding Linux reservations and Ignition's own export
   host-region reservations.
+
+### Non-VMM TCC execution
+
+When any selected GPU reports
+`CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED == 0` (such as
+discrete NVIDIA GPUs configured in Windows Tesla Compute Cluster mode), the
+runtime uses a non-VMM allocation and relocation path instead of virtual memory
+reservations:
+
+- **Allocation, cache reserves, and peer access.** Fixed device allocations and
+  runtime-sized state and KV caches are allocated via `cuMemAlloc_v2` with
+  alignment clamped to `[256, 4096]` bytes before payload loading; core
+  metadata mutations publish atomically only after all ranks' allocations
+  succeed. Cache sizing withholds `clamp(total / 12, 512 MiB, 4 GiB)` of
+  post-cache VRAM headroom per GPU for CUBIN loading and CUDA graph
+  instantiation, and without VMM aliasing, snapshot rows use dedicated VRAM
+  capped at 256 slots within 25% of post-execution cache VRAM (preserving
+  minimum KV capacity and at least 75% of remaining VRAM for KV pages).
+  Multi-GPU serving verifies pairwise peer capability via `cuDeviceCanAccessPeer`
+  and enables peer access via `cuCtxEnablePeerAccess`.
+- **Address relocation.** Helios builds a disjoint relocation table
+  (`helios/src/runtime_core/reloc.rs`) mapping recorded virtual address ranges
+  to live `cuMemAlloc_v2` addresses and rewrites peer storage references,
+  `initial-state` payload spans up to 32 MiB (leaving large static embedding
+  tensors such as `embed_tokens` untouched), and kernel argument/attribute blobs
+  (applying explicit `Relocation` records first and relocating only uncovered
+  byte ranges). Explicit `global.relocations` on `module.globals` are applied
+  before peer-interval scanning and upload, while undeclared module globals are
+  not heuristically scanned so constant tables (such as cuRAND's
+  `precalc_xorwow_offset_matrix`) are not modified. 128-byte `CUtensorMap`
+  kernel arguments update offset `0..8` via `cuTensorMapReplaceAddress` (with
+  offset-`0..8` fallback on `CUDA_ERROR_INVALID_VALUE`) and preserve bytes
+  `8..128` verbatim (avoiding TMA descriptor bitfields and uninitialized
+  export-host stack words in `64..128`). Multi-word scanning distinguishes
+  `initial-state` payloads from composite kernel argument structs:
+  - In `initial-state` spans, `lo <= 0xffff` away from exact `old_start` is
+    skipped unconditionally across all allocations (including uninitialized
+    `pure_scratch` arenas) so static `int32` index tables (such as
+    `arange(4096)`) cannot collide with `pure_scratch` address ranges while
+    exact base pointers and `lo > 0xffff` pointers still relocate.
+  - In composite kernel argument structs, `lo <= 0xffff` away from exact
+    `old_start` is skipped for initialized static weight slabs
+    (`stored_bytes() + strided_destination_bytes() > 0`), and requires
+    256-byte alignment (`(lo & 0xff) == 0`) inside `pure_scratch` arenas so
+    aligned near-4 GiB scratch sub-allocations relocate while unaligned 32-bit
+    integer pairs do not.
+  Peer-access detection for `CopyEngineGate` runs on relocated bytes so PCIe
+  deadlock protection stays active.
+- **Pinned host staging and fallback (non-VMM contexts only).** Before large
+  device allocations run, non-VMM startup pre-allocates pinned host runtime
+  transport/readback buffers and tagged payload-staging slots (sized to
+  `payload::max_device_staging_slot_bytes()` and drained right after payload
+  loading without disturbing runtime buffers) plus a temporary 32 MiB per-rank
+  cushion (released before kernel loading and graph instantiation) to preserve
+  TCC pinned-memory headroom. Strictly on contexts where non-VMM fallback is
+  enabled (leaving Linux and Windows WDDM/MCDM error semantics unchanged),
+  failed `cuMemHostAlloc(..., flags=0)` calls in both `Stream::host_buffer` and
+  payload `Staging` fall back to 4 KiB-aligned OS memory registered via
+  `cuMemHostRegister_v2(..., CU_MEMHOSTREGISTER_PORTABLE)` (resolving the device
+  alias via `cuMemHostGetDevicePointer_v2` and retaining the buffer if
+  `cuMemHostUnregister` fails on drop) or plain pageable host memory with a
+  warning, and `cuMemcpyBatchAsync_v2` falls back to per-entry `cuMemcpyAsync`
+  on `CUDA_ERROR_INVALID_VALUE` (`1`) or `CUDA_ERROR_NOT_SUPPORTED` (`801`).
+- **Launch queue headroom for long-context prefill.** When serving long-context
+  prefill workloads (>600K tokens) that submit back-to-back multi-thousand-node
+  CUDA graphs on Windows TCC, set the NVIDIA CUDA driver environment variable
+  `CUDA_SCALE_LAUNCH_QUEUES=4x` before starting `flare` so the TCC driver's
+  launch pushbuffer ring does not exhaust under sustained `cuGraphLaunch`
+  bursts.
+- **Unsupported features in non-VMM mode.** Legacy format-4/6 archives,
+  multi-host clusters (`--rank`), mapped-host core allocations, embedding-table
+  offload, local prefix-cache offload and shared prefix-cache pools,
+  `Execution.async_transfers` channels, runtime-sized device pools
+  (`sizing.capacity == 2`), strided `initial-state` initializers, and VMM GPU
+  sleep/wake are rejected or unavailable in non-VMM mode. Non-VMM TCC execution
+  is implemented for single-host, device-only payload-format (`.safetensors`)
+  cores and is not broadly qualified across all Windows model configurations.
+- **TCC mode and BIOS prerequisites.** Workstation and datacenter GPUs (such as
+  RTX PRO or Tesla; consumer GeForce GPUs do not support TCC) can be switched to
+  TCC mode from an Administrator PowerShell prompt followed by a reboot:
+
+  ```powershell
+  nvidia-smi -i 0 -dm 1
+  nvidia-smi -i 1 -dm 1
+  ```
+
+  Verify `TCC` after reboot with
+  `nvidia-smi --query-gpu=index,name,driver_model.current --format=csv`. Because
+  TCC disables display output on that adapter, drive displays from an integrated
+  GPU or a separate non-TCC GPU. For multi-GPU P2P (`cuDeviceCanAccessPeer == 1`),
+  enable **Above 4G Decoding** and **Resizable BAR** in BIOS, disable **PCIe ACS
+  (Access Control Services)** where exposed, and relax or disable strict
+  IOMMU/VT-d/AMD-Vi isolation if the board does not expose an independent ACS
+  toggle.
 
 ## Native desktop client
 
