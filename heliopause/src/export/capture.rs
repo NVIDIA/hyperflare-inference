@@ -4325,18 +4325,17 @@ pub(crate) fn capture_rank(
     } else {
         String::new()
     };
-    let consolidation_note = if linker.is_none() {
-        ", no offline cubin linker found (stateless modules stay standalone)".to_owned()
-    } else if consolidation.eligible_modules > 0 {
-        format!(
-            ", {} of {} eligible stateless modules linked into {} fat cubins ({} in failed link buckets stay standalone)",
+    let consolidation_note = match linker.as_deref() {
+        None => ", no offline cubin linker found (stateless modules stay standalone)".to_owned(),
+        Some(linker) if consolidation.eligible_modules > 0 => format!(
+            ", {} of {} eligible stateless modules linked into {} fat cubins with {} ({} in failed link buckets stay standalone)",
             consolidation.consolidated_modules,
             consolidation.eligible_modules,
             consolidation.fat_cubins,
+            linker.label(),
             consolidation.fallback_modules,
-        )
-    } else {
-        String::new()
+        ),
+        Some(_) => String::new(),
     };
     module_phase.finish(format!(
         "{module_bytes} bytes, {} global bytes downloaded{dedup_note}{consolidation_note}",

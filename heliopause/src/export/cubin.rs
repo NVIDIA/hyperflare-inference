@@ -9,7 +9,8 @@ use super::{ExportResult, Kernel, invalid, wire};
 use libloading::Library;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CString, OsStr, c_char, c_int, c_uint, c_void};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const EM_CUDA: u64 = 190;
@@ -1684,6 +1685,8 @@ pub(crate) fn prepare_relocatable_cubin<'a>(
 /// Offline CUDA cubin linker interface (implemented by `NvJitLinkBackend` and `CuLinkBackend`).
 pub(crate) trait CubinLinker {
     fn link_cubins(&self, arch: &str, inputs: &[(&str, &[u8])]) -> ExportResult<Vec<u8>>;
+    /// Linker name for progress reporting, with its version when known (`libnvJitLink 13.5`).
+    fn label(&self) -> String;
 }
 
 type NvJitLinkVersionFn = unsafe extern "C" fn(*mut c_uint, *mut c_uint) -> c_int;
@@ -1726,44 +1729,131 @@ impl Drop for NvJitLinkGuard {
     }
 }
 
-impl NvJitLinkBackend {
-    fn candidate_library_paths() -> Vec<String> {
-        let mut paths = Vec::new();
-        #[cfg(windows)]
-        {
-            paths.push("nvJitLink_130_0.dll".to_owned());
-            paths.push("nvJitLink_120_0.dll".to_owned());
-        }
-        #[cfg(not(windows))]
-        {
-            // Check already-loaded libnvJitLink in process address space first.
-            if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
-                for line in maps.lines() {
-                    if line.contains("libnvJitLink")
-                        && let Some(idx) = line.find('/')
-                    {
-                        let candidate = line[idx..].trim().to_owned();
-                        if !paths.contains(&candidate) {
-                            paths.push(candidate);
-                        }
-                    }
-                }
-            }
-            for name in [
-                "libnvJitLink.so",
-                "libnvJitLink.so.13",
-                "libnvJitLink.so.12",
-                "/usr/local/cuda/lib64/libnvJitLink.so",
-                "/opt/cuda/lib64/libnvJitLink.so",
-            ] {
-                if !paths.iter().any(|existing| existing == name) {
-                    paths.push(name.to_owned());
-                }
-            }
-        }
-        paths
-    }
+/// File names under which CUDA toolkits and the CUDA wheels ship `libnvJitLink`.
+#[cfg(not(windows))]
+const NVJITLINK_FILE_NAMES: [&str; 3] = ["libnvJitLink.so", "libnvJitLink.so.13", "libnvJitLink.so.12"];
+#[cfg(windows)]
+const NVJITLINK_FILE_NAMES: [&str; 2] = ["nvJitLink_130_0.dll", "nvJitLink_120_0.dll"];
 
+/// Toolkit subdirectories holding `libnvJitLink` below `CUDA_HOME` or `CUDA_PATH`, besides the
+/// per-platform `targets/<platform>/lib` directories.
+#[cfg(not(windows))]
+const NVJITLINK_TOOLKIT_DIRS: [&str; 2] = ["lib64", "lib"];
+#[cfg(windows)]
+const NVJITLINK_TOOLKIT_DIRS: [&str; 2] = ["bin/x64", "bin"];
+
+fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+/// Existing `libnvJitLink` files that the process's dynamic-loader configuration names
+/// explicitly, in loader precedence order: `LD_PRELOAD` entries whose file name contains
+/// `libnvJitLink`, then the `NVJITLINK_FILE_NAMES` present in each directory of the library
+/// search path (`LD_LIBRARY_PATH`, or `PATH` on Windows).
+///
+/// Candidates are concrete file paths because the dynamic loader resolves a bare SONAME to any
+/// already loaded library with that SONAME (for example a CUDA wheel's `libnvJitLink` loaded by
+/// PyTorch or Triton) rather than to the file the override names.
+fn explicit_nvjitlink_candidates(
+    preload: Option<&OsStr>,
+    library_search_path: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    #[cfg(unix)]
+    if let Some(preload) = preload {
+        use std::os::unix::ffi::OsStrExt;
+        for entry in preload
+            .as_bytes()
+            .split(|byte| *byte == b':' || byte.is_ascii_whitespace())
+        {
+            let path = Path::new(OsStr::from_bytes(entry));
+            let names_nvjitlink = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains("libnvJitLink"));
+            if names_nvjitlink && path.is_file() {
+                push_unique(&mut paths, path.to_path_buf());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = preload;
+    if let Some(search_path) = library_search_path {
+        for dir in std::env::split_paths(search_path) {
+            for name in NVJITLINK_FILE_NAMES {
+                let path = dir.join(name);
+                if path.is_file() {
+                    push_unique(&mut paths, path);
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// `libnvJitLink` candidates outside the explicit loader overrides, in discovery order: existing
+/// files in each toolkit root's `NVJITLINK_TOOLKIT_DIRS` and `targets/<platform>/lib`, existing
+/// mapped files listed in `maps` (the `/proc/self/maps` text), the default Linux toolkit
+/// locations, and finally the bare library names resolved by the dynamic loader.
+fn ambient_nvjitlink_candidates(toolkit_roots: &[PathBuf], maps: Option<&str>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for root in toolkit_roots {
+        let mut dirs: Vec<PathBuf> = NVJITLINK_TOOLKIT_DIRS.iter().map(|dir| root.join(dir)).collect();
+        if let Ok(entries) = std::fs::read_dir(root.join("targets")) {
+            let mut targets: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path().join("lib"))
+                .collect();
+            targets.sort();
+            dirs.extend(targets);
+        }
+        for dir in dirs {
+            for name in NVJITLINK_FILE_NAMES {
+                let path = dir.join(name);
+                if path.is_file() {
+                    push_unique(&mut paths, path);
+                }
+            }
+        }
+    }
+    for line in maps.into_iter().flat_map(str::lines) {
+        if let Some(idx) = line.find('/') {
+            let path = Path::new(line[idx..].trim());
+            let names_nvjitlink = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains("libnvJitLink"));
+            if names_nvjitlink && path.is_file() {
+                push_unique(&mut paths, path.to_path_buf());
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    for path in ["/usr/local/cuda/lib64/libnvJitLink.so", "/opt/cuda/lib64/libnvJitLink.so"] {
+        let path = Path::new(path);
+        if path.is_file() {
+            push_unique(&mut paths, path.to_path_buf());
+        }
+    }
+    for name in NVJITLINK_FILE_NAMES {
+        push_unique(&mut paths, PathBuf::from(name));
+    }
+    paths
+}
+
+/// Index of the highest `(major, minor)` version, keeping the earliest index on ties. A library
+/// that does not report its version ranks below every library that does.
+fn highest_version_index(versions: &[Option<(u32, u32)>]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (index, version) in versions.iter().enumerate() {
+        if best.is_none_or(|best| *version > versions[best]) {
+            best = Some(index);
+        }
+    }
+    best
+}
+
+impl NvJitLinkBackend {
     fn resolve_symbol<T: Copy>(
         library: &Library,
         base: &str,
@@ -1782,72 +1872,85 @@ impl NvJitLinkBackend {
         None
     }
 
+    /// Load `libnvJitLink` for offline linking. The first loadable file named by the dynamic
+    /// loader overrides (`explicit_nvjitlink_candidates`) wins; otherwise every loadable
+    /// `ambient_nvjitlink_candidates` library is opened and the one reporting the highest
+    /// version is kept, because which cubins link depends on the `libnvJitLink` version.
     pub(crate) fn load() -> Option<Self> {
-        for path in Self::candidate_library_paths() {
-            let Ok(library) = (unsafe { Library::new(&path) }) else {
-                continue;
-            };
-            let mut suffixes = Vec::new();
-            let mut version = None;
-            if let Ok(ver_fn) = unsafe { library.get::<NvJitLinkVersionFn>(b"nvJitLinkVersion\0") }
-            {
-                let (mut major, mut minor) = (0u32, 0u32);
-                if unsafe { ver_fn(&mut major, &mut minor) } == NVJITLINK_SUCCESS && major > 0 {
-                    version = Some((major, minor));
-                    suffixes.push(format!("{major}_{minor}"));
-                    for m in (0..minor).rev() {
-                        suffixes.push(format!("{major}_{m}"));
-                    }
-                }
-            }
-            for fallback in ["13_0", "12_9", "12_8", "12_6", "12_4", "12_3", "12_0", ""] {
-                if !suffixes.iter().any(|s| s == fallback) {
-                    suffixes.push(fallback.to_owned());
-                }
-            }
-
-            let Some(create) = Self::resolve_symbol(&library, "nvJitLinkCreate", &suffixes) else {
-                continue;
-            };
-            let Some(destroy) = Self::resolve_symbol(&library, "nvJitLinkDestroy", &suffixes)
-            else {
-                continue;
-            };
-            let Some(add_data) = Self::resolve_symbol(&library, "nvJitLinkAddData", &suffixes)
-            else {
-                continue;
-            };
-            let Some(complete) = Self::resolve_symbol(&library, "nvJitLinkComplete", &suffixes)
-            else {
-                continue;
-            };
-            let Some(get_cubin_size) =
-                Self::resolve_symbol(&library, "nvJitLinkGetLinkedCubinSize", &suffixes)
-            else {
-                continue;
-            };
-            let Some(get_cubin) =
-                Self::resolve_symbol(&library, "nvJitLinkGetLinkedCubin", &suffixes)
-            else {
-                continue;
-            };
-            let get_error_log_size =
-                Self::resolve_symbol(&library, "nvJitLinkGetErrorLogSize", &suffixes);
-            let get_error_log = Self::resolve_symbol(&library, "nvJitLinkGetErrorLog", &suffixes);
-            return Some(Self {
-                _library: library,
-                version,
-                create,
-                destroy,
-                add_data,
-                complete,
-                get_cubin_size,
-                get_cubin,
-                get_error_log_size,
-                get_error_log,
-            });
+        #[cfg(unix)]
+        let preload = std::env::var_os("LD_PRELOAD");
+        #[cfg(not(unix))]
+        let preload: Option<std::ffi::OsString> = None;
+        let search_path =
+            std::env::var_os(if cfg!(windows) { "PATH" } else { "LD_LIBRARY_PATH" });
+        if let Some(backend) =
+            explicit_nvjitlink_candidates(preload.as_deref(), search_path.as_deref())
+                .iter()
+                .find_map(|path| Self::open(path))
+        {
+            return Some(backend);
         }
-        None
+
+        let mut toolkit_roots = Vec::new();
+        for variable in ["CUDA_HOME", "CUDA_PATH"] {
+            if let Some(root) = std::env::var_os(variable).filter(|root| !root.is_empty()) {
+                push_unique(&mut toolkit_roots, PathBuf::from(root));
+            }
+        }
+        let maps = std::fs::read_to_string("/proc/self/maps").ok();
+        let mut loaded: Vec<Self> = ambient_nvjitlink_candidates(&toolkit_roots, maps.as_deref())
+            .iter()
+            .filter_map(|path| Self::open(path))
+            .collect();
+        let versions: Vec<_> = loaded.iter().map(|backend| backend.version).collect();
+        let best = highest_version_index(&versions)?;
+        Some(loaded.swap_remove(best))
+    }
+
+    /// Open `path` (a file path or a bare library name for the dynamic loader) and resolve the
+    /// `nvJitLink` entry points; `None` when the library does not load or lacks one of them.
+    fn open(path: &Path) -> Option<Self> {
+        let library = unsafe { Library::new(path) }.ok()?;
+        let mut suffixes = Vec::new();
+        let mut version = None;
+        if let Ok(ver_fn) = unsafe { library.get::<NvJitLinkVersionFn>(b"nvJitLinkVersion\0") } {
+            let (mut major, mut minor) = (0u32, 0u32);
+            if unsafe { ver_fn(&mut major, &mut minor) } == NVJITLINK_SUCCESS && major > 0 {
+                version = Some((major, minor));
+                suffixes.push(format!("{major}_{minor}"));
+                for m in (0..minor).rev() {
+                    suffixes.push(format!("{major}_{m}"));
+                }
+            }
+        }
+        for fallback in ["13_0", "12_9", "12_8", "12_6", "12_4", "12_3", "12_0", ""] {
+            if !suffixes.iter().any(|s| s == fallback) {
+                suffixes.push(fallback.to_owned());
+            }
+        }
+
+        let create = Self::resolve_symbol(&library, "nvJitLinkCreate", &suffixes)?;
+        let destroy = Self::resolve_symbol(&library, "nvJitLinkDestroy", &suffixes)?;
+        let add_data = Self::resolve_symbol(&library, "nvJitLinkAddData", &suffixes)?;
+        let complete = Self::resolve_symbol(&library, "nvJitLinkComplete", &suffixes)?;
+        let get_cubin_size =
+            Self::resolve_symbol(&library, "nvJitLinkGetLinkedCubinSize", &suffixes)?;
+        let get_cubin = Self::resolve_symbol(&library, "nvJitLinkGetLinkedCubin", &suffixes)?;
+        let get_error_log_size =
+            Self::resolve_symbol(&library, "nvJitLinkGetErrorLogSize", &suffixes);
+        let get_error_log = Self::resolve_symbol(&library, "nvJitLinkGetErrorLog", &suffixes);
+        Some(Self {
+            _library: library,
+            version,
+            create,
+            destroy,
+            add_data,
+            complete,
+            get_cubin_size,
+            get_cubin,
+            get_error_log_size,
+            get_error_log,
+        })
     }
 
     /// `(major, minor)` reported by `nvJitLinkVersion`, when the library exports it.
@@ -1875,6 +1978,13 @@ impl NvJitLinkBackend {
 }
 
 impl CubinLinker for NvJitLinkBackend {
+    fn label(&self) -> String {
+        match self.version {
+            Some((major, minor)) => format!("libnvJitLink {major}.{minor}"),
+            None => "libnvJitLink".to_owned(),
+        }
+    }
+
     fn link_cubins(&self, arch: &str, inputs: &[(&str, &[u8])]) -> ExportResult<Vec<u8>> {
         let arch_opt = CString::new(format!("-arch={arch}"))
             .map_err(|_| invalid("invalid arch option"))?;
@@ -2004,6 +2114,10 @@ impl CuLinkBackend {
 }
 
 impl CubinLinker for CuLinkBackend {
+    fn label(&self) -> String {
+        "cuLink".to_owned()
+    }
+
     fn link_cubins(&self, arch: &str, inputs: &[(&str, &[u8])]) -> ExportResult<Vec<u8>> {
         let target = cu_jit_target_for_arch(arch)
             .ok_or_else(|| invalid(format!("unsupported cuLink target architecture {arch}")))?;
@@ -3538,9 +3652,92 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn nvjitlink_candidates_name_existing_override_files_before_ambient_locations() {
+        let root = tempfile::tempdir().unwrap();
+        let touch = |relative: &str| {
+            let path = root.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"").unwrap();
+            path
+        };
+        let preloaded = touch("preload/libnvJitLink.so.13");
+        touch("preload/libcudart.so.13");
+        let wheel_lib = touch("wheel/lib/libnvJitLink.so.13");
+        let unversioned = touch("search/libnvJitLink.so");
+        let legacy = touch("search/libnvJitLink.so.12");
+        let toolkit_lib64 = touch("toolkit/lib64/libnvJitLink.so.13");
+        let toolkit_target = touch("toolkit/targets/x86_64-linux/lib/libnvJitLink.so");
+        let mapped = touch("mapped/libnvJitLink.so.13");
+
+        let preload = format!(
+            "{} {}:{}:{}",
+            root.path().join("preload/libcudart.so.13").display(),
+            root.path().join("missing/libnvJitLink.so.13").display(),
+            preloaded.display(),
+            wheel_lib.display(),
+        );
+        let search_path = std::env::join_paths([
+            root.path().join("wheel/lib"),
+            root.path().join("missing"),
+            root.path().join("search"),
+        ])
+        .unwrap();
+        // The preload entries are kept in order and a file reached again through the search
+        // path is listed once; missing files and other libraries are skipped.
+        assert_eq!(
+            explicit_nvjitlink_candidates(Some(OsStr::new(&preload)), Some(&search_path)),
+            vec![preloaded, wheel_lib, unversioned, legacy]
+        );
+        assert!(explicit_nvjitlink_candidates(None, None).is_empty());
+
+        let maps = format!(
+            "7f00-7f10 r-xp 00000000 00:1f 12 {}\n\
+             7f10-7f20 r-xp 00000000 00:1f 13 {} (deleted)\n\
+             7f20-7f30 r-xp 00000000 00:1f 14 {}\n\
+             7f30-7f40 r--p 00000000 00:00 0 [heap]\n",
+            mapped.display(),
+            root.path().join("gone/libnvJitLink.so.13").display(),
+            toolkit_lib64.display(),
+        );
+        let mut expected = vec![toolkit_lib64, toolkit_target, mapped];
+        expected.extend(
+            ["/usr/local/cuda/lib64/libnvJitLink.so", "/opt/cuda/lib64/libnvJitLink.so"]
+                .map(PathBuf::from)
+                .into_iter()
+                .filter(|path| path.is_file()),
+        );
+        expected.extend(NVJITLINK_FILE_NAMES.map(PathBuf::from));
+        assert_eq!(
+            ambient_nvjitlink_candidates(&[root.path().join("toolkit")], Some(&maps)),
+            expected
+        );
+    }
+
+    #[test]
+    fn nvjitlink_selection_prefers_the_highest_reported_version() {
+        assert_eq!(highest_version_index(&[]), None);
+        assert_eq!(highest_version_index(&[None, None]), Some(0));
+        assert_eq!(
+            highest_version_index(&[Some((13, 2)), None, Some((13, 5)), Some((12, 9))]),
+            Some(2)
+        );
+        // Equal versions keep discovery order, and minor versions compare numerically.
+        assert_eq!(
+            highest_version_index(&[Some((13, 10)), Some((13, 5)), Some((13, 10))]),
+            Some(0)
+        );
+        assert_eq!(highest_version_index(&[None, Some((12, 0))]), Some(1));
+    }
+
     struct FixedLinker(Vec<u8>);
 
     impl CubinLinker for FixedLinker {
+        fn label(&self) -> String {
+            "fixed test linker".to_owned()
+        }
+
         fn link_cubins(&self, _arch: &str, _inputs: &[(&str, &[u8])]) -> ExportResult<Vec<u8>> {
             Ok(self.0.clone())
         }
@@ -3572,6 +3769,10 @@ mod tests {
     }
 
     impl CubinLinker for MockMergeLinker {
+        fn label(&self) -> String {
+            "merging test linker".to_owned()
+        }
+
         fn link_cubins(&self, _arch: &str, inputs: &[(&str, &[u8])]) -> ExportResult<Vec<u8>> {
             let mut all_syms = Vec::new();
             let mut sm = 120u32;
@@ -4105,6 +4306,10 @@ mod tests {
         // Different .nv.shared.reserved.* profiles must NOT share a bucket!
         struct CountingLinker(std::sync::atomic::AtomicUsize);
         impl CubinLinker for CountingLinker {
+            fn label(&self) -> String {
+                "counting test linker".to_owned()
+            }
+
             fn link_cubins(&self, _arch: &str, _inputs: &[(&str, &[u8])]) -> ExportResult<Vec<u8>> {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(invalid("should not be called for singleton buckets"))
@@ -4338,6 +4543,10 @@ mod tests {
     fn bucketing_separates_elf_types_and_excludes_undersized_shared_sections() {
         struct CountingLinker(std::sync::atomic::AtomicUsize);
         impl CubinLinker for CountingLinker {
+            fn label(&self) -> String {
+                "counting test linker".to_owned()
+            }
+
             fn link_cubins(&self, _arch: &str, _inputs: &[(&str, &[u8])]) -> ExportResult<Vec<u8>> {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(invalid("singleton buckets are never linked"))
