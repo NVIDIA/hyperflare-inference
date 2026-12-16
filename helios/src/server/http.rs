@@ -1417,7 +1417,7 @@ pub(super) async fn gemini_generate(
         } else {
             StartMode::Http
         },
-        serde_json::to_vec(&chat).unwrap_or_default(),
+        serde_json::to_vec(&chat).unwrap_or_default().into(),
         "identity".to_owned(),
         ingress,
         None,
