@@ -642,23 +642,15 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
     peer_on(args, progress, network, local_capability)
 }
 
-fn load_peer_files(
-    path: &Path,
-    args: &Run,
-    progress: &mut StartupProgress,
-    dep_id: Option<&str>,
-) -> Result<(AuthorizedCore, Option<Entry>), Failure> {
+fn lease_peer_files(path: &Path, args: &Run) -> Result<Option<Entry>, Failure> {
     let cache_root = cache::model_root(core_cache_root(args))?;
     // A path inside the managed model cache is leased before it is read, so collection and
     // eviction cannot reclaim the entry while this rank serves from it. Caller-owned cores
     // outside the cache remain their own responsibility.
-    let lease = Root::open(&cache_root)
+    Root::open(&cache_root)
         .map_err(|e| e.to_string())?
         .entry_for_path(path)
-        .map_err(|e| e.to_string())?;
-    let (authorized, _) =
-        trust::load_deployment(path, args, progress, None, dep_id).map_err(|e| e.to_string())?;
-    Ok((authorized, lease))
+        .map_err(|e| e.to_string().into())
 }
 
 fn peer_on(
@@ -683,24 +675,36 @@ fn peer_on(
     // Deliver errors at the normal barrier so rank zero sees a failed participant.
     let local = if args.prestaged
         && args.verify_weights
-        && args.deployment.is_some()
         && args.hub.tensor_parallel.len() == 1
         && args.dangerously_approve_key.is_some()
         && args.dangerously_accept_publisher.is_some()
+        && let Some(deployment) = args.deployment.as_deref()
     {
         args.core
             .as_deref()
             .filter(|path| path.is_file())
-            .map(|path| load_peer_files(path, args, progress, args.deployment.as_deref()))
+            .map(|path| {
+                let lease = lease_peer_files(path, args)?;
+                let (authorized, pending) =
+                    trust::preload_deployment(path, args, progress, deployment)
+                        .map_err(|e| e.to_string())?;
+                Ok::<_, Failure>((authorized, lease, pending))
+            })
     } else {
         None
     };
     let mut control = loop {
         if Instant::now() >= deadline {
+            let action = if local.is_some() {
+                "verifying local files and joining"
+            } else {
+                "joining"
+            };
+            let timeout = format!("timed out {action} rank zero at {address}");
             if let Some(Err(error)) = local {
-                return Err(error);
+                return Err(format!("{timeout}: {error}").into());
             }
-            return Err(format!("timed out joining rank zero at {address}").into());
+            return Err(timeout.into());
         }
         let socket = addresses
             .iter()
@@ -780,19 +784,24 @@ fn peer_on(
     write(&mut control, &"ready")?;
     expect(&mut control, "transfer")?;
     if let Some(path) = args.core.as_ref().filter(|path| path.is_file()) {
-        let (authorized, lease) = match local {
-            Some(result) => result?,
+        let (authorized, lease, pending) = match local {
+            Some(result) => {
+                let (authorized, lease, pending) = result?;
+                (authorized, lease, Some(pending))
+            }
             None => {
-                let dep_id = (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str());
-                load_peer_files(path, args, progress, dep_id)?
+                let lease = lease_peer_files(path, args)?;
+                let dep_id =
+                    (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str());
+                let (authorized, _) = trust::load_deployment(path, args, progress, None, dep_id)
+                    .map_err(|e| e.to_string())?;
+                (authorized, lease, None)
             }
         };
-        if !plan.deployment_id.is_empty()
-            && authorized.deployment_id() != Some(plan.deployment_id.as_str())
-        {
-            return Err("peer deployment differs from the verified plan".into());
-        }
         verify_local_core(&authorized, &plan)?;
+        if let Some(pending) = pending {
+            pending.persist().map_err(|e| e.to_string())?;
+        }
         write(&mut control, &"verified")?;
         expect(&mut control, "serve")?;
         if let Some(relay) = relay {
