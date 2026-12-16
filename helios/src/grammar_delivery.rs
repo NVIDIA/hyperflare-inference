@@ -3299,6 +3299,7 @@ mod cuda_tests {
             peer_copy_graphs: vec![],
             video_outputs: vec![],
             tuning_graphs: vec![],
+            elastic_vmm: None,
             persistent_workers: vec![],
         };
         let mut transfers = Transfers::new(binding, &manifest, false).unwrap();

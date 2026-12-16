@@ -6,10 +6,14 @@
 
 //! Direct scheduler execution on one CUDA rank or a coordinated rank group.
 
+#[cfg(any(feature = "server", test))]
+use super::ElasticPhase;
 use super::{
-    ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, SleepLevel, SleepOutcome,
-    TensorParallelExecutor, Upload, WakeOutcome,
+    ElasticVmmRankControl, ExecutionManifest, FrameCompletion, GraphExecutor, RankStream,
+    SleepLevel, SleepOutcome, TensorParallelExecutor, Upload, WakeOutcome,
 };
+#[cfg(any(feature = "server", test))]
+use crate::{Error, ExecutionError};
 use crate::{Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
 
 pub enum RankPeers {
@@ -183,6 +187,9 @@ impl RankExecutorInner {
 pub(crate) struct RankExecutor {
     inner: RankExecutorInner,
     leases: PeerGraphLeases,
+    /// Per-rank phase-elastic VMM controllers (rank 0 followed by local in-process peer ranks).
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    elastic_controllers: Vec<std::sync::Arc<dyn ElasticVmmRankControl>>,
 }
 
 fn merge_peer_copy_graphs(manifest: &ExecutionManifest, peers: Option<&RankPeers>) -> Vec<bool> {
@@ -210,6 +217,25 @@ impl RankExecutor {
     ) -> Result<Self> {
         let copy_gate = manifest.offload.as_ref().and_then(|b| b.copy_gate());
         let peer_copy_graphs = merge_peer_copy_graphs(&manifest, peers.as_ref());
+        let mut elastic_controllers = Vec::new();
+        if let Some(ctrl) = manifest
+            .elastic_vmm
+            .as_ref()
+            .and_then(|e| e.controller.clone())
+        {
+            elastic_controllers.push(ctrl);
+            if let Some(RankPeers::Threads(ranks)) = &peers {
+                for peer in ranks {
+                    if let Some(ctrl) = peer
+                        .elastic_vmm
+                        .as_ref()
+                        .and_then(|e| e.controller.clone())
+                    {
+                        elastic_controllers.push(ctrl);
+                    }
+                }
+            }
+        }
         let inner = match peers {
             Some(RankPeers::Threads(ranks)) => {
                 unsafe { super::threaded::ThreadedExecutor::new(manifest, ranks) }
@@ -225,6 +251,7 @@ impl RankExecutor {
         Ok(Self {
             inner,
             leases: PeerGraphLeases::new(copy_gate, peer_copy_graphs),
+            elastic_controllers,
         })
     }
 
@@ -379,6 +406,66 @@ impl RankExecutor {
         }
     }
 
+    /// Returns the consensus `ElasticPhase` across all local controllers, or `None` when
+    /// phase-elastic VMM is inactive or local TP ranks have diverged across phases.
+    #[cfg(feature = "server")]
+    pub(crate) fn elastic_phase(&self) -> Option<ElasticPhase> {
+        elastic_phase_of(&self.elastic_controllers)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn graph_needs_elastic_scratch(&self, graph: usize) -> bool {
+        self.inner
+            .manifest()
+            .elastic_vmm
+            .as_ref()
+            .and_then(|e| e.needs_elastic_scratch.get(graph))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn elastic_kv_boundary(&self) -> Option<(u32, u32)> {
+        self.inner
+            .manifest()
+            .elastic_vmm
+            .as_ref()
+            .map(|e| (e.kv_fixed_pages, e.vram_pages))
+    }
+
+    /// Lockstep phase transition across all local TP ranks (parallelized via scoped threads).
+    /// Caller must ensure `self.outstanding() == 0` and no host-store DMA touches elastic KV pages.
+    ///
+    /// On partial failure across ranks, rolls back all controllers to the prior consensus phase
+    /// before returning the error so local ranks never silently remain split.
+    #[cfg(feature = "server")]
+    pub(crate) fn ensure_elastic_phase(
+        &mut self,
+        target: ElasticPhase,
+        occupied_elastic_pages: &[u32],
+    ) -> Result<bool> {
+        if self.elastic_controllers.is_empty() {
+            return Ok(false);
+        }
+        let Some(current) = self.elastic_phase() else {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "local TP ranks are in divergent phase-elastic VMM states",
+            ));
+        };
+        if current == target {
+            return Ok(false);
+        }
+        if self.inner.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot switch phase-elastic VMM mode while frames are outstanding",
+            ));
+        }
+        self.inner.synchronize_idle()?;
+        ensure_elastic_phase_controllers(&self.elastic_controllers, target, occupied_elastic_pages)
+    }
+
     pub(crate) fn close(&mut self) -> Shutdown {
         let shutdown = self.inner.close();
         self.leases.finish_shutdown(&shutdown);
@@ -392,10 +479,111 @@ impl Drop for RankExecutor {
     }
 }
 
+/// Returns the consensus `ElasticPhase` when all local controllers agree and none are poisoned,
+/// or `None` when no controllers are installed or any rank has diverged or been poisoned.
+#[cfg(any(feature = "server", test))]
+fn elastic_phase_of(
+    controllers: &[std::sync::Arc<dyn ElasticVmmRankControl>],
+) -> Option<ElasticPhase> {
+    let first = controllers.first()?;
+    if first.is_poisoned() {
+        return None;
+    }
+    let phase = first.phase();
+    controllers
+        .iter()
+        .all(|ctrl| !ctrl.is_poisoned() && ctrl.phase() == phase)
+        .then_some(phase)
+}
+
+#[cfg(any(feature = "server", test))]
+fn run_elastic_phase_parallel(
+    controllers: &[std::sync::Arc<dyn ElasticVmmRankControl>],
+    target: ElasticPhase,
+    occupied_elastic_pages: &[u32],
+) -> Vec<Result<bool>> {
+    if controllers.len() == 1 {
+        return vec![controllers[0].set_phase(target, occupied_elastic_pages)];
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = controllers
+            .iter()
+            .map(|ctrl| {
+                let ctrl = std::sync::Arc::clone(ctrl);
+                scope.spawn(move || ctrl.set_phase(target, occupied_elastic_pages))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(Error::execution(
+                        ExecutionError::Worker,
+                        "phase-elastic VMM transition thread panicked",
+                    ))
+                })
+            })
+            .collect()
+    })
+}
+
+/// Lockstep multi-rank phase transition with best-effort rollback on partial rank failure.
+#[cfg(any(feature = "server", test))]
+fn ensure_elastic_phase_controllers(
+    controllers: &[std::sync::Arc<dyn ElasticVmmRankControl>],
+    target: ElasticPhase,
+    occupied_elastic_pages: &[u32],
+) -> Result<bool> {
+    if controllers.is_empty() {
+        return Ok(false);
+    }
+    let Some(prev_phase) = elastic_phase_of(controllers) else {
+        return Err(Error::execution(
+            ExecutionError::State,
+            "local TP ranks are in divergent phase-elastic VMM states",
+        ));
+    };
+    if prev_phase == target {
+        return Ok(false);
+    }
+    let results = run_elastic_phase_parallel(controllers, target, occupied_elastic_pages);
+    let mut changed = false;
+    let mut first_err: Option<Error> = None;
+    for res in results {
+        match res {
+            Ok(c) => changed |= c,
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        // Attempt rollback across all local controllers so ranks that already switched do not
+        // stay split from ranks that failed. Any rank still in `prev_phase` is a no-op; ranks
+        // that switched `KvMode -> ScratchMode` restore bounced pages when rolling back to KvMode.
+        let rollback_results = run_elastic_phase_parallel(controllers, prev_phase, &[]);
+        let rollback_err = rollback_results.into_iter().find_map(Result::err);
+        if let Some(rb_err) = rollback_err {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!(
+                    "phase-elastic VMM transition failed ({err}); rollback to {prev_phase:?} also failed ({rb_err})"
+                ),
+            ));
+        }
+        return Err(err);
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::tests::manifest;
+    use crate::execution::{ElasticVmmStats, tests::manifest};
+    use std::sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicU8, AtomicUsize, Ordering},
+    };
 
     #[test]
     fn merge_peer_copy_graphs_unions_asymmetric_local_ranks() {
@@ -419,6 +607,148 @@ mod tests {
         assert!(
             err.to_string().contains("peer_copy_graphs"),
             "unexpected validation error: {err}"
+        );
+    }
+
+    #[derive(Debug)]
+    struct BarrierMockElasticController {
+        phase: AtomicU8,
+        poisoned: std::sync::atomic::AtomicBool,
+        barrier: Arc<Barrier>,
+        fail_next_targets: Mutex<Vec<ElasticPhase>>,
+        calls: AtomicUsize,
+    }
+
+    impl BarrierMockElasticController {
+        fn new(barrier: Arc<Barrier>) -> Self {
+            Self {
+                phase: AtomicU8::new(0),
+                poisoned: std::sync::atomic::AtomicBool::new(false),
+                barrier,
+                fail_next_targets: Mutex::new(Vec::new()),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn fail_on(&self, target: ElasticPhase) {
+            self.fail_next_targets.lock().unwrap().push(target);
+        }
+
+        fn tag_of(phase: ElasticPhase) -> u8 {
+            match phase {
+                ElasticPhase::KvMode => 0,
+                ElasticPhase::ScratchMode => 1,
+            }
+        }
+    }
+
+    impl ElasticVmmRankControl for BarrierMockElasticController {
+        fn phase(&self) -> ElasticPhase {
+            if self.phase.load(Ordering::Acquire) == 1 {
+                ElasticPhase::ScratchMode
+            } else {
+                ElasticPhase::KvMode
+            }
+        }
+
+        fn is_poisoned(&self) -> bool {
+            self.poisoned.load(Ordering::Acquire)
+        }
+
+        fn set_phase(&self, target: ElasticPhase, _occupied_elastic_pages: &[u32]) -> Result<bool> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            // Blocking cross-rank barrier proves all rank controllers execute concurrently in
+            // lockstep; serialized execution would deadlock here.
+            self.barrier.wait();
+            if self.phase() == target {
+                return Ok(false);
+            }
+            let mut fail_list = self.fail_next_targets.lock().unwrap();
+            if let Some(pos) = fail_list.iter().position(|&p| p == target) {
+                fail_list.remove(pos);
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    format!("injected cuMemMap failure transitioning to {target:?}"),
+                ));
+            }
+            self.phase.store(Self::tag_of(target), Ordering::Release);
+            Ok(true)
+        }
+
+        fn stats(&self) -> ElasticVmmStats {
+            ElasticVmmStats::default()
+        }
+    }
+
+    #[test]
+    fn elastic_phase_lockstep_barrier_rollback_and_divergence_detection() {
+        let barrier = Arc::new(Barrier::new(3));
+        let r0 = Arc::new(BarrierMockElasticController::new(Arc::clone(&barrier)));
+        let r1 = Arc::new(BarrierMockElasticController::new(Arc::clone(&barrier)));
+        let r2 = Arc::new(BarrierMockElasticController::new(Arc::clone(&barrier)));
+        let controllers: Vec<Arc<dyn ElasticVmmRankControl>> = vec![
+            Arc::clone(&r0) as Arc<dyn ElasticVmmRankControl>,
+            Arc::clone(&r1) as Arc<dyn ElasticVmmRankControl>,
+            Arc::clone(&r2) as Arc<dyn ElasticVmmRankControl>,
+        ];
+
+        // 1. Concurrent lockstep KvMode -> ScratchMode passes through the 3-rank barrier.
+        assert_eq!(elastic_phase_of(&controllers), Some(ElasticPhase::KvMode));
+        assert!(
+            ensure_elastic_phase_controllers(&controllers, ElasticPhase::ScratchMode, &[])
+                .unwrap()
+        );
+        assert_eq!(
+            elastic_phase_of(&controllers),
+            Some(ElasticPhase::ScratchMode)
+        );
+        assert_eq!(r0.calls.load(Ordering::Acquire), 1);
+        assert_eq!(r1.calls.load(Ordering::Acquire), 1);
+        assert_eq!(r2.calls.load(Ordering::Acquire), 1);
+
+        // 2. Partial failure on ScratchMode -> KvMode (rank 1 fails while ranks 0 & 2 switch):
+        //    must roll ranks 0 & 2 back to ScratchMode and return Err with consistent consensus.
+        r1.fail_on(ElasticPhase::KvMode);
+        let err = ensure_elastic_phase_controllers(&controllers, ElasticPhase::KvMode, &[])
+            .expect_err("partial rank failure must return Err");
+        assert!(err.to_string().contains("injected cuMemMap failure"), "{err}");
+        assert_eq!(
+            elastic_phase_of(&controllers),
+            Some(ElasticPhase::ScratchMode),
+            "rollback must return all ranks to ScratchMode"
+        );
+        assert_eq!(r0.phase(), ElasticPhase::ScratchMode);
+        assert_eq!(r1.phase(), ElasticPhase::ScratchMode);
+        assert_eq!(r2.phase(), ElasticPhase::ScratchMode);
+
+        // 3. Return cleanly to KvMode, then inject failure on rank 1 during KvMode -> ScratchMode
+        //    AND failure on rank 2 during rollback back to KvMode -> ranks diverge!
+        assert!(ensure_elastic_phase_controllers(&controllers, ElasticPhase::KvMode, &[]).unwrap());
+        assert_eq!(elastic_phase_of(&controllers), Some(ElasticPhase::KvMode));
+        r1.fail_on(ElasticPhase::ScratchMode);
+        r2.fail_on(ElasticPhase::KvMode);
+        let err = ensure_elastic_phase_controllers(&controllers, ElasticPhase::ScratchMode, &[])
+            .expect_err("double failure must return Err");
+        assert!(err.to_string().contains("rollback"), "{err}");
+        // Rank 0 rolled back to KvMode, rank 1 stayed in KvMode, rank 2 remained stuck in ScratchMode.
+        assert_eq!(r0.phase(), ElasticPhase::KvMode);
+        assert_eq!(r1.phase(), ElasticPhase::KvMode);
+        assert_eq!(r2.phase(), ElasticPhase::ScratchMode);
+        // elastic_phase_of MUST detect divergence instead of blindly reporting rank 0's KvMode!
+        assert_eq!(elastic_phase_of(&controllers), None);
+        // Subsequent transitions must fail closed immediately with divergent-state error.
+        let div_err = ensure_elastic_phase_controllers(&controllers, ElasticPhase::KvMode, &[])
+            .expect_err("divergent ranks must fail closed");
+        assert!(div_err.to_string().contains("divergent"), "{div_err}");
+
+        // 4. Even if all controllers report the same phase, a poisoned rank must still cause
+        //    elastic_phase_of() to return None and reject subsequent transitions.
+        r2.phase.store(0, Ordering::Release);
+        assert_eq!(elastic_phase_of(&controllers), Some(ElasticPhase::KvMode));
+        r1.poisoned.store(true, Ordering::Release);
+        assert_eq!(elastic_phase_of(&controllers), None);
+        assert!(
+            ensure_elastic_phase_controllers(&controllers, ElasticPhase::ScratchMode, &[]).is_err()
         );
     }
 }

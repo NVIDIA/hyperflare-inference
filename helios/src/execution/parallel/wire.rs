@@ -545,6 +545,19 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
         number(&mut bytes, graph.outputs.len());
         for output in &graph.outputs { string(&mut bytes, output); }
     }
+    match &manifest.elastic_vmm {
+        None => number(&mut bytes, 0),
+        Some(elastic) => {
+            number(&mut bytes, 1);
+            number(&mut bytes, elastic.kv_fixed_pages as usize);
+            number(&mut bytes, elastic.vram_pages as usize);
+            number(&mut bytes, elastic.elastic_granules);
+            number(&mut bytes, elastic.needs_elastic_scratch.len());
+            for &flag in &elastic.needs_elastic_scratch {
+                number(&mut bytes, usize::from(flag));
+            }
+        }
+    }
     number(&mut bytes, manifest.persistent_workers.len());
     for worker in &manifest.persistent_workers {
         number(&mut bytes, worker.worker_sm_count as usize);

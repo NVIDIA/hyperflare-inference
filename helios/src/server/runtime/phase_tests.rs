@@ -19555,3 +19555,566 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
     assert!(!lookup_hit(&mut store_worker, Some("tenant-b")));
     assert!(!lookup_hit(&mut store_worker, None));
 }
+
+struct ElasticStubExecutor {
+    manifest: ExecutionManifest,
+    next_fence: u64,
+    phase: crate::execution::ElasticPhase,
+    kv_fixed_pages: u32,
+    vram_pages: u32,
+    scratch_graphs: Vec<bool>,
+    transitions: Vec<(
+        crate::execution::ElasticPhase,
+        crate::execution::ElasticPhase,
+        Vec<u32>,
+    )>,
+}
+
+impl ElasticStubExecutor {
+    fn new(
+        manifest: ExecutionManifest,
+        kv_fixed_pages: u32,
+        vram_pages: u32,
+        scratch_graphs: Vec<bool>,
+    ) -> Self {
+        Self {
+            manifest,
+            next_fence: 1,
+            phase: crate::execution::ElasticPhase::KvMode,
+            kv_fixed_pages,
+            vram_pages,
+            scratch_graphs,
+            transitions: Vec::new(),
+        }
+    }
+}
+
+impl RuntimeExecutor for ElasticStubExecutor {
+    fn manifest(&self) -> &ExecutionManifest {
+        &self.manifest
+    }
+
+    fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+        true
+    }
+
+    fn next_fence(&self) -> Result<Fence> {
+        Ok(Fence(self.next_fence))
+    }
+
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        _uploads: &[crate::execution::Upload<'_>],
+        _empty: bool,
+        _feedback: bool,
+    ) -> Result<Option<Fence>> {
+        if self.scratch_graphs.get(graph).copied().unwrap_or(false) {
+            assert_eq!(
+                self.phase,
+                crate::execution::ElasticPhase::ScratchMode,
+                "scratch graph launched outside ScratchMode"
+            );
+        }
+        let fence = Fence(self.next_fence);
+        self.next_fence += 1;
+        Ok(Some(fence))
+    }
+
+    fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        Ok(None)
+    }
+
+    fn park(&self) -> bool {
+        false
+    }
+
+    fn outstanding(&self) -> usize {
+        0
+    }
+
+    fn has_copy_gate(&self) -> bool {
+        false
+    }
+
+    fn set_offload_background_urgent(&self, _urgent: bool) {}
+
+    fn elastic_phase(&self) -> Option<crate::execution::ElasticPhase> {
+        Some(self.phase)
+    }
+
+    fn graph_needs_elastic_scratch(&self, graph: usize) -> bool {
+        self.scratch_graphs.get(graph).copied().unwrap_or(false)
+    }
+
+    fn elastic_kv_boundary(&self) -> Option<(u32, u32)> {
+        Some((self.kv_fixed_pages, self.vram_pages))
+    }
+
+    fn ensure_elastic_phase(
+        &mut self,
+        target: crate::execution::ElasticPhase,
+        occupied_elastic_pages: &[u32],
+    ) -> Result<bool> {
+        if self.phase == target {
+            return Ok(false);
+        }
+        let prev = self.phase;
+        self.phase = target;
+        self.transitions
+            .push((prev, target, occupied_elastic_pages.to_vec()));
+        Ok(true)
+    }
+
+    fn close(&mut self) -> Shutdown {
+        Shutdown {
+            drained: true,
+            error: None,
+        }
+    }
+}
+
+fn build_elastic_worker_fixture(
+    pages: u32,
+    kv_fixed_pages: u32,
+) -> (
+    Fixture,
+    ExecutionManifest,
+    Vec<bool>,
+    crate::scheduler::ElasticSchedulerGuard,
+) {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = pages;
+    fixture.config.limits.snapshots = pages;
+    fixture.config.limits.prefill_chunk_size = 128;
+    fixture.config.limits.max_sequence_tokens = 512;
+    fixture.config.prepared_sequence_tokens = 512;
+
+    // Add a 64-token KvMode-safe fallback prefill graph alongside the 128-token ScratchMode prefill.
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let fallback_prefill = manifest
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+        .expect("batch-1 prefill graph")
+        .clone();
+    let fallback_name = fallback_prefill.name.clone();
+    let mut small_prefill = fallback_prefill;
+    small_prefill.name = "prefill-1-64-fallback".into();
+    small_prefill.token_capacity = 64;
+    manifest.graphs.push(small_prefill);
+
+    // Also mirror the fallback graph in the contract so Inputs::new knows its bindings.
+    let mut small_contract = fixture
+        .config
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.graph == fallback_name)
+        .expect("batch-1 prefill contract")
+        .clone();
+    small_contract.graph = "prefill-1-64-fallback".into();
+    fixture.config.contract.graphs.push(small_contract);
+
+    let scratch_graphs: Vec<bool> = manifest
+        .graphs
+        .iter()
+        .map(|g| g.kind == GraphKind::Prefill && g.token_capacity > 64)
+        .collect();
+    let scratch_shapes = manifest
+        .graphs
+        .iter()
+        .zip(&scratch_graphs)
+        .filter(|(_, needs)| **needs)
+        .map(|(g, _)| {
+            let packed_key = if g.batch_capacity == 1 && g.kind.is_prefill() {
+                0
+            } else {
+                g.packed_token_capacity
+            };
+            (
+                g.kind,
+                g.batch_capacity,
+                g.token_capacity,
+                packed_key,
+                g.prefill_capacity,
+            )
+        })
+        .collect();
+    let guard = crate::scheduler::ElasticSchedulerGuard {
+        kv_fixed_pages,
+        vram_pages: pages,
+        scratch_shapes,
+    };
+    (fixture, manifest, scratch_graphs, guard)
+}
+
+fn drive_worker_until_idle(
+    worker: &mut Worker<'_>,
+    executor: &mut ElasticStubExecutor,
+    max_iters: usize,
+) {
+    for _ in 0..max_iters {
+        let _ = worker.drain_and_reap().unwrap();
+        let mut progress = worker.publish().unwrap();
+        progress |= worker.admit_waiting(Some(executor)).unwrap();
+        worker.scheduler.rebalance_elastic_reserved_pages();
+        let (step, planned) = worker.plan_unified().unwrap();
+        progress |= planned;
+        if let Some(crate::scheduler::UnifiedPlan::Text(text_plan)) = step {
+            let fence = executor.next_fence().unwrap().0;
+            let submitted = worker.submit(executor, &text_plan).unwrap();
+            assert!(submitted, "expected step to submit cleanly");
+            // Assert hardware safety: whenever ScratchMode is active, NO elastic page is touched!
+            if executor.phase == crate::execution::ElasticPhase::ScratchMode {
+                assert!(
+                    !worker.scheduler.step_touches_elastic_pages(
+                        &text_plan,
+                        executor.kv_fixed_pages,
+                        executor.vram_pages
+                    ),
+                    "step launched in ScratchMode must never touch elastic KV pages"
+                );
+            }
+            let sampled = match text_plan.kind {
+                GraphKind::Decode => Some(1u32),
+                GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                    let lane = &text_plan.lanes[0];
+                    let live = worker.scheduler.request(lane.request).unwrap();
+                    (lane.start_position + lane.tokens as u64 >= live.prompt_tokens as u64)
+                        .then_some(1u32)
+                }
+                _ => None,
+            };
+            let frame = completion(worker, &text_plan, fence, sampled);
+            worker.complete(text_plan.kind, frame).unwrap();
+            progress = true;
+        }
+        if !progress {
+            // Mirror run()'s idle elastic transition check.
+            if executor.elastic_phase() == Some(crate::execution::ElasticPhase::ScratchMode)
+                && !worker.elastic_can_stay_in_scratch(executor)
+            {
+                executor
+                    .ensure_elastic_phase(crate::execution::ElasticPhase::KvMode, &[])
+                    .unwrap();
+                continue;
+            }
+            worker.scheduler.assert_idle().unwrap();
+            return;
+        }
+    }
+    panic!("worker did not reach idle within {max_iters} iterations");
+}
+
+#[test]
+fn elastic_vmm_stays_in_scratch_mode_across_prefill_decode_idle_cycles_below_p_fixed() {
+    // 20 pages total at 64 tok/page: fixed band [0..12), elastic band [12..20), watermark = 3.
+    let (fixture, manifest, scratch_graphs, guard) = build_elastic_worker_fixture(20, 12);
+    let mut scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+    )
+    .unwrap();
+    let mut graphs = manifest.graphs.clone();
+    for g in &mut graphs {
+        g.estimated_duration_ns = 1000;
+    }
+    scheduler.measured_graph_durations(&graphs).unwrap();
+    scheduler.prefill_graphs(&[64, 128]).unwrap();
+    scheduler.set_elastic_vmm_guard(guard);
+
+    let (sender, receiver) = mpsc::channel();
+    let (_admin_tx, admin_rx) = mpsc::channel();
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        4,
+    );
+    worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+    let mut executor = ElasticStubExecutor::new(manifest, 12, 20, scratch_graphs);
+
+    // Run 3 full prefill -> decode -> publish -> idle cycles using 2 pages each (6 total <= 9
+    // below watermark = 3). Expect EXACTLY 1 initial KvMode -> ScratchMode transition and 0
+    // subsequent VMM transitions!
+    for cycle in 0..3u32 {
+        let mut prompt = vec![cycle % 4; 128];
+        prompt[0] = cycle;
+        let (incoming, _gen) = fixture.incoming(prompt, 3);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        drive_worker_until_idle(&mut worker, &mut executor, 64);
+        assert_eq!(
+            executor.phase,
+            crate::execution::ElasticPhase::ScratchMode,
+            "cycle {cycle}: must remain in ScratchMode while occupied_elastic == 0 and fixed KV >= watermark"
+        );
+        assert_eq!(
+            executor.transitions.len(),
+            1,
+            "cycle {cycle}: expected 0 extra VMM transitions after initial entry, got {:?}",
+            executor.transitions
+        );
+        assert!(
+            worker.scheduler.stats().cached_checkpoints > 0,
+            "cycle {cycle}: expected published checkpoints in fixed-band prefix cache"
+        );
+        assert!(worker.active.iter().all(Option::is_none));
+    }
+    assert_eq!(
+        executor.transitions,
+        vec![(
+            crate::execution::ElasticPhase::KvMode,
+            crate::execution::ElasticPhase::ScratchMode,
+            Vec::new(),
+        )]
+    );
+}
+
+#[test]
+fn elastic_vmm_crossing_fixed_kv_watermark_transitions_to_kv_mode_and_uses_elastic_pages() {
+    // 20 pages total at 64 tok/page: fixed band [0..12), elastic band [12..20), watermark = 3.
+    let (fixture, manifest, scratch_graphs, guard) = build_elastic_worker_fixture(20, 12);
+    let mut scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+    )
+    .unwrap();
+    let mut graphs = manifest.graphs.clone();
+    for g in &mut graphs {
+        g.estimated_duration_ns = 1000;
+    }
+    scheduler.measured_graph_durations(&graphs).unwrap();
+    scheduler.prefill_graphs(&[64, 128]).unwrap();
+    scheduler.set_elastic_vmm_guard(guard);
+
+    let (sender, receiver) = mpsc::channel();
+    let (_admin_tx, admin_rx) = mpsc::channel();
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        4,
+    );
+    worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+    let mut executor = ElasticStubExecutor::new(manifest, 12, 20, scratch_graphs);
+
+    // 1. Cold prompt enters ScratchMode and stays there on idle (1 transition).
+    let (p0, _g0) = fixture.incoming(vec![0; 128], 2);
+    sender.send(WorkerMessage::Text(vec![p0])).unwrap();
+    drive_worker_until_idle(&mut worker, &mut executor, 64);
+    assert_eq!(executor.phase, crate::execution::ElasticPhase::ScratchMode);
+    assert_eq!(executor.transitions.len(), 1);
+
+    // 2. Submit 3 concurrent 256-token prompts (~15 pages total > 12 fixed pages!): crosses the
+    //    fixed-KV watermark and allocates elastic pages in [12..20). Runtime must smoothly return
+    //    to KvMode and complete all 3 requests using elastic KV pages with zero faults!
+    let mut batch = Vec::new();
+    let mut gens = Vec::new();
+    for idx in 1..=3u32 {
+        let mut prompt = vec![idx % 4; 256];
+        prompt[0] = idx;
+        prompt[1] = idx + 1;
+        let (inc, g) = fixture.incoming(prompt, 2);
+        batch.push(inc);
+        gens.push(g);
+    }
+    sender.send(WorkerMessage::Text(batch)).unwrap();
+
+    // Admit once to confirm elastic pages are allocated into [12..20).
+    let _ = worker.drain_and_reap().unwrap();
+    assert!(worker.admit_waiting(Some(&mut executor)).unwrap());
+    assert!(
+        worker.scheduler.occupied_elastic_page_count(12, 20) > 0,
+        "concurrent workload must spill into elastic KV pages [12..20)"
+    );
+
+    // Drive all 3 requests to completion; runtime must transition ScratchMode -> KvMode!
+    drive_worker_until_idle(&mut worker, &mut executor, 256);
+    let stuck: Vec<_> = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|a| {
+            let r = worker.scheduler.request(a.request).unwrap();
+            (
+                a.request,
+                r.phase,
+                r.consumed_tokens,
+                r.prompt_tokens,
+                r.generated_tokens,
+                r.pending(),
+                r.error_code,
+            )
+        })
+        .collect();
+    assert!(
+        stuck.is_empty(),
+        "expected all requests to finish, stuck={stuck:?}, phase={:?}, transitions={:?}, free_fixed={}, occ_elastic={}",
+        executor.phase,
+        executor.transitions,
+        worker.scheduler.free_fixed_page_count(12),
+        worker.scheduler.occupied_elastic_page_count(12, 20),
+    );
+    assert_eq!(
+        executor.phase,
+        crate::execution::ElasticPhase::KvMode,
+        "after crossing fixed-KV watermark/elastic occupancy, runtime must be in KvMode"
+    );
+    assert!(
+        executor.transitions.iter().any(|&(from, to, _)| {
+            from == crate::execution::ElasticPhase::ScratchMode
+                && to == crate::execution::ElasticPhase::KvMode
+        }),
+        "expected ScratchMode -> KvMode transition when crossing fixed KV watermark, got {:?}",
+        executor.transitions
+    );
+}
+
+#[test]
+fn elastic_vmm_saturated_fixed_cache_evicts_and_stays_in_scratch_mode_with_zero_extra_remaps() {
+    // 20 pages total at 64 tok/page: fixed band [0..12), elastic band [12..20), watermark = 3.
+    // Snapshot aliases are strictly below kv_fixed_pages=12.
+    let (fixture, manifest, scratch_graphs, guard) = build_elastic_worker_fixture(20, 12);
+    let mut scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+    )
+    .unwrap();
+    let mut graphs = manifest.graphs.clone();
+    for g in &mut graphs {
+        g.estimated_duration_ns = 1000;
+    }
+    scheduler.measured_graph_durations(&graphs).unwrap();
+    scheduler.prefill_graphs(&[64, 128]).unwrap();
+    // Alias snapshot slots at the top of the fixed band [10..12) (strictly < kv_fixed_pages=12,
+    // matching cache_memory::Layout's descending fixed-band snapshot placement).
+    let aliases: Vec<std::ops::Range<u32>> = (0..fixture.config.limits.snapshots)
+        .map(|i| {
+            let page = 10 + (i % 2);
+            page..(page + 1)
+        })
+        .collect();
+    scheduler.share_snapshot_pages(&aliases).unwrap();
+    scheduler.set_elastic_vmm_guard(guard);
+
+    let (sender, receiver) = mpsc::channel();
+    let (_admin_tx, admin_rx) = mpsc::channel();
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        4,
+    );
+    worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+    let mut executor = ElasticStubExecutor::new(manifest, 12, 20, scratch_graphs);
+
+    // Run 8 unique cold 128-token prompts sequentially (each publishes 2 KV pages -> 16 cumulative
+    // KV pages + snapshot-aliased pages > kv_fixed_pages=12, saturating the fixed-band cache).
+    // Every single prompt must:
+    //  1. Evict stale unpinned fixed-band prefix-cache entries instead of spilling into [12..20),
+    //  2. Execute full 128-token ScratchMode prefill (never falling back to 64-token KvMode),
+    //  3. Keep occupied_elastic_page_count == 0 and stay in ScratchMode with ONLY 1 transition total!
+    for cycle in 0..8u32 {
+        let mut prompt = vec![cycle % 4; 128];
+        prompt[0] = cycle % 4;
+        prompt[1] = (cycle / 4) % 4;
+        prompt[2] = (cycle * 3 + 1) % 4;
+        prompt[3] = (cycle * 5 + 2) % 4;
+        let (incoming, _gen) = fixture.incoming(prompt, 3);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+        let mut saw_scratch_prefill = false;
+        for _ in 0..64 {
+            let _ = worker.drain_and_reap().unwrap();
+            let mut progress = worker.publish().unwrap();
+            progress |= worker.admit_waiting(Some(&mut executor)).unwrap();
+            worker.scheduler.rebalance_elastic_reserved_pages();
+            assert_eq!(
+                worker.scheduler.occupied_elastic_page_count(12, 20),
+                0,
+                "cycle {cycle}: must never spill into elastic band [12..20) when unpinned fixed cache can be evicted"
+            );
+            let (step, planned) = worker.plan_unified().unwrap();
+            progress |= planned;
+            if let Some(crate::scheduler::UnifiedPlan::Text(text_plan)) = step {
+                if text_plan.kind == GraphKind::Prefill {
+                    assert_eq!(
+                        text_plan.token_capacity, 128,
+                        "cycle {cycle}: must use full 128-token ScratchMode prefill, not 64-token KvMode fallback"
+                    );
+                    saw_scratch_prefill = true;
+                }
+                let fence = executor.next_fence().unwrap().0;
+                assert!(worker.submit(&mut executor, &text_plan).unwrap());
+                let sampled = match text_plan.kind {
+                    GraphKind::Decode => Some(1u32),
+                    GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                        let lane = &text_plan.lanes[0];
+                        let live = worker.scheduler.request(lane.request).unwrap();
+                        (lane.start_position + lane.tokens as u64 >= live.prompt_tokens as u64)
+                            .then_some(1u32)
+                    }
+                    _ => None,
+                };
+                let frame = completion(&worker, &text_plan, fence, sampled);
+                worker.complete(text_plan.kind, frame).unwrap();
+                progress = true;
+            }
+            if !progress {
+                if executor.elastic_phase() == Some(crate::execution::ElasticPhase::ScratchMode)
+                    && !worker.elastic_can_stay_in_scratch(&executor)
+                {
+                    executor
+                        .ensure_elastic_phase(crate::execution::ElasticPhase::KvMode, &[])
+                        .unwrap();
+                    continue;
+                }
+                worker.scheduler.assert_idle().unwrap();
+                break;
+            }
+        }
+        assert!(saw_scratch_prefill, "cycle {cycle}: expected 128-token ScratchMode prefill");
+        assert_eq!(
+            executor.phase,
+            crate::execution::ElasticPhase::ScratchMode,
+            "cycle {cycle}: must remain in ScratchMode across fixed-band cache evictions"
+        );
+        assert_eq!(
+            executor.transitions.len(),
+            1,
+            "cycle {cycle}: expected zero extra VMM remaps across fixed-band saturation, got {:?}",
+            executor.transitions
+        );
+        assert!(
+            worker.scheduler.stats().cached_checkpoints > 0,
+            "cycle {cycle}: expected published checkpoints in fixed-band prefix cache"
+        );
+        assert!(worker.active.iter().all(Option::is_none));
+    }
+    assert!(
+        worker.scheduler.stats().snapshot_evictions > 0,
+        "expected unpinned fixed-band prefix-cache evictions across 8 sequential cold cycles"
+    );
+}

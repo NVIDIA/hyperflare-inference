@@ -260,6 +260,13 @@ pub struct PrefixCheckpointCache {
     /// Monotonic GDSF inflation clock (ns per freed VRAM page) advanced on leaf
     /// evictions so recomputation value and recency unify without turnover cliffs.
     inflation_l: u128,
+    /// Monotonic epoch bumped whenever any checkpoint's immediate evictability
+    /// (`ready`, `pins`, `tail_pages`, tree structure, or `last_use.max(ready_after) <= completed`)
+    /// may have changed. Stays constant across ordinary decode `advance_completed` steps once
+    /// `completed >= max_checkpoint_fence`, keeping fixed-band headroom checks O(1).
+    immediate_evict_epoch: u64,
+    /// Maximum `ready_after` / `last_use` fence assigned to any checkpoint in `nodes`.
+    max_checkpoint_fence: Fence,
 }
 
 impl PrefixCheckpointCache {
@@ -292,7 +299,19 @@ impl PrefixCheckpointCache {
             pinned_tail_pages: 0,
             direct_pinned_checkpoints: 0,
             inflation_l: 0,
+            immediate_evict_epoch: 0,
+            max_checkpoint_fence: Fence(0),
         })
+    }
+
+    /// Monotonic epoch covering every cache mutation that can affect immediate unpinned
+    /// fixed-band eviction (`reclaimable_immediate_unpinned`).
+    pub(crate) fn immediate_evict_epoch(&self) -> u64 {
+        self.immediate_evict_epoch
+    }
+
+    fn bump_immediate_evict_epoch(&mut self) {
+        self.immediate_evict_epoch = self.immediate_evict_epoch.wrapping_add(1);
     }
 
     /// Add a checkpoint entering `nodes` to the counts `stats` reports.
@@ -454,6 +473,40 @@ impl PrefixCheckpointCache {
         let freed = u128::from(Self::freed_pages(node, freeable_snapshot_pages));
         let density = u128::from(miss).saturating_mul(mult) / freed;
         node.clock_base_l.saturating_add(density)
+    }
+
+    /// GDSF eviction priority tuned for fixed-band preference under phase-elastic VMM:
+    /// - Victims releasing `fixed_freed_pages > 0` fixed pages `< kv_fixed_pages` are scored by
+    ///   exact GDSF cost per fixed page freed (`clock_base_l + miss * mult / fixed_freed_pages`),
+    ///   so multi-page cold fixed victims outrank single-page hot fixed victims.
+    /// - Victims releasing zero fixed pages keep their standard GDSF cost with a 2x density
+    ///   preference factor folded into the score instead of lexicographically overriding GDSF,
+    ///   preventing a brand-new hot 1-page fixed checkpoint from being destroyed ahead of a stale
+    ///   multi-hundred-page elastic checkpoint.
+    pub(crate) fn gdsf_fixed_band_priority(
+        &self,
+        node: &Checkpoint,
+        role_preserving: bool,
+        freeable_snapshot_pages: Option<usize>,
+        fixed_freed_pages: usize,
+    ) -> u128 {
+        let miss = self.miss_cost_ns(node, role_preserving);
+        if miss == 0 {
+            return 0;
+        }
+        let mult = if node.reused {
+            REUSE_PRIORITY_MULTIPLIER
+        } else {
+            1
+        };
+        if fixed_freed_pages > 0 {
+            let density = u128::from(miss).saturating_mul(mult) / (fixed_freed_pages as u128);
+            node.clock_base_l.saturating_add(density)
+        } else {
+            let freed = u128::from(Self::freed_pages(node, freeable_snapshot_pages));
+            let density = (u128::from(miss).saturating_mul(mult) / freed).saturating_mul(2);
+            node.clock_base_l.saturating_add(density)
+        }
     }
 
     #[cfg(test)]
@@ -628,6 +681,8 @@ impl PrefixCheckpointCache {
                 let node = self.nodes.get_mut(&ancestor).unwrap();
                 node.last_use = node.last_use.max(proposal.ready_after);
             }
+            self.max_checkpoint_fence = self.max_checkpoint_fence.max(proposal.ready_after);
+            self.bump_immediate_evict_epoch();
             return Ok(PublishResult::Existing { id, ready });
         }
         let inherited_reuse = proposal.parent.is_some_and(|parent_id| {
@@ -682,6 +737,8 @@ impl PrefixCheckpointCache {
         self.prefixes.insert(prefix, id);
         self.count(&node);
         self.nodes.insert(id, node);
+        self.max_checkpoint_fence = self.max_checkpoint_fence.max(proposal.ready_after);
+        self.bump_immediate_evict_epoch();
         Ok(PublishResult::Created { id, ready })
     }
 
@@ -739,6 +796,7 @@ impl PrefixCheckpointCache {
             }
             ancestor_node.pins += 1;
         }
+        self.bump_immediate_evict_epoch();
         Ok(())
     }
 
@@ -759,6 +817,7 @@ impl PrefixCheckpointCache {
                 self.pinned_tail_pages -= ancestor_node.tail_pages.len();
             }
         }
+        self.bump_immediate_evict_epoch();
         Ok(())
     }
 
@@ -771,6 +830,8 @@ impl PrefixCheckpointCache {
             let node = self.nodes.get_mut(&ancestor).unwrap();
             node.last_use = node.last_use.max(through);
         }
+        self.max_checkpoint_fence = self.max_checkpoint_fence.max(through);
+        self.bump_immediate_evict_epoch();
         Ok(())
     }
 
@@ -965,6 +1026,7 @@ impl PrefixCheckpointCache {
                 *page = new;
             }
         }
+        self.bump_immediate_evict_epoch();
         Ok(())
     }
 
@@ -1017,6 +1079,7 @@ impl PrefixCheckpointCache {
             retire_after: node.last_use.max(node.ready_after),
         };
         self.retirement.push(retired.clone());
+        self.bump_immediate_evict_epoch();
         retired
     }
 
@@ -1100,6 +1163,7 @@ impl PrefixCheckpointCache {
             retire_after: node.last_use.max(node.ready_after),
         };
         self.retirement.push(retired.clone());
+        self.bump_immediate_evict_epoch();
         retired
     }
 
@@ -1394,21 +1458,48 @@ impl PrefixCheckpointCache {
     /// unready children count as live; compaction keeps a node's pages (they
     /// move to its child and are reclaimed with it) and reclaims its snapshot.
     pub fn reclaimable_if_pinned(&self, id: CheckpointId) -> Result<Reclaimable> {
-        Ok(self.reclaimable(&self.chain(id)?))
+        Ok(self.reclaimable_filtered(&self.chain(id)?, false, None))
     }
 
     /// Read-only projection of what `evict` could retire without pinning any additional chain.
     pub fn reclaimable_unpinned(&self) -> Reclaimable {
-        self.reclaimable(&[])
+        self.reclaimable_filtered(&[], false, None)
     }
 
+    /// Read-only projection of what immediate eviction (`last_use.max(ready_after) <= completed`)
+    /// can reclaim synchronously right now without waiting on any in-flight GPU fence.
+    pub(crate) fn reclaimable_immediate_unpinned(&self) -> Reclaimable {
+        self.reclaimable_filtered(&[], true, None)
+    }
+
+    /// Read-only projection of immediate unpinned eviction filtering reclaimed KV pages to
+    /// `page.0 < kv_fixed_pages` (while retaining all immediately-evictable snapshot IDs so the
+    /// caller can account for fixed-band snapshot-backing pages).
+    pub(crate) fn reclaimable_immediate_unpinned_fixed(&self, kv_fixed_pages: u32) -> Reclaimable {
+        self.reclaimable_filtered(&[], true, Some(kv_fixed_pages))
+    }
+
+    #[cfg(test)]
     fn reclaimable(&self, chain: &[CheckpointId]) -> Reclaimable {
+        self.reclaimable_filtered(chain, false, None)
+    }
+
+    fn reclaimable_filtered(
+        &self,
+        chain: &[CheckpointId],
+        immediate: bool,
+        page_upper_bound: Option<u32>,
+    ) -> Reclaimable {
+        if self.nodes.is_empty() {
+            return Reclaimable::default();
+        }
+        let n = self.nodes.len();
         let pinned = |node: &Checkpoint| node.pins + u64::from(chain.contains(&node.id));
         let direct =
             |node: &Checkpoint| node.direct_pins + u64::from(chain.first() == Some(&node.id));
-        let mut live: HashMap<CheckpointId, usize> = HashMap::new();
-        let mut kids: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
-        let mut parent: HashMap<CheckpointId, Option<CheckpointId>> = HashMap::new();
+        let mut live: HashMap<CheckpointId, usize> = HashMap::with_capacity(n);
+        let mut kids: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::with_capacity(n);
+        let mut parent: HashMap<CheckpointId, Option<CheckpointId>> = HashMap::with_capacity(n);
         for node in self.nodes.values() {
             live.insert(node.id, node.child_count);
             parent.insert(node.id, node.parent);
@@ -1418,24 +1509,31 @@ impl PrefixCheckpointCache {
         }
         // Nodes whose pages a node now holds because they were compacted into it.
         let mut absorbed: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
-        let mut removed = HashSet::new();
+        let mut removed = HashSet::with_capacity(n);
         let mut out = Reclaimable::default();
         let mut work: Vec<_> = self.nodes.keys().copied().collect();
+        let push_pages = |out_pages: &mut Vec<PageId>, slice: &[PageId]| {
+            if let Some(bound) = page_upper_bound {
+                out_pages.extend(slice.iter().copied().filter(|p| p.0 < bound));
+            } else {
+                out_pages.extend_from_slice(slice);
+            }
+        };
         while let Some(next) = work.pop() {
             if removed.contains(&next) {
                 continue;
             }
             let node = &self.nodes[&next];
-            if !node.ready {
+            if !node.ready || (immediate && node.last_use.max(node.ready_after) > self.completed) {
                 continue;
             }
             let children = live[&next];
             if pinned(node) == 0 && children == 0 {
                 removed.insert(next);
                 out.snapshots.push(node.snapshot);
-                out.pages.extend_from_slice(&node.tail_pages);
+                push_pages(&mut out.pages, &node.tail_pages);
                 for from in absorbed.remove(&next).unwrap_or_default() {
-                    out.pages.extend_from_slice(&self.nodes[&from].tail_pages);
+                    push_pages(&mut out.pages, &self.nodes[&from].tail_pages);
                 }
                 if let Some(up) = parent[&next] {
                     *live.get_mut(&up).unwrap() -= 1;
@@ -1472,6 +1570,7 @@ impl PrefixCheckpointCache {
         if completed < self.completed {
             return Err("completed GPU fence must not move backwards".into());
         }
+        let prev_completed = self.completed;
         self.completed = completed;
         let mut update = CompletionUpdate::default();
         for node in self.nodes.values_mut() {
@@ -1495,6 +1594,9 @@ impl PrefixCheckpointCache {
             update.reusable.snapshots.push(record.snapshot);
             false
         });
+        if prev_completed < self.max_checkpoint_fence || !update.published.is_empty() {
+            self.bump_immediate_evict_epoch();
+        }
         Ok(update)
     }
 

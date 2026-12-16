@@ -938,6 +938,11 @@ impl RequestScheduler {
             compacted_ancestors: HashMap::new(),
             pinned_eviction_pressure: false,
             admissions: 0,
+            elastic_vmm: None,
+            free_fixed_pages: 0,
+            free_elastic_pages: 0,
+            snapshot_backing_epoch: 0,
+            fixed_headroom_cache: std::cell::Cell::new(None),
             ttft_interleave: 0,
             ttft_owe_oldest: false,
         })
@@ -3207,6 +3212,7 @@ mod tests {
             graphs,
             peer_copy_graphs: vec![], video_outputs: Vec::new(),
             tuning_graphs: vec![],
+            elastic_vmm: None,
             persistent_workers: vec![],
         };
         DiffusionCatalog::from_contract(&manifest, &contract).unwrap()
@@ -4502,6 +4508,7 @@ mod lifecycle_tests {
             graphs,
             peer_copy_graphs: vec![], video_outputs: Vec::new(),
             tuning_graphs: vec![],
+            elastic_vmm: None,
             persistent_workers: vec![],
         };
         DiffusionCatalog::from_contract(&manifest, &contract).unwrap()
@@ -5864,6 +5871,7 @@ mod omni_tests {
             graphs: manifest_graphs,
             peer_copy_graphs: vec![], video_outputs: Vec::new(),
             tuning_graphs: vec![],
+            elastic_vmm: None,
             persistent_workers: vec![],
             cache: None,
             engram: None,
@@ -6317,6 +6325,7 @@ mod omni_tests {
             ],
             peer_copy_graphs: vec![], video_outputs: Vec::new(),
             tuning_graphs: vec![],
+            elastic_vmm: None,
             persistent_workers: vec![],
             cache: None,
             engram: None,

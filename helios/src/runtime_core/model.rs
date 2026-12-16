@@ -1167,6 +1167,7 @@ impl NativeModel {
             config: server_config,
             cluster,
             roce,
+            peer_memory,
             options,
             prepared_active,
             ..
@@ -1273,6 +1274,50 @@ impl NativeModel {
                     *device,
                     reserve_codec_partition,
                 )?);
+            }
+            if options.elastic_scratch_vmm {
+                if model.cluster.is_some() || model.ranks.iter().any(|r| r.integrated) {
+                    eprintln!(
+                        "warning: --elastic-scratch-vmm is only supported on single-host discrete GPUs; disabling"
+                    );
+                } else {
+                    let roce_pinned_addrs: Vec<Vec<u64>> = roce
+                        .iter()
+                        .map(|opt| match opt {
+                            Some(spec) => vec![spec.region_address, spec.counters_address],
+                            None => Vec::new(),
+                        })
+                        .collect();
+                    let reachability = super::reachability::analyze_cores(
+                        cores,
+                        files,
+                        peer_memory,
+                        &roce_pinned_addrs,
+                    )?;
+                    if let Some(plan) = super::elastic_vmm::plan_elastic_scratch(
+                        cores,
+                        &reachability.ranks,
+                        options.effective_elastic_scratch_guard_mib(),
+                    ) {
+                        if !plan.has_kv_mode_prefill_fallback {
+                            eprintln!(
+                                "warning: --elastic-scratch-vmm disabled because no KvMode-safe prefill fallback graph exists"
+                            );
+                        } else {
+                            for (rank_idx, rank) in model.ranks.iter_mut().enumerate() {
+                                rank.elastic_scratch_segments =
+                                    plan.per_rank_segments[rank_idx].clone();
+                                rank.elastic_scratch_graph_names =
+                                    plan.scratch_graph_names.clone();
+                                rank.elastic_granule_bytes = plan.granule_bytes;
+                            }
+                        }
+                    } else {
+                        eprintln!(
+                            "warning: --elastic-scratch-vmm found no eligible pure-scratch slab with elastic tail; disabling"
+                        );
+                    }
+                }
             }
             let rank_devices: Vec<_> = model.ranks.iter().map(|rank| rank.device).collect();
             for (owner, rank) in model.ranks.iter_mut().enumerate() {
@@ -1541,12 +1586,15 @@ impl NativeModel {
                 mut host_payload_bytes,
                 mut has_peer_allocations,
             ) = (0u64, 0u64, 0u64, 0u64, false);
-            for core in cores.iter() {
+            for (rank_idx, core) in cores.iter().enumerate() {
                 for allocation in &core.allocations {
                     let stored = allocation.stored_bytes() as u64;
                     match allocation.memory {
                         Memory::Device => {
-                            gpu_bytes += allocation.nbytes as u64;
+                            let mapped = model.ranks[rank_idx]
+                                .elastic_perm_end(&allocation.name)
+                                .unwrap_or(allocation.nbytes);
+                            gpu_bytes += mapped as u64;
                             device_payload_bytes = device_payload_bytes.saturating_add(stored);
                         }
                         Memory::MappedHost => {

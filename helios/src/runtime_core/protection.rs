@@ -537,6 +537,22 @@ impl super::payload::Files for FilesRef {
             FilesRef::Payload(source) => super::payload::Files::read(source, core, key),
         }
     }
+    fn read_slice(
+        &self,
+        core: &super::format::Core,
+        key: &str,
+        offset: u64,
+        nbytes: usize,
+    ) -> Result<Vec<u8>> {
+        match self {
+            FilesRef::Legacy(archive) => {
+                super::payload::Files::read_slice(archive, core, key, offset, nbytes)
+            }
+            FilesRef::Payload(source) => {
+                super::payload::Files::read_slice(source, core, key, offset, nbytes)
+            }
+        }
+    }
     fn records<'a>(
         &'a self,
         core: &super::format::Core,
@@ -2250,6 +2266,48 @@ impl super::payload::Files for PayloadSource {
         let mut bytes = vec![0u8; super::protobuf::size(span.nbytes)?];
         FileReadAt::read_exact_at(&*file.file, &mut bytes, offset)
             .map_err(|error| invalid(format!("read resource: {error}")))?;
+        Ok(bytes)
+    }
+    fn read_slice(
+        &self,
+        core: &super::format::Core,
+        key: &str,
+        offset: u64,
+        nbytes: usize,
+    ) -> Result<Vec<u8>> {
+        if self.executables.contains_key(key) {
+            let bytes = self.read(core, key)?;
+            let start = usize::try_from(offset)
+                .map_err(|_| invalid("resource slice offset exceeds usize"))?;
+            let end = start
+                .checked_add(nbytes)
+                .ok_or_else(|| invalid("resource slice range overflow"))?;
+            return bytes
+                .get(start..end)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| invalid("resource slice exceeds resource bounds"));
+        }
+        let span = self.span(core, key)?;
+        let end = offset
+            .checked_add(nbytes as u64)
+            .ok_or_else(|| invalid("resource slice range overflow"))?;
+        if end > span.nbytes {
+            return Err(invalid("resource slice exceeds span bounds"));
+        }
+        if !self.supporting_verified {
+            let id = self
+                .tokens
+                .get(&span.filename)
+                .ok_or_else(|| invalid("payload has no signed identity"))?;
+            self.hash_payload(id)?;
+        }
+        let (file, base) = self.source(span)?;
+        let file_offset = base
+            .checked_add(offset)
+            .ok_or_else(|| invalid("resource slice file offset overflow"))?;
+        let mut bytes = vec![0u8; nbytes];
+        FileReadAt::read_exact_at(&*file.file, &mut bytes, file_offset)
+            .map_err(|error| invalid(format!("read resource slice: {error}")))?;
         Ok(bytes)
     }
     fn records<'a>(

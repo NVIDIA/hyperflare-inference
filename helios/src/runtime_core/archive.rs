@@ -1085,6 +1085,12 @@ impl super::payload::Files for Archive {
     fn read(&self, core: &Core, key: &str) -> Result<Vec<u8>> {
         Archive::read(self, core, key)
     }
+    fn read_slice(&self, core: &Core, key: &str, offset: u64, nbytes: usize) -> Result<Vec<u8>> {
+        let span = Archive::span(self, core, key)?;
+        let mut bytes = vec![0u8; nbytes];
+        self.read_logical(span, offset, &mut bytes)?;
+        Ok(bytes)
+    }
     fn records<'a>(
         &'a self,
         core: &Core,

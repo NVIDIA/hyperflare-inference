@@ -34,7 +34,7 @@ mod rounds;
 #[cfg(test)]
 mod valuation;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::cache::{
@@ -60,6 +60,19 @@ pub struct KvPageMigrationPlan {
     pub checkpoint: CheckpointId,
     /// `(source_page, destination_page)` pairs to copy across all KV planes.
     pub pairs: Vec<(PageId, PageId)>,
+}
+
+/// Scheduler guard for phase-elastic CUDA VMM scratch/KV aliasing.
+///
+/// Any graph shape in `scratch_shapes` runs in `ScratchMode`, during which KV pages in
+/// `[kv_fixed_pages .. vram_pages)` are unmapped. Requests owning any page in that band are
+/// masked out of `scratch_shapes` and served by `KvMode`-safe shapes instead.
+#[derive(Clone, Debug)]
+pub struct ElasticSchedulerGuard {
+    pub kv_fixed_pages: u32,
+    pub vram_pages: u32,
+    /// `(kind, batch_capacity, token_capacity, packed_token_capacity, prefill_capacity)`
+    pub scratch_shapes: HashSet<(GraphKind, usize, usize, usize, usize)>,
 }
 
 /// Coalesced multi-checkpoint demotion batch sharing one GPU copy submission.
@@ -331,6 +344,10 @@ pub struct LiveRequest {
     shared_pages: Vec<PageId>,
     private_pages: Vec<PageId>,
     reserved_pages: Vec<PageId>,
+    /// Incremental O(1) count of pages across `shared_pages`, `private_pages`, and
+    /// `reserved_pages` that fall in `[kv_fixed_pages .. vram_pages)` under the installed
+    /// `ElasticSchedulerGuard` (0 when elastic VMM is disabled).
+    elastic_page_count: u32,
     max_new_tokens: u32,
     scheduled_consumed: u64,
     /// True after a non-terminal prefill chunk skips trailing continuation layers
@@ -912,11 +929,28 @@ pub struct RequestScheduler {
     /// writeback to promote to the urgent gate cadence until checkpoints unpin.
     pinned_eviction_pressure: bool,
     admissions: u64,
+    /// Optional phase-elastic VMM guard keeping large-prefill shapes strictly inside `< kv_fixed_pages`.
+    elastic_vmm: Option<ElasticSchedulerGuard>,
+    /// Incremental O(1) count of pages in `free_pages` with `page.0 < elastic_vmm.kv_fixed_pages`.
+    free_fixed_pages: usize,
+    /// Incremental O(1) count of pages in `free_pages` within `[kv_fixed_pages .. vram_pages.min(limits.pages))`.
+    free_elastic_pages: usize,
+    /// Monotonic epoch bumped ONLY on mutations to `snapshot_pages` or `page_snapshot_refs`
+    /// (never on plain `free_pages` pops/inserts), so the cached count of immediately-reclaimable
+    /// fixed-band pages stays valid in strict O(1) across steady-state decode allocations.
+    snapshot_backing_epoch: u64,
+    /// Cached count of immediately-reclaimable fixed-band pages `< kv_fixed_pages` (disjoint from
+    /// `free_pages`), keyed by `(cache.immediate_evict_epoch(), snapshot_backing_epoch, kv_fixed_pages)`.
+    fixed_headroom_cache: std::cell::Cell<Option<FixedHeadroomCacheEntry>>,
     /// Rounds left before the TTFT guard forces the overdue request again.
     ttft_interleave: u32,
     /// `TtftOrder::Shortest`: the next guarded round belongs to the oldest overdue request.
     ttft_owe_oldest: bool,
 }
+
+/// Cache entry for `has_fixed_page_headroom`:
+/// `((cache.immediate_evict_epoch(), snapshot_backing_epoch, clamped_fixed_pages), reclaimable_fixed_pages)`.
+type FixedHeadroomCacheEntry = ((u64, u64, u32), usize);
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
     let extent = limits.max_active.checked_mul(rows)
@@ -1022,6 +1056,11 @@ impl RequestScheduler {
             compacted_ancestors: HashMap::new(),
             pinned_eviction_pressure: false,
             admissions: 0,
+            elastic_vmm: None,
+            free_fixed_pages: 0,
+            free_elastic_pages: 0,
+            snapshot_backing_epoch: 0,
+            fixed_headroom_cache: std::cell::Cell::new(None),
             ttft_interleave: 0,
             ttft_owe_oldest: false,
         })
@@ -1244,7 +1283,9 @@ impl RequestScheduler {
             return false;
         }
         if request.deferred_prefill {
-            let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {
+            let Some(&max_terminal) = self.terminal_prefill_catalog.iter().rev().find(|&&cap| {
+                !self.elastic_blocks_request(request, GraphKind::TerminalPrefill, 1, cap, 0, 0)
+            }) else {
                 return false;
             };
             return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;
@@ -1258,9 +1299,22 @@ impl RequestScheduler {
         let Some(&smallest_fit) = self.prefill_catalog.iter().find(|&&cap| cap >= remaining) else {
             return false;
         };
+        // When `smallest_fit` is a `ScratchMode` terminal shape and `request` owns elastic KV
+        // pages, return `false` so the request chunks down through `KvMode`-safe `Prefill` shapes
+        // until `remaining` shrinks into a `KvMode`-safe `TerminalPrefill` shape (guaranteed by
+        // `plan_elastic_scratch`'s per-variant `has_kv_mode_prefill_fallback` check), at which
+        // point this predicate returns `true` and enforces terminal completion + snapshot capture.
         self.terminal_prefill_catalog
             .binary_search(&smallest_fit)
             .is_ok()
+            && !self.elastic_blocks_request(
+                request,
+                GraphKind::TerminalPrefill,
+                1,
+                smallest_fit,
+                0,
+                0,
+            )
     }
 
     /// Whether no legal non-terminal `Prefill` capacity can advance `request` from `start`.
@@ -1930,10 +1984,322 @@ impl RequestScheduler {
             self.free_device_pages
         }
     }
+
+    /// Install the phase-elastic VMM scheduler guard (`[kv_fixed_pages .. vram_pages)` unmapped
+    /// during `scratch_shapes`).
+    pub fn set_elastic_vmm_guard(&mut self, guard: ElasticSchedulerGuard) {
+        let clamped_fixed = guard.kv_fixed_pages.min(self.limits.pages);
+        let clamped_vram = guard.vram_pages.min(self.limits.pages);
+        self.free_fixed_pages = self.free_pages.range(..PageId(clamped_fixed)).count();
+        self.free_elastic_pages = if clamped_fixed < clamped_vram {
+            self.free_pages
+                .range(PageId(clamped_fixed)..PageId(clamped_vram))
+                .count()
+        } else {
+            0
+        };
+        let kv_fixed = guard.kv_fixed_pages;
+        let vram_pages = guard.vram_pages;
+        for slot in &mut self.slots {
+            if let Some(request) = slot.request.as_mut() {
+                request.elastic_page_count =
+                    Self::count_request_elastic_pages(request, kv_fixed, vram_pages);
+            }
+        }
+        self.elastic_vmm = Some(guard);
+        self.snapshot_backing_epoch = self.snapshot_backing_epoch.wrapping_add(1);
+        self.fixed_headroom_cache.set(None);
+    }
+
+    #[inline]
+    fn count_elastic_pages_in_slice(pages: &[PageId], kv_fixed_pages: u32, vram_pages: u32) -> u32 {
+        pages
+            .iter()
+            .filter(|p| p.0 >= kv_fixed_pages && p.0 < vram_pages)
+            .count() as u32
+    }
+
+    #[inline]
+    fn count_request_elastic_pages(
+        request: &LiveRequest,
+        kv_fixed_pages: u32,
+        vram_pages: u32,
+    ) -> u32 {
+        Self::count_elastic_pages_in_slice(&request.shared_pages, kv_fixed_pages, vram_pages)
+            + Self::count_elastic_pages_in_slice(&request.private_pages, kv_fixed_pages, vram_pages)
+            + Self::count_elastic_pages_in_slice(&request.reserved_pages, kv_fixed_pages, vram_pages)
+    }
+
+    #[inline]
+    fn count_elastic_in_guard(&self, pages: &[PageId]) -> u32 {
+        self.elastic_vmm.as_ref().map_or(0, |guard| {
+            Self::count_elastic_pages_in_slice(pages, guard.kv_fixed_pages, guard.vram_pages)
+        })
+    }
+
+    /// O(1) count of free KV pages strictly below `kv_fixed_pages` (permanently mapped in both
+    /// `KvMode` and `ScratchMode`).
+    pub fn free_fixed_page_count(&self, kv_fixed_pages: u32) -> usize {
+        if self
+            .elastic_vmm
+            .as_ref()
+            .is_some_and(|guard| guard.kv_fixed_pages == kv_fixed_pages)
+        {
+            debug_assert_eq!(
+                self.free_fixed_pages,
+                self.free_pages
+                    .range(..PageId(kv_fixed_pages.min(self.limits.pages)))
+                    .count(),
+                "incremental free_fixed_pages drifted from free_pages"
+            );
+            self.free_fixed_pages
+        } else {
+            self.free_pages
+                .range(..PageId(kv_fixed_pages.min(self.limits.pages)))
+                .count()
+        }
+    }
+
+    /// O(1) count of non-free (live, cached, or retiring) KV pages inside
+    /// `[kv_fixed_pages .. vram_pages)`.
+    pub fn occupied_elastic_page_count(&self, kv_fixed_pages: u32, vram_pages: u32) -> usize {
+        let clamped_end = vram_pages.min(self.limits.pages);
+        if kv_fixed_pages >= clamped_end {
+            return 0;
+        }
+        let band_len = (clamped_end - kv_fixed_pages) as usize;
+        let free_count = if self.elastic_vmm.as_ref().is_some_and(|guard| {
+            guard.kv_fixed_pages == kv_fixed_pages && guard.vram_pages == vram_pages
+        }) {
+            debug_assert_eq!(
+                self.free_elastic_pages,
+                self.free_pages
+                    .range(PageId(kv_fixed_pages)..PageId(clamped_end))
+                    .count(),
+                "incremental free_elastic_pages drifted from free_pages"
+            );
+            self.free_elastic_pages
+        } else {
+            self.free_pages
+                .range(PageId(kv_fixed_pages)..PageId(clamped_end))
+                .count()
+        };
+        band_len.saturating_sub(free_count)
+    }
+
+    /// O(1) check whether any KV page inside `[kv_fixed_pages .. vram_pages)` is currently
+    /// occupied (live, cached, or retiring).
+    pub fn has_occupied_elastic_pages(&self, kv_fixed_pages: u32, vram_pages: u32) -> bool {
+        self.occupied_elastic_page_count(kv_fixed_pages, vram_pages) > 0
+    }
+
+    /// O(1) check whether `request` holds any shared, private, or reserved page in
+    /// `[kv_fixed_pages .. vram_pages)`.
+    pub(super) fn request_uses_elastic_pages(
+        &self,
+        request: &LiveRequest,
+        kv_fixed_pages: u32,
+        vram_pages: u32,
+    ) -> bool {
+        if self.elastic_vmm.as_ref().is_some_and(|guard| {
+            guard.kv_fixed_pages == kv_fixed_pages && guard.vram_pages == vram_pages
+        }) {
+            debug_assert_eq!(
+                request.elastic_page_count,
+                Self::count_request_elastic_pages(request, kv_fixed_pages, vram_pages),
+                "incremental LiveRequest.elastic_page_count drifted from page vecs"
+            );
+            request.elastic_page_count > 0
+        } else {
+            Self::count_request_elastic_pages(request, kv_fixed_pages, vram_pages) > 0
+        }
+    }
+
+    fn canonical_elastic_shape(
+        kind: GraphKind,
+        batch_capacity: usize,
+        token_capacity: usize,
+        packed_token_capacity: usize,
+        prefill_capacity: usize,
+    ) -> (GraphKind, usize, usize, usize, usize) {
+        let packed_key = if batch_capacity == 1 && kind.is_prefill() {
+            0
+        } else {
+            packed_token_capacity
+        };
+        (
+            kind,
+            batch_capacity,
+            token_capacity,
+            packed_key,
+            prefill_capacity,
+        )
+    }
+
+    /// True if the given graph shape requires `ScratchMode` under the installed elastic VMM guard.
+    pub(super) fn elastic_shape_needs_scratch(
+        &self,
+        kind: GraphKind,
+        batch_capacity: usize,
+        token_capacity: usize,
+        packed_token_capacity: usize,
+        prefill_capacity: usize,
+    ) -> bool {
+        self.elastic_vmm.as_ref().is_some_and(|guard| {
+            let key = Self::canonical_elastic_shape(
+                kind,
+                batch_capacity,
+                token_capacity,
+                packed_token_capacity,
+                prefill_capacity,
+            );
+            guard.scratch_shapes.contains(&key)
+        })
+    }
+
+    /// True if `request` must be masked out of a `ScratchMode` shape because it owns at least
+    /// one page in `[kv_fixed_pages .. vram_pages)`.
+    pub(super) fn elastic_blocks_request(
+        &self,
+        request: &LiveRequest,
+        kind: GraphKind,
+        batch_capacity: usize,
+        token_capacity: usize,
+        packed_token_capacity: usize,
+        prefill_capacity: usize,
+    ) -> bool {
+        if kind == GraphKind::Vision {
+            return false;
+        }
+        let Some(guard) = self.elastic_vmm.as_ref() else {
+            return false;
+        };
+        let key = Self::canonical_elastic_shape(
+            kind,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+            prefill_capacity,
+        );
+        guard.scratch_shapes.contains(&key)
+            && self.request_uses_elastic_pages(request, guard.kv_fixed_pages, guard.vram_pages)
+    }
+
+    /// Zero-copy CPU swap: move any unwritten `reserved_pages` in `[kv_fixed_pages .. vram_pages)`
+    /// on idle prefilling requests down into free pages `< kv_fixed_pages` whenever available.
+    pub fn rebalance_elastic_reserved_pages(&mut self) {
+        let Some((kv_fixed_pages, vram_pages)) = self
+            .elastic_vmm
+            .as_ref()
+            .map(|g| (g.kv_fixed_pages, g.vram_pages))
+        else {
+            return;
+        };
+        for slot in 0..self.slots.len() {
+            let needs_scan = self.slots[slot].request.as_ref().is_some_and(|r| {
+                r.phase == RequestPhase::Prefill
+                    && r.pending == 0
+                    && r.elastic_page_count > 0
+                    && r.reserved_pages
+                        .iter()
+                        .any(|p| p.0 >= kv_fixed_pages && p.0 < vram_pages)
+            });
+            if !needs_scan {
+                continue;
+            }
+            let mut swaps: Vec<(usize, PageId, PageId)> = Vec::new();
+            {
+                let request = self.slots[slot].request.as_ref().unwrap();
+                let mut free_iter = self.free_pages.range(..PageId(kv_fixed_pages)).copied();
+                for (idx, &page) in request.reserved_pages.iter().enumerate() {
+                    if page.0 >= kv_fixed_pages && page.0 < vram_pages {
+                        let Some(low) = free_iter.next() else {
+                            break;
+                        };
+                        swaps.push((idx, page, low));
+                    }
+                }
+            }
+            if swaps.is_empty() {
+                continue;
+            }
+            for &(idx, old, low) in &swaps {
+                debug_assert_eq!(
+                    self.page_snapshot_refs[old.0 as usize], 0,
+                    "reserved page must never be aliased by a live snapshot"
+                );
+                self.remove_free_page(low);
+                self.insert_free_page(old);
+                if let Some(request) = self.slots[slot].request.as_mut() {
+                    request.reserved_pages[idx] = low;
+                    request.elastic_page_count = request.elastic_page_count.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    /// Belt-and-suspenders check before entering `ScratchMode`: returns `true` if any lane in
+    /// `step` owns a shared, private, or reserved page in `[kv_fixed_pages .. vram_pages)`.
+    ///
+    /// Pure vision encoder graphs (`GraphKind::Vision`) do not read or write KV cache planes
+    /// and therefore return `false` so multi-turn multimodal requests can safely bounce occupied
+    /// elastic KV pages around `ScratchMode` vision execution.
+    pub fn step_touches_elastic_pages(
+        &self,
+        step: &ScheduledStep,
+        kv_fixed_pages: u32,
+        vram_pages: u32,
+    ) -> bool {
+        if step.kind == GraphKind::Vision {
+            return false;
+        }
+        step.lanes.iter().any(|lane| {
+            self.request(lane.request).is_ok_and(|request| {
+                self.request_uses_elastic_pages(request, kv_fixed_pages, vram_pages)
+            })
+        })
+    }
+
+    /// Sorted ascending list of all non-free (live, cached, or retiring) KV page IDs inside
+    /// `[kv_fixed_pages .. vram_pages)`. Empty means zero elastic KV pages are live (zero-copy
+    /// `KvMode -> ScratchMode` fast path).
+    pub fn occupied_elastic_pages(&self, kv_fixed_pages: u32, vram_pages: u32) -> Vec<u32> {
+        let clamped_end = vram_pages.min(self.limits.pages);
+        if kv_fixed_pages >= clamped_end {
+            return Vec::new();
+        }
+        let occupied_count = self.occupied_elastic_page_count(kv_fixed_pages, vram_pages);
+        if occupied_count == 0 {
+            return Vec::new();
+        }
+        let mut occupied = Vec::with_capacity(occupied_count);
+        let mut free_iter = self
+            .free_pages
+            .range(PageId(kv_fixed_pages)..PageId(clamped_end))
+            .copied()
+            .peekable();
+        for id in kv_fixed_pages..clamped_end {
+            if free_iter.peek().copied() == Some(PageId(id)) {
+                free_iter.next();
+            } else {
+                occupied.push(id);
+            }
+        }
+        occupied
+    }
     pub(super) fn insert_free_page(&mut self, page: PageId) -> bool {
         let inserted = self.free_pages.insert(page);
-        if inserted && page.0 < self.device_pages {
-            self.free_device_pages += 1;
+        if inserted {
+            if page.0 < self.device_pages {
+                self.free_device_pages += 1;
+            }
+            if let Some(guard) = self.elastic_vmm.as_ref() {
+                if page.0 < guard.kv_fixed_pages {
+                    self.free_fixed_pages += 1;
+                } else if page.0 < guard.vram_pages.min(self.limits.pages) {
+                    self.free_elastic_pages += 1;
+                }
+            }
         }
         inserted
     }
@@ -1944,8 +2310,17 @@ impl RequestScheduler {
     }
     pub(super) fn remove_free_page(&mut self, page: PageId) -> bool {
         let removed = self.free_pages.remove(&page);
-        if removed && page.0 < self.device_pages {
-            self.free_device_pages -= 1;
+        if removed {
+            if page.0 < self.device_pages {
+                self.free_device_pages -= 1;
+            }
+            if let Some(guard) = self.elastic_vmm.as_ref() {
+                if page.0 < guard.kv_fixed_pages {
+                    self.free_fixed_pages -= 1;
+                } else if page.0 < guard.vram_pages.min(self.limits.pages) {
+                    self.free_elastic_pages -= 1;
+                }
+            }
         }
         removed
     }
@@ -1953,6 +2328,13 @@ impl RequestScheduler {
         let page = self.free_pages.pop_first()?;
         if page.0 < self.device_pages {
             self.free_device_pages -= 1;
+        }
+        if let Some(guard) = self.elastic_vmm.as_ref() {
+            if page.0 < guard.kv_fixed_pages {
+                self.free_fixed_pages -= 1;
+            } else if page.0 < guard.vram_pages.min(self.limits.pages) {
+                self.free_elastic_pages -= 1;
+            }
         }
         Some(page)
     }
@@ -2445,7 +2827,17 @@ impl RequestScheduler {
         Ok(request)
     }
 
+    #[cfg(any(feature = "server", test))]
     fn ensure_resources(&mut self, pages: usize, snapshots: usize) -> Result<()> {
+        self.ensure_resources_with_preference(pages, snapshots, true)
+    }
+
+    fn ensure_resources_with_preference(
+        &mut self,
+        pages: usize,
+        snapshots: usize,
+        prefer_fixed: bool,
+    ) -> Result<()> {
         let mut prefix_state: Option<bool> = None;
         loop {
             let need_pages = pages.saturating_sub(self.free_pages.len());
@@ -2454,7 +2846,7 @@ impl RequestScheduler {
             let backing_conflict = snapshot_unavailable && !self.free_snapshots.is_empty();
             let need_snapshots = missing_snapshots.max(usize::from(snapshot_unavailable));
             if need_pages == 0 && need_snapshots == 0 {
-                return Ok(());
+                break;
             }
             if self.revoke_unused_anchor_guards() {
                 prefix_state = None;
@@ -2489,6 +2881,54 @@ impl RequestScheduler {
                 ));
             }
         }
+        if prefer_fixed {
+            self.prefer_fixed_band_pages(pages, snapshots)?;
+        }
+        Ok(())
+    }
+
+    /// Under phase-elastic VMM, prefer allocating KV pages from `[0 .. kv_fixed_pages)` by
+    /// synchronously evicting immediately-evictable unpinned prefix-cache entries inside the
+    /// fixed band before spilling into `[kv_fixed_pages .. vram_pages)`.
+    ///
+    /// Only evicts when immediate fixed-band eviction can actually fit the full request inside
+    /// `[0 .. kv_fixed_pages)`; when live/pinned demand genuinely exceeds `kv_fixed_pages`,
+    /// preserves cached fixed-band entries and lets the caller cleanly spill into elastic pages.
+    fn prefer_fixed_band_pages(&mut self, pages: usize, snapshots: usize) -> Result<()> {
+        let Some(guard) = self.elastic_vmm.as_ref() else {
+            return Ok(());
+        };
+        let kv_fixed_pages = guard.kv_fixed_pages.min(self.limits.pages);
+        if pages == 0
+            || kv_fixed_pages >= self.limits.pages
+            || pages > kv_fixed_pages as usize
+            || self.fixed_band_satisfied(pages, snapshots, kv_fixed_pages)
+        {
+            return Ok(());
+        }
+        if !self.immediate_fixed_band_can_fit(pages, snapshots, kv_fixed_pages) {
+            return Ok(());
+        }
+        let mut prefix_state: Option<bool> = None;
+        let max_victims = pages.min(32);
+        let mut evicted_count = 0usize;
+        while !self.fixed_band_satisfied(pages, snapshots, kv_fixed_pages)
+            && evicted_count < max_victims
+        {
+            let evicted = self.evict_for_fixed_band_cached(kv_fixed_pages, &mut prefix_state);
+            let n = evicted.retired.len();
+            self.stats.snapshot_evictions += n as u64;
+            evicted_count += n;
+            let update = self.cache.advance_completed(self.completed)?;
+            if !update.published.is_empty() {
+                prefix_state = None;
+            }
+            self.apply_completion(update);
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn draft_pages(&self) -> usize {
@@ -2583,14 +3023,29 @@ impl RequestScheduler {
                 }
             }
             let take = want.min(self.free_pages.len());
+            if take == want {
+                let request_in_fixed = self.elastic_vmm.as_ref().is_some_and(|guard| {
+                    let request = self.slots[slot].request.as_ref().unwrap();
+                    !self.request_uses_elastic_pages(
+                        request,
+                        guard.kv_fixed_pages,
+                        guard.vram_pages,
+                    )
+                });
+                if request_in_fixed {
+                    self.prefer_fixed_band_pages(take, 0)?;
+                }
+            }
             // Reserved pages are taken from the back, so new pages go behind the remaining ones.
             let mut pages: Vec<_> = (0..take)
                 .map(|_| self.pop_free_page().unwrap())
                 .rev()
                 .collect();
+            let added_elastic = self.count_elastic_in_guard(&pages);
             let request = self.slots[slot].request.as_mut().unwrap();
             pages.append(&mut request.reserved_pages);
             request.reserved_pages = pages;
+            request.elastic_page_count += added_elastic;
             let request = self.slots[slot].request.as_ref().unwrap();
             if self.fits_next_rounds(request) {
                 continue;
@@ -2662,6 +3117,11 @@ impl RequestScheduler {
             consumed_tokens,
         };
         let unused = std::mem::take(&mut request.reserved_pages);
+        let removed_elastic = self.count_elastic_in_guard(&unused);
+        self.request_mut(handle)?.elastic_page_count = self
+            .request(handle)?
+            .elastic_page_count
+            .saturating_sub(removed_elastic);
         self.extend_free_pages(unused);
         let gain_ns = self.checkpoint_span_prefill_ns(prefix_tokens, consumed_tokens);
         if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_ns))? {
@@ -2702,6 +3162,17 @@ impl RequestScheduler {
         };
         limit.div_ceil(page_tokens) - (consumed_tokens / page_tokens as u64) as usize
             + self.draft_pages()
+    }
+
+    /// Upper bound on KV pages that admitting a request (including any inbound host-restore
+    /// ticket pages and draft pages) can pop from `free_pages`.
+    pub fn max_admission_pages(
+        &self,
+        prompt_tokens: usize,
+        max_new_tokens: u32,
+        growable: bool,
+    ) -> usize {
+        self.admission_pages(prompt_tokens, max_new_tokens, growable, 0)
     }
 
     /// Admits a request with no inbound host restore. Rejects cores that
@@ -2900,13 +3371,26 @@ impl RequestScheduler {
         };
         let execution_rows = self.execution_rows();
         let starving = spec.growable_output && self.has_starved_request();
+        let prefer_fixed = self.elastic_vmm.as_ref().is_some_and(|guard| {
+            let in_elastic = |p: PageId| p.0 >= guard.kv_fixed_pages && p.0 < guard.vram_pages;
+            !lookup.pages.iter().any(|&p| in_elastic(p))
+                && inbound.as_ref().is_none_or(|ib| {
+                    self.tickets
+                        .get(&ib.key)
+                        .is_none_or(|t| !t.pages.iter().any(|&p| in_elastic(p)))
+                })
+        });
         if let Err(error) = if starving {
             Err(crate::Error::admission(
                 crate::AdmissionError::Capacity,
                 "running requests are waiting for KV pages",
             ))
         } else {
-            self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots)
+            self.ensure_resources_with_preference(
+                reserved_count + ticket_pages,
+                ticket_snapshots,
+                prefer_fixed,
+            )
         } {
             if let Some(id) = pinned {
                 self.cache.unpin(id)?;
@@ -3039,6 +3523,8 @@ impl RequestScheduler {
             prompt_snapshot: None,
             boundary_capture: None,
             prefix_snapshot,
+            elastic_page_count: self.count_elastic_in_guard(&shared_pages)
+                + self.count_elastic_in_guard(&reserved_pages),
             shared_pages,
             private_pages: Vec::new(),
             reserved_pages,
@@ -3183,6 +3669,14 @@ impl RequestScheduler {
             request.shared_pages = shared_pages.clone();
             request.phase = RequestPhase::Restore;
             let reused = request.inbound_reused_tokens;
+            let new_elastic = self.elastic_vmm.as_ref().map_or(0, |guard| {
+                Self::count_request_elastic_pages(
+                    self.slots[handle.slot as usize].request.as_ref().unwrap(),
+                    guard.kv_fixed_pages,
+                    guard.vram_pages,
+                )
+            });
+            self.request_mut(handle)?.elastic_page_count = new_elastic;
             self.stats.host_hits += 1;
             self.stats.host_reused_tokens += reused;
         }
@@ -3547,6 +4041,11 @@ impl RequestScheduler {
             // Unsubmitted page reservations may be rebound around the snapshot's backing pages.
             let pages = std::mem::take(&mut self.request_mut(handle)?.reserved_pages);
             let count = pages.len();
+            let removed_elastic = self.count_elastic_in_guard(&pages);
+            self.request_mut(handle)?.elastic_page_count = self
+                .request(handle)?
+                .elastic_page_count
+                .saturating_sub(removed_elastic);
             self.extend_free_pages(pages);
             let resources = self.ensure_resources(count, 1);
             let snapshot = if resources.is_ok() {
@@ -3558,7 +4057,10 @@ impl RequestScheduler {
                 .map(|_| self.pop_free_page().unwrap())
                 .collect();
             reserved.reverse();
-            self.request_mut(handle)?.reserved_pages = reserved;
+            let added_elastic = self.count_elastic_in_guard(&reserved);
+            let request = self.request_mut(handle)?;
+            request.reserved_pages = reserved;
+            request.elastic_page_count += added_elastic;
             if let Err(error) = resources {
                 let cache = self.cache.stats();
                 let mut prefix = self.request(handle)?.prefix;
@@ -4662,6 +5164,11 @@ impl RequestScheduler {
                 let request = self.request_mut(handle)?;
                 if request.pending == 0 {
                     let unused = std::mem::take(&mut request.reserved_pages);
+                    let removed_elastic = self.count_elastic_in_guard(&unused);
+                    self.request_mut(handle)?.elastic_page_count = self
+                        .request(handle)?
+                        .elastic_page_count
+                        .saturating_sub(removed_elastic);
                     self.extend_free_pages(unused);
                 }
             }
@@ -4802,6 +5309,14 @@ impl RequestScheduler {
                 request.prefix_tokens = capture.consumed_tokens;
                 request.prefix_snapshot = Some(snapshot);
                 request.shared_pages = shared_pages;
+                let new_elastic = self.elastic_vmm.as_ref().map_or(0, |guard| {
+                    Self::count_request_elastic_pages(
+                        self.slots[handle.slot as usize].request.as_ref().unwrap(),
+                        guard.kv_fixed_pages,
+                        guard.vram_pages,
+                    )
+                });
+                self.request_mut(handle)?.elastic_page_count = new_elastic;
                 self.bump_prefix_topology();
             }
         }

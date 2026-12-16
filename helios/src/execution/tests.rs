@@ -193,7 +193,7 @@ pub(super) fn manifest() -> ExecutionManifest {
             },
         ],
     };
-    ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![], persistent_workers: vec![],
+    ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![], elastic_vmm: None, persistent_workers: vec![],
         engram: None,
         grammar_delivery: None,
         collectives: None,

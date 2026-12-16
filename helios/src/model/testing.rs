@@ -426,6 +426,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
     ExecutionManifest {
         completion_token_capacity: config.completion_token_capacity,
         tuning_graphs: vec![],
+        elastic_vmm: None,
         persistent_workers: vec![],
         abi_version: 6,
         context: 1,

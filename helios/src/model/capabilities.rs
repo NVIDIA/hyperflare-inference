@@ -480,6 +480,7 @@ mod tests {
             ],
             peer_copy_graphs: vec![], video_outputs: Vec::new(),
             tuning_graphs: vec![],
+            elastic_vmm: None,
             persistent_workers: vec![],
             cache: None,
             engram: None,

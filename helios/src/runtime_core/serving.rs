@@ -218,8 +218,27 @@ impl NativeResources {
                 },
             ))
         });
+        let elastic_vmm = if let (Some(band), Some(controller)) =
+            (self.elastic_kv_band.as_ref(), self.elastic_vmm.as_ref())
+        {
+            let needs_elastic_scratch: Vec<bool> = graphs
+                .iter()
+                .map(|g| self.elastic_scratch_graph_names.contains(&g.name))
+                .collect();
+            Some(crate::execution::ElasticVmmManifest {
+                kv_fixed_pages: band.kv_fixed_pages,
+                vram_pages: band.vram_pages,
+                elastic_granules: band.total_elastic_granules,
+                needs_elastic_scratch,
+                controller: Some(std::sync::Arc::clone(controller)
+                    as std::sync::Arc<dyn crate::execution::ElasticVmmRankControl>),
+            })
+        } else {
+            None
+        };
         let manifest = ExecutionManifest {
             tuning_graphs,
+            elastic_vmm,
             persistent_workers,
             collectives: None,
             async_transfers,

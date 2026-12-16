@@ -264,6 +264,24 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   combined round fall back to width-one; at least one combined round must
   remain). Execution ABI labels do not gate loading, and `COPY_DRAFT` graphs
   are ignored.
+- **Phase-elastic scratch/KV VMM aliasing.** `--elastic-scratch-vmm` (opt-in,
+  default off) unmaps the unused upper tail of eligible pure zero-initialized
+  scratch slabs before KV cache sizing on single-host discrete GPUs and maps
+  the same 2 MiB physical CUDA VMM handles into the upper elastic KV band
+  `[kv_fixed_pages, vram_pages)` (while clamping continuation snapshot aliases
+  strictly below `kv_fixed_pages`). Large prefill graphs and cache-disjoint
+  vision graphs execute in `ScratchMode` with the scratch tail mapped; decode,
+  verification, state maintenance, and smaller `KvMode`-safe fallback prefill
+  graphs execute in `KvMode` (and lazily remain in `ScratchMode` while zero
+  elastic KV pages are occupied and fixed-band headroom holds). Integrated
+  GPUs, multi-host clusters, cores without an eligible pure-scratch slab, or
+  cores lacking a `KvMode`-safe prefill fallback graph emit a warning and fall
+  back cleanly to static mapping. `--elastic-scratch-guard-mib MIB` (requires
+  `--elastic-scratch-vmm`, default `64`) sets the conservative headroom above
+  the highest scanned non-prefill/non-vision kernel-argument base offset when
+  partitioning the scratch slab on unmodified ABI `.core` artifacts (exact end
+  extents are honored for `Memset`, `Copy`, and `BatchMemOp` nodes, whereas
+  captured kernel parameter blobs record pointer bases without access bounds).
 - **Dynamic pools & online KV extension.** `--pool-vram` caps
   `Capacity::DEVICE_POOL` per GPU; `--pool-ram` caps pinned
   `Execution.async_transfers` per host (split evenly across local discrete

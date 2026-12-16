@@ -104,6 +104,8 @@ pub(super) struct RankVmmState {
     persistent_worker: Option<Arc<PersistentWorkerRuntime>>,
     async_transfers: Vec<Arc<AsyncTransferRuntime>>,
     wake_tuning_graphs: Vec<WakeTuningGraph>,
+    elastic_vmm: Option<Arc<super::elastic_vmm::ElasticVmmRank>>,
+    staged_wake_elastic_handles: Vec<u64>,
     has_non_vmm_device_allocations: bool,
     fixed_allocations: Vec<FixedVmmAllocation>,
     shared_cache: Option<SharedCachePlan>,
@@ -183,6 +185,8 @@ impl RankVmmState {
             persistent_worker: rank.persistent_worker.clone(),
             async_transfers: rank.async_transfers.clone(),
             wake_tuning_graphs,
+            elastic_vmm: rank.elastic_vmm.clone(),
+            staged_wake_elastic_handles: Vec::new(),
             has_non_vmm_device_allocations,
             fixed_allocations,
             shared_cache: rank.shared_cache_plan.clone(),
@@ -209,6 +213,8 @@ impl RankVmmState {
     pub(super) fn take_teardown_mappings(&mut self) -> Vec<(u64, usize)> {
         self.poisoned = true;
         self.wake_tuning_graphs.clear();
+        self.elastic_vmm = None;
+        self.staged_wake_elastic_handles.clear();
         self.host_backups.clear();
         self.tuning_backups.clear();
         let mut remaining = Vec::new();
@@ -539,6 +545,9 @@ impl RankVmmState {
     }
 
     fn unmap_vmm(&mut self, level: SleepLevel) -> Result<SleepOutcome> {
+        if let Some(evmm) = self.elastic_vmm.as_ref() {
+            evmm.prepare_for_sleep()?;
+        }
         let mut reclaimed_bytes = 0u64;
         let mut kept_mapped_bytes = 0u64;
         let mut unmapped_any = false;
@@ -650,6 +659,17 @@ impl RankVmmState {
     /// Unmap every range recorded in `staged` and remove it from `active_mappings`, returning
     /// `Ok(())` when the rank cleanly returned to its sleeping state (or poisoning if unmap fails).
     fn unmap_staged(&mut self, staged: &[(String, u64, usize)]) -> Result<()> {
+        let staged_handles = std::mem::take(&mut self.staged_wake_elastic_handles);
+        if !staged_handles.is_empty() {
+            unsafe {
+                let _ = (self.driver.context_set)(self.context);
+                for handle in staged_handles {
+                    if handle != 0 {
+                        let _ = (self.driver.physical_release)(handle);
+                    }
+                }
+            }
+        }
         if staged.is_empty() {
             return Ok(());
         }
@@ -741,6 +761,7 @@ impl RankVmmState {
                 }
 
                 if let Some(shared) = self.shared_cache.clone() {
+                    let mut new_elastic_handles: Vec<u64> = Vec::new();
                     for chunk in &shared.chunks {
                         let chunk_properties = shared_cache_chunk_properties(
                             chunk.tier,
@@ -777,10 +798,20 @@ impl RankVmmState {
                             }
                             Ok(())
                         })();
-                        (self.driver.physical_release)(physical);
-                        map_result?;
+                        if map_result.is_err() || !chunk.elastic {
+                            (self.driver.physical_release)(physical);
+                        } else {
+                            new_elastic_handles.push(physical);
+                        }
+                        if let Err(err) = map_result {
+                            for handle in new_elastic_handles {
+                                (self.driver.physical_release)(handle);
+                            }
+                            return Err(err);
+                        }
                         restored_bytes = restored_bytes.saturating_add(chunk.bytes);
                     }
+                    self.staged_wake_elastic_handles = new_elastic_handles;
                     for name in &shared.allocation_names {
                         self.grant_access_for(name)?;
                     }
@@ -862,6 +893,14 @@ impl RankVmmState {
     }
 
     fn commit_wake(&mut self) {
+        let handles = std::mem::take(&mut self.staged_wake_elastic_handles);
+        if let Some(evmm) = self.elastic_vmm.as_ref()
+            && !handles.is_empty()
+            && let Err(err) = evmm.restore_after_wake(handles)
+        {
+            eprintln!("warning: elastic_vmm wake restore failed on rank {}: {err}", self.rank);
+            self.poisoned = true;
+        }
         self.host_backups.clear();
         self.tuning_backups.clear();
         self.host_backup_bytes = 0;
@@ -2588,6 +2627,8 @@ mod tests {
                     status_address: unaligned_host_status_va,
                 },
             ],
+            elastic_vmm: None,
+            staged_wake_elastic_handles: Vec::new(),
             has_non_vmm_device_allocations: false,
             fixed_allocations: vec![
                 FixedVmmAllocation {
@@ -3218,6 +3259,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             persistent_worker: Some(Arc::clone(&persistent_worker)),
             async_transfers: Vec::new(),
             wake_tuning_graphs: Vec::new(),
+            elastic_vmm: None,
+            staged_wake_elastic_handles: Vec::new(),
             has_non_vmm_device_allocations: false,
             fixed_allocations: vec![FixedVmmAllocation {
                 name: "weights".into(),
@@ -3627,6 +3670,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             persistent_worker: None,
             async_transfers: Vec::new(),
             wake_tuning_graphs: Vec::new(),
+            elastic_vmm: None,
+            staged_wake_elastic_handles: Vec::new(),
             has_non_vmm_device_allocations: false,
             fixed_allocations: vec![FixedVmmAllocation {
                 name: "weights".into(),

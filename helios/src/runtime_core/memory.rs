@@ -2893,6 +2893,7 @@ impl NativeModel {
                     })?
             } else {
                 fixed_bytes(core, false)?
+                    .saturating_sub(rank.elastic_unmapped_bytes())
                     .checked_add(min_device_pool_bytes(core)?)
                     .ok_or_else(|| invalid("fixed memory and device pool minimum overflow"))?
             };
@@ -3236,6 +3237,7 @@ impl NativeModel {
                 (
                     observations[index],
                     fixed_bytes(core, false)?
+                        .saturating_sub(rank.elastic_unmapped_bytes())
                         .max(initial[index].free.saturating_sub(observations[index].free)),
                     offload_bytes,
                     1,
@@ -4126,7 +4128,8 @@ impl NativeModel {
         execution: u64,
         limiting: &str,
     ) -> Result<PendingCapacityPublication> {
-        let snapshots = rows - execution;
+        let mut rows = rows;
+        let mut snapshots = rows - execution;
         // Scheduler page ids count the model contract's tokens per page, which
         // exceeds the physical page when pages are sharded across ranks.
         let logical_page_tokens = contract.cache.page_tokens as u64;
@@ -4137,10 +4140,97 @@ impl NativeModel {
         for g in &mut geometry {
             g.placement = compression;
         }
+        // Phase-Elastic VMM: partition the upper device-VRAM KV granules into an unaliased
+        // handle bank matching the unmapped scratch tail, capping snapshot rows strictly below
+        // the elastic band. If KV capacity is too small to back the elastic tail (e.g. a tiny
+        // `--kv-cache-limit`), materialize the scratch tail permanently and disable aliasing.
+        let elastic_required = self
+            .ranks
+            .first()
+            .map_or(0, NativeResources::elastic_total_granules);
+        let elastic_granule_bytes = self.ranks.first().map_or(0, |r| r.elastic_granule_bytes);
+        let mut elastic_bands: Vec<Option<super::elastic_vmm::ElasticKvBandPlan>> =
+            vec![None; self.ranks.len()];
+        if elastic_required > 0 && elastic_granule_bytes > 0 {
+            let mut planned_bands: Vec<super::elastic_vmm::ElasticKvBandPlan> =
+                Vec::with_capacity(self.ranks.len());
+            let mut all_valid = true;
+            for (rank_idx, (core, geom)) in cores.iter().zip(&geometry).enumerate() {
+                let row_align = core
+                    .allocations
+                    .iter()
+                    .find(|a| a.name == geom.row.name)
+                    .map_or(0, |a| a.alignment as u64);
+                let plane_aligns_match = geom.planes.iter().all(|p| {
+                    core.allocations
+                        .iter()
+                        .find(|a| a.name == p.name)
+                        .is_some_and(|a| a.alignment as u64 == elastic_granule_bytes)
+                });
+                if row_align != elastic_granule_bytes || !plane_aligns_match {
+                    all_valid = false;
+                    break;
+                }
+                let Some(band) = super::elastic_vmm::plan_elastic_kv_band(
+                    geom,
+                    local_device_pages.min(pages),
+                    elastic_granule_bytes,
+                    elastic_required,
+                ) else {
+                    all_valid = false;
+                    break;
+                };
+                if rank_idx > 0
+                    && (band.kv_fixed_pages != planned_bands[0].kv_fixed_pages
+                        || band.vram_pages != planned_bands[0].vram_pages)
+                {
+                    all_valid = false;
+                    break;
+                }
+                planned_bands.push(band);
+            }
+            if all_valid && planned_bands.len() == self.ranks.len() {
+                let capped_rows = geometry
+                    .iter()
+                    .zip(&planned_bands)
+                    .map(|(geom, band)| {
+                        super::elastic_vmm::max_rows_below_elastic_band(
+                            geom,
+                            execution,
+                            rows,
+                            elastic_granule_bytes,
+                            band,
+                        )
+                    })
+                    .min()
+                    .unwrap_or(rows);
+                if capped_rows < rows {
+                    rows = capped_rows;
+                    snapshots = rows - execution;
+                    for geom in &mut geometry {
+                        geom.row_capacity = rows;
+                    }
+                }
+                for (slot, band) in elastic_bands.iter_mut().zip(planned_bands) {
+                    *slot = Some(band);
+                }
+            } else {
+                eprintln!(
+                    "warning: --elastic-scratch-vmm needs {elastic_required} KV granules ({} MiB) but current KV pool cannot back them; falling back to permanent scratch mapping",
+                    (elastic_required as u64 * elastic_granule_bytes) >> 20,
+                );
+                for rank in &mut self.ranks {
+                    unsafe {
+                        rank.materialize_elastic_scratch_permanently()?;
+                    }
+                }
+            }
+        }
         let mut layouts = cores
             .iter()
             .zip(&geometry)
-            .map(|(core, geometry)| {
+            .zip(&elastic_bands)
+            .map(|((core, geometry), band)| {
                 let alignment = |name: &str| {
                     core.allocations
                         .iter()
@@ -4148,7 +4238,8 @@ impl NativeModel {
                         .unwrap()
                         .alignment as u64
                 };
-                super::cache_memory::Layout::new(
+                let ranges = band.as_ref().map(super::elastic_vmm::ElasticKvBandPlan::plane_ranges);
+                super::cache_memory::Layout::new_with_elastic(
                     geometry,
                     rows - snapshots,
                     &geometry
@@ -4157,6 +4248,7 @@ impl NativeModel {
                         .map(|p| alignment(&p.name))
                         .collect::<Vec<_>>(),
                     alignment(&geometry.row.name),
+                    ranges.as_deref(),
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -4252,16 +4344,130 @@ impl NativeModel {
             total_host_bytes += host;
         }
         let phase = progress.phase("Allocate cache", Some(total_device_bytes + total_host_bytes));
-        for (((rank, core), geometry), layout) in self
+        for ((((rank, core), geometry), layout), band) in self
             .ranks
             .iter_mut()
             .zip(cores.iter())
             .zip(&geometry)
             .zip(&layouts)
+            .zip(elastic_bands)
         {
-            unsafe {
-                rank.allocate_shared_cache(core, geometry, layout)?;
+            let retained_elastic = unsafe {
+                rank.allocate_shared_cache_retaining_elastic(core, geometry, layout)?
+            };
+            if let Some(band) = band {
+                let scratch_vas: Vec<u64> = rank
+                    .elastic_scratch_segments
+                    .iter()
+                    .flat_map(|seg| (0..seg.granule_count).map(move |i| seg.granule_va(i)))
+                    .collect();
+                if retained_elastic.len() != scratch_vas.len() {
+                    let retained_len = retained_elastic.len();
+                    unsafe {
+                        let _ = (rank.driver.context_set)(rank.context);
+                        for (_, _, _, handle) in retained_elastic {
+                            let _ = (rank.driver.physical_release)(handle);
+                        }
+                    }
+                    return Err(invalid(format!(
+                        "elastic_vmm retained {retained_len} KV handles, expected {} scratch granules",
+                        scratch_vas.len()
+                    )));
+                }
+                let mut slots = Vec::with_capacity(retained_elastic.len());
+                for ((plane_name, kv_va, _, physical_handle), scratch_va) in
+                    retained_elastic.into_iter().zip(scratch_vas)
+                {
+                    let plane = geometry
+                        .planes
+                        .iter()
+                        .find(|p| p.name == plane_name)
+                        .ok_or_else(|| invalid("elastic KV chunk references unknown plane"))?;
+                    let local = vec![(rank.rank, rank.device)];
+                    let kv_readers = rank
+                        .peer_readers
+                        .get(&plane.address)
+                        .cloned()
+                        .unwrap_or(local);
+                    slots.push(super::elastic_vmm::ElasticGranuleSlot {
+                        physical_handle,
+                        kv_plane_name: plane_name,
+                        kv_va,
+                        kv_offset: kv_va - plane.address,
+                        kv_unit_bytes: plane.unit_bytes,
+                        kv_readers,
+                        scratch_va,
+                    });
+                }
+                let zero_spans: Vec<super::elastic_vmm::ScratchZeroSpan> = rank
+                    .elastic_scratch_segments
+                    .iter()
+                    .map(|seg| super::elastic_vmm::ScratchZeroSpan {
+                        va: seg.elastic_base(),
+                        bytes: seg.elastic_bytes,
+                    })
+                    .collect();
+                let ops_result = unsafe {
+                    super::elastic_vmm::CudaVmmOps::new(
+                        std::sync::Arc::clone(&rank.driver),
+                        rank.context,
+                        rank.execution_context(),
+                    )
+                };
+                let core_result = ops_result.and_then(|ops| {
+                    super::elastic_vmm::ElasticVmmCore::new(
+                        ops,
+                        band.granule_bytes,
+                        (rank.rank, rank.device),
+                        slots.clone(),
+                        zero_spans,
+                    )
+                });
+                let vmm_core = match core_result {
+                    Ok(vmm_core) => vmm_core,
+                    Err(err) => {
+                        unsafe {
+                            let _ = (rank.driver.context_set)(rank.context);
+                            for slot in slots {
+                                if slot.physical_handle != 0 {
+                                    let _ = (rank.driver.physical_release)(slot.physical_handle);
+                                }
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
+                rank.elastic_vmm = Some(std::sync::Arc::new(
+                    super::elastic_vmm::ElasticVmmRank::new(vmm_core),
+                ));
+                rank.elastic_kv_band = Some(band);
             }
+        }
+        if let Some(r0) = self.ranks.first()
+            && let Some(band) = r0.elastic_kv_band.as_ref()
+        {
+            let allocs: Vec<String> = r0
+                .elastic_scratch_segments
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{}[perm={}M + elastic={}M]",
+                        s.alloc_name,
+                        s.perm_end_bytes >> 20,
+                        s.elastic_bytes >> 20
+                    )
+                })
+                .collect();
+            let extra_pages = u64::from(band.vram_pages.saturating_sub(band.kv_fixed_pages));
+            progress.phase("Elastic VMM", None).finish(format!(
+                "{} ({}×{} MiB handles) · KV fixed={} / total={} pages (+{} elastic KV tokens)",
+                allocs.join(", "),
+                band.total_elastic_granules,
+                band.granule_bytes >> 20,
+                band.kv_fixed_pages,
+                band.total_pages,
+                extra_pages * logical_page_tokens,
+            ));
         }
         // Record cache geometry and resolve each rank's `memory_capacity` target;
         // the 16-byte `[rows, pages]` upload runs in `publish_cache_capacities` after

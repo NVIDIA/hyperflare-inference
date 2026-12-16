@@ -1590,6 +1590,19 @@ pub struct ServingOptions {
         help_heading = "Prefix cache options"
     )]
     pub prefix_cache_pool_ca: Option<PathBuf>,
+
+    /// Enable phase-elastic CUDA VMM aliasing between pure-scratch prefill/vision slabs and upper KV pages.
+    #[arg(long, help_heading = "Serving options")]
+    pub elastic_scratch_vmm: bool,
+
+    /// Safety guard headroom in MiB above non-prefill/non-vision scratch bases before elastic split [default: 64].
+    #[arg(
+        long,
+        value_name = "MIB",
+        requires = "elastic_scratch_vmm",
+        help_heading = "Serving options"
+    )]
+    pub elastic_scratch_guard_mib: Option<usize>,
 }
 
 fn served_model_name(value: &str) -> Result<String, String> {
@@ -1761,6 +1774,8 @@ impl Run {
                 prefix_cache_max_age: None,
                 prefix_cache_pool: None,
                 prefix_cache_pool_ca: None,
+                elastic_scratch_vmm: false,
+                elastic_scratch_guard_mib: None,
             },
         }
     }
@@ -1925,6 +1940,12 @@ impl ServingOptions {
         if let Some(ca) = &self.prefix_cache_pool_ca {
             options.extend(["--prefix-cache-pool-ca".into(), ca.display().to_string()]);
         }
+        if self.elastic_scratch_vmm {
+            options.push("--elastic-scratch-vmm".into());
+        }
+        if let Some(guard_mib) = self.elastic_scratch_guard_mib {
+            options.extend(["--elastic-scratch-guard-mib".into(), guard_mib.to_string()]);
+        }
         options
     }
 
@@ -1976,6 +1997,8 @@ impl ServingOptions {
             },
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             cluster_rank,
+            elastic_scratch_vmm: self.elastic_scratch_vmm,
+            elastic_scratch_guard_mib: self.elastic_scratch_guard_mib,
         }
     }
 }
@@ -4159,5 +4182,40 @@ mod cache_cli_tests {
         };
         assert!(orbit_run.dry_run);
         assert!(!orbit_run.run_args().plan_memory);
+    }
+
+    #[test]
+    fn elastic_scratch_vmm_flags_parse_require_enable_and_forward() {
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--elastic-scratch-guard-mib",
+                "96",
+            ])
+            .is_err(),
+            "--elastic-scratch-guard-mib must require --elastic-scratch-vmm"
+        );
+
+        let Command::Run(run) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--elastic-scratch-vmm",
+            "--elastic-scratch-guard-mib",
+            "96",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Run command");
+        };
+        assert!(run.serving.elastic_scratch_vmm);
+        assert_eq!(run.serving.elastic_scratch_guard_mib, Some(96));
+
+        let opts = run.serving.load_options(None);
+        assert!(opts.elastic_scratch_vmm);
+        assert_eq!(opts.elastic_scratch_guard_mib, Some(96));
     }
 }

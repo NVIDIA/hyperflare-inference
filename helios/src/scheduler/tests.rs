@@ -174,6 +174,865 @@ fn tiered_online_kv_allocates_device_pages_before_spilling_into_host() {
 }
 
 #[test]
+fn elastic_vmm_scheduler_guard_fallback_rebalance_and_occupied_pages() {
+    // 16 KV pages total at 64 tok/page; fixed band [0..6), elastic band [6..16).
+    let mut s = scheduler(4, 16, 4);
+    let mut scratch_shapes = std::collections::HashSet::new();
+    // Mark large prefill (512) as ScratchMode, leaving 256 as KvMode-safe fallback!
+    scratch_shapes.insert((GraphKind::Prefill, 1, 512, 0, 0));
+    s.set_elastic_vmm_guard(ElasticSchedulerGuard {
+        kv_fixed_pages: 6,
+        vram_pages: 16,
+        scratch_shapes,
+    });
+
+    // Zero elastic pages occupied initially -> fast-path empty list (0 PCIe copy!).
+    assert!(s.occupied_elastic_pages(6, 16).is_empty());
+    assert_eq!(s.free_fixed_page_count(6), 6);
+    assert_eq!(s.occupied_elastic_page_count(6, 16), 0);
+    assert!(!s.has_occupied_elastic_pages(6, 16));
+
+    // First request takes 4 pages [0..4) strictly below P_fixed=6.
+    let h1 = s.admit(spec(193, 1)).unwrap();
+    assert!(s.occupied_elastic_pages(6, 16).is_empty());
+    assert_eq!(s.free_fixed_page_count(6), 2);
+    assert!(!s.has_occupied_elastic_pages(6, 16));
+    init(&mut s, 1);
+    let step1 = s.plan().unwrap();
+    assert_eq!(step1.kind, GraphKind::Prefill);
+    assert!(!s.step_touches_elastic_pages(&step1, 6, 16));
+
+    // Second request (384 tokens -> 7 pages) takes remaining 2 fixed [4..6) + 5 elastic [6..11)!
+    let mut spec2 = spec(384, 1);
+    spec2.prompt[0] = 777;
+    let h2 = s.admit(spec2).unwrap();
+    assert_eq!(s.free_fixed_page_count(6), 0);
+    assert_eq!(s.occupied_elastic_page_count(6, 16), 5);
+    assert!(s.has_occupied_elastic_pages(6, 16));
+    assert_eq!(s.occupied_elastic_pages(6, 16), vec![6, 7, 8, 9, 10]);
+
+    // Cancel h1 -> frees [0..4), leaving h2 with unwritten reserved pages in [6..11).
+    s.cancel(h1).unwrap();
+    assert_eq!(s.free_fixed_page_count(6), 4);
+    assert_eq!(s.occupied_elastic_page_count(6, 16), 5);
+    init(&mut s, 2);
+    // Because h2 holds elastic pages [6..11), ScratchMode prefill(512) is masked out and
+    // scheduler falls back cleanly to KvMode-safe prefill(256)!
+    let step2 = s.plan().unwrap();
+    assert_eq!(step2.kind, GraphKind::Prefill);
+    assert_eq!(step2.token_capacity, 256);
+    assert!(s.step_touches_elastic_pages(&step2, 6, 16));
+
+    // Zero-copy rebalance swaps 4 of h2's unwritten elastic reserved pages into freed [0..4)!
+    s.rebalance_elastic_reserved_pages();
+    assert_eq!(s.free_fixed_page_count(6), 0);
+    assert_eq!(s.occupied_elastic_page_count(6, 16), 1);
+    assert_eq!(s.occupied_elastic_pages(6, 16).len(), 1);
+    s.cancel(h2).unwrap();
+    assert_eq!(s.free_fixed_page_count(6), 6);
+    assert_eq!(s.occupied_elastic_page_count(6, 16), 0);
+    assert!(!s.has_occupied_elastic_pages(6, 16));
+    assert!(s.occupied_elastic_pages(6, 16).is_empty());
+}
+
+fn publish_cold_request(
+    s: &mut RequestScheduler,
+    prompt_seed: u32,
+    prompt_tokens: usize,
+    fence: &mut u64,
+) -> CheckpointId {
+    let mut req = spec(prompt_tokens, 1);
+    req.prompt[0] = prompt_seed;
+    let h = s.admit(req).unwrap();
+    init(s, *fence);
+    *fence += 1;
+    loop {
+        let step = s.plan().unwrap();
+        let f = *fence;
+        *fence += 1;
+        s.commit(&step, Fence(f)).unwrap();
+        match step.kind {
+            GraphKind::Prefill => {
+                let lane = &step.lanes[0];
+                let end = lane.start_position + lane.tokens as u64;
+                let done = end as usize >= prompt_tokens;
+                let generated = s
+                    .complete(
+                        Fence(f),
+                        &records(h, f, end as i64, i64::from(done), if done { 42 } else { -1 }, 1),
+                        Default::default(),
+                    )
+                    .unwrap();
+                for token in generated {
+                    s.published_output(token.request, Fence(f)).unwrap();
+                }
+            }
+            GraphKind::Snapshot => {
+                s.complete(Fence(f), &state_records(s, &step, f), Default::default())
+                    .unwrap();
+                return s.finish(h).unwrap().expect("terminal checkpoint published");
+            }
+            other => panic!("unexpected step kind while publishing cold request: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn elastic_vmm_evicts_unpinned_fixed_cache_before_spilling_into_elastic_band() {
+    // 24 KV pages total at 64 tok/page: fixed band [0..12), elastic band [12..24).
+    // Snapshot aliases sit at the top of the fixed band (< kv_fixed_pages=12), matching
+    // cache_memory::Layout's fixed-band snapshot-alias boundary invariant.
+    let mut s = scheduler(4, 24, 8);
+    s.share_snapshot_pages(&[10..11, 11..12, 10..11, 11..12, 10..11, 11..12, 10..11, 11..12])
+        .unwrap();
+    let mut scratch_shapes = std::collections::HashSet::new();
+    scratch_shapes.insert((GraphKind::Prefill, 1, 512, 0, 0));
+    s.set_elastic_vmm_guard(ElasticSchedulerGuard {
+        kv_fixed_pages: 12,
+        vram_pages: 24,
+        scratch_shapes,
+    });
+
+    // Fill [0..12) with unpinned prefix-cache checkpoints: three 192-token prompts
+    // consume 3*3=9 KV pages + snapshot-backing pages in [10..12), leaving <6 free fixed pages
+    // while all 12 elastic pages [12..24) remain free.
+    let mut fence = 1u64;
+    let cp1 = publish_cold_request(&mut s, 1001, 192, &mut fence);
+    let cp2 = publish_cold_request(&mut s, 1002, 192, &mut fence);
+    let cp3 = publish_cold_request(&mut s, 1003, 192, &mut fence);
+    assert_ne!(cp1, cp2);
+    assert_ne!(cp2, cp3);
+    assert_eq!(s.stats().cached_checkpoints, 3);
+    assert_eq!(s.occupied_elastic_page_count(12, 24), 0);
+    assert!(
+        s.free_fixed_page_count(12) < 6,
+        "expected fixed band to have <6 free pages before subsequent cold prompt, got {}",
+        s.free_fixed_page_count(12)
+    );
+    assert!(
+        s.free_page_count() >= 12,
+        "elastic band [12..24) must still have ample free pages"
+    );
+
+    // Subsequent cold 320-token prompt needs 6 pages (5 prompt + 1 output). Even though
+    // free_pages.len() >= 6 via elastic pages, the scheduler must evict unpinned fixed-band
+    // prefix-cache entries first so all reserved pages stay strictly < kv_fixed_pages=12 and
+    // ScratchMode prefill(512) stays usable!
+    let evictions_before = s.stats().snapshot_evictions;
+    let mut cold = spec(320, 1);
+    cold.prompt[0] = 2001;
+    let h_cold = s.admit(cold).unwrap();
+    assert!(
+        s.stats().snapshot_evictions > evictions_before,
+        "expected unpinned fixed-band cache eviction before spilling into elastic band"
+    );
+    assert_eq!(
+        s.occupied_elastic_page_count(12, 24),
+        0,
+        "cold prompt fitting inside kv_fixed_pages must not spill into [12..24)"
+    );
+    assert!(
+        s.request(h_cold)
+            .unwrap()
+            .reserved_pages
+            .iter()
+            .all(|p| p.0 < 12),
+        "all reserved pages must stay strictly below kv_fixed_pages=12"
+    );
+    init(&mut s, fence);
+    fence += 1;
+    let prefill = s.plan().unwrap();
+    assert_eq!(prefill.kind, GraphKind::Prefill);
+    assert_eq!(
+        prefill.token_capacity, 512,
+        "ScratchMode 512-token prefill must remain selected (no KvMode 256 fallback)"
+    );
+    assert!(!s.step_touches_elastic_pages(&prefill, 12, 24));
+    s.cancel(h_cold).unwrap();
+
+    // Freed fixed pages return to the preferred fixed pool (< 12) and are reused first.
+    assert!(s.free_fixed_page_count(12) >= 6);
+    assert_eq!(s.occupied_elastic_page_count(12, 24), 0);
+
+    // Warm prefix hit protection: fill fixed band with three unpinned checkpoints, then admit a
+    // warm continuation matching the oldest surviving checkpoint (cp_a) whose tail needs extra
+    // fixed pages. cp_a is pinned and must be preserved while other unpinned checkpoints are
+    // evicted for fixed pages.
+    let cp_a = publish_cold_request(&mut s, 3001, 192, &mut fence);
+    let _cp_b = publish_cold_request(&mut s, 3002, 192, &mut fence);
+    let _cp_c = publish_cold_request(&mut s, 3003, 192, &mut fence);
+    assert!(
+        s.free_fixed_page_count(12) < 3,
+        "expected fixed band nearly full, got free_fixed={}",
+        s.free_fixed_page_count(12)
+    );
+    let mut warm = spec(320, 1);
+    warm.prompt[0] = 3001;
+    warm.prompt[192] = 9999;
+    let h_warm = s.admit(warm).unwrap();
+    assert_eq!(s.request(h_warm).unwrap().prefix(), Some(cp_a));
+    assert_eq!(s.request(h_warm).unwrap().reused_prompt_tokens(), 192);
+    assert_eq!(s.occupied_elastic_page_count(12, 24), 0);
+    assert!(
+        s.request(h_warm)
+            .unwrap()
+            .reserved_pages
+            .iter()
+            .all(|p| p.0 < 12)
+    );
+    s.cancel(h_warm).unwrap();
+
+    // Growable decode growth (`refill_reservations`): when a fixed-band decoding request needs
+    // another page while `free_fixed == 0` (filled by unpinned checkpoints) and elastic pages
+    // [12..24) are free, `refill_reservations` must evict unpinned fixed cache instead of
+    // spilling into [12..24).
+    s.reset_prefix_cache().unwrap();
+    assert_eq!(s.free_fixed_page_count(12), 12);
+    // 3 + 3 + 2 = 8 KV pages + 1 shared snapshot-backing page (10..11) = 9 fixed pages cached,
+    // leaving exactly 3 free fixed pages.
+    let _cp_d = publish_cold_request(&mut s, 4003, 192, &mut fence);
+    let _cp_e = publish_cold_request(&mut s, 4004, 192, &mut fence);
+    let _cp_f = publish_cold_request(&mut s, 4005, 128, &mut fence);
+    assert_eq!(s.free_fixed_page_count(12), 3);
+    assert_eq!(s.occupied_elastic_page_count(12, 24), 0);
+    // Admit growable 127-token prompt (reserves 3 pages: 127 + 64 = 191 -> 3 pages), consuming
+    // the last 3 free fixed pages so free_fixed == 0 while all 12 elastic pages are free!
+    let mut grow = spec(127, 128);
+    grow.prompt[0] = 4002;
+    grow.growable_output = true;
+    let h_grow = s.admit(grow).unwrap();
+    assert_eq!(s.free_fixed_page_count(12), 0);
+    assert_eq!(s.occupied_elastic_page_count(12, 24), 0);
+    init(&mut s, fence);
+    fence += 1;
+    let evictions_before_grow = s.stats().snapshot_evictions;
+    // Complete Prefill (and any prompt boundary Snapshot) so h_grow enters RequestPhase::Decode
+    // at consumed=127, where refill_reservations wants 193.div_ceil(64) = 4 pages (+1 beyond its
+    // 3 pages) while free_fixed == 0 and all 12 elastic pages are free!
+    let step = s.plan().unwrap();
+    assert_eq!(step.kind, GraphKind::Prefill);
+    s.commit(&step, Fence(fence)).unwrap();
+    let generated = s
+        .complete(
+            Fence(fence),
+            &records(h_grow, fence, 127, 1, 7, 1),
+            Default::default(),
+        )
+        .unwrap();
+    for token in generated {
+        s.published_output(token.request, Fence(fence)).unwrap();
+    }
+    fence += 1;
+    if s.request(h_grow).unwrap().phase == RequestPhase::Snapshot {
+        let snap = s.plan().unwrap();
+        assert_eq!(snap.kind, GraphKind::Snapshot);
+        s.commit(&snap, Fence(fence)).unwrap();
+        s.complete(Fence(fence), &state_records(&s, &snap, fence), Default::default())
+            .unwrap();
+    }
+    assert_eq!(s.request(h_grow).unwrap().phase, RequestPhase::Decode);
+    assert!(
+        s.stats().snapshot_evictions > evictions_before_grow,
+        "refill_reservations must evict unpinned fixed cache instead of spilling to elastic"
+    );
+    assert_eq!(
+        s.occupied_elastic_page_count(12, 24),
+        0,
+        "growable decode refill_reservations must keep all grown pages strictly < kv_fixed_pages"
+    );
+    assert!(
+        s.request(h_grow)
+            .unwrap()
+            .pages()
+            .chain(s.request(h_grow).unwrap().reserved_pages.iter().copied())
+            .all(|p| p.0 < 12)
+    );
+    s.cancel(h_grow).unwrap();
+}
+
+#[test]
+fn elastic_vmm_spills_into_elastic_band_when_live_demand_exceeds_fixed_band() {
+    // 24 KV pages total at 64 tok/page: fixed band [0..12), elastic band [12..24).
+    let mut s = scheduler(4, 24, 8);
+    let mut scratch_shapes = std::collections::HashSet::new();
+    scratch_shapes.insert((GraphKind::Prefill, 1, 512, 0, 0));
+    s.set_elastic_vmm_guard(ElasticSchedulerGuard {
+        kv_fixed_pages: 12,
+        vram_pages: 24,
+        scratch_shapes,
+    });
+
+    // Publish one small 2-page unpinned checkpoint in [0..2).
+    let mut fence = 1u64;
+    let _small_cp = publish_cold_request(&mut s, 5001, 128, &mut fence);
+    assert_eq!(s.free_fixed_page_count(12), 10);
+    assert_eq!(s.occupied_elastic_page_count(12, 24), 0);
+
+    // Admit two live concurrent requests consuming all 10 remaining fixed pages [2..12).
+    let mut live1 = spec(256, 1); // 5 pages
+    live1.prompt[0] = 5002;
+    let h1 = s.admit(live1).unwrap();
+    let mut live2 = spec(256, 1); // 5 pages
+    live2.prompt[0] = 5003;
+    let h2 = s.admit(live2).unwrap();
+    assert_eq!(s.free_fixed_page_count(12), 0);
+    assert_eq!(s.occupied_elastic_page_count(12, 24), 0);
+
+    // Admit a 3rd concurrent request needing 6 pages (320 tokens + 1 output). Even evicting
+    // the 2-page unpinned checkpoint could only yield 2 < 6 fixed pages, so live demand
+    // genuinely exceeds kv_fixed_pages=12. Admission must succeed by spilling into [12..24)
+    // WITHOUT wastefully evicting the 2-page cached prefix!
+    let evictions_before = s.stats().snapshot_evictions;
+    let mut live3 = spec(320, 1);
+    live3.prompt[0] = 5004;
+    let h3 = s.admit(live3).unwrap();
+    assert_eq!(
+        s.stats().snapshot_evictions,
+        evictions_before,
+        "must not wastefully evict cached fixed-band prefix when live demand still forces elastic spill"
+    );
+    assert_eq!(s.occupied_elastic_page_count(12, 24), 6);
+    assert!(s.has_occupied_elastic_pages(12, 24));
+    assert_eq!(s.occupied_elastic_pages(12, 24), vec![12, 13, 14, 15, 16, 17]);
+
+    // Initialize all 3 requests; cancel h1/h2 only AFTER checking h3's fallback shape.
+    init(&mut s, fence);
+    s.cancel(h1).unwrap();
+    s.cancel(h2).unwrap();
+    // h1 and h2 returned 10 fixed pages [2..12) to the preferred fixed pool!
+    assert_eq!(s.free_fixed_page_count(12), 10);
+    // h3 holds elastic pages [12..18), so ScratchMode 512 is masked out -> KvMode fallback 256.
+    let step3 = s.plan().unwrap();
+    assert_eq!(step3.kind, GraphKind::Prefill);
+    assert_eq!(step3.token_capacity, 256);
+    assert!(s.step_touches_elastic_pages(&step3, 12, 24));
+
+    // A new small request allocates from the returned fixed pages [2..12), never from [18..24).
+    let mut small = spec(128, 1);
+    small.prompt[0] = 5005;
+    let h4 = s.admit(small).unwrap();
+    assert!(
+        s.request(h4)
+            .unwrap()
+            .reserved_pages
+            .iter()
+            .all(|p| p.0 < 12),
+        "freed fixed pages must be allocated before remaining elastic pages"
+    );
+    assert_eq!(s.occupied_elastic_page_count(12, 24), 6);
+
+    s.cancel(h4).unwrap();
+    s.cancel(h3).unwrap();
+    assert_eq!(s.occupied_elastic_page_count(12, 24), 0);
+}
+
+#[test]
+fn elastic_vmm_fixed_headroom_cache_is_constant_during_steady_decode_and_sizes_to_fixed_band() {
+    // 256 total KV pages, fixed band [0..12), elastic band [12..256).
+    let mut s = scheduler(4, 256, 8);
+    let mut scratch_shapes = std::collections::HashSet::new();
+    scratch_shapes.insert((GraphKind::Prefill, 1, 512, 0, 0));
+    s.set_elastic_vmm_guard(ElasticSchedulerGuard {
+        kv_fixed_pages: 12,
+        vram_pages: 256,
+        scratch_shapes,
+    });
+
+    // Publish two unpinned fixed-band checkpoints occupying 6 fixed pages [0..6),
+    // leaving 6 free fixed pages.
+    let mut fence = 1u64;
+    let cp1 = publish_cold_request(&mut s, 6001, 192, &mut fence);
+    let _cp2 = publish_cold_request(&mut s, 6002, 192, &mut fence);
+    assert_eq!(s.free_fixed_page_count(12), 6);
+
+    // First probe below free_fixed populates the reclaimable-count cache with exactly 1 projection
+    // and sizes scratch.available strictly to kv_fixed_pages (12), never limits.pages (256).
+    cache_memory::FIXED_HEADROOM_PROJECTIONS.set(0);
+    assert!(s.has_fixed_page_headroom(12, 10));
+    assert_eq!(cache_memory::FIXED_HEADROOM_PROJECTIONS.get(), 1);
+    assert_eq!(
+        s.projection_scratch.borrow().available.len(),
+        12,
+        "has_fixed_page_headroom must size projection scratch to kv_fixed_pages, not limits.pages"
+    );
+    let epoch_before = s.cache().immediate_evict_epoch();
+    let snap_epoch_before = s.snapshot_backing_epoch;
+    let cached_before = s.fixed_headroom_cache.get();
+    assert_eq!(
+        cached_before,
+        Some(((epoch_before, snap_epoch_before, 12), 6))
+    );
+
+    // Steady-state decode allocations (pop/insert fixed pages) AND fence advances past
+    // max_checkpoint_fence MUST incur ZERO projection recomputations even while free_fixed < min_pages!
+    let mut popped = Vec::new();
+    for step in 0..4 {
+        let p = s.pop_free_page().unwrap();
+        assert!(p.0 < 12);
+        popped.push(p);
+        s.cache.advance_completed(Fence(fence + step + 1)).unwrap();
+        let expected_total = s.free_fixed_page_count(12) + 6;
+        assert!(s.has_fixed_page_headroom(12, expected_total));
+        assert!(!s.has_fixed_page_headroom(12, expected_total + 1));
+    }
+    assert_eq!(
+        cache_memory::FIXED_HEADROOM_PROJECTIONS.get(),
+        1,
+        "steady-state decode fixed-page allocations must incur zero projection recomputations"
+    );
+    assert_eq!(s.cache().immediate_evict_epoch(), epoch_before);
+    assert_eq!(s.snapshot_backing_epoch, snap_epoch_before);
+    assert_eq!(s.fixed_headroom_cache.get(), cached_before);
+
+    // Returning popped fixed pages also keeps the cached reclaimable count valid (0 recomputations).
+    for p in popped {
+        assert!(s.insert_free_page(p));
+    }
+    assert!(s.has_fixed_page_headroom(12, 12));
+    assert_eq!(cache_memory::FIXED_HEADROOM_PROJECTIONS.get(), 1);
+
+    // Arbitrary kv_fixed_pages boundary larger than guard.kv_fixed_pages updates cleanly via key.
+    assert!(s.has_fixed_page_headroom(16, 16));
+    assert_eq!(s.free_fixed_page_count(16), 10);
+
+    // Pinning cp1 bumps immediate_evict_epoch and immediately updates headroom (6 free + 3 reclaimable = 9 < 10).
+    s.cache.pin(cp1).unwrap();
+    assert_ne!(s.cache().immediate_evict_epoch(), epoch_before);
+    assert!(
+        !s.has_fixed_page_headroom(12, 10),
+        "pinning cp1 (3 fixed pages) leaves only 9 fixed pages available (< 10)"
+    );
+    assert_eq!(s.projection_scratch.borrow().available.len(), 12);
+
+    // Unpinning cp1 bumps immediate_evict_epoch and restores headroom == true.
+    let epoch_pinned = s.cache().immediate_evict_epoch();
+    s.cache.unpin(cp1).unwrap();
+    assert_ne!(s.cache().immediate_evict_epoch(), epoch_pinned);
+    assert!(s.has_fixed_page_headroom(12, 10));
+}
+
+#[test]
+fn elastic_vmm_fixed_band_eviction_respects_gdsf_priority_order() {
+    use crate::cache::{CheckpointCost, PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    // 32 pages total: fixed band [0..12), elastic band [12..32).
+    let mut s = scheduler(4, 32, 8);
+    let mut scratch_shapes = std::collections::HashSet::new();
+    scratch_shapes.insert((GraphKind::Prefill, 1, 512, 0, 0));
+    s.set_elastic_vmm_guard(ElasticSchedulerGuard {
+        kv_fixed_pages: 12,
+        vram_pages: 32,
+        scratch_shapes,
+    });
+
+    // Helper to publish a ready unpinned leaf with explicit pages and recompute cost.
+    let publish_leaf = |s: &mut RequestScheduler,
+                        seed: u32,
+                        pages: &[u32],
+                        prefill_ns: u64,
+                        reused: bool| {
+        let tokens = vec![seed; pages.len() * 64];
+        let consumed = tokens.len() as u64;
+        let mut history = PrefixHistory::new(s.identity);
+        history.append(&tokens, &[]).unwrap();
+        let snap = s.reserve_snapshot(0).unwrap();
+        let tail_pages: Vec<PageId> = pages
+            .iter()
+            .map(|&p| {
+                assert!(s.remove_free_page(PageId(p)));
+                PageId(p)
+            })
+            .collect();
+        let id = s
+            .cache
+            .publish_with_retention_and_cost(
+                &history,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: consumed,
+                    tail_pages,
+                    snapshot: StateSnapshot {
+                        id: snap,
+                        consumed_tokens: consumed,
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Endpoint,
+                1,
+                true,
+                CheckpointCost {
+                    prefill_ns,
+                    snapshot_backing_pages: 0,
+                    host_restore_ns: None,
+                },
+            )
+            .unwrap()
+            .id();
+        if reused {
+            s.cache.touch_hit(id, 10).unwrap();
+        }
+        id
+    };
+
+    // Case 1: Brand-new hot 1-page fixed checkpoint A (reused, 1_000_000_000 ns) vs stale
+    // 8-page elastic checkpoint B (1_000 ns, not reused). Fixed-band eviction must NOT invert
+    // GDSF by destroying hot A ahead of ancient B!
+    let cp_a = publish_leaf(&mut s, 9001, &[0], 1_000_000_000, true);
+    let cp_b = publish_leaf(&mut s, 9002, &[12, 13, 14, 15, 16, 17, 18, 19], 1_000, false);
+    let mut prefix_state = None;
+    let first_evicted = s.evict_for_fixed_band_cached(12, &mut prefix_state);
+    assert_eq!(first_evicted.retired.len(), 1);
+    assert_eq!(
+        first_evicted.retired[0].checkpoint, cp_b,
+        "stale multi-page elastic checkpoint B must be evicted before brand-new hot fixed checkpoint A"
+    );
+    assert!(s.cache.checkpoint(cp_a).is_ok());
+
+    // Case 2: Equal-cost fixed-band leaf C_fixed vs elastic-only leaf C_elastic -> 2x fixed-band
+    // preference cleanly picks C_fixed first.
+    let update = s.cache.advance_completed(s.completed).unwrap();
+    s.apply_completion(update);
+    s.reset_prefix_cache().unwrap();
+    let cp_elastic = publish_leaf(&mut s, 9003, &[12, 13, 14, 15], 10_000, false);
+    let cp_fixed = publish_leaf(&mut s, 9004, &[0, 1, 2, 3], 10_000, false);
+    let mut prefix_state = None;
+    let picked = s.evict_for_fixed_band_cached(12, &mut prefix_state);
+    assert_eq!(picked.retired.len(), 1);
+    assert_eq!(
+        picked.retired[0].checkpoint, cp_fixed,
+        "equal-GDSF fixed-band checkpoint must be preferred over elastic-only checkpoint"
+    );
+    assert!(s.cache.checkpoint(cp_elastic).is_ok());
+
+    // Case 3: Cost per fixed page freed — X holds 1 fixed + 7 elastic pages (cost/fixed = 10_000)
+    // vs Y holding 4 fixed pages (cost/fixed = 2_500); Y must be evicted before X.
+    let update = s.cache.advance_completed(s.completed).unwrap();
+    s.apply_completion(update);
+    s.reset_prefix_cache().unwrap();
+    let cp_x = publish_leaf(&mut s, 9005, &[0, 12, 13, 14, 15, 16, 17, 18], 10_000, false);
+    let cp_y = publish_leaf(&mut s, 9006, &[1, 2, 3, 4], 10_000, false);
+    let mut prefix_state = None;
+    let picked = s.evict_for_fixed_band_cached(12, &mut prefix_state);
+    assert_eq!(picked.retired.len(), 1);
+    assert_eq!(
+        picked.retired[0].checkpoint, cp_y,
+        "multi-fixed-page checkpoint Y must outrank single-fixed-page mixed checkpoint X"
+    );
+    assert!(s.cache.checkpoint(cp_x).is_ok());
+}
+
+#[test]
+fn elastic_vmm_terminal_prefill_chunks_down_to_kv_mode_safe_terminal_fallback() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    // Fixed band [0..6), elastic band [6..20). Both Prefill(512) and TerminalPrefill(512) are in
+    // scratch_shapes, while Prefill(256) and TerminalPrefill(256) are KvMode-safe fallbacks.
+    let mut s = scheduler(4, 20, 8);
+    s.prefill_graphs(&[256, 512]).unwrap();
+    s.terminal_prefill_graphs(&[256, 512]).unwrap();
+    let mut graphs = duration_graphs(4);
+    for &capacity in &[256usize, 512] {
+        graphs.push(GraphDescriptor {
+            grammar_delivery: false,
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("terminal-prefill-{capacity}"),
+            kind: GraphKind::TerminalPrefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 600 + capacity,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: (capacity as u64 / 64 + 1) * 1_000_000,
+            input_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    let mut scratch_shapes = std::collections::HashSet::new();
+    scratch_shapes.insert((GraphKind::Prefill, 1, 512, 0, 0));
+    scratch_shapes.insert((GraphKind::TerminalPrefill, 1, 512, 0, 0));
+    s.set_elastic_vmm_guard(ElasticSchedulerGuard {
+        kv_fixed_pages: 6,
+        vram_pages: 20,
+        scratch_shapes,
+    });
+
+    // Occupy all 6 fixed pages with blocker so the 384-token request lands in the elastic band.
+    let mut blocker = spec(320, 1); // 6 pages
+    blocker.prompt[0] = 8001;
+    let h_block = s.admit(blocker).unwrap();
+    let mut elastic_req = spec(384, 1); // 7 elastic pages
+    elastic_req.prompt[0] = 8002;
+    let h_el = s.admit(elastic_req).unwrap();
+    assert!(s.request(h_el).unwrap().elastic_page_count > 0);
+    init(&mut s, 1);
+    s.cancel(h_block).unwrap();
+
+    // Step 1: remaining=384 -> TerminalPrefill(512) is elastic-blocked, so scheduler chunks down
+    // cleanly via KvMode-safe Prefill(256).
+    let step1 = s.plan().unwrap();
+    assert_eq!(step1.kind, GraphKind::Prefill);
+    assert_eq!(step1.token_capacity, 256);
+    assert_eq!(step1.lanes[0].request, h_el);
+    assert_eq!(step1.lanes[0].tokens, 256);
+    s.commit(&step1, Fence(2)).unwrap();
+    let _ = s
+        .complete(
+            Fence(2),
+            &records(h_el, 2, 256, 0, -1, 1),
+            Default::default(),
+        )
+        .unwrap();
+
+    // Step 2: remaining=128 <= 256 -> prefill_requires_terminal_completion_from returns true
+    // for KvMode-safe TerminalPrefill(256) and completes the request terminally!
+    let step2 = s.plan().unwrap();
+    assert_eq!(step2.kind, GraphKind::TerminalPrefill);
+    assert_eq!(step2.token_capacity, 256);
+    assert_eq!(step2.lanes[0].request, h_el);
+    assert_eq!(step2.lanes[0].tokens, 128);
+    s.commit(&step2, Fence(3)).unwrap();
+    let generated = s
+        .complete(
+            Fence(3),
+            &records(h_el, 3, 384, 1, 42, 1),
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(generated.len(), 1);
+    for token in generated {
+        s.published_output(token.request, Fence(3)).unwrap();
+    }
+    s.cancel(h_el).unwrap();
+}
+
+#[test]
+fn elastic_vmm_request_elastic_page_count_tracks_lifecycle_and_vision_bypasses_elastic_block() {
+    // 24 KV pages total at 64 tok/page: fixed band [0..10), elastic band [10..24).
+    let mut s = scheduler(4, 24, 8);
+    let mut scratch_shapes = std::collections::HashSet::new();
+    scratch_shapes.insert((GraphKind::Prefill, 1, 512, 0, 0));
+    scratch_shapes.insert((GraphKind::Vision, 1, 0, 0, 0));
+    s.set_elastic_vmm_guard(ElasticSchedulerGuard {
+        kv_fixed_pages: 10,
+        vram_pages: 24,
+        scratch_shapes,
+    });
+
+    // Request 1 fills all 10 fixed pages [0..10).
+    let mut fixed_req = spec(576, 1); // 10 pages
+    fixed_req.prompt[0] = 7001;
+    let h_fixed = s.admit(fixed_req).unwrap();
+    assert_eq!(s.free_fixed_page_count(10), 0);
+    {
+        let r = s.request(h_fixed).unwrap();
+        assert_eq!(r.elastic_page_count, 0);
+        assert!(!s.request_uses_elastic_pages(r, 10, 24));
+    }
+
+    // Request 2 spills completely into elastic band [10..15).
+    let mut spill_req = spec(256, 1); // 5 pages
+    spill_req.prompt[0] = 7002;
+    let h_spill = s.admit(spill_req).unwrap();
+    {
+        let r = s.request(h_spill).unwrap();
+        assert_eq!(r.elastic_page_count, 5);
+        assert!(s.request_uses_elastic_pages(r, 10, 24));
+        // Prefill(512) in ScratchMode is blocked for elastic-owning request...
+        assert!(s.elastic_blocks_request(r, GraphKind::Prefill, 1, 512, 0, 0));
+        // ...whereas pure Vision encoder does not access KV planes and stays eligible!
+        assert!(!s.elastic_blocks_request(r, GraphKind::Vision, 1, 0, 0, 0));
+    }
+
+    let synthetic_vision_step = ScheduledStep {
+        kind: GraphKind::Vision,
+        batch_capacity: 1,
+        token_capacity: 0,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: h_spill,
+            start_position: 0,
+            tokens: 0,
+        }],
+        requires_feedback: false,
+    };
+    assert!(
+        !s.step_touches_elastic_pages(&synthetic_vision_step, 10, 24),
+        "Vision step must not be blocked by occupied elastic KV pages"
+    );
+    let mut synthetic_prefill_step = synthetic_vision_step;
+    synthetic_prefill_step.kind = GraphKind::Prefill;
+    synthetic_prefill_step.token_capacity = 512;
+    assert!(s.step_touches_elastic_pages(&synthetic_prefill_step, 10, 24));
+
+    // Rebalance moves all 5 unwritten elastic reserved pages into freed fixed pages [0..10).
+    let mut fence = 1u64;
+    init(&mut s, fence);
+    fence += 1;
+    s.cancel(h_fixed).unwrap();
+    assert_eq!(s.free_fixed_page_count(10), 10);
+    s.rebalance_elastic_reserved_pages();
+    {
+        let r = s.request(h_spill).unwrap();
+        assert_eq!(r.elastic_page_count, 0);
+        assert!(!s.request_uses_elastic_pages(r, 10, 24));
+    }
+    s.cancel(h_spill).unwrap();
+
+    // Verify growable request lifecycle across reserved -> private -> refill_reservations -> finish_early.
+    let mut blocker = spec(576, 1); // consumes all 10 fixed pages [0..10)
+    blocker.prompt[0] = 7003;
+    let h_block = s.admit(blocker).unwrap();
+    let mut grow = spec(127, 128); // reserves 3 elastic pages [10..13)
+    grow.prompt[0] = 7004;
+    grow.growable_output = true;
+    let h_grow = s.admit(grow).unwrap();
+    assert_eq!(s.request(h_grow).unwrap().elastic_page_count, 3);
+    init(&mut s, fence);
+    fence += 1;
+
+    // Complete prefill (moves reserved -> private, then refill_reservations adds +1 elastic page).
+    let step = s.plan().unwrap();
+    assert_eq!(step.kind, GraphKind::Prefill);
+    let lane_req = step.lanes[0].request;
+    let target_req = if lane_req == h_grow { h_grow } else { h_block };
+    if target_req == h_block {
+        // Cancel blocker after h_grow starts or complete h_block? Keep h_block fixed-band so
+        // refill_reservations for h_grow allocates from elastic band [10..24)!
+        s.commit(&step, Fence(fence)).unwrap();
+        let lane = &step.lanes[0];
+        let end = lane.start_position + lane.tokens as u64;
+        let _ = s
+            .complete(
+                Fence(fence),
+                &records(h_block, fence, end as i64, 0, -1, 1),
+                Default::default(),
+            )
+            .unwrap();
+        fence += 1;
+    } else {
+        s.commit(&step, Fence(fence)).unwrap();
+        let generated = s
+            .complete(
+                Fence(fence),
+                &records(h_grow, fence, 127, 1, 7, 1),
+                Default::default(),
+            )
+            .unwrap();
+        for token in generated {
+            s.published_output(token.request, Fence(fence)).unwrap();
+        }
+        fence += 1;
+    }
+
+    // Drive h_grow through Prefill (if not already done) into Decode.
+    while s.request(h_grow).unwrap().phase == RequestPhase::Prefill
+        || s.request(h_grow).unwrap().phase == RequestPhase::Snapshot
+    {
+        let step = s.plan().unwrap();
+        s.commit(&step, Fence(fence)).unwrap();
+        let lane = &step.lanes[0];
+        if step.kind == GraphKind::Snapshot {
+            s.complete(Fence(fence), &state_records(&s, &step, fence), Default::default())
+                .unwrap();
+        } else if lane.request == h_grow {
+            let generated = s
+                .complete(
+                    Fence(fence),
+                    &records(h_grow, fence, 127, 1, 7, 1),
+                    Default::default(),
+                )
+                .unwrap();
+            for token in generated {
+                s.published_output(token.request, Fence(fence)).unwrap();
+            }
+        } else {
+            let end = lane.start_position + lane.tokens as u64;
+            let _ = s
+                .complete(
+                    Fence(fence),
+                    &records(lane.request, fence, end as i64, 0, -1, 1),
+                    Default::default(),
+                )
+                .unwrap();
+        }
+        fence += 1;
+    }
+    {
+        let r = s.request(h_grow).unwrap();
+        assert_eq!(r.phase, RequestPhase::Decode);
+        assert_eq!(r.elastic_page_count, 4);
+        assert!(s.request_uses_elastic_pages(r, 10, 24));
+    }
+
+    // Advance one decode token on h_grow so consumed_tokens > prefix_tokens, then verify
+    // finish_early drops unused reserved_pages and decrements elastic_page_count accurately.
+    while s.request(h_grow).unwrap().consumed_tokens <= 127 {
+        let step = s.plan().unwrap();
+        s.commit(&step, Fence(fence)).unwrap();
+        if step.kind == GraphKind::Decode {
+            let generated = s
+                .complete(
+                    Fence(fence),
+                    &records(h_grow, fence, 128, 2, 8, 1),
+                    Default::default(),
+                )
+                .unwrap();
+            for token in generated {
+                s.published_output(token.request, Fence(fence)).unwrap();
+            }
+        } else if step.kind == GraphKind::Snapshot {
+            s.complete(Fence(fence), &state_records(&s, &step, fence), Default::default())
+                .unwrap();
+        } else {
+            let lane = &step.lanes[0];
+            let end = lane.start_position + lane.tokens as u64;
+            let done = end >= 576;
+            let generated = s
+                .complete(
+                    Fence(fence),
+                    &records(
+                        lane.request,
+                        fence,
+                        end as i64,
+                        i64::from(done),
+                        if done { 9 } else { -1 },
+                        1,
+                    ),
+                    Default::default(),
+                )
+                .unwrap();
+            for token in generated {
+                s.published_output(token.request, Fence(fence)).unwrap();
+            }
+        }
+        fence += 1;
+    }
+    let elastic_before_finish_early = s.request(h_grow).unwrap().elastic_page_count;
+    assert!(!s.request(h_grow).unwrap().reserved_pages.is_empty());
+    s.finish_early(h_grow, false).unwrap();
+    {
+        let r = s.request(h_grow).unwrap();
+        assert!(r.reserved_pages.is_empty());
+        assert_eq!(
+            r.elastic_page_count,
+            RequestScheduler::count_request_elastic_pages(r, 10, 24)
+        );
+        assert!(r.elastic_page_count < elastic_before_finish_early);
+        assert!(s.request_uses_elastic_pages(r, 10, 24));
+    }
+    s.cancel(h_grow).unwrap();
+    s.cancel(h_block).unwrap();
+    s.reset_prefix_cache().unwrap();
+    assert_eq!(s.occupied_elastic_page_count(10, 24), 0);
+}
+
+#[test]
 fn idle_checkpoint_device_demotion_frees_device_vram_and_preserves_prefix_lookup() {
     let mut s = scheduler(4, 16, 4);
     s.set_device_pages(6);

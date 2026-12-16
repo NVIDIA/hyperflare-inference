@@ -35,6 +35,21 @@ their outputs as opaque values that remain fixed during serving. Core graph
 selection retains referenced producers and their executable resources and prunes
 unused producers. Tuning storage remains owned through execution drain.
 
+## Phase-elastic scratch/KV VMM control
+
+When `--elastic-scratch-vmm` is active on a single-host discrete core with an
+eligible pure-scratch slab and a `KvMode`-safe prefill fallback graph,
+`ExecutionManifest.elastic_vmm` carries `ElasticVmmManifest` (`kv_fixed_pages`,
+`vram_pages`, `elastic_granules`, per-graph `needs_elastic_scratch` boolean
+mask matching `graphs.len()`, and the local rank's `ElasticVmmRankControl`).
+All ranks must agree on `(kv_fixed_pages, vram_pages, elastic_granules,
+needs_elastic_scratch)` across `ExecutionManifest::validate`, `wire::layout`,
+and threaded rank layout checks. Multi-rank phase transitions (`KvMode` <->
+`ScratchMode`) execute in lockstep across local controllers after draining
+in-flight streams; any partial rank failure attempts rollback to the prior
+consensus phase, and divergent rank phases fail closed (`elastic_phase() ==
+None`) before further graph launch.
+
 ## Persistent worker graphs
 
 `Execution.persistent_workers` (`PersistentWorker`, field 8 in

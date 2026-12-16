@@ -45,7 +45,8 @@ mod tests;
 
 pub use manifest::{
     ABI_VERSION, AsyncTransferHealth, BufferDescriptor, CollectiveHandle, CollectiveTransport,
-    Dtype, ExecutionManifest, GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind,
+    Dtype, ElasticPhase, ElasticVmmManifest, ElasticVmmRankControl, ElasticVmmStats,
+    ExecutionManifest, GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind,
     OutputReadback, PersistentWorkerControl, PersistentWorkerDescriptor, PersistentWorkerReader,
     PersistentWorkerSnapshot, PrefixAllocation, InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS,
     DEFAULT_COMPLETION_TOKEN_CAPACITY, COMPLETION_METADATA_FIELDS,

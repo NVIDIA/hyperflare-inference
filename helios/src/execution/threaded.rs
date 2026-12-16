@@ -2005,6 +2005,16 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
         && a.tuning_graphs.iter().zip(&b.tuning_graphs).all(|(a, b)| {
             a.name == b.name && a.outputs == b.outputs && a.status_buffer == b.status_buffer
         })
+        && match (&a.elastic_vmm, &b.elastic_vmm) {
+            (None, None) => true,
+            (Some(ea), Some(eb)) => {
+                ea.kv_fixed_pages == eb.kv_fixed_pages
+                    && ea.vram_pages == eb.vram_pages
+                    && ea.elastic_granules == eb.elastic_granules
+                    && ea.needs_elastic_scratch == eb.needs_elastic_scratch
+            }
+            _ => false,
+        }
         && a.graphs.len() == b.graphs.len()
         && a.buffers.iter().zip(&b.buffers).all(|(a, b)| {
             a.name == b.name
@@ -2142,6 +2152,35 @@ mod tests {
             }
             assert!(!same_layout(&root, &peer), "mutation {mutation}");
         }
+    }
+
+    #[test]
+    fn elastic_vmm_rank_layout_matches_requires_identical_boundary_and_mask() {
+        let mut root = super::super::tests::manifest();
+        root.elastic_vmm = Some(super::super::ElasticVmmManifest {
+            kv_fixed_pages: 12_000,
+            vram_pages: 18_000,
+            elastic_granules: 323,
+            needs_elastic_scratch: vec![false; root.graphs.len()],
+            controller: None,
+        });
+        let mut peer = root.clone();
+        assert!(same_layout(&root, &peer));
+
+        peer.elastic_vmm.as_mut().unwrap().kv_fixed_pages = 11_999;
+        assert!(!same_layout(&root, &peer));
+
+        let mut peer = root.clone();
+        peer.elastic_vmm.as_mut().unwrap().elastic_granules = 324;
+        assert!(!same_layout(&root, &peer));
+
+        let mut peer = root.clone();
+        peer.elastic_vmm.as_mut().unwrap().needs_elastic_scratch[0] = true;
+        assert!(!same_layout(&root, &peer));
+
+        let mut peer = root.clone();
+        peer.elastic_vmm = None;
+        assert!(!same_layout(&root, &peer));
     }
 
     #[test]

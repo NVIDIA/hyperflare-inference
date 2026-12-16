@@ -108,6 +108,26 @@ pub(super) trait Files: Sync {
     fn span<'a>(&self, core: &'a Core, key: &str) -> crate::Result<&'a wire::Span>;
     fn source(&self, span: &wire::Span) -> crate::Result<(&PayloadFile, u64)>;
     fn read(&self, core: &Core, key: &str) -> crate::Result<Vec<u8>>;
+    /// Read `nbytes` starting at `offset` within resource `key`, avoiding materializing large
+    /// container spans when scanning small initialized allocations.
+    fn read_slice(
+        &self,
+        core: &Core,
+        key: &str,
+        offset: u64,
+        nbytes: usize,
+    ) -> crate::Result<Vec<u8>> {
+        let bytes = self.read(core, key)?;
+        let start = usize::try_from(offset)
+            .map_err(|_| invalid("resource slice offset exceeds usize"))?;
+        let end = start
+            .checked_add(nbytes)
+            .ok_or_else(|| invalid("resource slice range overflow"))?;
+        let slice = bytes
+            .get(start..end)
+            .ok_or_else(|| invalid("resource slice exceeds resource bounds"))?;
+        Ok(slice.to_vec())
+    }
     fn records<'a>(&'a self, core: &Core, key: &str) -> crate::Result<RecordReader<'a>>;
     fn path(&self) -> &std::path::Path;
     /// Index of the container holding `span` in this source's pinned-file order.

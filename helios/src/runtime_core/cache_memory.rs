@@ -34,6 +34,7 @@ struct Chunk {
     row_offset: u64,
     row_bytes: u64,
     tier: ChunkTier,
+    elastic: bool,
 }
 
 impl Chunk {
@@ -253,22 +254,58 @@ impl Layout {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn elastic_chunk_count(&self) -> usize {
+        self.chunks.iter().filter(|c| c.elastic).count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_no_elastic_snapshot_alias(&self) -> bool {
+        self.chunks
+            .iter()
+            .filter(|c| c.elastic)
+            .all(|c| c.row_bytes == 0 && c.tier == ChunkTier::Device && c.bytes == self.alignment)
+    }
+
+    #[cfg(test)]
     pub fn new(
         geometry: &CacheGeometry,
         execution: u64,
         alignments: &[u64],
         row_alignment: u64,
     ) -> Result<Self> {
-        let mut layout = Self::unmerged(geometry, execution, alignments, row_alignment)?;
+        Self::new_with_elastic(geometry, execution, alignments, row_alignment, None)
+    }
+
+    pub(super) fn new_with_elastic(
+        geometry: &CacheGeometry,
+        execution: u64,
+        alignments: &[u64],
+        row_alignment: u64,
+        elastic_ranges: Option<&[(u64, u64)]>,
+    ) -> Result<Self> {
+        let mut layout =
+            Self::unmerged_with_elastic(geometry, execution, alignments, row_alignment, elastic_ranges)?;
         layout.pack_rows(geometry)?;
         Ok(layout)
     }
 
+    #[cfg(test)]
     fn unmerged(
         geometry: &CacheGeometry,
         execution: u64,
         alignments: &[u64],
         row_alignment: u64,
+    ) -> Result<Self> {
+        Self::unmerged_with_elastic(geometry, execution, alignments, row_alignment, None)
+    }
+
+    fn unmerged_with_elastic(
+        geometry: &CacheGeometry,
+        execution: u64,
+        alignments: &[u64],
+        row_alignment: u64,
+        elastic_ranges: Option<&[(u64, u64)]>,
     ) -> Result<Self> {
         if alignments.len() != geometry.planes.len()
             || alignments
@@ -286,15 +323,31 @@ impl Layout {
         } else {
             (geometry.row.unit_bytes / geometry.page_bytes() / 8).clamp(1, 32)
         };
-        Self::grouped(geometry, execution, row_alignment, group)
+        Self::grouped_with_elastic(geometry, execution, row_alignment, group, elastic_ranges)
     }
 
+    #[cfg(test)]
     fn grouped(
         geometry: &CacheGeometry,
         execution: u64,
         row_alignment: u64,
         group: u64,
     ) -> Result<Self> {
+        Self::grouped_with_elastic(geometry, execution, row_alignment, group, None)
+    }
+
+    fn grouped_with_elastic(
+        geometry: &CacheGeometry,
+        execution: u64,
+        row_alignment: u64,
+        group: u64,
+        elastic_ranges: Option<&[(u64, u64)]>,
+    ) -> Result<Self> {
+        if let Some(ranges) = elastic_ranges
+            && ranges.len() != geometry.planes.len()
+        {
+            return Err(invalid("elastic KV plane ranges must match plane count"));
+        }
         let row_bytes = geometry.row.unit_bytes;
         let fixed_bytes = (execution * row_bytes).div_ceil(row_alignment) * row_alignment;
         let row_end = (geometry.row_capacity * row_bytes).div_ceil(row_alignment) * row_alignment;
@@ -303,13 +356,90 @@ impl Layout {
         let mut cursor = fixed_bytes;
         let mut chunks = Vec::new();
         let eligible = eligible_planes(geometry, row_alignment);
-        let mut remaining_prefix: Vec<u64> = geometry
+        let plane_aligned_ends: Vec<u64> = geometry
             .planes
             .iter()
             .map(|p| {
                 (geometry.page_capacity * p.unit_bytes).div_ceil(row_alignment) * row_alignment
             })
             .collect();
+        let mut remaining_prefix = plane_aligned_ends.clone();
+        let mut reserved_tail_chunks = Vec::new();
+        if let Some(ranges) = elastic_ranges {
+            for (plane, (&(es, ee), &plane_aligned)) in
+                ranges.iter().zip(&plane_aligned_ends).enumerate()
+            {
+                if es == ee {
+                    continue;
+                }
+                if es > ee
+                    || ee > plane_aligned
+                    || !es.is_multiple_of(row_alignment)
+                    || !ee.is_multiple_of(row_alignment)
+                {
+                    return Err(invalid("elastic KV plane range is misaligned or out of bounds"));
+                }
+                remaining_prefix[plane] = es;
+                let mut offset = es;
+                while offset < ee {
+                    reserved_tail_chunks.push(Chunk {
+                        plane,
+                        offset,
+                        bytes: row_alignment,
+                        row_offset: row_end,
+                        row_bytes: 0,
+                        tier: ChunkTier::Device,
+                        elastic: true,
+                    });
+                    offset += row_alignment;
+                }
+                if plane_aligned > ee {
+                    reserved_tail_chunks.push(Chunk {
+                        plane,
+                        offset: ee,
+                        bytes: plane_aligned - ee,
+                        row_offset: row_end,
+                        row_bytes: 0,
+                        tier: ChunkTier::Device,
+                        elastic: false,
+                    });
+                }
+            }
+            // Clamp every plane's snapshot-aliasable prefix strictly below `kv_fixed_pages`
+            // (the minimum fixed page boundary across all planes donating elastic granules).
+            // Without this clamp, smaller planes whose `elastic_start_bytes / unit_bytes`
+            // exceeds `kv_fixed_pages` (or planes donating 0 elastic granules) would donate
+            // snapshot-aliased chunks covering logical page IDs `>= kv_fixed_pages`, causing
+            // the very first reserved `SnapshotId` to mark elastic pages as occupied and
+            // defeat zero-remap `ScratchMode` stay-in-place.
+            let elastic_kv_fixed_pages = ranges
+                .iter()
+                .zip(&geometry.planes)
+                .filter(|&(&(es, ee), _)| es < ee)
+                .map(|(&(es, _), p)| (es / p.unit_bytes).min(geometry.page_capacity))
+                .min();
+            if let Some(kv_fixed) = elastic_kv_fixed_pages {
+                for (plane, p) in geometry.planes.iter().enumerate() {
+                    let max_alias_bytes = kv_fixed
+                        .saturating_mul(p.unit_bytes)
+                        / row_alignment
+                        * row_alignment;
+                    let clamped = remaining_prefix[plane].min(max_alias_bytes);
+                    if clamped < remaining_prefix[plane] {
+                        reserved_tail_chunks.push(Chunk {
+                            plane,
+                            offset: clamped,
+                            bytes: remaining_prefix[plane] - clamped,
+                            row_offset: row_end,
+                            row_bytes: 0,
+                            tier: ChunkTier::Device,
+                            elastic: false,
+                        });
+                        remaining_prefix[plane] = clamped;
+                    }
+                }
+            }
+        }
         // Order eligible backing chunks by descending logical-page interval midpoint so
         // wider granules sit centered within the matching page band of denser planes
         // rather than extending a row's enclosing conflict range across adjacent bands.
@@ -326,15 +456,34 @@ impl Layout {
             if !eligible[plane] {
                 continue;
             }
-            let plane_aligned = remaining_prefix[plane];
-            for group_id in 0..geometry.page_capacity.div_ceil(group) {
+            let plane_limit = remaining_prefix[plane];
+            if plane_limit == 0 {
+                continue;
+            }
+            let limit_pages = if plane_limit == plane_aligned_ends[plane] {
+                geometry.page_capacity
+            } else {
+                (plane_limit / p.unit_bytes).min(geometry.page_capacity)
+            };
+            if limit_pages == 0 {
+                planned.push(PlannedChunk {
+                    midpoint: 0,
+                    page_end: 0,
+                    unit_bytes: p.unit_bytes,
+                    plane,
+                    offset: 0,
+                    bytes: plane_limit,
+                });
+                continue;
+            }
+            for group_id in 0..limit_pages.div_ceil(group) {
                 let first = group_id * group;
-                let last = (first + group).min(geometry.page_capacity);
-                let offset = first * p.unit_bytes / row_alignment * row_alignment;
-                let end = if last == geometry.page_capacity {
-                    plane_aligned
+                let last = (first + group).min(limit_pages);
+                let offset = (first * p.unit_bytes / row_alignment * row_alignment).min(plane_limit);
+                let end = if last == limit_pages {
+                    plane_limit
                 } else {
-                    last * p.unit_bytes / row_alignment * row_alignment
+                    (last * p.unit_bytes / row_alignment * row_alignment).min(plane_limit)
                 };
                 if end == offset {
                     continue;
@@ -351,7 +500,7 @@ impl Layout {
                 });
             }
         }
-        // Within each plane, chunks partition [0, plane_aligned) contiguously and both
+        // Within each plane, chunks partition [0, plane_limit) contiguously and both
         // midpoint and page_end are monotone in offset, so sorting visits each eligible
         // plane in strictly descending offset order.
         planned.sort_unstable_by_key(|c| {
@@ -376,6 +525,7 @@ impl Layout {
                 row_offset: cursor,
                 row_bytes: mapped,
                 tier: ChunkTier::Device,
+                elastic: false,
             };
             chunk.record_conflicts(geometry, execution, &mut aliases);
             chunks.push(chunk);
@@ -392,6 +542,7 @@ impl Layout {
                     row_offset: cursor,
                     row_bytes: 0,
                     tier: ChunkTier::Device,
+                    elastic: false,
                 });
                 break;
             }
@@ -405,9 +556,11 @@ impl Layout {
                     row_offset: cursor,
                     row_bytes: 0,
                     tier: ChunkTier::Device,
+                    elastic: false,
                 });
             }
         }
+        chunks.extend(reserved_tail_chunks);
         if cursor < row_end {
             return Err(invalid("KV backing cannot cover continuation aliases"));
         }
@@ -447,6 +600,9 @@ impl Layout {
         };
         let mut spans: BTreeMap<(u64, u64, u64), Vec<usize>> = BTreeMap::new();
         for (index, chunk) in self.chunks.iter().enumerate() {
+            if chunk.elastic {
+                continue;
+            }
             spans
                 .entry((
                     geometry.planes[chunk.plane].unit_bytes,
@@ -573,7 +729,18 @@ impl Layout {
         let mut row_end = cursor;
         let mut remaining = vec![0; geometry.planes.len()];
         let mut borrowed = vec![false; remaining.len()];
+        let mut preserved_tail = Vec::new();
+        let mut elastic_min = vec![u64::MAX; geometry.planes.len()];
         for chunk in &self.chunks {
+            if chunk.elastic {
+                elastic_min[chunk.plane] = elastic_min[chunk.plane].min(chunk.offset);
+            }
+        }
+        for chunk in &self.chunks {
+            if chunk.elastic || chunk.offset >= elastic_min[chunk.plane] {
+                preserved_tail.push(chunk.clone());
+                continue;
+            }
             remaining[chunk.plane] = remaining[chunk.plane].max(chunk.offset + chunk.bytes);
             borrowed[chunk.plane] |= chunk.row_bytes > 0;
             row_end += chunk.row_bytes;
@@ -608,6 +775,7 @@ impl Layout {
                 row_offset: cursor,
                 row_bytes: length,
                 tier: ChunkTier::Device,
+                elastic: false,
             };
             chunk.record_conflicts(geometry, execution, &mut aliases);
             chunks.push(chunk);
@@ -643,9 +811,11 @@ impl Layout {
                     row_offset: row_end,
                     row_bytes: 0,
                     tier: ChunkTier::Device,
+                    elastic: false,
                 });
             }
         }
+        chunks.extend(preserved_tail);
         Some(Self {
             alignment: self.alignment,
             fixed_bytes: self.fixed_bytes,
@@ -708,6 +878,10 @@ impl Layout {
                     tier: ChunkTier::Device,
                     ..chunk
                 });
+            } else if chunk.elastic {
+                return Err(invalid(
+                    "elastic KV chunk cannot reside outside device VRAM tier",
+                ));
             } else if chunk.offset >= device_end {
                 split.push(Chunk {
                     tier: ChunkTier::Host,
@@ -729,6 +903,7 @@ impl Layout {
                     row_offset: chunk.row_offset,
                     row_bytes: low_row_bytes,
                     tier: ChunkTier::Device,
+                    elastic: false,
                 });
                 split.push(Chunk {
                     plane: chunk.plane,
@@ -737,11 +912,30 @@ impl Layout {
                     row_offset: high_row_offset,
                     row_bytes: high_row_bytes,
                     tier: ChunkTier::Host,
+                    elastic: false,
                 });
             }
         }
         self.chunks = split;
         Ok(())
+    }
+
+    fn elastic_ranges(&self, plane_count: usize) -> Option<Vec<(u64, u64)>> {
+        if !self.chunks.iter().any(|c| c.elastic) {
+            return None;
+        }
+        let mut ranges = vec![(u64::MAX, 0u64); plane_count];
+        for chunk in self.chunks.iter().filter(|c| c.elastic) {
+            let entry = &mut ranges[chunk.plane];
+            entry.0 = entry.0.min(chunk.offset);
+            entry.1 = entry.1.max(chunk.offset + chunk.bytes);
+        }
+        for entry in &mut ranges {
+            if entry.0 == u64::MAX {
+                *entry = (0, 0);
+            }
+        }
+        Some(ranges)
     }
 
     /// Physical bytes backed by `(device_vram, host_vmm)` across fixed execution rows and KV chunks.
@@ -970,7 +1164,8 @@ pub(super) fn plan_mapping_handles(
         let mut candidate_total = fixed;
         let mut candidate_layouts = Vec::with_capacity(layouts.len());
         let mut all_whole = true;
-        let mut cached: Option<(usize, u64, Layout)> = None;
+        type CachedCandidate = (usize, u64, Option<Vec<(u64, u64)>>, Layout);
+        let mut cached: Option<CachedCandidate> = None;
         for (rank, ((orig, g), (row, planes, charge))) in
             layouts.iter().zip(geometry).zip(&counts).enumerate()
         {
@@ -980,15 +1175,24 @@ pub(super) fn plan_mapping_handles(
                 .div_ceil(densest)
                 .min(g.page_capacity);
             all_whole &= group == g.page_capacity;
-            let candidate = if let Some((prev_rank, prev_alignment, prev_layout)) = &cached
+            let orig_elastic = orig.elastic_ranges(g.planes.len());
+            let candidate = if let Some((prev_rank, prev_alignment, prev_elastic, prev_layout)) =
+                &cached
                 && geometry[*prev_rank] == *g
                 && *prev_alignment == orig.alignment
+                && *prev_elastic == orig_elastic
             {
                 prev_layout.clone()
             } else {
-                let mut built = Layout::grouped(g, execution, orig.alignment, group)?;
+                let mut built = Layout::grouped_with_elastic(
+                    g,
+                    execution,
+                    orig.alignment,
+                    group,
+                    orig_elastic.as_deref(),
+                )?;
                 built.pack_rows(g)?;
-                cached = Some((rank, orig.alignment, built.clone()));
+                cached = Some((rank, orig.alignment, orig_elastic, built.clone()));
                 built
             };
             let cost = candidate.handle_charge(*row, planes)?;
@@ -3416,6 +3620,7 @@ mod tests {
 pub(super) struct PhysicalChunkPlan {
     pub(super) bytes: u64,
     pub(super) tier: ChunkTier,
+    pub(super) elastic: bool,
     pub(super) mappings: Vec<(String, u64, u64)>,
 }
 
@@ -3453,6 +3658,7 @@ impl Layout {
             chunks.push(PhysicalChunkPlan {
                 bytes: granule,
                 tier: ChunkTier::Device,
+                elastic: false,
                 mappings,
             });
             zero_ranges.push((geometry.row.address, granule as usize));
@@ -3462,6 +3668,7 @@ impl Layout {
             chunks.push(PhysicalChunkPlan {
                 bytes: tail,
                 tier: ChunkTier::Device,
+                elastic: false,
                 mappings: vec![(
                     geometry.row.name.clone(),
                     geometry.row.address + tail_offset,
@@ -3487,6 +3694,7 @@ impl Layout {
             chunks.push(PhysicalChunkPlan {
                 bytes: chunk.bytes,
                 tier: chunk.tier,
+                elastic: chunk.elastic,
                 mappings,
             });
         }
@@ -3543,6 +3751,7 @@ pub(super) fn state_rows_only_plan(
         chunks.push(PhysicalChunkPlan {
             bytes: granule,
             tier: ChunkTier::Device,
+            elastic: false,
             mappings,
         });
         zero_ranges.push((row_address, granule as usize));
@@ -3552,6 +3761,7 @@ pub(super) fn state_rows_only_plan(
         chunks.push(PhysicalChunkPlan {
             bytes: tail,
             tier: ChunkTier::Device,
+            elastic: false,
             mappings: vec![(allocation_name.to_owned(), row_address + tail_offset, tail)],
         });
         zero_ranges.push((row_address + tail_offset, tail as usize));
@@ -3631,13 +3841,36 @@ impl NativeResources {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) unsafe fn allocate_shared_cache(
         &mut self,
         core: &Core,
         geometry: &CacheGeometry,
         layout: &Layout,
     ) -> Result<()> {
-        unsafe {
+        let retained = unsafe { self.allocate_shared_cache_retaining_elastic(core, geometry, layout)? };
+        // Non-elastic callers expect zero retained handles.
+        if !retained.is_empty() {
+            unsafe {
+                let _ = (self.driver.context_set)(self.context);
+                for (_, _, _, handle) in retained {
+                    let _ = (self.driver.physical_release)(handle);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocate shared KV/continuation cache storage and return any retained independent 2 MiB
+    /// physical handles for `elastic: true` KV chunks as `(plane_name, va, bytes, handle)`.
+    pub(super) unsafe fn allocate_shared_cache_retaining_elastic(
+        &mut self,
+        core: &Core,
+        geometry: &CacheGeometry,
+        layout: &Layout,
+    ) -> Result<Vec<(String, u64, u64, u64)>> {
+        let mut retained_elastic: Vec<(String, u64, u64, u64)> = Vec::new();
+        let alloc_result = unsafe {
             self.driver
                 .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
             let mut plane_nbytes = Vec::with_capacity(geometry.planes.len());
@@ -3703,7 +3936,15 @@ impl NativeResources {
                     ChunkTier::Device => &device_properties,
                     ChunkTier::Host => host_properties.as_ref().unwrap(),
                 };
-                self.map_cache_chunk(chunk.bytes, properties, &borrowed)?;
+                if chunk.elastic {
+                    debug_assert_eq!(borrowed.len(), 1);
+                    let handle =
+                        self.map_cache_chunk_retaining(chunk.bytes, properties, &borrowed)?;
+                    let (name, address, length) = &chunk.mappings[0];
+                    retained_elastic.push((name.clone(), *address, *length, handle));
+                } else {
+                    self.map_cache_chunk(chunk.bytes, properties, &borrowed)?;
+                }
             }
             for name in &plan.allocation_names {
                 self.grant_storage_access(name)?;
@@ -3716,8 +3957,52 @@ impl NativeResources {
             self.driver
                 .check("cuCtxSynchronize", (self.driver.context_sync)())?;
             self.shared_cache_plan = Some(plan);
+            Ok(())
+        };
+        if let Err(err) = alloc_result {
+            unsafe {
+                let _ = (self.driver.context_set)(self.context);
+                for (_, _, _, handle) in retained_elastic {
+                    let _ = (self.driver.physical_release)(handle);
+                }
+            }
+            return Err(err);
         }
-        Ok(())
+        Ok(retained_elastic)
+    }
+
+    unsafe fn map_cache_chunk_retaining(
+        &mut self,
+        bytes: u64,
+        properties: &AllocationProperties,
+        mappings: &[(&str, u64, u64)],
+    ) -> Result<u64> {
+        let mut physical = 0;
+        unsafe {
+            self.driver.check(
+                "cuMemCreate",
+                (self.driver.physical_create)(&mut physical, bytes as usize, properties, 0),
+            )?;
+            let result = (|| {
+                for &(name, address, length) in mappings {
+                    self.driver.check(
+                        "cuMemMap",
+                        (self.driver.map)(address, length as usize, 0, physical, 0),
+                    )?;
+                    self.allocations
+                        .get_mut(name)
+                        .unwrap()
+                        .mappings
+                        .push((address, length as usize));
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                (self.driver.physical_release)(physical);
+                return Err(err);
+            }
+            Ok(physical)
+        }
     }
 
     unsafe fn map_cache_chunk(

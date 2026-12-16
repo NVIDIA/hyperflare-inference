@@ -433,6 +433,7 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         peer_copy_graphs: Vec::new(),
         video_outputs: Vec::new(),
         tuning_graphs,
+        elastic_vmm: None,
         persistent_workers,
     })
 }

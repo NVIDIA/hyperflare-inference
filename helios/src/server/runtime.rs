@@ -1155,6 +1155,22 @@ pub(crate) trait RuntimeExecutor: 'static {
     ) -> Result<()> {
         Ok(())
     }
+    fn elastic_phase(&self) -> Option<crate::execution::ElasticPhase> {
+        None
+    }
+    fn graph_needs_elastic_scratch(&self, _graph: usize) -> bool {
+        false
+    }
+    fn elastic_kv_boundary(&self) -> Option<(u32, u32)> {
+        None
+    }
+    fn ensure_elastic_phase(
+        &mut self,
+        _target: crate::execution::ElasticPhase,
+        _occupied_elastic_pages: &[u32],
+    ) -> Result<bool> {
+        Ok(false)
+    }
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
     }
@@ -1234,6 +1250,22 @@ impl RuntimeExecutor for RankExecutor {
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
     ) -> Result<()> {
         RankExecutor::migrate_kv_pages(self, pairs)
+    }
+    fn elastic_phase(&self) -> Option<crate::execution::ElasticPhase> {
+        RankExecutor::elastic_phase(self)
+    }
+    fn graph_needs_elastic_scratch(&self, graph: usize) -> bool {
+        RankExecutor::graph_needs_elastic_scratch(self, graph)
+    }
+    fn elastic_kv_boundary(&self) -> Option<(u32, u32)> {
+        RankExecutor::elastic_kv_boundary(self)
+    }
+    fn ensure_elastic_phase(
+        &mut self,
+        target: crate::execution::ElasticPhase,
+        occupied_elastic_pages: &[u32],
+    ) -> Result<bool> {
+        RankExecutor::ensure_elastic_phase(self, target, occupied_elastic_pages)
     }
     fn synchronize_idle(&self) -> Result<()> {
         RankExecutor::synchronize_idle(self)
@@ -1723,6 +1755,34 @@ impl ModelRuntime {
                     )?;
                     if let Some(device_pages) = worker_config.device_pages {
                         scheduler.set_device_pages(device_pages);
+                    }
+                    if let Some(elastic) = &executor.manifest().elastic_vmm {
+                        let scratch_shapes = executor
+                            .manifest()
+                            .graphs
+                            .iter()
+                            .zip(&elastic.needs_elastic_scratch)
+                            .filter(|&(_, &needs)| needs)
+                            .map(|(g, _)| {
+                                let packed_key = if g.batch_capacity == 1 && g.kind.is_prefill() {
+                                    0
+                                } else {
+                                    g.packed_token_capacity
+                                };
+                                (
+                                    g.kind,
+                                    g.batch_capacity,
+                                    g.token_capacity,
+                                    packed_key,
+                                    g.prefill_capacity,
+                                )
+                            })
+                            .collect();
+                        scheduler.set_elastic_vmm_guard(crate::scheduler::ElasticSchedulerGuard {
+                            kv_fixed_pages: elastic.kv_fixed_pages,
+                            vram_pages: elastic.vram_pages,
+                            scratch_shapes,
+                        });
                     }
                     if let Some(catalog) = &worker_diffusion_catalog {
                         scheduler.with_diffusion((**catalog).clone(), diffusion_policy)
@@ -2864,11 +2924,15 @@ impl<'a> Worker<'a> {
                 progress = true;
             }
             progress |= self.publish()?;
-            let defer_store = self.store.is_some() && !self.store_needs_pre_plan();
-            if self.store.is_some() && !defer_store {
-                progress |= self.service_store()?;
+            let mut defer_store = false;
+            if self.store.is_some() && !self.elastic_blocks_store_service(executor) {
+                defer_store = !self.store_needs_pre_plan();
+                if !defer_store {
+                    progress |= self.service_store()?;
+                }
             }
             progress |= self.admit_waiting(Some(executor))?;
+            self.scheduler.rebalance_elastic_reserved_pages();
             let (step, planned) = self.plan_unified()?;
             progress |= planned;
             if progress {
@@ -2885,7 +2949,7 @@ impl<'a> Worker<'a> {
                 };
                 progress |= submitted;
             }
-            if defer_store {
+            if defer_store && !self.elastic_blocks_store_service(executor) {
                 progress |= self.service_store()?;
             }
             if progress {
@@ -2931,6 +2995,12 @@ impl<'a> Worker<'a> {
                         thread::yield_now();
                     }
                 } else {
+                    if executor.elastic_phase() == Some(crate::execution::ElasticPhase::ScratchMode)
+                        && !self.elastic_can_stay_in_scratch(executor)
+                    {
+                        executor.ensure_elastic_phase(crate::execution::ElasticPhase::KvMode, &[])?;
+                        continue;
+                    }
                     self.scheduler.assert_idle()?;
                     let wait = self.idle_wait();
                     match self.receiver.recv_timeout(wait) {
@@ -3260,6 +3330,13 @@ impl<'a> Worker<'a> {
             ));
         }
         self.scheduler.assert_idle()?;
+        if executor.outstanding() != 0 {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot sleep while GPU frames remain outstanding",
+            ));
+        }
+        executor.ensure_elastic_phase(crate::execution::ElasticPhase::KvMode, &[])?;
         executor.synchronize_idle()?;
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.sleep_peers(level, timeout)?;
@@ -3471,6 +3548,45 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+    }
+
+    /// Fixed-KV free-page headroom watermark for lazily remaining in `ElasticPhase::ScratchMode`.
+    ///
+    /// While in `ScratchMode`, all fixed KV pages `[0..kv_fixed_pages)` remain permanently mapped.
+    /// Staying in `ScratchMode` avoids VMM remap ping-pong between prefill, decode, and idle
+    /// whenever zero elastic KV pages are occupied and ample fixed KV headroom remains. Uses
+    /// `2048` pages (`262K` tokens at 128 tok/page) on large pools and scales proportionally
+    /// (`kv_fixed_pages / 4`) on smaller pools.
+    fn elastic_stay_in_scratch_watermark(kv_fixed_pages: u32) -> usize {
+        (kv_fixed_pages as usize / 4).min(2048)
+    }
+
+    /// True when the runtime can safely stay in `ElasticPhase::ScratchMode` without remapping
+    /// back to `KvMode`: zero elastic KV pages `[kv_fixed..vram_pages)` are occupied AND
+    /// fixed KV headroom `< kv_fixed` (free plus immediately-evictable unpinned cache) is at
+    /// least the stay-in-scratch watermark.
+    fn elastic_can_stay_in_scratch<E: RuntimeExecutor>(&self, executor: &E) -> bool {
+        executor
+            .elastic_kv_boundary()
+            .is_some_and(|(kv_fixed, vram_pages)| {
+                !self.scheduler.has_occupied_elastic_pages(kv_fixed, vram_pages)
+                    && self.scheduler.has_fixed_page_headroom(
+                        kv_fixed,
+                        Self::elastic_stay_in_scratch_watermark(kv_fixed),
+                    )
+            })
+    }
+
+    /// True when `service_store()` must defer because `ElasticPhase::ScratchMode` is active while
+    /// at least one elastic KV page `[kv_fixed..vram_pages)` is occupied/spilled.
+    fn elastic_blocks_store_service<E: RuntimeExecutor>(&self, executor: &E) -> bool {
+        executor.elastic_phase() == Some(crate::execution::ElasticPhase::ScratchMode)
+            && executor
+                .elastic_kv_boundary()
+                .is_some_and(|(kv_fixed, vram_pages)| {
+                    self.scheduler
+                        .has_occupied_elastic_pages(kv_fixed, vram_pages)
+                })
     }
 
     /// True iff `service_store()` may pin/unpin checkpoints or wake an inbound request before
@@ -3993,11 +4109,68 @@ impl<'a> Worker<'a> {
             let mut migration_error: Option<Error> = None;
             let moved_ref = &mut moved_any;
             let err_ref = &mut migration_error;
+            let elastic_boundary = executor
+                .as_deref()
+                .and_then(RuntimeExecutor::elastic_kv_boundary);
+            let mut in_elastic_scratch = executor.as_deref().is_some_and(|e| {
+                e.elastic_phase() == Some(crate::execution::ElasticPhase::ScratchMode)
+            });
+            let mut safe_host_lookup_in_scratch = !in_elastic_scratch;
+            if in_elastic_scratch
+                && self.store.is_some()
+                && incoming.host_lookup
+                && !spec.prompt_logprobs
+            {
+                let needed_pages = self.scheduler.max_admission_pages(
+                    spec.prompt.len(),
+                    spec.max_new_tokens,
+                    spec.growable_output,
+                );
+                safe_host_lookup_in_scratch =
+                    elastic_boundary.is_some_and(|(kv_fixed, vram_pages)| {
+                        !self.scheduler.has_occupied_elastic_pages(kv_fixed, vram_pages)
+                            && self.scheduler.free_fixed_page_count(kv_fixed)
+                                >= needed_pages.saturating_add(
+                                    Self::elastic_stay_in_scratch_watermark(kv_fixed),
+                                )
+                    });
+                if !safe_host_lookup_in_scratch
+                    && let Some(exec) = executor.as_deref_mut()
+                {
+                    if exec.outstanding() > 0 {
+                        match parked {
+                            Some(parked) => self.parked.insert(position, (incoming, parked)),
+                            None => self.pending.insert(position, incoming),
+                        }
+                        break;
+                    }
+                    exec.ensure_elastic_phase(crate::execution::ElasticPhase::KvMode, &[])?;
+                    in_elastic_scratch = false;
+                    safe_host_lookup_in_scratch = true;
+                    progress = true;
+                }
+            }
             let mut migrate_cb = executor
                 .as_deref_mut()
                 .filter(|e| e.outstanding() == 0 && e.supports_kv_page_migration())
                 .map(|exec| {
                     move |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| -> Result<()> {
+                        let touches_elastic =
+                            elastic_boundary.is_some_and(|(kv_fixed, vram_pages)| {
+                                pairs.iter().any(|&(src, dst)| {
+                                    (src.0 >= kv_fixed && src.0 < vram_pages)
+                                        || (dst.0 >= kv_fixed && dst.0 < vram_pages)
+                                })
+                            });
+                        if touches_elastic
+                            && let Err(error) = exec.ensure_elastic_phase(
+                                crate::execution::ElasticPhase::KvMode,
+                                &[],
+                            )
+                        {
+                            *err_ref = Some(error.clone());
+                            return Err(error);
+                        }
                         match exec.migrate_kv_pages(pairs) {
                             Ok(()) => {
                                 *moved_ref = true;
@@ -4015,8 +4188,11 @@ impl<'a> Worker<'a> {
             > = migrate_cb.as_mut().map(|cb| {
                 cb as &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>
             });
+            let allow_host_lookup = incoming.host_lookup
+                && !spec.prompt_logprobs
+                && (!in_elastic_scratch || safe_host_lookup_in_scratch);
             let admission = if let Some(store) =
-                self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
+                self.store.as_mut().filter(|_| allow_host_lookup)
             {
                 admit_with_host_store(
                     &mut self.scheduler,
@@ -5458,6 +5634,49 @@ impl<'a> Worker<'a> {
         ) {
             return Ok(false);
         }
+        if executor.elastic_kv_boundary().is_some() {
+            let Some(current_phase) = executor.elastic_phase() else {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "refusing diffusion launch: local TP ranks are in divergent phase-elastic VMM states",
+                ));
+            };
+            let target_phase = if executor.graph_needs_elastic_scratch(plan.step.graph_index) {
+                crate::execution::ElasticPhase::ScratchMode
+            } else {
+                crate::execution::ElasticPhase::KvMode
+            };
+            if current_phase != target_phase {
+                if executor.outstanding() > 0 {
+                    return Ok(false);
+                }
+                match target_phase {
+                    crate::execution::ElasticPhase::ScratchMode => {
+                        let store_busy = self.store.as_ref().is_some_and(|s| {
+                            let st = s.stats();
+                            st.outbound_in_flight > 0 || st.inbound_in_flight > 0
+                        }) || !self.exports.is_empty();
+                        if store_busy {
+                            return Ok(false);
+                        }
+                        if let Some((kv_fixed, vram_pages)) = executor.elastic_kv_boundary() {
+                            let occupied =
+                                self.scheduler.occupied_elastic_pages(kv_fixed, vram_pages);
+                            executor.ensure_elastic_phase(
+                                crate::execution::ElasticPhase::ScratchMode,
+                                &occupied,
+                            )?;
+                        }
+                    }
+                    crate::execution::ElasticPhase::KvMode => {
+                        executor.ensure_elastic_phase(
+                            crate::execution::ElasticPhase::KvMode,
+                            &[],
+                        )?;
+                    }
+                }
+            }
+        }
         let fence = executor.next_fence()?;
         super::diffusion_runtime::submit_diffusion_plan(
             &mut self.scheduler,
@@ -5550,6 +5769,74 @@ impl<'a> Worker<'a> {
                 .submission_window_available(step.estimated_duration_ns())
         {
             return Ok(false);
+        }
+        if executor.elastic_kv_boundary().is_some() {
+            let Some(current_phase) = executor.elastic_phase() else {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "refusing launch: local TP ranks are in divergent phase-elastic VMM states",
+                ));
+            };
+            let needs_scratch = executor.graph_needs_elastic_scratch(graph);
+            let step_touches_elastic =
+                executor
+                    .elastic_kv_boundary()
+                    .is_some_and(|(kv_fixed, vram_pages)| {
+                        self.scheduler
+                            .step_touches_elastic_pages(step, kv_fixed, vram_pages)
+                    });
+            if needs_scratch && step_touches_elastic {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "refusing ScratchMode launch: scheduled step references elastic KV pages",
+                ));
+            }
+            let target_phase = if needs_scratch {
+                crate::execution::ElasticPhase::ScratchMode
+            } else if step_touches_elastic {
+                crate::execution::ElasticPhase::KvMode
+            } else if current_phase == crate::execution::ElasticPhase::ScratchMode {
+                // Non-scratch steps referencing only permanently mapped fixed KV pages stay
+                // lazily in ScratchMode while zero elastic pages are occupied and fixed KV has
+                // ample headroom — eliminating VMM ping-pong between prefill, decode, and idle.
+                if self.elastic_can_stay_in_scratch(executor) {
+                    crate::execution::ElasticPhase::ScratchMode
+                } else {
+                    crate::execution::ElasticPhase::KvMode
+                }
+            } else {
+                crate::execution::ElasticPhase::KvMode
+            };
+            if current_phase != target_phase {
+                if executor.outstanding() > 0 {
+                    return Ok(false);
+                }
+                match target_phase {
+                    crate::execution::ElasticPhase::ScratchMode => {
+                        let store_busy = self.store.as_ref().is_some_and(|s| {
+                            let st = s.stats();
+                            st.outbound_in_flight > 0 || st.inbound_in_flight > 0
+                        }) || !self.exports.is_empty();
+                        if store_busy {
+                            return Ok(false);
+                        }
+                        if let Some((kv_fixed, vram_pages)) = executor.elastic_kv_boundary() {
+                            let occupied =
+                                self.scheduler.occupied_elastic_pages(kv_fixed, vram_pages);
+                            executor.ensure_elastic_phase(
+                                crate::execution::ElasticPhase::ScratchMode,
+                                &occupied,
+                            )?;
+                        }
+                    }
+                    crate::execution::ElasticPhase::KvMode => {
+                        executor.ensure_elastic_phase(
+                            crate::execution::ElasticPhase::KvMode,
+                            &[],
+                        )?;
+                    }
+                }
+            }
         }
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
@@ -8525,6 +8812,7 @@ mod tests {
             queued_upload_module: None,
             peer_copy_graphs: Vec::new(), video_outputs: Vec::new(),
             tuning_graphs: Vec::new(),
+            elastic_vmm: None,
             persistent_workers: Vec::new(),
         };
 

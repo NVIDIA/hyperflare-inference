@@ -12,6 +12,7 @@ use super::*;
 thread_local! {
     pub(super) static STORAGE_SIMULATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SNAPSHOT_POOL_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FIXED_HEADROOM_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Reusable scratch buffers for read-only backing and snapshot-fit projections.
@@ -19,7 +20,7 @@ thread_local! {
 /// per-call heap churn.
 #[derive(Default)]
 pub(super) struct ProjectionScratch {
-    available: Vec<bool>,
+    pub(super) available: Vec<bool>,
     retiring_diff: Vec<i32>,
     retiring_snapshots: Vec<SnapshotId>,
     free_prefix: Vec<u32>,
@@ -618,6 +619,27 @@ fn freeable_snapshot_pages_for(
         })
 }
 
+fn freeable_fixed_snapshot_pages_for(
+    snapshot_pages: &[std::ops::Range<u32>],
+    freeable_prefix: Option<&[i32]>,
+    snapshot: SnapshotId,
+    kv_fixed_pages: u32,
+) -> usize {
+    snapshot_pages
+        .get(snapshot.0 as usize)
+        .map_or(0usize, |range| {
+            let start = range.start.min(kv_fixed_pages);
+            let end = range.end.min(kv_fixed_pages);
+            if start >= end {
+                0
+            } else if let Some(prefix) = freeable_prefix {
+                (prefix[end as usize] - prefix[start as usize]).max(0) as usize
+            } else {
+                (end - start) as usize
+            }
+        })
+}
+
 fn page_pressure_victim_priority(
     cache: &crate::cache::PrefixCheckpointCache,
     snapshot_pages: &[std::ops::Range<u32>],
@@ -649,6 +671,7 @@ impl RequestScheduler {
             );
         }
         self.snapshot_pages = ranges.to_vec();
+        self.snapshot_backing_epoch = self.snapshot_backing_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -675,6 +698,7 @@ impl RequestScheduler {
                 }
                 self.page_snapshot_refs[page as usize] += 1;
             }
+            self.snapshot_backing_epoch = self.snapshot_backing_epoch.wrapping_add(1);
         }
     }
 
@@ -1150,7 +1174,7 @@ impl RequestScheduler {
             PROJECTION_PREFIX_FALLBACKS.set(PROJECTION_PREFIX_FALLBACKS.get() + 1);
             fill_projection_prefixes(
                 &scratch.available,
-                &self.page_snapshot_refs,
+                &self.page_snapshot_refs[..scratch.available.len()],
                 &mut scratch.free_prefix,
                 &mut scratch.blocked_prefix,
             );
@@ -1180,7 +1204,7 @@ impl RequestScheduler {
         candidates.extend(scratch.retiring_snapshots.iter().copied());
         select_snapshots(
             &scratch.available,
-            &self.page_snapshot_refs,
+            &self.page_snapshot_refs[..scratch.available.len()],
             &self.snapshot_pages,
             &candidates,
             pages,
@@ -1310,6 +1334,403 @@ impl RequestScheduler {
         report
     }
 
+    /// Populate `scratch` with fixed-band pages `< kv_fixed_pages` that are free now or would
+    /// become free synchronously at `self.completed` after evicting all immediately-evictable
+    /// unpinned checkpoints (`extra`), excluding fenced `pending_retirement` and `self.retired`.
+    /// Resizes `scratch.available` to `backing_len` (`>= fixed_len`, avoiding full `limits.pages`
+    /// zeroing when only the fixed band is inspected) and returns the exact count of `true`
+    /// entries in `scratch.available[..fixed_len]`.
+    fn fill_immediate_fixed_backing(
+        &self,
+        extra: &Reclaimable,
+        kv_fixed_pages: u32,
+        backing_len: usize,
+        scratch: &mut ProjectionScratch,
+    ) -> usize {
+        let fixed_len = kv_fixed_pages.min(self.limits.pages) as usize;
+        let available_len = backing_len.max(fixed_len).min(self.limits.pages as usize);
+        scratch.available.clear();
+        scratch.available.reserve_exact(available_len);
+        scratch.available.resize(available_len, false);
+        scratch.retiring_snapshots.clear();
+        scratch
+            .retiring_snapshots
+            .extend_from_slice(&extra.snapshots);
+        if scratch.retiring_snapshots.len() > 1 {
+            scratch.retiring_snapshots.sort_unstable();
+            scratch.retiring_snapshots.dedup();
+        }
+        debug_assert!(
+            scratch
+                .retiring_snapshots
+                .iter()
+                .all(|id| !self.free_snapshots.contains(id)),
+            "immediate reclaimable snapshot id must not also be in free_snapshots"
+        );
+        if fixed_len == 0 {
+            return 0;
+        }
+        let mut available_fixed = 0usize;
+        for &page in self.free_pages.range(..PageId(fixed_len as u32)) {
+            scratch.available[page.0 as usize] = true;
+            available_fixed += 1;
+        }
+        for &page in &extra.pages {
+            let idx = page.0 as usize;
+            if idx < fixed_len && !scratch.available[idx] {
+                scratch.available[idx] = true;
+                available_fixed += 1;
+            }
+        }
+        if !self.snapshot_pages.is_empty() && !scratch.retiring_snapshots.is_empty() {
+            scratch.retiring_diff.clear();
+            scratch.retiring_diff.reserve_exact(fixed_len + 1);
+            scratch.retiring_diff.resize(fixed_len + 1, 0);
+            for &snapshot in &scratch.retiring_snapshots {
+                if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
+                    let start = (range.start as usize).min(fixed_len);
+                    let end = (range.end as usize).min(fixed_len);
+                    if start < end {
+                        scratch.retiring_diff[start] += 1;
+                        scratch.retiring_diff[end] -= 1;
+                    }
+                }
+            }
+            let mut retiring_refs = 0i32;
+            for ((&diff, &total_refs), slot) in scratch.retiring_diff[..fixed_len]
+                .iter()
+                .zip(&self.page_snapshot_refs[..fixed_len])
+                .zip(&mut scratch.available[..fixed_len])
+            {
+                retiring_refs += diff;
+                debug_assert!(
+                    retiring_refs >= 0 && retiring_refs as u32 <= total_refs,
+                    "immediate retiring_refs ({retiring_refs}) must stay within page_snapshot_refs ({total_refs})"
+                );
+                if retiring_refs > 0 && retiring_refs as u32 == total_refs && !*slot {
+                    *slot = true;
+                    available_fixed += 1;
+                }
+            }
+        }
+        available_fixed
+    }
+
+    /// Compute the exact count of fixed-band pages `< clamped_fixed` that are NOT in
+    /// `self.free_pages` today but would synchronously become free at `self.completed` after
+    /// evicting all immediately-evictable unpinned checkpoints (both KV tail pages and
+    /// snapshot-backing pages whose last owning snapshot retires).
+    ///
+    /// Independent of `self.free_pages` (because live checkpoint KV pages and live snapshot
+    /// aliases are strictly disjoint from `self.free_pages`), so the result can be cached across
+    /// arbitrary decode `pop_free_page` / `insert_free_page` mutations until either
+    /// `cache.immediate_evict_epoch()` or `snapshot_backing_epoch` advances.
+    fn compute_immediate_reclaimable_fixed_pages(&self, clamped_fixed: u32) -> usize {
+        #[cfg(test)]
+        FIXED_HEADROOM_PROJECTIONS.set(FIXED_HEADROOM_PROJECTIONS.get() + 1);
+        let fixed_len = clamped_fixed as usize;
+        if fixed_len == 0 || self.cache.stats().published_checkpoints == 0 {
+            return 0;
+        }
+        let extra = self.cache.reclaimable_immediate_unpinned_fixed(clamped_fixed);
+        if extra.pages.is_empty() && extra.snapshots.is_empty() {
+            return 0;
+        }
+        let mut scratch_guard = self.projection_scratch.borrow_mut();
+        let scratch = &mut *scratch_guard;
+        scratch.available.clear();
+        scratch.available.reserve_exact(fixed_len);
+        scratch.available.resize(fixed_len, false);
+        let mut reclaimable_fixed = 0usize;
+        for &page in &extra.pages {
+            let idx = page.0 as usize;
+            if idx < fixed_len && !scratch.available[idx] {
+                debug_assert!(
+                    !self.free_pages.contains(&page),
+                    "reclaimable checkpoint page {page:?} must not already be in free_pages"
+                );
+                scratch.available[idx] = true;
+                reclaimable_fixed += 1;
+            }
+        }
+        if !self.snapshot_pages.is_empty() && !extra.snapshots.is_empty() {
+            scratch.retiring_snapshots.clear();
+            scratch
+                .retiring_snapshots
+                .extend_from_slice(&extra.snapshots);
+            if scratch.retiring_snapshots.len() > 1 {
+                scratch.retiring_snapshots.sort_unstable();
+                scratch.retiring_snapshots.dedup();
+            }
+            scratch.retiring_diff.clear();
+            scratch.retiring_diff.reserve_exact(fixed_len + 1);
+            scratch.retiring_diff.resize(fixed_len + 1, 0);
+            for &snapshot in &scratch.retiring_snapshots {
+                if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
+                    let start = (range.start as usize).min(fixed_len);
+                    let end = (range.end as usize).min(fixed_len);
+                    if start < end {
+                        scratch.retiring_diff[start] += 1;
+                        scratch.retiring_diff[end] -= 1;
+                    }
+                }
+            }
+            let mut retiring_refs = 0i32;
+            for ((idx, (&diff, &total_refs)), slot) in scratch.retiring_diff[..fixed_len]
+                .iter()
+                .zip(&self.page_snapshot_refs[..fixed_len])
+                .enumerate()
+                .zip(&mut scratch.available[..fixed_len])
+            {
+                retiring_refs += diff;
+                debug_assert!(
+                    retiring_refs >= 0 && retiring_refs as u32 <= total_refs,
+                    "immediate retiring_refs ({retiring_refs}) must stay within page_snapshot_refs ({total_refs})"
+                );
+                if retiring_refs > 0 && retiring_refs as u32 == total_refs && !*slot {
+                    debug_assert!(
+                        !self.free_pages.contains(&PageId(idx as u32)),
+                        "snapshot-aliased page {idx} must not already be in free_pages"
+                    );
+                    *slot = true;
+                    reclaimable_fixed += 1;
+                }
+            }
+        }
+        reclaimable_fixed
+    }
+
+    /// True when at least `min_pages` fixed-band KV pages `< kv_fixed_pages` are currently free
+    /// or immediately reclaimable from unpinned prefix-cache checkpoints at `self.completed`.
+    ///
+    /// Strictly O(1) across steady-state decode steps even when `free_fixed < min_pages` and
+    /// fixed-band pages are allocated or freed every step: caches the reclaimable fixed-page
+    /// count keyed on `(cache.immediate_evict_epoch(), snapshot_backing_epoch, clamped_fixed)`
+    /// and adds `free_fixed` (`O(1)`) on every probe.
+    pub fn has_fixed_page_headroom(&self, kv_fixed_pages: u32, min_pages: usize) -> bool {
+        let free_fixed = self.free_fixed_page_count(kv_fixed_pages);
+        if free_fixed >= min_pages {
+            return true;
+        }
+        let clamped_fixed = kv_fixed_pages.min(self.limits.pages);
+        if min_pages > clamped_fixed as usize {
+            return false;
+        }
+        let cache_key = (
+            self.cache.immediate_evict_epoch(),
+            self.snapshot_backing_epoch,
+            clamped_fixed,
+        );
+        let reclaimable_fixed = if let Some((cached_key, cached_count)) =
+            self.fixed_headroom_cache.get()
+            && cached_key == cache_key
+        {
+            cached_count
+        } else {
+            let computed = self.compute_immediate_reclaimable_fixed_pages(clamped_fixed);
+            self.fixed_headroom_cache.set(Some((cache_key, computed)));
+            computed
+        };
+        free_fixed.saturating_add(reclaimable_fixed) >= min_pages
+    }
+
+    fn free_fixed_backing(&self, kv_fixed_pages: u32) -> Vec<bool> {
+        let clamped_fixed = kv_fixed_pages.min(self.limits.pages);
+        let mut backing = vec![false; self.limits.pages as usize];
+        for page in self.free_pages.range(..PageId(clamped_fixed)) {
+            backing[page.0 as usize] = true;
+        }
+        backing
+    }
+
+    fn free_fixed_pages_in_snapshot(&self, snap: SnapshotId, kv_fixed_pages: u32) -> usize {
+        let clamped_fixed = kv_fixed_pages.min(self.limits.pages);
+        let Some(range) = self.snapshot_pages.get(snap.0 as usize) else {
+            return 0;
+        };
+        let start = range.start.min(clamped_fixed);
+        let end = range.end.min(clamped_fixed);
+        if start >= end {
+            return 0;
+        }
+        self.free_pages.range(PageId(start)..PageId(end)).count()
+    }
+
+    pub(super) fn fixed_band_satisfied(
+        &self,
+        pages: usize,
+        snapshots: usize,
+        kv_fixed_pages: u32,
+    ) -> bool {
+        let free_fixed = self.free_fixed_page_count(kv_fixed_pages);
+        if free_fixed < pages {
+            return false;
+        }
+        if snapshots == 0 || self.snapshot_pages.is_empty() {
+            return true;
+        }
+        if snapshots == 1 {
+            return self.available_snapshot(pages).is_some_and(|snap| {
+                let cost = self.free_fixed_pages_in_snapshot(snap, kv_fixed_pages);
+                free_fixed >= pages.saturating_add(cost)
+            });
+        }
+        let backing = self.free_fixed_backing(kv_fixed_pages);
+        select_snapshots(
+            &backing,
+            &self.page_snapshot_refs,
+            &self.snapshot_pages,
+            &self.free_snapshots,
+            pages,
+            snapshots,
+        )
+        .is_some()
+    }
+
+    pub(super) fn immediate_fixed_band_can_fit(
+        &self,
+        pages: usize,
+        snapshots: usize,
+        kv_fixed_pages: u32,
+    ) -> bool {
+        if snapshots == 0 || self.snapshot_pages.is_empty() {
+            return self.has_fixed_page_headroom(kv_fixed_pages, pages);
+        }
+        let extra = self.cache.reclaimable_immediate_unpinned();
+        let clamped_fixed = kv_fixed_pages.min(self.limits.pages) as usize;
+        let max_snap_end = self
+            .snapshot_pages
+            .iter()
+            .map(|r| r.end as usize)
+            .max()
+            .unwrap_or(0);
+        let backing_len = clamped_fixed.max(max_snap_end);
+        let mut scratch = self.projection_scratch.borrow_mut();
+        let available_fixed =
+            self.fill_immediate_fixed_backing(&extra, kv_fixed_pages, backing_len, &mut scratch);
+        self.projected_fits_from_scratch(&mut scratch, available_fixed, pages, snapshots)
+    }
+
+    /// Single-victim immediate eviction (`last_use.max(ready_after) <= completed`) under
+    /// phase-elastic VMM fixed-band preference, prioritizing victims that synchronously release
+    /// fixed-band KV or snapshot-backing pages strictly below `kv_fixed_pages`.
+    pub(super) fn evict_for_fixed_band_cached(
+        &mut self,
+        kv_fixed_pages: u32,
+        prefix_state: &mut Option<bool>,
+    ) -> EvictionReport {
+        let clamped_fixed = kv_fixed_pages.min(self.limits.pages);
+        let has_snapshot_pages = !self.snapshot_pages.is_empty();
+        let has_prefix = if !has_snapshot_pages {
+            false
+        } else {
+            match *prefix_state {
+                Some(has_prefix) => has_prefix,
+                None => {
+                    let evictable_count = self.cache.evictable_snapshots(None, true, None).count();
+                    if evictable_count == 0 {
+                        return EvictionReport::default();
+                    }
+                    let total_owned =
+                        (self.limits.snapshots as usize).saturating_sub(self.free_snapshots.len());
+                    let scratch = self.freeable_prefix_scratch.get_mut();
+                    let built = fill_freeable_page_prefix(
+                        scratch,
+                        &self.snapshot_pages,
+                        &self.page_snapshot_refs,
+                        total_owned,
+                        evictable_count,
+                        self.cache.evictable_snapshots(None, true, None),
+                        0,
+                        std::iter::empty(),
+                    );
+                    *prefix_state = Some(built);
+                    built
+                }
+            }
+        };
+        let freeable_prefix =
+            has_prefix.then_some(self.freeable_prefix_scratch.get_mut().as_slice());
+        let Some((id, _)) = self.cache.eviction_candidate_with_priority(
+            None,
+            true,
+            None,
+            |node, role_preserving, spends_protected_budget| {
+                let freeable_snap = if has_snapshot_pages {
+                    freeable_snapshot_pages_for(
+                        &self.snapshot_pages,
+                        freeable_prefix,
+                        node.snapshot(),
+                    )
+                } else {
+                    0
+                };
+                let freeable_fixed_snap = if has_snapshot_pages {
+                    freeable_fixed_snapshot_pages_for(
+                        &self.snapshot_pages,
+                        freeable_prefix,
+                        node.snapshot(),
+                        clamped_fixed,
+                    )
+                } else {
+                    0
+                };
+                let is_leaf = node.child_count() == 0;
+                let fixed_tail = if is_leaf {
+                    node.tail_pages()
+                        .iter()
+                        .filter(|page| page.0 < clamped_fixed)
+                        .count()
+                } else {
+                    0
+                };
+                let fixed_freed = fixed_tail + freeable_fixed_snap;
+                let can_free_any_page =
+                    (is_leaf && !node.tail_pages().is_empty()) || freeable_snap > 0;
+                let priority = self.cache.gdsf_fixed_band_priority(
+                    node,
+                    role_preserving,
+                    has_snapshot_pages.then_some(freeable_snap),
+                    fixed_freed,
+                );
+                let _ = spends_protected_budget;
+                (!can_free_any_page, priority)
+            },
+        ) else {
+            return EvictionReport::default();
+        };
+        let freeable_snap = if has_snapshot_pages {
+            self.cache.checkpoint(id).ok().map(|node| {
+                freeable_snapshot_pages_for(&self.snapshot_pages, freeable_prefix, node.snapshot())
+            })
+        } else {
+            None
+        };
+        // Retiring a leaf whose parent drops from 2 -> 1 children can make the parent newly
+        // evictable, shrinking the set of blocked snapshot owners.
+        if has_snapshot_pages
+            && self.cache.checkpoint(id).is_ok_and(|node| {
+                node.child_count() == 0
+                    && node
+                        .parent()
+                        .and_then(|parent| self.cache.checkpoint(parent).ok())
+                        .is_some_and(|parent| parent.child_count() == 2)
+            })
+        {
+            *prefix_state = None;
+        }
+        let retired = self
+            .cache
+            .evict_checkpoint_with_freeable_snapshot_pages(id, freeable_snap)
+            .unwrap();
+        let mut report = EvictionReport::default();
+        report.pages_scheduled += retired.pages.len();
+        report.snapshots_scheduled += 1;
+        report.retired.push(retired);
+        self.record_evictions(&report);
+        report
+    }
+
     pub(super) fn release_snapshot(&mut self, id: SnapshotId) {
         assert!(self.free_snapshots.insert(id), "snapshot released twice");
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
@@ -1321,6 +1742,7 @@ impl RequestScheduler {
                     assert!(self.insert_free_page(PageId(page)));
                 }
             }
+            self.snapshot_backing_epoch = self.snapshot_backing_epoch.wrapping_add(1);
         }
     }
 }

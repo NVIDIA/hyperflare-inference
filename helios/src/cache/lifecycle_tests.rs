@@ -101,6 +101,8 @@ impl Fixture {
                 pinned_tail_pages: cache.pinned_tail_pages,
                 direct_pinned_checkpoints: cache.direct_pinned_checkpoints,
                 inflation_l: cache.inflation_l,
+                immediate_evict_epoch: cache.immediate_evict_epoch,
+                max_checkpoint_fence: cache.max_checkpoint_fence,
             },
             ids: self.ids,
             histories: self.histories.clone(),

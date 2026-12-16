@@ -26,6 +26,7 @@ pub use deployment_select::{
 mod device_memory;
 pub use device_memory::DeviceCapability;
 pub mod driver;
+mod elastic_vmm;
 mod engram;
 #[cfg(test)]
 mod event_tests;
@@ -73,6 +74,7 @@ pub fn validate_core_parameter_declarations(value: &wire::ModelContract) -> crat
 pub const WIRE_DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/runtime_core_descriptor.bin"));
 mod publishers;
+mod reachability;
 pub fn embedded_publishers() -> Result<Vec<Publisher>> {
     publishers::embedded()
 }
@@ -307,6 +309,41 @@ pub struct NativeResources {
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
     kernel_stack: stack_limit::StackNeed,
+    /// Planned pure-scratch elastic tail splits on this rank (populated before `allocate_device`).
+    elastic_scratch_segments: Vec<elastic_vmm::ElasticScratchSegment>,
+    /// Graph names requiring `ElasticPhase::ScratchMode`.
+    elastic_scratch_graph_names: HashSet<String>,
+    /// VMM granule size for elastic handle aliasing (bytes, typically 2 MiB).
+    elastic_granule_bytes: u64,
+    /// Planned elastic KV plane band (`P_fixed`, `vram_pages`, per-plane byte boundaries).
+    elastic_kv_band: Option<elastic_vmm::ElasticKvBandPlan>,
+    /// Live per-rank CUDA VMM phase controller (present after `allocate_cache_capacity`).
+    elastic_vmm: Option<Arc<elastic_vmm::ElasticVmmRank>>,
+}
+
+/// RAII guard temporarily backing `elastic_scratch_segments` during `prepare_graphs` so CUDA
+/// graph node construction (`cuGraphAddMemcpyNode` / `cuGraphAddMemsetNode`) sees mapped VAs,
+/// then synchronizing and unmapping every temporary handle before `Plan cache`.
+struct TemporaryElasticScratchBacking {
+    driver: Arc<Driver>,
+    context: Handle,
+    mapped: Vec<(u64, usize)>,
+}
+
+impl Drop for TemporaryElasticScratchBacking {
+    fn drop(&mut self) {
+        if self.mapped.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = (self.driver.context_set)(self.context);
+            let _ = (self.driver.context_sync)();
+            for &(va, nbytes) in &self.mapped {
+                let _ = (self.driver.unmap)(va, nbytes);
+            }
+            let _ = (self.driver.context_sync)();
+        }
+    }
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -1009,6 +1046,11 @@ impl NativeResources {
                 shared_cache_plan: None,
                 vmm_sleep: None,
                 kernel_stack: stack_limit::StackNeed::Empty,
+                elastic_scratch_segments: Vec::new(),
+                elastic_scratch_graph_names: HashSet::new(),
+                elastic_granule_bytes: 0,
+                elastic_kv_band: None,
+                elastic_vmm: None,
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
@@ -1124,6 +1166,139 @@ impl NativeResources {
         Ok(())
     }
 
+    pub(super) fn elastic_perm_end(&self, alloc_name: &str) -> Option<usize> {
+        self.elastic_scratch_segments
+            .iter()
+            .find(|seg| seg.alloc_name == alloc_name)
+            .map(|seg| seg.perm_end_bytes as usize)
+    }
+
+    pub(super) fn elastic_unmapped_bytes(&self) -> u64 {
+        self.elastic_scratch_segments
+            .iter()
+            .map(|seg| seg.elastic_bytes)
+            .sum()
+    }
+
+    pub(super) fn elastic_total_granules(&self) -> usize {
+        self.elastic_scratch_segments
+            .iter()
+            .map(|seg| seg.granule_count)
+            .sum()
+    }
+
+    /// Temporarily back `elastic_scratch_segments` with physical VMM handles during eager
+    /// graph construction (`cuGraphAddMemcpyNode` / `cuGraphAddMemsetNode` validate that
+    /// referenced device VAs are mapped at node-addition time), then unmap and release
+    /// every temporary handle via RAII `Drop` before `Plan cache` (`size_caches`).
+    unsafe fn temporarily_back_elastic_scratch(&self) -> Result<TemporaryElasticScratchBacking> {
+        let mut guard = TemporaryElasticScratchBacking {
+            driver: self.driver.clone(),
+            context: self.context,
+            mapped: Vec::with_capacity(self.elastic_scratch_segments.len()),
+        };
+        if self.elastic_scratch_segments.is_empty() {
+            return Ok(guard);
+        }
+        unsafe {
+            self.driver.check(
+                "cuCtxSetCurrent(temp_elastic_scratch)",
+                (self.driver.context_set)(self.context),
+            )?;
+            let properties = AllocationProperties {
+                kind: 1,
+                handles: 0,
+                location: Location {
+                    kind: 1,
+                    device: self.device,
+                },
+                windows: null_mut(),
+                flags: [0; 8],
+            };
+            let access = driver::Access {
+                location: Location {
+                    kind: 1,
+                    device: self.device,
+                },
+                flags: 3,
+            };
+            for seg in &self.elastic_scratch_segments {
+                let tail_va = seg.elastic_base();
+                let tail_bytes = seg.elastic_bytes as usize;
+                let mut physical = 0;
+                self.driver.check(
+                    "cuMemCreate(temp_elastic_scratch)",
+                    (self.driver.physical_create)(&mut physical, tail_bytes, &properties, 0),
+                )?;
+                let mapped = (self.driver.map)(tail_va, tail_bytes, 0, physical, 0);
+                (self.driver.physical_release)(physical);
+                self.driver.check("cuMemMap(temp_elastic_scratch)", mapped)?;
+                guard.mapped.push((tail_va, tail_bytes));
+                self.driver.check(
+                    "cuMemSetAccess(temp_elastic_scratch)",
+                    (self.driver.access)(tail_va, tail_bytes, &access, 1),
+                )?;
+            }
+        }
+        Ok(guard)
+    }
+
+    /// Fallback path when KV cache capacity is too small to supply `K` elastic granules:
+    /// permanently map the remaining `[perm_end .. total)` tail of each split scratch slab
+    /// and disable dynamic elastic aliasing on this rank.
+    pub(super) unsafe fn materialize_elastic_scratch_permanently(&mut self) -> Result<()> {
+        if self.elastic_scratch_segments.is_empty() {
+            return Ok(());
+        }
+        let segments = std::mem::take(&mut self.elastic_scratch_segments);
+        self.elastic_scratch_graph_names.clear();
+        self.elastic_granule_bytes = 0;
+        self.elastic_kv_band = None;
+        self.elastic_vmm = None;
+        unsafe {
+            self.driver.check(
+                "cuCtxSetCurrent(elastic_fallback)",
+                (self.driver.context_set)(self.context),
+            )?;
+            let properties = AllocationProperties {
+                kind: 1,
+                handles: 0,
+                location: Location {
+                    kind: 1,
+                    device: self.device,
+                },
+                windows: null_mut(),
+                flags: [0; 8],
+            };
+            for seg in segments {
+                let tail_va = seg.elastic_base();
+                let tail_bytes = seg.elastic_bytes as usize;
+                let mut physical = 0;
+                self.driver.check(
+                    "cuMemCreate(elastic_fallback)",
+                    (self.driver.physical_create)(&mut physical, tail_bytes, &properties, 0),
+                )?;
+                let mapped = (self.driver.map)(tail_va, tail_bytes, 0, physical, 0);
+                (self.driver.physical_release)(physical);
+                self.driver.check("cuMemMap(elastic_fallback)", mapped)?;
+                if let Some(storage) = self.allocations.get_mut(&seg.alloc_name) {
+                    storage.nbytes = seg.total_bytes as usize;
+                    storage.mappings.push((tail_va, tail_bytes));
+                }
+                self.grant_storage_access(&seg.alloc_name)?;
+                self.driver.check(
+                    "cuMemsetD8_v2(elastic_fallback)",
+                    (self.driver.zero)(tail_va, 0, tail_bytes),
+                )?;
+            }
+            self.driver.check(
+                "cuCtxSynchronize(elastic_fallback)",
+                (self.driver.context_sync)(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Split `allocate()` into device-only allocation so mapped-host VMA preparation and
     /// pre-faulting can overlap with device weight loading.
     unsafe fn allocate_device(&mut self, core: &Core, phase: &Phase) -> Result<()> {
@@ -1143,7 +1318,10 @@ impl NativeResources {
                             .is_some_and(|a| a.nbytes > 0)
                 })
                 .try_fold(0usize, |total, allocation| {
-                    total.checked_add(allocation.nbytes)
+                    let mapped = self
+                        .elastic_perm_end(&allocation.name)
+                        .unwrap_or(allocation.nbytes);
+                    total.checked_add(mapped)
                 })
                 .ok_or_else(|| invalid("core device footprint overflows address space"))?;
             let free = self.available_memory()?;
@@ -1175,8 +1353,16 @@ impl NativeResources {
                     );
                     continue;
                 }
+                let mapped_nbytes = if allocation.address.is_some()
+                    && matches!(allocation.memory, Memory::Device)
+                {
+                    self.elastic_perm_end(&allocation.name)
+                        .unwrap_or(allocation.nbytes)
+                } else {
+                    allocation.nbytes
+                };
                 let mut base = 0;
-                let size = allocation.nbytes + allocation.alignment - 1;
+                let size = mapped_nbytes + allocation.alignment - 1;
                 let address = if let Some(address) = allocation.address {
                     match allocation.memory {
                         Memory::Device => {
@@ -1195,12 +1381,12 @@ impl NativeResources {
                                 "cuMemCreate",
                                 (driver.physical_create)(
                                     &mut physical,
-                                    allocation.nbytes,
+                                    mapped_nbytes,
                                     &properties,
                                     0,
                                 ),
                             )?;
-                            let mapped = (driver.map)(address, allocation.nbytes, 0, physical, 0);
+                            let mapped = (driver.map)(address, mapped_nbytes, 0, physical, 0);
                             (driver.physical_release)(physical);
                             driver.check("cuMemMap", mapped)?;
                         }
@@ -1218,13 +1404,13 @@ impl NativeResources {
                     Storage {
                         base,
                         address,
-                        nbytes: allocation.nbytes,
+                        nbytes: mapped_nbytes,
                         memory: allocation.memory,
                         fixed: allocation.address.is_some(),
                         mappings: if allocation.address.is_some()
                             && matches!(allocation.memory, Memory::Device)
                         {
-                            vec![(address, allocation.nbytes)]
+                            vec![(address, mapped_nbytes)]
                         } else {
                             Vec::new()
                         },
@@ -1236,15 +1422,15 @@ impl NativeResources {
                 if allocation
                     .stored_bytes()
                     .saturating_add(core.strided_destination_bytes(&allocation.name))
-                    < allocation.nbytes
+                    < mapped_nbytes
                     && matches!(allocation.memory, Memory::Device)
                 {
                     driver.check(
                         "cuMemsetD8_v2",
-                        (driver.zero)(address, 0, allocation.nbytes),
+                        (driver.zero)(address, 0, mapped_nbytes),
                     )?;
                 }
-                phase.advance(allocation.nbytes as u64);
+                phase.advance(mapped_nbytes as u64);
             }
             driver.check("cuCtxSynchronize", (driver.context_sync)())?;
         }
@@ -1933,8 +2119,18 @@ impl NativeResources {
         phase: &Phase,
     ) -> Result<()> {
         let driver = self.driver.clone();
+        let need_temp_elastic = !self.elastic_scratch_segments.is_empty()
+            && core
+                .graphs
+                .iter()
+                .any(|graph| self.elastic_scratch_graph_names.contains(&graph.name));
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
+            let _temp_elastic_guard = if need_temp_elastic {
+                Some(self.temporarily_back_elastic_scratch()?)
+            } else {
+                None
+            };
             for name in &core.events {
                 if self.events.contains_key(name) {
                     continue;
@@ -3426,9 +3622,16 @@ impl NativeResources {
             for channel in &self.async_transfers {
                 channel.invalidate_control();
             }
+            let already_unmapped_elastic: HashSet<(u64, usize)> = self
+                .elastic_vmm
+                .take()
+                .map(|evmm| evmm.teardown().into_iter().collect())
+                .unwrap_or_default();
             if let Some(remaining) = teardown_vmm_mappings {
                 for (address, bytes) in remaining {
-                    (self.driver.unmap)(address, bytes);
+                    if !already_unmapped_elastic.contains(&(address, bytes)) {
+                        (self.driver.unmap)(address, bytes);
+                    }
                 }
                 for (_, allocation) in std::mem::take(&mut self.allocations) {
                     if allocation.nbytes == 0 {
@@ -3449,7 +3652,9 @@ impl NativeResources {
                         }
                         (Memory::Device, true) => {
                             for &(address, bytes) in &allocation.mappings {
-                                (self.driver.unmap)(address, bytes);
+                                if !already_unmapped_elastic.contains(&(address, bytes)) {
+                                    (self.driver.unmap)(address, bytes);
+                                }
                             }
                         }
                         (Memory::MappedHost, _) => {}

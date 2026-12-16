@@ -1466,6 +1466,9 @@ impl RequestScheduler {
             if terminal_only && resolved == GraphKind::Prefill {
                 continue;
             }
+            if self.elastic_blocks_request(request, resolved, 1, capacity, 0, 0) {
+                continue;
+            }
             if self.costs.duration(resolved, 1, capacity).is_none() {
                 continue;
             }
@@ -2997,6 +3000,9 @@ impl RequestScheduler {
         let mut last_interp: Option<(usize, u64, Option<u64>)> = None;
         for slot in bits(mask) {
             let r = self.slots[slot].request.as_ref().unwrap();
+            if self.elastic_blocks_request(r, kind, 1, capacity, 0, 0) {
+                continue;
+            }
             let (cut, terminal_only) = self.prefill_slot_state(&mut prefill_plans[slot], r, age_price);
             if kind == GraphKind::Prefill && terminal_only { continue; }
             let work = self.prefill_work_through(r, capacity, cut);
@@ -3340,7 +3346,7 @@ impl RequestScheduler {
                 }
             }
             let non_terminal = self.is_non_terminal_prefill_step(kind, batch, width, packed);
-            let (offers, count) = self.packed_prefill_offers(
+            let (mut offers, mut count) = self.packed_prefill_offers(
                 kind,
                 width,
                 non_terminal,
@@ -3349,6 +3355,25 @@ impl RequestScheduler {
                 prefill_plans,
                 None,
             );
+            if self.elastic_shape_needs_scratch(kind, batch, width, packed, 0)
+                && let Some(guard) = self.elastic_vmm.as_ref()
+            {
+                let mut write = 0usize;
+                for read in 0..count {
+                    let slot = offers[read].0;
+                    if let Some(r) = self.slots[slot].request.as_ref()
+                        && !self.request_uses_elastic_pages(
+                            r,
+                            guard.kv_fixed_pages,
+                            guard.vram_pages,
+                        )
+                    {
+                        offers[write] = offers[read];
+                        write += 1;
+                    }
+                }
+                count = write;
+            }
             let Some(choice) =
                 Self::select_packed_prefill_cohort(&offers[..count], batch, packed, None)
             else {
@@ -3849,12 +3874,20 @@ impl RequestScheduler {
             let mut decoder_count = 0usize;
             let mut prefill_slots = [(0usize, 0usize, 0u64); REQUEST_LANES];
             let mut prefill_count = 0usize;
+            let mixed_needs_scratch =
+                self.elastic_shape_needs_scratch(GraphKind::Mixed, batch, width, 0, prefill);
             for (slot, entry) in self.slots.iter().enumerate() {
                 let Some(r) = entry.request.as_ref().filter(|r| {
                     self.eligible(r) && self.mixed_allows_request(r, batch, width, prefill)
                 }) else {
                     continue;
                 };
+                if mixed_needs_scratch
+                    && let Some(guard) = self.elastic_vmm.as_ref()
+                    && self.request_uses_elastic_pages(r, guard.kv_fixed_pages, guard.vram_pages)
+                {
+                    continue;
+                }
                 match self.request_kind(r) {
                     Some(GraphKind::Prefill)
                         if !r.deferred_prefill
@@ -4641,27 +4674,50 @@ impl RequestScheduler {
     ) -> Option<Candidate> {
         let mixed = candidate.kind == GraphKind::Mixed;
         let (kind, capacity, prefill, work) = if mixed {
-            let catalog = self.mixed_catalog.iter()
-                .filter(|&&(batch, width, _)| batch == candidate.batch && width == candidate.capacity)
+            let mixed_allowed = |prefill: usize| -> bool {
+                max_prefill_capacity.is_none_or(|cap| prefill <= cap)
+                    && bits(candidate.mask).all(|slot| {
+                        let lane_request = self.slots[slot].request.as_ref().unwrap();
+                        self.mixed_allows_request(
+                            lane_request,
+                            candidate.batch,
+                            candidate.capacity,
+                            prefill,
+                        ) && !self.elastic_blocks_request(
+                            lane_request,
+                            GraphKind::Mixed,
+                            candidate.batch,
+                            candidate.capacity,
+                            0,
+                            prefill,
+                        )
+                    })
+            };
+            let max_allowed = self
+                .mixed_catalog
+                .iter()
+                .filter(|&&(batch, width, prefill)| {
+                    batch == candidate.batch && width == candidate.capacity && mixed_allowed(prefill)
+                })
                 .map(|&(_, _, prefill)| prefill)
-                .filter(|&prefill| {
-                    max_prefill_capacity.is_none_or(|cap| prefill <= cap)
-                        && bits(candidate.mask).all(|slot| {
-                            self.mixed_allows_request(
-                                self.slots[slot].request.as_ref().unwrap(),
-                                candidate.batch,
-                                candidate.capacity,
-                                prefill,
-                            )
-                        })
-                });
+                .max()?;
             let max_prefill = if age_price > 0.0 {
-                candidate.prefill_capacity.min(catalog.clone().max()?)
+                candidate.prefill_capacity.min(max_allowed)
             } else {
-                catalog.clone().max()?
+                max_allowed
             };
             let work = self.prefill_work_through(request, max_prefill, cut);
-            let prefill = catalog.filter(|&capacity| capacity >= work).min()?;
+            let prefill = self
+                .mixed_catalog
+                .iter()
+                .filter(|&&(batch, width, prefill)| {
+                    batch == candidate.batch
+                        && width == candidate.capacity
+                        && prefill >= work
+                        && mixed_allowed(prefill)
+                })
+                .map(|&(_, _, prefill)| prefill)
+                .min()?;
             (candidate.kind, candidate.capacity, prefill, work)
         } else {
             let terminal_only =
@@ -4673,19 +4729,44 @@ impl RequestScheduler {
             let ceiling = catalog
                 .iter()
                 .copied()
-                .filter(|&capacity| max_prefill_capacity.is_none_or(|cap| capacity <= cap))
-                .last()?;
+                .rev()
+                .find(|&cap| max_prefill_capacity.is_none_or(|limit| cap <= limit))?;
             let max_capacity = if age_price > 0.0 && !terminal_only {
                 candidate.capacity.min(ceiling)
             } else {
                 ceiling
             };
-            let work = self.prefill_work_through(request, max_capacity, cut);
-            let capacity = *catalog.iter().find(|&&capacity| {
-                max_prefill_capacity.is_none_or(|cap| capacity <= cap) && capacity >= work
-            })?;
-            let kind = self.resolve_prefill_kind(request, capacity, work, cut);
-            (kind, capacity, 0, work)
+            if self.elastic_vmm.is_none() || request.elastic_page_count == 0 {
+                let work = self.prefill_work_through(request, max_capacity, cut);
+                let capacity = catalog.iter().copied().find(|&capacity| capacity >= work)?;
+                let kind = self.resolve_prefill_kind(request, capacity, work, cut);
+                (kind, capacity, 0, work)
+            } else {
+                // Zero-allocation descending scan bounded by `max_capacity`: resolves `work` and
+                // `kind` at the exact final `(capacity, work)` returned, eliminating any
+                // kind/capacity mismatch and falling back cleanly to smaller KvMode-safe chunks.
+                let mut selected = None;
+                for cap_ceiling in catalog
+                    .iter()
+                    .copied()
+                    .rev()
+                    .filter(|&cap| cap <= max_capacity)
+                {
+                    let work = self.prefill_work_through(request, cap_ceiling, cut);
+                    if work == 0 {
+                        continue;
+                    }
+                    let Some(capacity) = catalog.iter().copied().find(|&cap| cap >= work) else {
+                        continue;
+                    };
+                    let kind = self.resolve_prefill_kind(request, capacity, work, cut);
+                    if !self.elastic_blocks_request(request, kind, 1, capacity, 0, 0) {
+                        selected = Some((kind, capacity, 0, work));
+                        break;
+                    }
+                }
+                selected?
+            }
         };
         let duration_ns = if mixed {
             self.costs.mixed_duration(

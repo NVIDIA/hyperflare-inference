@@ -3572,6 +3572,7 @@ pub(crate) mod tests {
             buffers,
             graphs,
             tuning_graphs: Vec::new(),
+            elastic_vmm: None,
             persistent_workers: Vec::new(),
             cache: None,
             engram: None,

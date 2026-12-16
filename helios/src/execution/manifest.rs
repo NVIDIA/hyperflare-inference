@@ -579,6 +579,74 @@ impl PersistentWorkerDescriptor {
     }
 }
 
+/// Active CUDA VMM phase for phase-elastic scratch/KV aliasing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ElasticPhase {
+    /// Default steady-state phase: all elastic 2 MiB physical handles are mapped into the upper KV
+    /// plane band `[kv_fixed_pages .. vram_pages)` and the elastic scratch tail is UNMAPPED
+    /// (hardware MMU guard against out-of-bounds scratch accesses during decode/vision).
+    #[default]
+    KvMode,
+    /// Large-prefill phase: the elastic 2 MiB physical handles are unmapped from the upper KV
+    /// planes and mapped into the pure-scratch tail (`device-29[perm_end .. total)`).
+    ScratchMode,
+}
+
+/// Telemetry counters recorded by one rank's phase-elastic VMM controller.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ElasticVmmStats {
+    pub kv_to_scratch: u64,
+    pub scratch_to_kv: u64,
+    pub zero_copy_remaps: u64,
+    pub bounce_spills: u64,
+    pub bounce_bytes_saved: u64,
+    pub bounce_bytes_restored: u64,
+}
+
+/// Rank-local phase-elastic VMM controller invoked in lockstep across all local TP ranks.
+pub trait ElasticVmmRankControl: Send + Sync + std::fmt::Debug {
+    /// Current phase (lock-free fast path).
+    fn phase(&self) -> ElasticPhase;
+
+    /// True if a prior phase remap failed and could not be rolled back, leaving this rank's VMM
+    /// mappings in an indeterminate state. Any poisoned rank causes consensus phase checks to
+    /// return `None` so subsequent graph launches fail closed.
+    fn is_poisoned(&self) -> bool {
+        false
+    }
+
+    /// Switch this rank to `target` phase. Caller guarantees all GPU streams are drained
+    /// (`outstanding() == 0`) and no background host-store DMA touches elastic KV pages.
+    ///
+    /// When `target == ElasticPhase::ScratchMode`, `occupied_elastic_pages` lists all sorted
+    /// live/cached KV page IDs in `[kv_fixed_pages .. vram_pages)` whose overlapping elastic
+    /// granules must be saved to the pinned host bounce buffer before unmapping. Empty means
+    /// zero PCIe copy.
+    ///
+    /// Returns `Ok(true)` if a VMM remap occurred, `Ok(false)` if already in `target`.
+    fn set_phase(&self, target: ElasticPhase, occupied_elastic_pages: &[u32]) -> Result<bool>;
+
+    /// Snapshot of cumulative remap and bounce telemetry.
+    fn stats(&self) -> ElasticVmmStats;
+}
+
+/// Per-rank phase-elastic VMM configuration carried in [`ExecutionManifest`].
+#[derive(Clone, Debug)]
+pub struct ElasticVmmManifest {
+    /// Pages `[0 .. kv_fixed_pages)` are guaranteed never to overlap any elastic KV granule on
+    /// any plane, so they remain permanently mapped in VRAM during `ScratchMode`.
+    pub kv_fixed_pages: u32,
+    /// Upper bound of the device-VRAM KV page range (`local_device_pages.min(page_capacity)`).
+    pub vram_pages: u32,
+    /// Number of 2 MiB physical VMM handles shared between elastic KV and elastic scratch.
+    pub elastic_granules: usize,
+    /// Per-graph flag aligned with `ExecutionManifest.graphs`: true when launching graph `i`
+    /// requires `ElasticPhase::ScratchMode`.
+    pub needs_elastic_scratch: Vec<bool>,
+    /// Rank-local CUDA VMM phase controller (present for loaded native runtimes).
+    pub controller: Option<std::sync::Arc<dyn ElasticVmmRankControl>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
@@ -610,6 +678,8 @@ pub struct ExecutionManifest {
     /// populated (e.g. non-core manifests); absent entries default to `false`.
     pub peer_copy_graphs: Vec<bool>,
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
+    /// Optional phase-elastic VMM scratch/KV aliasing configuration.
+    pub elastic_vmm: Option<ElasticVmmManifest>,
     /// Optional dedicated persistent worker graphs launched once after startup tuning.
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
     /// Device-resident `VIDEO_NV12_U8` outputs encoded directly on rank 0 via NVENC.
@@ -1223,6 +1293,31 @@ impl ExecutionManifest {
                 ExecutionError::Manifest,
                 "input_frame_bytes must be a positive, addressable multiple of eight",
             ));
+        }
+        if let Some(elastic) = &self.elastic_vmm {
+            if elastic.needs_elastic_scratch.len() != self.graphs.len() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "elastic_vmm.needs_elastic_scratch length must match graphs",
+                ));
+            }
+            if elastic.elastic_granules == 0
+                || elastic.kv_fixed_pages == 0
+                || elastic.kv_fixed_pages >= elastic.vram_pages
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "elastic_vmm requires positive elastic_granules and 0 < kv_fixed_pages < vram_pages",
+                ));
+            }
+            if let Some(cache) = &self.cache
+                && u64::from(elastic.vram_pages) > cache.page_capacity
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "elastic_vmm.vram_pages exceeds cache.page_capacity",
+                ));
+            }
         }
         GraphBundle {
             context: self.context,

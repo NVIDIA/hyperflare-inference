@@ -49,9 +49,21 @@ pub struct LoadOptions {
     pub prefix_cache_background_batch_bytes: Option<usize>,
     /// For a core whose ranks run on separate hosts: the one rank this host loads.
     pub cluster_rank: Option<usize>,
+    /// Enable opt-in phase-elastic CUDA VMM handle aliasing between pure-scratch prefill/vision
+    /// slabs and the upper elastic KV cache band (single-host discrete GPUs only; default false).
+    pub elastic_scratch_vmm: bool,
+    /// Optional safety guard headroom in MiB above scanned non-prefill/non-vision scratch bases
+    /// before the elastic split (default 64 MiB).
+    pub elastic_scratch_guard_mib: Option<usize>,
 }
 
 impl LoadOptions {
+    /// Effective guard headroom in MiB for `--elastic-scratch-vmm` (defaults to 64 MiB).
+    pub(crate) fn effective_elastic_scratch_guard_mib(&self) -> usize {
+        self.elastic_scratch_guard_mib
+            .unwrap_or(super::elastic_vmm::DEFAULT_ELASTIC_SCRATCH_GUARD_MIB)
+    }
+
     /// Resolve the disk-reader default without treating it as an explicit storage override.
     pub fn embedding_workers(&self) -> usize {
         self.embedding_table_workers
