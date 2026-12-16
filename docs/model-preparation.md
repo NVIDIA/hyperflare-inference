@@ -108,8 +108,8 @@ rejections retry on restart; fatal CUDA errors require fresh processes.
 per-host CPU compiler processes shared across local ranks; automatic sizing
 lives in `ignition/preparation/host_memory.py` (32 GiB/complete-forward worker,
 4 GiB/staged-template worker, 2 GiB single-worker floor; Linux `<= 16 GiB`
-integrated SoCs use a 128 MiB OS floor,
-2 GiB/forward worker with 256 MiB floor, and 1 GiB/tuning worker with 128 MiB
+integrated SoCs use a 128 MiB OS floor, 2 GiB/forward worker with 256 MiB
+floor, and 1 GiB/tuning worker with 128 MiB
 growth reserve, bounded by cgroup-v2 limits). Integrated GPUs split kernel
 tuning into memory-bounded jobs. See
 [CLI flags](cli-design.md#31-ignition-command-line-flags) for

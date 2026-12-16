@@ -2189,15 +2189,15 @@ class ForwardCache:
                 all_resources = [res for _, _, res, _ in demand]
                 staged_resources = [res.for_staged() for res in all_resources]
                 if not any(total_counts):
-                    rank_batches.append(([], total_counts, [0] * len(ranks)))
+                    rank_batches.append((None, [], total_counts, [0] * len(ranks)))
                 elif not any(forward_counts):
                     rank_batches.append((
-                        stage_missing, stage_counts,
+                        None, stage_missing, stage_counts,
                         allocate_workers(staged_resources, stage_counts, coordinator.hosts),
                     ))
                 elif not any(stage_counts):
                     rank_batches.append((
-                        forward_missing, forward_counts,
+                        None, forward_missing, forward_counts,
                         allocate_workers(all_resources, forward_counts, coordinator.hosts),
                     ))
                 else:
@@ -2205,23 +2205,26 @@ class ForwardCache:
                     stage_workers = allocate_workers(staged_resources, stage_counts, coordinator.hosts)
                     if any(sw > cw for sw, cw in zip(stage_workers, combined_workers)):
                         forward_workers = allocate_workers(all_resources, forward_counts, coordinator.hosts)
-                        rank_batches.append((stage_missing, stage_counts, stage_workers))
-                        rank_batches.append((forward_missing, forward_counts, forward_workers))
+                        rank_batches.append(("staged templates", stage_missing, stage_counts, stage_workers))
+                        rank_batches.append(("complete forwards", forward_missing, forward_counts, forward_workers))
                     else:
-                        rank_batches.append((missing, total_counts, combined_workers))
+                        rank_batches.append((None, missing, total_counts, combined_workers))
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
-                rank_batches = [([], [0] * len(ranks), [0] * len(ranks))]
+                rank_batches = [(None, [], [0] * len(ranks), [0] * len(ranks))]
 
             all_paths = {}
             owned_by_rank = [set() for _ in ranks]
-            for batch_index, (batch_missing, batch_counts, workers) in enumerate(rank_batches):
+            for batch_index, (batch_label, batch_missing, batch_counts, workers) in enumerate(rank_batches):
                 compiler_scope = scope.enter_context(ExitStack())
                 outcome, compiler, batch_paths, lent, sent = (None, None), None, {}, set(), []
                 batch_error = error
                 try:
                     if batch_error is None:
-                        stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
+                        detail = f"{sum(workers)} compiler workers; per rank {workers}"
+                        if batch_label is not None:
+                            detail = f"{batch_label}: {detail}"
+                        stage.update(detail)
                         assigned = [[] for _ in ranks]
                         for host in dict.fromkeys(coordinator.hosts):
                             members = [index for index, name in enumerate(coordinator.hosts) if name == host]

@@ -210,14 +210,14 @@ def _compile_forward(payload, device, options, path, num_threads, grad_enabled, 
 
 
 class CompilePool:
-    def __init__(self, device, *, headroom_bytes=0, options=None, compile_workers=None, workers=None, staged=False):
+    def __init__(self, device, *, headroom_bytes=0, options=None, compile_workers=None, workers=None):
         """Use admitted workers, or size one rank's pool from its host and device resources."""
         self.device = torch.device(device)
         self.pool = None
         options = _compile_options(options)
         if workers is None:
             resources = compiler_resources(self.device, headroom_bytes=headroom_bytes, options=options,
-                                           compile_workers=compile_workers, staged=staged)
+                                           compile_workers=compile_workers)
             workers = allocate_workers([resources], [resources.limit], ["local"])[0]
         if type(workers) is not int or workers < 1:
             raise ValueError("forward compiler pool requires a positive admitted worker count")
@@ -228,6 +228,8 @@ class CompilePool:
     @classmethod
     def plan_single_rank_batches(cls, device, missing_items, *, headroom_bytes=0, options=None, compile_workers=None):
         """Size single-rank compilation batches, giving stage templates their smaller worker budget."""
+        if not missing_items:
+            return []
         stage_units = [unit for unit in missing_items if unit.kind == "stage"]
         forward_units = [unit for unit in missing_items if unit.kind != "stage"]
         resources = compiler_resources(
@@ -235,19 +237,19 @@ class CompilePool:
             compile_workers=compile_workers, staged=not forward_units,
         )
         if not forward_units:
-            workers = allocate_workers([resources.for_staged()], [len(stage_units)], ["local"])[0]
+            workers = allocate_workers([resources], [len(stage_units)], ["local"])[0]
             return [(stage_units, workers)]
         if not stage_units:
             workers = allocate_workers([resources], [len(forward_units)], ["local"])[0]
             return [(forward_units, workers)]
-        forward_workers = allocate_workers([resources], [len(missing_items)], ["local"])[0]
+        combined_workers = allocate_workers([resources], [len(missing_items)], ["local"])[0]
         stage_workers = allocate_workers([resources.for_staged()], [len(stage_units)], ["local"])[0]
-        if stage_workers > forward_workers:
+        if stage_workers > combined_workers:
             return [
                 (stage_units, stage_workers),
                 (forward_units, allocate_workers([resources], [len(forward_units)], ["local"])[0]),
             ]
-        return [(missing_items, forward_workers)]
+        return [(missing_items, combined_workers)]
 
     @staticmethod
     def compile_payload(forward, *, example_args=None, isolate_outputs=False):

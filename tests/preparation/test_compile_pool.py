@@ -427,7 +427,7 @@ def test_compiler_reuses_its_budgeted_worker_pool(monkeypatch, tmp_path, integra
 def test_compile_pool_propagates_bound_source_roots_to_workers(monkeypatch, tmp_path):
     from concurrent.futures import Future
     from torch._inductor.compile_worker import subproc_pool
-    from ignition.preparation import aot, compile_pool, inductor_tuning, forward_metadata, host_memory
+    from ignition.preparation import aot, compile_pool, forward_metadata, host_memory
     from ignition.preparation.source_identity import current_source_roots, source_roots
 
     pkg_dir = tmp_path / "bound_recipe_pkg"
@@ -871,7 +871,7 @@ def test_staged_compiler_resources_scale_for_integrated_and_discrete_hosts(monke
     )
     assert compile_pool.allocate_workers([res_full], [16], ["gb10"]) == [1]
     assert compile_pool.allocate_workers([res_full.for_staged()], [16], ["gb10"]) == [8]
-    assert compile_pool.CompilePool("cuda:0", staged=True).workers == 8
+    assert compile_pool.compiler_resources("cuda:0", staged=True).worker_bytes == 6 << 30
 
     # Tight unified-memory GB10 with 20 GiB free: complete forwards get 1 worker, stages get 2.
     compile_pool, _ = _patch_compiler_memory(
@@ -917,6 +917,9 @@ def test_plan_single_rank_batches_splits_only_when_stages_admit_more_workers(mon
 
     stage_units = [SimpleNamespace(kind="stage", item_key=f"s{i}") for i in range(6)]
     fwd_units = [SimpleNamespace(kind="forward", item_key=f"f{i}") for i in range(2)]
+
+    # Empty missing list short-circuits cleanly without constructing a 0-worker batch.
+    assert compile_pool.CompilePool.plan_single_rank_batches("cuda:0", []) == []
 
     # 72 GiB GB10: stages admit min(8, 6) = 6 workers, forwards admit 1 -> two sequential batches.
     compile_pool, _ = _patch_compiler_memory(
@@ -1026,7 +1029,7 @@ def test_prepare_ranks_splits_mixed_stage_and_forward_batches_sequentially(monke
         def _save_stage_selection(self, *a, **kw): pass
     monkeypatch.setattr(inductor_tuning, "InductorSelections", FakeSelections)
     monkeypatch.setattr(aot, "_composite_carry_bytes", lambda stages, templates: 0)
-    monkeypatch.setattr(aot, "CompiledCompositeForward", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(aot, "CompiledCompositeForward", lambda **kw: SimpleNamespace(prepare_capture=lambda: 0, **kw))
     monkeypatch.setattr(compile_pool, "CompilePool", RecordingPool)
     monkeypatch.setattr(
         compile_pool,
@@ -1067,3 +1070,98 @@ def test_prepare_ranks_splits_mixed_stage_and_forward_batches_sequentially(monke
         ("exit", 1, ["plain_graph.shared.bin"]),
     ]
     assert shared_calls[0] == [["fwd/layer0.bin", "fwd/layer1.bin", "fwd/plain_graph.shared.bin"]]
+
+
+
+def test_prepare_many_delegates_to_plan_single_rank_batches_sequentially(monkeypatch, tmp_path):
+    """Verify ForwardCache._prepare_many runs split stage and complete-forward pools sequentially."""
+    from concurrent.futures import Future
+    from contextlib import nullcontext
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from ignition.preparation import aot, inductor_tuning
+
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=72, total_gib=121, cpu_limit=20, os_name="posix",
+    )
+    events = []
+    active = []
+
+    class RecordingPool(compile_pool.CompilePool):
+        def __init__(self, device, *, headroom_bytes=0, options=None, compile_workers=None, workers=None):
+            self.device = device
+            self.workers = workers
+            self.options = options
+
+        def __enter__(self):
+            assert not active, f"overlapping single-rank pools: active={active}"
+            active.append(self.workers)
+            events.append(("enter", self.workers))
+            return self
+
+        def __exit__(self, *args):
+            active.pop()
+            events.append(("exit", self.workers))
+
+        def submit(self, payload, path, *, example_args=None, isolate_outputs=False):
+            events.append(("submit", self.workers, Path(path).name))
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(b"compiled")
+            fut = Future()
+            fut.set_result(None)
+            return fut
+
+    class FakeSelections:
+        def __init__(self, *a, **kw): pass
+        def register(self, bound): pass
+        def release(self, bound): pass
+        def warm_composite(self, *a, **kw): return set()
+        def warm(self, *a, **kw): return False
+        def execution_identity(self, bound): return "exec"
+        def freeze(self, bound): return bound
+        def save(self, bound, path): pass
+        def publish(self, *a, **kw): pass
+        def _save_stage_selection(self, *a, **kw): pass
+
+    monkeypatch.setattr(compile_pool, "CompilePool", RecordingPool)
+    monkeypatch.setattr(aot, "release_unused", lambda **kw: None)
+    monkeypatch.setattr(aot, "_guard_code_cache", lambda path: nullcontext())
+    monkeypatch.setattr(inductor_tuning, "InductorSelections", FakeSelections)
+    monkeypatch.setattr(aot, "_composite_carry_bytes", lambda stages, templates: 0)
+    monkeypatch.setattr(aot, "CompiledCompositeForward", lambda **kw: SimpleNamespace(prepare_capture=lambda: 0, **kw))
+    monkeypatch.setattr(aot, "_save_compiled_function", lambda artifact, path: None)
+
+    cache = aot.ForwardCache.__new__(aot.ForwardCache)
+    cache.root = tmp_path / "fwd"
+    cache._forwards_root = tmp_path
+    cache.root.mkdir(parents=True)
+    cache.device = torch.device("cuda:0")
+    cache.headroom_bytes = 0
+    cache.options = aot.MappingProxyType({})
+    cache.compile_workers = None
+    cache.lock_gpu_clocks = False
+    monkeypatch.setattr(cache, "_restore", lambda fwd, *, name, signature, **kw: (None, cache.root / f"{name}.bin"))
+    monkeypatch.setattr(cache, "_restore_stage", lambda entries, path, **kw: (None, path))
+    monkeypatch.setattr(cache, "_stage_path", lambda st: cache.root / f"{st.key}.bin")
+    monkeypatch.setattr(cache, "_path", lambda fwd, *, name, signature: cache.root / f"{name}.bin")
+    monkeypatch.setattr(cache, "_allocation_sizes", lambda path: (64,))
+    monkeypatch.setattr(cache, "_warm", lambda bound, path, **kw: bound)
+    monkeypatch.setattr(cache, "_load_stage", lambda st, path, **kw: SimpleNamespace(path=path, capture_allocation_sizes=(64,), artifact=None, backend=SimpleNamespace(_tuning_frozen=True), execution_identity="exec", prepare_capture=lambda: 0))
+    monkeypatch.setattr(cache, "_load", lambda fwd, path, **kw: SimpleNamespace(path=path, capture_allocation_sizes=(64,), artifact=None, backend=SimpleNamespace(_tuning_frozen=True), execution_identity="exec", prepare_capture=lambda: 0))
+
+    stages = tuple(
+        aot.CompiledStage(key=f"s{i}", forward=SimpleNamespace(name=f"stage_{i}"), example_args=())
+        for i in range(6)
+    )
+    functions = {"staged": SimpleNamespace(compiled_stages=lambda: stages), "plain": SimpleNamespace(name="plain_fwd")}
+    selected = cache._prepare_many(
+        functions, {name: name for name in functions},
+        progress=lambda *_: None, coordinator=None, materialize=lambda: None, warmup=nullcontext, before_run=None,
+    )
+    assert set(selected) == {"staged", "plain"}
+    assert [e for e in events if e[0] in ("enter", "exit")] == [
+        ("enter", 6), ("exit", 6),
+        ("enter", 1), ("exit", 1),
+    ]
+    assert [e[2] for e in events if e[0] == "submit"] == [*(f"s{i}.bin" for i in range(6)), "plain.bin"]
