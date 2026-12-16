@@ -11868,6 +11868,11 @@ async fn tokenize_matches_prepared_chat_prompt() {
         (json!({"messages":messages,"tools":tools}), 4),
         (json!({"messages":messages,"tools":tools,"tool_choice":"none"}), 1),
         (json!({"messages":messages,"reasoning_effort":"none"}), 3),
+        (json!({"messages":messages,"thinking":false}), 3),
+        (json!({"messages":messages,"thinking":{"type":"disabled"}}), 3),
+        (json!({"messages":messages,"reasoning":{"enabled":false}}), 3),
+        (json!({"messages":messages,"reasoning":{"effort":"none"}}), 3),
+        (json!({"messages":messages,"chat_template_kwargs":{"thinking":false}}), 3),
     ];
     for (body, expected_count) in cases {
         let response = super::super::tokenize::handle(

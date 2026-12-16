@@ -40,13 +40,13 @@ tokens and Chat Completions never runs the tokenizer post-processor, so a
 second pass could only diverge from what generation would submit. Chat
 defaults to `add_special_tokens: false` and uses the loaded core's prompt
 encoder. Pass the same prompt options as Chat Completions, including `tools`,
-`tool_choice`, `reasoning_effort`, `response_format`, `max_tokens` or
-`max_completion_tokens`, template-context keys (`documents`,
-`enable_thinking`), and continuation options, to include their effect on the
-input; fields the pipeline parses but only echoes in the response, such
-as `metadata`, are accepted and never change the count. Chat uses the loaded
-template and image processor. Fields outside the honoured set are rejected by
-name on both input shapes, including prompt truncation (`truncation` values
+`tool_choice`, `reasoning_effort`, `thinking`, `reasoning`, `response_format`,
+`max_tokens` or `max_completion_tokens`, template-context keys (`documents`,
+`enable_thinking`, `chat_template_kwargs`), and continuation options, to include
+their effect on the input; fields the pipeline parses but only echoes in the
+response, such as `metadata`, are accepted and never change the count. Chat uses
+the loaded template and image processor. Fields outside the honoured set are
+rejected by name on both input shapes, including prompt truncation (`truncation` values
 other than `false`, non-null `max_length`, `truncate_prompt_tokens`, or
 `truncation_side`), vLLM tokenization options the route cannot honour
 (`tokenization_kwargs`, `return_offsets_mapping`,
@@ -54,7 +54,7 @@ other than `false`, non-null `max_length`, `truncate_prompt_tokens`, or
 templates, non-empty overrides for multimodal processing or media loading
 (an empty map counts as omitted), response- and sampling-side fields that
 cannot affect the input (`logprobs`, `top_logprobs`, `logprob_token_ids`),
-and fields belonging to the other API protocols (`thinking`, `include`,
+and fields belonging to the other API protocols (`include`,
 `max_output_tokens`); explicit `null` values for omitted fields are accepted
 as absent. The route follows the generation routes' authentication, wake, and
 admission rules, counts every request that reaches it toward
