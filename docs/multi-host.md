@@ -178,6 +178,13 @@ fail startup without transferring; Hugging Face repositories and `--hosts` are r
 `--prestaged`. Adding `--stage-only` on rank zero checks prestaged files and exits all ranks
 before GPU loading.
 
+For concurrent local verification, start the prestaged ranks together. A peer can verify
+its local files before joining rank zero when it has an explicit deployment ID, one
+tensor-parallel size, both explicit publisher approval arguments, and `--verify-weights`.
+The peer can record that explicit approval locally before receiving the plan. It must
+still match the plan and receive rank zero's permission to serve. Peers that need
+deployment selection or interactive trust decisions wait for the plan.
+
 ## Core sources
 
 Orbit accepts `ORG/NAME[@REVISION]`, a controller-local path, or `NODE:/absolute/path` (see

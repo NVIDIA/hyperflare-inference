@@ -97,7 +97,7 @@ fn args(
 
 #[test]
 fn prestaged_bootstrap_needs_only_each_ranks_signed_local_files() {
-    for world in [2, 4] {
+    for (world, pinned) in [(2, false), (4, false), (2, true)] {
         let temp = tempfile::tempdir().unwrap();
         let (files, _, plan) = super::cache_tests::fixture(temp.path(), "prestaged-bootstrap");
         let source = files[0].parent().unwrap();
@@ -125,6 +125,11 @@ fn prestaged_bootstrap_needs_only_each_ranks_signed_local_files() {
                 rank,
                 &address,
             ));
+        }
+        if pinned {
+            for args in &mut ranks {
+                args.serving.deployment = Some(format!("sm120-tp{world}"));
+            }
         }
         let mut head = ranks.remove(0);
         let mut progress = StartupProgress::stderr_rows();
@@ -231,7 +236,14 @@ fn prestaged_rank_zero_keeps_publisher_and_payload_verification() {
 
 #[test]
 fn prestaged_bootstrap_rejects_missing_peer_core_mode_and_signed_identity() {
-    for fault in ["missing", "peer mode", "root mode", "envelope"] {
+    for fault in [
+        "missing",
+        "peer mode",
+        "root mode",
+        "envelope",
+        "deployment",
+        "corrupt payload",
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let (files, _, plan) = super::cache_tests::fixture(temp.path(), "prestaged-reject");
         let source = files[0].parent().unwrap();
@@ -253,7 +265,30 @@ fn prestaged_bootstrap_rejects_missing_peer_core_mode_and_signed_identity() {
         };
         let primary = local_rank(&peer_source, &peer_dir, &peer_publisher, 2, 1);
         let mut peer = args(&peer_dir, &primary, &peer_publisher, 2, 1, &address);
+        if matches!(fault, "envelope" | "corrupt payload" | "deployment") {
+            peer.serving.deployment = Some("sm120-tp2".into());
+        }
         match fault {
+            "deployment" => peer.serving.deployment = Some("another-tp2".into()),
+            "corrupt payload" => {
+                let verified = runtime_core::VerifiedCore::open_tensor_parallel(
+                    &primary,
+                    std::slice::from_ref(&peer_publisher),
+                    2,
+                    Some(1),
+                )
+                .unwrap();
+                let core = verified.authorize(&peer_publisher.namespace, true).unwrap();
+                let payload = runtime_core::rank_ranges(&core, 1)
+                    .unwrap()
+                    .into_iter()
+                    .find(|f| !f.filename.is_empty())
+                    .unwrap();
+                let file = peer_dir.join(payload.filename);
+                let mut bytes = fs::read(&file).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                fs::write(file, bytes).unwrap();
+            }
             "missing" => peer.core = Some(peer_dir.join("missing.safetensors")),
             "peer mode" => peer.prestaged = false,
             "root mode" => {
@@ -293,6 +328,8 @@ fn prestaged_bootstrap_rejects_missing_peer_core_mode_and_signed_identity() {
             let expected = match fault {
                 "missing" => "independently verified local core",
                 "envelope" => "signed envelope differs",
+                "deployment" => "differs from rank zero's plan",
+                "corrupt payload" => "payload content does not match its signed identity",
                 _ => "must agree on --prestaged",
             };
             assert!(error.contains(expected), "{fault}: {error}");
@@ -674,4 +711,35 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
     let reencoded = serde_json::to_value(&parsed).unwrap();
     assert!(reencoded.get("device").is_none());
     assert!(reencoded.get("host_ram").is_none());
+}
+
+
+#[test]
+fn pinned_peer_requires_a_plan_after_local_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, _, plan) = super::cache_tests::fixture(dir.path(), "pinned-peer");
+    let peer = dir.path().join("rank-one");
+    let primary = local_rank(files[0].parent().unwrap(), &peer, &plan.publisher, 2, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let mut args = args(&peer, &primary, &plan.publisher, 2, 1, &address);
+    args.serving.deployment = Some("sm120-tp2".into());
+    let store = args.trust_store.clone().unwrap();
+    thread::scope(|scope| {
+        let root = scope.spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let join: Join = read(&mut socket).unwrap();
+            assert_eq!(join.rank, 1);
+            // Acceptance is persisted only after local payload verification.
+            assert!(store.is_file());
+        });
+        let result = peer_on(
+            &mut args,
+            &mut StartupProgress::silent(),
+            network(),
+            runtime_core::RankCapability::default(),
+        );
+        root.join().unwrap();
+        assert!(result.is_err());
+    });
 }

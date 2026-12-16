@@ -642,6 +642,25 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
     peer_on(args, progress, network, local_capability)
 }
 
+fn load_peer_files(
+    path: &Path,
+    args: &Run,
+    progress: &mut StartupProgress,
+    dep_id: Option<&str>,
+) -> Result<(AuthorizedCore, Option<Entry>), Failure> {
+    let cache_root = cache::model_root(core_cache_root(args))?;
+    // A path inside the managed model cache is leased before it is read, so collection and
+    // eviction cannot reclaim the entry while this rank serves from it. Caller-owned cores
+    // outside the cache remain their own responsibility.
+    let lease = Root::open(&cache_root)
+        .map_err(|e| e.to_string())?
+        .entry_for_path(path)
+        .map_err(|e| e.to_string())?;
+    let (authorized, _) =
+        trust::load_deployment(path, args, progress, None, dep_id).map_err(|e| e.to_string())?;
+    Ok((authorized, lease))
+}
+
 fn peer_on(
     args: &mut Run,
     progress: &mut StartupProgress,
@@ -659,15 +678,35 @@ fn peer_on(
     let addresses = address.to_socket_addrs()?.collect::<Vec<_>>();
     let (network, endpoint) = network;
     let deadline = Instant::now() + TIMEOUT;
+    // Explicit deployment, TP and publisher approval let a peer verify its own
+    // files while rank zero verifies its slice. Retain the lease through serving.
+    // Deliver errors at the normal barrier so rank zero sees a failed participant.
+    let local = if args.prestaged
+        && args.verify_weights
+        && args.deployment.is_some()
+        && args.hub.tensor_parallel.len() == 1
+        && args.dangerously_approve_key.is_some()
+        && args.dangerously_accept_publisher.is_some()
+    {
+        args.core
+            .as_deref()
+            .filter(|path| path.is_file())
+            .map(|path| load_peer_files(path, args, progress, args.deployment.as_deref()))
+    } else {
+        None
+    };
     let mut control = loop {
+        if Instant::now() >= deadline {
+            if let Some(Err(error)) = local {
+                return Err(error);
+            }
+            return Err(format!("timed out joining rank zero at {address}").into());
+        }
         let socket = addresses
             .iter()
             .find_map(|a| TcpStream::connect_timeout(a, Duration::from_secs(2)).ok());
         if let Some(socket) = socket {
             break socket;
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("timed out joining rank zero at {address}").into());
         }
         thread::sleep(Duration::from_millis(100));
     };
@@ -741,17 +780,18 @@ fn peer_on(
     write(&mut control, &"ready")?;
     expect(&mut control, "transfer")?;
     if let Some(path) = args.core.as_ref().filter(|path| path.is_file()) {
-        let cache_root = cache::model_root(core_cache_root(args))?;
-        // A path inside the managed model cache is leased before it is read, so collection and
-        // eviction cannot reclaim the entry while this rank serves from it. Caller-owned cores
-        // outside the cache remain their own responsibility.
-        let lease = Root::open(&cache_root)
-            .map_err(|e| e.to_string())?
-            .entry_for_path(path)
-            .map_err(|e| e.to_string())?;
-        let dep_id = (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str());
-        let (authorized, _) =
-            trust::load_deployment(path, args, progress, None, dep_id).map_err(|e| e.to_string())?;
+        let (authorized, lease) = match local {
+            Some(result) => result?,
+            None => {
+                let dep_id = (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str());
+                load_peer_files(path, args, progress, dep_id)?
+            }
+        };
+        if !plan.deployment_id.is_empty()
+            && authorized.deployment_id() != Some(plan.deployment_id.as_str())
+        {
+            return Err("peer deployment differs from the verified plan".into());
+        }
         verify_local_core(&authorized, &plan)?;
         write(&mut control, &"verified")?;
         expect(&mut control, "serve")?;
