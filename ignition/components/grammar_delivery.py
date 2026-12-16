@@ -430,6 +430,7 @@ def _record_grammar_commit_fake(
 )
 def _wait_grammar_masks(
     source: torch.Tensor,
+    mailbox: torch.Tensor,
     row_mask_index: torch.Tensor,
     masks: torch.Tensor,
     timings: torch.Tensor,
@@ -440,7 +441,11 @@ def _wait_grammar_masks(
     barrier: int,
     event: int,
 ) -> None:
-    del row_mask_index, masks
+    # Keep a read-after-write edge on `mailbox` from `publish_grammar_proposals`
+    # and write edges on `row_mask_index`/`masks` into mask consumers so
+    # TorchInductor cannot reorder the wait before proposal publication or after
+    # mask reads.
+    del mailbox, row_mask_index, masks
     recorder = _active_trace()
     if recorder is not None:
         recorder.record_wait(int(event))
@@ -458,7 +463,7 @@ def _wait_grammar_masks(
 
 @_wait_grammar_masks.register_fake
 def _wait_grammar_masks_fake(
-    source, row_mask_index, masks, timings, frame, barrier_input, barrier_output, interval, barrier, event
+    source, mailbox, row_mask_index, masks, timings, frame, barrier_input, barrier_output, interval, barrier, event
 ):
     pass
 
@@ -709,6 +714,7 @@ class PreparedGrammarWait:
             barrier_input, barrier_output = self.wait.operands(source)
             _wait_grammar_masks(
                 source,
+                self.state.mailbox.device_view,
                 self.state.row_mask_index,
                 self.state.masks,
                 self.wait.timings.timestamps,
@@ -723,6 +729,7 @@ class PreparedGrammarWait:
             barrier_input, barrier_output = self._dummy_barrier
             _wait_grammar_masks(
                 source,
+                self.state.mailbox.device_view,
                 self.state.row_mask_index,
                 self.state.masks,
                 self._dummy_timings,

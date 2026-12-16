@@ -7,9 +7,9 @@
 from __future__ import annotations
 
 import os
-import threading
 
 import pytest
+import torch
 
 from ignition.components.grammar_delivery import (
     LANE_HEADER_WORDS,
@@ -229,6 +229,371 @@ def test_prepared_execution_auto_derives_and_validates_captured_grammar_parity()
             buffers=bufs,
             signatures={"decode1": GraphSignature("decode", 1, 1)},
         )
+
+
+def _cpu_grammar_state(
+    *,
+    with_timings: bool,
+    capacity: int = 4,
+    max_packed_rows: int = 256,
+    mask_words: int = 4,
+    commit_cap: int = 8,
+):
+    from types import SimpleNamespace
+
+    from ignition.components.grammar_delivery import GrammarDeliveryState
+
+    mailbox_tensor = torch.zeros((mailbox_words(capacity, commit_cap),), dtype=torch.int64)
+    timings = (
+        SimpleNamespace(
+            intervals=1,
+            timestamps=torch.zeros((2, 3), dtype=torch.int64),
+            frame=torch.zeros((1,), dtype=torch.int32),
+        )
+        if with_timings
+        else None
+    )
+    return GrammarDeliveryState(
+        mailbox=SimpleNamespace(device_view=mailbox_tensor, host_view=mailbox_tensor),
+        row_mask_index=torch.full((max_packed_rows,), -1, dtype=torch.int32),
+        masks=torch.full((max_packed_rows, mask_words), -1, dtype=torch.int32),
+        last_commit_seq=torch.zeros((capacity,), dtype=torch.int64),
+        last_emitted_count=torch.zeros((capacity,), dtype=torch.int32),
+        last_emitted_tokens=torch.full((capacity, commit_cap), -1, dtype=torch.int64),
+        ready=SimpleNamespace(cuda_event=0xCAFE),
+        max_lanes=capacity,
+        max_packed_rows=max_packed_rows,
+        mask_words=mask_words,
+        commit_token_capacity=commit_cap,
+        single_row_offsets=torch.arange(capacity, dtype=torch.int32),
+        single_row_counts=torch.ones((capacity,), dtype=torch.int32),
+        timings=timings,
+        readiness_interval=0 if with_timings else None,
+    )
+
+
+def test_wait_grammar_masks_schema_and_prepared_wait_mailbox_forwarding():
+    from ignition.components.grammar_delivery import (
+        PreparedGrammarWait,
+        publish_grammar_proposals,
+    )
+
+    wait_schema = torch.ops.flare.wait_grammar_masks.default._schema
+    args_by_name = {arg.name: arg for arg in wait_schema.arguments}
+    assert list(args_by_name)[:4] == ["source", "mailbox", "row_mask_index", "masks"]
+    mailbox_arg = args_by_name["mailbox"]
+    assert mailbox_arg.type == torch.TensorType.get()
+    assert mailbox_arg.alias_info is None
+
+    mutated_wait_args = {
+        arg.name for arg in wait_schema.arguments if arg.alias_info is not None and arg.alias_info.is_write
+    }
+    assert mutated_wait_args == {"row_mask_index", "masks", "timings", "barrier_output"}
+
+    publish_schema = torch.ops.flare.publish_grammar_proposals.default._schema
+    mutated_publish_args = {
+        arg.name for arg in publish_schema.arguments if arg.alias_info is not None and arg.alias_info.is_write
+    }
+    assert mutated_publish_args == {"mailbox"}
+
+    publish_arg_idx = {arg.name: i for i, arg in enumerate(publish_schema.arguments)}
+    wait_arg_idx = {arg.name: i for i, arg in enumerate(wait_schema.arguments)}
+
+    # Verify both active-timings and dummy-timings PreparedGrammarWait paths forward
+    # `state.mailbox.device_view` into `flare::wait_grammar_masks` during Dynamo tracing.
+    for with_timings, expected_interval in ((True, 0), (False, -1)):
+        gd = _cpu_grammar_state(with_timings=with_timings, max_packed_rows=8)
+        wait_op = PreparedGrammarWait(gd)
+        assert (wait_op.wait is not None) is with_timings
+
+        lane_slots = torch.zeros(2, dtype=torch.int32)
+        lane_gens = torch.zeros(2, dtype=torch.int64)
+        row_offsets = torch.zeros(2, dtype=torch.int32)
+        row_counts = torch.ones(2, dtype=torch.int32)
+        live_lanes = torch.tensor([2], dtype=torch.int32)
+        packed_rows = torch.tensor([2], dtype=torch.int32)
+        proposed = torch.zeros((2, 3), dtype=torch.int64)
+        state_gen = torch.zeros(4, dtype=torch.int64)
+        state_status = torch.ones(4, dtype=torch.int32)
+        seq = torch.tensor([1], dtype=torch.int64)
+        scores = torch.zeros((2, 16), dtype=torch.float32)
+
+        traced: dict[str, object] = {}
+
+        def capture_backend(gm, example_inputs):
+            traced["gm"] = gm
+            traced["inputs"] = list(example_inputs)
+            return lambda *args: ()
+
+        def round_step(s):
+            publish_grammar_proposals(
+                lane_slots,
+                lane_gens,
+                row_offsets,
+                row_counts,
+                live_lanes,
+                packed_rows,
+                proposed,
+                state_gen,
+                state_status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                seq,
+            )
+            wait_op(s)
+
+        torch._dynamo.reset()
+        try:
+            torch.compile(round_step, backend=capture_backend, fullgraph=True)(scores)
+        finally:
+            torch._dynamo.reset()
+
+        gm = traced["gm"]
+        placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
+        placeholder_to_tensor = dict(zip(placeholders, traced["inputs"], strict=True))
+        publish_nodes = [
+            node
+            for node in gm.graph.nodes
+            if node.op == "call_function"
+            and node.target
+            in (
+                torch.ops.flare.publish_grammar_proposals,
+                torch.ops.flare.publish_grammar_proposals.default,
+            )
+        ]
+        wait_nodes = [
+            node
+            for node in gm.graph.nodes
+            if node.op == "call_function"
+            and node.target
+            in (
+                torch.ops.flare.wait_grammar_masks,
+                torch.ops.flare.wait_grammar_masks.default,
+            )
+        ]
+        assert len(publish_nodes) == 1
+        assert len(wait_nodes) == 1
+        publish_mailbox = publish_nodes[0].args[publish_arg_idx["mailbox"]]
+        wait_mailbox = wait_nodes[0].args[wait_arg_idx["mailbox"]]
+        assert wait_mailbox is publish_mailbox
+        assert placeholder_to_tensor[wait_mailbox] is gd.mailbox.device_view
+        assert wait_nodes[0].args[wait_arg_idx["interval"]] == expected_interval
+        assert wait_nodes[0].args[wait_arg_idx["event"]] == gd.ready.cuda_event
+
+
+def _wait_without_mailbox_control_op():
+    """Return a test-only wait custom op omitting `mailbox` to verify reordering pressure."""
+    if not hasattr(torch.ops.test_grammar_delivery, "wait_without_mailbox"):
+
+        @torch.library.custom_op(
+            "test_grammar_delivery::wait_without_mailbox",
+            mutates_args=("row_mask_index", "masks", "timings", "barrier_output"),
+        )
+        def _wait_without_mailbox(
+            source: torch.Tensor,
+            row_mask_index: torch.Tensor,
+            masks: torch.Tensor,
+            timings: torch.Tensor,
+            frame: torch.Tensor,
+            barrier_input: torch.Tensor,
+            barrier_output: torch.Tensor,
+            interval: int,
+            barrier: int,
+            event: int,
+        ) -> None:
+            del source, row_mask_index, masks, timings, frame, barrier_input, barrier_output
+            del interval, barrier, event
+
+        @_wait_without_mailbox.register_fake
+        def _wait_without_mailbox_fake(
+            source,
+            row_mask_index,
+            masks,
+            timings,
+            frame,
+            barrier_input,
+            barrier_output,
+            interval,
+            barrier,
+            event,
+        ):
+            pass
+
+    return torch.ops.test_grammar_delivery.wait_without_mailbox
+
+
+@pytest.mark.parametrize("with_timings", [True, False], ids=["active_timings", "dummy_timings"])
+def test_wait_grammar_masks_inductor_raw_dependency_prevents_reordering(with_timings, monkeypatch):
+    from torch._inductor import config as inductor_config
+    from torch._inductor.compile_fx import compile_fx
+    from torch._inductor.scheduler import Scheduler
+
+    from ignition.components.grammar_delivery import (
+        PreparedGrammarWait,
+        apply_row_grammar_masks,
+        publish_grammar_proposals,
+        record_grammar_commit,
+    )
+
+    rows = 256
+    gd = _cpu_grammar_state(with_timings=with_timings, max_packed_rows=rows, mask_words=4)
+    wait_op = PreparedGrammarWait(gd)
+    control_wait_op = _wait_without_mailbox_control_op()
+
+    lane_slots = torch.zeros(2, dtype=torch.int32)
+    lane_gens = torch.zeros(2, dtype=torch.int64)
+    row_offsets = torch.zeros(2, dtype=torch.int32)
+    row_counts = torch.ones(2, dtype=torch.int32)
+    live_lanes = torch.tensor([2], dtype=torch.int32)
+    packed_rows = torch.tensor([rows], dtype=torch.int32)
+    state_gen = torch.zeros(4, dtype=torch.int64)
+    state_status = torch.ones(4, dtype=torch.int32)
+    seq = torch.tensor([1], dtype=torch.int64)
+    emitted_counts = torch.ones(2, dtype=torch.int32)
+
+    x = torch.empty((rows, 32), dtype=torch.float32)
+    w_shared = torch.empty((32, 128), dtype=torch.float32)
+    # Size the draft branch much larger than the target-score branch so TorchInductor's
+    # peak-memory reorder pass schedules the wait before `publish_grammar_proposals`
+    # whenever no data dependency edge connects them.
+    w_draft_big = torch.empty((128, 4096), dtype=torch.float32)
+    w_target_small = torch.empty((128, 64), dtype=torch.float32)
+
+    publish_op = torch.ops.flare.publish_grammar_proposals.default
+    wait_op_overload = torch.ops.flare.wait_grammar_masks.default
+    control_wait_overload = control_wait_op.default
+    apply_op = torch.ops.flare.apply_row_grammar_masks.default
+    commit_op = torch.ops.flare.record_grammar_commit.default
+
+    def compile_and_observe(wait_call, wait_overload):
+        tracked_ops = {publish_op, wait_overload, apply_op, commit_op}
+        scheduled_ops: list[object] = []
+        by_op: dict[object, tuple[set[str], set[str]]] = {}
+
+        def packed_round(x_in, w_s, w_d, w_t):
+            hidden = x_in @ w_s
+            proposed = (hidden @ w_d).argmax(dim=-1, keepdim=True)
+            publish_grammar_proposals(
+                lane_slots,
+                lane_gens,
+                row_offsets,
+                row_counts,
+                live_lanes,
+                packed_rows,
+                proposed,
+                state_gen,
+                state_status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                seq,
+            )
+            scores = hidden @ w_t
+            wait_call(scores)
+            apply_row_grammar_masks(scores, gd.row_mask_index, gd.masks, packed_rows)
+            # Mirror sampling dataflow so `record_grammar_commit` depends on masked `scores`.
+            emitted_tokens = scores[:2].argmax(dim=-1, keepdim=True)
+            out = scores.sum(dim=-1)
+            record_grammar_commit(
+                lane_slots,
+                lane_gens,
+                live_lanes,
+                state_gen,
+                emitted_counts,
+                emitted_tokens,
+                seq,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+            )
+            return out
+
+        orig_scheduler_codegen = Scheduler.codegen
+
+        def spy_scheduler_codegen(self):
+            for snode in self.nodes:
+                op = getattr(getattr(snode, "node", None), "op_overload", None)
+                if op in tracked_ops:
+                    scheduled_ops.append(op)
+                    by_op[op] = (
+                        {dep.name for dep in snode.unmet_dependencies},
+                        {dep.name for dep in snode.read_writes.writes},
+                    )
+            return orig_scheduler_codegen(self)
+
+        def compile_only_inductor(gm, example_inputs):
+            compile_fx(gm, example_inputs)
+            return lambda *args: (torch.zeros(rows, dtype=torch.float32),)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Scheduler, "codegen", spy_scheduler_codegen)
+            torch._dynamo.reset()
+            try:
+                with inductor_config.patch({"reorder_for_peak_memory": True, "force_disable_caches": True}):
+                    torch.compile(packed_round, backend=compile_only_inductor, fullgraph=True)(
+                        x, w_shared, w_draft_big, w_target_small
+                    )
+            finally:
+                torch._dynamo.reset()
+
+        return scheduled_ops, by_op
+
+    # Negative control: omitting `mailbox` lets Inductor reorder the wait ahead of publish.
+    def control_wait(scores):
+        if wait_op.wait is not None:
+            barrier_input, barrier_output = wait_op.wait.operands(scores)
+            control_wait_op(
+                scores,
+                gd.row_mask_index,
+                gd.masks,
+                wait_op.wait.timings.timestamps,
+                wait_op.wait.timings.frame,
+                barrier_input,
+                barrier_output,
+                wait_op.wait.interval,
+                wait_op.wait.handle,
+                wait_op.handle,
+            )
+        else:
+            barrier_input, barrier_output = wait_op._dummy_barrier
+            control_wait_op(
+                scores,
+                gd.row_mask_index,
+                gd.masks,
+                wait_op._dummy_timings,
+                wait_op._dummy_frame,
+                barrier_input,
+                barrier_output,
+                -1,
+                0,
+                wait_op.handle,
+            )
+
+    control_ops, control_by_op = compile_and_observe(control_wait, control_wait_overload)
+    assert control_ops.index(control_wait_overload) < control_ops.index(publish_op)
+    assert not (control_by_op[publish_op][1] & control_by_op[control_wait_overload][0])
+
+    # Production PreparedGrammarWait: read-only `mailbox` enforces publish -> wait -> apply -> commit.
+    scheduled_ops, by_op = compile_and_observe(wait_op, wait_op_overload)
+    assert scheduled_ops == [publish_op, wait_op_overload, apply_op, commit_op]
+
+    _, publish_writes = by_op[publish_op]
+    wait_deps, wait_writes = by_op[wait_op_overload]
+    apply_deps, _ = by_op[apply_op]
+    commit_deps, _ = by_op[commit_op]
+
+    # RAW edge: publish_grammar_proposals (mutates mailbox) -> wait_grammar_masks (reads mailbox).
+    assert publish_writes & wait_deps, (
+        f"wait_grammar_masks lacks a TorchInductor dependency on publish_grammar_proposals: "
+        f"publish_writes={publish_writes}, wait_deps={wait_deps}"
+    )
+    # RAW edge: wait_grammar_masks (mutates row_mask_index/masks) -> apply_row_grammar_masks.
+    assert wait_writes & apply_deps
+    # WAR edge: publish_grammar_proposals (reads last_commit_*) -> record_grammar_commit (mutates them).
+    assert publish_writes & commit_deps
 
 
 @pytest.mark.skipif(
