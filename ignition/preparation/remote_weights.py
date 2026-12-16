@@ -255,6 +255,10 @@ class RemoteWeightSession(DirectWeightSession):
                             future.result()
                         except BaseException:
                             pass
+                if not owns_executor and getattr(self, "_executor", None) is executor:
+                    self._executor = None
+                    self._executor_workers = 0
+                    executor.shutdown(wait=True)
             if owns_executor:
                 executor.shutdown(wait=True)
 
