@@ -275,7 +275,9 @@ Each tier links a publication under the nearest offered ancestor it holds ready
 (up to 256 offered locally, 4,096 on pool puts) or stores a complete root when
 none is held (or when a manager chain reaches 2,048 records or arena pressure
 demands a root). In standalone DRAM, a publication waits on a known copying-out
-ancestor; in `CompositeStore`, DRAM is flat and the disk index picks the parent.
+ancestor; in `CompositeStore`, DRAM is flat and the disk index picks the parent,
+while new publications defer with `StoreReason::Inflight` whenever a nearer
+offered ancestor's GPU-to-DRAM copy has not yet settled into the disk index.
 
 **Row retention and compaction.** `Message`, `Anchor`, root, and fork rows stay
 retained while held. An `Endpoint` omits its row when an ancestor already holds

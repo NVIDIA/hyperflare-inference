@@ -3011,7 +3011,7 @@ impl DiskStore {
         self.transport.poll(events)
     }
 
-    fn accepts_children(&self, key: &PrefixKey) -> bool {
+    pub(crate) fn accepts_children(&self, key: &PrefixKey) -> bool {
         self.index
             .node(key)
             .is_some_and(|node| !node.location.failed)
