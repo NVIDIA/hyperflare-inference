@@ -163,6 +163,23 @@ impl Connections {
     }
 }
 
+const RELAY_BUFFER_BYTES: usize = 512 * 1024;
+
+fn copy_buffered(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<u64> {
+    let mut buffer = vec![0u8; RELAY_BUFFER_BYTES];
+    let mut total = 0u64;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => return Ok(total),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        writer.write_all(&buffer[..read])?;
+        total += read as u64;
+    }
+}
+
 /// On EOF or error, close both directions before joining the other blocked copier.
 fn bridge<A: Read + Write + Send, B: Read + Write + Send>(
     mut left: A,
@@ -175,10 +192,10 @@ fn bridge<A: Read + Write + Send, B: Read + Write + Send>(
         let (sender, receiver) = mpsc::channel();
         let second = sender.clone();
         let a = scope.spawn(move || {
-            let _ = sender.send(io::copy(&mut left, &mut right));
+            let _ = sender.send(copy_buffered(&mut left, &mut right));
         });
         let b = scope.spawn(move || {
-            let _ = second.send(io::copy(&mut right_copy, &mut left_copy));
+            let _ = second.send(copy_buffered(&mut right_copy, &mut left_copy));
         });
         let result = receiver
             .recv()
@@ -445,6 +462,39 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_buffered_transfers_multi_buffer_payload_across_eintr() {
+        struct ChunkedEintrReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            reads: usize,
+        }
+        impl Read for ChunkedEintrReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if self.reads % 3 == 0 {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "retry"));
+                }
+                let remaining = self.data.len() - self.pos;
+                if remaining == 0 {
+                    return Ok(0);
+                }
+                let take = remaining.min(buf.len()).min(131_073);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+        let payload: Vec<u8> = (0..(RELAY_BUFFER_BYTES * 2 + 12345))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let mut reader = ChunkedEintrReader { data: &payload, pos: 0, reads: 0 };
+        let mut output = Vec::new();
+        let copied = copy_buffered(&mut reader, &mut output).unwrap();
+        assert_eq!(copied, payload.len() as u64);
+        assert_eq!(output, payload);
+    }
 
     #[test]
     fn a_request_carries_the_preparing_host_device_selection_when_it_names_one() {

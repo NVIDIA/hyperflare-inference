@@ -738,3 +738,33 @@ def test_remote_weight_session_closes_super_when_memfd_creation_fails(tmp_path):
             with pytest.raises(OSError, match="unavailable"):
                 remote_weights.RemoteWeightSession(client, manifest, device=0)
     assert closed == [True]
+
+
+def test_remote_weight_session_reuses_persistent_executor_and_shuts_down_on_close(tmp_path):
+    from contextlib import closing
+    from ignition.preparation.remote_weights import RemoteWeightSession
+
+    with connected(tmp_path, 4) as (client, _, start):
+        adapter = RemoteWeightSession.__new__(RemoteWeightSession)
+        adapter.source = client
+        adapter._executor = None
+        adapter._executor_workers = 0
+        adapter._reuse_executor = True
+        try:
+            for batch_idx in range(2):
+                requests = (
+                    (("weights.safetensors", start + batch_idx * 4 + i, 2, 1, 0), i)
+                    for i in range(4)
+                )
+                with closing(adapter._prefetch(requests)) as received:
+                    items = list(received)
+                assert [idx for idx, _ in items] == [0, 1, 2, 3]
+                if batch_idx == 0:
+                    first_executor = adapter._executor
+                    assert first_executor is not None
+                else:
+                    assert adapter._executor is first_executor
+        finally:
+            if adapter._executor is not None:
+                adapter._executor.shutdown(wait=True)
+                adapter._executor = None

@@ -33,13 +33,26 @@ def _json(value):
 
 
 def _exact(connection, length):
+    if length == 0:
+        return b""
+    recv_into = getattr(connection, "recv_into", None)
+    if recv_into is not None:
+        data = bytearray(length)
+        view = memoryview(data)
+        received = 0
+        while received < length:
+            count = recv_into(view[received:])
+            if not count:
+                raise ConnectionError("checkpoint source disconnected")
+            received += count
+        return data
     data = bytearray()
     while len(data) < length:
         block = connection.recv(min(length - len(data), BLOCK_BYTES))
         if not block:
             raise ConnectionError("checkpoint source disconnected")
         data.extend(block)
-    return bytes(data)
+    return data
 
 
 def _packet(connection, data):
@@ -78,9 +91,15 @@ class Channel:
         header = _json(dict(kind=kind, sequence=self.sent, bytes=len(payload), **fields))
         if len(header) > 65536 or len(payload) > BLOCK_BYTES:
             raise ValueError("checkpoint message exceeds its bounded capacity")
-        signature = hmac.digest(self.key, self.send_role + header + payload, "sha256")
+        mac = hmac.new(self.key, self.send_role, "sha256")
+        mac.update(header)
+        if payload:
+            mac.update(payload)
+        signature = mac.digest()
         _packet(self.connection, header)
-        self.connection.sendall(payload + signature)
+        if payload:
+            self.connection.sendall(payload)
+        self.connection.sendall(signature)
         self.sent += 1
 
     def receive(self, expected=None):
@@ -92,7 +111,11 @@ class Channel:
         if type(length) is not int or not 0 <= length <= BLOCK_BYTES:
             raise ValueError("invalid checkpoint payload length")
         payload, signature = _exact(self.connection, length), _exact(self.connection, 32)
-        actual = hmac.digest(self.key, self.receive_role + header + payload, "sha256")
+        mac = hmac.new(self.key, self.receive_role, "sha256")
+        mac.update(header)
+        if payload:
+            mac.update(payload)
+        actual = mac.digest()
         if not hmac.compare_digest(signature, actual):
             raise ValueError("checkpoint message authentication failed")
         if message.get("sequence") != self.received:
@@ -246,7 +269,10 @@ class RootSource:
         if len(raw) != extent:
             raise ConnectionError("checkpoint source read was truncated")
         held.validate()
-        result = b"".join(raw[index * stride:index * stride + width] for index in range(rows))
+        if rows == 1 or stride == width:
+            result = raw
+        else:
+            result = b"".join(raw[index * stride:index * stride + width] for index in range(rows))
         release_read_pages(held.descriptor, offset, extent)
         return result
 
@@ -275,6 +301,10 @@ class SourceServer:
                                       catalog=self.source.catalog)
             self.channel = channel
             channel.send("catalog", _json(self.source.catalog), transport=self.transport)
+            header_bytes = {
+                entry["path"]: entry["header_bytes"]
+                for entry in self.source.catalog["files"]
+            }
             while True:
                 message, payload = channel.receive()
                 if payload:
@@ -294,9 +324,9 @@ class SourceServer:
                 elif kind == "read":
                     fields = message["read"]
                     data = self.source.read(**fields)
-                    self.stats["payload_bytes" if fields["name"].endswith(".safetensors") and
-                               fields["offset"] >= next(e["header_bytes"] for e in self.source.catalog["files"]
-                                                       if e["path"] == fields["name"]) else "metadata_bytes"] += len(data)
+                    file_header = header_bytes.get(fields["name"])
+                    self.stats["payload_bytes" if file_header is not None and
+                               fields["offset"] >= file_header else "metadata_bytes"] += len(data)
                     self.stats["requests"] += 1
                     channel.send("data", data)
                 else:
