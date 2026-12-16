@@ -1002,10 +1002,10 @@ class BoundForward:
                 retire()
             self.artifact = _CapturedForwardResources(backend)
             # Guard retirement runs per captured or trial forward while the full model
-            # catalog stays live. Collect young temporaries here (escalating to
-            # generation 2 only under low host RAM) and scan the full heap once at the
-            # phase boundary.
-            release_unused(generation=0)
+            # catalog stays live. Collect young and retired gen-1 cycles here (escalating
+            # to generation 2 under low host RAM unless guarded against heavy VmSwap on
+            # > 16 GiB Linux hosts) and scan the full heap once at the phase boundary.
+            release_unused(generation=1)
 
 
 def _composite_carry_bytes(stages, templates) -> int:
@@ -1760,7 +1760,7 @@ class ForwardCache:
                                 cached_hits.add(name)
                                 sizes_cache[name] = bound.capture_allocation_sizes
                                 bound = None
-                                release_unused(generation=0)
+                                release_unused(generation=1)
                             else:
                                 loaded[name] = bound
                         paths[name] = path
@@ -1793,7 +1793,7 @@ class ForwardCache:
                         stage_sizes_cache[tkey] = bound.capture_allocation_sizes
                         stage_paths[tkey] = path
                         bound = None
-                        release_unused(generation=0)
+                        release_unused(generation=1)
                         stage.update(advance=1)
                     else:
                         missing_items.append(_CompileUnit(
@@ -1910,7 +1910,7 @@ class ForwardCache:
                                 )
                                 selections.release(warmed)
                                 del bound, warmed
-                                release_unused(generation=0)
+                                release_unused(generation=1)
                             else:
                                 warmed.prepare_capture()
                                 selections.release(warmed)
@@ -2019,7 +2019,7 @@ class ForwardCache:
             for bound in unique_bounds:
                 selections.release(bound)
             templates.clear()
-            release_unused(generation=0)
+            release_unused(generation=1)
             return result
         composite.prepare_capture()
         for bound in unique_bounds:
@@ -2109,7 +2109,7 @@ class ForwardCache:
                             sizes_cache[unit.item_key] = bound.capture_allocation_sizes
                             restored[index] = None, path
                             bound = None
-                            release_unused(generation=0)
+                            release_unused(generation=1)
                         else:
                             restored[index] = bound, path
                     else:
@@ -2130,7 +2130,7 @@ class ForwardCache:
                             sizes_cache[unit.target_key] = bound.capture_allocation_sizes
                             restored[index] = None, path
                             bound = None
-                            release_unused(generation=0)
+                            release_unused(generation=1)
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             finally:
@@ -2427,7 +2427,7 @@ class ForwardCache:
                                 selections.release(bound)
                             templates.clear()
                             composite = None
-                            release_unused(generation=0)
+                            release_unused(generation=1)
                         else:
                             released += composite.prepare_capture()
                             for bound in unique_bounds:
@@ -2494,7 +2494,7 @@ class ForwardCache:
                         )
                         selections.release(bound)
                         bound = None
-                        release_unused(generation=0)
+                        release_unused(generation=1)
                     else:
                         released += bound.prepare_capture()
                         selections.release(bound)

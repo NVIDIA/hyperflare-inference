@@ -471,3 +471,125 @@ def test_integrated_tuning_keeps_one_worker_when_small_soc_limit_is_zero(
     assert configured == expected_configured
     assert session.compile_workers == expected_final
     assert session.race_budget == 66 << 20
+
+
+def test_process_swap_and_total_memory_bytes_parse_procfs_and_windows_fallback(monkeypatch, tmp_path):
+    status = tmp_path / "status"
+    status.write_text("Name:\tpython\nVmRSS:\t1024 kB\nVmSwap:\t524288 kB\n")
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       127528000 kB\nMemFree:        4096 kB\n")
+    bad = tmp_path / "bad"
+    bad.write_text("VmSwap:\tnotanint kB\nMemTotal:\tnotanint kB\n")
+
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+    assert host_memory._process_swap_bytes(status) == 524288 * 1024
+    assert host_memory._process_swap_bytes(tmp_path / "missing") == 0
+    assert host_memory._process_swap_bytes(bad) == 0
+    assert host_memory._total_memory_bytes(meminfo) == 127528000 * 1024
+    assert host_memory._total_memory_bytes(tmp_path / "missing") == 0
+    assert host_memory._total_memory_bytes(bad) == 0
+
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="nt"))
+    assert host_memory._process_swap_bytes(status) == 0
+    assert host_memory._total_memory_bytes(meminfo) == 0
+
+
+def test_release_unused_reclaims_retired_forward_cycle_without_scanning_swapped_gen2(monkeypatch):
+    import gc
+    import sys
+    import weakref
+
+    class Owner:
+        pass
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        # Pre-existing cold generation-2 cycle (representing long-lived preparation state).
+        gen2_owner = Owner()
+        gen2_owner.cycle = gen2_owner
+        gen2_ref = weakref.ref(gen2_owner)
+        gc.collect(2)
+        del gen2_owner
+
+        monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+        monkeypatch.setattr(host_memory, "available_bytes", lambda: host_memory._HEADROOM_BYTES - 1)
+        monkeypatch.setattr(host_memory, "_process_swap_bytes", lambda: host_memory._SWAP_THRASH_GUARD_BYTES)
+        monkeypatch.setattr(host_memory, "_total_memory_bytes", lambda: 121 << 30)
+
+        # Step 1 (mid-load): a cyclic forward is live when release_unused(generation=0) runs.
+        # Under the swap-thrash guard, generation=0 promotes it only to generation 1 (never gen 2).
+        calls = []
+        real_collect = gc.collect
+
+        def record_collect(generation=2):
+            calls.append(generation)
+            return real_collect(generation)
+
+        monkeypatch.setattr(host_memory.gc, "collect", record_collect)
+
+        loaded_forward = Owner()
+        loaded_forward.cycle = loaded_forward
+        loaded_ref = weakref.ref(loaded_forward)
+        host_memory.release_unused(generation=0)
+        assert calls == [0]
+        assert loaded_ref() is not None
+        assert gen2_ref() is not None
+
+        # Step 2 (post-retirement): dropping the forward and calling release_unused(generation=1)
+        # immediately collects the retired forward from generation 1 while leaving gen 2 untouched
+        # on CPython's 3-generation collector (Python < 3.14).
+        del loaded_forward
+        host_memory.release_unused(generation=1)
+        assert calls == [0, 1]
+        if sys.version_info < (3, 14):
+            assert loaded_ref() is None
+            assert gen2_ref() is not None
+
+        # Step 3 (phase boundary): explicit generation=2 still collects generation 2.
+        host_memory.release_unused(generation=2)
+        assert calls == [0, 1, 2]
+        assert loaded_ref() is None
+        assert gen2_ref() is None
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize(
+    ("total_bytes", "swap_bytes"),
+    [
+        # <= 16 GiB small integrated SoCs preserve gen-2 escalation even when swapped.
+        (host_memory.SMALL_INTEGRATED_MEMORY_BYTES, host_memory._SWAP_THRASH_GUARD_BYTES),
+        # > 16 GiB hosts below the VmSwap floor preserve gen-2 escalation.
+        (121 << 30, host_memory._SWAP_THRASH_GUARD_BYTES - 1),
+    ],
+)
+def test_release_unused_preserves_gen2_escalation_for_small_soc_or_unswapped(
+    monkeypatch, total_bytes, swap_bytes
+):
+    import gc
+    import weakref
+
+    class Owner:
+        pass
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        gen2_owner = Owner()
+        gen2_owner.cycle = gen2_owner
+        gen2_ref = weakref.ref(gen2_owner)
+        gc.collect(2)
+        del gen2_owner
+
+        monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+        monkeypatch.setattr(host_memory, "available_bytes", lambda: host_memory._HEADROOM_BYTES - 1)
+        monkeypatch.setattr(host_memory, "_process_swap_bytes", lambda: swap_bytes)
+        monkeypatch.setattr(host_memory, "_total_memory_bytes", lambda: total_bytes)
+
+        host_memory.release_unused(generation=0)
+        assert gen2_ref() is None
+    finally:
+        if enabled:
+            gc.enable()
