@@ -5528,6 +5528,7 @@ mod tests {
                     maximum,
                     pin_in_device: false,
                 }),
+                disposable_scratch: false,
             })
             .collect(),
         }
@@ -5695,6 +5696,7 @@ mod tests {
                 maximum: 100000,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         });
         p.allocations.push(Allocation {
             name: "peer-0".into(),
@@ -5707,6 +5709,7 @@ mod tests {
             address: Some(0x400000000000),
             memory: Memory::Peer,
             sizing: None,
+            disposable_scratch: false,
         });
         let geometry = cache_geometry(&p, 256, 40, 5000, None).unwrap();
         assert_eq!(geometry.page_tokens, 256);
@@ -5759,6 +5762,7 @@ mod tests {
                 maximum: 16,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         });
         assert!(cache_geometry(&options, 64, 8, 16, None).is_err());
     }
@@ -6037,6 +6041,7 @@ mod tests {
                 maximum: 24576,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         });
         let geom = cache_geometry(&p, 64, 16, 1024, None).unwrap();
         assert!(
@@ -7528,6 +7533,7 @@ Threads:\t48
                 maximum: 24576,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         });
         assert_eq!(min_device_pool_bytes(&p).unwrap(), 338 << 20);
         p.allocations.push(Allocation {
@@ -7547,6 +7553,7 @@ Threads:\t48
                 maximum: 1024,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         });
         assert_eq!(min_device_pool_bytes(&p).unwrap(), 340 << 20);
     }
@@ -7932,6 +7939,7 @@ Threads:\t48
                 maximum: row_max,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         }];
         let mut cursor = 0x2_0000_0000u64;
         for &(name, unit, maximum, pin) in planes {
@@ -7952,6 +7960,7 @@ Threads:\t48
                     maximum,
                     pin_in_device: pin,
                 }),
+                disposable_scratch: false,
             });
             cursor += 0x10_0000_0000;
         }
@@ -9208,6 +9217,7 @@ Threads:\t48
                     maximum: (max_pool_gib * gib) / (2 * mib),
                     pin_in_device: false,
                 }),
+                disposable_scratch: false,
             });
             c.execution = Some(Execution {
                 async_transfers: vec![AsyncTransfer {
@@ -9659,6 +9669,7 @@ Threads:\t48
                     maximum: 1024,
                     pin_in_device: false,
                 }),
+                disposable_scratch: false,
             });
             c.execution = Some(super::super::protobuf::wire::Execution {
                 abi_version: 2,

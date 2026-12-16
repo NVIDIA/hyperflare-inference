@@ -164,6 +164,7 @@ fn roce_spec(
     let within = |address: u64, nbytes: u64, memory: super::format::Memory| {
         core.allocations.iter().any(|a| {
             std::mem::discriminant(&a.memory) == std::mem::discriminant(&memory)
+                && !a.disposable_scratch
                 && a.address.is_some_and(|base| {
                     base <= address
                         && address
@@ -3840,6 +3841,31 @@ fn validate_peer_memory(cores: &[Core], peers: &[protobuf::wire::PeerMemory]) ->
                 "peer memory must name one owned device allocation and valid readers",
             ));
         }
+        let peer_end = peer
+            .address
+            .checked_add(peer.nbytes)
+            .ok_or_else(|| invalid("peer memory address overflow"))?;
+        for &reader in &peer.readers {
+            let reader_core = &cores[reader as usize];
+            if reader_core.allocations.iter().any(|a| {
+                a.disposable_scratch
+                    && a.address.is_some_and(|start| {
+                        start
+                            .checked_add(a.extent() as u64)
+                            .is_some_and(|end| {
+                                super::format::range_overlaps_any(
+                                    start,
+                                    end,
+                                    &[(peer.address, peer_end)],
+                                )
+                            })
+                    })
+            }) {
+                return Err(invalid(
+                    "disposable scratch allocation overlaps peer memory",
+                ));
+            }
+        }
     }
     for (rank, core) in cores.iter().enumerate() {
         for allocation in core
@@ -4154,6 +4180,61 @@ mod tests {
             validate_peer_memory(owner_only, &peers).unwrap();
             assert_eq!(actual_peer_readers(owner_only, &peers)[0][&address], [0]);
         }
+
+        // Owning or overlapping reader disposable_scratch allocations are rejected.
+        let address = 0x10_0000_0000u64;
+        let extent = 8 << 20;
+        let make_pair = |owner_scratch: bool, reader_scratch_addr: Option<u64>| {
+            let owner = protobuf::decode(wire::BundleIndex {
+                architecture: vec![12, 0],
+                context: Some(Default::default()),
+                allocations: vec![wire::Allocation {
+                    name: "shared".into(),
+                    address: Some(address),
+                    alignment: 65536,
+                    nbytes: extent,
+                    disposable_scratch: owner_scratch,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+            let mut reader_allocs = vec![wire::Allocation {
+                name: "peer-cache".into(),
+                address: Some(address),
+                alignment: 65536,
+                nbytes: extent,
+                memory: wire::Memory::Peer as i32,
+                ..Default::default()
+            }];
+            if let Some(scratch_addr) = reader_scratch_addr {
+                reader_allocs.push(wire::Allocation {
+                    name: "reader-scratch".into(),
+                    address: Some(scratch_addr),
+                    alignment: 65536,
+                    nbytes: 65536,
+                    disposable_scratch: true,
+                    ..Default::default()
+                });
+            }
+            let reader = protobuf::decode(wire::BundleIndex {
+                architecture: vec![12, 0],
+                context: Some(Default::default()),
+                allocations: reader_allocs,
+                ..Default::default()
+            })
+            .unwrap();
+            vec![owner, reader]
+        };
+        let peers = vec![wire::PeerMemory {
+            owner: 0,
+            address,
+            nbytes: extent,
+            readers: vec![0, 1],
+        }];
+        assert!(validate_peer_memory(&make_pair(true, None), &peers).is_err());
+        assert!(validate_peer_memory(&make_pair(false, Some(address + 65536)), &peers).is_err());
+        validate_peer_memory(&make_pair(false, Some(address + extent)), &peers).unwrap();
     }
 
     #[test]
@@ -4684,6 +4765,7 @@ mod identity_tests {
                     address: Some(0x1000_0000),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "device-0".into(),
@@ -4696,6 +4778,7 @@ mod identity_tests {
                     address: Some(0x2000_0000),
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             modules: vec![],
@@ -4785,6 +4868,11 @@ mod identity_tests {
         wire15_edge.proxy_abi = 15;
         wire15_edge.ctrl_offset = wire15_edge.region_bytes - 8192;
         assert_eq!(roce_spec(wire15_edge, &mesh_core).unwrap().proxy_abi, 15);
+
+        // A RoCE counters allocation marked disposable_scratch must be rejected.
+        let mut scratch_counters_core = mesh_core;
+        scratch_counters_core.allocations[1].disposable_scratch = true;
+        assert!(roce_spec(wire(), &scratch_counters_core).is_err());
     }
 
     #[cfg(feature = "server")]
@@ -5202,6 +5290,7 @@ mod identity_tests {
                     relocations: Vec::new(),
                     address: None,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "pool_by_capacity".into(),
@@ -5217,6 +5306,7 @@ mod identity_tests {
                         capacity: wire::Capacity::DevicePool as i32,
                         ..Default::default()
                     }),
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "pool_by_channel".into(),
@@ -5229,6 +5319,7 @@ mod identity_tests {
                     relocations: Vec::new(),
                     address: None,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             modules: Vec::new(),
@@ -5687,6 +5778,7 @@ mod identity_tests {
                     maximum: 32_768,
                     pin_in_device: false,
                 }),
+                disposable_scratch: false,
             }],
             modules: vec![],
             functions: vec![],

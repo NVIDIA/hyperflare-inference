@@ -201,6 +201,7 @@ pub(super) struct Allocation {
     pub address: Option<u64>,
     pub memory: Memory,
     pub sizing: Option<super::protobuf::wire::Sizing>,
+    pub disposable_scratch: bool,
 }
 
 impl Allocation {
@@ -950,6 +951,46 @@ impl Core {
                 "external extent tables require an execution manifest",
             ));
         }
+        self.validate_disposable_scratch()?;
+        Ok(())
+    }
+    fn validate_disposable_scratch(&self) -> Result<()> {
+        if !self.allocations.iter().any(|a| a.disposable_scratch) {
+            return Ok(());
+        }
+        let disallowed = collect_disposable_scratch_disallowed_names(
+            self.strided_initializers
+                .iter()
+                .flat_map(|s| &s.fields)
+                .map(|f| f.allocation.as_str()),
+            self.allocations
+                .iter()
+                .flat_map(|a| &a.relocations)
+                .map(|r| r.target.allocation.as_str()),
+            self.modules
+                .iter()
+                .flat_map(|m| &m.globals)
+                .flat_map(|g| &g.relocations)
+                .map(|r| r.target.allocation.as_str()),
+            self.execution.as_ref(),
+        );
+        for a in &self.allocations {
+            if !a.disposable_scratch {
+                continue;
+            }
+            if !matches!(a.memory, Memory::Device)
+                || a.address.is_none()
+                || a.sizing.is_some()
+                || a.nbytes % a.alignment != 0
+                || !a.data_spans.is_empty()
+                || a.file.is_some()
+                || !a.sources.is_empty()
+                || !a.relocations.is_empty()
+                || disallowed.contains(a.name.as_str())
+            {
+                return Err(invalid("invalid disposable scratch allocation"));
+            }
+        }
         Ok(())
     }
     pub fn validate_reference(&self, r: &Reference, size: usize) -> Result<()> {
@@ -994,6 +1035,20 @@ impl Core {
                 return Err(invalid("invalid or overlapping relocation fields"));
             }
             self.validate_reference(&r.target, 1)?;
+            // Reject explicit `RelocationKind::TensorMap` relocations targeting disposable
+            // scratch (discovered kernels pass raw by-value CUtensorMap descriptors without
+            // relocations, which are scanned as direct graph targets at export).
+            if matches!(r.kind, RelocationKind::TensorMap)
+                && self
+                    .allocations
+                    .iter()
+                    .find(|a| a.name == r.target.allocation)
+                    .is_some_and(|a| a.disposable_scratch)
+            {
+                return Err(invalid(
+                    "tensor-map relocation cannot target a disposable scratch allocation",
+                ));
+            }
             end = r.offset + r.width();
         }
         Ok(())
@@ -1107,6 +1162,103 @@ impl Core {
     }
 }
 
+/// Visits allocation names referenced by `execution` that cannot be marked
+/// `disposable_scratch` (`buffers`, `persistent_workers` `stop_flag`/`metrics`,
+/// and `async_transfers` `device_pool`/`control`/`device_completions`).
+pub fn visit_disposable_scratch_execution_disallowed<'a>(
+    execution: &'a super::protobuf::wire::Execution,
+    mut visit: impl FnMut(&'a str),
+) {
+    for buffer in &execution.buffers {
+        if let Some(reference) = buffer.reference.as_ref() {
+            visit(reference.allocation.as_str());
+        }
+    }
+    for worker in &execution.persistent_workers {
+        if let Some(stop_flag) = worker.stop_flag.as_ref() {
+            visit(stop_flag.allocation.as_str());
+        }
+        if let Some(metrics) = worker.metrics.as_ref() {
+            visit(metrics.allocation.as_str());
+        }
+    }
+    for channel in &execution.async_transfers {
+        visit(channel.device_pool.as_str());
+        if let Some(control) = channel.control.as_ref() {
+            visit(control.allocation.as_str());
+        }
+        if let Some(completions) = channel.device_completions.as_ref() {
+            visit(completions.allocation.as_str());
+        }
+    }
+}
+
+/// Collects allocation names disqualified from `disposable_scratch` across
+/// strided initializers, allocation relocations, module-global relocations,
+/// and an optional `Execution` manifest.
+pub fn collect_disposable_scratch_disallowed_names<'a>(
+    strided_targets: impl IntoIterator<Item = &'a str>,
+    allocation_relocation_targets: impl IntoIterator<Item = &'a str>,
+    module_global_relocation_targets: impl IntoIterator<Item = &'a str>,
+    execution: Option<&'a super::protobuf::wire::Execution>,
+) -> HashSet<&'a str> {
+    let mut disallowed: HashSet<&'a str> = strided_targets
+        .into_iter()
+        .chain(allocation_relocation_targets)
+        .chain(module_global_relocation_targets)
+        .collect();
+    if let Some(execution) = execution {
+        visit_disposable_scratch_execution_disallowed(execution, |name| {
+            disallowed.insert(name);
+        });
+    }
+    disallowed
+}
+
+/// Collects half-open `[start, end)` address intervals owned or read by `rank`
+/// for RoCE transport and peer memory that cannot overlap a
+/// `disposable_scratch` allocation.
+pub fn disposable_scratch_transport_and_peer_ranges(
+    roce: Option<&super::protobuf::wire::RoceTransport>,
+    peers: &[super::protobuf::wire::PeerMemory],
+    rank: u32,
+) -> Result<Vec<(u64, u64)>> {
+    let mut ranges = Vec::new();
+    if let Some(roce) = roce {
+        if roce.region_bytes > 0 {
+            let end = roce
+                .region_address
+                .checked_add(roce.region_bytes)
+                .ok_or_else(|| invalid("RoCE transport region address overflow"))?;
+            ranges.push((roce.region_address, end));
+        }
+        if roce.counters_bytes > 0 {
+            let end = roce
+                .counters_address
+                .checked_add(roce.counters_bytes)
+                .ok_or_else(|| invalid("RoCE transport counters address overflow"))?;
+            ranges.push((roce.counters_address, end));
+        }
+    }
+    for peer in peers {
+        if peer.nbytes > 0 && (peer.owner == rank || peer.readers.contains(&rank)) {
+            let end = peer
+                .address
+                .checked_add(peer.nbytes)
+                .ok_or_else(|| invalid("peer memory address overflow"))?;
+            ranges.push((peer.address, end));
+        }
+    }
+    Ok(ranges)
+}
+
+/// Returns true when the half-open interval `[start, end)` overlaps any
+/// half-open interval `[lo, hi)` in `ranges`. Empty intervals (`start >= end`
+/// or `lo >= hi`) never overlap.
+pub fn range_overlaps_any(start: u64, end: u64, ranges: &[(u64, u64)]) -> bool {
+    start < end && ranges.iter().any(|&(lo, hi)| lo < hi && start < hi && lo < end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1127,6 +1279,7 @@ mod tests {
                 address: None,
                 memory: Memory::Device,
                 sizing: None,
+                disposable_scratch: false,
             }],
             modules: vec![],
             functions: vec![],
@@ -1437,6 +1590,7 @@ mod tests {
                 address: None,
                 memory: Memory::Device,
                 sizing: None,
+                disposable_scratch: false,
             },
             Allocation {
                 name: "w2".into(),
@@ -1449,6 +1603,7 @@ mod tests {
                 address: None,
                 memory: Memory::Device,
                 sizing: None,
+                disposable_scratch: false,
             },
         ];
         strided_core.strided_initializers.push(StridedInitializer {
@@ -1505,6 +1660,7 @@ mod tests {
             address: None,
             memory: Memory::Device,
             sizing: None,
+            disposable_scratch: false,
         }];
         for key in ["strided/0", "strided/1"] {
             value.resources.insert(
@@ -2000,5 +2156,612 @@ mod tests {
         let mut with_dev107 = core();
         with_dev107.allocations[0].name = "device-107".into();
         assert!(with_dev107.validate_node(&decoded).is_ok());
+    }
+
+    #[test]
+    fn disposable_scratch_core_validation_checks_structural_invariants() {
+        let base_core = || {
+            let mut c = core();
+            c.reservations.push(Reservation {
+                address: 0x8000_0000,
+                nbytes: 0x1_0000,
+            });
+            c.allocations.push(Allocation {
+                name: "scratch".into(),
+                nbytes: 4096,
+                alignment: 256,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: Some(0x8000_0000),
+                memory: Memory::Device,
+                sizing: None,
+                disposable_scratch: true,
+            });
+            c
+        };
+
+        let valid = base_core();
+        assert!(valid.validate().is_ok());
+
+        let assert_scratch_err = |res: Result<()>| {
+            let msg = res.expect_err("expected disposable scratch rejection").to_string();
+            assert!(msg.contains("disposable scratch"), "unexpected error: {msg}");
+        };
+
+        // Data spans / file reject
+        let mut bad = base_core();
+        bad.allocations.last_mut().unwrap().file = Some("s.bin".into());
+        bad.allocations.last_mut().unwrap().data_spans = vec![[0, 64]];
+        assert_scratch_err(bad.validate());
+
+        // Payload-bound sources reject
+        let mut bad = base_core();
+        bad.allocations.last_mut().unwrap().data_spans = vec![[0, 64]];
+        bad.allocations.last_mut().unwrap().sources = vec![Source {
+            resource: "weights/0".into(),
+            offset: 0,
+            nbytes: 64,
+            is_weight_payload: true,
+        }];
+        assert_scratch_err(bad.validate());
+
+        // Standalone defense-in-depth checks for file-only, data_spans-only, and sources-only
+        let mut bad = base_core();
+        bad.allocations.last_mut().unwrap().file = Some("s.bin".into());
+        assert_scratch_err(bad.validate_disposable_scratch());
+        let mut bad = base_core();
+        bad.allocations.last_mut().unwrap().data_spans = vec![[0, 64]];
+        assert_scratch_err(bad.validate_disposable_scratch());
+        let mut bad = base_core();
+        bad.allocations.last_mut().unwrap().sources = vec![Source {
+            resource: "weights/0".into(),
+            offset: 0,
+            nbytes: 64,
+            is_weight_payload: true,
+        }];
+        assert_scratch_err(bad.validate_disposable_scratch());
+
+        // Non-device memory (MappedHost and Peer) reject
+        let mut bad = base_core();
+        bad.allocations.last_mut().unwrap().memory = Memory::MappedHost;
+        bad.allocations.last_mut().unwrap().alignment = 4096;
+        assert_scratch_err(bad.validate());
+        let mut bad = base_core();
+        bad.allocations.last_mut().unwrap().memory = Memory::Peer;
+        assert_scratch_err(bad.validate());
+
+        // Runtime-sized reject
+        let mut bad = base_core();
+        {
+            let alloc = bad.allocations.last_mut().unwrap();
+            alloc.nbytes = 0;
+            alloc.sizing = Some(super::super::protobuf::wire::Sizing {
+                capacity: super::super::protobuf::wire::Capacity::KvPages as i32,
+                unit_bytes: 4096,
+                maximum: 4,
+                minimum: 0,
+                pin_in_device: false,
+            });
+        }
+        assert_scratch_err(bad.validate());
+
+        // Non-aligned nbytes reject
+        let mut bad = base_core();
+        bad.allocations.last_mut().unwrap().nbytes = 300;
+        assert_scratch_err(bad.validate());
+
+        // Missing fixed address reject
+        let mut bad = base_core();
+        bad.allocations.last_mut().unwrap().address = None;
+        assert_scratch_err(bad.validate());
+
+        // Outgoing relocation on scratch reject
+        let mut bad = base_core();
+        bad.allocations.last_mut().unwrap().relocations.push(Relocation {
+            offset: 0,
+            target: Reference {
+                allocation: "state".into(),
+                offset: 0,
+            },
+            kind: RelocationKind::Pointer,
+        });
+        assert_scratch_err(bad.validate());
+
+        // Incoming relocation from another allocation reject
+        let mut bad = base_core();
+        bad.allocations[0].relocations.push(Relocation {
+            offset: 0,
+            target: Reference {
+                allocation: "scratch".into(),
+                offset: 0,
+            },
+            kind: RelocationKind::Pointer,
+        });
+        assert_scratch_err(bad.validate());
+
+        // Incoming relocation from module global reject
+        let mut bad = base_core();
+        bad.modules.push(Module {
+            name: "m".into(),
+            file: "m.cubin".into(),
+            globals: vec![Global {
+                symbol: "g_ptr".into(),
+                file: "g_ptr.bin".into(),
+                nbytes: 8,
+                relocations: vec![Relocation {
+                    offset: 0,
+                    target: Reference {
+                        allocation: "scratch".into(),
+                        offset: 0,
+                    },
+                    kind: RelocationKind::Pointer,
+                }],
+            }],
+        });
+        assert_scratch_err(bad.validate());
+
+        // Strided initializer targeting scratch reject
+        let mut bad = base_core();
+        bad.resources.insert(
+            "strided/0".into(),
+            super::super::protobuf::wire::Span {
+                filename: String::new(),
+                offset: 0,
+                nbytes: 64,
+            },
+        );
+        bad.strided_initializers.push(StridedInitializer {
+            resource: "strided/0".into(),
+            offset: 0,
+            record_stride: 32,
+            record_count: 2,
+            fields: vec![StridedField {
+                allocation: "scratch".into(),
+                destination_offset: 0,
+                destination_stride: 16,
+                source_offset: 0,
+                nbytes: 16,
+                inner_count: 1,
+                inner_source_stride: 0,
+                inner_destination_stride: 0,
+            }],
+            is_weight_payload: false,
+        });
+        assert_scratch_err(bad.validate());
+
+        // Execution buffer referencing scratch reject
+        let mut bad = base_core();
+        bad.execution = Some(super::super::protobuf::wire::Execution {
+            buffers: vec![super::super::protobuf::wire::Buffer {
+                name: "buf".into(),
+                nbytes: 64,
+                dtype: "u8".into(),
+                shape: vec![64],
+                strides: vec![1],
+                reference: Some(super::super::protobuf::wire::Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                }),
+            }],
+            ..Default::default()
+        });
+        assert_scratch_err(bad.validate());
+
+        // Execution persistent_workers stop_flag and metrics reject (standalone defense-in-depth;
+        // Core::validate also enforces MappedHost for stop_flag/metrics).
+        let mut bad = base_core();
+        bad.execution = Some(super::super::protobuf::wire::Execution {
+            persistent_workers: vec![super::super::protobuf::wire::PersistentWorker {
+                worker_sm_count: 4,
+                graph: "g".into(),
+                stop_flag: Some(super::super::protobuf::wire::Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                }),
+                metrics: None,
+                metrics_count: 0,
+            }],
+            ..Default::default()
+        });
+        assert_scratch_err(bad.validate_disposable_scratch());
+        let mut bad = base_core();
+        bad.execution = Some(super::super::protobuf::wire::Execution {
+            persistent_workers: vec![super::super::protobuf::wire::PersistentWorker {
+                worker_sm_count: 4,
+                graph: "g".into(),
+                stop_flag: None,
+                metrics: Some(super::super::protobuf::wire::Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                }),
+                metrics_count: 1,
+            }],
+            ..Default::default()
+        });
+        assert_scratch_err(bad.validate_disposable_scratch());
+
+        // Execution async_transfers device_pool and device_completions reject through full
+        // Core::validate(), and control rejects in validate_disposable_scratch().
+        let control_bytes = crate::async_transfer::required_control_bytes(16, 4).unwrap();
+        let make_async_base = || {
+            let mut c = base_core();
+            c.allocations.push(Allocation {
+                name: "ctrl".into(),
+                nbytes: (control_bytes as usize).max(4096),
+                alignment: 4096,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: Some(0x9000_0000),
+                memory: Memory::MappedHost,
+                sizing: None,
+                disposable_scratch: false,
+            });
+            c
+        };
+        let mut bad = make_async_base();
+        bad.execution = Some(super::super::protobuf::wire::Execution {
+            async_transfers: vec![super::super::protobuf::wire::AsyncTransfer {
+                name: "x".into(),
+                device_pool: "scratch".into(),
+                control: Some(super::super::protobuf::wire::Reference {
+                    allocation: "ctrl".into(),
+                    offset: 0,
+                }),
+                control_bytes,
+                ring_capacity: 16,
+                completion_slots: 4,
+                alignment: 4096,
+                device_completions: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_scratch_err(bad.validate());
+        let mut bad = make_async_base();
+        bad.execution = Some(super::super::protobuf::wire::Execution {
+            async_transfers: vec![super::super::protobuf::wire::AsyncTransfer {
+                name: "x".into(),
+                device_pool: "state".into(),
+                control: Some(super::super::protobuf::wire::Reference {
+                    allocation: "ctrl".into(),
+                    offset: 0,
+                }),
+                control_bytes,
+                ring_capacity: 16,
+                completion_slots: 4,
+                alignment: 4096,
+                device_completions: Some(super::super::protobuf::wire::Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_scratch_err(bad.validate());
+        let mut bad = base_core();
+        bad.execution = Some(super::super::protobuf::wire::Execution {
+            async_transfers: vec![super::super::protobuf::wire::AsyncTransfer {
+                name: "x".into(),
+                device_pool: "state".into(),
+                control: Some(super::super::protobuf::wire::Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_scratch_err(bad.validate_disposable_scratch());
+
+        // Kernel TensorMap relocation targeting disposable_scratch reject (Pointer accepted)
+        let mut c = base_core();
+        c.functions.push(Function {
+            id: 0,
+            module: "m".into(),
+            symbol: "k".into(),
+            parameter_sizes: vec![128],
+            attributes: vec![],
+        });
+        let kernel_tmap = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: vec![0; 128],
+                relocations: vec![Relocation {
+                    offset: 0,
+                    target: Reference {
+                        allocation: "scratch".into(),
+                        offset: 0,
+                    },
+                    kind: RelocationKind::TensorMap,
+                }],
+            }],
+            attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        assert_scratch_err(c.validate_node(&kernel_tmap));
+        let kernel_ptr = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: vec![0; 128],
+                relocations: vec![Relocation {
+                    offset: 0,
+                    target: Reference {
+                        allocation: "scratch".into(),
+                        offset: 0,
+                    },
+                    kind: RelocationKind::Pointer,
+                }],
+            }],
+            attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        assert!(c.validate_node(&kernel_ptr).is_ok());
+        // TensorMap targeting non-scratch allocation is accepted.
+        let kernel_tmap_non_scratch = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: vec![0; 128],
+                relocations: vec![Relocation {
+                    offset: 0,
+                    target: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    kind: RelocationKind::TensorMap,
+                }],
+            }],
+            attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+        assert!(c.validate_node(&kernel_tmap_non_scratch).is_ok());
+    }
+
+    #[test]
+    fn disposable_scratch_transport_and_peer_range_helpers_check_boundaries_and_overflow() {
+        use super::super::protobuf::wire::{
+            Buffer, Execution, PeerMemory, Reference as WireReference, RoceTransport,
+        };
+
+        // Empty / zero-length inputs yield no ranges.
+        let zero_roce = RoceTransport {
+            region_address: 0x1000,
+            region_bytes: 0,
+            counters_address: 0x2000,
+            counters_bytes: 0,
+            ..Default::default()
+        };
+        let zero_peer = PeerMemory {
+            owner: 0,
+            address: 0x3000,
+            nbytes: 0,
+            readers: vec![0, 1],
+        };
+        assert!(
+            disposable_scratch_transport_and_peer_ranges(Some(&zero_roce), &[zero_peer], 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Overflow checks fail closed.
+        let overflow_region = RoceTransport {
+            region_address: u64::MAX - 10,
+            region_bytes: 16,
+            ..Default::default()
+        };
+        assert!(
+            disposable_scratch_transport_and_peer_ranges(Some(&overflow_region), &[], 0).is_err()
+        );
+        let overflow_counters = RoceTransport {
+            counters_address: u64::MAX - 10,
+            counters_bytes: 16,
+            ..Default::default()
+        };
+        assert!(
+            disposable_scratch_transport_and_peer_ranges(Some(&overflow_counters), &[], 0).is_err()
+        );
+        let overflow_peer = PeerMemory {
+            owner: 0,
+            address: u64::MAX - 10,
+            nbytes: 16,
+            readers: vec![0],
+        };
+        assert!(
+            disposable_scratch_transport_and_peer_ranges(None, &[overflow_peer], 0).is_err()
+        );
+
+        // Owner, reader-only, and unrelated ranks are filtered accurately.
+        let roce = RoceTransport {
+            region_address: 0x1000,
+            region_bytes: 0x200,
+            counters_address: 0x2000,
+            counters_bytes: 0x100,
+            ..Default::default()
+        };
+        let peers = vec![
+            PeerMemory {
+                owner: 0,
+                address: 0x3000,
+                nbytes: 0x400,
+                readers: vec![0, 1],
+            },
+            PeerMemory {
+                owner: 1,
+                address: 0x4000,
+                nbytes: 0x400,
+                readers: vec![1, 0],
+            },
+            PeerMemory {
+                owner: 2,
+                address: 0x5000,
+                nbytes: 0x400,
+                readers: vec![2, 3],
+            },
+        ];
+        let ranges = disposable_scratch_transport_and_peer_ranges(Some(&roce), &peers, 0).unwrap();
+        assert_eq!(
+            ranges,
+            vec![
+                (0x1000, 0x1200),
+                (0x2000, 0x2100),
+                (0x3000, 0x3400),
+                (0x4000, 0x4400),
+            ]
+        );
+
+        // Exact half-open boundary checks (touching edges do not overlap; 1-byte overlaps do).
+        assert!(!range_overlaps_any(0x0f00, 0x1000, &ranges));
+        assert!(!range_overlaps_any(0x1200, 0x1300, &ranges));
+        assert!(range_overlaps_any(0x0f00, 0x1001, &ranges));
+        assert!(range_overlaps_any(0x11ff, 0x1300, &ranges));
+        assert!(!range_overlaps_any(0x5000, 0x5400, &ranges));
+        // Empty query and empty target intervals never overlap.
+        assert!(!range_overlaps_any(0x1100, 0x1100, &ranges));
+        assert!(!range_overlaps_any(0x1150, 0x1100, &ranges));
+        assert!(!range_overlaps_any(0x1000, 0x1200, &[(0x1100, 0x1100)]));
+
+        // Shared disallowed-name helper unions all four invariant sources.
+        let exec = Execution {
+            buffers: vec![Buffer {
+                name: "buf".into(),
+                reference: Some(WireReference {
+                    allocation: "exec_buf".into(),
+                    offset: 0,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let disallowed = collect_disposable_scratch_disallowed_names(
+            ["strided_a"],
+            ["alloc_reloc_b"],
+            ["global_reloc_c"],
+            Some(&exec),
+        );
+        assert_eq!(
+            disallowed,
+            HashSet::from(["strided_a", "alloc_reloc_b", "global_reloc_c", "exec_buf"])
+        );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::super::protobuf::wire::{PeerMemory, RoceTransport};
+    use super::{disposable_scratch_transport_and_peer_ranges, range_overlaps_any};
+
+    fn interval_overlaps_u128(start: u64, end: u64, base: u64, nbytes: u64) -> bool {
+        if start >= end || nbytes == 0 {
+            return false;
+        }
+        let s = u128::from(start);
+        let e = u128::from(end);
+        let lo = u128::from(base);
+        let hi = lo + u128::from(nbytes);
+        s < hi && lo < e
+    }
+
+    /// Proves that `disposable_scratch_transport_and_peer_ranges` and
+    /// `range_overlaps_any` are overflow-free across arbitrary `u64` addresses
+    /// and lengths and match an independent `u128` half-open interval oracle
+    /// for RoCE transport and rank-filtered peer memory ranges.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn disposable_scratch_ranges_and_overlap_match_u128_oracle() {
+        let rank: u32 = kani::any();
+        let has_roce: bool = kani::any();
+        let roce = RoceTransport {
+            region_address: kani::any(),
+            region_bytes: kani::any(),
+            counters_address: kani::any(),
+            counters_bytes: kani::any(),
+            ..Default::default()
+        };
+
+        let make_peer = || {
+            let reader_count = usize::from(kani::any::<u8>());
+            kani::assume(reader_count <= 2);
+            let raw_readers: [u32; 2] = kani::any();
+            let mut readers = Vec::from(raw_readers);
+            readers.truncate(reader_count);
+            PeerMemory {
+                owner: kani::any(),
+                address: kani::any(),
+                nbytes: kani::any(),
+                readers,
+            }
+        };
+        let peers_all = [make_peer(), make_peer()];
+        let peer_count = usize::from(kani::any::<u8>());
+        kani::assume(peer_count <= 2);
+        let peers = &peers_all[..peer_count];
+
+        let roce_opt = has_roce.then_some(&roce);
+        let got = disposable_scratch_transport_and_peer_ranges(roce_opt, peers, rank);
+
+        let roce_region_active = has_roce && roce.region_bytes > 0;
+        let roce_counters_active = has_roce && roce.counters_bytes > 0;
+        let roce_region_ok = !roce_region_active
+            || u128::from(roce.region_address) + u128::from(roce.region_bytes)
+                <= u128::from(u64::MAX);
+        let roce_counters_ok = !roce_counters_active
+            || u128::from(roce.counters_address) + u128::from(roce.counters_bytes)
+                <= u128::from(u64::MAX);
+
+        let mut peers_ok = true;
+        let mut expected_count =
+            usize::from(roce_region_active) + usize::from(roce_counters_active);
+        for peer in peers {
+            let active = peer.nbytes > 0 && (peer.owner == rank || peer.readers.contains(&rank));
+            if active {
+                expected_count += 1;
+                if u128::from(peer.address) + u128::from(peer.nbytes) > u128::from(u64::MAX) {
+                    peers_ok = false;
+                }
+            }
+        }
+        let expected_ok = roce_region_ok && roce_counters_ok && peers_ok;
+        assert_eq!(got.is_ok(), expected_ok);
+
+        if let Ok(ranges) = got {
+            assert_eq!(ranges.len(), expected_count);
+            for &(lo, hi) in &ranges {
+                assert!(lo < hi);
+            }
+
+            let start: u64 = kani::any();
+            let end: u64 = kani::any();
+            let actual_overlap = range_overlaps_any(start, end, &ranges);
+
+            let mut expected_overlap = false;
+            if roce_region_active {
+                expected_overlap |=
+                    interval_overlaps_u128(start, end, roce.region_address, roce.region_bytes);
+            }
+            if roce_counters_active {
+                expected_overlap |=
+                    interval_overlaps_u128(start, end, roce.counters_address, roce.counters_bytes);
+            }
+            for peer in peers {
+                if peer.nbytes > 0 && (peer.owner == rank || peer.readers.contains(&rank)) {
+                    expected_overlap |=
+                        interval_overlaps_u128(start, end, peer.address, peer.nbytes);
+                }
+            }
+            assert_eq!(actual_overlap, expected_overlap);
+        }
     }
 }

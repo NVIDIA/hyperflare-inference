@@ -972,6 +972,7 @@ mod tests {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 })
                 .into(),
         }

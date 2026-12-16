@@ -214,6 +214,10 @@ message Allocation {
   flare.runtime.Memory memory = 5;
   optional flare.runtime.Sizing sizing = 6;
   repeated flare.runtime.Relocation relocations = 7;
+  // True when the allocation holds only graph-local zero-initialized scratch
+  // with no stored initializers, relocations, indirect pointer aliases, or
+  // host/peer/transport/tuning/worker references.
+  bool disposable_scratch = 8;
 }
 
 // One contiguous destination range filled from a payload subrange. Several initializers may

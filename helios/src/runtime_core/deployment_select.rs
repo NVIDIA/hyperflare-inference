@@ -3083,6 +3083,7 @@ mod tests {
                     pin_in_device: false,
                 }),
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             execution: Some(rwire::Execution {
                 max_active: 4,
@@ -3352,6 +3353,7 @@ mod tests {
             memory: rwire::Memory::MappedHost as i32,
             sizing: None,
             relocations: vec![],
+            disposable_scratch: false,
         };
 
         // Uninitialized MappedHost mailbox does not set `has_mapped_host_weights`.
@@ -4130,6 +4132,7 @@ mod tests {
                 memory: rwire::Memory::Device as i32,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             },
             pwire::Allocation {
                 name: "state_pool".into(),
@@ -4145,6 +4148,7 @@ mod tests {
                     pin_in_device: false,
                 }),
                 relocations: vec![],
+                disposable_scratch: false,
             },
         ];
         let mut core_allocs = vec![CoreAllocation {
@@ -4164,6 +4168,7 @@ mod tests {
                 maximum: 256,
                 pin_in_device: false,
             }),
+            disposable_scratch: false,
         }];
         for idx in 0..PLANES {
             let name = format!("kv_{idx:02}");
@@ -4181,6 +4186,7 @@ mod tests {
                     pin_in_device: false,
                 }),
                 relocations: vec![],
+                disposable_scratch: false,
             });
             core_allocs.push(CoreAllocation {
                 name,
@@ -4199,6 +4205,7 @@ mod tests {
                     maximum: 65_536,
                     pin_in_device: false,
                 }),
+                disposable_scratch: false,
             });
         }
 
@@ -4619,6 +4626,7 @@ mod tests {
                         memory: rwire::Memory::Device as i32,
                         sizing: None,
                         relocations: vec![],
+                        disposable_scratch: false,
                     },
                     pwire::Allocation {
                         name: "state_pool".into(),
@@ -4634,6 +4642,7 @@ mod tests {
                             pin_in_device: false,
                         }),
                         relocations: vec![],
+                        disposable_scratch: false,
                     },
                     pwire::Allocation {
                         name: "kv".into(),
@@ -4649,6 +4658,7 @@ mod tests {
                             pin_in_device: false,
                         }),
                         relocations: vec![],
+                        disposable_scratch: false,
                     },
                 ],
                 execution: Some(rwire::Execution {
@@ -5116,6 +5126,7 @@ mod tests {
                     }),
                     kind: rwire::RelocationKind::TensorMap as i32,
                 }],
+                disposable_scratch: false,
             }],
             ..Default::default()
         };
@@ -5227,6 +5238,7 @@ mod tests {
                 pin_in_device: false,
             }),
             relocations: vec![],
+            disposable_scratch: false,
         };
         let dup_state_rank = pwire::RankBody {
             rank: 0,

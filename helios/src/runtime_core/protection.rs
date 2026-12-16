@@ -3686,6 +3686,7 @@ mod payload_core_tests {
                 memory: 0,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             initializers: vec![pw::Initializer {
                 allocation: format!("device-{rank}"),
@@ -3785,6 +3786,7 @@ mod payload_core_tests {
                 memory: 0,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             initializers: vec![initializer(2, 5, 4), initializer(9, 12, 3)],
             modules: vec![pw::Module {
@@ -4238,6 +4240,7 @@ mod payload_core_tests {
                 memory: 0,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             });
             body.initializers.push(pw::Initializer {
                 allocation: format!("initial-state-{rank}"),
@@ -5362,6 +5365,7 @@ mod payload_core_tests {
                     memory: 0,
                     sizing: None,
                     relocations: vec![],
+                    disposable_scratch: false,
                 },
                 pw::Allocation {
                     name: "dev-pool".into(),
@@ -5377,6 +5381,7 @@ mod payload_core_tests {
                         pin_in_device: false,
                     }),
                     relocations: vec![],
+                    disposable_scratch: false,
                 },
                 pw::Allocation {
                     name: "xfer-ctrl".into(),
@@ -5386,6 +5391,7 @@ mod payload_core_tests {
                     memory: crate::runtime_core::wire::Memory::MappedHost as i32,
                     sizing: None,
                     relocations: vec![],
+                    disposable_scratch: false,
                 },
             ],
             initializers: vec![pw::Initializer {

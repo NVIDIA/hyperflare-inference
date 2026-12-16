@@ -712,6 +712,7 @@ pub(super) fn decode(mut value: wire::BundleIndex) -> Result<Core> {
                     Ok(wire::Memory::Peer) => Memory::Peer,
                     Err(_) => return Err(invalid("unknown protobuf memory kind")),
                 },
+                disposable_scratch: v.disposable_scratch,
             })
         })?,
         modules: convert(value.modules, |v| {
@@ -1592,6 +1593,7 @@ mod tests {
                         address: None,
                         memory: mailbox_memory,
                         sizing: None,
+                        disposable_scratch: false,
                     },
                     Allocation {
                         name: "dev_alloc".into(),
@@ -1604,6 +1606,7 @@ mod tests {
                         address: None,
                         memory: Memory::Device,
                         sizing: None,
+                        disposable_scratch: false,
                     },
                 ],
                 modules: vec![],
@@ -1874,6 +1877,7 @@ pub(super) fn payload_rank(
                 Err(_) => return Err(invalid("unknown protobuf memory kind")),
             },
             sizing: allocation.sizing.clone(),
+            disposable_scratch: allocation.disposable_scratch,
         });
     }
 
@@ -2098,6 +2102,7 @@ mod payload_tests {
                 memory: wire::Memory::Device as i32,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             // Deliberately out of destination order and drawn from two different payloads: the
             // adapter must order destinations and keep each source exact.
@@ -2376,6 +2381,7 @@ mod payload_tests {
                         address: None,
                         memory: Memory::Device,
                         sizing: None,
+                        disposable_scratch: false,
                     },
                     Allocation {
                         name: "worker_ctrl".into(),
@@ -2388,6 +2394,7 @@ mod payload_tests {
                         address: Some(0x2000_0000_0000),
                         memory: Memory::MappedHost,
                         sizing: None,
+                        disposable_scratch: false,
                     },
                 ],
                 modules: vec![],
@@ -2948,5 +2955,73 @@ mod payload_tests {
             contract.inputs[2].source,
             crate::model::contract::ValueSource::ImageFeatureSlot
         );
+    }
+
+    #[test]
+    fn disposable_scratch_round_trips_wire_tags_and_defaults_false() {
+        use prost::Message as _;
+
+        // Legacy wire Allocation omitting tag 10 defaults to false.
+        let legacy_rt = wire::Allocation {
+            name: "device-0".into(),
+            nbytes: 4096,
+            alignment: 256,
+            address: Some(0x8000_0000),
+            memory: wire::Memory::Device as i32,
+            ..Default::default()
+        };
+        let rt_bytes = legacy_rt.encode_to_vec();
+        let rt_decoded = wire::Allocation::decode(rt_bytes.as_slice()).unwrap();
+        assert!(!rt_decoded.disposable_scratch);
+
+        // Runtime wire Allocation with disposable_scratch=true encodes tag 10 (field 10, varint: 0x50 0x01).
+        let scratch_rt = wire::Allocation {
+            disposable_scratch: true,
+            ..legacy_rt.clone()
+        };
+        let scratch_rt_bytes = scratch_rt.encode_to_vec();
+        assert!(
+            scratch_rt_bytes.windows(2).any(|w| w == [0x50, 0x01]),
+            "expected protobuf tag 10 varint 1 in runtime Allocation wire bytes"
+        );
+        assert!(
+            wire::Allocation::decode(scratch_rt_bytes.as_slice())
+                .unwrap()
+                .disposable_scratch
+        );
+
+        // Payload core Allocation with disposable_scratch=true encodes tag 8 (field 8, varint: 0x40 0x01).
+        let scratch_core = payload::Allocation {
+            name: "device-1".into(),
+            nbytes: 8192,
+            alignment: 256,
+            address: Some(0x8000_2000),
+            memory: wire::Memory::Device as i32,
+            sizing: None,
+            relocations: vec![],
+            disposable_scratch: true,
+        };
+        let core_bytes = scratch_core.encode_to_vec();
+        assert!(
+            core_bytes.windows(2).any(|w| w == [0x40, 0x01]),
+            "expected protobuf tag 8 varint 1 in payload core Allocation wire bytes"
+        );
+        let core_decoded = payload::Allocation::decode(core_bytes.as_slice()).unwrap();
+        assert!(core_decoded.disposable_scratch);
+
+        // decode() propagates disposable_scratch onto format::Core.
+        let bundle = wire::BundleIndex {
+            architecture: vec![12, 0],
+            context: Some(wire::Context::default()),
+            reservations: vec![wire::Reservation {
+                address: 0x8000_0000,
+                nbytes: 0x1_0000,
+            }],
+            allocations: vec![legacy_rt, scratch_rt],
+            ..Default::default()
+        };
+        let decoded = decode(bundle).unwrap();
+        assert!(!decoded.allocations[0].disposable_scratch);
+        assert!(decoded.allocations[1].disposable_scratch);
     }
 }

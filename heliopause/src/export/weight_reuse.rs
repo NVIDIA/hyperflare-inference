@@ -3555,6 +3555,7 @@ mod tests {
                     memory: "device".into(),
                     snapshot_spans: Some(vec![(32, 32)]),
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "split-b".into(),
@@ -3567,6 +3568,7 @@ mod tests {
                     memory: "device".into(),
                     snapshot_spans: Some(vec![(16, 16)]),
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             module_globals: vec![],

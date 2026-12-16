@@ -71,7 +71,9 @@ or `0x0400_0000_0000` on Windows, backed on demand with `cuMemCreate` and
 `cuMemMap` at allocation granularity. Cores reserve GiB-aligned enclosing
 ranges covering retained allocations and declared dynamic-cache maxima,
 omitting unused arena gaps. Ordinary preparation and capture use separate
-PyTorch pools on that arena. Mapped host buffers (including n-gram mailboxes)
+PyTorch pools on that arena, with a lazy `CoreStorage.prefill_graph_pool()`
+available when `capture_forwards(..., split_phase_pools=True)` isolates
+phase-exclusive graph kinds from `graph_pool`. Mapped host buffers (including n-gram mailboxes)
 use fixed addresses from `0x0c00_0000_0000` (or `0x2000_0000_0000` when Linux
 device ranges extend past `0x0c00_0000_0000`), with a disjoint 1 TiB host range
 per rank (falling back to 8 GiB on constrained non-WDDM host-VMM devices, or up
@@ -117,19 +119,39 @@ tensors), address candidates must fall within requested sizes; inactive blocks
 and allocator rounding padding are cleared and excluded from payload reads and
 address scanning. Before export reachability scanning, Ignition marks
 `CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
-disposable (`zero_ranges`) as cuBLAS scratch. The
-private graph pool is excluded from that filter because its intermediates stay
-live across replay after Python tensors drop.
+disposable (`zero_ranges`) as cuBLAS scratch. The private graph capture pools
+(`graph_pool` and, when created, `prefill_graph_pool()`) are excluded from that
+filter because their intermediates stay live across replay after Python tensors
+drop.
 Argument-relative 8-byte-aligned values inside the recorded address envelope
 that match no active allocation emit a non-blocking per-rank stderr diagnostic
 without retaining inactive storage. Omitted arena allocations remain virtually
 reserved and physically unmapped so unexpected accesses fault. Recipes mark
 disposable KV, scratch, workspaces, and intermediates before export; the graph
-pool and unused allocator bytes are cleared (splitting merged disposable
-`zero_ranges` at declared, prepared, and discovered external allocation
-boundaries before issuing `cuMemsetD8_v2` so clears never span adjacent CUDA
-allocations), while weights, rotary/pointer tables, and initialized metadata
-persist.
+capture pools and unused allocator bytes are cleared (splitting merged
+disposable `zero_ranges` at declared, prepared, and discovered external
+allocation boundaries before issuing `cuMemsetD8_v2` so clears never span
+adjacent CUDA allocations), while weights, rotary/pointer tables, and
+initialized metadata persist.
+
+`export_model` marks device mappings wholly covered by zero-initialized graph
+capture pools (excluding persistent regions, weights, and
+`cublas_workspace_pool()`) as `Allocation.disposable_scratch` candidates
+(`flare.runtime.Allocation` tag `10`, `flare.core.Allocation` tag `8`, default
+`false`), appending their full granularity-aligned spans to `zero_ranges`.
+Heliopause authoritatively certifies `disposable_scratch = true` only for
+fixed-address, alignment-multiple, non-runtime-sized `Device` allocations
+directly referenced by serving graphs that have no stored spans or initializers,
+no outgoing or incoming allocation or module-global relocations, no explicit
+`RelocationKind::TensorMap` / `"tensor_map"` relocations (discovered kernels
+pass raw by-value `CUtensorMap` descriptors without relocations, which scan
+into direct graph targets), no `Execution` buffer, persistent-worker state, or
+async-transfer bindings, no `RoceTransport` or `PeerMemory` overlap, and no
+references from `persistent_workers` or `tuning_graphs` graphs, silently
+downgrading any failing candidate to `false`. Helios load-time validation
+enforces these invariants across payload `RankBody` validation, decoded `Core`
+validation, graph-node loading for worker/tuning graphs, and legacy
+`RoceTransport`/`PeerMemory` checks.
 
 **Contract and graph framing.** Payload format 2 and signed logical-resource
 formats 4 and 6 carry typed `ServingContract` and `ModelContract` metadata

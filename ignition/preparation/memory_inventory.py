@@ -214,9 +214,9 @@ def _size(ranges):
     return sum(end - start for start, end in merge_ranges(ranges))
 
 
-def summarize_cuda_segments(segments, *, device, graph_pool_id):
+def summarize_cuda_segments(segments, *, device, graph_pool_id, extra_graph_pool_ids=()):
     """Collapse raw `torch.cuda.memory_snapshot()` segments into merged physical/pool/slack ranges."""
-    graph_pool_id = tuple(graph_pool_id)
+    graph_pool_ids = {tuple(graph_pool_id), *(tuple(pid) for pid in extra_graph_pool_ids)}
     segment_spans = []
     graph_pool_spans = []
     slack_spans = []
@@ -224,7 +224,7 @@ def summarize_cuda_segments(segments, *, device, graph_pool_id):
         if segment.get("device") != device:
             continue
         segment_spans.append((segment["address"], segment["address"] + segment["total_size"]))
-        is_graph_pool = tuple(segment.get("segment_pool_id", ())) == graph_pool_id
+        is_graph_pool = tuple(segment.get("segment_pool_id", ())) in graph_pool_ids
         for block in segment.get("blocks", ()):
             start, size = block["address"], block["size"]
             if is_graph_pool:
@@ -261,11 +261,13 @@ def collect_inventory(prepared, storage, core, *, external=(), segment_summary=N
     for name, tensor in prepared.buffers.items():
         claims.extend(Claim(start, end, "Graph I/O / persistent state", f"buffers[{name!r}]", priority=40)
                       for start, end in tensor_ranges(tensor))
+    prefill_pool = getattr(storage, "_prefill_graph_pool", None)
     if segment_summary is None:
         segment_spans, graph_pool_spans, slack_spans = summarize_cuda_segments(
             torch.cuda.memory_snapshot(include_traces=False),
             device=storage.device,
             graph_pool_id=storage.graph_pool.id,
+            extra_graph_pool_ids=() if prefill_pool is None else (prefill_pool.id,),
         )
     else:
         segment_spans, graph_pool_spans, slack_spans = segment_summary

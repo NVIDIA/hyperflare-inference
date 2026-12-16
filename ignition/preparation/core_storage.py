@@ -99,6 +99,7 @@ class CoreStorage:
         self._retention_scope = False
         self._retention_pool = None
         self._warmup_pool = None
+        self._prefill_graph_pool = None
         self._cublas_workspace_pool = None
         self._retained_pool = None
         self._retained_storage_depth = 0
@@ -318,7 +319,7 @@ class CoreStorage:
         ``capture_forwards`` warmup retention (where ``capture.py`` scans active
         side-stream workspaces itself), when any pinned block does not match a
         PyTorch cuBLAS/cuBLASLt workspace size, or when live captured workspaces
-        exist in ``graph_pool``, ``_cublas_workspace_pool``, or any tracked
+        exist in ``graph_pool``, ``_prefill_graph_pool``, ``_cublas_workspace_pool``, or any tracked
         capture pool.
         """
         import torch
@@ -594,6 +595,23 @@ class CoreStorage:
             pool = torch.cuda.MemPool(self._allocator.allocator())
             self._warmup_pool = pool
             self._preparation_pools.add(pool.id)
+        return pool
+
+    def prefill_graph_pool(self):
+        """Dedicated core-backed CUDA graph pool for phase-exclusive scratch graphs.
+
+        Separating phase-exclusive graphs (prefill, mixed, vision, audio encode,
+        diffusion encode) from resident decode and lifecycle graphs in ``self.graph_pool``
+        prevents large prefill scratch segments from merging into the decode-resident pool,
+        while keeping both pools outside ``self._preparation_pools`` so ``unused_ranges()``
+        never trims graph-live blocks that PyTorch marks inactive.
+        """
+        pool = getattr(self, "_prefill_graph_pool", None)
+        if pool is None:
+            import torch
+
+            pool = torch.cuda.MemPool(self._allocator.allocator())
+            self._prefill_graph_pool = pool
         return pool
 
     def cublas_workspace_pool(self):
