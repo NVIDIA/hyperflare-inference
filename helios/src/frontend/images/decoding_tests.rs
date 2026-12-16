@@ -367,11 +367,22 @@ fn exif_reads_both_endian_orders_and_rejects_ambiguous_or_truncated_orientation(
         data[offset..offset + values.len()].copy_from_slice(&values);
         assert!(orientation::exif_orientation(&data).is_err());
     }
-    let mut duplicate = exif(1, true);
-    duplicate[8] = 2;
-    let entry = duplicate[10..22].to_vec();
-    duplicate.splice(22..22, entry);
-    assert!(orientation::exif_orientation(&duplicate).is_err());
+    // Duplicate orientation entries reject regardless of either value; an
+    // out-of-range first entry must not disable the duplicate guard.
+    let duplicates: [(u16, u16, u16); 5] = [(3, 1, 1), (3, 0, 0), (3, 0, 6), (3, 6, 0), (4, 0, 6)];
+    for (kind, first, second) in duplicates {
+        let mut duplicate = exif_typed(kind, u32::from(first), true);
+        duplicate[8] = 2;
+        let entry = duplicate[10..22].to_vec();
+        duplicate.splice(22..22, entry);
+        let bytes = if kind == 3 {
+            u16::from(second).to_le_bytes().to_vec()
+        } else {
+            u32::from(second).to_le_bytes().to_vec()
+        };
+        duplicate[30..30 + bytes.len()].copy_from_slice(&bytes);
+        assert!(orientation::exif_orientation(&duplicate).is_err());
+    }
 }
 
 #[test]
@@ -380,12 +391,18 @@ fn samsung_style_long_orientation_decodes_instead_of_rejecting() {
     // Software, the Exif sub-IFD pointer, and finally the orientation as a
     // count-one LONG, in that entry order, with value 0.
     let samsung_tiff = |value: u32| -> Vec<u8> {
+        // A count-one SHORT value occupies the first two bytes of the value
+        // field; a LONG occupies all four.
         let entry = |tag: u16, kind: u16, count: u32, value: u32| -> [u8; 12] {
             let mut bytes = [0; 12];
             bytes[..2].copy_from_slice(&tag.to_be_bytes());
             bytes[2..4].copy_from_slice(&kind.to_be_bytes());
             bytes[4..8].copy_from_slice(&count.to_be_bytes());
-            bytes[8..12].copy_from_slice(&value.to_be_bytes());
+            if kind == 3 {
+                bytes[8..10].copy_from_slice(&(value as u16).to_be_bytes());
+            } else {
+                bytes[8..12].copy_from_slice(&value.to_be_bytes());
+            }
             bytes
         };
         let ifd0_entries = [
@@ -429,6 +446,30 @@ fn samsung_style_long_orientation_decodes_instead_of_rejecting() {
         orientation::jpeg_orientation(&jpeg_with_exif(&samsung_tiff(6))).unwrap(),
         6
     );
+    // The production decode path: splice the APP1 onto a fixture without its
+    // own EXIF segment and decode it.
+    let (root, _) = fixtures();
+    let bytes = fs::read(root.join("jpeg-exif-inputs/RGB-0-2.jpg")).unwrap();
+    let processor = processor(ImageLimits::default());
+    let spliced = |tiff: &[u8]| -> Vec<u8> {
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1];
+        jpeg.extend(u16::try_from(tiff.len() + 8).unwrap().to_be_bytes());
+        jpeg.extend(b"Exif\0\0");
+        jpeg.extend(tiff);
+        jpeg.extend(&bytes[2..]);
+        jpeg
+    };
+    let plain = processor.decode_jpeg(&bytes).unwrap();
+    let decoded = processor.decode_jpeg(&spliced(&samsung_tiff(0))).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (plain.width(), plain.height()));
+    assert_eq!(decoded.pixels(), plain.pixels());
+    let rotated = processor.decode_jpeg(&spliced(&samsung_tiff(6))).unwrap();
+    let expected = orientation::orient(
+        RgbImage::new(plain.width(), plain.height(), plain.pixels().to_vec()).unwrap(),
+        6,
+    );
+    assert_eq!((rotated.width(), rotated.height()), (expected.width(), expected.height()));
+    assert_eq!(rotated.pixels(), expected.pixels());
 }
 
 #[test]

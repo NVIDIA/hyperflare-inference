@@ -91,10 +91,13 @@ pub(super) fn exif_orientation(bytes: &[u8]) -> Result<u16> {
             u32_at(entry + 8)?
         };
         // Pillow's exif_transpose ignores orientation values outside 1..=8, such
-        // as the 0 Samsung screenshots write, and decodes without rotating.
-        if (1..=8).contains(&value) {
-            orientation = Some(value as u16);
-        }
+        // as the 0 Samsung screenshots write, and decodes without rotating. The
+        // entry is recorded even then, so a second 0x0112 entry still rejects.
+        orientation = Some(if (1..=8).contains(&value) {
+            value as u16
+        } else {
+            1
+        });
     }
     Ok(orientation.unwrap_or(1))
 }
