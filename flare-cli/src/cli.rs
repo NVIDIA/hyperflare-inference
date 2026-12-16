@@ -43,6 +43,8 @@ pub struct Cli {
 pub enum Command {
     /// Serve a local core or download a prepared core from Hugging Face.
     Run(Box<Run>),
+    /// Serve a prepared core on loopback and open a coding client for this session.
+    Start(Box<Start>),
     /// Download a prepared core from the hardware's Hugging Face revision.
     Download(Download),
     /// Summarize a core's metadata, with optional memory, graph, and frontend details.
@@ -79,6 +81,42 @@ pub enum Command {
     /// Monitor live Parallax expert-movement and persistent-worker telemetry.
     #[command(alias = "worker")]
     Parallax(ParallaxArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(after_help = "Example: flare start opencode --model local-inference-lab/Qwen3.8-Flash-Next-FLARE --gpus 0 --temp 1 --top-p 0.95 --top-k 20 --min-p 0 --reasoning-effort high")]
+pub struct Start {
+    #[command(flatten)]
+    pub client: crate::start::Client,
+
+    /// Local core, MODEL[@VERSION], or Hugging Face repository containing a Flare core.
+    #[arg(long, value_name = "CORE")]
+    pub model: PathBuf,
+
+    /// Loopback port. By default the OS allocates a free port.
+    #[arg(long, default_value_t = 0)]
+    pub port: u16,
+
+    #[command(flatten)]
+    pub serving: ServingOptions,
+}
+
+impl Cli {
+    /// Resolve the client session before applying the shared serving configuration.
+    pub fn into_session(mut self) -> (Self, Option<crate::start::Client>) {
+        let Command::Start(start) = self.command else {
+            return (self, None);
+        };
+        self.command = Command::Run(Box::new(Run {
+            core: Some(start.model),
+            port: start.port,
+            served_model_name: Some(crate::start::MODEL.into()),
+            no_advertise: true,
+            serving: start.serving,
+            ..Run::orbit_defaults()
+        }));
+        (self, Some(start.client))
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1679,7 +1717,7 @@ impl std::ops::Deref for Run {
 }
 
 impl Run {
-    /// Default `Run` arguments used by `flare orbit apply` when resolving saved group cores.
+    /// Defaults for local client sessions and saved Orbit group cores.
     pub fn orbit_defaults() -> Self {
         Self {
             core: None,

@@ -56,14 +56,16 @@ impl Configuration {
             .unwrap_or_else(|| crate::cache_support::hub_cache_default(home));
         match &mut cli.command {
             cli::Command::Run(run) => {
-                let matches = matches.subcommand_matches("run").expect("run matches");
-                if matches.value_source("host") != Some(ValueSource::CommandLine) {
-                    if let Some(host) = self.server.host {
+                // A client session always has its own loopback listener.
+                if let Some(matches) = matches.subcommand_matches("run") {
+                    if matches.value_source("host") != Some(ValueSource::CommandLine)
+                        && let Some(host) = self.server.host
+                    {
                         run.host = host;
                     }
-                }
-                if matches.value_source("port") != Some(ValueSource::CommandLine) {
-                    if let Some(port) = self.server.port {
+                    if matches.value_source("port") != Some(ValueSource::CommandLine)
+                        && let Some(port) = self.server.port
+                    {
                         run.port = port.get();
                     }
                 }

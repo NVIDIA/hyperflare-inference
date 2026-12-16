@@ -49,7 +49,7 @@ offline without importing PyTorch, probing GPUs, or reading `config.toml`.
 
 See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 
-- Serving & diagnostics: `run`, `download`, `inspect`, `doctor`, `parallax`
+- Serving & diagnostics: `run`, `start`, `download`, `inspect`, `doctor`, `parallax`
   (alias `worker`).
 - Trust & model cache: `trust revoke`, `models` (`list`, `inspect`, `download`
   aliasing `flare download`, `downloads`, `select`, `remove`, `gc`);
@@ -72,6 +72,60 @@ prefill-merge overrides below, and `--api-key-file` read on rank 0) to rank 0.
 parallel fabric TCP streams per destination file on `orbit push`/`orbit run`
 (`flare-cli/src/orbit/controller.rs` also forwards it to serving ranks) and per
 peer on `flare run` / multi-host `ignition export`.
+
+### Coding client sessions
+
+`flare start AGENT --model CORE [OPTIONS] [-- CLIENT_ARGS...]` serves a single
+local deployment for the lifetime of an installed client. Run it from the
+project directory. The core can be a local path, cached `MODEL[@VERSION]`, or
+Hugging Face repository of prepared Flare cores. Flare cannot serve GGUF
+files or source checkpoints directly.
+
+```sh
+flare start opencode --model local-inference-lab/Qwen3.8-Flash-Next-FLARE --gpus 0
+flare start codex --model /data/models/model.safetensors --reasoning-effort high
+flare start claude --model /data/models/model.safetensors -- -p "Summarize this project"
+flare start dsh --model /data/models/model.safetensors -- headless "Explain the build"
+```
+
+The command shares core resolution, publisher approval, GPU selection, and
+memory and cache options with `flare run`. Each session uses `127.0.0.1`, the
+alias `flare`, and a random API key. It ignores `[server]` host, port, and
+API key settings. The OS assigns a free port unless `--port N` selects one.
+After the native server starts, Flare queries its authenticated `/api/show`
+route for the effective context length and capabilities. The core must
+produce text. The client owns the terminal in place of the dashboard.
+
+| Agent | Executable and session settings | Request flags |
+| --- | --- | --- |
+| `opencode` | OpenCode 2 runs with `--standalone` and an inline provider for the main and small models | All |
+| `claude` | Claude Code uses the Messages endpoint via child process settings | All |
+| `codex` | Codex uses a temporary home under `~/.cache/flare` with a model catalog and Responses provider | `--reasoning-effort` through `xhigh` |
+| `vscode` | `code --wait` opens an isolated window. Select Flare in the Chat model picker | `--temp`, `--top-p` |
+| `dsh` | DeepSeek Harness loads a provider patch for the web profile by default. Pass `-- headless PROMPT` for one task | `--reasoning-effort` |
+| `hermes` | Hermes uses a named OpenAI-compatible provider in a temporary home | All |
+| `openclaw` | OpenClaw uses temporary state and configuration. With no client arguments it runs `tui --local` | All |
+| `pi` | Pi loads a temporary provider catalog from its session agent directory | All |
+
+The request flags are `--temp` (alias `--temperature`), `--top-p`, `--top-k`,
+`--min-p`, and `--reasoning-effort`. Flare passes explicit values to the
+client. [Core sampling bounds and reasoning semantics](api.md#reasoning-sampling-and-usage)
+still apply. Clients with a fixed output budget receive a quarter of the
+context, capped at 32,768 tokens. Arguments after `--` go to the client
+as separate arguments and may override its settings.
+
+Hermes can start a separate gateway for the session. Flare gives it a private
+lock directory and sets its idle timeout to two seconds. After the client
+exits, Flare waits up to ten seconds for the gateway to release its PID file
+before removing the temporary home. A gateway that stays busy past that
+deadline causes a shutdown error.
+
+Flare sets provider variables only on the child process. It removes temporary
+settings and any history stored in those temporary directories on normal
+exit. Save work in the project directory. Clients may retain their own logs,
+history, or project settings elsewhere. On client failure or exit, Flare
+closes the native session and checks that GPU work drained before returning
+the client status. A shutdown error takes precedence.
 
 ### GPU graph latency benchmark
 

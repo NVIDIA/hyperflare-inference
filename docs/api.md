@@ -877,6 +877,9 @@ Enabled on cores whose `CoreCapabilities` declare `video` output
 
 ## Clients and tests
 
+Use [`flare start`](cli-design.md#coding-client-sessions) to serve a core and
+launch a coding client with temporary provider settings.
+
 OpenAI SDK uses `base_url="http://127.0.0.1:8000/v1"`; Anthropic SDK uses
 `base_url="http://127.0.0.1:8000"`. Client configs:
 [Claude Code](clients/claude-code.json), [Codex](clients/codex.toml), and

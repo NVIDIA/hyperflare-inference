@@ -33,6 +33,7 @@ mod launch;
 mod orbit;
 mod parallax;
 mod plan_memory;
+mod start;
 mod trust;
 #[cfg(windows)]
 use flare::windows;
@@ -75,7 +76,12 @@ const STARTUP_OPEN_FILE_LIMIT: u64 = 65_536;
 fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     flare_helios::raise_open_file_limit(STARTUP_OPEN_FILE_LIMIT);
     let matches = cli::Cli::command().get_matches();
-    let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let (mut parsed, client) = cli::Cli::from_arg_matches(&matches)
+        .unwrap_or_else(|error| error.exit())
+        .into_session();
+    if let Some(client) = &client {
+        client.validate()?;
+    }
     if let cli::Command::DeviceCapabilities { ordinals } = &parsed.command {
         let probed = hardware::probe_capabilities(ordinals);
         println!("{}", serde_json::to_string(&probed)?);
@@ -94,6 +100,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string())?;
     let mut args = match parsed.command {
         cli::Command::Run(args) => *args,
+        cli::Command::Start(_) => unreachable!("client sessions use the run command"),
         cli::Command::Download(args) => {
             hub::run_download(args)?;
             return Ok(std::process::ExitCode::SUCCESS);
@@ -228,9 +235,13 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if !args.gpus.is_empty() && !skip_env_for_offline_plan {
         environment::configure(&args.gpus)?;
     }
-    let key = configuration
-        .api_key(args.api_key_file.as_deref())
-        .map_err(|error| error.to_string())?;
+    let key = if client.is_some() {
+        start::session_key()?
+    } else {
+        configuration
+            .api_key(args.api_key_file.as_deref())
+            .map_err(|error| error.to_string())?
+    };
     let mut progress = StartupProgress::stderr();
     #[cfg(unix)]
     let mut launched = None;
@@ -435,12 +446,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(name) = args.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }
+    let client = client.map(|client| (client, key.clone()));
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
     if let Some(dir) = &args.video_dir {
         config["video_dir"] = dir.to_string_lossy().into_owned().into();
     }
     phase.finish(config["model_id"].as_str().unwrap_or_default());
+    if client.is_some() {
+        return serve_local(owner, config, progress, false, cost_cache, client);
+    }
     serve(owner, config, progress, cluster, routing, advertise, cost_cache)?;
     #[cfg(unix)]
     if let Some(peers) = launched {
@@ -825,7 +840,7 @@ fn serve(
     cost_cache: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cluster.is_none() {
-        return serve_local(owner, config, progress, advertise, cost_cache);
+        return serve_local(owner, config, progress, advertise, cost_cache, None).map(|_| ());
     }
     // SAFETY: This executable loads a trusted core and retains its resources
     // until the native server confirms every replay stream has drained.
@@ -942,7 +957,8 @@ fn serve_local(
     mut progress: StartupProgress,
     advertise: bool,
     cost_cache: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+    client: Option<(start::Client, String)>,
+) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let phase = progress.phase("Load tokenizer", None);
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
     #[cfg(target_os = "linux")]
@@ -951,7 +967,8 @@ fn serve_local(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = cost_cache;
-    loaded.server_config_mut().log_to_stderr = true;
+    let dashboard = client.is_none();
+    loaded.server_config_mut().log_to_stderr = dashboard;
     phase.finish("tokenizer ready");
     let phase = progress.phase("Start server", None);
     let session = loaded.start().map_err(|failure| failure.message)?;
@@ -971,15 +988,24 @@ fn serve_local(
         }
     }
     progress.finish_animation();
-    let advertisement = advertised(server, advertise);
-    if let Err(error) = server.start_dashboard() {
-        eprintln!("Could not start dashboard: {error}");
-    }
-    while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(250)) {}
-    // Clients stop discovering the endpoint before its listener closes.
-    drop(advertisement);
-    server.stop_dashboard();
-    std::thread::sleep(Duration::from_millis(50));
+    // Client launch errors also pass through the normal session close and drain checks.
+    let result = if let Some((client, key)) = client {
+        client.run(server.address(), &key, || {
+            !STOP.load(Ordering::Relaxed) && server.healthy()
+        })
+    } else {
+        let advertisement = advertised(server, advertise);
+        if let Err(error) = server.start_dashboard() {
+            eprintln!("Could not start dashboard: {error}");
+        }
+        while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(250)) {}
+        // Clients stop discovering the endpoint before its listener closes.
+        drop(advertisement);
+        server.stop_dashboard();
+        std::thread::sleep(Duration::from_millis(50));
+        Ok(std::process::ExitCode::SUCCESS)
+    };
+    let unexpected_stop = !STOP.load(Ordering::Relaxed) && (dashboard || !server.healthy());
     let phase = progress.phase("Shut down server", None);
     let shutdown = session.close();
     if !shutdown.drained {
@@ -991,12 +1017,12 @@ fn serve_local(
     if let Some(error) = shutdown.error {
         return Err(error.into());
     }
-    if !STOP.load(Ordering::Relaxed) {
+    if unexpected_stop {
         return Err("native server stopped unexpectedly".into());
     }
     drop(session);
     phase.finish("");
-    Ok(())
+    result
 }
 
 #[cfg(windows)]

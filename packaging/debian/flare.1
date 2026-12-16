@@ -14,6 +14,12 @@ and tensor-parallel size are required for serving.
 .B run
 Serve a local core, or download and serve a prepared core from Hugging Face.
 .TP
+.B start
+Serve a prepared core on loopback and launch an installed coding client
+with temporary provider settings. For example,
+.BR "flare start opencode \-\-model CORE" .
+Serving ends when the client exits.
+.TP
 .B download
 Download a prepared core from the hardware's Hugging Face revision.
 .TP
