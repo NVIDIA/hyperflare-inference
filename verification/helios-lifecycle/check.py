@@ -1467,6 +1467,51 @@ def main():
             )
             check_mutations(
                 cargo_rc,
+                ROOT / "helios/src/runtime_core/sleep.rs",
+                "runtime_core::sleep::tests::sleep_pause_orders_rank0_persistent_worker_before_peer_async_transfers_and_skips_on_error",
+                [
+                    ("sleep pause drops cross-rank barrier before peer async transfers",
+                     "    run_across_ranks(states, |state| state.pause_persistent_worker())?;\n"
+                     "    run_across_ranks(states, |state| state.pause_async_transfers_and_sync())",
+                     "    run_across_ranks(states, |state| {\n"
+                     "        state.pause_persistent_worker()?;\n"
+                     "        state.pause_async_transfers_and_sync()\n"
+                     "    })",
+                     "peer async transfers must not pause after rank 0 persistent worker pause failure"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/runtime_core/sleep.rs",
+                "runtime_core::sleep::tests::sleep_backup_rollback_orders_peer_async_transfers_before_rank0_persistent_worker_and_skips_on_error",
+                [
+                    ("sleep backup rollback drops cross-rank barrier before rank 0 worker resume",
+                     "    run_across_ranks(states, |state| state.start_async_transfers())?;\n"
+                     "    run_across_ranks(states, |state| state.start_persistent_worker())",
+                     "    run_across_ranks(states, |state| {\n"
+                     "        state.start_async_transfers()?;\n"
+                     "        state.start_persistent_worker()\n"
+                     "    })",
+                     "rank 0 persistent worker must not resume after peer async transfer start failure"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/runtime_core/sleep.rs",
+                "runtime_core::sleep::tests::wake_orders_peer_async_transfers_and_tuning_before_rank0_persistent_worker_and_skips_on_error",
+                [
+                    ("wake drops cross-rank barrier before rank 0 worker start",
+                     "    run_across_ranks(states, |state| state.wake_async_transfers_and_tuning())?;\n"
+                     "    run_across_ranks(states, |state| state.start_persistent_worker())",
+                     "    run_across_ranks(states, |state| {\n"
+                     "        state.wake_async_transfers_and_tuning()?;\n"
+                     "        state.start_persistent_worker()\n"
+                     "    })",
+                     "rank 0 persistent worker must not start after peer wake tuning failure"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
                 ROOT / "helios/src/async_transfer/worker.rs",
                 "async_transfer::worker::unit_tests::worker_main_cpu_tests::worker_main_fail_stop_drain_broadcasts_sentinels_for_queued_inflight_and_dma_ops",
                 [

@@ -250,22 +250,30 @@ impl RankVmmState {
         planned_level1_backup_bytes(&self.fixed_allocations, spans)
     }
 
-    fn pause_workers(&self) -> Result<()> {
+    fn pause_persistent_worker(&self) -> Result<()> {
         if let Some(worker) = self.persistent_worker.as_ref() {
             worker.pause()?;
-        }
-        for channel in self.async_transfers.iter().rev() {
-            channel.pause()?;
         }
         Ok(())
     }
 
-    /// Resume workers after a pre-unmap sleep backup rollback where all device pools,
+    fn pause_async_transfers_and_sync(&self) -> Result<()> {
+        for channel in self.async_transfers.iter().rev() {
+            channel.pause()?;
+        }
+        self.sync_context()
+    }
+
+    /// Resume async-transfer workers after a pre-unmap sleep backup rollback where all device pools,
     /// completion slots, and directory tables stayed live and untouched.
-    fn resume_workers(&self) -> Result<()> {
+    fn start_async_transfers(&self) -> Result<()> {
         for channel in &self.async_transfers {
             channel.start()?;
         }
+        Ok(())
+    }
+
+    fn start_persistent_worker(&self) -> Result<()> {
         if let Some(worker) = self.persistent_worker.as_ref() {
             worker.start()?;
         }
@@ -284,10 +292,9 @@ impl RankVmmState {
         Ok(())
     }
 
-    /// Reset async-transfer rings and completions, start transfer workers, replay referenced
-    /// startup tuning graphs to rebuild pool directories under one aggregate per-rank deadline,
-    /// and start any persistent worker.
-    fn wake_workers_and_tuning(&mut self) -> Result<()> {
+    /// Reset async-transfer rings and completions, start transfer workers, and replay referenced
+    /// startup tuning graphs to rebuild pool directories under one aggregate per-rank deadline.
+    fn wake_async_transfers_and_tuning(&mut self) -> Result<()> {
         if !self.async_transfers.is_empty() {
             for channel in &self.async_transfers {
                 channel.reset_control_for_wake()?;
@@ -298,9 +305,6 @@ impl RankVmmState {
                 let graph = self.wake_tuning_graphs[idx].clone();
                 self.replay_wake_tuning_graph(&graph, deadline)?;
             }
-        }
-        if let Some(worker) = self.persistent_worker.as_ref() {
-            worker.start()?;
         }
         Ok(())
     }
@@ -1387,11 +1391,10 @@ impl SleepController for ModelSleepController {
         // Run all CUDA context transitions on scoped worker threads so the caller's thread-local
         // CUDA context (e.g., rank 0's execution context in same-process TP) is never clobbered,
         // while also parallelizing multi-GPU synchronization, backup, and unmapping across ranks.
-        // Phase 1 barrier: pause background workers and synchronize every rank BEFORE any unmap.
-        if let Err(err) = run_across_ranks(&mut states, |state| {
-            state.pause_workers()?;
-            state.sync_context()
-        }) {
+        // Pause persistent workers across all ranks before pausing async-transfer channels and
+        // synchronizing CUDA contexts so a peer-reading persistent worker drains before any rank
+        // stops its async-transfer channels or unmaps backing storage.
+        if let Err(err) = pause_workers_and_sync_across_ranks(&mut states) {
             for state in &mut states {
                 state.poisoned = true;
             }
@@ -1422,7 +1425,7 @@ impl SleepController for ModelSleepController {
             for state in &mut states {
                 state.discard_pre_unmap_backups();
             }
-            let resume_result = run_across_ranks(&mut states, |state| state.resume_workers());
+            let resume_result = resume_workers_across_ranks(&mut states);
             let (final_err, poison) = finalize_backup_rollback(err, resume_result);
             if poison {
                 for state in &mut states {
@@ -1597,10 +1600,10 @@ impl SleepController for ModelSleepController {
             }
             return Err(err);
         }
-        // Phase 2: reset and restart async-transfer workers, replay startup tuning graphs to
-        // rebuild pool directories, and start persistent workers once every rank's mappings,
-        // peer grants, and GPU codec buffers are live.
-        if let Err(err) = run_across_ranks(&mut states, |state| state.wake_workers_and_tuning()) {
+        // Reset and restart async-transfer channels and replay startup tuning graphs across every
+        // rank, then start persistent workers only after all ranks confirm those pools and
+        // directories are live.
+        if let Err(err) = wake_workers_and_tuning_across_ranks(&mut states) {
             let any_undrained = states.iter().any(|s| s.undrained_wake_work);
             if any_undrained {
                 self.undrained_work.store(true, Ordering::Release);
@@ -1649,24 +1652,90 @@ fn run_on_scoped_thread<T: Send>(op: impl FnOnce() -> Result<T> + Send) -> Resul
     })
 }
 
-fn run_across_ranks(
-    states: &mut [std::sync::MutexGuard<'_, RankVmmState>],
-    op: impl Fn(&mut RankVmmState) -> Result<()> + Sync,
-) -> Result<()> {
+trait RankWorkerLifecycle: Send {
+    fn pause_persistent_worker(&self) -> Result<()>;
+    fn pause_async_transfers_and_sync(&self) -> Result<()>;
+    fn start_async_transfers(&self) -> Result<()>;
+    fn wake_async_transfers_and_tuning(&mut self) -> Result<()>;
+    fn start_persistent_worker(&self) -> Result<()>;
+}
+
+impl RankWorkerLifecycle for RankVmmState {
+    fn pause_persistent_worker(&self) -> Result<()> {
+        RankVmmState::pause_persistent_worker(self)
+    }
+
+    fn pause_async_transfers_and_sync(&self) -> Result<()> {
+        RankVmmState::pause_async_transfers_and_sync(self)
+    }
+
+    fn start_async_transfers(&self) -> Result<()> {
+        RankVmmState::start_async_transfers(self)
+    }
+
+    fn wake_async_transfers_and_tuning(&mut self) -> Result<()> {
+        RankVmmState::wake_async_transfers_and_tuning(self)
+    }
+
+    fn start_persistent_worker(&self) -> Result<()> {
+        RankVmmState::start_persistent_worker(self)
+    }
+}
+
+fn pause_workers_and_sync_across_ranks<S, G>(states: &mut [G]) -> Result<()>
+where
+    S: RankWorkerLifecycle,
+    G: std::ops::DerefMut<Target = S>,
+{
+    run_across_ranks(states, |state| state.pause_persistent_worker())?;
+    run_across_ranks(states, |state| state.pause_async_transfers_and_sync())
+}
+
+fn resume_workers_across_ranks<S, G>(states: &mut [G]) -> Result<()>
+where
+    S: RankWorkerLifecycle,
+    G: std::ops::DerefMut<Target = S>,
+{
+    run_across_ranks(states, |state| state.start_async_transfers())?;
+    run_across_ranks(states, |state| state.start_persistent_worker())
+}
+
+fn wake_workers_and_tuning_across_ranks<S, G>(states: &mut [G]) -> Result<()>
+where
+    S: RankWorkerLifecycle,
+    G: std::ops::DerefMut<Target = S>,
+{
+    run_across_ranks(states, |state| state.wake_async_transfers_and_tuning())?;
+    run_across_ranks(states, |state| state.start_persistent_worker())
+}
+
+fn run_across_ranks<S, G>(
+    states: &mut [G],
+    op: impl Fn(&mut S) -> Result<()> + Sync,
+) -> Result<()>
+where
+    S: Send,
+    G: std::ops::DerefMut<Target = S>,
+{
     let _ = run_across_ranks_collect(states, op)?;
     Ok(())
 }
 
-fn run_across_ranks_collect<T: Send>(
-    states: &mut [std::sync::MutexGuard<'_, RankVmmState>],
-    op: impl Fn(&mut RankVmmState) -> Result<T> + Sync,
-) -> Result<Vec<T>> {
+fn run_across_ranks_collect<S, G, T>(
+    states: &mut [G],
+    op: impl Fn(&mut S) -> Result<T> + Sync,
+) -> Result<Vec<T>>
+where
+    S: Send,
+    G: std::ops::DerefMut<Target = S>,
+    T: Send,
+{
     std::thread::scope(|scope| {
         let op = &op;
         let handles: Vec<_> = states
             .iter_mut()
             .map(|guard| {
-                let state: &mut RankVmmState = &mut **guard;
+                let state: &mut S = &mut **guard;
                 scope.spawn(move || op(state))
             })
             .collect();
@@ -2226,6 +2295,192 @@ mod tests {
         assert!(poison);
         assert!(matches!(err, Error::Execution(_)));
         assert!(err.to_string().contains("worker resume rollback failed"));
+    }
+
+    struct FakeRankLifecycle {
+        rank: usize,
+        events: Arc<Mutex<Vec<&'static str>>>,
+        rank0_worker_paused: Arc<AtomicBool>,
+        peer_async_paused: Arc<AtomicBool>,
+        peer_async_started: Arc<AtomicBool>,
+        peer_wake_finished: Arc<AtomicBool>,
+        rank0_worker_started: Arc<AtomicBool>,
+        fail_pause_worker: bool,
+        fail_start_async: bool,
+        fail_wake_tuning: bool,
+    }
+
+    impl RankWorkerLifecycle for FakeRankLifecycle {
+        fn pause_persistent_worker(&self) -> Result<()> {
+            if self.rank == 0 {
+                if self.fail_pause_worker {
+                    return Err(Error::execution(
+                        ExecutionError::Drain,
+                        "rank 0 persistent worker failed to drain",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                self.rank0_worker_paused.store(true, Ordering::Release);
+                self.events.lock().unwrap().push("r0:pause_worker");
+            }
+            Ok(())
+        }
+
+        fn pause_async_transfers_and_sync(&self) -> Result<()> {
+            if self.rank == 1 {
+                self.peer_async_paused.store(true, Ordering::Release);
+                if !self.fail_pause_worker {
+                    assert!(
+                        self.rank0_worker_paused.load(Ordering::Acquire),
+                        "rank 0 persistent worker must pause before peer async transfers pause"
+                    );
+                }
+                self.events.lock().unwrap().push("r1:pause_async_sync");
+            }
+            Ok(())
+        }
+
+        fn start_async_transfers(&self) -> Result<()> {
+            if self.rank == 1 {
+                if self.fail_start_async {
+                    return Err(Error::execution(
+                        ExecutionError::Worker,
+                        "peer async transfer failed to start",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                self.peer_async_started.store(true, Ordering::Release);
+                self.events.lock().unwrap().push("r1:start_async");
+            }
+            Ok(())
+        }
+
+        fn wake_async_transfers_and_tuning(&mut self) -> Result<()> {
+            if self.rank == 1 {
+                if self.fail_wake_tuning {
+                    return Err(Error::execution(
+                        ExecutionError::Drain,
+                        "peer wake tuning graph timed out",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                self.peer_wake_finished.store(true, Ordering::Release);
+                self.events.lock().unwrap().push("r1:wake_async_tuning");
+            }
+            Ok(())
+        }
+
+        fn start_persistent_worker(&self) -> Result<()> {
+            if self.rank == 0 {
+                self.rank0_worker_started.store(true, Ordering::Release);
+                if !self.fail_start_async && !self.fail_wake_tuning {
+                    assert!(
+                        self.peer_async_started.load(Ordering::Acquire)
+                            || self.peer_wake_finished.load(Ordering::Acquire),
+                        "peer async transfers or wake tuning must finish before rank 0 persistent worker starts"
+                    );
+                }
+                self.events.lock().unwrap().push("r0:start_worker");
+            }
+            Ok(())
+        }
+    }
+
+    fn fake_two_rank_lifecycle(
+        fail_pause_worker: bool,
+        fail_start_async: bool,
+        fail_wake_tuning: bool,
+    ) -> (
+        Vec<Box<FakeRankLifecycle>>,
+        Arc<Mutex<Vec<&'static str>>>,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+    ) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let rank0_worker_paused = Arc::new(AtomicBool::new(false));
+        let peer_async_paused = Arc::new(AtomicBool::new(false));
+        let peer_async_started = Arc::new(AtomicBool::new(false));
+        let peer_wake_finished = Arc::new(AtomicBool::new(false));
+        let rank0_worker_started = Arc::new(AtomicBool::new(false));
+        let ranks = (0..2)
+            .map(|rank| {
+                Box::new(FakeRankLifecycle {
+                    rank,
+                    events: Arc::clone(&events),
+                    rank0_worker_paused: Arc::clone(&rank0_worker_paused),
+                    peer_async_paused: Arc::clone(&peer_async_paused),
+                    peer_async_started: Arc::clone(&peer_async_started),
+                    peer_wake_finished: Arc::clone(&peer_wake_finished),
+                    rank0_worker_started: Arc::clone(&rank0_worker_started),
+                    fail_pause_worker,
+                    fail_start_async,
+                    fail_wake_tuning,
+                })
+            })
+            .collect();
+        (ranks, events, peer_async_paused, rank0_worker_started)
+    }
+
+    #[test]
+    fn sleep_pause_orders_rank0_persistent_worker_before_peer_async_transfers_and_skips_on_error() {
+        let (mut failing, _, peer_async_paused, _) = fake_two_rank_lifecycle(true, false, false);
+        let err = pause_workers_and_sync_across_ranks(&mut failing).unwrap_err();
+        assert!(matches!(err, Error::Execution(ExecutionError::Drain(_))));
+        assert!(
+            !peer_async_paused.load(Ordering::Acquire),
+            "peer async transfers must not pause after rank 0 persistent worker pause failure"
+        );
+
+        let (mut ranks, events, peer_async_paused, _) =
+            fake_two_rank_lifecycle(false, false, false);
+        pause_workers_and_sync_across_ranks(&mut ranks).unwrap();
+        assert!(peer_async_paused.load(Ordering::Acquire));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["r0:pause_worker", "r1:pause_async_sync"]
+        );
+    }
+
+    #[test]
+    fn sleep_backup_rollback_orders_peer_async_transfers_before_rank0_persistent_worker_and_skips_on_error() {
+        let (mut failing, _, _, rank0_worker_started) =
+            fake_two_rank_lifecycle(false, true, false);
+        let err = resume_workers_across_ranks(&mut failing).unwrap_err();
+        assert!(matches!(err, Error::Execution(ExecutionError::Worker(_))));
+        assert!(
+            !rank0_worker_started.load(Ordering::Acquire),
+            "rank 0 persistent worker must not resume after peer async transfer start failure"
+        );
+
+        let (mut ranks, events, _, rank0_worker_started) =
+            fake_two_rank_lifecycle(false, false, false);
+        resume_workers_across_ranks(&mut ranks).unwrap();
+        assert!(rank0_worker_started.load(Ordering::Acquire));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["r1:start_async", "r0:start_worker"]
+        );
+    }
+
+    #[test]
+    fn wake_orders_peer_async_transfers_and_tuning_before_rank0_persistent_worker_and_skips_on_error() {
+        let (mut failing, _, _, rank0_worker_started) =
+            fake_two_rank_lifecycle(false, false, true);
+        let err = wake_workers_and_tuning_across_ranks(&mut failing).unwrap_err();
+        assert!(matches!(err, Error::Execution(ExecutionError::Drain(_))));
+        assert!(
+            !rank0_worker_started.load(Ordering::Acquire),
+            "rank 0 persistent worker must not start after peer wake tuning failure"
+        );
+
+        let (mut ranks, events, _, rank0_worker_started) =
+            fake_two_rank_lifecycle(false, false, false);
+        wake_workers_and_tuning_across_ranks(&mut ranks).unwrap();
+        assert!(rank0_worker_started.load(Ordering::Acquire));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["r1:wake_async_tuning", "r0:start_worker"]
+        );
     }
 
     #[test]
