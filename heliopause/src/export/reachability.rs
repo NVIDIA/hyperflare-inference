@@ -75,14 +75,30 @@ pub(crate) struct Site<'a> {
 /// retain the first call site for each address in graph and node order.
 const UNRESOLVED_EXAMPLES: usize = 10;
 
+struct CachedBlobScan {
+    hits: Vec<String>,
+    misses: Vec<(usize, u64)>,
+}
+
+#[derive(Clone, Copy)]
+enum ContentScanOrigin {
+    Allocation,
+    ModuleGlobal,
+}
+
 pub(crate) struct Reachability {
     allocations: HashMap<String, Allocation>,
     intervals: Vec<(u64, u64, String)>,
     numeric: Vec<(u64, u64)>,
     inactive: Vec<(u64, u64)>,
     pub(crate) reached: HashSet<String>,
+    pub(crate) direct_graph_targets: HashSet<String>,
+    pub(crate) graph_targets: HashMap<String, HashSet<String>>,
+    pub(crate) module_global_targets: HashSet<String>,
+    pub(crate) indirect_allocation_targets: HashSet<String>,
+    pub(crate) tensor_map_targets: HashSet<String>,
     pending: VecDeque<String>,
-    blobs: HashMap<(Vec<u8>, Vec<(usize, usize)>), Vec<(usize, u64)>>,
+    blobs: HashMap<(Vec<u8>, Vec<(usize, usize)>), CachedBlobScan>,
     unresolved: HashMap<u64, UnresolvedEntry>,
     tail: Option<(String, u64, Vec<u8>)>,
 }
@@ -107,6 +123,11 @@ impl Reachability {
             numeric: merge_ranges(numeric.to_vec()),
             inactive: merge_ranges(inactive.to_vec()),
             reached: HashSet::new(),
+            direct_graph_targets: HashSet::new(),
+            graph_targets: HashMap::new(),
+            module_global_targets: HashSet::new(),
+            indirect_allocation_targets: HashSet::new(),
+            tensor_map_targets: HashSet::new(),
             pending: VecDeque::new(),
             blobs: HashMap::new(),
             unresolved: HashMap::new(),
@@ -171,13 +192,41 @@ impl Reachability {
         Ok(())
     }
 
-    /// Retains the live recorded allocation containing `value`. Returns `true`
-    /// only when `value` resolves to a live allocation; inactive ranges and
-    /// gaps between allocations both return `false` without retaining storage.
-    fn candidate(&mut self, value: u64) -> ExportResult<bool> {
+    fn record_graph_target_into(
+        direct_graph_targets: &mut HashSet<String>,
+        graph_targets: &mut HashMap<String, HashSet<String>>,
+        graph_name: &str,
+        allocation: &str,
+    ) {
+        if !direct_graph_targets.contains(allocation) {
+            direct_graph_targets.insert(allocation.to_owned());
+        }
+        if let Some(targets) = graph_targets.get_mut(graph_name) {
+            if !targets.contains(allocation) {
+                targets.insert(allocation.to_owned());
+            }
+        } else {
+            let mut targets = HashSet::new();
+            targets.insert(allocation.to_owned());
+            graph_targets.insert(graph_name.to_owned(), targets);
+        }
+    }
+
+    fn record_graph_target(&mut self, graph_name: &str, allocation: &str) {
+        Self::record_graph_target_into(
+            &mut self.direct_graph_targets,
+            &mut self.graph_targets,
+            graph_name,
+            allocation,
+        );
+    }
+
+    /// Retains the live recorded allocation containing `value` and returns its
+    /// name when resolved; inactive ranges and gaps return `None`.
+    fn resolve_candidate(&mut self, value: u64) -> ExportResult<Option<String>> {
         let inactive = self.inactive.partition_point(|&(start, _)| start <= value);
         if inactive > 0 && value < self.inactive[inactive - 1].1 {
-            return Ok(false);
+            return Ok(None);
         }
         let index = self
             .intervals
@@ -185,14 +234,14 @@ impl Reachability {
         if index > 0 && value < self.intervals[index - 1].1 {
             let name = self.intervals[index - 1].2.clone();
             self.reference(&name)?;
-            return Ok(true);
+            return Ok(Some(name));
         }
-        Ok(false)
+        Ok(None)
     }
 
     #[cfg(test)]
     pub(crate) fn pointer(&mut self, value: u64) -> ExportResult<()> {
-        self.candidate(value).map(|_| ())
+        self.resolve_candidate(value).map(|_| ())
     }
 
     fn record_unresolved(
@@ -221,8 +270,16 @@ impl Reachability {
 
     fn blob(&mut self, data: &[u8], numeric: &[(usize, usize)], site: &Site) -> ExportResult<()> {
         let key = (data.to_vec(), numeric.to_vec());
-        if let Some(misses) = self.blobs.get(&key) {
-            Self::record_unresolved(&mut self.unresolved, misses, site);
+        if let Some(cached) = self.blobs.get(&key) {
+            Self::record_unresolved(&mut self.unresolved, &cached.misses, site);
+            for hit in &cached.hits {
+                Self::record_graph_target_into(
+                    &mut self.direct_graph_targets,
+                    &mut self.graph_targets,
+                    site.graph,
+                    hit,
+                );
+            }
             return Ok(());
         }
         let excluded = merge_ranges(
@@ -231,16 +288,26 @@ impl Reachability {
                 .map(|&(start, end)| (start as u64, end as u64))
                 .collect(),
         );
+        let mut raw_hits = Vec::new();
         let mut misses = Vec::new();
         for (start, end) in subtract_ranges(0, data.len() as u64, &excluded) {
             self.scan(
                 &data[start as usize..end as usize],
                 start as usize,
+                Some(&mut raw_hits),
                 Some(&mut misses),
             )?;
         }
+        let mut seen = HashSet::with_capacity(raw_hits.len());
+        let mut hits = Vec::with_capacity(raw_hits.len());
+        for hit in raw_hits {
+            if seen.insert(hit.clone()) {
+                self.record_graph_target(site.graph, &hit);
+                hits.push(hit);
+            }
+        }
         Self::record_unresolved(&mut self.unresolved, &misses, site);
-        self.blobs.insert(key, misses);
+        self.blobs.insert(key, CachedBlobScan { hits, misses });
         Ok(())
     }
 
@@ -344,6 +411,7 @@ impl Reachability {
         &mut self,
         data: &[u8],
         base: usize,
+        mut hits: Option<&mut Vec<String>>,
         mut misses: Option<&mut Vec<(usize, u64)>>,
     ) -> ExportResult<()> {
         if self.intervals.is_empty() {
@@ -353,13 +421,16 @@ impl Reachability {
         let ceiling = self.intervals.last().unwrap().1;
         for (offset, bytes) in data.windows(8).enumerate() {
             let pointer = u64::from_le_bytes(bytes.try_into().unwrap());
-            if pointer >= floor
-                && pointer < ceiling
-                && !self.candidate(pointer)?
-                && let Some(misses) = misses.as_deref_mut()
-                && (base + offset).is_multiple_of(8)
-            {
-                misses.push((base + offset, pointer));
+            if pointer >= floor && pointer < ceiling {
+                if let Some(name) = self.resolve_candidate(pointer)? {
+                    if let Some(hits) = hits.as_deref_mut() {
+                        hits.push(name);
+                    }
+                } else if let Some(misses) = misses.as_deref_mut()
+                    && (base + offset).is_multiple_of(8)
+                {
+                    misses.push((base + offset, pointer));
+                }
             }
         }
         Ok(())
@@ -389,13 +460,19 @@ impl Reachability {
                         node.arguments.iter().zip(&kernel.arguments).enumerate()
                     {
                         for relocation in &blob.relocations {
-                            self.reference(
-                                &relocation
-                                    .target
-                                    .as_ref()
-                                    .ok_or_else(|| invalid("relocation lacks target"))?
-                                    .allocation,
-                            )?;
+                            let target = &relocation
+                                .target
+                                .as_ref()
+                                .ok_or_else(|| invalid("relocation lacks target"))?
+                                .allocation;
+                            self.reference(target)?;
+                            self.record_graph_target(name, target);
+                            // Track explicit `RelocationKind::TensorMap` relocations; discovered
+                            // kernels pass raw by-value CUtensorMap descriptors without
+                            // relocations, which are scanned above into `direct_graph_targets`.
+                            if relocation.kind == wire::RelocationKind::TensorMap as i32 {
+                                self.tensor_map_targets.insert(target.clone());
+                            }
                         }
                         self.blob(
                             &blob.data,
@@ -411,42 +488,46 @@ impl Reachability {
                     for attribute in &node.attributes {
                         if let Some(value) = &attribute.value {
                             for relocation in &value.relocations {
-                                self.reference(
-                                    &relocation
-                                        .target
-                                        .as_ref()
-                                        .ok_or_else(|| {
-                                            invalid("attribute relocation lacks target")
-                                        })?
-                                        .allocation,
-                                )?;
+                                let target = &relocation
+                                    .target
+                                    .as_ref()
+                                    .ok_or_else(|| invalid("attribute relocation lacks target"))?
+                                    .allocation;
+                                self.reference(target)?;
+                                self.record_graph_target(name, target);
+                                // Same explicit `RelocationKind::TensorMap` tracking as arguments.
+                                if relocation.kind == wire::RelocationKind::TensorMap as i32 {
+                                    self.tensor_map_targets.insert(target.clone());
+                                }
                             }
                         }
                     }
                 }
                 Operation::Copy(copy) => {
-                    self.reference(
-                        &copy
-                            .source
-                            .as_ref()
-                            .ok_or_else(|| invalid("copy lacks source"))?
-                            .allocation,
-                    )?;
-                    self.reference(
-                        &copy
-                            .destination
-                            .as_ref()
-                            .ok_or_else(|| invalid("copy lacks destination"))?
-                            .allocation,
-                    )?;
+                    let source = &copy
+                        .source
+                        .as_ref()
+                        .ok_or_else(|| invalid("copy lacks source"))?
+                        .allocation;
+                    self.reference(source)?;
+                    self.record_graph_target(name, source);
+                    let destination = &copy
+                        .destination
+                        .as_ref()
+                        .ok_or_else(|| invalid("copy lacks destination"))?
+                        .allocation;
+                    self.reference(destination)?;
+                    self.record_graph_target(name, destination);
                 }
-                Operation::Memset(memset) => self.reference(
-                    &memset
+                Operation::Memset(memset) => {
+                    let destination = &memset
                         .destination
                         .as_ref()
                         .ok_or_else(|| invalid("memset lacks destination"))?
-                        .allocation,
-                )?,
+                        .allocation;
+                    self.reference(destination)?;
+                    self.record_graph_target(name, destination);
+                }
                 Operation::Empty(_) | Operation::EventWait(_) => {}
                 Operation::BatchMemOp(batch) => {
                     helios_core::runtime_core::validate_batch_mem_op_header(
@@ -464,6 +545,7 @@ impl Reachability {
                         .map_err(|error| invalid(error.to_string()))?;
                         if let Some(target) = validated.address() {
                             self.reference(&target.allocation)?;
+                            self.record_graph_target(name, &target.allocation);
                         }
                     }
                 }
@@ -472,7 +554,14 @@ impl Reachability {
         Ok(())
     }
 
-    fn scan_spans(&mut self, address: u64, data: &[u8], numeric: bool) -> ExportResult<()> {
+    fn scan_spans(
+        &mut self,
+        address: u64,
+        data: &[u8],
+        numeric: bool,
+        origin: ContentScanOrigin,
+    ) -> ExportResult<()> {
+        let mut hits = Vec::new();
         if numeric {
             let end = address
                 .checked_add(data.len() as u64)
@@ -481,13 +570,19 @@ impl Reachability {
                 self.scan(
                     &data[(start - address) as usize..(stop - address) as usize],
                     0,
+                    Some(&mut hits),
                     None,
                 )?;
             }
-            Ok(())
         } else {
-            self.scan(data, 0, None)
+            self.scan(data, 0, Some(&mut hits), None)?;
         }
+        let target_set = match origin {
+            ContentScanOrigin::Allocation => &mut self.indirect_allocation_targets,
+            ContentScanOrigin::ModuleGlobal => &mut self.module_global_targets,
+        };
+        target_set.extend(hits);
+        Ok(())
     }
 
     fn scan_contents(
@@ -496,6 +591,7 @@ impl Reachability {
         address: u64,
         data: &[u8],
         numeric: bool,
+        origin: ContentScanOrigin,
     ) -> ExportResult<()> {
         let mut boundary = [0u8; 14];
         let mut previous = 0;
@@ -511,9 +607,9 @@ impl Reachability {
             let start = address
                 .checked_sub(previous as u64)
                 .ok_or_else(|| invalid("allocation scan boundary underflow"))?;
-            self.scan_spans(start, &boundary[..previous + prefix], numeric)?;
+            self.scan_spans(start, &boundary[..previous + prefix], numeric, origin)?;
         }
-        self.scan_spans(address, data, numeric)?;
+        self.scan_spans(address, data, numeric, origin)?;
         let tail = if data.len() >= 7 {
             &data[data.len() - 7..]
         } else {
@@ -539,7 +635,13 @@ impl Reachability {
             .address
             .checked_add(offset)
             .ok_or_else(|| invalid("allocation scan address overflow"))?;
-        self.scan_contents(&allocation.name, address, data, true)
+        self.scan_contents(
+            &allocation.name,
+            address,
+            data,
+            true,
+            ContentScanOrigin::Allocation,
+        )
     }
 
     pub(crate) fn opaque_contents(
@@ -548,7 +650,7 @@ impl Reachability {
         offset: u64,
         data: &[u8],
     ) -> ExportResult<()> {
-        self.scan_contents(name, offset, data, false)
+        self.scan_contents(name, offset, data, false, ContentScanOrigin::ModuleGlobal)
     }
 
     pub(crate) fn take(&mut self) -> ExportResult<Option<Allocation>> {
@@ -558,6 +660,12 @@ impl Reachability {
         let allocation = self.allocations[&name].clone();
         for relocation in &allocation.relocations {
             self.reference(&relocation.target.allocation)?;
+            self.indirect_allocation_targets
+                .insert(relocation.target.allocation.clone());
+            if relocation.kind == "tensor_map" {
+                self.tensor_map_targets
+                    .insert(relocation.target.allocation.clone());
+            }
         }
         Ok(Some(allocation))
     }
@@ -586,6 +694,7 @@ mod tests {
             memory: "device".into(),
             snapshot_spans: None,
             sizing: None,
+            disposable_scratch: false,
         }
     }
     #[test]
@@ -1705,5 +1814,116 @@ mod tests {
             };
             assert!(reach.graph("g", &[node], &[]).is_err());
         }
+    }
+
+    #[test]
+    fn provenance_tracks_cached_graph_blobs_globals_indirect_edges_and_tensor_maps() {
+        let mut ptr_table = allocation("ptr_table", 0x2000_0000);
+        ptr_table.relocations.push(super::super::Relocation {
+            offset: 0,
+            target: super::super::Reference {
+                allocation: "reloc_target".into(),
+                offset: 0,
+            },
+            kind: "pointer".into(),
+        });
+        let scratch = allocation("scratch", 0x2000_1000);
+        let global_target = allocation("global_target", 0x2000_2000);
+        let indirect_target = allocation("indirect_target", 0x2000_3000);
+        let reloc_target = allocation("reloc_target", 0x2000_4000);
+        let tmap_target = allocation("tmap_target", 0x2000_5000);
+        let allocs = [
+            ptr_table.clone(),
+            scratch.clone(),
+            global_target.clone(),
+            indirect_target.clone(),
+            reloc_target.clone(),
+            tmap_target.clone(),
+        ];
+        let mut reach = Reachability::new(&allocs, &[], &[], &["ptr_table".into()]).unwrap();
+        let kernel = Kernel {
+            function: 1,
+            module: "m".into(),
+            arguments: vec![super::super::Argument {
+                size: 8,
+                relocations: vec![],
+                numeric: vec![],
+            }],
+        };
+        let identical_node = wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                arguments: vec![wire::Blob {
+                    data: scratch.address.to_le_bytes().to_vec(),
+                    relocations: vec![],
+                }],
+                ..Default::default()
+            })),
+        };
+        // Both graphs pass the identical argument blob; the blob cache must still
+        // record scratch under both graph names (critical for tuning/worker rejection).
+        reach
+            .graph(
+                "decode",
+                std::slice::from_ref(&identical_node),
+                &[kernel.clone()],
+            )
+            .unwrap();
+        reach
+            .graph(
+                "tune",
+                std::slice::from_ref(&identical_node),
+                &[kernel.clone()],
+            )
+            .unwrap();
+        assert!(reach.direct_graph_targets.contains("scratch"));
+        assert!(reach.graph_targets["decode"].contains("scratch"));
+        assert!(reach.graph_targets["tune"].contains("scratch"));
+
+        // TensorMap kernel relocation records into tensor_map_targets.
+        let tmap_node = wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                arguments: vec![wire::Blob {
+                    data: vec![0; 8],
+                    relocations: vec![wire::Relocation {
+                        offset: 0,
+                        target: Some(wire::Reference {
+                            allocation: "tmap_target".into(),
+                            offset: 0,
+                        }),
+                        kind: wire::RelocationKind::TensorMap as i32,
+                    }],
+                }],
+                ..Default::default()
+            })),
+        };
+        reach.graph("decode", &[tmap_node], &[kernel]).unwrap();
+        assert!(reach.tensor_map_targets.contains("tmap_target"));
+
+        // Module global scan records into module_global_targets.
+        reach
+            .opaque_contents(
+                "module-global:m.sym",
+                0,
+                &global_target.address.to_le_bytes(),
+            )
+            .unwrap();
+        assert!(reach.module_global_targets.contains("global_target"));
+        assert!(!reach.indirect_allocation_targets.contains("global_target"));
+
+        // Allocation contents scan and relocations record into indirect_allocation_targets.
+        let taken = reach.take().unwrap().unwrap();
+        assert_eq!(taken.name, "ptr_table");
+        assert!(reach.indirect_allocation_targets.contains("reloc_target"));
+        reach
+            .contents(&ptr_table, 0, &indirect_target.address.to_le_bytes())
+            .unwrap();
+        assert!(
+            reach
+                .indirect_allocation_targets
+                .contains("indirect_target")
+        );
+        assert!(!reach.module_global_targets.contains("indirect_target"));
     }
 }

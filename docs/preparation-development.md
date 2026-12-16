@@ -73,7 +73,10 @@ capture- and side-stream cuBLAS workspaces are routed into
 granule trimming). During `export_model()`, Ignition marks both
 `CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
 disposable (`zero_ranges`) so export never archives cuBLAS workspace scratch as
-`"snapshot"` data. Inductor's
+`"snapshot"` data. `CoreStorage.prefill_graph_pool()` lazily creates a second
+core-backed capture pool outside `_preparation_pools` (so `unused_ranges()`
+never trims its graph-live intermediates, matching `graph_pool`) for opt-in
+phase-exclusive pool splitting. Inductor's
 `"combined"` memory pool uses deterministic flat 1D offset packing with
 multi-stage strip-packing compaction (`ignition/runtime_patches/memory_planning.py`)
 for large pools (`>= 64 MiB`), eliminating guillotine fragmentation while
@@ -104,17 +107,19 @@ slot with `memory_pool="combined"`; `writes=()` updates carry in place without
 allocating; explicit named slot targets (`str` or `(slot_name, count)` pairs)
 set `CompiledStage.isolate_outputs`, switching `memory_pool` to
 `"intermediates"` so live carries do not pin upstream intermediate pools. When
-staged forwards declare positive carry estimates and the catalog's largest work
-allocation is at least 32 MiB, `capture_forwards` primes the shared CUDA graph
-pool once before the first capture with a work segment, adds a disjoint carry
-segment only when a staged forward has large-pool carry (`> 1 MiB` per carry
-allocation, excluding small-pool allocations) and either cuBLAS workspace
-trimming is inactive or its single-segment upper bound exceeds the work segment
-(raising `(1 MiB, 10 MiB)` carry primes to 10 MiB so PyTorch's caching allocator
-allocates a 10 MiB segment instead of the 20 MiB `kLargeBuffer` bucket), and
-adds a 32 MiB stream-workspace segment only when cuBLAS workspace trimming is
-inactive (export captures already bind capture and side-stream cuBLAS workspaces
-in `CoreStorage.cublas_workspace_pool()`).
+staged forwards routed to an active capture pool declare positive carry
+estimates and that pool's largest work allocation is at least 32 MiB,
+`capture_forwards` primes that capture pool once before its first capture
+(one shared pool by default; independent resident and phase-exclusive primes
+when `split_phase_pools=True`) with a work segment, adds a disjoint carry
+segment only when a staged forward routed to that pool has large-pool carry
+(`> 1 MiB` per carry allocation, excluding small-pool allocations) and either
+cuBLAS workspace trimming is inactive or its single-segment upper bound exceeds
+the work segment (raising `(1 MiB, 10 MiB)` carry primes to 10 MiB so PyTorch's
+caching allocator allocates a 10 MiB segment instead of the 20 MiB
+`kLargeBuffer` bucket), and adds a 32 MiB stream-workspace segment only when
+cuBLAS workspace trimming is inactive (export captures already bind capture and
+side-stream cuBLAS workspaces in `CoreStorage.cublas_workspace_pool()`).
 
 **Separate tuning and forward namespaces.** Place forward-only settings in
 `RecordedPreparationSession.forward_namespace` rather than `session.namespace`
@@ -222,7 +227,11 @@ sizes simultaneous preparation workspaces and enforces cooperative SM floors
 (`reserve_sms`) against plans registered with `register_cooperative_plan`.
 
 Capture serialized variants (prefill, decode, speculative, maintenance, vision)
-in one shared CUDA graph pool via `capture_forwards`, warming and capturing
+in one shared CUDA graph pool by default via `capture_forwards` (pass
+`split_phase_pools=True` when capturing a mixed catalog into
+`warmup_storage.graph_pool` to isolate phase-exclusive kinds—`prefill`,
+`terminal_prefill`, `scored_prefill`, `mixed`, `vision`, `audio_encode`, and
+`diffusion_encode`—into `CoreStorage.prefill_graph_pool()`), warming and capturing
 compiled forwards in descending order of largest compiler-planned allocation
 (tie-breaking by total planned bytes, then catalog order, using maximum sizes
 across TP ranks; uncompiled forwards follow in catalog order). Escaping values

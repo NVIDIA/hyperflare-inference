@@ -1982,6 +1982,7 @@ mod tests {
                 memory: runtime::Memory::Device as i32,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             initializers: vec![wire::Initializer {
                 allocation: "weights".into(),
