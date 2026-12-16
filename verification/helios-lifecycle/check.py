@@ -46,7 +46,10 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "DIFFUSION_LIFECYCLE_EDGE ", 37),
           ("GrammarDelivery",
            "grammar_delivery::lifecycle_tests::grammar_delivery_matches_tla_model",
-           "GRAMMAR_DELIVERY_EDGE ", 20)]
+           "GRAMMAR_DELIVERY_EDGE ", 20),
+          ("SharedPoolLifecycle",
+           "scheduler::shared_pool_lifecycle_tests::shared_pool_matches_model",
+           "SHARED_POOL_EDGE ", 22)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 OBSERVED_BRIDGES = {
@@ -434,6 +437,11 @@ def main():
             "server::runtime::phase_tests::unread_responses_finish_and_release_model_resources_but_retain_admission_capacity",
             "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
             "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement",
+            "server::runtime::phase_tests::shared_pool_gb202_tp2_dcp2_unpinned_cache_reproducer_zero_vmm_swaps",
+            "server::runtime::phase_tests::shared_pool_active_elastic_d2d_evacuation_shared_prefix_and_page_table_reupload",
+            "server::runtime::phase_tests::shared_pool_overflow_preemption_relocates_older_cohort_and_preserves_continuation_seed",
+            "server::runtime::phase_tests::shared_pool_deadlock_and_ping_pong_immunity_under_capacity_blocked_prefill",
+            "server::runtime::phase_tests::shared_pool_fifo_full_gpu_prefix_hit_admits_in_kv_band_ahead_of_cold_prefill",
         ]
         def run_aux(test):
             output = run([str(test_bin), test, "--exact"])
@@ -783,6 +791,42 @@ def main():
                  "              !.migDir = 2,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
                  "              !.migDir = 2,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
                  "MigrationHoldsPinAndTier"),
+                ("SharedPoolLifecycle",
+                 "RequestExpand(before, after) ==\n"
+                 "    /\\ before.owner = 0\n"
+                 "    /\\ before.withheld = 1\n"
+                 "    /\\ before.coldMask = 0\n",
+                 "RequestExpand(before, after) ==\n"
+                 "    /\\ before.owner = 0\n"
+                 "    /\\ before.withheld = 1\n",
+                 "NoDeadlockOrAutonomousPingPong"),
+                ("SharedPoolLifecycle",
+                 "BeginEvacuation(before, after) ==\n"
+                 "    /\\ before.owner = 1\n"
+                 "    /\\ before.reclaiming = 1\n"
+                 "    /\\ before.extPin = 0\n",
+                 "BeginEvacuation(before, after) ==\n"
+                 "    /\\ before.owner = 1\n"
+                 "    /\\ before.reclaiming = 1\n",
+                 "SingleOwnerSafety"),
+                ("SharedPoolLifecycle",
+                 "StartReclaim(before, after) ==\n"
+                 "    /\\ before.owner = 1\n"
+                 "    /\\ before.reclaiming = 0\n"
+                 "    /\\ before.prefillWait = 1\n",
+                 "StartReclaim(before, after) ==\n"
+                 "    /\\ before.owner = 1\n"
+                 "    /\\ before.reclaiming = 0\n"
+                 "    /\\ before.prefillWait \\in {1, 2}\n",
+                 "NoDeadlockOrAutonomousPingPong"),
+                ("SharedPoolLifecycle",
+                 "    /\\ before.s0PtValid = 1\n"
+                 "    /\\ before.s1PtValid = 1\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.owner = 0,",
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.owner = 0,",
+                 "PageTableCoherency"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -1716,6 +1760,76 @@ def main():
                      "                continue;\n"
                      "            }",
                      "draining errored speculative lane must not pollute forecast population"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                CHECKS[14][1],
+                [
+                    ("omitted permanent-cache eviction before elastic_expand_needed",
+                     "                while self.free_permanent_pages < want {\n"
+                     "                    if self.revoke_unused_anchor_guards() {\n"
+                     "                        prefix_state = None;\n"
+                     "                        continue;\n"
+                     "                    }\n"
+                     "                    if self.pending_page_count_below(self.permanent_device_pages) >= want {",
+                     "                while false && self.free_permanent_pages < want {\n"
+                     "                    if self.revoke_unused_anchor_guards() {\n"
+                     "                        prefix_state = None;\n"
+                     "                        continue;\n"
+                     "                    }\n"
+                     "                    if self.pending_page_count_below(self.permanent_device_pages) >= want {",
+                     "permanent cache eviction must run before latching elastic_expand_needed"),
+                    ("elastic evacuation bypasses external Selene pin guard",
+                     "        if self.has_external_elastic_pins() {\n"
+                     "            return Err(crate::Error::execution(\n"
+                     "                crate::ExecutionError::State,\n"
+                     "                \"cannot begin elastic evacuation while external elastic checkpoint pins remain\",\n"
+                     "            ));\n"
+                     "        }",
+                     "        if false && self.has_external_elastic_pins() {\n"
+                     "            return Err(crate::Error::execution(\n"
+                     "                crate::ExecutionError::State,\n"
+                     "                \"cannot begin elastic evacuation while external elastic checkpoint pins remain\",\n"
+                     "            ));\n"
+                     "        }",
+                     "begin_elastic_evacuation must fail closed while external elastic pin is held"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::shared_pool_active_elastic_d2d_evacuation_shared_prefix_and_page_table_reupload",
+                [
+                    ("omitted Inputs::invalidate_page_tables after elastic evacuation commit",
+                     "                    InFlightKvMigration::ElasticEvacuation { plan } => {\n"
+                     "                        let _ = self.scheduler.commit_elastic_evacuation(plan)?;\n"
+                     "                        if let Some(inputs) = self.inputs.as_mut() {\n"
+                     "                            inputs.invalidate_page_tables();\n"
+                     "                        }\n"
+                     "                        let _ = self.service_shared_pool(executor, !self.draining_for_sleep)?;\n"
+                     "                    }",
+                     "                    InFlightKvMigration::ElasticEvacuation { plan } => {\n"
+                     "                        let _ = self.scheduler.commit_elastic_evacuation(plan)?;\n"
+                     "                        let _ = self.service_shared_pool(executor, !self.draining_for_sleep)?;\n"
+                     "                    }",
+                     "must re-upload full page_tables row from offset"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::shared_pool_deadlock_and_ping_pong_immunity_under_capacity_blocked_prefill",
+                [
+                    ("KvBand entry clears shared-pool waiter AdmissionBlock::Capacity",
+                     "                self.scheduler.unwithhold_elastic_band()?;\n"
+                     "                self.metrics.scheduler(self.scheduler.stats());\n"
+                     "                self.clear_resident_capacity_blocks();",
+                     "                self.scheduler.unwithhold_elastic_band()?;\n"
+                     "                self.metrics.scheduler(self.scheduler.stats());\n"
+                     "                self.clear_capacity_blocks();",
+                     "PrefillScratch -> KvBand must NOT clear AdmissionBlock::Capacity on shared-pool waiters"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

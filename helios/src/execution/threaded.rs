@@ -2355,6 +2355,11 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
         (Some(_), None) | (None, Some(_)) => return false,
         _ => {}
     }
+    match (&a.shared_pool, &b.shared_pool) {
+        (Some(a), Some(b)) if !a.same_layout(b) => return false,
+        (Some(_), None) | (None, Some(_)) => return false,
+        _ => {}
+    }
     if a.persistent_workers.len() != b.persistent_workers.len()
         || a.persistent_workers
             .iter()

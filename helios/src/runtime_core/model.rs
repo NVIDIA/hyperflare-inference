@@ -19,6 +19,15 @@ use blake2::{Blake2b, Digest, digest::consts::U32};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashSet, num::NonZeroU64, ops::ControlFlow, thread};
 
+/// Model-level shared physical pool geometry retained after cache allocation to construct
+/// `ExecutionManifest.shared_pool` bindings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SharedPoolModelMeta {
+    pub(super) permanent_kv_pages: u32,
+    pub(super) elastic_kv_pages: u32,
+    pub(super) graph_requires_shared_pool: Vec<bool>,
+}
+
 pub struct NativeModel {
     core_envelope_digest: [u8; 32],
     pub(super) ranks: Vec<NativeResources>,
@@ -31,6 +40,8 @@ pub struct NativeModel {
     gpu_codecs: crate::offload::GpuCodecSleepHandle,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
+    pub(super) shared_pool_meta: Option<SharedPoolModelMeta>,
+    vmm_transition_lock: std::sync::Arc<std::sync::Mutex<()>>,
     #[cfg(feature = "server")]
     preloaded_frontend: Option<crate::server::PreloadedFrontend>,
 }
@@ -1273,6 +1284,8 @@ impl NativeModel {
             gpu_codecs: crate::offload::GpuCodecSleepHandle::default(),
             cluster: cluster.clone(),
             roce: roce.clone(),
+            shared_pool_meta: None,
+            vmm_transition_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             #[cfg(feature = "server")]
             preloaded_frontend: None,
         };
@@ -3089,6 +3102,31 @@ impl NativeModel {
                     .map_err(|error| invalid(format!("invalid prepared storage contract: {error}")))
             })
             .transpose()?;
+        let shared_pool_binding = if let Some(meta) = self.shared_pool_meta.as_ref() {
+            let weak_ranks: Vec<_> = self
+                .ranks
+                .iter()
+                .filter_map(|rank| rank.vmm_sleep.as_ref().map(std::sync::Arc::downgrade))
+                .collect();
+            if weak_ranks.len() != self.ranks.len() {
+                return Err(invalid(
+                    "shared physical pool requires initialized per-rank VMM state",
+                ));
+            }
+            let controller: std::sync::Arc<dyn crate::execution::SharedPoolController> =
+                super::shared_pool::ModelSharedPoolController::new(
+                    weak_ranks,
+                    std::sync::Arc::clone(&self.vmm_transition_lock),
+                );
+            Some(crate::execution::SharedPoolBinding::new(
+                meta.permanent_kv_pages,
+                meta.elastic_kv_pages,
+                meta.graph_requires_shared_pool.clone(),
+                controller,
+            ))
+        } else {
+            None
+        };
         self.ranks
             .iter()
             .enumerate()
@@ -3099,6 +3137,7 @@ impl NativeModel {
                     manifest.bind_audio_outputs(contract);
                 }
                 manifest.copy_gate = self.copy_gate.clone();
+                manifest.shared_pool = shared_pool_binding.clone();
                 manifest.offload = self.offload.binding(index).map(|b| {
                     crate::offload::Binding::new(
                         b,
@@ -3125,6 +3164,7 @@ impl NativeModel {
                         events,
                     });
                 }
+                manifest.validate()?;
                 Ok(manifest)
             })
             .collect()
@@ -3257,7 +3297,7 @@ impl NativeModel {
                 capacity_target,
                 tuning_output_spans,
             };
-            let vmm = super::sleep::RankVmmState::from_rank(
+            let mut vmm = super::sleep::RankVmmState::from_rank(
                 rank,
                 self.cluster.is_some(),
                 &pinned,
@@ -3266,6 +3306,9 @@ impl NativeModel {
                 wake_tuning_graphs,
                 Some(reload_plan),
             );
+            if let Some(pool) = rank.rank_shared_pool.take() {
+                vmm.set_shared_pool(pool);
+            }
             rank.vmm_sleep = Some(std::sync::Arc::new(std::sync::Mutex::new(vmm)));
         }
         Ok(())
@@ -3278,9 +3321,10 @@ impl NativeModel {
             .iter()
             .filter_map(|rank| rank.vmm_sleep.as_ref().map(std::sync::Arc::downgrade))
             .collect();
-        super::sleep::ModelSleepController::new_with_codecs(
+        super::sleep::ModelSleepController::new_with_codecs_and_lock(
             ranks,
             Some(std::sync::Arc::new(self.gpu_codecs.clone())),
+            std::sync::Arc::clone(&self.vmm_transition_lock),
         )
     }
 
@@ -3828,6 +3872,8 @@ mod tests {
             roce: Vec::new(),
             gpu_codec_cubins: Vec::new(),
             gpu_codecs: crate::offload::GpuCodecSleepHandle::default(),
+            shared_pool_meta: None,
+            vmm_transition_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             #[cfg(feature = "server")]
             preloaded_frontend: None,
         };

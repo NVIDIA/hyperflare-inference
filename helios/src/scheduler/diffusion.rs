@@ -716,7 +716,7 @@ pub struct DiffusionCompletionEvent {
 pub(super) struct LiveDiffusionRequest {
     pub(super) handle: RequestHandle,
     pub(super) spec: DiffusionRequestSpec,
-    encode_graph_index: usize,
+    pub(super) encode_graph_index: usize,
     encode_cost_key: DiffusionCostKey,
     denoise_profile: u32,
     decode_graph_index: usize,
@@ -897,6 +897,16 @@ impl RequestScheduler {
             device_pages: 0,
             free_device_pages: 0,
             shared_host_kv: false,
+            permanent_device_pages: 0,
+            elastic_pages: 0,
+            free_permanent_pages: 0,
+            free_elastic_pages: 0,
+            elastic_band_withheld: false,
+            elastic_expand_needed: false,
+            elastic_expand_permitted: true,
+            mask_shared_pool_graphs: false,
+            shared_pool_graphs: HashSet::new(),
+            shared_pool_diffusion_graphs: HashSet::new(),
             free_snapshots: BTreeSet::new(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: Vec::new(),
@@ -1345,6 +1355,11 @@ impl RequestScheduler {
                         .catalog
                         .vision_entry(graph_index)
                         .expect("validated vision entry");
+                    if self.mask_shared_pool_graphs
+                        && self.shared_pool_diffusion_graphs.contains(&entry.graph_index)
+                    {
+                        continue;
+                    }
                     let duration_ns = diff.costs.duration(entry.cost_key()).unwrap_or(0);
                     let vision_ms = self.effective_vision_step_ms(req, patches);
                     let vision_value = values[slot].output_token * vision_ms
@@ -1370,6 +1385,11 @@ impl RequestScheduler {
                     .catalog
                     .graph(req.encode_graph_index)
                     .expect("validated encode graph");
+                if self.mask_shared_pool_graphs
+                    && self.shared_pool_diffusion_graphs.contains(&entry.graph_index)
+                {
+                    continue;
+                }
                 let duration_ns = diff.costs.duration(entry.cost_key()).unwrap_or(0);
                 let (enc_ms, _, _) = self.effective_solo_durations_ms(req);
                 let encode_value = values[slot].output_token * enc_ms
@@ -3210,7 +3230,7 @@ mod tests {
             queued_upload_module: None,
             buffers,
             graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), shared_pool: None,
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -4507,7 +4527,7 @@ mod lifecycle_tests {
                 strides: vec![rgb_bytes, 512 * 3, 3, 1],
             }],
             graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), shared_pool: None,
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -5871,7 +5891,7 @@ mod omni_tests {
                 strides: vec![rgb_bytes, 512 * 3, 3, 1],
             }],
             graphs: manifest_graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), shared_pool: None,
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
@@ -6324,7 +6344,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), shared_pool: None,
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,

@@ -247,6 +247,7 @@ impl NativeResources {
             peer_copy_graphs,
             video_outputs: Vec::new(),
             audio_output_graphs: Vec::new(),
+            shared_pool: None,
         };
         manifest.validate()?;
         Ok(manifest)

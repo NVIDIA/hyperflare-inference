@@ -72,7 +72,7 @@ or `0x0400_0000_0000` on Windows, backed on demand with `cuMemCreate` and
 ranges covering retained allocations and declared dynamic-cache maxima,
 omitting unused arena gaps. Ordinary preparation and capture use separate
 PyTorch pools on that arena, with a lazy `CoreStorage.prefill_graph_pool()`
-available when `capture_forwards(..., split_phase_pools=True)` isolates
+used by default (`capture_forwards(..., split_phase_pools=True)`) to isolate
 phase-exclusive graph kinds from `graph_pool`. Mapped host buffers (including n-gram mailboxes)
 use fixed addresses from `0x0c00_0000_0000` (or `0x2000_0000_0000` when Linux
 device ranges extend past `0x0c00_0000_0000`), with a disjoint 1 TiB host range
@@ -705,6 +705,63 @@ host backing with read-only peer mappings (`PROT_READ`), cross-host migration
 and `device_pages` agreement (loopback sockets for multi-host tests). None of
 these cases is live-qualified across GPUs. A single-GPU CUDA test exercises
 peer write elision without a second rank mapping the shared handle.
+
+**Shared disposable-scratch and elastic KV pool.** On single-host discrete GPUs
+using fixed VMM allocations, Helios automatically activates a single-owner
+whole-handle VMM `SharedPhysicalPool` when a core carries Heliopause-certified
+`Allocation.disposable_scratch = true` allocations, signed non-empty
+`GraphIndex.allocations` on every retained serving graph, unanimous cross-rank
+shared scratch bytes `P`, and zero resident-graph references to any shared
+allocation (failing closed to standard fixed mappings otherwise). KV page IDs
+partition into permanent device VRAM `[0, D_perm)` (owning all `STATE_ROWS`
+snapshot aliases and meeting `max(minimum_kv_pages, max_sequence_pages)`), an
+elastic device-VRAM band `[D_perm, D_device)` aligned to the common unpinned
+KV-plane VMM granularity stride `lcm_j(alignment / gcd(alignment, u_j))`, and
+optional host VMM `[D_device, total_pages)` while keeping `pin_in_device` planes
+device-resident across `[0, total_pages)`. Each `CUmemGenericAllocationHandle`
+has exact chunk-matched size and is mapped whole (`offset = 0`) at most once
+under a single owner (`PoolOwner::PrefillScratch`, `KvBand`, or `Sleeping`) held
+exclusively inside `RankVmmState` (removed from `fixed_allocations` so VMM
+sleep/wake never double-unmaps or backs up shared scratch in Level-1 host RAM).
+Startup begins in `PrefillScratch` with `[D_perm, D_device)` withheld in the
+scheduler: while in `PrefillScratch`, `refill_reservations` revokes unused
+`anchor_guard`s and evicts unpinned permanent (`< D_perm`) checkpoints via GDSF
+first (`evict_for_pressure_cached_below(D_perm)`), so workloads whose active
+working set fits in `[0, D_perm)` incur zero VMM swaps and zero prefill stalls.
+Only when active/pinned pages genuinely exhaust `[0, D_perm)` and no active or
+admissible queued shared-pool work requires `PrefillScratch`
+(`set_elastic_expand_permitted(true)`, excluding capacity-blocked waiters so
+decoders neither deadlock in `PrefillScratch` nor ping-pong
+`PrefillScratch <-> KvBand`) do ranks drain and swap whole handles in parallel
+to `KvBand` (`cuMemUnmap` -> `cuMemMap` -> `cuMemSetAccess` -> zero-scrub),
+clearing `AdmissionBlock::Capacity` only for resident waiters
+(`clear_resident_capacity_blocks`) and continuing to admit queued 100% GPU
+prefix-hit requests in FIFO order ahead of shared-pool waiters. Selene
+`InboundTicket` H2D destinations always allocate strictly below `D_perm`,
+outbound Selene copyouts on volatile elastic checkpoints defer until relocated
+to permanent VRAM (and `ExportRequested` returns `Busy`), and
+`has_external_elastic_pins()` acts as a fail-closed drain guard with urgent
+`CopyEngineGate` promotion. When phase-exclusive prefill, vision, or diffusion
+work arrives during `KvBand`, Helios evicts unpinned elastic checkpoints, waits
+only for external elastic pins, any 1-frame resident `Snapshot`, and in-flight
+frames (`outstanding == 0 && kv_migration == None`), then runs a bounded
+idle-barrier evacuation: unpinned permanent `< D_perm` pages are reclaimed
+first, newest active requests are preempted and parked (without wasting a VRAM
+terminal snapshot) only when active/pinned pages genuinely exceed `D_perm`,
+unwritten elastic `reserved_pages` swap into `[0, D_perm)` in place with zero
+GPU copies, and remaining written elastic `Checkpoint.tail_pages` (once per
+unique checkpoint page) and `LiveRequest.private_pages` D2D-copy into
+`[0, D_perm)` across all local ranks via `KvMigrationWorker`
+(`InFlightKvMigration::ElasticEvacuation`, `OffloadPriority::Urgent`). On
+completion, `commit_elastic_evacuation` remaps pinned checkpoints via
+`PrefixCheckpointCache::remap_tail_pages_at_idle`, refreshes `shared_pages` on
+all prefixed live requests, calls `Inputs::invalidate_page_tables()` so every
+relocated slot re-uploads complete GPU page-table rows on its next step, and
+swaps back to `PrefillScratch` immediately. Live SM120 single-GPU multi-chunk `CUgraphExec` VMM
+swaps and 40-layer `gb202-tp3` MXFP4 serving (unlocking `3,145,728` hot VRAM
+KV tokens: `1,835,008` permanent + `1,310,720` shared-scratch, live
+`PrefillScratch <-> KvBand` transitions, Level-1 sleep from `KvBand`, Level-2
+sleep/wake, and 12/12 Vision E2E) are verified.
 
 **Driver handle compaction (`RS_UNIQUE_HANDLE_RANGE`).** Linux UVM duplicates
 external mappings into a shared NVIDIA RM client limited to 524,288 automatic

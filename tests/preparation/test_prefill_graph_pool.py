@@ -190,7 +190,7 @@ def test_core_storage_prefill_graph_pool_is_lazy_and_excluded_from_preparation_p
     assert storage.unused_ranges(snapshot=snapshot) == []
 
 
-def test_capture_forwards_keeps_single_pool_by_default(monkeypatch):
+def test_capture_forwards_supports_single_pool_opt_out(monkeypatch):
     recorded_pools = []
     prime_allocs = []
     stream = _patch_cpu_capture(monkeypatch, recorded_pools=recorded_pools, prime_allocs=prime_allocs)
@@ -237,6 +237,7 @@ def test_capture_forwards_keeps_single_pool_by_default(monkeypatch):
         pool=storage.graph_pool.id,
         compile_decoder=True,
         warmup_storage=storage,
+        split_phase_pools=False,
     )
     assert pool_calls == []
     assert storage._prefill_graph_pool is None
@@ -246,6 +247,24 @@ def test_capture_forwards_keeps_single_pool_by_default(monkeypatch):
         (storage.graph_pool.id, 800 << 20),
         (storage.graph_pool.id, 32 << 20),
     ]
+
+    # Default capture_forwards() splits mixed catalogs into graph_pool + prefill_graph_pool.
+    split_storage, split_pool_calls = _make_fake_storage()
+    split_graphs, _ = capture.capture_forwards(
+        functions,
+        signatures,
+        session=SimpleNamespace(capture=nullcontext, namespace=SimpleNamespace(to_dict=lambda: {}), autotune=False),
+        device="cpu",
+        stream=stream,
+        pool=split_storage.graph_pool.id,
+        compile_decoder=True,
+        warmup_storage=split_storage,
+    )
+    assert split_pool_calls == ["prefill_graph_pool"]
+    assert split_storage._prefill_graph_pool is not None
+    assert split_graphs["decode"].captured_pool == split_storage.graph_pool.id
+    assert split_graphs["prefill"].captured_pool == split_storage._prefill_graph_pool.id
+    assert split_graphs["vision"].captured_pool == split_storage._prefill_graph_pool.id
 
 
 @pytest.mark.parametrize("pass_pool_id", [False, True])

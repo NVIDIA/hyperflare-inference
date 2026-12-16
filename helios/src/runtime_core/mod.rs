@@ -87,6 +87,7 @@ pub use protection::{
 };
 use std::path::Path;
 mod selection;
+mod shared_pool;
 mod sleep;
 mod stack_limit;
 mod serving;
@@ -307,6 +308,7 @@ pub struct NativeResources {
     grammar_delivery: Option<crate::grammar_delivery::Binding>,
     applied_stack_limit: Option<stack_limit::AutoStackLimit>,
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
+    rank_shared_pool: Option<shared_pool::RankSharedPool>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
     kernel_stack: stack_limit::StackNeed,
 }
@@ -1129,6 +1131,7 @@ impl NativeResources {
                 grammar_delivery: None,
                 applied_stack_limit: None,
                 shared_cache_plan: None,
+                rank_shared_pool: None,
                 vmm_sleep: None,
                 kernel_stack: stack_limit::StackNeed::Empty,
             };
@@ -3102,6 +3105,57 @@ impl NativeResources {
             .map_or(self.context, |partition| partition.codec_context)
     }
 
+    /// Query this rank's minimum CUDA VMM physical allocation granularity in bytes.
+    pub(super) unsafe fn device_vmm_granularity(&self) -> Result<u64> {
+        let props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location {
+                kind: 1,
+                device: self.device,
+            },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        let mut granularity = 0usize;
+        unsafe {
+            self.driver.check(
+                "cuMemGetAllocationGranularity(device)",
+                (self.driver.granularity)(&mut granularity, &props, 0),
+            )?;
+        }
+        Ok(granularity as u64)
+    }
+
+    /// True when any fixed-size `Memory::Device` allocation on this rank was allocated via
+    /// non-VMM `cuMemAlloc_v2` rather than fixed-address CUDA VMM.
+    pub(super) fn has_non_vmm_device_allocations(&self) -> bool {
+        self.allocations
+            .values()
+            .any(|s| matches!(s.memory, Memory::Device) && s.nbytes > 0 && !s.fixed)
+    }
+
+    /// Convert consumed disposable scratch allocations on this rank into single-owner
+    /// whole-handle `RankSharedPool` backing (and any leftover fixed scratch tails).
+    unsafe fn initialize_shared_pool(
+        &mut self,
+        plan: shared_pool::RankSharedPoolPlan,
+    ) -> Result<()> {
+        let execution_context = self.execution_context();
+        let pool = unsafe {
+            shared_pool::RankSharedPool::create(
+                &self.driver,
+                self.context,
+                execution_context,
+                self.device,
+                plan,
+                &mut self.allocations,
+            )?
+        };
+        self.rank_shared_pool = Some(pool);
+        Ok(())
+    }
+
     /// Map physical VMM backing for one runtime-sized `Capacity::DEVICE_POOL` allocation
     /// at its fixed reserved CUDA virtual address, grant access, and zero it.
     pub(in crate::runtime_core) unsafe fn map_device_pool(
@@ -3591,6 +3645,9 @@ impl NativeResources {
                     .unwrap_or_else(|e| e.into_inner())
                     .take_teardown_mappings()
             });
+            if let Some(mut pool) = self.rank_shared_pool.take() {
+                pool.teardown(&self.driver, self.context, self.execution_context());
+            }
             if let Some(partition) = self.green_partition.as_mut() {
                 partition.destroy_streams(&self.driver);
             }

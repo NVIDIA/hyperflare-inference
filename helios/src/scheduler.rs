@@ -34,7 +34,7 @@ mod rounds;
 #[cfg(test)]
 mod valuation;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::cache::{
@@ -71,6 +71,23 @@ pub struct KvPageMigrationBatch {
     /// Flat concatenation of all `plans[*].pairs` with mutually disjoint sources and destinations.
     pub pairs: Vec<(PageId, PageId)>,
     /// Highest model-stream fence across every checkpoint in `plans`.
+    pub required_fence: Fence,
+}
+
+/// Planned idle-barrier D2D evacuation of pinned checkpoints and active requests out of the
+/// elastic KV band `[permanent_device_pages, permanent_device_pages + elastic_pages)` into
+/// permanent device VRAM `[0, permanent_device_pages)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElasticEvacuationPlan {
+    /// Per-checkpoint `(src_elastic, dst_permanent)` swaps applied via
+    /// `PrefixCheckpointCache::remap_tail_pages_at_idle`.
+    pub checkpoint_swaps: Vec<(CheckpointId, Vec<(PageId, PageId)>)>,
+    /// Per-live-request `(src_elastic, dst_permanent)` swaps applied to `LiveRequest.private_pages`.
+    pub request_swaps: Vec<(RequestHandle, Vec<(PageId, PageId)>)>,
+    /// Flat concatenation of all D2D `(src_elastic, dst_permanent)` pairs with mutually
+    /// disjoint sources in `[D_perm, D_device)` and destinations in `[0, D_perm)`.
+    pub all_pairs: Vec<(PageId, PageId)>,
+    /// Model-stream completion fence covering all writes prior to the idle barrier.
     pub required_fence: Fence,
 }
 
@@ -912,6 +929,37 @@ pub struct RequestScheduler {
     /// re-reservations, and Selene inbound restore tickets) is strictly restricted to
     /// `0..device_pages`; host-tier pages are written exclusively by rank-0 demotion copies.
     shared_host_kv: bool,
+    /// Permanent device-VRAM KV page boundary (`D_perm`). When a shared scratch/KV VMM pool is
+    /// active, pages `[permanent_device_pages, permanent_device_pages + elastic_pages)` form the
+    /// elastic KV band and are withheld from `free_pages` whenever `PoolOwner::PrefillScratch`.
+    permanent_device_pages: u32,
+    /// Number of elastic VRAM KV pages backed by the shared physical pool (`0` when disabled).
+    elastic_pages: u32,
+    /// Incremental count of pages in `free_pages` with `page.0 < permanent_device_pages`.
+    free_permanent_pages: usize,
+    /// Incremental count of pages in `free_pages` with
+    /// `permanent_device_pages <= page.0 < permanent_device_pages + elastic_pages`.
+    free_elastic_pages: usize,
+    /// True while `[permanent_device_pages, permanent_device_pages + elastic_pages)` are removed
+    /// from `free_pages`.
+    elastic_band_withheld: bool,
+    /// Latched when a decoding request needs pages beyond `free_permanent_pages` (after
+    /// permanent cache eviction) while the elastic band is withheld and expansion is permitted,
+    /// requesting `PrefillScratch -> KvBand`.
+    elastic_expand_needed: bool,
+    /// Controlled by the runtime worker: true only when no active or admissible queued
+    /// shared-pool work requires `PrefillScratch`. When false, `refill_reservations` falls
+    /// through to ordinary preemption instead of suppressing preemption behind an unserviceable
+    /// expansion request (preventing deadlock).
+    elastic_expand_permitted: bool,
+    /// When true, plan selection masks out serving graphs in `shared_pool_graphs` /
+    /// `shared_pool_diffusion_graphs` so resident decode steps continue draining elastic pages.
+    mask_shared_pool_graphs: bool,
+    /// Exact `(kind, batch, tokens, prefill, packed)` keys of serving graphs that require
+    /// `PoolOwner::PrefillScratch`.
+    shared_pool_graphs: HashSet<(GraphKind, usize, usize, usize, usize)>,
+    /// Diffusion/vision graph indices that require `PoolOwner::PrefillScratch`.
+    shared_pool_diffusion_graphs: HashSet<usize>,
     free_image_slots: BTreeSet<usize>,
     free_audio_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
@@ -1035,6 +1083,16 @@ impl RequestScheduler {
             device_pages: limits.pages,
             free_device_pages: limits.pages as usize,
             shared_host_kv: false,
+            permanent_device_pages: limits.pages,
+            elastic_pages: 0,
+            free_permanent_pages: limits.pages as usize,
+            free_elastic_pages: 0,
+            elastic_band_withheld: false,
+            elastic_expand_needed: false,
+            elastic_expand_permitted: true,
+            mask_shared_pool_graphs: false,
+            shared_pool_graphs: HashSet::new(),
+            shared_pool_diffusion_graphs: HashSet::new(),
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
@@ -1998,11 +2056,868 @@ impl RequestScheduler {
     /// pages absorb overflow and parked snapshot aliases.
     pub fn set_device_pages(&mut self, device_pages: u32) {
         self.device_pages = device_pages.min(self.limits.pages);
+        if self.elastic_pages == 0 {
+            self.permanent_device_pages = self.device_pages;
+        }
+        self.recompute_free_page_tier_counts();
+    }
+    fn recompute_free_page_tier_counts(&mut self) {
         self.free_device_pages = if self.device_pages >= self.limits.pages {
             self.free_pages.len()
         } else {
             self.free_pages.range(..PageId(self.device_pages)).count()
         };
+        self.free_permanent_pages = if self.permanent_device_pages >= self.limits.pages {
+            self.free_pages.len()
+        } else {
+            self.free_pages
+                .range(..PageId(self.permanent_device_pages))
+                .count()
+        };
+        let elastic_end = self.permanent_device_pages.saturating_add(self.elastic_pages);
+        self.free_elastic_pages = if self.elastic_pages == 0 {
+            0
+        } else {
+            self.free_pages
+                .range(PageId(self.permanent_device_pages)..PageId(elastic_end))
+                .count()
+        };
+    }
+    /// Configure single-owner shared scratch/KV VMM scheduling and immediately withhold the
+    /// elastic KV band `[permanent_pages, permanent_pages + elastic_pages)` for startup
+    /// `PoolOwner::PrefillScratch`.
+    pub fn configure_shared_pool(
+        &mut self,
+        permanent_pages: u32,
+        elastic_pages: u32,
+        graphs: &[crate::execution::GraphDescriptor],
+        requires_shared_pool: &[bool],
+    ) -> Result<()> {
+        let elastic_end = permanent_pages
+            .checked_add(elastic_pages)
+            .ok_or("shared pool KV page range overflows u32")?;
+        if elastic_pages == 0 || elastic_end > self.limits.pages {
+            return Err("shared pool elastic KV band exceeds scheduler page capacity".into());
+        }
+        if graphs.len() != requires_shared_pool.len() {
+            return Err("shared pool graph mask length differs from manifest graphs".into());
+        }
+        if !self.submissions.is_empty() || self.active_request_count() != 0 || !self.cache.is_empty()
+        {
+            return Err("shared pool must be configured before admitting requests".into());
+        }
+        self.shared_pool_graphs.clear();
+        self.shared_pool_diffusion_graphs.clear();
+        for (idx, (g, &req)) in graphs.iter().zip(requires_shared_pool).enumerate() {
+            if !req {
+                continue;
+            }
+            self.shared_pool_graphs.insert((
+                g.kind,
+                g.batch_capacity,
+                g.token_capacity,
+                g.prefill_capacity,
+                g.packed_token_capacity,
+            ));
+            if matches!(g.kind, GraphKind::DiffusionEncode | GraphKind::Vision) {
+                self.shared_pool_diffusion_graphs.insert(idx);
+            }
+        }
+        self.device_pages = self.device_pages.max(elastic_end).min(self.limits.pages);
+        self.permanent_device_pages = permanent_pages;
+        self.elastic_pages = elastic_pages;
+        self.elastic_band_withheld = false;
+        self.elastic_expand_needed = false;
+        self.elastic_expand_permitted = true;
+        self.mask_shared_pool_graphs = false;
+        self.recompute_free_page_tier_counts();
+        self.withhold_elastic_band()
+    }
+    pub fn has_shared_pool(&self) -> bool {
+        self.elastic_pages > 0
+    }
+    pub fn permanent_device_page_capacity(&self) -> u32 {
+        self.permanent_device_pages
+    }
+    /// Currently mapped device-VRAM KV page capacity (`permanent_device_pages` while the
+    /// elastic shared-pool band is withheld, `device_pages` otherwise).
+    pub fn active_device_page_capacity(&self) -> u32 {
+        if self.elastic_band_withheld {
+            self.permanent_device_pages
+        } else {
+            self.device_pages
+        }
+    }
+    pub fn elastic_page_capacity(&self) -> u32 {
+        self.elastic_pages
+    }
+    pub fn free_permanent_page_count(&self) -> usize {
+        self.free_permanent_pages
+    }
+    pub fn free_elastic_page_count(&self) -> usize {
+        self.free_elastic_pages
+    }
+    /// Number of pages in `[permanent_device_pages, permanent_device_pages + elastic_pages)`
+    /// currently referenced (not in `free_pages`) while the elastic band is mapped.
+    pub fn used_elastic_pages(&self) -> usize {
+        if self.elastic_pages == 0 || self.elastic_band_withheld {
+            return 0;
+        }
+        (self.elastic_pages as usize).saturating_sub(self.free_elastic_pages)
+    }
+    pub fn elastic_band_withheld(&self) -> bool {
+        self.elastic_band_withheld
+    }
+    /// Exact O(1) check that zero active/retiring requests, cached checkpoints, pending
+    /// retirements, Selene pins, or KV migrations reference any page in
+    /// `[permanent_device_pages, permanent_device_pages + elastic_pages)`.
+    pub fn elastic_band_unreferenced(&self) -> bool {
+        self.elastic_pages == 0
+            || self.elastic_band_withheld
+            || self.free_elastic_pages == self.elastic_pages as usize
+    }
+    pub fn wants_elastic_expand(&self) -> bool {
+        self.elastic_expand_needed
+    }
+    pub fn clear_elastic_expand_needed(&mut self) {
+        self.elastic_expand_needed = false;
+    }
+    pub fn set_elastic_expand_permitted(&mut self, permitted: bool) {
+        self.elastic_expand_permitted = permitted;
+        if !permitted {
+            self.elastic_expand_needed = false;
+        }
+    }
+    pub fn elastic_expand_permitted(&self) -> bool {
+        self.elastic_expand_permitted
+    }
+    pub fn set_mask_shared_pool_graphs(&mut self, mask: bool) {
+        self.mask_shared_pool_graphs = mask;
+    }
+    pub fn mask_shared_pool_graphs(&self) -> bool {
+        self.mask_shared_pool_graphs
+    }
+    /// Refill growable decode reservations after leaving a `KvBand -> PrefillScratch` reclaim.
+    pub fn refill_decode_reservations(&mut self) -> Result<()> {
+        self.refill_reservations()
+    }
+    /// Remove `[permanent_device_pages, permanent_device_pages + elastic_pages)` from
+    /// `free_pages` once every elastic page is unreferenced, prior to `KvBand -> PrefillScratch`.
+    pub fn withhold_elastic_band(&mut self) -> Result<()> {
+        if self.elastic_pages == 0 || self.elastic_band_withheld {
+            return Ok(());
+        }
+        if !self.elastic_band_unreferenced() {
+            return Err(crate::Error::execution(
+                crate::ExecutionError::State,
+                "cannot withhold elastic KV band while elastic pages remain referenced",
+            ));
+        }
+        let start = self.permanent_device_pages;
+        let end = start + self.elastic_pages;
+        for page in start..end {
+            let removed = self.remove_free_page(PageId(page));
+            debug_assert!(removed);
+        }
+        debug_assert_eq!(self.free_elastic_pages, 0);
+        self.elastic_band_withheld = true;
+        Ok(())
+    }
+    /// Return `[permanent_device_pages, permanent_device_pages + elastic_pages)` to `free_pages`
+    /// after `PrefillScratch -> KvBand` succeeds, and immediately refill waiting decode reservations.
+    pub fn unwithhold_elastic_band(&mut self) -> Result<()> {
+        if self.elastic_pages == 0 || !self.elastic_band_withheld {
+            return Ok(());
+        }
+        let start = self.permanent_device_pages;
+        let end = start + self.elastic_pages;
+        for page in start..end {
+            let inserted = self.insert_free_page(PageId(page));
+            debug_assert!(inserted);
+        }
+        debug_assert_eq!(self.free_elastic_pages, self.elastic_pages as usize);
+        self.elastic_band_withheld = false;
+        self.elastic_expand_needed = false;
+        self.refill_reservations()
+    }
+    /// Reset shared-pool scheduler state to `PoolOwner::PrefillScratch` after VMM wake.
+    pub fn reset_shared_pool_to_prefill_scratch(&mut self) -> Result<()> {
+        self.mask_shared_pool_graphs = false;
+        self.elastic_expand_needed = false;
+        self.elastic_expand_permitted = true;
+        if self.elastic_pages > 0 && !self.elastic_band_withheld {
+            self.withhold_elastic_band()?;
+        }
+        Ok(())
+    }
+    /// Evict unpinned ready checkpoints touching `[permanent_device_pages, permanent_device_pages + elastic_pages)`
+    /// without disturbing pure-permanent prefixes or pinned entries.
+    pub fn evict_elastic_checkpoints(&mut self) -> Result<usize> {
+        if self.elastic_pages == 0 {
+            return Ok(0);
+        }
+        let start = self.permanent_device_pages;
+        let end = start + self.elastic_pages;
+        let report = self.cache.evict_unpinned_in_page_range(start, end);
+        let evicted = report.retired.len();
+        if evicted > 0 {
+            self.record_evictions(&report);
+            self.stats.snapshot_evictions += evicted as u64;
+            let update = self.cache.advance_completed(self.completed)?;
+            self.apply_completion(update);
+        }
+        Ok(evicted)
+    }
+    pub fn checkpoint_uses_elastic_band(&self, id: CheckpointId) -> bool {
+        self.elastic_pages > 0
+            && self.cache.checkpoint_uses_page_range(
+                id,
+                self.permanent_device_pages,
+                self.permanent_device_pages + self.elastic_pages,
+            )
+    }
+    /// True when any checkpoint owning pages in `[permanent_device_pages, permanent_device_pages + elastic_pages)`
+    /// holds pins beyond active live-request prefixes and active inbound tickets (for example an
+    /// in-flight Selene outbound copy-out, export, or background two-tier KV migration).
+    pub fn has_external_elastic_pins(&self) -> bool {
+        if self.elastic_pages == 0 || self.elastic_band_withheld {
+            return false;
+        }
+        let start = self.permanent_device_pages;
+        let end = start + self.elastic_pages;
+        let elastic_nodes = self.cache.checkpoints_owning_page_range(start, end);
+        if elastic_nodes.is_empty() {
+            return false;
+        }
+        let mut internal_pins: HashMap<CheckpointId, u64> = HashMap::new();
+        for slot in &self.slots {
+            if let Some(prefix) = slot.request.as_ref().and_then(|req| req.prefix)
+                && let Ok(chain) = self.cache.chain(prefix)
+            {
+                for ancestor in chain {
+                    *internal_pins.entry(ancestor).or_insert(0) += 1;
+                }
+            }
+        }
+        for ticket in self.tickets.values() {
+            if let Some(parent) = ticket.parent
+                && let Ok(chain) = self.cache.chain(parent)
+            {
+                for ancestor in chain {
+                    *internal_pins.entry(ancestor).or_insert(0) += 1;
+                }
+            }
+        }
+        elastic_nodes.iter().any(|(id, pins, _)| {
+            let internal = internal_pins.get(id).copied().unwrap_or(0);
+            *pins > internal
+        })
+    }
+    /// True when any active text request is awaiting submission of a 1-frame resident terminal
+    /// `Snapshot` (`terminal_snapshot.is_some() && pending == 0`) so naturally finishing
+    /// requests complete and retire cleanly before freezing planning for elastic evacuation.
+    pub fn has_active_snapshot_phase(&self) -> bool {
+        !self.shared_pool_covers_kind(GraphKind::Snapshot)
+            && self.slots.iter().any(|slot| {
+                slot.request.as_ref().is_some_and(|req| {
+                    req.phase == RequestPhase::Snapshot
+                        && req.terminal_snapshot.is_some()
+                        && req.pending == 0
+                })
+            })
+    }
+    /// At a quiescent GPU-idle barrier (`submissions.is_empty()`), evict unpinned elastic
+    /// checkpoints, revoke unused `anchor_guard`s, and evict unpinned permanent (`< D_perm`)
+    /// checkpoints until `free_permanent_pages >= used_elastic_pages()` or no unpinned
+    /// permanent victim remains. Returns `true` iff permanent free pages now cover all
+    /// referenced elastic pages.
+    pub fn reclaim_permanent_for_elastic_evacuation(&mut self) -> Result<bool> {
+        if self.elastic_pages == 0 || self.elastic_band_withheld {
+            return Ok(true);
+        }
+        if !self.submissions.is_empty() {
+            return Err(crate::Error::execution(
+                crate::ExecutionError::State,
+                "elastic evacuation reclamation requires zero outstanding GPU submissions",
+            ));
+        }
+        self.advance_retirement(self.completed)?;
+        let _ = self.evict_elastic_checkpoints()?;
+        let mut prefix_state: Option<bool> = None;
+        while self.free_permanent_pages < self.used_elastic_pages() {
+            if self.revoke_unused_anchor_guards() {
+                prefix_state = None;
+                continue;
+            }
+            if !self.has_reclaimable_pages_below(self.permanent_device_pages) {
+                break;
+            }
+            let need = self.used_elastic_pages() - self.free_permanent_pages;
+            let evicted = self.evict_for_pressure_cached_below(
+                self.permanent_device_pages,
+                need,
+                0,
+                true,
+                &mut prefix_state,
+            );
+            self.stats.snapshot_evictions += evicted.retired.len() as u64;
+            let update = self.cache.advance_completed(self.completed)?;
+            if !update.published.is_empty() {
+                prefix_state = None;
+            }
+            self.apply_completion(update);
+            if evicted.retired.is_empty() {
+                break;
+            }
+        }
+        if self.free_permanent_pages < self.used_elastic_pages() {
+            // Before preempting an active decoder, release optional elastic lookahead pages
+            // held beyond `decode_horizon` by growable decoders (preserving `fits_next_rounds`).
+            let start = self.permanent_device_pages;
+            let end = start + self.elastic_pages;
+            let horizon = self.decode_horizon();
+            let mut trimmed = Vec::new();
+            for slot in 0..self.slots.len() {
+                let Some(req) = self.slots[slot].request.as_ref() else {
+                    continue;
+                };
+                if !req.growable_output || req.preempted || req.phase != RequestPhase::Decode {
+                    continue;
+                }
+                let min_reserved = self.pages_through(req, req.scheduled_consumed + horizon);
+                let req = self.slots[slot].request.as_mut().unwrap();
+                while req.reserved_pages.len() > min_reserved {
+                    let Some(pos) = req
+                        .reserved_pages
+                        .iter()
+                        .position(|p| p.0 >= start && p.0 < end)
+                    else {
+                        break;
+                    };
+                    trimmed.push(req.reserved_pages.remove(pos));
+                }
+            }
+            self.extend_free_pages(trimmed);
+        }
+        Ok(self.free_permanent_pages >= self.used_elastic_pages())
+    }
+    /// During `KvBand -> PrefillScratch` idle-barrier evacuation, when active/pinned pages
+    /// genuinely exceed `D_perm` even after evicting all unpinned cache entries, preempt the
+    /// newest active request (`max_by_key(admission_order)`) without allocating a VRAM terminal
+    /// snapshot so the runtime can immediately park it via `park_if_preempted` and reclaim its
+    /// pages and prefix pin.
+    pub fn preempt_newest_for_elastic_evacuation(&mut self) -> Result<Option<RequestHandle>> {
+        if !self.submissions.is_empty() {
+            return Err(crate::Error::execution(
+                crate::ExecutionError::State,
+                "elastic evacuation preemption requires zero outstanding GPU submissions",
+            ));
+        }
+        let victim = self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.request.as_ref())
+            .filter(|request| {
+                !request.preempted
+                    && request.pending == 0
+                    && matches!(
+                        request.phase,
+                        RequestPhase::Decode
+                            | RequestPhase::Restore
+                            | RequestPhase::Resume
+                            | RequestPhase::Initialize
+                    )
+            })
+            .max_by_key(|request| request.admission_order)
+            .map(|request| request.handle);
+        let Some(handle) = victim else {
+            return Ok(None);
+        };
+        let unused = {
+            let request = self.request_mut(handle)?;
+            request.preempted = true;
+            request.phase = RequestPhase::Finishing;
+            std::mem::take(&mut request.reserved_pages)
+        };
+        self.extend_free_pages(unused);
+        self.stats.preemptions += 1;
+        Ok(Some(handle))
+    }
+    /// At a quiescent GPU-idle barrier (`submissions.is_empty()`, `!has_external_elastic_pins()`,
+    /// `free_permanent_pages >= used_elastic_pages()`):
+    /// 1. Swaps unwritten elastic `reserved_pages` in place with free permanent pages (0 GPU
+    ///    bytes copied).
+    /// 2. If `elastic_band_unreferenced()` is now true, returns `Ok(None)`.
+    /// 3. Otherwise reserves one unaliased permanent destination `< D_perm` for every unique
+    ///    elastic page in pinned `Checkpoint.tail_pages` and active `LiveRequest.private_pages`,
+    ///    returning an [`ElasticEvacuationPlan`] ready for urgent D2D copy.
+    pub fn begin_elastic_evacuation(&mut self) -> Result<Option<ElasticEvacuationPlan>> {
+        if self.elastic_pages == 0 || self.elastic_band_withheld {
+            return Ok(None);
+        }
+        if !self.submissions.is_empty() {
+            return Err(crate::Error::execution(
+                crate::ExecutionError::State,
+                "elastic evacuation requires zero outstanding GPU submissions",
+            ));
+        }
+        if self.has_external_elastic_pins() {
+            return Err(crate::Error::execution(
+                crate::ExecutionError::State,
+                "cannot begin elastic evacuation while external elastic checkpoint pins remain",
+            ));
+        }
+        self.advance_retirement(self.completed)?;
+        let _ = self.evict_elastic_checkpoints()?;
+        let start = self.permanent_device_pages;
+        let end = start + self.elastic_pages;
+        if self.free_permanent_pages < self.used_elastic_pages() {
+            return Err(crate::Error::execution(
+                crate::ExecutionError::State,
+                "insufficient free permanent pages for elastic evacuation",
+            ));
+        }
+
+        // Phase 1: 0-byte CPU swap of unwritten elastic `reserved_pages` -> permanent `< D_perm`.
+        let elastic_reserved_count: usize = self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.request.as_ref())
+            .flat_map(|req| req.reserved_pages.iter())
+            .filter(|p| p.0 >= start && p.0 < end)
+            .count();
+        if elastic_reserved_count > 0 {
+            let mut perm_dsts = Vec::with_capacity(elastic_reserved_count);
+            for _ in 0..elastic_reserved_count {
+                let dst = self.pop_free_permanent_page().ok_or_else(|| {
+                    crate::Error::execution(
+                        crate::ExecutionError::State,
+                        "permanent free list exhausted while swapping elastic reserved_pages",
+                    )
+                })?;
+                debug_assert_eq!(self.page_snapshot_refs[dst.0 as usize], 0);
+                perm_dsts.push(dst);
+            }
+            let mut dst_iter = perm_dsts.into_iter();
+            let mut returned_elastic = Vec::with_capacity(elastic_reserved_count);
+            for slot in &mut self.slots {
+                let Some(req) = slot.request.as_mut() else {
+                    continue;
+                };
+                for page in &mut req.reserved_pages {
+                    if page.0 >= start && page.0 < end {
+                        returned_elastic.push(*page);
+                        *page = dst_iter.next().unwrap();
+                    }
+                }
+            }
+            self.extend_free_pages(returned_elastic);
+        }
+        if self.elastic_band_unreferenced() {
+            return Ok(None);
+        }
+
+        // Phase 2: Reserve unaliased permanent destinations for written elastic pages in
+        // pinned `Checkpoint.tail_pages` and active `LiveRequest.private_pages`.
+        let elastic_checkpoints = self.cache.checkpoints_owning_page_range(start, end);
+        let elastic_requests: Vec<(RequestHandle, Vec<PageId>)> = self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.request.as_ref())
+            .filter_map(|req| {
+                let pages: Vec<PageId> = req
+                    .private_pages
+                    .iter()
+                    .copied()
+                    .filter(|p| p.0 >= start && p.0 < end)
+                    .collect();
+                (!pages.is_empty()).then_some((req.handle, pages))
+            })
+            .collect();
+
+        let expected = self.used_elastic_pages();
+        let mut checkpoint_swaps = Vec::with_capacity(elastic_checkpoints.len());
+        let mut request_swaps = Vec::with_capacity(elastic_requests.len());
+        let mut all_pairs = Vec::with_capacity(expected);
+
+        for (cp_id, _pins, pages) in elastic_checkpoints {
+            let cp = self.cache.checkpoint(cp_id)?;
+            if !cp.ready() || cp.last_use_fence() > self.cache.completed() {
+                self.release_unaliased_destinations(&all_pairs);
+                return Err(crate::Error::execution(
+                    crate::ExecutionError::State,
+                    "elastic evacuation encountered unreadied or in-use checkpoint",
+                ));
+            }
+            let mut swaps = Vec::with_capacity(pages.len());
+            for src in pages {
+                let Some(dst) = self.pop_free_permanent_page() else {
+                    self.release_unaliased_destinations(&all_pairs);
+                    return Err(crate::Error::execution(
+                        crate::ExecutionError::State,
+                        "permanent free list exhausted while planning checkpoint elastic evacuation",
+                    ));
+                };
+                debug_assert_eq!(self.page_snapshot_refs[dst.0 as usize], 0);
+                swaps.push((src, dst));
+                all_pairs.push((src, dst));
+            }
+            checkpoint_swaps.push((cp_id, swaps));
+        }
+        for (handle, pages) in elastic_requests {
+            let mut swaps = Vec::with_capacity(pages.len());
+            for src in pages {
+                let Some(dst) = self.pop_free_permanent_page() else {
+                    self.release_unaliased_destinations(&all_pairs);
+                    return Err(crate::Error::execution(
+                        crate::ExecutionError::State,
+                        "permanent free list exhausted while planning request elastic evacuation",
+                    ));
+                };
+                debug_assert_eq!(self.page_snapshot_refs[dst.0 as usize], 0);
+                swaps.push((src, dst));
+                all_pairs.push((src, dst));
+            }
+            request_swaps.push((handle, swaps));
+        }
+        if all_pairs.len() != expected {
+            self.release_unaliased_destinations(&all_pairs);
+            return Err(crate::Error::execution(
+                crate::ExecutionError::State,
+                format!(
+                    "elastic evacuation pair count {} does not cover {} referenced elastic pages",
+                    all_pairs.len(),
+                    expected
+                ),
+            ));
+        }
+        Ok(Some(ElasticEvacuationPlan {
+            checkpoint_swaps,
+            request_swaps,
+            all_pairs,
+            required_fence: self.completed,
+        }))
+    }
+    /// Commit a completed idle-barrier elastic evacuation D2D copy:
+    /// 1. Remap pinned checkpoints via `PrefixCheckpointCache::remap_tail_pages_at_idle`.
+    /// 2. Refresh `req.shared_pages = cache.page_chain(prefix)` on all prefixed live requests.
+    /// 3. Remap active `LiveRequest.private_pages`.
+    /// 4. Return all evacuated elastic source pages to `free_pages` and verify
+    ///    `elastic_band_unreferenced()`.
+    ///
+    /// Callers MUST invoke `Inputs::invalidate_page_tables()` before submitting any subsequent
+    /// GPU step so remapped active slots re-upload complete `PageTable` views.
+    pub fn commit_elastic_evacuation(&mut self, plan: ElasticEvacuationPlan) -> Result<usize> {
+        if !self.submissions.is_empty() {
+            return Err(crate::Error::execution(
+                crate::ExecutionError::State,
+                "elastic evacuation commit requires zero outstanding GPU submissions",
+            ));
+        }
+        let moved = plan.all_pairs.len();
+        for (cp_id, swaps) in &plan.checkpoint_swaps {
+            self.cache.remap_tail_pages_at_idle(*cp_id, swaps)?;
+        }
+        if !plan.checkpoint_swaps.is_empty() {
+            for slot in &mut self.slots {
+                if let Some(req) = slot.request.as_mut()
+                    && let Some(prefix) = req.prefix
+                {
+                    req.shared_pages = self.cache.page_chain(prefix)?;
+                }
+            }
+        }
+        for (handle, swaps) in &plan.request_swaps {
+            let map: HashMap<PageId, PageId> = swaps.iter().copied().collect();
+            let req = self.request_mut(*handle)?;
+            let mut matched = 0usize;
+            for page in &mut req.private_pages {
+                if let Some(&dst) = map.get(page) {
+                    *page = dst;
+                    matched += 1;
+                }
+            }
+            if matched != swaps.len() {
+                return Err(crate::Error::execution(
+                    crate::ExecutionError::State,
+                    "elastic evacuation request swap did not match live private_pages",
+                ));
+            }
+        }
+        for &(src, _) in &plan.all_pairs {
+            debug_assert_eq!(self.page_snapshot_refs[src.0 as usize], 0);
+            let inserted = self.insert_free_page(src);
+            debug_assert!(inserted);
+        }
+        if !self.elastic_band_unreferenced() {
+            return Err(crate::Error::execution(
+                crate::ExecutionError::State,
+                "elastic KV band still referenced after committing elastic evacuation",
+            ));
+        }
+        Ok(moved)
+    }
+    /// Roll back a planned elastic evacuation on GPU copy error. Permanent destination pages
+    /// are returned to `free_pages` only when the caller confirms the copy stream drained
+    /// cleanly; otherwise they stay quarantined (`NoUnmapWhileInflight`).
+    pub fn abort_elastic_evacuation(&mut self, plan: ElasticEvacuationPlan, drained: bool) {
+        if drained {
+            self.release_unaliased_destinations(&plan.all_pairs);
+        }
+    }
+    /// True when a 100% GPU prefix-hit admission in `PrefillScratch` cannot fit in `[0, D_perm)`
+    /// (even after permanent cache eviction), is not blocked on slots/starvation/retirements,
+    /// and expanding `[D_perm, D_device)` supplies enough writable pages to admit it.
+    pub fn resident_admission_needs_elastic_expand(
+        &self,
+        spec: &RequestSpec,
+        plan: &AdmissionPlan,
+    ) -> bool {
+        if !self.elastic_band_withheld
+            || self.elastic_pages == 0
+            || !self.has_available_slot()
+            || spec.prompt_logprobs
+            || plan.lookup.consumed_tokens != spec.prompt.len() as u64
+        {
+            return false;
+        }
+        if self.can_admit_planned(spec, plan, None) {
+            return false;
+        }
+        if spec.growable_output && self.has_starved_request() {
+            return false;
+        }
+        let page_tokens = self.capabilities.page_tokens as u64;
+        let consumed = plan.lookup.consumed_tokens;
+        let needed_pages = self.admission_pages(
+            spec.prompt.len(),
+            spec.max_new_tokens,
+            spec.growable_output,
+            consumed,
+        );
+        if needed_pages + (consumed / page_tokens) as usize > self.limits.pages as usize
+            || needed_pages > self.writable_page_limit()
+            || self.pending_resources(needed_pages, 0)
+        {
+            return false;
+        }
+        let extra_elastic = self.elastic_pages as usize;
+        if self.free_writable_page_count() + extra_elastic >= needed_pages {
+            return true;
+        }
+        let mut reclaimable = self.free_writable_page_count();
+        let writable_limit = self.writable_page_limit();
+        let _ = self.cache.walk_reclaimable(plan.lookup.checkpoint, |step| {
+            if let ReclaimStep::Pages(pages) = step {
+                reclaimable += pages
+                    .iter()
+                    .filter(|p| (p.0 as usize) < writable_limit)
+                    .count();
+            }
+            if reclaimable + extra_elastic >= needed_pages {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        });
+        reclaimable + extra_elastic >= needed_pages
+    }
+    /// Convenience `&self` wrapper around [`Self::resident_admission_needs_elastic_expand`]
+    /// for waiting resident requests in `Worker::has_capacity_blocked_resident_waiting`.
+    pub fn resident_spec_needs_elastic_expand(
+        &self,
+        spec: &RequestSpec,
+        core_parameters: &crate::model::CoreParameters,
+        cache_salt: Option<&str>,
+    ) -> bool {
+        if !self.elastic_band_withheld
+            || self.elastic_pages == 0
+            || !self.text_enabled
+            || spec.prompt.is_empty()
+            || spec.prompt_logprobs
+            || !self.has_available_slot()
+        {
+            return false;
+        }
+        let parameters = &self.capabilities.core_parameters;
+        if crate::model::contract::validate_resolved_core_parameters(parameters, core_parameters)
+            .is_err()
+        {
+            return false;
+        }
+        let parameter_values = parameters.iter().map(|parameter| {
+            (
+                parameter.name.as_str(),
+                core_parameters[parameter.name.as_str()],
+            )
+        });
+        let mut history =
+            PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt);
+        if history.append(&spec.prompt, &spec.conditioning).is_err() {
+            return false;
+        }
+        let Ok(lookup) = self.cache.lookup(&history) else {
+            return false;
+        };
+        let plan = AdmissionPlan {
+            history,
+            lookup,
+            core_parameters: core_parameters.clone(),
+        };
+        self.resident_admission_needs_elastic_expand(spec, &plan)
+    }
+    /// True when any currently admitted text or diffusion request requires a shared-pool graph
+    /// (or is in `Init`/`Inbound`/`Restore`/`AudioEncode`/mid-prompt `Snapshot` immediately
+    /// preceding such a phase).
+    pub fn has_shared_pool_work_active(&self) -> bool {
+        if self.elastic_pages == 0 {
+            return false;
+        }
+        let needs_vision = self
+            .shared_pool_graphs
+            .iter()
+            .any(|k| k.0 == GraphKind::Vision);
+        let needs_scored = self
+            .shared_pool_graphs
+            .iter()
+            .any(|k| k.0 == GraphKind::ScoredPrefill);
+        let needs_prefill = self.shared_pool_graphs.iter().any(|k| {
+            matches!(
+                k.0,
+                GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Mixed
+            )
+        });
+        for slot in &self.slots {
+            if let Some(req) = slot.request.as_ref() {
+                let prompt_needs_sp = (!req.vision_patches.is_empty() && needs_vision)
+                    || (!req.conditioned_windows.is_empty() && needs_vision)
+                    || (req.consumed_tokens < req.prompt_tokens as u64
+                        && if req.prompt_logprobs {
+                            needs_scored
+                        } else {
+                            needs_prefill
+                        });
+                let active = match req.phase {
+                    RequestPhase::Vision => needs_vision,
+                    RequestPhase::Prefill => {
+                        if req.prompt_logprobs {
+                            needs_scored
+                        } else {
+                            needs_prefill
+                        }
+                    }
+                    RequestPhase::Initialize
+                    | RequestPhase::Inbound
+                    | RequestPhase::Restore
+                    | RequestPhase::AudioEncode => prompt_needs_sp,
+                    RequestPhase::Snapshot => {
+                        req.boundary_capture.is_some_and(|capture| match capture.resume {
+                            RequestPhase::Vision => needs_vision,
+                            RequestPhase::Prefill => {
+                                if req.prompt_logprobs {
+                                    needs_scored
+                                } else {
+                                    needs_prefill
+                                }
+                            }
+                            RequestPhase::Restore | RequestPhase::AudioEncode => prompt_needs_sp,
+                            _ => false,
+                        })
+                    }
+                    _ => false,
+                };
+                if active {
+                    return true;
+                }
+            }
+            if let Some(diff_req) = slot.diffusion.as_ref() {
+                let active = match diff_req.phase {
+                    DiffusionPhase::Vision => self.diffusion.as_ref().is_some_and(|d| {
+                        diff_req
+                            .spec
+                            .vision_patches
+                            .get(diff_req.vision_encoded)
+                            .and_then(|&p| d.catalog.vision_graph_for_patches(p))
+                            .is_some_and(|(idx, _)| self.shared_pool_diffusion_graphs.contains(&idx))
+                    }),
+                    DiffusionPhase::Encode => {
+                        self.shared_pool_diffusion_graphs
+                            .contains(&diff_req.encode_graph_index)
+                    }
+                    _ => false,
+                };
+                if active {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    pub fn diffusion_requires_shared_pool(&self) -> bool {
+        !self.shared_pool_diffusion_graphs.is_empty()
+    }
+    pub fn shared_pool_covers_kind(&self, kind: GraphKind) -> bool {
+        self.shared_pool_graphs.iter().any(|k| k.0 == kind)
+    }
+    fn candidate_requires_shared_pool(&self, candidate: &policy::Candidate) -> bool {
+        !self.shared_pool_graphs.is_empty()
+            && self.shared_pool_graphs.contains(&(
+                candidate.kind,
+                candidate.batch,
+                candidate.capacity,
+                candidate.prefill_capacity,
+                candidate.packed_token_capacity,
+            ))
+    }
+    /// True if `spec` is a complete 100% GPU prefix hit requiring zero `Prefill`/`Vision`/
+    /// `ScoredPrefill` steps (only resident `Restore -> Resume -> Decode`).
+    pub fn is_full_gpu_prefix_hit(
+        &self,
+        spec: &RequestSpec,
+        core_parameters: &crate::model::CoreParameters,
+        cache_salt: Option<&str>,
+    ) -> bool {
+        if !self.text_enabled || spec.prompt.is_empty() || spec.prompt_logprobs {
+            return false;
+        }
+        let parameters = &self.capabilities.core_parameters;
+        if crate::model::contract::validate_resolved_core_parameters(parameters, core_parameters)
+            .is_err()
+        {
+            return false;
+        }
+        let parameter_values = parameters.iter().map(|parameter| {
+            (
+                parameter.name.as_str(),
+                core_parameters[parameter.name.as_str()],
+            )
+        });
+        let mut history =
+            PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt);
+        if history.append(&spec.prompt, &spec.conditioning).is_err() {
+            return false;
+        }
+        self.cache
+            .lookup(&history)
+            .is_ok_and(|lookup| lookup.consumed_tokens == spec.prompt.len() as u64)
+    }
+    /// True when any request participating in `step` holds or reserves a page in the elastic KV
+    /// band `[permanent_device_pages, permanent_device_pages + elastic_pages)`.
+    pub fn step_uses_elastic_pages(&self, step: &ScheduledPlan) -> bool {
+        if self.elastic_pages == 0 {
+            return false;
+        }
+        let start = self.permanent_device_pages;
+        let end = start + self.elastic_pages;
+        step.lanes.iter().any(|lane| {
+            self.request(lane.request).is_ok_and(|req| {
+                req.shared_pages
+                    .iter()
+                    .chain(&req.private_pages)
+                    .chain(&req.reserved_pages)
+                    .any(|p| p.0 >= start && p.0 < end)
+            })
+        })
     }
     pub fn device_page_capacity(&self) -> u32 {
         self.device_pages
@@ -2016,8 +2931,17 @@ impl RequestScheduler {
     }
     pub(super) fn insert_free_page(&mut self, page: PageId) -> bool {
         let inserted = self.free_pages.insert(page);
-        if inserted && page.0 < self.device_pages {
-            self.free_device_pages += 1;
+        if inserted {
+            if page.0 < self.device_pages {
+                self.free_device_pages += 1;
+            }
+            if page.0 < self.permanent_device_pages {
+                self.free_permanent_pages += 1;
+            } else if self.elastic_pages > 0
+                && page.0 < self.permanent_device_pages + self.elastic_pages
+            {
+                self.free_elastic_pages += 1;
+            }
         }
         inserted
     }
@@ -2028,8 +2952,17 @@ impl RequestScheduler {
     }
     pub(super) fn remove_free_page(&mut self, page: PageId) -> bool {
         let removed = self.free_pages.remove(&page);
-        if removed && page.0 < self.device_pages {
-            self.free_device_pages -= 1;
+        if removed {
+            if page.0 < self.device_pages {
+                self.free_device_pages -= 1;
+            }
+            if page.0 < self.permanent_device_pages {
+                self.free_permanent_pages -= 1;
+            } else if self.elastic_pages > 0
+                && page.0 < self.permanent_device_pages + self.elastic_pages
+            {
+                self.free_elastic_pages -= 1;
+            }
         }
         removed
     }
@@ -2067,6 +3000,25 @@ impl RequestScheduler {
         if page.0 < self.device_pages {
             self.free_device_pages -= 1;
         }
+        if page.0 < self.permanent_device_pages {
+            self.free_permanent_pages -= 1;
+        } else if self.elastic_pages > 0
+            && page.0 < self.permanent_device_pages + self.elastic_pages
+        {
+            self.free_elastic_pages -= 1;
+        }
+        Some(page)
+    }
+
+    /// Pops the lowest-ID free permanent device-VRAM page (`page_id < permanent_device_pages`).
+    /// Used for Selene `InboundTicket` H2D destinations and elastic evacuation destinations,
+    /// which must stay mapped in device VRAM across `PrefillScratch <-> KvBand` transitions.
+    pub(super) fn pop_free_permanent_page(&mut self) -> Option<PageId> {
+        let page = *self.free_pages.first()?;
+        if page.0 >= self.permanent_device_pages {
+            return None;
+        }
+        self.remove_free_page(page);
         Some(page)
     }
 
@@ -2147,14 +3099,30 @@ impl RequestScheduler {
             _ => (0, 0),
         };
         let needed_pages = reserved_count + ticket_pages;
-        if needed_pages > self.writable_page_limit() {
+        let permanent_pages = if self.elastic_pages > 0 && creating {
+            ticket_pages
+        } else {
+            0
+        };
+        if needed_pages > self.writable_page_limit()
+            || permanent_pages > self.permanent_device_pages as usize
+        {
             return false;
         }
-        let snapshot_ok = ticket_snapshots == 0 || self.available_snapshot(needed_pages).is_some();
-        if self.free_writable_page_count() >= needed_pages && snapshot_ok {
+        let snapshot_ok = ticket_snapshots == 0
+            || self
+                .available_snapshot_for_permanent(needed_pages, permanent_pages)
+                .is_some();
+        if self.free_writable_page_count() >= needed_pages
+            && self.free_permanent_pages >= permanent_pages
+            && snapshot_ok
+        {
             return true;
         }
-        if self.pending_resources(needed_pages, ticket_snapshots) {
+        if self.pending_resources(needed_pages, ticket_snapshots)
+            && (permanent_pages == 0
+                || self.pending_page_count_below(self.permanent_device_pages) >= permanent_pages)
+        {
             return false;
         }
         let pinned = if inbound.is_none() || creating {
@@ -2162,6 +3130,16 @@ impl RequestScheduler {
         } else {
             None
         };
+        if permanent_pages > 0
+            && !self.reclaim_fits_below(
+                pinned,
+                self.permanent_device_pages,
+                permanent_pages,
+                ticket_snapshots,
+            )
+        {
+            return false;
+        }
         self.reclaim_fits(pinned, needed_pages, ticket_snapshots)
     }
     /// Computes a validated admission plan's device VRAM page demand without re-hashing
@@ -2338,10 +3316,11 @@ impl RequestScheduler {
     }
 
     pub fn proactive_demotion_pages(&self) -> usize {
-        if self.device_pages >= self.limits.pages || self.device_pages == 0 {
+        let active_device = self.active_device_page_capacity();
+        if self.device_pages >= self.limits.pages || active_device == 0 {
             return 0;
         }
-        let device_cap = self.device_pages as usize;
+        let device_cap = active_device as usize;
         let low_watermark = (device_cap / PROACTIVE_DEMOTION_LOW_WATERMARK_DEN).max(1);
         if self.free_device_pages >= low_watermark {
             return 0;
@@ -2684,9 +3663,25 @@ impl RequestScheduler {
     }
 
     fn ensure_resources(&mut self, pages: usize, snapshots: usize) -> Result<()> {
-        // Eviction cannot raise free writable pages above the writable range, so an oversized
-        // demand fails before evicting any checkpoint.
-        if pages > self.writable_page_limit() {
+        self.ensure_resources_with_permanent(pages, 0, snapshots)
+    }
+
+    fn ensure_resources_with_permanent(
+        &mut self,
+        pages: usize,
+        permanent_pages: usize,
+        snapshots: usize,
+    ) -> Result<()> {
+        let perm_req = if self.elastic_pages > 0 {
+            permanent_pages
+        } else {
+            0
+        };
+        // Eviction cannot raise free writable/permanent pages above their respective ranges, so
+        // an oversized demand fails before evicting any checkpoint.
+        if pages > self.writable_page_limit()
+            || perm_req > self.permanent_device_pages as usize
+        {
             return Err(crate::Error::admission(
                 crate::AdmissionError::Capacity,
                 "request resources exceed the writable KV page range",
@@ -2696,11 +3691,15 @@ impl RequestScheduler {
         let mut reclaimable_checked = false;
         loop {
             let need_pages = pages.saturating_sub(self.free_writable_page_count());
+            let need_perm = perm_req.saturating_sub(self.free_permanent_pages);
             let missing_snapshots = snapshots.saturating_sub(self.free_snapshots.len());
-            let snapshot_unavailable = snapshots > 0 && self.available_snapshot(pages).is_none();
+            let snapshot_unavailable = snapshots > 0
+                && self
+                    .available_snapshot_for_permanent(pages, perm_req)
+                    .is_none();
             let backing_conflict = snapshot_unavailable && !self.free_snapshots.is_empty();
             let need_snapshots = missing_snapshots.max(usize::from(snapshot_unavailable));
-            if need_pages == 0 && need_snapshots == 0 {
+            if need_pages == 0 && need_perm == 0 && need_snapshots == 0 {
                 return Ok(());
             }
             if self.revoke_unused_anchor_guards() {
@@ -2708,7 +3707,10 @@ impl RequestScheduler {
                 continue;
             }
             // Defer admission while enough backing is already fenced for reclamation.
-            if self.pending_resources(pages, snapshots) {
+            if self.pending_resources(pages, snapshots)
+                && (perm_req == 0
+                    || self.pending_page_count_below(self.permanent_device_pages) >= perm_req)
+            {
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Capacity,
                     "request resources are awaiting GPU retirement",
@@ -2719,7 +3721,14 @@ impl RequestScheduler {
             // and snapshot id cannot meet fails before evicting any checkpoint.
             if !reclaimable_checked {
                 reclaimable_checked = true;
-                if !self.reclaim_fits(None, pages, snapshots) {
+                let perm_fits = perm_req == 0
+                    || self.reclaim_fits_below(
+                        None,
+                        self.permanent_device_pages,
+                        perm_req,
+                        snapshots,
+                    );
+                if !perm_fits || !self.reclaim_fits(None, pages, snapshots) {
                     if self.cache.has_pins() {
                         self.pinned_eviction_pressure = true;
                     }
@@ -2729,10 +3738,20 @@ impl RequestScheduler {
                     ));
                 }
             }
-            let evicted = self.evict_for_pressure_cached(
-                need_pages,
+            let (target_limit, target_pages, target_backing) = if need_perm > 0 {
+                (self.permanent_device_pages, need_perm, true)
+            } else {
+                (
+                    self.writable_page_limit() as u32,
+                    need_pages,
+                    need_pages > 0 || backing_conflict,
+                )
+            };
+            let evicted = self.evict_for_pressure_cached_below(
+                target_limit,
+                target_pages,
                 need_snapshots,
-                need_pages > 0 || backing_conflict,
+                target_backing,
                 &mut prefix_state,
             );
             self.stats.snapshot_evictions += evicted.retired.len() as u64;
@@ -2799,8 +3818,14 @@ impl RequestScheduler {
     /// unpinned prefix pages when the free list is short. If a request still cannot run,
     /// the newest growable decoder without work in flight is preempted.
     fn refill_reservations(&mut self) -> Result<()> {
+        // While reclaiming `KvBand -> PrefillScratch`, never allocate new elastic pages or
+        // steal permanent pages needed for idle-barrier evacuation.
+        if self.mask_shared_pool_graphs && !self.elastic_band_withheld {
+            return Ok(());
+        }
         let ahead = self.decode_horizon() + self.capabilities.page_tokens as u64;
         let mut starved = false;
+        let mut needed_elastic_expand = false;
         for slot in 0..self.slots.len() {
             let want = match self.slots[slot].request.as_ref() {
                 Some(request)
@@ -2815,6 +3840,104 @@ impl RequestScheduler {
             };
             if want == 0 {
                 continue;
+            }
+            if self.elastic_band_withheld {
+                // Permanent-evict-first gate: revoke unused `anchor_guard`s and evict unpinned
+                // permanent (`< D_perm`) checkpoints via GDSF BEFORE requesting elastic expansion.
+                let mut prefix_state: Option<bool> = None;
+                while self.free_permanent_pages < want {
+                    if self.revoke_unused_anchor_guards() {
+                        prefix_state = None;
+                        continue;
+                    }
+                    if self.pending_page_count_below(self.permanent_device_pages) >= want {
+                        break;
+                    }
+                    if !self.has_reclaimable_pages_below(self.permanent_device_pages) {
+                        if self.cache.has_pins() {
+                            self.pinned_eviction_pressure = true;
+                        }
+                        break;
+                    }
+                    let evicted = self.evict_for_pressure_cached_below(
+                        self.permanent_device_pages,
+                        want - self.free_permanent_pages,
+                        0,
+                        true,
+                        &mut prefix_state,
+                    );
+                    self.stats.snapshot_evictions += evicted.retired.len() as u64;
+                    let update = self.cache.advance_completed(self.completed)?;
+                    if !update.published.is_empty() {
+                        prefix_state = None;
+                    }
+                    self.apply_completion(update);
+                    if evicted.retired.is_empty() {
+                        if self.cache.has_pins() {
+                            self.pinned_eviction_pressure = true;
+                        }
+                        break;
+                    }
+                }
+                if self.free_permanent_pages >= want {
+                    let mut pages: Vec<_> = (0..want)
+                        .map(|_| self.pop_free_permanent_page().unwrap())
+                        .rev()
+                        .collect();
+                    let request = self.slots[slot].request.as_mut().unwrap();
+                    pages.append(&mut request.reserved_pages);
+                    request.reserved_pages = pages;
+                    continue;
+                }
+                if self.pending_page_count_below(self.permanent_device_pages) >= want {
+                    let take = want.min(self.free_permanent_pages);
+                    if take > 0 {
+                        let mut pages: Vec<_> = (0..take)
+                            .map(|_| self.pop_free_permanent_page().unwrap())
+                            .rev()
+                            .collect();
+                        let request = self.slots[slot].request.as_mut().unwrap();
+                        pages.append(&mut request.reserved_pages);
+                        request.reserved_pages = pages;
+                    }
+                    continue;
+                }
+                if self.elastic_expand_permitted {
+                    let request = self.slots[slot].request.as_ref().unwrap();
+                    let held = request.shared_pages.len()
+                        + request.private_pages.len()
+                        + request.reserved_pages.len();
+                    let missing = self
+                        .pages_through(request, request.scheduled_consumed + self.decode_horizon())
+                        .saturating_sub(request.reserved_pages.len());
+                    let writable_limit = self.writable_page_limit();
+                    let writable_held = request
+                        .shared_pages
+                        .iter()
+                        .filter(|p| (p.0 as usize) < writable_limit)
+                        .count()
+                        + request.private_pages.len()
+                        + request.reserved_pages.len();
+                    let can_ever_fit = held + missing <= self.limits.pages as usize
+                        && writable_held + missing <= writable_limit;
+                    if can_ever_fit {
+                        let take = want.min(self.free_permanent_pages);
+                        if take > 0 {
+                            let mut pages: Vec<_> = (0..take)
+                                .map(|_| self.pop_free_permanent_page().unwrap())
+                                .rev()
+                                .collect();
+                            let request = self.slots[slot].request.as_mut().unwrap();
+                            pages.append(&mut request.reserved_pages);
+                            request.reserved_pages = pages;
+                        }
+                        needed_elastic_expand = true;
+                        continue;
+                    }
+                }
+                // Expansion is disallowed (active or admissible shared-pool work requires
+                // `PrefillScratch`) or this single request exceeds total capacity: fall through
+                // to the standard writable-page / preemption / finish_early path (zero deadlock).
             }
             let mut prefix_state: Option<bool> = None;
             while self.free_writable_page_count() < want {
@@ -2883,7 +4006,10 @@ impl RequestScheduler {
                 self.finish_early(handle, false)?;
             }
         }
-        if starved {
+        if self.elastic_band_withheld {
+            self.elastic_expand_needed = needed_elastic_expand;
+        }
+        if starved && !self.elastic_expand_needed {
             self.preempt_newest()?;
         }
         Ok(())
@@ -3173,6 +4299,11 @@ impl RequestScheduler {
             Some(inbound) if creating => (inbound.pages, 1),
             _ => (0, 0),
         };
+        let perm_ticket_pages = if self.elastic_pages > 0 && creating {
+            ticket_pages
+        } else {
+            0
+        };
         let execution_rows = self.execution_rows();
         let starving = spec.growable_output && self.has_starved_request();
         if let Err(error) = if starving {
@@ -3181,7 +4312,11 @@ impl RequestScheduler {
                 "running requests are waiting for KV pages",
             ))
         } else {
-            self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots)
+            self.ensure_resources_with_permanent(
+                reserved_count + ticket_pages,
+                perm_ticket_pages,
+                ticket_snapshots,
+            )
         } {
             if let Some(id) = pinned {
                 self.cache.unpin(id)?;
@@ -3206,11 +4341,27 @@ impl RequestScheduler {
         let mut ticket = None;
         if let Some(inbound) = &inbound {
             if creating {
-                let snapshot = self
-                    .reserve_snapshot(reserved_count + ticket_pages)
-                    .unwrap();
+                let snapshot = if perm_ticket_pages > 0 {
+                    let id = self
+                        .available_snapshot_for_permanent(
+                            reserved_count + ticket_pages,
+                            perm_ticket_pages,
+                        )
+                        .unwrap();
+                    self.reserve_snapshot_id(id);
+                    id
+                } else {
+                    self.reserve_snapshot(reserved_count + ticket_pages)
+                        .unwrap()
+                };
                 let pages: Vec<_> = (0..inbound.pages)
-                    .map(|_| self.pop_free_writable_page().unwrap())
+                    .map(|_| {
+                        if self.elastic_pages > 0 {
+                            self.pop_free_permanent_page().unwrap()
+                        } else {
+                            self.pop_free_writable_page().unwrap()
+                        }
+                    })
                     .collect();
                 self.tickets.insert(
                     inbound.key,
@@ -5507,6 +6658,8 @@ mod kv_migration_lifecycle_tests;
 mod lifecycle_tests;
 #[cfg(test)]
 mod reclaimed_masking_lifecycle_tests;
+#[cfg(test)]
+mod shared_pool_lifecycle_tests;
 
 #[cfg(test)]
 mod speculative_lifecycle_tests;

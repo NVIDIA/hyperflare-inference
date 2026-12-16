@@ -113,12 +113,13 @@ set `CompiledStage.isolate_outputs`, switching `memory_pool` to
 staged forwards routed to an active capture pool declare positive carry
 estimates and that pool's largest work allocation is at least 32 MiB,
 `capture_forwards` primes that capture pool once before its first capture
-(one shared pool by default; independent resident and phase-exclusive primes
-when `split_phase_pools=True`) with a work segment, adds a disjoint carry
-segment only when a staged forward routed to that pool has large-pool carry
-(`> 1 MiB` per carry allocation, excluding small-pool allocations) and either
-cuBLAS workspace trimming is inactive or its single-segment upper bound exceeds
-the work segment (raising `(1 MiB, 10 MiB)` carry primes to 10 MiB so PyTorch's
+(independent resident and phase-exclusive primes by default when capturing mixed
+catalogs into `warmup_storage.graph_pool`, or one shared pool when
+`split_phase_pools=False`) with a work segment, adds a disjoint carry segment
+only when a staged forward routed to that pool has large-pool carry (`> 1 MiB`
+per carry allocation, excluding small-pool allocations) and either cuBLAS
+workspace trimming is inactive or its single-segment upper bound exceeds the
+work segment (raising `(1 MiB, 10 MiB)` carry primes to 10 MiB so PyTorch's
 caching allocator allocates a 10 MiB segment instead of the 20 MiB
 `kLargeBuffer` bucket), and adds a 32 MiB stream-workspace segment only when
 cuBLAS workspace trimming is inactive (export captures already bind capture and
@@ -235,11 +236,11 @@ sizes simultaneous preparation workspaces and enforces cooperative SM floors
 (`reserve_sms`) against plans registered with `register_cooperative_plan`.
 
 Capture serialized variants (prefill, decode, speculative, maintenance, vision)
-in one shared CUDA graph pool by default via `capture_forwards` (pass
-`split_phase_pools=True` when capturing a mixed catalog into
-`warmup_storage.graph_pool` to isolate phase-exclusive kinds—`prefill`,
-`terminal_prefill`, `scored_prefill`, `mixed`, `vision`, and
-`diffusion_encode`—into `CoreStorage.prefill_graph_pool()`), warming and capturing
+via `capture_forwards`, which by default (`split_phase_pools=True`) isolates
+phase-exclusive kinds—`prefill`, `terminal_prefill`, `scored_prefill`, `mixed`,
+`vision`, and `diffusion_encode`—of mixed catalogs captured into
+`warmup_storage.graph_pool` into `CoreStorage.prefill_graph_pool()` (pass
+`split_phase_pools=False` to keep one shared CUDA graph pool), warming and capturing
 compiled forwards in descending order of largest compiler-planned allocation
 (tie-breaking by total planned bytes, then catalog order, using maximum sizes
 across TP ranks; uncompiled forwards follow in catalog order). Escaping values

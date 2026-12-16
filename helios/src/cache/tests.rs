@@ -2267,3 +2267,174 @@ fn dcp3_superpage_384_mid_superpage_resume_and_checkpoint_alignment() {
     assert_eq!(hit_full.consumed_tokens, 768);
     assert_eq!(hit_full.pages, vec![PageId(0), PageId(1)]);
 }
+
+#[test]
+fn evict_unpinned_in_page_range_preserves_pure_permanent_and_respects_pins() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 16, 16, 64).unwrap();
+    // root (pages [0, 1]) -> pure_perm_child (page [2])
+    //                     -> elastic_child (page [8]) -> perm_grandchild (page [3])
+    // elastic_pinned_root (page [9]) — pinned, must survive until unpinned.
+    let h_root = history(2, 10);
+    let root = cache
+        .publish(&h_root, &proposal(None, 128, &[0, 1], 0, 1))
+        .unwrap()
+        .id();
+    cache.advance_completed(Fence(1)).unwrap();
+
+    let mut h_perm_child = h_root.clone();
+    h_perm_child.append(&(100..164).collect::<Vec<_>>(), &[]).unwrap();
+    let perm_child = cache
+        .publish(&h_perm_child, &proposal(Some(root), 192, &[2], 1, 2))
+        .unwrap()
+        .id();
+
+    let mut h_elastic_child = h_root.clone();
+    h_elastic_child.append(&(200..264).collect::<Vec<_>>(), &[]).unwrap();
+    let elastic_child = cache
+        .publish(&h_elastic_child, &proposal(Some(root), 192, &[8], 2, 2))
+        .unwrap()
+        .id();
+    cache.advance_completed(Fence(2)).unwrap();
+
+    let mut h_grandchild = h_elastic_child.clone();
+    h_grandchild.append(&(300..364).collect::<Vec<_>>(), &[]).unwrap();
+    let grandchild = cache
+        .publish(&h_grandchild, &proposal(Some(elastic_child), 256, &[3], 3, 3))
+        .unwrap()
+        .id();
+
+    let h_pinned = history(1, 500);
+    let pinned = cache
+        .publish(&h_pinned, &proposal(None, 64, &[9], 4, 3))
+        .unwrap()
+        .id();
+    cache.advance_completed(Fence(3)).unwrap();
+    cache.pin(pinned).unwrap();
+
+    assert!(!cache.checkpoint_uses_page_range(root, 8, 12));
+    assert!(!cache.checkpoint_uses_page_range(perm_child, 8, 12));
+    assert!(cache.checkpoint_uses_page_range(elastic_child, 8, 12));
+    assert!(cache.checkpoint_uses_page_range(grandchild, 8, 12));
+    assert!(cache.checkpoint_uses_page_range(pinned, 8, 12));
+
+    let report = cache.evict_unpinned_in_page_range(8, 12);
+    // Descendant (grandchild) must be retired before its elastic parent (elastic_child).
+    let retired_ids: Vec<_> = report.retired.iter().map(|r| r.checkpoint).collect();
+    assert_eq!(retired_ids, vec![grandchild, elastic_child]);
+    assert!(cache.checkpoint(root).is_ok());
+    assert!(cache.checkpoint(perm_child).is_ok());
+    assert!(cache.checkpoint(pinned).is_ok());
+
+    // After unpinning, a second range eviction retires `pinned`.
+    cache.unpin(pinned).unwrap();
+    let report2 = cache.evict_unpinned_in_page_range(8, 12);
+    assert_eq!(report2.retired.len(), 1);
+    assert_eq!(report2.retired[0].checkpoint, pinned);
+    let update = cache.advance_completed(Fence(3)).unwrap();
+    assert!(update.reusable.pages.contains(&PageId(8)));
+    assert!(update.reusable.pages.contains(&PageId(9)));
+    assert!(cache.checkpoint(root).is_ok());
+    assert!(cache.checkpoint(perm_child).is_ok());
+}
+
+#[test]
+fn checkpoints_owning_page_range_and_remap_tail_pages_at_idle_preserve_pins_and_ownership() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 16, 16, 64).unwrap();
+    // root (perm [0]) -> elastic_child (elastic [8, 9]) -> perm_grandchild (perm [1])
+    // unready_elastic (elastic [10], ready_after = Fence(5))
+    let h_root = history(1, 10);
+    let root = cache
+        .publish(&h_root, &proposal(None, 64, &[0], 0, 1))
+        .unwrap()
+        .id();
+    cache.advance_completed(Fence(1)).unwrap();
+
+    let mut h_child = h_root.clone();
+    h_child.append(&(100..228).collect::<Vec<_>>(), &[]).unwrap();
+    let elastic_child = cache
+        .publish(&h_child, &proposal(Some(root), 192, &[8, 9], 1, 2))
+        .unwrap()
+        .id();
+    cache.advance_completed(Fence(2)).unwrap();
+
+    let mut h_grandchild = h_child.clone();
+    h_grandchild.append(&(300..364).collect::<Vec<_>>(), &[]).unwrap();
+    let grandchild = cache
+        .publish(&h_grandchild, &proposal(Some(elastic_child), 256, &[1], 2, 2))
+        .unwrap()
+        .id();
+
+    let h_unready = history(1, 700);
+    let unready = cache
+        .publish(&h_unready, &proposal(None, 64, &[10], 3, 5))
+        .unwrap()
+        .id();
+
+    // Pin grandchild twice (simulating two active decoders sharing elastic_child).
+    cache.pin(grandchild).unwrap();
+    cache.pin(grandchild).unwrap();
+
+    let owned = cache.checkpoints_owning_page_range(8, 12);
+    assert_eq!(owned, vec![(elastic_child, 2, vec![PageId(8), PageId(9)])]);
+    assert!(cache.checkpoints_owning_page_range(12, 12).is_empty());
+
+    // Strict background `remap_tail_pages` still rejects pinned checkpoints.
+    assert!(
+        cache
+            .remap_tail_pages(elastic_child, &[(PageId(8), PageId(2)), (PageId(9), PageId(3))])
+            .is_err()
+    );
+    // `remap_tail_pages_at_idle` rejects unreadied or in-use (`last_use > completed`) checkpoints.
+    assert!(
+        cache
+            .remap_tail_pages_at_idle(unready, &[(PageId(10), PageId(4))])
+            .is_err()
+    );
+    cache.mark_used(grandchild, Fence(4)).unwrap();
+    assert!(
+        cache
+            .remap_tail_pages_at_idle(
+                elastic_child,
+                &[(PageId(8), PageId(2)), (PageId(9), PageId(3))],
+            )
+            .is_err()
+    );
+    // Reject invalid swaps (duplicate/self/out-of-range/already-owned) without mutating cache.
+    cache.advance_completed(Fence(4)).unwrap();
+    assert!(
+        cache
+            .remap_tail_pages_at_idle(elastic_child, &[(PageId(8), PageId(0))])
+            .is_err()
+    );
+    assert!(
+        cache
+            .remap_tail_pages_at_idle(elastic_child, &[(PageId(8), PageId(16))])
+            .is_err()
+    );
+    assert!(
+        cache
+            .remap_tail_pages_at_idle(elastic_child, &[(PageId(8), PageId(8))])
+            .is_err()
+    );
+
+    let stats_before = cache.stats();
+    cache
+        .remap_tail_pages_at_idle(
+            elastic_child,
+            &[(PageId(8), PageId(2)), (PageId(9), PageId(3))],
+        )
+        .unwrap();
+    let stats_after = cache.stats();
+    assert_eq!(stats_after.cached_pages, stats_before.cached_pages);
+    assert_eq!(
+        stats_after.pinned_cached_pages,
+        stats_before.pinned_cached_pages
+    );
+    assert_eq!(
+        cache.page_chain(grandchild).unwrap(),
+        vec![PageId(0), PageId(2), PageId(3), PageId(1)]
+    );
+    assert!(cache.checkpoints_owning_page_range(8, 12).is_empty());
+    assert!(!cache.checkpoint_uses_page_range(grandchild, 8, 12));
+    assert_eq!(cache.checkpoint(elastic_child).unwrap().pin_count(), 2);
+}
