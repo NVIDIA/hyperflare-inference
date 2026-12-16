@@ -510,9 +510,15 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   `{"type":"any"}`), and named function/custom/namespace tools. Named selection
   shows only that tool, hides answer text (keeping reasoning and usage), fails
   on wrong-tool calls, and requires ≥1 completed call. Required mode adds a
-  system prompt instruction on Jinja/TMLv0 (none on DeepSeek V4/V4.1: thinking
-  renders like `"auto"`, non-thinking opens the DSML block) and validates ≥1
-  completed declared call (missing -> HTTP 500 or terminal SSE error).
+  system prompt instruction on Jinja/TMLv0, while DeepSeek V4/V4.1 required
+  and named selection add none: thinking mode renders like `"auto"` and
+  non-thinking `required` opens the DSML block. When the prompt does not
+  pre-open the DSML block, DeepSeek V4/V4.1 required and named selection attach
+  a DSML tool-call grammar that enters the tool block directly after reasoning
+  without preceding prose; custom token stops, `ignore_eos`, or a Lark answer
+  grammar prevent that grammar attachment. Required and named selection
+  validate ≥1 completed declared call (missing -> HTTP 500 or terminal SSE
+  error).
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
   enforced during generation on TMLv0, and post-completion validation across all
@@ -568,9 +574,11 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 
   Strict calls buffer until validated (no partial SSE; limit/stop omits
   incomplete calls, EOS inside errors). Active strict tools, generation-compiled
-  custom tool grammars, and structured
-  output grammars attach a whole-generation grammar enforced across both
-  reasoning and answer spans: cores declaring `Execution.grammar_delivery`
+  custom tool grammars, DSML required/named tool grammars (strict or
+  non-strict, entering the tool block directly after reasoning without
+  preceding prose), and structured output grammars attach a whole-generation
+  grammar enforced across both reasoning and answer spans: cores declaring
+  `Execution.grammar_delivery`
   evaluate conditional bitmasks asynchronously mid-graph at full speculative
   widths with up to 2 steps in flight on participating graphs, while cores
   without `Execution.grammar_delivery` enforce device grammars synchronously at

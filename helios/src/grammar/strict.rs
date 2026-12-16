@@ -2957,7 +2957,7 @@ impl GrammarCompiler {
             "\"<\" <[{dsml_id}]> {}",
             serde_json::to_string(&format!("{block_tag}>")).unwrap()
         );
-        if has_structured_answer {
+        if has_structured_answer || plan.require_call {
             rules.push_str(&format!("tools_entry: {open_block_tok} tool_after_open\n"));
         } else {
             let forbid = serde_json::to_string(dsml_str).unwrap();

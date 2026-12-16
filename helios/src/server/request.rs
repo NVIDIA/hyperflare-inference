@@ -378,8 +378,38 @@ fn prepare_inference_inner(
                     })
             })
         });
+    let envelope = output
+        .as_ref()
+        .and_then(crate::output::OutputPipeline::grammar_envelope);
+    let dsml_token = output.as_ref().and_then(|o| {
+        let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
+        o.control_tokens
+            .iter()
+            .find(|(_, m)| m == dsml_name)
+            .cloned()
+    });
+    let requires_dsml_choice_grammar = raw.is_none()
+        && frontend.prompt_encoder().renders_tool_choice()
+        && matches!(
+            request.tool_choice,
+            ToolChoice::Required | ToolChoice::Named(_)
+        )
+        && !request.tools.is_empty()
+        && envelope.as_ref().is_some_and(|e| !e.tool_body_start)
+        && tool_syntax
+            .as_ref()
+            .is_some_and(|(kind, _, _)| *kind == crate::model::contract::ToolParserKind::Dsml)
+        && dsml_token.is_some()
+        && opts.token_stops.is_empty()
+        && !opts.ignore_eos
+        && !requests_continuation(
+            options
+                .get("continue_final_message")
+                .or_else(|| frontend.template_default("continue_final_message")),
+        )
+        && !matches!(opts.constraint, Some(Constraint::Lark(_)));
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
-        if has_active_strict_tool || has_compilable_custom_grammar {
+        if has_active_strict_tool || has_compilable_custom_grammar || requires_dsml_choice_grammar {
             request
                 .tools
                 .iter()
@@ -404,22 +434,12 @@ fn prepare_inference_inner(
     if !active_tools.is_empty() && raw.is_some() {
         return Err("strict function tools are not supported on raw Completions".into());
     }
-    let envelope = output
-        .as_ref()
-        .and_then(crate::output::OutputPipeline::grammar_envelope);
     let grammar = if !active_tools.is_empty() {
         use crate::grammar::strict::{AnswerConstraint, ToolGrammarPlan};
         let answer_constraint = opts.constraint.as_ref().map(|c| match c {
             Constraint::JsonObject => AnswerConstraint::JsonObject,
             Constraint::Json(schema) => AnswerConstraint::Json(schema),
             Constraint::Lark(source) => AnswerConstraint::Lark(source),
-        });
-        let dsml_token = output.as_ref().and_then(|o| {
-            let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
-            o.control_tokens
-                .iter()
-                .find(|(_, m)| m == dsml_name)
-                .cloned()
         });
         let plan = ToolGrammarPlan {
             tools: active_tools,
