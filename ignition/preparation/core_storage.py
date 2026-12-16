@@ -420,12 +420,12 @@ class CoreStorage:
             self._preparation_pools.add(pool.id)
         failed = False
         try:
-            self._nested_pool_depth += 1
+            self._nested_pool_depth = getattr(self, "_nested_pool_depth", 0) + 1
             try:
                 with torch.cuda.use_mem_pool(pool, device=self.device):
                     yield
             finally:
-                self._nested_pool_depth -= 1
+                self._nested_pool_depth = max(0, getattr(self, "_nested_pool_depth", 0) - 1)
         except BaseException:
             failed = True
             raise
@@ -682,9 +682,14 @@ class CoreStorage:
     def _enter_pool_scope(self):
         import torch
 
-        scope = torch.cuda.use_mem_pool(self.pool, device=self.device)
+        scopes = getattr(self, "_active_scopes", None)
+        if scopes is None:
+            scopes = []
+            self._active_scopes = scopes
+        custom_scope = getattr(self, "_scope", None)
+        scope = custom_scope if custom_scope is not None else torch.cuda.use_mem_pool(self.pool, device=self.device)
         scope.__enter__()
-        self._active_scopes.append(scope)
+        scopes.append(scope)
 
     def _exit_pool_scope(self):
         scope = self._active_scopes.pop()
@@ -728,7 +733,7 @@ class CoreStorage:
         import gc
         import torch
 
-        if (self._retention_scope
+        if (getattr(self, "_retention_scope", False)
                 or getattr(self, "_retained_storage_depth", 0) > 0
                 or getattr(self, "_nested_pool_depth", 0) > 0):
             raise RuntimeError("cannot trim preparation storage inside a transient or retained scope")

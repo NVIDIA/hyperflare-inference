@@ -1052,7 +1052,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     _check_capture_stream_available(device=device, stream=stream)
     if (hasattr(warmup_storage, "trim_unused")
             and not getattr(warmup_storage, "_retention_scope", False)
-            and not getattr(warmup_storage, "_retained_storage_depth", 0)):
+            and not getattr(warmup_storage, "_retained_storage_depth", 0)
+            and not getattr(warmup_storage, "_nested_pool_depth", 0)):
         warmup_storage.trim_unused()
     graphs, compiled = {}, {}
     warmup = nullcontext if warmup_storage is None else warmup_storage.transient
@@ -1193,7 +1194,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     del probe_graph, probe_buf
             if (hasattr(warmup_storage, "trim_unused")
                     and not getattr(warmup_storage, "_retention_scope", False)
-                    and not getattr(warmup_storage, "_retained_storage_depth", 0)):
+                    and not getattr(warmup_storage, "_retained_storage_depth", 0)
+                    and not getattr(warmup_storage, "_nested_pool_depth", 0)):
                 warmup_storage.trim_unused()
             if trim_cublas:
                 target_ws_pool = warmup_storage.cublas_workspace_pool()
