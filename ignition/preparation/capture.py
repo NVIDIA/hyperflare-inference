@@ -1050,6 +1050,10 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     if len(set(names)) != len(names) or not set(names) <= functions.keys():
         raise ValueError("capture selection must name distinct prepared forwards")
     _check_capture_stream_available(device=device, stream=stream)
+    if (hasattr(warmup_storage, "trim_unused")
+            and not getattr(warmup_storage, "_retention_scope", False)
+            and not getattr(warmup_storage, "_retained_storage_depth", 0)):
+        warmup_storage.trim_unused()
     graphs, compiled = {}, {}
     warmup = nullcontext if warmup_storage is None else warmup_storage.transient
     warm = _warmup_stream(device)
@@ -1187,6 +1191,10 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     with torch.cuda.graph(probe_graph, stream=stream):
                         probe_buf.zero_()
                     del probe_graph, probe_buf
+            if (hasattr(warmup_storage, "trim_unused")
+                    and not getattr(warmup_storage, "_retention_scope", False)
+                    and not getattr(warmup_storage, "_retained_storage_depth", 0)):
+                warmup_storage.trim_unused()
             if trim_cublas:
                 target_ws_pool = warmup_storage.cublas_workspace_pool()
                 scratch_pool = warmup_pool if warmup_pool is not None else target_ws_pool

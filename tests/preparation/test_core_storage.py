@@ -673,3 +673,80 @@ def test_roce_plan_materialize_routes_prepare_resources_through_retained_storage
     prepared_no_storage = plan._materialize(None, SimpleNamespace(ordinal=0))
     assert prepared_no_storage.runtime is runtime
     assert events == [("prepare_resources", (torch.bfloat16,), True)]
+
+
+def test_core_storage_trim_unused_rejects_transient_retained_and_capture_scopes(monkeypatch):
+    import torch
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = 0
+    storage._retention_scope = True
+    storage._retained_storage_depth = 0
+    with pytest.raises(RuntimeError, match="transient or retained"):
+        storage.trim_unused()
+
+    storage._retention_scope = False
+    storage._retained_storage_depth = 1
+    with pytest.raises(RuntimeError, match="transient or retained"):
+        storage.trim_unused()
+
+    storage._retained_storage_depth = 0
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="CUDA graph capture"):
+        storage.trim_unused()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="CUDA tests require FLARE_RUN_CUDA_TESTS=1",
+)
+def test_core_storage_trim_unused_reclaims_inactive_segments_and_preserves_export_cuda():
+    import torch
+    from ignition.preparation.runtime_core import record_export_graph
+
+    assert torch.cuda.is_available()
+    with CoreStorage(rank=0, world=1, device=0) as storage:
+        keep = torch.arange(1024 * 1024, device="cuda:0", dtype=torch.float32)  # 4 MiB
+        scratch = torch.empty((128 * 1024 * 1024,), device="cuda:0", dtype=torch.uint8)  # 128 MiB
+        scratch.fill_(7)
+        del scratch
+        torch.cuda.empty_cache()
+        mapped_before = sum(m.nbytes for m in storage.mappings.values())
+        old_pool_id = storage.pool.id
+
+        # Nested external use_mem_pool must fail closed without corrupting LIFO scope unwinding.
+        other_pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(other_pool, device=0):
+            with pytest.raises(RuntimeError, match="another CUDA memory pool scope is active"):
+                storage.trim_unused()
+        del other_pool
+
+        reclaimed = storage.trim_unused()
+        mapped_after = sum(m.nbytes for m in storage.mappings.values())
+        assert reclaimed >= (128 << 20), f"expected >= 128 MiB reclaimed, got {reclaimed}"
+        assert mapped_before - mapped_after == reclaimed
+        assert storage.pool.id != old_pool_id
+        assert old_pool_id in storage._preparation_pools
+        assert storage.pool.id in storage._preparation_pools
+
+        # Second call with no inactive blocks is a no-op and does not allocate a new pool.
+        same_pool_id = storage.pool.id
+        assert storage.trim_unused() == 0
+        assert storage.pool.id == same_pool_id
+
+        # Live tensor from the retired pool stays intact and new allocations use the rotated pool.
+        assert torch.equal(keep, torch.arange(1024 * 1024, device="cuda:0", dtype=torch.float32))
+        fresh = torch.ones_like(keep)
+        out = torch.empty_like(keep)
+
+        stream = torch.cuda.Stream(device=0)
+        stream.wait_stream(torch.cuda.current_stream(0))
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.stream(stream), torch.cuda.graph(graph, pool=storage.graph_pool.id, stream=stream):
+            out.copy_(keep + fresh)
+        record_export_graph(graph, storage, owners=(keep, fresh, out))
+        graph.replay()
+        torch.cuda.synchronize(0)
+        assert torch.equal(out, keep + 1.0)
+        graph.reset()
+        assert storage.error is None
