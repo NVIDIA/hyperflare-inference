@@ -1352,10 +1352,119 @@ def main():
                      "expected coordinator error, got completion"),
                 ],
             )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/threaded.rs",
+                "execution::threaded::tests::threaded_coordinator_skips_rank0_worker_start_on_peer_startup_failure_and_stops_on_abandon",
+                [
+                    ("finish_startup_handshake launches rank 0 before peer confirmation",
+                     "    let mut failure = None;\n"
+                     "    for peer in peers {\n"
+                     "        match peer.receive()? {\n"
+                     "            Reply::Started(Ok(())) => {}\n"
+                     "            Reply::Started(Err(error)) => {\n"
+                     "                failure.get_or_insert(error);\n"
+                     "            }\n"
+                     "            _ => {\n"
+                     "                failure.get_or_insert_with(|| invalid(\"rank startup did not complete\"));\n"
+                     "            }\n"
+                     "        }\n"
+                     "    }\n"
+                     "    if let Some(error) = failure {\n"
+                     "        return Err(error);\n"
+                     "    }\n"
+                     "    local_finish()",
+                     "    let local_status = local_finish();\n"
+                     "    let mut failure = None;\n"
+                     "    for peer in peers {\n"
+                     "        match peer.receive()? {\n"
+                     "            Reply::Started(Ok(())) => {}\n"
+                     "            Reply::Started(Err(error)) => {\n"
+                     "                failure.get_or_insert(error);\n"
+                     "            }\n"
+                     "            _ => {\n"
+                     "                failure.get_or_insert_with(|| invalid(\"rank startup did not complete\"));\n"
+                     "            }\n"
+                     "        }\n"
+                     "    }\n"
+                     "    if let Some(error) = failure {\n"
+                     "        return Err(error);\n"
+                     "    }\n"
+                     "    local_status",
+                     "rank 0 worker must not start when a peer fails finish_startup"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/manifest.rs",
+                "execution::tests::persistent_worker_requiring_copy_gate_rejects_offload_before_launch",
+                [
+                    ("manifest skips copy-gated persistent worker offload rejection",
+                     "        if worker.uses_copy_gate && self.offload.is_some() {",
+                     "        if false && worker.uses_copy_gate && self.offload.is_some() {",
+                     "called `Result::unwrap_err()` on an `Ok` value"),
+                ],
+            )
             cargo_rc = ["cargo", "test", "--locked", "--manifest-path", "helios/Cargo.toml", "--lib",
                         "--features", "runtime-core,server"]
             if args.target_dir:
                 cargo_rc.extend(["--target-dir", str(args.target_dir.resolve())])
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/transport.rs",
+                "execution::transport::confidence_tests::abandon_stops_persistent_worker_once_and_retains_undrained_status",
+                [
+                    ("GraphExecutor::abandon skips persistent worker stop",
+                     "        if let Some(control) = self\n"
+                     "            .manifest\n"
+                     "            .persistent_workers\n"
+                     "            .first()\n"
+                     "            .and_then(|worker| worker.control.as_ref())\n"
+                     "        {\n"
+                     "            let _ = control.stop();\n"
+                     "        }",
+                     "        let _ = &self.manifest.persistent_workers;",
+                     "assertion `left == right` failed"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/runtime_core/model.rs",
+                "runtime_core::model::identity_tests::persistent_worker_copy_gate_rejects_offload_including_when_worker_is_sole_gated_graph",
+                [
+                    ("load-time skips copy-gated persistent worker offload rejection",
+                     "    if prefix_cache_enabled && worker_uses_copy_gate {",
+                     "    if false && prefix_cache_enabled && worker_uses_copy_gate {",
+                     "called `Result::unwrap_err()` on an `Ok` value"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/runtime_core/mod.rs",
+                "runtime_core::cooperative_tests::peer_cooperative_clamp_rejects_asymmetric_reduction_on_rank_zero_or_peer_and_exempts_worker_graph",
+                [
+                    ("check_peer_cooperative_clamp skips asymmetric reduction rejection",
+                     "    if node_access_peer\n"
+                     "        && deployment_has_persistent_worker\n"
+                     "        && !is_worker_graph\n"
+                     "        && clamped != captured",
+                     "    if false\n"
+                     "        && node_access_peer\n"
+                     "        && deployment_has_persistent_worker\n"
+                     "        && !is_worker_graph\n"
+                     "        && clamped != captured",
+                     "called `Result::unwrap_err()` on an `Ok` value"),
+                    ("check_peer_cooperative_clamp drops worker graph exemption",
+                     "    if node_access_peer\n"
+                     "        && deployment_has_persistent_worker\n"
+                     "        && !is_worker_graph\n"
+                     "        && clamped != captured",
+                     "    if node_access_peer\n"
+                     "        && deployment_has_persistent_worker\n"
+                     "        && clamped != captured",
+                     "called `Result::unwrap()` on an `Err` value"),
+                ],
+            )
             check_mutations(
                 cargo_rc,
                 ROOT / "helios/src/async_transfer/worker.rs",
