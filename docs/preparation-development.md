@@ -73,7 +73,13 @@ capture- and side-stream cuBLAS workspaces are routed into
 granule trimming). During `export_model()`, Ignition marks both
 `CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
 disposable (`zero_ranges`) so export never archives cuBLAS workspace scratch as
-`"snapshot"` data. Inductor's
+`"snapshot"` data. At `capture_forwards` entry and after warmup (including the
+integrated-GPU low-window probe capture), `CoreStorage.trim_unused()` rotates
+`storage.pool` when wholly-inactive cached segments exist so `empty_cache()`
+unmaps those VMM granules while retired pools containing live tensors remain
+tracked in `_preparation_pools`; it raises `RuntimeError` if invoked inside
+capture, transient, retained, nested-pool, or external `use_mem_pool` scopes.
+Inductor's
 `"combined"` memory pool uses deterministic flat 1D offset packing with
 multi-stage strip-packing compaction (`ignition/runtime_patches/memory_planning.py`)
 for large pools (`>= 64 MiB`), eliminating guillotine fragmentation while

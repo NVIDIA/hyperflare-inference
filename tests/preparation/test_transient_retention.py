@@ -188,12 +188,78 @@ def test_uncompiled_warmup_retains_transient_backing_before_capture(monkeypatch)
     assert events.index('run:spec1x6') < events.index('retain_finish') < events.index('capture_begin')
 
 
-def _make_stub_storage():
+def test_capture_forwards_trims_unused_storage_at_entry_and_before_capture(monkeypatch):
+    events = []
+
+    @contextmanager
+    def retention():
+        events.append('retain_begin')
+        yield
+        events.append('retain_finish')
+
+    @contextmanager
+    def record_graph(*args, **kwargs):
+        events.append('capture_begin')
+        yield
+        events.append('capture_end')
+
+    stream = SimpleNamespace(wait_stream=lambda value: None, synchronize=lambda: None)
+    monkeypatch.setattr(capture.torch.cuda, 'current_stream', lambda device: stream)
+    monkeypatch.setattr(capture, '_warmup_stream', lambda device: stream)
+    monkeypatch.setattr(capture, '_seed_warmup_workspaces', lambda stream, device: None)
+    monkeypatch.setattr(capture, '_seed_auxiliary_workspaces', lambda *args, **kwargs: None)
+    monkeypatch.setattr(capture, '_track_capture_min_compute_sms', lambda: nullcontext({}))
+    monkeypatch.setattr(capture.torch.cuda, 'stream', lambda stream: nullcontext())
+    monkeypatch.setattr(capture.torch.cuda, 'synchronize', lambda device: None)
+    monkeypatch.setattr(capture.torch.cuda, 'CUDAGraph', lambda: 'graph')
+    monkeypatch.setattr(capture.torch.cuda, 'graph', record_graph)
+
+    def run_case(*, retention_scope=False, retained_depth=0, nested_depth=0):
+        events.clear()
+        storage = SimpleNamespace(
+            transient=nullcontext,
+            retain_transient_backing=retention,
+            _retention_scope=retention_scope,
+            _retained_storage_depth=retained_depth,
+            _nested_pool_depth=nested_depth,
+            trim_unused=lambda: events.append('trim_unused') or 0,
+        )
+        capture.capture_forwards(
+            {'decode1': lambda: events.append('run:decode1')},
+            {'decode1': SimpleNamespace(kind='decode')},
+            session=SimpleNamespace(capture=nullcontext),
+            device='cuda:0',
+            stream=stream,
+            pool=None,
+            warmup_storage=storage,
+            compile_decoder=False,
+        )
+        return list(events)
+
+    normal = run_case()
+    assert normal.count('trim_unused') == 2
+    first_trim = normal.index('trim_unused')
+    second_trim = normal.index('trim_unused', first_trim + 1)
+    assert first_trim < normal.index('retain_begin') < normal.index('retain_finish')
+    assert normal.index('retain_finish') < second_trim < normal.index('capture_begin')
+
+    assert 'trim_unused' not in run_case(retention_scope=True)
+    assert 'trim_unused' not in run_case(retained_depth=1)
+    assert 'trim_unused' not in run_case(nested_depth=1)
+
+
+def _make_stub_storage(monkeypatch, *, pool_scope=None):
+    import torch
     from ignition.preparation.tensor_metadata import NumericStorage
 
     storage = CoreStorage.__new__(CoreStorage)
     storage.device, storage.rank, storage.world = 0, 0, 1
-    storage._scope, storage.numeric_storage = nullcontext(), NumericStorage()
+    storage.pool, storage.numeric_storage = object(), NumericStorage()
+    monkeypatch.setattr(
+        torch.cuda,
+        "use_mem_pool",
+        lambda pool, device=None: pool_scope if pool_scope is not None else nullcontext(),
+    )
     storage._persistent_arena = None
     storage._persistent_closed = False
     storage._persistent_model_owned = False
@@ -209,7 +275,7 @@ def test_core_storage_binds_b12x_device_constant_allocator_and_clears_on_close(m
     from ignition.preparation import persistent
 
     allocations = []
-    storage = _make_stub_storage()
+    storage = _make_stub_storage(monkeypatch)
 
     def fake_persistent_empty(shape, dtype, device):
         allocations.append((tuple(shape), dtype, torch.device(device)))
@@ -242,7 +308,7 @@ def test_core_storage_device_constant_scope_import_error_fallback_and_enter_unwi
     from ignition.preparation.persistent import active_core_storage
 
     monkeypatch.setitem(sys.modules, 'b12x._lib.device_constants', None)
-    storage = _make_stub_storage()
+    storage = _make_stub_storage(monkeypatch)
     with storage:
         assert active_core_storage() is storage
         assert getattr(storage, '_device_constant_scope', None) is None
@@ -261,8 +327,7 @@ def test_core_storage_device_constant_scope_import_error_fallback_and_enter_unwi
         def __exit__(self, *exc):
             events.append('scope_exit')
 
-    failing = _make_stub_storage()
-    failing._scope = TrackingScope()
+    failing = _make_stub_storage(monkeypatch, pool_scope=TrackingScope())
     monkeypatch.setattr(
         failing, '_device_constant_allocator_cm',
         lambda: (_ for _ in ()).throw(RuntimeError('constant hook failed')),

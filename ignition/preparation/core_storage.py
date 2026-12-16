@@ -679,6 +679,18 @@ class CoreStorage:
                 size = (units * region.unit_bytes + self.granularity - 1) // self.granularity * self.granularity
                 region.grow(size)
 
+    def _create_pool(self):
+        import torch
+
+        previous_device = torch.cuda.current_device()
+        try:
+            if previous_device != self.device:
+                torch.cuda.set_device(self.device)
+            return torch.cuda.MemPool(self._allocator.allocator())
+        finally:
+            if previous_device != self.device:
+                torch.cuda.set_device(previous_device)
+
     def _enter_pool_scope(self):
         import torch
 
@@ -686,8 +698,7 @@ class CoreStorage:
         if scopes is None:
             scopes = []
             self._active_scopes = scopes
-        custom_scope = getattr(self, "_scope", None)
-        scope = custom_scope if custom_scope is not None else torch.cuda.use_mem_pool(self.pool, device=self.device)
+        scope = torch.cuda.use_mem_pool(self.pool, device=self.device)
         scope.__enter__()
         scopes.append(scope)
 
@@ -695,38 +706,36 @@ class CoreStorage:
         scope = self._active_scopes.pop()
         scope.__exit__(None, None, None)
 
-    def _has_inactive_pool_segments(self, pool):
-        import torch
-
-        pool_id = tuple(pool.id)
-        for segment in torch.cuda.memory_snapshot(include_traces=False):
-            if (segment.get("device") != self.device
-                    or tuple(segment.get("segment_pool_id", ())) != pool_id):
-                continue
-            if any(block.get("state") == "inactive" for block in segment.get("blocks", ())):
+    def _has_inactive_pool_segments(self, pool, *, snapshot=None):
+        for segment in _pool_memory_snapshot(self.device, pool.id, snapshot=snapshot):
+            blocks = segment.get("blocks", ())
+            if blocks and all(block.get("state") == "inactive" for block in blocks):
                 return True
         return False
 
-    def _pool_id_for_pointer(self, address):
+    def _pool_id_for_pointer(self, address, *, snapshot=None):
         import torch
 
-        for segment in torch.cuda.memory_snapshot(include_traces=False):
-            if segment.get("device") != self.device:
-                continue
-            start = segment.get("address", 0)
-            size = segment.get("total_size", 0)
-            if start <= address < start + size:
-                return tuple(segment.get("segment_pool_id", ()))
+        snapshots = (snapshot,) if snapshot is not None else ()
+        for snap in snapshots + (None,):
+            entries = snap if snap is not None else torch.cuda.memory_snapshot(include_traces=False)
+            for segment in entries:
+                if segment.get("device") != self.device:
+                    continue
+                start = segment.get("address", 0)
+                size = segment.get("total_size", 0)
+                if start <= address < start + size:
+                    return tuple(segment.get("segment_pool_id", ()))
         return None
 
     def trim_unused(self):
-        """Rotate the active preparation pool to unmap inactive cached CUDA segments.
+        """Rotate the active preparation pool to unmap wholly-inactive cached CUDA segments.
 
         PyTorch's ``CUDACachingAllocator`` retains cached segments inside a live
         ``torch.cuda.MemPool`` (``use_count > 0``) across ``torch.cuda.empty_cache()``.
         Rotating ``self.pool`` outside capture and nested pool scopes drops the
         retired pool's Python reference so ``empty_cache()`` calls
-        ``flare_core_free`` / ``cuMemUnmap`` on every segment with no live tensor,
+        ``flare_core_free`` / ``cuMemUnmap`` on every wholly-inactive segment,
         while segments still holding live allocations remain mapped and tracked in
         ``self._preparation_pools``. Returns the number of unmapped device bytes.
         """
@@ -739,9 +748,12 @@ class CoreStorage:
             raise RuntimeError("cannot trim preparation storage inside a transient or retained scope")
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("cannot trim preparation storage during CUDA graph capture")
+        if self.pool is None:
+            return 0
         torch.cuda.synchronize(self.device)
         gc.collect()
-        if self.pool is None or not self._has_inactive_pool_segments(self.pool):
+        snapshot = torch.cuda.memory_snapshot(include_traces=False)
+        if not self._has_inactive_pool_segments(self.pool, snapshot=snapshot):
             return 0
         before_bytes = sum(mapping.nbytes for mapping in self.mappings.values())
         depth = len(self._active_scopes)
@@ -750,7 +762,7 @@ class CoreStorage:
             # so unwinding self._active_scopes cannot violate LIFO order against an inner pool.
             probe = torch.empty((1,), dtype=torch.uint8, device=torch.device("cuda", self.device))
             try:
-                active_pool_id = self._pool_id_for_pointer(probe.data_ptr())
+                active_pool_id = self._pool_id_for_pointer(probe.data_ptr(), snapshot=snapshot)
             finally:
                 del probe
             if active_pool_id != tuple(self.pool.id):
@@ -763,23 +775,19 @@ class CoreStorage:
             self.pool = None
             gc.collect()
             torch.cuda.empty_cache()
-            previous_device = torch.cuda.current_device()
-            try:
-                if previous_device != self.device:
-                    torch.cuda.set_device(self.device)
-                self.pool = torch.cuda.MemPool(self._allocator.allocator())
-            finally:
-                if previous_device != self.device:
-                    torch.cuda.set_device(previous_device)
+            self.pool = self._create_pool()
             self._preparation_pools.add(self.pool.id)
             for _ in range(depth):
                 self._enter_pool_scope()
-        except BaseException:
-            if self.pool is None:
-                self.pool = torch.cuda.MemPool(self._allocator.allocator())
-                self._preparation_pools.add(self.pool.id)
-            while len(self._active_scopes) < depth:
-                self._enter_pool_scope()
+        except BaseException as error:
+            try:
+                if self.pool is None:
+                    self.pool = self._create_pool()
+                    self._preparation_pools.add(self.pool.id)
+                while len(self._active_scopes) < depth:
+                    self._enter_pool_scope()
+            except BaseException as recovery:
+                error.add_note(f"Preparation pool recovery failed: {recovery}")
             raise
         # Returned segments may reopen low addresses that later library allocations would take.
         self.seal_low_window()

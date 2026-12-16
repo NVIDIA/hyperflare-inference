@@ -68,7 +68,8 @@ def packed_storage(monkeypatch):
     storage._persistent_arena, storage._persistent_closed = None, False
     storage._persistent_model_owned = False
     storage._context_tokens = []
-    storage._scope, storage.numeric_storage = nullcontext(), NumericStorage()
+    storage.pool, storage.numeric_storage = object(), NumericStorage()
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", lambda pool, device=None: nullcontext())
     storage.library = SimpleNamespace(flare_core_error=lambda: None)
     storage._preparation_pools = set()
     storage._weight_arenas = []
@@ -150,7 +151,7 @@ def test_persistent_capacity_and_device_mismatches_fail_before_mapping(packed_st
 
 def test_active_storage_is_restored_after_nested_exception(packed_storage):
     inner = CoreStorage.__new__(CoreStorage)
-    inner._scope, inner.numeric_storage = nullcontext(), NumericStorage()
+    inner.device, inner.pool, inner.numeric_storage = 0, object(), NumericStorage()
     inner._context_tokens = []
     inner._persistent_arena = None
     inner.library = SimpleNamespace(flare_core_error=lambda: None)
