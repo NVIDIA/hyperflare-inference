@@ -542,6 +542,7 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     for graph in &manifest.tuning_graphs {
         string(&mut bytes, &graph.name);
         string(&mut bytes, &graph.status_buffer);
+        number(&mut bytes, usize::from(graph.completed));
         number(&mut bytes, graph.outputs.len());
         for output in &graph.outputs { string(&mut bytes, output); }
     }

@@ -758,7 +758,9 @@ coordinated through `RegistrationGate` so `MappedHost` readers stream into each
 chunk as soon as it is registered. Once registration completes, kernel loading,
 graph preparation, and embedding-table setup overlap with remaining
 `MappedHost` reads (except when `Memory::Peer` allocations require host-payload
-peer-table scanning before graph preparation). Cache allocation and host
+peer-table scanning before graph preparation, or when eligible early startup
+tuning candidates defer `MappedHost` overlap until host payloads, pointer-table
+scans, relocations, and early tuning complete). Cache allocation and host
 prefix-cache setup also overlap unless an integrated GPU requires host bounce
 scratch, in which case cache sizing waits for host readers to join and release
 bounce mappings before sampling system RAM. Readers join and uploads drain

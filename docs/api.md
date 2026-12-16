@@ -409,20 +409,27 @@ paused or sleeping server (`helios/src/server.rs`,
   with `--sleep-on-idle` and `--sleep-on-idle-level` ([CLI design](cli-design.md)).
 - `POST /v1/wake_up`: recreates VMM physical handles across the retained fixed
   virtual addresses (preserving multi-VA physical aliasing in shared KV/state
-  pools and cross-GPU P2P access grants), restores weights (host RAM for level
-  `1`, direct-I/O core reload plus relocations and saved non-`DEVICE_POOL`
-  startup tuning outputs for level `2`), zeroes scratch/KV/state/`DEVICE_POOL`
-  allocations and async-transfer `device_completions`, resets paused
-  `Execution.async_transfers` command rings, cancellation epochs,
-  `active_inflight` gauges, and host completion tables while preserving startup
-  geometry and cumulative lifetime telemetry counters, restarts async-transfer
-  channels and replays referenced `Execution.tuning_graphs` (verifying terminal
-  status `0` under an aggregate 540 s per-rank deadline) before restarting
-  persistent workers, and resumes HTTP admission if sleep paused it (preserving
-  any explicit `Server::pause_admission()`). If CUDA memory allocation fails
-  with OOM during wake, newly mapped ranges roll back cleanly and backups stay
-  intact so `POST /v1/wake_up` can be retried once VRAM is free. Idempotent
-  when already awake.
+  pools and cross-GPU P2P access grants) and restores model state. On level `1`
+  wake, Helios remaps fixed allocations and shared KV/state pools and restores
+  weights and startup tuning outputs verbatim from host RAM backups without
+  re-running early tuning graphs. On level `2` wake, Helios remaps and zeroes
+  fixed allocations, reloads weights via direct I/O and reapplies relocations,
+  replays any early-completed startup tuning graphs (reloading exclusive
+  stateless cubins on demand and tearing them down immediately) **before**
+  remapping shared KV/state pools so the startup cache budget fits without VRAM
+  growth, then remaps and zeroes shared KV/state/`DEVICE_POOL` allocations,
+  restores any remaining non-replayed tuning outputs, zeroes async-transfer
+  `device_completions`, resets paused `Execution.async_transfers` command
+  rings, cancellation epochs, `active_inflight` gauges, and host completion
+  tables while preserving startup geometry and cumulative lifetime telemetry
+  counters, restarts async-transfer channels and replays retained
+  `Execution.tuning_graphs` (verifying terminal status `0` under an aggregate
+  540 s per-rank deadline) before restarting persistent workers, and resumes
+  HTTP admission if sleep paused it (preserving any explicit
+  `Server::pause_admission()`). If CUDA memory allocation fails with OOM during
+  wake, newly mapped ranges roll back cleanly and backups stay intact so
+  `POST /v1/wake_up` can be retried once VRAM is free. Idempotent when already
+  awake.
 - `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
   notifies any attached host store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.

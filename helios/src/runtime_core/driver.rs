@@ -455,6 +455,7 @@ driver! {
     host_free: "cuMemFreeHost"(Handle);
     upload: "cuMemcpyHtoD_v2"(u64, *const c_void, usize);
     upload_async: "cuMemcpyHtoDAsync_v2"(u64, *const c_void, usize, Handle);
+    memcpy_async: "cuMemcpyAsync"(u64, u64, usize, Handle);
     upload_2d_async: "cuMemcpy2DAsync_v2"(*const Copy2D, Handle);
     stream_create: "cuStreamCreate"(*mut Handle, c_uint);
     stream_create_with_priority: "cuStreamCreateWithPriority"(*mut Handle, c_uint, c_int);
@@ -487,6 +488,7 @@ driver! {
     function_get_attribute: "cuFuncGetAttribute"(*mut c_int, c_int, Handle);
     function_load: "cuFuncLoad"(Handle);
     occupancy: "cuOccupancyMaxActiveBlocksPerMultiprocessor"(*mut c_int, Handle, c_int, usize);
+    launch_kernel_ex: "cuLaunchKernelEx"(*const LaunchConfig, Handle, *mut *mut c_void, *mut *mut c_void);
     graph_upload: "cuGraphUpload"(Handle, Handle);
     graph_launch: "cuGraphLaunch"(Handle, Handle);
     graph_create: "cuGraphCreate"(*mut Handle, c_uint);

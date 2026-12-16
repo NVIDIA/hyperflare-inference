@@ -2373,7 +2373,10 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
         && a.buffers.len() == b.buffers.len()
         && a.tuning_graphs.len() == b.tuning_graphs.len()
         && a.tuning_graphs.iter().zip(&b.tuning_graphs).all(|(a, b)| {
-            a.name == b.name && a.outputs == b.outputs && a.status_buffer == b.status_buffer
+            a.name == b.name
+                && a.outputs == b.outputs
+                && a.status_buffer == b.status_buffer
+                && a.completed == b.completed
         })
         && a.graphs.len() == b.graphs.len()
         && a.buffers.iter().zip(&b.buffers).all(|(a, b)| {

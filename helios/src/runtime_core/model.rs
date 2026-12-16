@@ -982,6 +982,7 @@ impl NativeModel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_batch_graphs(
         &mut self,
         cores: &[Core],
@@ -991,6 +992,7 @@ impl NativeModel {
         codec_gpu_module: Option<&str>,
         reserve_codec_partition: bool,
         free_before_upload: Option<&AtomicU64>,
+        full_catalog: Option<super::CatalogView<'_>>,
     ) -> Result<()> {
         let kernels = cores.iter().map(|p| p.functions.len() as u64).sum::<u64>();
         let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
@@ -1020,10 +1022,71 @@ impl NativeModel {
                 .map(|rank| (rank.applied_stack_limit.as_ref(), &rank.kernel_stack)),
         );
         phase.finish(summary);
+        if self.cluster.is_none()
+            && self.roce.iter().all(Option::is_none)
+            && cores.iter().all(super::core_has_early_tuning_candidates)
+        {
+            self.parallel(cores, files, |rank, core, files| {
+                rank.evaluate_early_tuning_candidates(files, core)
+            })?;
+            if let Some(execution) = cores.first().and_then(|c| c.execution.as_ref()) {
+                let per_rank: Vec<&HashSet<String>> = self
+                    .ranks
+                    .iter()
+                    .map(NativeResources::eligible_early_tuning_graphs)
+                    .collect();
+                let full_order = full_catalog
+                    .and_then(|cat| cat.execution)
+                    .map(super::referenced_tuning_graph_names);
+                let already_completed = self
+                    .ranks
+                    .first()
+                    .map(|rank| &rank.completed_early_tuning_graphs);
+                let empty_completed = HashSet::new();
+                let eligible = super::select_unanimous_early_tuning_prefix(
+                    execution,
+                    full_order.as_deref(),
+                    already_completed.unwrap_or(&empty_completed),
+                    &per_rank,
+                    false,
+                    false,
+                );
+                if !eligible.is_empty() {
+                    let phase = progress.phase("Run startup tuning", None);
+                    let unloaded_modules = std::sync::atomic::AtomicUsize::new(0);
+                    let eligible_ref = &eligible;
+                    self.parallel(cores, files, |rank, core, files| unsafe {
+                        let exclusivity =
+                            full_catalog.unwrap_or_else(|| super::CatalogView::from_core(core));
+                        let (_, unloaded) = rank.execute_and_teardown_early_tuning_graphs(
+                            files,
+                            core,
+                            exclusivity,
+                            eligible_ref,
+                            codec_gpu_module,
+                        )?;
+                        unloaded_modules.fetch_add(unloaded, Ordering::Relaxed);
+                        Ok(())
+                    })?;
+                    let graphs_per_rank = eligible.len();
+                    let modules_unloaded = unloaded_modules.load(Ordering::Relaxed);
+                    phase.finish(format!(
+                        "{graphs_per_rank} graph{} · {modules_unloaded} module{} unloaded",
+                        if graphs_per_rank == 1 { "" } else { "s" },
+                        if modules_unloaded == 1 { "" } else { "s" },
+                    ));
+                }
+            }
+        }
         let loaded_before: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
         let nodes = cores
             .iter()
-            .flat_map(|p| &p.graphs)
+            .zip(self.ranks.iter())
+            .flat_map(|(core, rank)| {
+                core.graphs
+                    .iter()
+                    .filter(|graph| !rank.completed_early_tuning_graphs.contains(&graph.name))
+            })
             .map(|graph| graph.node_count as u64 + 1)
             .sum();
         let phase = progress.phase("Prepare execution", Some(nodes));
@@ -1100,6 +1163,7 @@ impl NativeModel {
                 codec,
                 false,
                 (index == 0 && estimate_first && ranges.len() > 1).then_some(&free_before_upload),
+                Some(catalog.view()),
             ) {
                 Err(crate::Error::Execution(crate::ExecutionError::Driver(error)))
                     if first > 1 && error.code == super::driver::CUDA_ERROR_OUT_OF_MEMORY =>
@@ -1160,6 +1224,14 @@ impl NativeModel {
         }
         // The last metadata-only probe can describe a larger catalog than the selected one.
         catalog.select(core, selected, codec)?;
+        if !reload && !self.ranks[0].completed_early_tuning_graphs.is_empty() {
+            // Unload any stateless modules that were retained during progressive probing because
+            // a larger batch catalog referenced them, now that the final selected catalog dropped
+            // those larger batch graphs.
+            unsafe {
+                self.ranks[0].finalize_early_tuning_modules(files, core, codec)?;
+            }
+        }
         Ok(if reload {
             ControlFlow::Continue(selected)
         } else {
@@ -1990,13 +2062,14 @@ impl NativeModel {
             } else if device_planned_bytes > 0 {
                 let device_plans_ref = &device_plans;
                 model.parallel(cores, files, |rank, core, path| {
-                    let peer_tables = rank.load_device_plan(
+                    let tables = rank.load_device_plan(
                         path.path(),
                         core,
                         &load_phase,
                         &device_plans_ref[rank.rank],
                     )?;
-                    rank.record_peer_tables(peer_tables);
+                    rank.record_peer_tables(tables.peer_spans);
+                    rank.record_unready_tables(tables.unready_spans);
                     Ok(())
                 })?;
             }
@@ -2207,6 +2280,7 @@ impl NativeModel {
                                 codec_gpu_module.as_deref(),
                                 reserve_codec_partition,
                                 None,
+                                None,
                             )?;
                             prepare_embeddings(model, stage_progress)?;
                         }
@@ -2346,11 +2420,14 @@ impl NativeModel {
                 // registered 512 MiB windows as `cuMemHostRegister_v2` races ahead of
                 // NVMe O_DIRECT. Once registration completes, kernel, graph, and embedding
                 // setup finishes before NVMe I/O ends (unless `Memory::Peer` allocations
-                // require host-payload peer-table scanning before graph preparation). Cache
-                // sizing and host prefix-cache setup also overlap unless an integrated GPU
-                // requires host bounce scratch that would shrink sampled `/proc/meminfo` RAM.
-                // Negotiated `memory_capacity` counts publish only after host readers join
-                // and relocations complete so late host writes cannot overwrite them.
+                // require host-payload peer-table scanning before graph preparation, or
+                // `has_early_tuning_candidates` defers `MappedHost` overlap until after
+                // host payloads, scans, relocations, and early startup tuning finish).
+                // Cache sizing and host prefix-cache setup also overlap unless an
+                // integrated GPU requires host bounce scratch that would shrink sampled
+                // `/proc/meminfo` RAM. Negotiated `memory_capacity` counts publish only
+                // after host readers join and relocations complete so late host writes
+                // cannot overwrite them.
                 let gates: Vec<Option<super::payload::RegistrationGate>> = pending_registrations
                     .iter()
                     .map(|pending| {
@@ -2380,6 +2457,9 @@ impl NativeModel {
                 actual_payload_bytes = device_planned_bytes.saturating_add(host_planned_bytes);
                 load_phase.set_total(Some(actual_payload_bytes));
                 load_phase.advance_bytes(0);
+                let has_early_tuning_candidates = model.cluster.is_none()
+                    && model.roce.iter().all(Option::is_none)
+                    && cores.iter().all(super::core_has_early_tuning_candidates);
                 let overlap_cache_sizing =
                     can_overlap_cache_sizing(any_integrated, &rank_host_plans);
                 let rank_peer_intervals: Vec<Vec<(u64, u64)>> = model
@@ -2387,8 +2467,18 @@ impl NativeModel {
                     .iter()
                     .map(NativeResources::peer_intervals)
                     .collect();
-                let rank_alloc_counts: Vec<usize> =
-                    cores.iter().map(|core| core.allocations.len()).collect();
+                let rank_unready_intervals: Vec<Vec<(u64, u64)>> = model
+                    .ranks
+                    .iter()
+                    .zip(cores.iter())
+                    .map(|(rank, core)| {
+                        if has_early_tuning_candidates {
+                            rank.unready_intervals(core)
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect();
                 let cancel = std::sync::atomic::AtomicBool::new(false);
                 let payload_path = files.path().to_path_buf();
                 let pending_slots = std::sync::Mutex::new(
@@ -2400,11 +2490,11 @@ impl NativeModel {
                 let cancel_ref = &cancel;
                 let gates_ref = &gates;
                 let peer_intervals_ref = &rank_peer_intervals;
-                let alloc_counts_ref = &rank_alloc_counts;
+                let unready_intervals_ref = &rank_unready_intervals;
                 let mut runtime_state = (&mut model, &mut *cores);
                 run_overlapped_host_startup(
                     &mut runtime_state,
-                    has_peer_allocations,
+                    has_peer_allocations || has_early_tuning_candidates,
                     overlap_cache_sizing,
                     cancel_ref,
                     || {
@@ -2416,18 +2506,19 @@ impl NativeModel {
                     actual_payload_bytes,
                     progress,
                     move |load_phase_ref| {
-                        thread::scope(|inner| -> Result<Vec<Vec<usize>>> {
+                        thread::scope(|inner| -> Result<Vec<super::payload::ScannedTables>> {
                             let mut workers = Vec::with_capacity(rank_host_plans.len());
                             for (rank_idx, plan) in rank_host_plans.iter().enumerate() {
                                 let path = payload_path.as_path();
                                 let gate = gates_ref[rank_idx].as_ref();
                                 let peer_intervals = peer_intervals_ref[rank_idx].as_slice();
-                                let alloc_count = alloc_counts_ref[rank_idx];
+                                let unready_intervals =
+                                    unready_intervals_ref[rank_idx].as_slice();
                                 workers.push(
                                     thread::Builder::new()
                                         .name(format!("flare-host-rank-{rank_idx}"))
                                         .spawn_scoped(inner, move || {
-                                            super::payload::load_mapped_host_chunks(
+                                            super::payload::load_mapped_host_chunks_with_unready(
                                                 &plan.chunks,
                                                 path,
                                                 load_phase_ref,
@@ -2436,45 +2527,51 @@ impl NativeModel {
                                                 cancel_ref,
                                                 gate,
                                                 peer_intervals,
-                                                alloc_count,
+                                                unready_intervals,
+                                                &plan.scan_spans,
                                             )
                                         })
                                         .map_err(|e| e.to_string())?,
                                 );
                             }
-                            let mut first_err = None;
-                            let mut flagged_per_rank = Vec::with_capacity(workers.len());
-                            for worker in workers {
-                                match worker.join() {
-                                    Ok(Ok(flagged)) => flagged_per_rank.push(flagged),
-                                    Ok(Err(error)) => {
-                                        cancel_ref
-                                            .store(true, std::sync::atomic::Ordering::Release);
-                                        for gate in gates_ref.iter().flatten() {
-                                            gate.close();
+                                let mut first_err = None;
+                                let mut flagged_per_rank = Vec::with_capacity(workers.len());
+                                for worker in workers {
+                                    match worker.join() {
+                                        Ok(Ok(flagged)) => flagged_per_rank.push(flagged),
+                                        Ok(Err(error)) => {
+                                            cancel_ref.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Release,
+                                            );
+                                            for gate in gates_ref.iter().flatten() {
+                                                gate.close();
+                                            }
+                                            if first_err.is_none() {
+                                                first_err = Some(error);
+                                            }
                                         }
-                                        if first_err.is_none() {
-                                            first_err = Some(error);
-                                        }
-                                    }
-                                    Err(_) => {
-                                        cancel_ref
-                                            .store(true, std::sync::atomic::Ordering::Release);
-                                        for gate in gates_ref.iter().flatten() {
-                                            gate.close();
-                                        }
-                                        if first_err.is_none() {
-                                            first_err =
-                                                Some(invalid("host payload loader panicked"));
+                                        Err(_) => {
+                                            cancel_ref.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Release,
+                                            );
+                                            for gate in gates_ref.iter().flatten() {
+                                                gate.close();
+                                            }
+                                            if first_err.is_none() {
+                                                first_err =
+                                                    Some(invalid("host payload loader panicked"));
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if let Some(error) = first_err {
-                                return Err(error);
-                            }
-                            Ok(flagged_per_rank)
-                        })
+                                if let Some(error) = first_err {
+                                    return Err(error);
+                                }
+                                Ok(flagged_per_rank)
+                            },
+                        )
                     },
                     |(model, cores)| {
                         model.parallel(cores, files, |rank, core, _| {
@@ -2494,17 +2591,9 @@ impl NativeModel {
                     },
                     |(model, cores), stage_progress| prepare_caches(model, cores, stage_progress),
                     |(model, cores), host_flagged| {
-                        for ((rank, core), flagged) in model
-                            .ranks
-                            .iter_mut()
-                            .zip(cores.iter())
-                            .zip(host_flagged)
-                        {
-                            rank.record_peer_tables(
-                                flagged
-                                    .into_iter()
-                                    .map(|idx| core.allocations[idx].name.clone()),
-                            );
+                        for (rank, scanned) in model.ranks.iter_mut().zip(host_flagged) {
+                            rank.record_peer_tables(scanned.peer_spans);
+                            rank.record_unready_tables(scanned.unready_spans);
                         }
                         model.parallel(cores, files, |rank, core, _| {
                             rank.apply_payload_relocations(core)
@@ -3163,6 +3252,7 @@ impl NativeModel {
                         exec,
                         &rank.allocations,
                         &device_pool_allocations,
+                        &rank.completed_early_tuning_graphs,
                     )?;
                     let wake_tuning_graphs = resolve_wake_tuning_graphs(
                         exec,
@@ -3227,12 +3317,24 @@ impl NativeModel {
                 }
             }
 
+            let cold_wake_graphs = std::mem::take(&mut rank.cold_wake_tuning_graphs);
+            let cold_wake = if cold_wake_graphs.is_empty() {
+                None
+            } else {
+                Some(super::sleep::ColdWakeReplayPlan {
+                    graphs: cold_wake_graphs,
+                    reference_addresses: rank.fixed_reference_addresses(),
+                    compute_partition: rank.compute_partition_cluster(),
+                    device_sms: rank.device_sm_count()?,
+                })
+            };
             let reload_plan = super::sleep::DeviceReloadPlan {
                 source_path: source_path.to_path_buf(),
                 device_plan,
                 relocations,
                 capacity_target,
                 tuning_output_spans,
+                cold_wake,
             };
             let vmm = super::sleep::RankVmmState::from_rank(
                 rank,
@@ -3294,21 +3396,28 @@ fn collect_device_pool_allocations(
 }
 
 /// Collect device allocations backed by `memory_capacity` or startup tuning outputs, together
-/// with tuning output byte spans, excluding reloadable `DEVICE_POOL` slabs from both sets so
-/// neither level-1 nor level-2 sleep copies pool bytes into host backups or restores stale bytes
-/// over zeroed pools on wake.
+/// with producer-tagged tuning output byte spans, excluding reloadable `DEVICE_POOL` slabs from
+/// both sets so neither level-1 nor level-2 sleep copies pool bytes into host backups or restores
+/// stale bytes over zeroed pools on wake.
 fn collect_sleep_buffer_metadata(
     exec: &super::protobuf::wire::Execution,
     allocations: &std::collections::HashMap<String, super::Storage>,
     device_pool_allocations: &HashSet<String>,
-) -> Result<(HashSet<String>, Vec<(u64, usize)>)> {
+    completed_early_tuning_graphs: &HashSet<String>,
+) -> Result<(HashSet<String>, Vec<super::sleep::TuningOutputSpan>)> {
     let mut payload_backed = HashSet::new();
     let mut tuning_output_spans = Vec::new();
-    let tuning_output_names: HashSet<&str> = exec
-        .tuning_graphs
-        .iter()
-        .flat_map(|g| g.outputs.iter().map(String::as_str))
-        .collect();
+    let mut tuning_output_replayed: std::collections::HashMap<&str, bool> =
+        std::collections::HashMap::new();
+    for graph in &exec.tuning_graphs {
+        let replayed = completed_early_tuning_graphs.contains(&graph.name);
+        for output in &graph.outputs {
+            tuning_output_replayed
+                .entry(output.as_str())
+                .and_modify(|existing| *existing &= replayed)
+                .or_insert(replayed);
+        }
+    }
     for buffer in &exec.buffers {
         let Some(reference) = buffer.reference.as_ref() else {
             continue;
@@ -3325,12 +3434,16 @@ fn collect_sleep_buffer_metadata(
         if buffer.name == "memory_capacity" {
             payload_backed.insert(reference.allocation.clone());
         }
-        if tuning_output_names.contains(buffer.name.as_str()) {
+        if let Some(&replayed_on_cold_wake) = tuning_output_replayed.get(buffer.name.as_str()) {
             payload_backed.insert(reference.allocation.clone());
             let nbytes = super::protobuf::size(buffer.nbytes)?;
             let offset = super::protobuf::size(reference.offset)?;
             if nbytes > 0 && offset.saturating_add(nbytes) <= storage.nbytes {
-                tuning_output_spans.push((storage.address + offset as u64, nbytes));
+                tuning_output_spans.push(super::sleep::TuningOutputSpan {
+                    address: storage.address + offset as u64,
+                    nbytes,
+                    replayed_on_cold_wake,
+                });
             }
         }
     }
@@ -4660,7 +4773,7 @@ mod identity_tests {
                     &cancel,
                     Some(&gate),
                     &[],
-                    1,
+                    &[],
                 )
             },
             |_| Ok(()),
@@ -4770,11 +4883,13 @@ mod identity_tests {
             chunks: Vec::new(),
             readers: 4,
             scratch_slots: 0,
+            scan_spans: Vec::new(),
         };
         let scratch_plan = super::super::payload::HostLoadPlan {
             chunks: Vec::new(),
             readers: 4,
             scratch_slots: 1,
+            scan_spans: Vec::new(),
         };
         assert!(can_overlap_cache_sizing(false, std::slice::from_ref(&scratch_plan)));
         assert!(can_overlap_cache_sizing(true, std::slice::from_ref(&direct_only_plan)));
@@ -4834,7 +4949,7 @@ mod identity_tests {
                         &cancel,
                         Some(&gate),
                         &[],
-                        1,
+                        &[],
                     )
                 };
                 // BouncePool has now dropped and released its scratch mapping.
@@ -5105,14 +5220,71 @@ mod identity_tests {
             },
         );
 
+        let no_early = HashSet::new();
         let (payload_backed, tuning_spans) =
-            collect_sleep_buffer_metadata(&exec, &allocations, &pools).unwrap();
+            collect_sleep_buffer_metadata(&exec, &allocations, &pools, &no_early).unwrap();
         assert!(payload_backed.contains("capacity_alloc"));
         assert!(payload_backed.contains("weights"));
         assert!(!payload_backed.contains("scratch_alloc"));
         assert!(!payload_backed.contains("pool_by_capacity"));
         assert!(!payload_backed.contains("pool_by_channel"));
-        assert_eq!(tuning_spans, vec![(0x10_0040, 256)]);
+        assert_eq!(
+            tuning_spans,
+            vec![super::super::sleep::TuningOutputSpan {
+                address: 0x10_0040,
+                nbytes: 256,
+                replayed_on_cold_wake: false,
+            }]
+        );
+
+        // When a producer completed early, only its output span is tagged `replayed_on_cold_wake`,
+        // even if a deferred producer's output overlaps the exact same device byte range.
+        let mut mixed_exec = exec.clone();
+        mixed_exec.buffers.push(wire::Buffer {
+            name: "deferred_overlap_out".into(),
+            dtype: "uint8".into(),
+            shape: vec![128],
+            strides: vec![1],
+            nbytes: 128,
+            reference: Some(wire::Reference {
+                allocation: "weights".into(),
+                offset: 64,
+            }),
+        });
+        mixed_exec.tuning_graphs.push(wire::TuningGraph {
+            name: "deferred_tuner".into(),
+            outputs: vec!["deferred_overlap_out".into()],
+            status_buffer: "deferred_status".into(),
+        });
+        let early_set: HashSet<String> = [exec.tuning_graphs[0].name.clone()].into();
+        let (_, mixed_spans) =
+            collect_sleep_buffer_metadata(&mixed_exec, &allocations, &pools, &early_set).unwrap();
+        assert_eq!(
+            mixed_spans,
+            vec![
+                super::super::sleep::TuningOutputSpan {
+                    address: 0x10_0040,
+                    nbytes: 256,
+                    replayed_on_cold_wake: true,
+                },
+                super::super::sleep::TuningOutputSpan {
+                    address: 0x10_0040,
+                    nbytes: 128,
+                    replayed_on_cold_wake: false,
+                },
+            ]
+        );
+
+        // Even if a synthetic core ever listed the same output buffer name on both an early and a
+        // deferred tuning graph, tagging fails closed to `replayed_on_cold_wake = false`.
+        let mut shared_name_exec = mixed_exec.clone();
+        shared_name_exec.tuning_graphs[1]
+            .outputs
+            .push(exec.tuning_graphs[0].outputs[0].clone());
+        let (_, shared_name_spans) =
+            collect_sleep_buffer_metadata(&shared_name_exec, &allocations, &pools, &early_set)
+                .unwrap();
+        assert!(shared_name_spans.iter().all(|s| !s.replayed_on_cold_wake));
     }
 
     #[test]

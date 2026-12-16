@@ -44,6 +44,9 @@ pub(super) struct StridedInitializer {
     pub record_stride: usize,
     pub record_count: usize,
     pub fields: Vec<StridedField>,
+    /// True when authenticated as a `Weights` or `TunedWeights` payload (pure numeric weight
+    /// bytes by core-format contract, never pointer tables).
+    pub is_weight_payload: bool,
 }
 
 #[derive(Debug)]
@@ -167,6 +170,9 @@ pub(super) struct Source {
     pub resource: String,
     pub offset: u64,
     pub nbytes: u64,
+    /// True when authenticated as a `Weights` or `TunedWeights` payload (pure numeric weight
+    /// bytes by core-format contract, never pointer tables).
+    pub is_weight_payload: bool,
 }
 
 /// Where one authenticated payload lives in an opened container, as resolved by the core
@@ -515,7 +521,7 @@ pub(super) enum Node {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Edge {
     pub source: usize,
     pub destination: usize,
@@ -1289,11 +1295,13 @@ mod tests {
                 resource: "a".into(),
                 offset: 0,
                 nbytes: 128,
+                is_weight_payload: false,
             },
             Source {
                 resource: "b".into(),
                 offset: 0,
                 nbytes: 128,
+                is_weight_payload: false,
             },
         ];
         value.allocations[0].relocations = vec![relocation(0)];
@@ -1307,11 +1315,13 @@ mod tests {
                 resource: "a".into(),
                 offset: 0,
                 nbytes: 128,
+                is_weight_payload: false,
             },
             Source {
                 resource: "b".into(),
                 offset: 0,
                 nbytes: 128,
+                is_weight_payload: false,
             },
         ];
         value.allocations[0].relocations = vec![relocation(128)];
@@ -1446,6 +1456,7 @@ mod tests {
             offset: 0,
             record_stride: 64,
             record_count: 4,
+            is_weight_payload: false,
             fields: vec![
                 StridedField {
                     allocation: "w1".into(),
@@ -1511,6 +1522,7 @@ mod tests {
             offset: 0,
             record_stride: 256,
             record_count: 4,
+            is_weight_payload: false,
             fields: vec![StridedField {
                 allocation: "experts".into(),
                 destination_offset,

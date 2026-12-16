@@ -1832,6 +1832,10 @@ pub(super) fn payload_rank(
             .as_ref()
             .ok_or_else(|| invalid("initializer source has no slice"))?;
         let key = span_for(format!("initializer/{index}"), use_)?;
+        let is_weight_payload = matches!(
+            payload::PayloadRole::try_from(use_.role),
+            Ok(payload::PayloadRole::Weights | payload::PayloadRole::TunedWeights)
+        );
         by_allocation
             .entry(initializer.allocation.as_str())
             .or_default()
@@ -1842,6 +1846,7 @@ pub(super) fn payload_rank(
                     resource: key,
                     offset: 0,
                     nbytes: slice.nbytes,
+                    is_weight_payload,
                 },
             ));
     }
@@ -2006,12 +2011,17 @@ pub(super) fn payload_rank(
                 inner_destination_stride,
             });
         }
+        let is_weight_payload = matches!(
+            payload::PayloadRole::try_from(source_use.role),
+            Ok(payload::PayloadRole::Weights | payload::PayloadRole::TunedWeights)
+        );
         strided_initializers.push(StridedInitializer {
             resource,
             offset: 0,
             record_stride: size(strided.record_stride)?,
             record_count: size(strided.record_count)?,
             fields,
+            is_weight_payload,
         });
     }
 
@@ -2181,11 +2191,13 @@ mod payload_tests {
                     resource: "initializer/1".into(),
                     offset: 0,
                     nbytes: 4096,
+                    is_weight_payload: true,
                 },
                 Source {
                     resource: "initializer/0".into(),
                     offset: 0,
                     nbytes: 4096,
+                    is_weight_payload: true,
                 },
             ]
         );
