@@ -128,6 +128,10 @@ fn sixteen_bit_png_modes_match_pillow() {
 }
 
 fn exif(value: u16, little: bool) -> Vec<u8> {
+    exif_typed(3, u32::from(value), little)
+}
+
+fn exif_typed(kind: u16, value: u32, little: bool) -> Vec<u8> {
     let u16_bytes = |n: u16| {
         if little {
             n.to_le_bytes()
@@ -151,10 +155,17 @@ fn exif(value: u16, little: bool) -> Vec<u8> {
     data.extend(u32_bytes(8));
     data.extend(u16_bytes(1));
     data.extend(u16_bytes(0x112));
-    data.extend(u16_bytes(3));
+    data.extend(u16_bytes(kind));
     data.extend(u32_bytes(1));
-    data.extend(u16_bytes(value));
-    data.extend([0; 6]);
+    // A count-one value field holds a SHORT in its first two bytes and a LONG in
+    // all four.
+    if kind == 3 {
+        data.extend(u16_bytes(value as u16));
+        data.extend([0; 2]);
+    } else {
+        data.extend(u32_bytes(value));
+    }
+    data.extend([0; 4]);
     data
 }
 
@@ -326,15 +337,22 @@ fn gif_limits_and_malformed_or_animated_inputs_are_rejected() {
 #[test]
 fn exif_reads_both_endian_orders_and_rejects_ambiguous_or_truncated_orientation() {
     for little in [false, true] {
-        for value in 1..=8 {
-            let data = exif(value, little);
-            assert_eq!(orientation::exif_orientation(&data).unwrap(), value);
-            for end in 0..data.len() {
-                assert!(orientation::exif_orientation(&data[..end]).is_err());
+        for kind in [3, 4] {
+            for value in 1..=8 {
+                let data = exif_typed(kind, u32::from(value), little);
+                assert_eq!(orientation::exif_orientation(&data).unwrap(), value);
+                for end in 0..data.len() {
+                    assert!(orientation::exif_orientation(&data[..end]).is_err());
+                }
             }
-        }
-        for value in [0, 9, u16::MAX] {
-            assert!(orientation::exif_orientation(&exif(value, little)).is_err());
+            // Pillow's exif_transpose ignores orientation values outside 1..=8,
+            // such as the 0 that Samsung screenshots write as LONG.
+            for value in [0, 9, u32::from(u16::MAX), u32::MAX] {
+                assert_eq!(
+                    orientation::exif_orientation(&exif_typed(kind, value, little)).unwrap(),
+                    1
+                );
+            }
         }
     }
     for (offset, values) in [
@@ -342,7 +360,7 @@ fn exif_reads_both_endian_orders_and_rejects_ambiguous_or_truncated_orientation(
         (2, vec![0, 0]),
         (4, vec![255; 4]),
         (8, vec![255; 2]),
-        (12, vec![4, 0]),
+        (12, vec![5, 0]),
         (14, vec![2, 0, 0, 0]),
     ] {
         let mut data = exif(1, true);
@@ -354,6 +372,63 @@ fn exif_reads_both_endian_orders_and_rejects_ambiguous_or_truncated_orientation(
     let entry = duplicate[10..22].to_vec();
     duplicate.splice(22..22, entry);
     assert!(orientation::exif_orientation(&duplicate).is_err());
+}
+
+#[test]
+fn samsung_style_long_orientation_decodes_instead_of_rejecting() {
+    // Samsung One UI screenshots write IFD0 with ImageWidth, ImageLength,
+    // Software, the Exif sub-IFD pointer, and finally the orientation as a
+    // count-one LONG, in that entry order, with value 0.
+    let samsung_tiff = |value: u32| -> Vec<u8> {
+        let entry = |tag: u16, kind: u16, count: u32, value: u32| -> [u8; 12] {
+            let mut bytes = [0; 12];
+            bytes[..2].copy_from_slice(&tag.to_be_bytes());
+            bytes[2..4].copy_from_slice(&kind.to_be_bytes());
+            bytes[4..8].copy_from_slice(&count.to_be_bytes());
+            bytes[8..12].copy_from_slice(&value.to_be_bytes());
+            bytes
+        };
+        let ifd0_entries = [
+            entry(0x0100, 3, 1, 1080),
+            entry(0x0101, 3, 1, 577),
+            entry(0x0131, 2, 39, 92),
+            entry(0x8769, 4, 1, 74),
+            entry(0x0112, 4, 1, value),
+        ];
+        let exif_ifd = [entry(0x9003, 2, 20, 131)];
+        let mut data = b"MM".to_vec();
+        data.extend(42u16.to_be_bytes());
+        data.extend(8u32.to_be_bytes());
+        data.extend(u16::try_from(ifd0_entries.len()).unwrap().to_be_bytes());
+        data.extend(ifd0_entries.concat());
+        data.extend(0u32.to_be_bytes());
+        data.extend(u16::try_from(exif_ifd.len()).unwrap().to_be_bytes());
+        data.extend(exif_ifd.concat());
+        data.extend(0u32.to_be_bytes());
+        data.extend([b'2'; 38]);
+        data.push(0);
+        data.extend([b'2'; 19]);
+        data.push(0);
+        data
+    };
+    let jpeg_with_exif = |tiff: &[u8]| -> Vec<u8> {
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1];
+        jpeg.extend(u16::try_from(tiff.len() + 8).unwrap().to_be_bytes());
+        jpeg.extend(b"Exif\0\0");
+        jpeg.extend(tiff);
+        jpeg.extend([0xff, 0xd9]);
+        jpeg
+    };
+    assert_eq!(orientation::exif_orientation(&samsung_tiff(0)).unwrap(), 1);
+    assert_eq!(
+        orientation::jpeg_orientation(&jpeg_with_exif(&samsung_tiff(0))).unwrap(),
+        1
+    );
+    assert_eq!(orientation::exif_orientation(&samsung_tiff(6)).unwrap(), 6);
+    assert_eq!(
+        orientation::jpeg_orientation(&jpeg_with_exif(&samsung_tiff(6))).unwrap(),
+        6
+    );
 }
 
 #[test]
@@ -416,7 +491,7 @@ fn malformed_png_exif_is_rejected() {
     let mut info = png::Info::with_size(1, 1);
     info.color_type = png::ColorType::Rgb;
     info.bit_depth = png::BitDepth::Eight;
-    info.exif_metadata = Some(std::borrow::Cow::Owned(exif(9, true)));
+    info.exif_metadata = Some(std::borrow::Cow::Owned(exif_typed(5, 1, true)));
     let mut bytes = vec![];
     {
         let encoder = png::Encoder::with_info(&mut bytes, info).unwrap();
