@@ -116,12 +116,15 @@
 [ ] Qualify prompt scoring on remaining recipes and cache lifecycles;
     see docs/logprobs-design.md#prompt-scoring for contract and numerical limits.
 
-[ ] Measure cross-host rank handoff polling and completion yielding across
-    physical multi-host clusters: CPU time, request p99, and complete-round
-    latency under active and idle workloads (scripts/benchmark_rank_handoff.py
-    and the 4-GPU loopback TCP harness cover single-host loopback TCP and
-    synthetic 10 ms tests; physical multi-host serving remains unmeasured).
-    See helios/src/execution/parallel.rs and performance-work.md.
+[ ] Measure cross-host rank handoff polling and completion yielding beyond
+    two-host GB10 ConnectX-7 TP2 serving: 3+/4-node physical clusters (direct
+    and switched) and direct end-to-end cross-rank complete-round wire latency
+    separate from Prometheus GPU-only and scheduler-execution timings
+    (scripts/benchmark_rank_handoff.py covers single-host loopback TCP and
+    two-host GB10 TP2 DeepSeek-V4.1-Flash active decode, active prefill, and
+    15 s idle serving where rank-handoff threads use 20 ms/15 s on rank zero
+    and 0 ms/15 s on rank one while idle, and 10 ms sys over 2.82 s active
+    decode). See helios/src/execution/parallel.rs and performance-work.md.
 
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
