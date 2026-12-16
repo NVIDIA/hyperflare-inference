@@ -622,6 +622,9 @@ pub(super) fn vision_json(
                 "pooling_kernel_size": c.pooling_kernel_size, "max_soft_tokens": c.max_soft_tokens}),
             Profile::Glm(_) => json!({"profile": "glm"}),
             Profile::PaddedGrid(_) => json!({"profile": "padded_grid"}),
+            Profile::WindowedPatch(c) => {
+                json!({"profile": "windowed_patch", "max_image_tokens": c.max_image_tokens})
+            }
         }
     });
     let mut value = json!({

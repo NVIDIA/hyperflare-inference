@@ -90,7 +90,18 @@ def test_prepare_frontend_uses_spec_default_preprocessor_and_rejects_raw_strings
 def test_image_processor_spec_rejects_unknown_profile_and_invalid_mimo_payload():
     with pytest.raises(ValueError, match="unsupported image preprocessing profile"):
         ImageProcessorSpec(profile="unknown_profile")
-    assert {"padded_grid", "glm", "radio", "moonvit", "deepseek_row_major", "deepseek4", "qwen", "mimo", "area_budget"} == IMAGE_PROFILES
+    assert {
+        "padded_grid",
+        "glm",
+        "radio",
+        "moonvit",
+        "deepseek_row_major",
+        "deepseek4",
+        "qwen",
+        "mimo",
+        "area_budget",
+        "windowed_patch",
+    } == IMAGE_PROFILES
     bad_mimo = ImageProcessorSpec(
         profile="mimo",
         extract=lambda image, model: {
@@ -102,3 +113,87 @@ def test_image_processor_spec_rejects_unknown_profile_and_invalid_mimo_payload()
     )
     with pytest.raises(ValueError, match="resize area"):
         image_settings({}, {}, bad_mimo)
+    for bad_rgb, match in [
+        ({"image_mean": [1e39, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}, "image_mean"),
+        ({"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 1e-50, 0.5]}, "image_std"),
+    ]:
+        bad_mimo_rgb = ImageProcessorSpec(
+            profile="mimo",
+            extract=lambda image, model, rgb=bad_rgb: {
+                "min_pixels": 50,
+                "max_pixels": 100,
+                **rgb,
+            },
+        )
+        with pytest.raises(ValueError, match=match):
+            image_settings({}, {}, bad_mimo_rgb)
+
+
+def test_windowed_patch_image_payload_validation():
+    base_payload = {
+        "max_image_tokens": 4096,
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5],
+    }
+    envelope_payload = {
+        **base_payload,
+        "envelope": {
+            "start_token": "<|image_start|>",
+            "end_token": "<|image_end|>",
+        },
+    }
+    base_spec = ImageProcessorSpec(profile="windowed_patch", extract=lambda image, model: base_payload)
+    assert image_settings({}, {}, base_spec) == {"windowed_patch": base_payload}
+    envelope_spec = ImageProcessorSpec(profile="windowed_patch", extract=lambda image, model: envelope_payload)
+    assert image_settings({}, {}, envelope_spec) == {"windowed_patch": envelope_payload}
+
+    bad_payloads = [
+        ({**envelope_payload, "patch_size": 14}, "windowed_patch image payload"),
+        ({**envelope_payload, "image_token": "<|patch|>"}, "windowed_patch image payload"),
+        ({**base_payload, "start_token": "<|image_start|>"}, "windowed_patch image payload"),
+        ({**base_payload, "end_token": "<|image_end|>"}, "windowed_patch image payload"),
+        ({**base_payload, "start_token": "<|image_start|>", "end_token": "<|image_end|>"}, "windowed_patch image payload"),
+        ({**base_payload, "envelope": None}, "windowed_patch envelope"),
+        ({**base_payload, "envelope": {"start_token": "<|image_start|>"}}, "windowed_patch envelope"),
+        ({**base_payload, "envelope": {"end_token": "<|image_end|>"}}, "windowed_patch envelope"),
+        (
+            {
+                **base_payload,
+                "envelope": {
+                    "start_token": "<|image_start|>",
+                    "end_token": "<|image_end|>",
+                    "image_token": "<|patch|>",
+                },
+            },
+            "windowed_patch envelope",
+        ),
+        ({**base_payload, "max_image_tokens": 0}, "max_image_tokens"),
+        ({**base_payload, "max_image_tokens": 2**64}, "max_image_tokens"),
+        ({**base_payload, "max_image_tokens": True}, "max_image_tokens"),
+        ({**base_payload, "image_mean": [1e39, 0.5, 0.5]}, "image_mean"),
+        ({**base_payload, "image_mean": [1e38, 0.5, 0.5]}, "image_mean"),
+        ({**base_payload, "image_std": [0.5, 0.0, 0.5]}, "image_std"),
+        ({**base_payload, "image_std": [0.5, 1e-50, 0.5]}, "image_std"),
+        ({**base_payload, "image_std": [0.5, 1e-45, 0.5]}, "image_std"),
+        ({**base_payload, "image_std": [0.5, 1e-39, 0.5]}, "image_std"),
+        ({**base_payload, "image_mean": [-1e36, 0.5, 0.5], "image_std": [1e-5, 0.5, 0.5]}, "image_std"),
+        (
+            {**base_payload, "envelope": {"start_token": "", "end_token": "<|image_end|>"}},
+            "start_token",
+        ),
+        (
+            {**base_payload, "envelope": {"start_token": "<|image_start|>", "end_token": ""}},
+            "end_token",
+        ),
+        (
+            {
+                **base_payload,
+                "envelope": {"start_token": "<|image_start|>", "end_token": "<|image_start|>"},
+            },
+            "envelope tokens",
+        ),
+    ]
+    for payload, match in bad_payloads:
+        bad_spec = ImageProcessorSpec(profile="windowed_patch", extract=lambda image, model, p=payload: p)
+        with pytest.raises(ValueError, match=match):
+            image_settings({}, {}, bad_spec)

@@ -344,7 +344,7 @@ and readmission, and packing verifies bit-exact agreement on every upload.
 
 ## Frontend implementations
 
-Independent enums in `proto/runtime_core.proto` (lines 455–501) select tool
+Independent enums in `proto/runtime_core.proto` (lines 491–539) select tool
 parsers, reasoning parsers, image preparation, and image layouts as reusable
 algorithms. `TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
 `close` delimiters; `DSML` pairs only with fixed `<think>`/`</think>` or no
@@ -363,15 +363,20 @@ a trailing generation header and rejecting continuation), and the TML encoder
 (deciding from control token IDs and tokenizing request text as ordinary) record
 no ordinary ranges. Image layout data declares feature IDs and atomic spans;
 layout code produces positions, mappings, and vision tensors for generic packing.
-For `Bracketed` vision cores, server bootstrap and `Server::start` verify
-`image_preparation` parity, check `patch_features` and `patches_per_feature`,
-require `frontend.image_tokens` (using its pairwise-distinct `feature_token`,
-`span.start_token`, and `span.end_token` directly when `span` is declared, and
-requiring a processor with envelope token strings only when `span` is absent),
-require `image_tokens.span` whenever graphs bind `ImageLeftContext` or
-`ImageRightContext`, bound the maximum image envelope (`max_image_tokens + 2`)
-against `prefill_chunk_size` and `span.max_tokens`, and verify/cache any
+For `Bracketed` and `Windowed` vision cores, server bootstrap and
+`Server::start` verify `image_preparation` parity, check `patch_features` and
+`patches_per_feature`, require `frontend.image_tokens` (using its
+pairwise-distinct `feature_token`, `span.start_token`, and `span.end_token`
+directly when `span` is declared—rejecting marker-only processor envelopes in
+that mode—and requiring a processor with envelope token strings only when
+`span` is absent), require `image_tokens.span` whenever graphs bind
+`ImageLeftContext` or `ImageRightContext`, bound the maximum atomic image
+envelope (`max_image_tokens + 2`) against `prefill_chunk_size` and
+`span.max_tokens` when `span` is declared, and verify/cache any
 processor-declared envelope token strings against the loaded tokenizer IDs.
+`WINDOWED_IMAGE_LAYOUT` stages per-capacity `vision_cu_window_seqlens` and
+`vision_reverse_index` tensors alongside `WINDOWED_PATCH_IMAGE_PREPARATION`
+(`ImagePreparationKind = 12`, `ImageSettings.windowed_patch = 12`).
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool

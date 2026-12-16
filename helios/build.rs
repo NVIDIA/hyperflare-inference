@@ -79,6 +79,10 @@ fn main() {
                 ".flare.runtime.VisionCapacity.patch_features",
                 "#[serde(default)]",
             )
+            .field_attribute(
+                ".flare.runtime.WindowedPatchImageSettings.envelope",
+                "#[serde(default)]",
+            )
             .compile_protos(&["proto/runtime_core.proto"], &["proto"])
             .expect("compile runtime core protobuf schema");
         // The payload schema imports the execution schema and refers to the generated types

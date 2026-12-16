@@ -16,10 +16,12 @@ pub(crate) struct ResolvedEnvelope {
 }
 
 /// Start/feature/end token envelope (`image_token`, `start_token`, `end_token`)
-/// used by string-configured envelope profiles such as `PatchMerge`.
+/// used by string-configured envelope profiles (`PatchMerge` full envelopes and
+/// `WindowedPatch` marker-only envelopes where `image_token` is supplied by
+/// `FrontendContract.image_tokens.feature_token`).
 #[derive(Clone)]
 pub(crate) struct Envelope {
-    image_token: String,
+    image_token: Option<String>,
     start_token: String,
     end_token: String,
     resolved: Option<ResolvedEnvelope>,
@@ -37,20 +39,50 @@ impl Envelope {
             return Err("invalid image envelope tokens".into());
         }
         Ok(Self {
-            image_token,
+            image_token: Some(image_token),
             start_token,
             end_token,
             resolved: None,
         })
     }
 
-    pub(super) fn resolve(&self, frontend: &Frontend) -> Result<ResolvedEnvelope> {
-        if let Some(resolved) = self.resolved {
+    pub(super) fn load_markers(start_token: String, end_token: String) -> Result<Self> {
+        if start_token.is_empty() || end_token.is_empty() || start_token == end_token {
+            return Err("invalid image envelope tokens".into());
+        }
+        Ok(Self {
+            image_token: None,
+            start_token,
+            end_token,
+            resolved: None,
+        })
+    }
+
+    pub(crate) fn is_marker_only(&self) -> bool {
+        self.image_token.is_none()
+    }
+
+    pub(super) fn resolve(
+        &self,
+        frontend: &Frontend,
+        feature_token: Option<u32>,
+    ) -> Result<ResolvedEnvelope> {
+        if let Some(resolved) = self.resolved
+            && (!self.is_marker_only() || feature_token.is_none_or(|id| id == resolved.image_id))
+        {
             return Ok(resolved);
         }
-        let image_ids = frontend.encode(&self.image_token, false)?;
-        let [image_id] = image_ids.as_slice() else {
-            return Err("image placeholder must encode one token".into());
+        let image_id = match &self.image_token {
+            Some(image_token) => {
+                let image_ids = frontend.encode(image_token, false)?;
+                let [image_id] = image_ids.as_slice() else {
+                    return Err("image placeholder must encode one token".into());
+                };
+                *image_id
+            }
+            None => {
+                feature_token.ok_or("bracketed image layout requires a prepared feature token")?
+            }
         };
         let envelope_id = |marker: &str| -> Result<u32> {
             let ids = frontend.encode(marker, false)?;
@@ -61,19 +93,23 @@ impl Envelope {
         };
         let start_id = envelope_id(&self.start_token)?;
         let end_id = envelope_id(&self.end_token)?;
-        if *image_id == start_id || *image_id == end_id || start_id == end_id {
+        if image_id == start_id || image_id == end_id || start_id == end_id {
             return Err("image envelope tokens must encode distinct token IDs".into());
         }
         Ok(ResolvedEnvelope {
-            image_id: *image_id,
+            image_id,
             start_id,
             end_id,
         })
     }
 
-    pub(super) fn bind_frontend(&mut self, frontend: &Frontend) -> Result<ResolvedEnvelope> {
+    pub(super) fn bind_frontend(
+        &mut self,
+        frontend: &Frontend,
+        feature_token: Option<u32>,
+    ) -> Result<ResolvedEnvelope> {
         self.resolved = None;
-        let resolved = self.resolve(frontend)?;
+        let resolved = self.resolve(frontend, feature_token)?;
         self.resolved = Some(resolved);
         Ok(resolved)
     }
@@ -84,7 +120,7 @@ impl Envelope {
         prompt_token_ids: &[u32],
         images: &ProcessedImages,
     ) -> Result<ImagePrompt> {
-        let resolved = self.resolve(frontend)?;
+        let resolved = self.resolve(frontend, None)?;
         let placeholder_count = prompt_token_ids
             .iter()
             .filter(|id| **id == resolved.image_id)
@@ -184,7 +220,6 @@ impl Processor {
             .min(self.patches.limits.max_patches_per_image / (MERGE * MERGE))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

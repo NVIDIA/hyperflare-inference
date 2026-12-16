@@ -268,8 +268,9 @@ The `images` feature provides `frontend::images::ImageProcessor` (enabling
 remote URLs are unsupported). Typed core metadata selects preparation profile
 and layout independently across Qwen, MiMo, patch-merge, DeepSeek, DeepSeek
 row-major, MoonViT, Step, RADIO, GLM, padded-grid
-(`ImagePreparationKind::PaddedGrid`), and area-budget
-(`ImagePreparationKind::AreaBudget`).
+(`ImagePreparationKind::PaddedGrid`), area-budget
+(`ImagePreparationKind::AreaBudget`), and windowed-patch
+(`ImagePreparationKind::WindowedPatch`).
 
 Decoding enforces encoded-byte and pixel limits before allocation and matches
 Pillow parity without running Pillow at serving time: baseline/progressive
@@ -294,11 +295,17 @@ Pillow's decoded-image compositing) to multiples of
 `patch_size * pooling_kernel_size`, packs interleaved `(y, x, channel)`
 float32 patch vectors scaled by `1/255` with width reported via
 `ImageProcessor::patch_features()` (`3 * patch_size²`), and emits `[x, y]`
-patch coordinates. `ImageLayoutKind::Bracketed` expands the start/feature/end
-token envelope, reading distinct token IDs directly from
+patch coordinates. `ImageLayoutKind::Bracketed` and `ImageLayoutKind::Windowed` expand the
+start/feature/end token envelope, reading distinct token IDs directly from
 `FrontendContract.image_tokens` when `span` is declared (and emitting atomic
 spans) while falling back to string-configured envelope tokens on span-less
-profiles such as `PatchMerge`.
+profiles (`PatchMerge` full strings or `WindowedPatch` marker-only `envelope`
+strings paired with `image_tokens.feature_token`). `WindowedPatch` streams
+antialiased Lanczos-3 resampling to factor-28 grids under `max_image_tokens`,
+packs temporal RGB patches (`1176` floats per patch) in 32x32-patch window
+order with four-tap bilinear position-table weights, and pairs with
+`ImageLayoutKind::Windowed` to stage per-capacity `vision_cu_window_seqlens` and
+`vision_reverse_index` tensors.
 
 Resize coefficient generation and integer convolution follow PyTorch's
 [`UpSampleKernel.cpp`](https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/aten/src/ATen/native/cpu/UpSampleKernel.cpp)

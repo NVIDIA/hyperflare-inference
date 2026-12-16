@@ -1574,6 +1574,8 @@ fn vision_upload_selects_source_image_independently_of_destination_feature_offse
         interpolation_indices: (0..8).map(|i| [i, i + 1, i + 2, i + 3]).collect(),
         interpolation_weights: vec![[0.25; 4]; 8],
         cu_seqlens: vec![0, 4, 8],
+        cu_window_seqlens: vec![],
+        reverse_index: vec![],
     };
     for (image, destination) in [(0, 0), (1, 1), (1, 0)] {
         let staging = crate::frontend::images::packing::prepare(
@@ -1585,6 +1587,7 @@ fn vision_upload_selects_source_image_independently_of_destination_feature_offse
             &images,
             image,
             destination,
+            *config.contract.vision.patch_capacities.last().unwrap(),
         )
         .unwrap();
         let uploads = staging.uploads();
@@ -1785,6 +1788,8 @@ fn legacy_bracketed_core_omitting_patch_features_loads_and_stages_1176_wide_pixe
         interpolation_indices: vec![],
         interpolation_weights: vec![],
         cu_seqlens: vec![0, 16],
+        cu_window_seqlens: vec![],
+        reverse_index: vec![],
     };
     let staged = crate::frontend::images::packing::prepare(
         &legacy_config,
@@ -1792,6 +1797,7 @@ fn legacy_bracketed_core_omitting_patch_features_loads_and_stages_1176_wide_pixe
         &images,
         0,
         0,
+        16,
     )
     .unwrap();
     let pixels = staged
