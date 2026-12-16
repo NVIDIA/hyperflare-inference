@@ -724,6 +724,7 @@ def test_core_storage_trim_unused_ignores_partially_occupied_segments_and_binds_
     storage._retention_scope = False
     storage._retained_storage_depth = 0
     storage._allocator = SimpleNamespace(allocator=lambda: "alloc")
+    storage.library = SimpleNamespace(flare_core_error=lambda: None)
     storage.seal_low_window = lambda: None
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -787,6 +788,69 @@ def test_core_storage_trim_unused_ignores_partially_occupied_segments_and_binds_
         storage.trim_unused()
     assert any("pool recreate failed" in note for note in getattr(exc_info.value, "__notes__", ()))
     assert current_dev[0] == 1
+
+    # Sticky native allocator error after empty_cache() raises while still recovering self.pool.
+    storage.pool = pool_a
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "MemPool", fake_mem_pool)
+    sticky_msg = [b"cuMemUnmap failed"]
+    storage.library = SimpleNamespace(
+        flare_core_error=lambda: sticky_msg.pop(0) if sticky_msg else None
+    )
+    with pytest.raises(RuntimeError, match="cuMemUnmap failed"):
+        storage.trim_unused()
+    assert storage.pool is pool_b
+    assert current_dev[0] == 1
+
+    # Unwind/recovery failure inside `with storage:` must not raise IndexError from __exit__.
+    from ignition.preparation.tensor_metadata import NumericStorage
+
+    storage2 = CoreStorage.__new__(CoreStorage)
+    storage2.device, storage2.rank, storage2.world = 0, 0, 1
+    storage2.pool = pool_a
+    storage2.numeric_storage = NumericStorage()
+    storage2._snapshot = lambda: {"mappings": {}}
+    storage2.persistent_regions = []
+    storage2.dynamic_regions = []
+    storage2._preparation_pools = {pool_a.id}
+    storage2._active_scopes = []
+    storage2._nested_pool_depth = 0
+    storage2._retention_scope = False
+    storage2._retained_storage_depth = 0
+    storage2._persistent_arena = None
+    storage2._persistent_model_owned = True
+    storage2._allocator = SimpleNamespace(allocator=lambda: "alloc")
+    storage2.library = SimpleNamespace(flare_core_error=lambda: None)
+    storage2.seal_low_window = lambda: None
+    storage2._device_constant_allocator_cm = lambda: None
+
+    class _FakeScope:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", lambda pool, device=None: _FakeScope())
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, dtype, device: SimpleNamespace(data_ptr=lambda: 0x1000),
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", fake_empty_cache)
+    monkeypatch.setattr(
+        torch.cuda,
+        "MemPool",
+        lambda alloc: (_ for _ in ()).throw(RuntimeError("recreate inside with failed")),
+    )
+    with pytest.raises(RuntimeError, match="empty_cache failed") as with_exc:
+        with storage2:
+            storage2.trim_unused()
+    assert any(
+        "recreate inside with failed" in note
+        for note in getattr(with_exc.value, "__notes__", ())
+    )
+    assert storage2._active_scopes == []
 
 
 def test_capture_forwards_trim_unused_helper_respects_scope_guards():

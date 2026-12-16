@@ -113,7 +113,8 @@ compilation, and `CoreStorage.trim_unused()` rotates the active preparation
 pool outside capture and nested pool scopes whenever wholly-inactive segments
 are cached so `empty_cache()` unmaps their VMM granules while keeping live
 segments in retired pools tracked. Within preparation pools (including retired
-pools with surviving tensors), address candidates must fall within requested sizes; inactive blocks
+pools with surviving tensors), address candidates must fall within requested
+sizes; inactive blocks
 and allocator rounding padding are cleared and excluded from payload reads and
 address scanning. Before export reachability scanning, Ignition marks
 `CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments

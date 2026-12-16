@@ -215,7 +215,11 @@ def test_capture_forwards_trims_unused_storage_at_entry_and_before_capture(monke
     monkeypatch.setattr(capture.torch.cuda, 'graph', record_graph)
 
     def run_case(*, retention_scope=False, retained_depth=0, nested_depth=0):
+        import gc
+
         events.clear()
+        seen_thresholds = []
+        before_threshold = gc.get_threshold()
         storage = SimpleNamespace(
             transient=nullcontext,
             retain_transient_backing=retention,
@@ -224,8 +228,13 @@ def test_capture_forwards_trims_unused_storage_at_entry_and_before_capture(monke
             _nested_pool_depth=nested_depth,
             trim_unused=lambda: events.append('trim_unused') or 0,
         )
+
+        def forward_decode():
+            seen_thresholds.append(gc.get_threshold()[2])
+            events.append('run:decode1')
+
         capture.capture_forwards(
-            {'decode1': lambda: events.append('run:decode1')},
+            {'decode1': forward_decode},
             {'decode1': SimpleNamespace(kind='decode')},
             session=SimpleNamespace(capture=nullcontext),
             device='cuda:0',
@@ -234,6 +243,8 @@ def test_capture_forwards_trims_unused_storage_at_entry_and_before_capture(monke
             warmup_storage=storage,
             compile_decoder=False,
         )
+        assert seen_thresholds and all(t >= 1000 for t in seen_thresholds)
+        assert gc.get_threshold() == before_threshold
         return list(events)
 
     normal = run_case()

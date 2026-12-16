@@ -703,6 +703,8 @@ class CoreStorage:
         scopes.append(scope)
 
     def _exit_pool_scope(self):
+        if not self._active_scopes:
+            return
         scope = self._active_scopes.pop()
         scope.__exit__(None, None, None)
 
@@ -713,20 +715,15 @@ class CoreStorage:
                 return True
         return False
 
-    def _pool_id_for_pointer(self, address, *, snapshot=None):
-        import torch
-
+    def _pointer_in_pool(self, address, pool, *, snapshot=None):
         snapshots = (snapshot,) if snapshot is not None else ()
         for snap in snapshots + (None,):
-            entries = snap if snap is not None else torch.cuda.memory_snapshot(include_traces=False)
-            for segment in entries:
-                if segment.get("device") != self.device:
-                    continue
+            for segment in _pool_memory_snapshot(self.device, pool.id, snapshot=snap):
                 start = segment.get("address", 0)
                 size = segment.get("total_size", 0)
                 if start <= address < start + size:
-                    return tuple(segment.get("segment_pool_id", ()))
-        return None
+                    return True
+        return False
 
     def trim_unused(self):
         """Rotate the active preparation pool to unmap wholly-inactive cached CUDA segments.
@@ -751,10 +748,14 @@ class CoreStorage:
         if self.pool is None:
             return 0
         torch.cuda.synchronize(self.device)
-        gc.collect()
         snapshot = torch.cuda.memory_snapshot(include_traces=False)
-        if not self._has_inactive_pool_segments(self.pool, snapshot=snapshot):
+        if not _pool_memory_snapshot(self.device, self.pool.id, snapshot=snapshot):
             return 0
+        if not self._has_inactive_pool_segments(self.pool, snapshot=snapshot):
+            gc.collect()
+            snapshot = torch.cuda.memory_snapshot(include_traces=False)
+            if not self._has_inactive_pool_segments(self.pool, snapshot=snapshot):
+                return 0
         before_bytes = sum(mapping.nbytes for mapping in self.mappings.values())
         depth = len(self._active_scopes)
         if depth > 0:
@@ -762,19 +763,22 @@ class CoreStorage:
             # so unwinding self._active_scopes cannot violate LIFO order against an inner pool.
             probe = torch.empty((1,), dtype=torch.uint8, device=torch.device("cuda", self.device))
             try:
-                active_pool_id = self._pool_id_for_pointer(probe.data_ptr(), snapshot=snapshot)
+                in_pool = self._pointer_in_pool(probe.data_ptr(), self.pool, snapshot=snapshot)
             finally:
                 del probe
-            if active_pool_id != tuple(self.pool.id):
+            if not in_pool:
                 raise RuntimeError(
                     "cannot trim preparation storage while another CUDA memory pool scope is active"
                 )
-        while self._active_scopes:
-            self._exit_pool_scope()
         try:
+            while self._active_scopes:
+                self._exit_pool_scope()
             self.pool = None
             gc.collect()
             torch.cuda.empty_cache()
+            native_error = self.error
+            if native_error is not None:
+                raise native_error
             self.pool = self._create_pool()
             self._preparation_pools.add(self.pool.id)
             for _ in range(depth):
