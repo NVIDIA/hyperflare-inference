@@ -742,22 +742,16 @@ def test_remote_weight_session_closes_super_when_memfd_creation_fails(tmp_path):
 
 def test_remote_weight_session_reuses_persistent_executor_and_shuts_down_on_close(tmp_path):
     from contextlib import closing
-    from ignition.preparation.remote_weights import RemoteWeightSession
+    from ignition.preparation import remote_weights
 
-    with connected(tmp_path, 4) as (client, _, start):
-        adapter = RemoteWeightSession.__new__(RemoteWeightSession)
-        adapter.source = client
-        adapter._executor = None
-        adapter._executor_workers = 0
-        adapter._reuse_executor = True
-        path = tmp_path / "persistent-exec-buf"
-        adapter.buffer_write = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-        adapter.buffer_read = os.open(path, os.O_RDONLY)
-        closed_super = []
-        with mock.patch(
-            "b12x.loader._checkpoint.DirectWeightSession._close",
-            lambda self: closed_super.append(True),
+    closed_super = []
+    with connected(tmp_path, 4) as (client, _, start), client.activate():
+        manifest = inspect_indexed_checkpoint(client.snapshot)
+        with (
+            mock.patch.object(remote_weights.DirectWeightSession, "__init__", return_value=None),
+            mock.patch.object(remote_weights.DirectWeightSession, "_close", lambda self: closed_super.append(True)),
         ):
+            adapter = remote_weights.RemoteWeightSession(client, manifest, device=0)
             try:
                 for batch_idx in range(2):
                     requests = (
@@ -767,7 +761,10 @@ def test_remote_weight_session_reuses_persistent_executor_and_shuts_down_on_clos
                     with closing(adapter._prefetch(requests)) as received:
                         items = list(received)
                     assert [idx for idx, _ in items] == [0, 1, 2, 3]
-                    assert all(len(content) == 2 for _, content in items)
+                    assert [bytes(content) for _, content in items] == [
+                        bytes((batch_idx * 4 + i, batch_idx * 4 + i + 1))
+                        for i in range(4)
+                    ]
                     if batch_idx == 0:
                         first_executor = adapter._executor
                         assert first_executor is not None
@@ -783,23 +780,28 @@ def test_remote_weight_session_reuses_persistent_executor_and_shuts_down_on_clos
 
 def test_remote_weight_session_persistent_executor_shuts_down_on_abort(tmp_path):
     from contextlib import closing
-    from ignition.preparation.remote_weights import RemoteWeightSession
+    from ignition.preparation import remote_weights
 
     class _AbortDone(Exception):
         pass
 
     with pytest.raises(_AbortDone):
-        with connected(tmp_path, 4) as (client, _, start):
-            adapter = RemoteWeightSession.__new__(RemoteWeightSession)
-            adapter.source = client
-            adapter._executor = None
-            adapter._executor_workers = 0
-            adapter._reuse_executor = True
-            requests = ((("weights.safetensors", start + i, 2, 1, 0), i) for i in range(12))
-            with closing(adapter._prefetch(requests)) as received:
-                idx, content = next(received)
-                assert idx == 0 and len(content) == 2
-            assert adapter._executor is None
-            assert adapter._executor_workers == 0
-            assert not [t for t in threading.enumerate() if t.name.startswith("flare-checkpoint-read")]
-            raise _AbortDone()
+        with connected(tmp_path, 4) as (client, _, start), client.activate():
+            manifest = inspect_indexed_checkpoint(client.snapshot)
+            with (
+                mock.patch.object(remote_weights.DirectWeightSession, "__init__", return_value=None),
+                mock.patch.object(remote_weights.DirectWeightSession, "_close", lambda self: None),
+            ):
+                adapter = remote_weights.RemoteWeightSession(client, manifest, device=0)
+                try:
+                    requests = ((("weights.safetensors", start + i, 2, 1, 0), i) for i in range(12))
+                    with closing(adapter._prefetch(requests)) as received:
+                        idx, content = next(received)
+                        assert idx == 0 and bytes(content) == bytes((0, 1))
+                        assert adapter._executor is not None
+                    assert adapter._executor is None
+                    assert adapter._executor_workers == 0
+                    assert not [t for t in threading.enumerate() if t.name.startswith("flare-checkpoint-read")]
+                finally:
+                    adapter._close()
+                raise _AbortDone()

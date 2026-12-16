@@ -163,10 +163,26 @@ impl Connections {
     }
 }
 
-const RELAY_BUFFER_BYTES: usize = 512 * 1024;
+const MIN_RELAY_BUFFER_BYTES: usize = 8 * 1024;
+const MAX_RELAY_BUFFER_BYTES: usize = 512 * 1024;
+const RELAY_BUFFER_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
-fn copy_buffered(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<u64> {
-    let mut buffer = vec![0u8; RELAY_BUFFER_BYTES];
+/// Keep relay heap bounded across `(world - 1) * streams` bidirectional bridges while
+/// preserving full 512 KiB buffers on typical cluster stream counts.
+fn relay_buffer_bytes(world: usize, streams: usize) -> usize {
+    let copiers = 2usize
+        .saturating_mul(world.saturating_sub(1))
+        .saturating_mul(streams)
+        .max(1);
+    (RELAY_BUFFER_BUDGET_BYTES / copiers).clamp(MIN_RELAY_BUFFER_BYTES, MAX_RELAY_BUFFER_BYTES)
+}
+
+fn copy_buffered(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    buffer_bytes: usize,
+) -> io::Result<u64> {
+    let mut buffer = vec![0u8; buffer_bytes.max(MIN_RELAY_BUFFER_BYTES)];
     let mut total = 0u64;
     loop {
         let read = match reader.read(&mut buffer) {
@@ -186,16 +202,17 @@ fn bridge<A: Read + Write + Send, B: Read + Write + Send>(
     mut right: B,
     mut left_copy: A,
     mut right_copy: B,
+    buffer_bytes: usize,
     stop: impl FnOnce(),
 ) -> Result<(), Failure> {
     thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
         let second = sender.clone();
         let a = scope.spawn(move || {
-            let _ = sender.send(copy_buffered(&mut left, &mut right));
+            let _ = sender.send(copy_buffered(&mut left, &mut right, buffer_bytes));
         });
         let b = scope.spawn(move || {
-            let _ = second.send(copy_buffered(&mut right_copy, &mut left_copy));
+            let _ = second.send(copy_buffered(&mut right_copy, &mut left_copy, buffer_bytes));
         });
         let result = receiver
             .recv()
@@ -302,7 +319,8 @@ fn relay(
     held.lock().unwrap().tcp(&socket)?;
     socket.set_read_timeout(None)?;
     let upstream = upstream(config, topology, destination, stream, held)?;
-    bridge(&socket, &upstream, &socket, &upstream, || {
+    let buffer_bytes = relay_buffer_bytes(config.world, config.streams);
+    bridge(&socket, &upstream, &socket, &upstream, buffer_bytes, || {
         let _ = socket.shutdown(Shutdown::Both);
         let _ = upstream.shutdown(Shutdown::Both);
     })
@@ -322,7 +340,8 @@ fn local(
     }
     socket.set_read_timeout(None)?;
     let upstream = upstream(config, topology, destination, stream, held)?;
-    bridge(&socket, &upstream, &socket, &upstream, || {
+    let buffer_bytes = relay_buffer_bytes(config.world, config.streams);
+    bridge(&socket, &upstream, &socket, &upstream, buffer_bytes, || {
         let _ = socket.shutdown(Shutdown::Both);
         let _ = upstream.shutdown(Shutdown::Both);
     })
@@ -486,14 +505,24 @@ mod tests {
                 Ok(take)
             }
         }
-        let payload: Vec<u8> = (0..(RELAY_BUFFER_BYTES * 2 + 12345))
+        let payload: Vec<u8> = (0..(MAX_RELAY_BUFFER_BYTES * 2 + 12345))
             .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
             .collect();
         let mut reader = ChunkedEintrReader { data: &payload, pos: 0, reads: 0 };
         let mut output = Vec::new();
-        let copied = copy_buffered(&mut reader, &mut output).unwrap();
+        let copied = copy_buffered(&mut reader, &mut output, MAX_RELAY_BUFFER_BYTES).unwrap();
         assert_eq!(copied, payload.len() as u64);
         assert_eq!(output, payload);
+    }
+
+    #[test]
+    fn relay_buffer_bytes_bounds_aggregate_heap_at_high_world_and_stream_counts() {
+        assert_eq!(relay_buffer_bytes(2, 8), MAX_RELAY_BUFFER_BYTES);
+        assert_eq!(relay_buffer_bytes(16, 8), MAX_RELAY_BUFFER_BYTES);
+        assert_eq!(relay_buffer_bytes(2, 64), MAX_RELAY_BUFFER_BYTES);
+        let scaled = relay_buffer_bytes(16, 64);
+        assert!(scaled >= MIN_RELAY_BUFFER_BYTES && scaled < MAX_RELAY_BUFFER_BYTES);
+        assert!(scaled * 2 * 15 * 64 <= RELAY_BUFFER_BUDGET_BYTES);
     }
 
     #[test]

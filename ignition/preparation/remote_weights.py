@@ -207,6 +207,23 @@ class RemoteWeightSession(DirectWeightSession):
                 # The synchronous native reader owns all destination and buffer access until it returns.
                 super()._execute(record)
 
+    def _acquire_executor(self, workers):
+        if getattr(self, "_reuse_executor", False):
+            existing = getattr(self, "_executor", None)
+            if existing is None or getattr(self, "_executor_workers", 0) != workers:
+                self._release_executor()
+                self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="flare-checkpoint-read")
+                self._executor_workers = workers
+            return self._executor, False
+        return ThreadPoolExecutor(max_workers=workers, thread_name_prefix="flare-checkpoint-read"), True
+
+    def _release_executor(self, *, cancel_futures=False):
+        executor = getattr(self, "_executor", None)
+        self._executor = None
+        self._executor_workers = 0
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=cancel_futures)
+
     def _prefetch(self, requests):
         """Hold at most one bounded read per channel; native destination writes stay serial."""
         workers = self.source.streams
@@ -215,17 +232,7 @@ class RemoteWeightSession(DirectWeightSession):
                 yield record, None if request is None else self.source.read(*request)
             return
         pending = deque()
-        if getattr(self, "_reuse_executor", False):
-            if getattr(self, "_executor", None) is None or getattr(self, "_executor_workers", 0) != workers:
-                if getattr(self, "_executor", None) is not None:
-                    self._executor.shutdown(wait=True)
-                self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="flare-checkpoint-read")
-                self._executor_workers = workers
-            executor = self._executor
-            owns_executor = False
-        else:
-            executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="flare-checkpoint-read")
-            owns_executor = True
+        executor, owns_executor = self._acquire_executor(workers)
         try:
             exhausted = False
             while pending or not exhausted:
@@ -246,21 +253,12 @@ class RemoteWeightSession(DirectWeightSession):
         finally:
             if pending:
                 self.source.abort_reads()
-                for _, future in pending:
-                    if future is not None:
-                        future.cancel()
-                for _, future in pending:
-                    if future is not None:
-                        try:
-                            future.result()
-                        except BaseException:
-                            pass
                 if not owns_executor and getattr(self, "_executor", None) is executor:
                     self._executor = None
                     self._executor_workers = 0
-                    executor.shutdown(wait=True)
+                    owns_executor = True
             if owns_executor:
-                executor.shutdown(wait=True)
+                executor.shutdown(wait=True, cancel_futures=bool(pending))
 
     def stats(self, *, flush=True):
         result = super().stats(flush=flush)
@@ -269,10 +267,8 @@ class RemoteWeightSession(DirectWeightSession):
 
     def _close(self):
         try:
-            if self._executor is not None:
-                self._executor.shutdown(wait=True)
-                self._executor = None
-                self._executor_workers = 0
+            self._reuse_executor = False
+            self._release_executor()
             super()._close()
         finally:
             os.close(self.buffer_read)
