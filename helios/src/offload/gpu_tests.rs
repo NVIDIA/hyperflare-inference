@@ -550,7 +550,7 @@ mod composite {
 
     use flare_selene::{
         CacheGeometry, HostStore, INITIAL_MEMORY_RATE, InboundTicket, Layout, PageId,
-        PublishedCheckpoint, StateSlotId, StoreEvent, StoreOutcome, Tier,
+        PublishedCheckpoint, StateSlotId, StoreEvent, StoreOutcome, StoreReason, Tier,
         composite::CompositeStore,
         disk::DiskThread,
         disk_store::{DiskStore, Staged},
@@ -683,8 +683,10 @@ mod composite {
             }
         };
         // Two root and child pairs: the child of the first pair is published
-        // before the root's memory copy lands, the child of the second after
-        // the root's memory copy landed but while its disk write may still run.
+        // before the root's memory copy lands (must defer with Inflight until
+        // root is indexed on disk, then link as a 1-page delta), and the child
+        // of the second after the root's memory copy landed while its disk
+        // write may still run.
         for (pair, wait_for_root_copy) in [(0u32, false), (1u32, true)] {
             let root_consumed = 3 * page_tokens;
             let child_consumed = 4 * page_tokens + 5;
@@ -724,6 +726,14 @@ mod composite {
                 drain(&mut store, &mut events, &|store| {
                     store.stats().bytes_out > 0 && store.memory().record(&root.key).is_some()
                 });
+            } else {
+                assert_eq!(
+                    store.store(&child).unwrap(),
+                    StoreOutcome::Retry(StoreReason::Inflight)
+                );
+                drain(&mut store, &mut events, &|store| {
+                    store.disk().index().contains(&root.key)
+                });
             }
             assert_eq!(store.store(&child).unwrap(), StoreOutcome::Queued);
             drain(&mut store, &mut events, &|store| {
@@ -741,9 +751,12 @@ mod composite {
             let stats = store.stats();
             assert_eq!(
                 (stats.stored, stats.store_failed, stats.store_skipped),
-                (2 * (u64::from(pair) + 1), 0, 0),
+                (2 * (u64::from(pair) + 1), 0, 1),
                 "pair {pair}"
             );
+            let child_node = store.disk().index().node(&child.key).unwrap();
+            assert_eq!(child_node.parent, Some(root.key), "pair {pair}");
+            assert_eq!(child_node.tail_pages, 1, "pair {pair}");
             for key in [root.key, child.key] {
                 let node = store.disk().index().node(&key).unwrap();
                 assert!(
