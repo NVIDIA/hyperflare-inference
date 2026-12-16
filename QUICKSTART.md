@@ -99,9 +99,20 @@ the key itself. Serving has no authentication by default unless configured.
 
 ### Start a coding client
 
-From your project directory, use `flare start` to serve one core and launch
-an installed client in the same terminal. For example, with OpenCode 2 on
-your `PATH` and a compatible GPU, run
+If `flare run` is already serving a model, open a second terminal in your
+project directory. With OpenCode 2 on your `PATH`, run
+
+```sh
+flare start opencode
+```
+
+Flare discovers the model on the local server and configures OpenCode for
+this session. Closing OpenCode leaves the server running. The default port
+is 8000 or the value of `server.port` in your configuration. Use `--port N`
+to select a different port and `--api-key-file PATH` for a protected server.
+
+To start a private server and stop it when OpenCode exits, supply a core
+with `--model` on a machine with a compatible GPU.
 
 ```sh
 flare start opencode --model local-inference-lab/Qwen3.8-Flash-Next-FLARE \
@@ -114,9 +125,8 @@ leave sampling to the client and core. Flare clamps sampling values to the
 core's declared ranges.
 
 Choose `opencode`, `claude`, `codex`, `vscode`, `dsh`, `hermes`, `openclaw`, or
-`pi`. Flare binds a private loopback port, configures the client for this
-session, and shuts down the server when the client exits. For VS Code,
-select **Flare** in Chat and close the new window to stop serving.
+`pi`. For VS Code, select **Flare** in Chat and close the new window to
+end the client session.
 See [client settings and supported flags](docs/cli-design.md#coding-client-sessions)
 for temporary storage and client-specific limits.
 

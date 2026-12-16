@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-// A stable, slash-free alias works in provider/model selectors and the Codex catalog.
+// Private servers use this alias. Attached clients use the server's advertised ID.
 pub const MODEL: &str = "flare";
 const KEY_ENV: &str = "FLARE_SESSION_KEY";
 
@@ -91,6 +91,7 @@ fn probability(value: &str) -> std::result::Result<f64, String> {
 }
 
 struct Model {
+    id: String,
     context: u64,
     vision: bool,
     thinking: bool,
@@ -98,24 +99,58 @@ struct Model {
 }
 
 impl Model {
-    fn discover(base: &str, key: &str) -> Result<Self> {
-        // Query only the listener that this process bound. Never route the key through a proxy.
-        let http: ureq::Agent = ureq::Agent::config_builder()
+    fn http() -> ureq::Agent {
+        // Keep credentials on the selected loopback listener.
+        ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(5)))
             .build()
-            .into();
+            .into()
+    }
+
+    fn attached<'a>(base: &str, key: &'a str) -> Result<(Self, &'a str)> {
+        let http = Self::http();
+        let url = format!("{base}/v1/models");
+        // Avoid passing a saved credential to a client when the listener is public.
+        // Some clients still require a nonempty API key for local providers.
+        let (mut response, key) = match http.get(&url).call() {
+            Ok(response) => (response, "local"),
+            Err(ureq::Error::StatusCode(401)) if !key.is_empty() => {
+                let response = http
+                    .get(&url)
+                    .header("authorization", format!("Bearer {key}"))
+                    .call()?;
+                (response, key)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let catalog: Value = serde_json::from_str(&response.body_mut().read_to_string()?)?;
+        let cards = catalog["data"]
+            .as_array()
+            .ok_or("invalid /v1/models response")?;
+        let [card] = cards.as_slice() else {
+            return Err("expected exactly one loaded Flare model".into());
+        };
+        let id = card["id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or("missing served model ID")?;
+        let model = Self::discover(&http, base, key, id)?;
+        Ok((model, key))
+    }
+
+    fn discover(http: &ureq::Agent, base: &str, key: &str, id: &str) -> Result<Self> {
         let mut response = http
             .post(format!("{base}/api/show"))
             .header("authorization", format!("Bearer {key}"))
             .header("content-type", "application/json")
-            .send(json!({"model": MODEL}).to_string())?;
+            .send(json!({"model": id}).to_string())?;
         let info = serde_json::from_str(&response.body_mut().read_to_string()?)?;
-        Self::from_info(&info)
+        Self::from_info(id, &info)
     }
 
-    fn from_info(info: &Value) -> Result<Self> {
+    fn from_info(id: &str, info: &Value) -> Result<Self> {
         let capabilities = info["capabilities"]
             .as_array()
             .ok_or("missing model capabilities")?;
@@ -128,6 +163,7 @@ impl Model {
             .filter(|&n| n >= 2)
             .ok_or("missing or invalid model context length")?;
         Ok(Self {
+            id: id.into(),
             context,
             vision: has("vision"),
             thinking: has("thinking"),
@@ -180,7 +216,34 @@ impl Client {
         running: impl Fn() -> bool,
     ) -> Result<ExitCode> {
         let base = format!("http://{address}");
-        let model = Model::discover(&base, key)?;
+        let model = Model::discover(&Model::http(), &base, key, MODEL)?;
+        self.launch(&base, key, &model, running)
+    }
+
+    pub fn attach(
+        &self,
+        address: SocketAddr,
+        key: &str,
+        running: impl Fn() -> bool,
+    ) -> Result<ExitCode> {
+        let base = format!("http://{address}");
+        let (model, key) = Model::attached(&base, key).map_err(|error| {
+            if matches!(error.downcast_ref::<ureq::Error>(), Some(ureq::Error::StatusCode(401 | 403))) {
+                format!("Flare at {base} rejected authentication. Check --api-key-file or server.api_key.")
+            } else {
+                format!("Cannot use the Flare server at {base} ({error}). Check --port or pass --model CORE to start a private server.")
+            }
+        })?;
+        self.launch(&base, key, &model, running)
+    }
+
+    fn launch(
+        &self,
+        base: &str,
+        key: &str,
+        model: &Model,
+        running: impl Fn() -> bool,
+    ) -> Result<ExitCode> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("flare-client-");
         #[cfg(unix)]
@@ -196,7 +259,7 @@ impl Client {
         } else {
             builder.tempdir()?
         };
-        let mut command = self.command(dir.path(), &base, key, &model)?;
+        let mut command = self.command(dir.path(), base, key, model)?;
         let result = supervise(&mut command, running);
         if matches!(self.agent, Agent::Hermes) {
             // Hermes runs its session gateway in a separate process. Keep the home
@@ -215,6 +278,8 @@ impl Client {
 
     fn command(&self, dir: &Path, base: &str, key: &str, model: &Model) -> Result<Command> {
         let api = format!("{base}/v1");
+        let id = model.id.as_str();
+        let selector = format!("flare/{id}");
         let context = model.context;
         // Leave space for the conversation on clients that require a fixed output budget.
         let output = (context / 4).clamp(1, 32768);
@@ -238,12 +303,12 @@ impl Client {
         match self.agent {
             Agent::Opencode => {
                 let config = json!({
-                    "model": "flare/flare", "small_model": "flare/flare",
+                    "model": selector, "small_model": selector,
                     "providers": {"flare": {
                         "name": "Flare", "env": [KEY_ENV],
                         "package": "@opencode/ai/providers/openai-compatible",
                         "settings": {"baseURL": api},
-                        "models": {MODEL: {
+                        "models": {(id): {
                             "name": "Flare", "body": body,
                             "limit": {"context": context, "output": output},
                             "capabilities": {"tools": model.tools, "input": input, "output": ["text"],
@@ -293,7 +358,7 @@ impl Client {
                 }
                 let path = dir.join("settings.json");
                 fs::write(&path, json!({"env": env, "apiKeyHelper": ""}).to_string())?;
-                command.args(["--model", MODEL, "--settings"]).arg(path);
+                command.args(["--model", id, "--settings"]).arg(path);
             }
             Agent::Codex => {
                 let mut catalog: Value =
@@ -301,6 +366,8 @@ impl Client {
                 let mut config: toml::Table =
                     toml::from_str(include_str!("../../docs/clients/codex.toml"))?;
                 let entry = &mut catalog["models"][0];
+                entry["slug"] = id.into();
+                config["model"] = id.into();
                 entry["context_window"] = context.into();
                 entry["input_modalities"] = input;
                 if let Some(effort) = &self.reasoning_effort {
@@ -321,7 +388,7 @@ impl Client {
             }
             Agent::Vscode => {
                 let config = json!([{"name": "Flare", "vendor": "customendpoint", "models": [{
-                    "id": MODEL, "name": "Flare", "url": format!("{api}/chat/completions"),
+                    "id": id, "name": "Flare", "url": format!("{api}/chat/completions"),
                     "apiType": "chat-completions", "requestHeaders": {"Authorization": format!("Bearer {key}")},
                     "contextWindow": context, "maxInputTokens": context - output, "maxOutputTokens": output,
                     "vision": model.vision, "toolCalling": model.tools, "thinking": model.thinking,
@@ -338,8 +405,8 @@ impl Client {
                 eprintln!("Select Flare in the VS Code Chat model picker.");
             }
             Agent::Dsh => {
-                let mut selection = json!({"provider": "flare", "model": MODEL});
-                let mut entry = json!({"id": MODEL, "contextWindow": context, "maxTokens": output, "input": input});
+                let mut selection = json!({"provider": "flare", "model": id});
+                let mut entry = json!({"id": id, "contextWindow": context, "maxTokens": output, "input": input});
                 if let Some(effort) = &self.reasoning_effort {
                     if effort == "none" {
                         // DSH requires a thinking level alongside its off switch.
@@ -378,7 +445,7 @@ impl Client {
             Agent::Hermes => {
                 let config = json!({
                     "gateway": {"unmanaged_idle_exit_seconds": 2},
-                    "model": {"provider": "custom:flare", "default": MODEL, "api_mode": "openai", "context_length": context},
+                    "model": {"provider": "custom:flare", "default": id, "api_mode": "openai", "context_length": context},
                     "providers": {"flare": {"base_url": api, "api_mode": "openai", "key_env": KEY_ENV, "extra_body": body}}
                 });
                 fs::write(dir.join("config.yaml"), config.to_string())?;
@@ -394,7 +461,7 @@ impl Client {
             Agent::Openclaw | Agent::Pi => {
                 let mut providers = json!({"flare": {"api": "openai-completions", "baseUrl": api,
                 "apiKey": format!("${{{KEY_ENV}}}"), "models": [{
-                    "id": MODEL, "name": "Flare", "contextWindow": context,
+                    "id": id, "name": "Flare", "contextWindow": context,
                     "maxTokens": output, "input": input
                 }]}});
                 command.env(KEY_ENV, key);
@@ -408,14 +475,14 @@ impl Client {
                         "--provider",
                         "flare",
                         "--model",
-                        MODEL,
+                        id,
                     ]);
                 } else {
                     let config = json!({
                         "models": {"mode": "replace", "providers": providers},
                         "agents": {"defaults": {
-                            "model": {"primary": "flare/flare"},
-                            "models": {"flare/flare": {"params": {"extra_body": body}}},
+                            "model": {"primary": selector},
+                            "models": {(selector): {"params": {"extra_body": body}}},
                             "skipBootstrap": true, "workspace": std::env::current_dir()?
                         }},
                         "memory": {"search": {"provider": "none", "fallback": "none"}}

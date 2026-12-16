@@ -7,6 +7,7 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 
 const BASE: &str = "http://127.0.0.1:41823";
 const KEY: &str = "private-test-session";
+const SERVED: &str = "org/loaded-model";
 
 fn client(agent: &str, flags: &[&str]) -> Client {
     cli::Cli::try_parse_from(
@@ -21,11 +22,128 @@ fn client(agent: &str, flags: &[&str]) -> Client {
 }
 
 fn model() -> Model {
-    Model::from_info(&json!({
-        "model_info": {"flare.context_length": 65536},
-        "capabilities": ["completion", "tools", "thinking"]
-    }))
+    Model::from_info(
+        SERVED,
+        &json!({
+            "model_info": {"flare.context_length": 65536},
+            "capabilities": ["completion", "tools", "thinking"]
+        }),
+    )
     .unwrap()
+}
+
+#[test]
+fn omitting_the_core_selects_local_discovery_and_rejects_loading_options() {
+    let address = |flags: &[&str], settings: &str| {
+        let matches = cli::Cli::command()
+            .try_get_matches_from(
+                ["flare", "start", "opencode"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .unwrap();
+        let (cli, owned) = cli::Cli::from_arg_matches(&matches).unwrap().into_session();
+        assert!(owned.is_none());
+        let cli::Command::Start(start) = cli.command else {
+            panic!()
+        };
+        start.attach_address(
+            matches.subcommand_matches("start").unwrap(),
+            &Configuration::parse(settings).unwrap().server,
+        )
+    };
+    assert_eq!(address(&[], "").unwrap(), "127.0.0.1:8000".parse().unwrap());
+    let settings = "[server]\nhost='0.0.0.0'\nport=9123";
+    assert_eq!(
+        address(&["--temp", "0.7"], settings).unwrap(),
+        "127.0.0.1:9123".parse().unwrap()
+    );
+    assert_eq!(
+        address(&["--port", "8123", "--api-key-file", "key"], settings).unwrap(),
+        "127.0.0.1:8123".parse().unwrap()
+    );
+    for flag in [
+        &["--gpus", "1"][..],
+        &["--offline"],
+        &["--kv-cache-limit", "memory"],
+    ] {
+        assert!(address(flag, "").unwrap_err().contains("--model"));
+    }
+    assert!(address(&["--port", "0"], "").is_err());
+    assert!(
+        cli::Cli::try_parse_from([
+            "flare",
+            "start",
+            "pi",
+            "--model",
+            "core",
+            "--api-key-file",
+            "key"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn discovery_uses_the_advertised_model_and_only_supplies_a_saved_key_on_challenge() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    for protected in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let respond = |method: &str, key: Option<&str>, status: &str, body: Value| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+                }
+                assert!(headers.starts_with(method));
+                let headers = headers.to_ascii_lowercase();
+                let header = |name: &str| headers.lines().find_map(|line| line.strip_prefix(name));
+                assert_eq!(
+                    header("authorization: "),
+                    key.map(|key| format!("bearer {key}")).as_deref()
+                );
+                if method.starts_with("POST") {
+                    let mut bytes = vec![0; header("content-length: ").unwrap().parse().unwrap()];
+                    reader.read_exact(&mut bytes).unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&bytes).unwrap(),
+                        json!({"model":SERVED})
+                    );
+                }
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            };
+            if protected {
+                respond("GET /v1/models ", None, "401 Unauthorized", json!({}));
+            }
+            respond(
+                "GET /v1/models ",
+                protected.then_some(KEY),
+                "200 OK",
+                json!({"data":[{"id":SERVED}]}),
+            );
+            respond(
+                "POST /api/show ",
+                Some(if protected { KEY } else { "local" }),
+                "200 OK",
+                json!({"capabilities":["completion","vision"],"model_info":{"flare.context_length":8192}}),
+            );
+        });
+        let (model, key) = Model::attached(&base, KEY).unwrap();
+        server.join().unwrap();
+        assert_eq!(key, if protected { KEY } else { "local" });
+        assert_eq!(model.id, SERVED);
+        assert_eq!(model.context, 8192);
+        assert!(model.vision && !model.tools);
+    }
 }
 
 fn env<'a>(command: &'a Command, name: &str) -> &'a str {
@@ -119,11 +237,11 @@ fn opencode_pins_the_private_server_and_passes_the_exact_request_fields() {
     );
     let config: Value = serde_json::from_str(env(&cmd, "OPENCODE_CONFIG_CONTENT")).unwrap();
     let provider = &config["providers"]["flare"];
-    assert_eq!(config["model"], "flare/flare");
+    assert_eq!(config["model"], "flare/org/loaded-model");
     assert_eq!(config["small_model"], config["model"]);
     assert_eq!(provider["settings"]["baseURL"], format!("{BASE}/v1"));
     assert_eq!(env(&cmd, provider["env"][0].as_str().unwrap()), KEY);
-    let entry = &provider["models"]["flare"];
+    let entry = &provider["models"][SERVED];
     assert_eq!(entry["limit"]["context"], 65536);
     assert_eq!(entry["capabilities"]["input"], json!(["text"]));
     assert_eq!(
@@ -153,14 +271,16 @@ fn invalid_options_fail_before_loading() {
             .is_err()
         );
     }
-    assert!(cli::Cli::try_parse_from(["flare", "start", "pi"]).is_err());
     assert!(client("codex", &["--top-p", "0.9"]).validate().is_err());
     assert!(client("dsh", &["--temp", "1"]).validate().is_err());
     assert!(client("vscode", &["--min-p", "0"]).validate().is_err());
     assert!(
-        Model::from_info(&json!({
-            "capabilities":["image_generation"], "model_info":{"flare.context_length":4096}
-        }))
+        Model::from_info(
+            SERVED,
+            &json!({
+                "capabilities":["image_generation"], "model_info":{"flare.context_length":4096}
+            })
+        )
         .is_err()
     );
     assert_eq!(
@@ -179,6 +299,7 @@ fn messages_and_responses_use_protocol_specific_effort_and_credentials() {
         .unwrap();
     assert_eq!(env(&cmd, "ANTHROPIC_BASE_URL"), BASE);
     assert_eq!(env(&cmd, "ANTHROPIC_API_KEY"), KEY);
+    assert!(cmd.get_args().any(|arg| arg == SERVED));
     let settings = read(path, "settings.json");
     assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], BASE);
     assert_eq!(settings["env"]["ANTHROPIC_API_KEY"], KEY);
@@ -201,7 +322,8 @@ fn messages_and_responses_use_protocol_specific_effort_and_credentials() {
     assert_eq!(provider["base_url"].as_str().unwrap(), format!("{BASE}/v1"));
     assert_eq!(env(&cmd, provider["env_key"].as_str().unwrap()), KEY);
     let entry = &read(path, config["model_catalog_json"].as_str().unwrap())["models"][0];
-    assert_eq!(entry["slug"], MODEL);
+    assert_eq!(config["model"].as_str(), Some(SERVED));
+    assert_eq!(entry["slug"], SERVED);
     assert_eq!(entry["default_reasoning_level"], "high");
     assert_eq!(entry["context_window"], 65536);
     assert_eq!(entry["input_modalities"], json!(["text"]));
@@ -221,6 +343,7 @@ fn chat_clients_use_private_settings_and_the_bound_port() {
     assert!(cmd.get_args().any(|arg| arg == "--wait"));
     assert!(cmd.get_args().any(|arg| arg == path));
     let entry = &read(path, "User/chatLanguageModels.json")[0]["models"][0];
+    assert_eq!(entry["id"], SERVED);
     assert_eq!(entry["url"], format!("{BASE}/v1/chat/completions"));
     assert_eq!(
         entry["requestHeaders"]["Authorization"],
@@ -237,6 +360,7 @@ fn chat_clients_use_private_settings_and_the_bound_port() {
         format!("{BASE}/v1")
     );
     assert_eq!(patch[1]["config"]["reasoningEffort"], "high");
+    assert_eq!(patch[1]["config"]["model"], SERVED);
 
     let cmd = command("hermes", &["--top-k", "20"]);
     assert_eq!(Path::new(env(&cmd, "HERMES_HOME")), path);
@@ -247,6 +371,7 @@ fn chat_clients_use_private_settings_and_the_bound_port() {
     let config = read(path, "config.yaml");
     assert_eq!(config["gateway"]["unmanaged_idle_exit_seconds"], 2);
     assert_eq!(config["model"]["provider"], "custom:flare");
+    assert_eq!(config["model"]["default"], SERVED);
     assert_eq!(
         config["providers"]["flare"]["base_url"],
         format!("{BASE}/v1")
@@ -262,7 +387,7 @@ fn chat_clients_use_private_settings_and_the_bound_port() {
     let config = read(path, "openclaw.json");
     assert_eq!(
         config["agents"]["defaults"]["model"]["primary"],
-        "flare/flare"
+        "flare/org/loaded-model"
     );
     assert_eq!(
         config["models"]["providers"]["flare"]["baseUrl"],
@@ -272,6 +397,8 @@ fn chat_clients_use_private_settings_and_the_bound_port() {
     let cmd = command("pi", &["--min-p", "0"]);
     assert_eq!(Path::new(env(&cmd, "PI_CODING_AGENT_DIR")), path);
     let provider = &read(path, "models.json")["providers"]["flare"];
+    assert_eq!(provider["models"][0]["id"], SERVED);
+    assert!(cmd.get_args().any(|arg| arg == SERVED));
     assert_eq!(provider["baseUrl"], format!("{BASE}/v1"));
     assert_eq!(provider["apiKey"], "${FLARE_SESSION_KEY}");
     assert_eq!(env(&cmd, KEY_ENV), KEY);

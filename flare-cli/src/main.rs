@@ -100,7 +100,18 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string())?;
     let mut args = match parsed.command {
         cli::Command::Run(args) => *args,
-        cli::Command::Start(_) => unreachable!("client sessions use the run command"),
+        cli::Command::Start(start) => {
+            start.client.validate()?;
+            let address = start.attach_address(
+                matches.subcommand_matches("start").expect("start matches"),
+                &configuration.server,
+            )?;
+            let key = configuration
+                .api_key(start.api_key_file.as_deref())
+                .map_err(|error| error.to_string())?;
+            install_stop_handlers()?;
+            return start.client.attach(address, &key, || !STOP.load(Ordering::Relaxed));
+        }
         cli::Command::Download(args) => {
             hub::run_download(args)?;
             return Ok(std::process::ExitCode::SUCCESS);
@@ -950,6 +961,21 @@ fn advertised(server: &Server, enabled: bool) -> Option<flare::mdns::Advertiseme
     })
 }
 
+fn install_stop_handlers() -> std::io::Result<()> {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+    }
+    #[cfg(windows)]
+    unsafe {
+        if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(stop_console), 1) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Terminal lifecycle around the same owning server session used by native applications.
 fn serve_local(
     owner: NativeModel,
@@ -975,18 +1001,7 @@ fn serve_local(
     let server = session.server();
     phase.finish(format!("http://{}", server.address()));
     progress.complete();
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
-    }
-    #[cfg(windows)]
-    unsafe {
-        // Loading keeps the default Ctrl-C termination; nothing reads STOP before serving.
-        if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(stop_console), 1) == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
+    install_stop_handlers()?;
     progress.finish_animation();
     // Client launch errors also pass through the normal session close and drain checks.
     let result = if let Some((client, key)) = client {

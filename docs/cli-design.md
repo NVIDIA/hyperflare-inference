@@ -75,26 +75,37 @@ peer on `flare run` / multi-host `ignition export`.
 
 ### Coding client sessions
 
-`flare start AGENT --model CORE [OPTIONS] [-- CLIENT_ARGS...]` serves a single
-local deployment for the lifetime of an installed client. Run it from the
-project directory. The core can be a local path, cached `MODEL[@VERSION]`, or
-Hugging Face repository of prepared Flare cores. Flare cannot serve GGUF
-files or source checkpoints directly.
+`flare start AGENT [--model CORE] [OPTIONS] [-- CLIENT_ARGS...]` launches
+an installed client from the project directory. Omit `--model` to use a
+running local server. Supply `--model` to serve a core for one client session.
 
 ```sh
+flare start opencode
+flare start codex --port 8100 --api-key-file /path/to/key
 flare start opencode --model local-inference-lab/Qwen3.8-Flash-Next-FLARE --gpus 0
 flare start codex --model /data/models/model.safetensors --reasoning-effort high
 flare start claude --model /data/models/model.safetensors -- -p "Summarize this project"
 flare start dsh --model /data/models/model.safetensors -- headless "Explain the build"
 ```
 
-The command shares core resolution, publisher approval, GPU selection, and
-memory and cache options with `flare run`. Each session uses `127.0.0.1`, the
-alias `flare`, and a random API key. It ignores `[server]` host, port, and
-API key settings. The OS assigns a free port unless `--port N` selects one.
-After the native server starts, Flare queries its authenticated `/api/show`
-route for the effective context length and capabilities. The core must
-produce text. The client owns the terminal in place of the dashboard.
+**Running server.** Flare connects over loopback using `--port`, then
+`server.port`, then 8000. It uses the configured loopback address or the
+loopback address for the configured IP family. Flare requests the single
+advertised model ID from `/v1/models`. If authentication is required,
+`--api-key-file` overrides `server.api_key`. Only use a trusted listener and
+client with a serving key. Loading options such as `--gpus` require `--model`.
+If discovery fails, Flare exits without launching the client. Closing the
+client leaves the existing server running.
+
+**Private server.** With `--model`, the command shares core resolution,
+publisher approval, GPU selection, and memory and cache options with
+`flare run`. Supply a prepared core path, cached `MODEL[@VERSION]`, or a
+Hugging Face repository of Flare cores. Each private server uses
+`127.0.0.1`, the alias `flare`, and a fresh API key. The OS assigns a free
+port unless `--port N` selects one. The client takes the dashboard's place.
+
+In both modes, Flare queries `/api/show` for the effective context length
+and capabilities. The core must produce text.
 
 | Agent | Executable and session settings | Request flags |
 | --- | --- | --- |
@@ -123,9 +134,9 @@ deadline causes a shutdown error.
 Flare sets provider variables only on the child process. It removes temporary
 settings and any history stored in those temporary directories on normal
 exit. Save work in the project directory. Clients may retain their own logs,
-history, or project settings elsewhere. On client failure or exit, Flare
-closes the native session and checks that GPU work drained before returning
-the client status. A shutdown error takes precedence.
+history, or project settings elsewhere. On client failure or exit with
+`--model`, Flare closes the private server and checks that GPU work drained
+before returning the client status. A shutdown error takes precedence.
 
 ### GPU graph latency benchmark
 
