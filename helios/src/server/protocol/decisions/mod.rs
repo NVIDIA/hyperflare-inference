@@ -739,7 +739,7 @@ fn prepare_questions(
         if question.options.len() > config.logprob_token_id_capacity {
             return Err("question exceeds this core's requested-ID capacity".into());
         }
-        let (mut decoded, rendered, question_prefix, ids) = resolve_question_prompt(
+        let (mut decoded, rendered, ids) = resolve_question_prompt(
             &state.frontend,
             config.contract.vocabulary,
             &config.eos_token_ids,
@@ -753,6 +753,7 @@ fn prepare_questions(
             added_vocabulary,
             &mut shared_prefix,
         )?;
+        debug_assert!(decoded.request.tools.is_empty());
         decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
         let prepared = request::prepare_validated_inference_with_prefix(
             &state.frontend,
@@ -763,7 +764,7 @@ fn prepare_questions(
             0,
             false,
             model.input_store(),
-            question_prefix.as_ref().or(shared_prefix.as_ref()),
+            shared_prefix.as_ref(),
             false,
         )?;
         if prepared.rendered_prompt != rendered.text
@@ -801,7 +802,6 @@ fn resolve_question_prompt(
 ) -> Result<(
     protocol::Decoded,
     crate::frontend::RenderedPrompt,
-    Option<crate::frontend::RenderedPrefix>,
     Vec<u32>,
 )> {
     let mut labels = candidates[..question.options.len()].to_vec();
@@ -824,13 +824,15 @@ fn resolve_question_prompt(
             !frontend.prompt_encoder().renders_tool_errors(),
         )?;
         frontend.normalize_inline_system_messages(&mut normalized)?;
-        let (rendered, next_prefix, _) = frontend.render_chat_with_prefix(
+        let capture = shared_prefix.is_none();
+        let (rendered, next_prefix, _) = frontend.render_chat_with_prefix_capture(
             &normalized,
             &decoded.request.options.template,
             shared_prefix.as_ref(),
+            capture,
         )?;
-        if shared_prefix.is_none() {
-            *shared_prefix = next_prefix.clone();
+        if capture {
+            *shared_prefix = next_prefix;
         }
         let mut ids = Vec::new();
         let mut selected = Vec::new();
@@ -862,7 +864,7 @@ fn resolve_question_prompt(
             labels = selected;
             continue;
         }
-        return Ok((decoded, rendered, next_prefix, ids));
+        return Ok((decoded, rendered, ids));
     }
     unreachable!()
 }

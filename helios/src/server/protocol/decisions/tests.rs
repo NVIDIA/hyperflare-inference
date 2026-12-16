@@ -891,7 +891,7 @@ fn resolve_question_prompt_reuses_shared_prefix_and_preserves_label_fallback() {
         let mut shared_prefix = None;
         let mut used = HashSet::new();
         for (q_idx, question) in questions.iter().enumerate() {
-            let (decoded, rendered, q_prefix, ids) = resolve_question_prompt(
+            let (decoded, rendered, ids) = resolve_question_prompt(
                 &frontend,
                 vocabulary,
                 &[],
@@ -935,24 +935,30 @@ fn resolve_question_prompt_reuses_shared_prefix_and_preserves_label_fallback() {
                 "{encoder:?} q{q_idx}"
             );
 
-            // Re-rendering with q_prefix reuses verified tokens on the downstream inference prep path.
-            let (reused_prompt, _, reused_tokens) = frontend
-                .render_chat_with_prefix(
+            // Re-rendering with shared_prefix directly (build_prefix = false) reuses verified
+            // cross-question prefix tokens without allocating a new RenderedPrefix.
+            let (reused_prompt, built_prefix, reused_tokens) = frontend
+                .render_chat_with_prefix_capture(
                     &normalized,
                     &decoded.request.options.template,
-                    q_prefix.as_ref().or(shared_prefix.as_ref()),
+                    shared_prefix.as_ref(),
+                    false,
                 )
                 .unwrap();
             assert_eq!(reused_prompt.token_ids, reference.token_ids);
             assert!(
+                built_prefix.is_none(),
+                "{encoder:?} q{q_idx}: build_prefix=false must not allocate RenderedPrefix"
+            );
+            assert!(
                 reused_tokens > 0,
-                "{encoder:?} q{q_idx}: expected prefix token reuse"
+                "{encoder:?} q{q_idx}: expected cross-question shared_prefix token reuse"
             );
         }
 
         // Fallback path: blocking "A" via eos_token_ids forces pass 1 with labels ["B", "C"].
         let mut fallback_prefix = shared_prefix.clone();
-        let (_, rendered_fb, _, ids_fb) = resolve_question_prompt(
+        let (_, rendered_fb, ids_fb) = resolve_question_prompt(
             &frontend,
             vocabulary,
             &[id_a],
