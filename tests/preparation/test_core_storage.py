@@ -1037,3 +1037,268 @@ def test_hibernation_bridges_only_recorded_padding_attached_to_targets(hibernati
     assert storage.hibernate_persistent_tensors(targets) == 4096
     assert 0x10000 not in hibernation.memory
     assert 0x12000 in hibernation.memory
+
+
+def test_core_storage_trim_unused_rejects_transient_retained_and_capture_scopes(monkeypatch):
+    import torch
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = 0
+    storage._retention_scope = True
+    storage._retained_storage_depth = 0
+    with pytest.raises(RuntimeError, match="transient or retained"):
+        storage.trim_unused()
+
+    storage._retention_scope = False
+    storage._retained_storage_depth = 1
+    with pytest.raises(RuntimeError, match="transient or retained"):
+        storage.trim_unused()
+
+    storage._retained_storage_depth = 0
+    storage._nested_pool_depth = 1
+    with pytest.raises(RuntimeError, match="transient or retained"):
+        storage.trim_unused()
+
+    storage._nested_pool_depth = 0
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="CUDA graph capture"):
+        storage.trim_unused()
+
+
+def test_core_storage_trim_unused_ignores_partially_occupied_segments_and_binds_device_on_rollback(
+    monkeypatch,
+):
+    import torch
+    from types import SimpleNamespace
+
+    pool_a = SimpleNamespace(id=(0, 42))
+    pool_b = SimpleNamespace(id=(0, 43))
+    created_on_devices = []
+    current_dev = [1]
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = 0
+    storage.pool = pool_a
+    storage._snapshot = lambda: {"mappings": {}}
+    storage.persistent_regions = []
+    storage.dynamic_regions = []
+    storage._preparation_pools = {pool_a.id}
+    storage._active_scopes = []
+    storage._nested_pool_depth = 0
+    storage._retention_scope = False
+    storage._retained_storage_depth = 0
+    storage._allocator = SimpleNamespace(allocator=lambda: "alloc")
+    storage.library = SimpleNamespace(flare_core_error=lambda: None)
+    storage.seal_low_window = lambda: None
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current_dev[0])
+    monkeypatch.setattr(torch.cuda, "set_device", lambda dev: current_dev.__setitem__(0, dev))
+
+    # A live segment with an inactive remainder tail cannot be unmapped and must not rotate the pool.
+    mixed_snapshot = [
+        {
+            "device": 0,
+            "segment_pool_id": (0, 42),
+            "address": 0x1000,
+            "total_size": 20 << 20,
+            "blocks": [
+                {"state": "active_allocated", "size": 4 << 20},
+                {"state": "inactive", "size": 16 << 20},
+            ],
+        }
+    ]
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda include_traces=False: mixed_snapshot)
+    assert storage.trim_unused() == 0
+    assert storage.pool is pool_a
+
+    # A wholly-inactive segment triggers rotation; rollback binds self.device and preserves primary error.
+    inactive_snapshot = [
+        {
+            "device": 0,
+            "segment_pool_id": (0, 42),
+            "address": 0x1000,
+            "total_size": 20 << 20,
+            "blocks": [{"state": "inactive", "size": 20 << 20}],
+        }
+    ]
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda include_traces=False: inactive_snapshot)
+
+    def fake_empty_cache():
+        raise RuntimeError("empty_cache failed")
+
+    def fake_mem_pool(alloc):
+        created_on_devices.append(current_dev[0])
+        return pool_b
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", fake_empty_cache)
+    monkeypatch.setattr(torch.cuda, "MemPool", fake_mem_pool)
+    with pytest.raises(RuntimeError, match="empty_cache failed"):
+        storage.trim_unused()
+    assert created_on_devices == [0]
+    assert current_dev[0] == 1
+    assert storage.pool is pool_b
+    assert pool_b.id in storage._preparation_pools
+
+    # Secondary recovery failures attach via __notes__ without masking the primary error.
+    storage.pool = pool_a
+    monkeypatch.setattr(
+        torch.cuda,
+        "MemPool",
+        lambda alloc: (_ for _ in ()).throw(RuntimeError("pool recreate failed")),
+    )
+    with pytest.raises(RuntimeError, match="empty_cache failed") as exc_info:
+        storage.trim_unused()
+    assert any("pool recreate failed" in note for note in getattr(exc_info.value, "__notes__", ()))
+    assert current_dev[0] == 1
+
+    # Sticky native allocator error after empty_cache() raises while still recovering self.pool.
+    storage.pool = pool_a
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "MemPool", fake_mem_pool)
+    sticky_msg = [b"cuMemUnmap failed"]
+    storage.library = SimpleNamespace(
+        flare_core_error=lambda: sticky_msg.pop(0) if sticky_msg else None
+    )
+    with pytest.raises(RuntimeError, match="cuMemUnmap failed"):
+        storage.trim_unused()
+    assert storage.pool is pool_b
+    assert current_dev[0] == 1
+
+    # Unwind/recovery failure inside `with storage:` must not raise IndexError from __exit__.
+    from ignition.preparation.tensor_metadata import NumericStorage
+
+    storage2 = CoreStorage.__new__(CoreStorage)
+    storage2.device, storage2.rank, storage2.world = 0, 0, 1
+    storage2.pool = pool_a
+    storage2.numeric_storage = NumericStorage()
+    storage2._snapshot = lambda: {"mappings": {}}
+    storage2.persistent_regions = []
+    storage2.dynamic_regions = []
+    storage2._preparation_pools = {pool_a.id}
+    storage2._active_scopes = []
+    storage2._nested_pool_depth = 0
+    storage2._retention_scope = False
+    storage2._retained_storage_depth = 0
+    storage2._persistent_arena = None
+    storage2._persistent_model_owned = True
+    storage2._allocator = SimpleNamespace(allocator=lambda: "alloc")
+    storage2.library = SimpleNamespace(flare_core_error=lambda: None)
+    storage2.seal_low_window = lambda: None
+    storage2._device_constant_allocator_cm = lambda: None
+
+    class _FakeScope:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", lambda pool, device=None: _FakeScope())
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, dtype, device: SimpleNamespace(data_ptr=lambda: 0x1000),
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", fake_empty_cache)
+    monkeypatch.setattr(
+        torch.cuda,
+        "MemPool",
+        lambda alloc: (_ for _ in ()).throw(RuntimeError("recreate inside with failed")),
+    )
+    with pytest.raises(RuntimeError, match="empty_cache failed") as with_exc:
+        with storage2:
+            storage2.trim_unused()
+    assert any(
+        "recreate inside with failed" in note
+        for note in getattr(with_exc.value, "__notes__", ())
+    )
+    assert storage2._active_scopes == []
+
+
+def test_capture_forwards_trim_unused_helper_respects_scope_guards():
+    from ignition.preparation.capture import _trim_unused_storage
+
+    calls = []
+
+    class StubStorage:
+        def __init__(self, *, retention=False, retained=0, nested=0):
+            self._retention_scope = retention
+            self._retained_storage_depth = retained
+            self._nested_pool_depth = nested
+
+        def trim_unused(self):
+            calls.append(True)
+            return 0
+
+    _trim_unused_storage(None)
+    _trim_unused_storage(object())
+    _trim_unused_storage(StubStorage(retention=True))
+    _trim_unused_storage(StubStorage(retained=1))
+    _trim_unused_storage(StubStorage(nested=1))
+    assert calls == []
+
+    _trim_unused_storage(StubStorage())
+    assert calls == [True]
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="CUDA tests require FLARE_RUN_CUDA_TESTS=1",
+)
+def test_core_storage_trim_unused_reclaims_inactive_segments_and_preserves_export_cuda():
+    import torch
+    from ignition.preparation.runtime_core import record_export_graph
+
+    assert torch.cuda.is_available()
+    with CoreStorage(rank=0, world=1, device=0) as storage:
+        keep = torch.arange(1024 * 1024, device="cuda:0", dtype=torch.float32)  # 4 MiB
+        scratch = torch.empty((128 * 1024 * 1024,), device="cuda:0", dtype=torch.uint8)  # 128 MiB
+        scratch.fill_(7)
+        del scratch
+        torch.cuda.empty_cache()
+        mapped_before = sum(m.nbytes for m in storage.mappings.values())
+        old_pool_id = storage.pool.id
+
+        # Nested external use_mem_pool must fail closed without corrupting LIFO scope unwinding.
+        other_pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(other_pool, device=0):
+            with pytest.raises(RuntimeError, match="another CUDA memory pool scope is active"):
+                storage.trim_unused()
+        del other_pool
+
+        reclaimed = storage.trim_unused()
+        mapped_after = sum(m.nbytes for m in storage.mappings.values())
+        assert reclaimed >= (128 << 20), f"expected >= 128 MiB reclaimed, got {reclaimed}"
+        assert mapped_before - mapped_after == reclaimed
+        assert storage.pool.id != old_pool_id
+        assert old_pool_id in storage._preparation_pools
+        assert storage.pool.id in storage._preparation_pools
+
+        # Second call with no inactive blocks is a no-op and does not allocate a new pool.
+        same_pool_id = storage.pool.id
+        assert storage.trim_unused() == 0
+        assert storage.pool.id == same_pool_id
+
+        # Live tensor from the retired pool stays intact and new allocations use the rotated pool.
+        assert torch.equal(keep, torch.arange(1024 * 1024, device="cuda:0", dtype=torch.float32))
+        storage.trim_unused()
+        fresh = torch.ones_like(keep)
+        # Partially-occupied 20 MiB segment (4 MiB active + 16 MiB inactive tail) must not rotate the pool.
+        fresh_pool_id = storage.pool.id
+        assert storage.trim_unused() == 0
+        assert storage.pool.id == fresh_pool_id
+        out = torch.empty_like(keep)
+
+        stream = torch.cuda.Stream(device=0)
+        stream.wait_stream(torch.cuda.current_stream(0))
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.stream(stream), torch.cuda.graph(graph, pool=storage.graph_pool.id, stream=stream):
+            out.copy_(keep + fresh)
+        record_export_graph(graph, storage, owners=(keep, fresh, out))
+        graph.replay()
+        torch.cuda.synchronize(0)
+        assert torch.equal(out, keep + 1.0)
+        graph.reset()
+        assert storage.error is None
