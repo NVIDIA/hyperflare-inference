@@ -732,7 +732,11 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   `thinking: {"type": "enabled"|"adaptive"}`, `reasoning: {"enabled": true}`) to
   `enable_thinking: true`. Explicit `reasoning_effort` (including nested
   `reasoning.effort`) and explicit `enable_thinking` always take precedence over
-  `thinking` and `reasoning.enabled`. **Template scope limitation:** because
+  `thinking` and `reasoning.enabled`. Chat also maps boolean
+  `chat_template_kwargs.thinking` to `enable_thinking` (removing `thinking`,
+  with explicit non-null `enable_thinking` taking precedence; `null` is dropped
+  and non-boolean values pass through unchanged) so SGLang/vLLM DeepSeek gateway
+  payloads work natively. **Template scope limitation:** because
   there is no universal chat-template variable for thinking control, normalized
   `enable_thinking` is effective only on templates or frontends that read
   `enable_thinking` (e.g. Qwen, Nemotron, Gemma, MiMo, DeepSeek/Inkling bridges)

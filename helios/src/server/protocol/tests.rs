@@ -1250,6 +1250,34 @@ fn chat_thinkoff_shorthands_normalize_with_explicit_override_precedence() {
             "expected error for {invalid}"
         );
     }
+    // chat_template_kwargs.thinking (bool) aliases enable_thinking (removing "thinking" so
+    // strict native encoders like DeepSeek/TML accept SGLang/vLLM-style payloads); explicit
+    // non-null enable_thinking still takes precedence, and null is dropped cleanly.
+    for (body, expected) in [
+        (json!({"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":{"thinking":false}}), false),
+        (json!({"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":{"thinking":true}}), true),
+        (json!({"messages":[{"role":"user","content":"x"}],"enable_thinking":null,"chat_template_kwargs":{"thinking":false}}), false),
+        (json!({"messages":[{"role":"user","content":"x"}],"thinking":true,"chat_template_kwargs":{"thinking":false}}), false),
+        (json!({"messages":[{"role":"user","content":"x"}],"reasoning_effort":"none","chat_template_kwargs":{"thinking":true}}), true),
+        (json!({"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":{"thinking":false,"enable_thinking":true}}), true),
+        (json!({"messages":[{"role":"user","content":"x"}],"enable_thinking":true,"chat_template_kwargs":{"thinking":false}}), true),
+    ] {
+        let req = request(Protocol::Chat, body);
+        assert_eq!(req.options.template.get("thinking"), None);
+        assert_eq!(req.options.template.get("enable_thinking"), Some(&json!(expected)));
+    }
+    let kwargs_null = request(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":{"thinking":null}}),
+    );
+    assert_eq!(kwargs_null.options.template.get("thinking"), None);
+    assert_eq!(kwargs_null.options.template.get("enable_thinking"), None);
+    let kwargs_nonbool = request(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":{"thinking":"custom"}}),
+    );
+    assert_eq!(kwargs_nonbool.options.template.get("thinking"), Some(&json!("custom")));
+    assert_eq!(kwargs_nonbool.options.template.get("enable_thinking"), None);
     // Non-Chat protocols preserve their own contracts.
     let responses_req = request(
         Protocol::Responses,
