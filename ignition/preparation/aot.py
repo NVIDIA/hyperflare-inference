@@ -993,14 +993,19 @@ class BoundForward:
         self.artifact = wrapper(self.artifact.fn, guards, backend)
         return released
 
+    def _retire_artifact(self) -> bool:
+        if not isinstance(self.artifact, (_GuardedForwardCall, _GuardedStageCall)):
+            return False
+        backend = self.artifact.backend
+        retire = getattr(backend, "retire_after_capture", None)
+        if retire is not None:
+            retire()
+        self.artifact = _CapturedForwardResources(backend)
+        return True
+
     def retire_after_capture(self):
         """Release Python guards and backend compilation metadata while retaining CUDA kernel owners."""
-        if isinstance(self.artifact, (_GuardedForwardCall, _GuardedStageCall)):
-            backend = self.artifact.backend
-            retire = getattr(backend, "retire_after_capture", None)
-            if retire is not None:
-                retire()
-            self.artifact = _CapturedForwardResources(backend)
+        if self._retire_artifact():
             # Guard retirement runs per captured or trial forward while the full model
             # catalog stays live. Collect young and retired gen-1 cycles here (escalating
             # to generation 2 under low host RAM unless guarded against heavy VmSwap on
@@ -1115,9 +1120,13 @@ class CompiledCompositeForward:
         return released
 
     def retire_after_capture(self):
+        retired = False
         for bound in self.templates.values():
-            bound.retire_after_capture()
+            if bound._retire_artifact():
+                retired = True
         self.stages = ()
+        if retired:
+            release_unused(generation=1)
 
 
 @dataclass
@@ -2019,6 +2028,9 @@ class ForwardCache:
             for bound in unique_bounds:
                 selections.release(bound)
             templates.clear()
+            unique_bounds = None
+            bound = None
+            composite = None
             release_unused(generation=1)
             return result
         composite.prepare_capture()
@@ -2426,6 +2438,8 @@ class ForwardCache:
                             for bound in unique_bounds:
                                 selections.release(bound)
                             templates.clear()
+                            unique_bounds = None
+                            bound = None
                             composite = None
                             release_unused(generation=1)
                         else:

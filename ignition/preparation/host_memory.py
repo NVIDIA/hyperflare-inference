@@ -117,30 +117,27 @@ def cpu_workers(requested=None, *, pools=1):
     return max(1, budget // pools)
 
 
-def _process_swap_bytes(status: Path = Path("/proc/self/status")) -> int:
-    """Read this process's swapped anonymous memory (VmSwap) in bytes on Linux."""
+def _proc_kib_bytes(path: Path, prefix: str) -> int:
+    """Read a KiB-valued procfs field in bytes on Linux, or 0 on Windows or read errors."""
     if os.name == "nt":
         return 0
     try:
-        for line in status.read_text().splitlines():
-            if line.startswith("VmSwap:"):
+        for line in path.read_text().splitlines():
+            if line.startswith(prefix):
                 return int(line.split()[1]) * 1024
     except (OSError, ValueError, IndexError):
         return 0
     return 0
+
+
+def _process_swap_bytes(status: Path = Path("/proc/self/status")) -> int:
+    """Read this process's swapped anonymous memory (VmSwap) in bytes on Linux."""
+    return _proc_kib_bytes(status, "VmSwap:")
 
 
 def _total_memory_bytes(meminfo: Path = Path("/proc/meminfo")) -> int:
     """Read Linux physical MemTotal in bytes, or 0 on Windows or unreadable procfs."""
-    if os.name == "nt":
-        return 0
-    try:
-        for line in meminfo.read_text().splitlines():
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) * 1024
-    except (OSError, ValueError, IndexError):
-        return 0
-    return 0
+    return _proc_kib_bytes(meminfo, "MemTotal:")
 
 
 def _swap_thrash_guarded() -> bool:
