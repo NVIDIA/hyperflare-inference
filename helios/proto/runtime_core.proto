@@ -881,6 +881,10 @@ message Allocation {
   optional uint64 address = 7;
   Memory memory = 8;
   Sizing sizing = 9;
+  // True when the allocation holds only graph-local zero-initialized scratch
+  // with no stored initializers, relocations, indirect pointer aliases, or
+  // host/peer/transport/tuning/worker references.
+  bool disposable_scratch = 10;
 }
 enum Capacity { STATE_ROWS = 0; KV_PAGES = 1; DEVICE_POOL = 2; }
 message Sizing {

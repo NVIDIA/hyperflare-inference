@@ -997,6 +997,75 @@ pub fn validate_rank(
         validate_rank_prepared_weights(body, weights)?;
     }
     validate_external_extents(body, catalog)?;
+    validate_disposable_scratch_allocations(body)?;
+    Ok(())
+}
+
+fn validate_disposable_scratch_allocations(body: &wire::RankBody) -> Result<()> {
+    if !body.allocations.iter().any(|a| a.disposable_scratch) {
+        return Ok(());
+    }
+    let mut disallowed_names = BTreeSet::new();
+    for init in &body.initializers {
+        disallowed_names.insert(init.allocation.as_str());
+    }
+    for strided in &body.strided_initializers {
+        for field in &strided.fields {
+            disallowed_names.insert(field.allocation.as_str());
+        }
+    }
+    for allocation in &body.allocations {
+        for relocation in &allocation.relocations {
+            if let Some(target) = relocation.target.as_ref() {
+                disallowed_names.insert(target.allocation.as_str());
+            }
+        }
+    }
+    for module in &body.modules {
+        for global in &module.globals {
+            for relocation in &global.relocations {
+                if let Some(target) = relocation.target.as_ref() {
+                    disallowed_names.insert(target.allocation.as_str());
+                }
+            }
+        }
+    }
+    if let Some(execution) = &body.execution {
+        crate::runtime_core::visit_disposable_scratch_execution_disallowed(execution, |name| {
+            disallowed_names.insert(name);
+        });
+    }
+    let disallowed_ranges = crate::runtime_core::disposable_scratch_transport_and_peer_ranges(
+        body.roce.as_ref(),
+        &body.peers,
+        body.rank,
+    )?;
+    for allocation in &body.allocations {
+        if !allocation.disposable_scratch {
+            continue;
+        }
+        let Some(address) = allocation.address else {
+            return Err(invalid(
+                "disposable scratch allocation requires a fixed address",
+            ));
+        };
+        if allocation.memory != runtime::Memory::Device as i32
+            || allocation.sizing.is_some()
+            || allocation.nbytes % allocation.alignment != 0
+            || !allocation.relocations.is_empty()
+            || disallowed_names.contains(allocation.name.as_str())
+        {
+            return Err(invalid("invalid disposable scratch allocation"));
+        }
+        let end = address
+            .checked_add(allocation.nbytes)
+            .ok_or_else(|| invalid("disposable scratch allocation address overflow"))?;
+        if crate::runtime_core::range_overlaps_any(address, end, &disallowed_ranges) {
+            return Err(invalid(
+                "disposable scratch allocation overlaps peer or transport memory",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1977,6 +2046,7 @@ mod tests {
                 memory: runtime::Memory::Device as i32,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             initializers: vec![wire::Initializer {
                 allocation: "state".into(),
@@ -2081,6 +2151,7 @@ mod tests {
                 pin_in_device: false,
             }),
             relocations: vec![],
+            disposable_scratch: false,
         };
         assert!(allocation_extent(&allocation).is_err());
         let mut ok = allocation;
@@ -3192,6 +3263,7 @@ mod tests {
             memory: runtime::Memory::Device as i32,
             sizing: None,
             relocations: vec![],
+            disposable_scratch: false,
         });
         rank.allocations.push(wire::Allocation {
             name: "w2".into(),
@@ -3201,6 +3273,7 @@ mod tests {
             memory: runtime::Memory::Device as i32,
             sizing: None,
             relocations: vec![],
+            disposable_scratch: false,
         });
         let slab_id = vec![0x88; 32];
         // 4 records of 64 bytes each (32B w1 + 16B w2 + 16B tail padding).
@@ -3296,6 +3369,7 @@ mod tests {
                 pin_in_device: false,
             }),
             relocations: vec![],
+            disposable_scratch: false,
         });
         bad_sized.strided_initializers[0].fields[0].allocation = "pool".into();
         assert!(validate_rank(&bad_sized, 1, &mut catalog, &mut BTreeSet::new()).is_err());
@@ -3314,6 +3388,7 @@ mod tests {
             memory: runtime::Memory::Device as i32,
             sizing: None,
             relocations: vec![],
+            disposable_scratch: false,
         });
         let shard0_id = vec![0x91; 32];
         let shard1_id = vec![0x92; 32];
@@ -3382,6 +3457,7 @@ mod tests {
             memory: runtime::Memory::Device as i32,
             sizing: None,
             relocations: vec![],
+            disposable_scratch: false,
         });
         let mut two_level_cat = module_rank().1;
         for (i, dst_off) in [0u64, 32, 512, 544].into_iter().enumerate() {
@@ -3891,6 +3967,287 @@ mod tests {
             &[],
             &[StridedDestination { inner_count: 0, ..base_item }]
         ));
+    }
+
+    #[test]
+    fn disposable_scratch_rank_validation_accepts_valid_and_rejects_violations() {
+        let base_rank = || {
+            let (mut body, catalog) = module_rank();
+            body.allocations.push(wire::Allocation {
+                name: "scratch".into(),
+                nbytes: 4096,
+                alignment: 256,
+                address: Some(0x8000_0000),
+                memory: runtime::Memory::Device as i32,
+                sizing: None,
+                relocations: Vec::new(),
+                disposable_scratch: true,
+            });
+            (body, catalog)
+        };
+
+        let (valid, mut catalog) = base_rank();
+        validate_rank(&valid, 2, &mut catalog, &mut BTreeSet::new()).unwrap();
+
+        // Missing address
+        let (mut bad, mut catalog) = base_rank();
+        bad.allocations.last_mut().unwrap().address = None;
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Non-device memory (MappedHost and Peer)
+        let (mut bad, mut catalog) = base_rank();
+        bad.allocations.last_mut().unwrap().memory = runtime::Memory::MappedHost as i32;
+        bad.allocations.last_mut().unwrap().alignment = 4096;
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+        let (mut bad, mut catalog) = base_rank();
+        bad.allocations.last_mut().unwrap().memory = runtime::Memory::Peer as i32;
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Address overflow
+        let (mut bad, mut catalog) = base_rank();
+        {
+            let alloc = bad.allocations.last_mut().unwrap();
+            alloc.address = Some(u64::MAX - 255);
+            alloc.nbytes = 512;
+        }
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Runtime-sized
+        let (mut bad, mut catalog) = base_rank();
+        {
+            let alloc = bad.allocations.last_mut().unwrap();
+            alloc.nbytes = 0;
+            alloc.sizing = Some(runtime::Sizing {
+                capacity: runtime::Capacity::KvPages as i32,
+                unit_bytes: 4096,
+                maximum: 4,
+                minimum: 0,
+                pin_in_device: false,
+            });
+        }
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Unaligned nbytes
+        let (mut bad, mut catalog) = base_rank();
+        bad.allocations.last_mut().unwrap().nbytes = 300;
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Outgoing relocation on scratch
+        let (mut bad, mut catalog) = base_rank();
+        bad.allocations
+            .last_mut()
+            .unwrap()
+            .relocations
+            .push(runtime::Relocation {
+                offset: 0,
+                target: Some(runtime::Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                }),
+                kind: runtime::RelocationKind::Pointer as i32,
+            });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Incoming relocation from another allocation
+        let (mut bad, mut catalog) = base_rank();
+        bad.allocations[0].relocations.push(runtime::Relocation {
+            offset: 0,
+            target: Some(runtime::Reference {
+                allocation: "scratch".into(),
+                offset: 0,
+            }),
+            kind: runtime::RelocationKind::Pointer as i32,
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Incoming relocation from module global
+        let (mut bad, mut catalog) = base_rank();
+        bad.modules[0].globals[0]
+            .relocations
+            .push(runtime::Relocation {
+                offset: 0,
+                target: Some(runtime::Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                }),
+                kind: runtime::RelocationKind::Pointer as i32,
+            });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Initializer targeting scratch
+        let (mut bad, mut catalog) = base_rank();
+        let init_source = bad.initializers[0].source.clone();
+        bad.initializers.push(wire::Initializer {
+            allocation: "scratch".into(),
+            destination_offset: 0,
+            source: init_source,
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Strided initializer targeting scratch
+        let (mut bad, mut catalog) = base_rank();
+        catalog.insert(&descriptor(9, 64)).unwrap();
+        bad.strided_initializers.push(wire::StridedInitializer {
+            source: Some(use_of(9, 0, 64, wire::PayloadRole::Weights)),
+            record_stride: 32,
+            record_count: 2,
+            fields: vec![wire::StridedField {
+                allocation: "scratch".into(),
+                destination_offset: 0,
+                destination_stride: 16,
+                source_offset: 0,
+                nbytes: 16,
+                inner_count: 0,
+                inner_source_stride: 0,
+                inner_destination_stride: 0,
+            }],
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Execution buffer referencing scratch
+        let (mut bad, mut catalog) = base_rank();
+        bad.execution = Some(runtime::Execution {
+            buffers: vec![runtime::Buffer {
+                name: "buf".into(),
+                nbytes: 64,
+                dtype: "u8".into(),
+                shape: vec![64],
+                strides: vec![1],
+                reference: Some(runtime::Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                }),
+            }],
+            ..Default::default()
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Execution persistent_workers stop_flag and metrics referencing scratch
+        let (mut bad, mut catalog) = base_rank();
+        bad.execution = Some(runtime::Execution {
+            persistent_workers: vec![runtime::PersistentWorker {
+                worker_sm_count: 4,
+                graph: "worker".into(),
+                stop_flag: Some(runtime::Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                }),
+                metrics: None,
+                metrics_count: 0,
+            }],
+            ..Default::default()
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+        let (mut bad, mut catalog) = base_rank();
+        bad.execution = Some(runtime::Execution {
+            persistent_workers: vec![runtime::PersistentWorker {
+                worker_sm_count: 4,
+                graph: "worker".into(),
+                stop_flag: None,
+                metrics: Some(runtime::Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                }),
+                metrics_count: 1,
+            }],
+            ..Default::default()
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Execution async_transfers device_pool, control, and device_completions referencing scratch
+        let (mut bad, mut catalog) = base_rank();
+        bad.execution = Some(runtime::Execution {
+            async_transfers: vec![runtime::AsyncTransfer {
+                name: "x".into(),
+                device_pool: "scratch".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+        let (mut bad, mut catalog) = base_rank();
+        bad.execution = Some(runtime::Execution {
+            async_transfers: vec![runtime::AsyncTransfer {
+                name: "x".into(),
+                device_pool: "state".into(),
+                control: Some(runtime::Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+        let (mut bad, mut catalog) = base_rank();
+        bad.execution = Some(runtime::Execution {
+            async_transfers: vec![runtime::AsyncTransfer {
+                name: "x".into(),
+                device_pool: "state".into(),
+                device_completions: Some(runtime::Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Overlapping PeerMemory (owner and reader-only)
+        let (mut bad, mut catalog) = base_rank();
+        bad.peers.push(runtime::PeerMemory {
+            owner: 0,
+            address: 0x8000_0000,
+            nbytes: 4096,
+            readers: vec![0, 1],
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+        let (mut bad, mut catalog) = base_rank();
+        bad.peers.push(runtime::PeerMemory {
+            owner: 1,
+            address: 0x8000_0800,
+            nbytes: 512,
+            readers: vec![1, 0],
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Adjacent non-overlapping PeerMemory is accepted.
+        let (mut ok_adj, mut catalog) = base_rank();
+        ok_adj.peers.push(runtime::PeerMemory {
+            owner: 0,
+            address: 0x8000_1000,
+            nbytes: 4096,
+            readers: vec![0, 1],
+        });
+        validate_rank(&ok_adj, 2, &mut catalog, &mut BTreeSet::new()).unwrap();
+
+        // Overlapping RoceTransport (region and counters)
+        let (mut bad, mut catalog) = base_rank();
+        bad.roce = Some(runtime::RoceTransport {
+            region_address: 0x8000_0800,
+            region_bytes: 512,
+            ..Default::default()
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+        let (mut bad, mut catalog) = base_rank();
+        bad.roce = Some(runtime::RoceTransport {
+            counters_address: 0x8000_0f00,
+            counters_bytes: 512,
+            ..Default::default()
+        });
+        assert!(validate_rank(&bad, 2, &mut catalog, &mut BTreeSet::new()).is_err());
+
+        // Adjacent non-overlapping RoceTransport is accepted.
+        let (mut ok_roce, mut catalog) = base_rank();
+        ok_roce.roce = Some(runtime::RoceTransport {
+            region_address: 0x7fff_f000,
+            region_bytes: 0x1000,
+            counters_address: 0x8000_1000,
+            counters_bytes: 0x1000,
+            ..Default::default()
+        });
+        validate_rank(&ok_roce, 2, &mut catalog, &mut BTreeSet::new()).unwrap();
     }
 }
 

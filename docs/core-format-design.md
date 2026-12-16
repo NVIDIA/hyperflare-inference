@@ -238,7 +238,15 @@ target byte verification remains mandatory, and Helios serving ignores weight
 catalogs.
 
 Allocations start zeroed, destination initializer ranges must be disjoint and
-in bounds, and source slices must fit their payloads.
+in bounds, and source slices must fit their payloads. Optional
+`Allocation.disposable_scratch` (tag `8`, default `false`) marks fixed-address,
+alignment-multiple, non-runtime-sized `Device` scratch allocations carrying no
+initializers or strided initializers, no outgoing or incoming allocation or
+module-global relocations, no explicit `RelocationKind::TensorMap` relocations,
+no `Execution` buffer, persistent-worker state, or async-transfer bindings, no
+`RoceTransport` or `PeerMemory` overlap, and no references from
+`persistent_workers` or `tuning_graphs` graphs; load-time validation enforces
+these invariants and rejects non-conforming allocations.
 
 ### Physical location records
 

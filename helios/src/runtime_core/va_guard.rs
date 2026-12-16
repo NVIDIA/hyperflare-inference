@@ -260,6 +260,7 @@ mod tests {
             sources: Vec::new(),
             relocations: Vec::new(),
             sizing: None,
+            disposable_scratch: false,
         }
     }
 

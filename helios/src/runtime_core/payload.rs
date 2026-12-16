@@ -2396,6 +2396,7 @@ mod tests {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "w1".into(),
@@ -2408,6 +2409,7 @@ mod tests {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "h2".into(),
@@ -2420,6 +2422,7 @@ mod tests {
                     address: Some(0x1000_0000_0000),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             strided_initializers: vec![
@@ -2762,6 +2765,7 @@ mod tests {
                     address: Some(addr_2d_a),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "h2d_b".into(),
@@ -2774,6 +2778,7 @@ mod tests {
                     address: Some(addr_2d_b),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "h3d".into(),
@@ -2786,6 +2791,7 @@ mod tests {
                     address: Some(addr_3d),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "hbig".into(),
@@ -2798,6 +2804,7 @@ mod tests {
                     address: Some(addr_big),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             strided_initializers: vec![
@@ -3271,6 +3278,7 @@ mod tests {
                     address: Some(addr_a),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "b".into(),
@@ -3283,6 +3291,7 @@ mod tests {
                     address: Some(addr_b),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "c".into(),
@@ -3295,6 +3304,7 @@ mod tests {
                     address: Some(addr_c),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             strided_initializers: vec![StridedInitializer {
@@ -3510,6 +3520,7 @@ mod tests {
                 address: None,
                 memory: Memory::Device,
                 sizing: None,
+                disposable_scratch: false,
             }],
             strided_initializers: vec![
                 StridedInitializer {
@@ -3689,6 +3700,7 @@ mod tests {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "w_wide".into(),
@@ -3701,6 +3713,7 @@ mod tests {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             strided_initializers: vec![StridedInitializer {
@@ -3898,6 +3911,7 @@ mod tests {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "host3d".into(),
@@ -3910,6 +3924,7 @@ mod tests {
                     address: Some(0x1001_0000_0000),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             strided_initializers: vec![StridedInitializer {
@@ -4419,6 +4434,7 @@ mod tests {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "w1".into(),
@@ -4431,6 +4447,7 @@ mod tests {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "h2".into(),
@@ -4443,6 +4460,7 @@ mod tests {
                     address: Some(0x1000_0000_0000),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             strided_initializers: vec![
@@ -4644,6 +4662,7 @@ mod tests {
                 address: None,
                 memory: Memory::Device,
                 sizing: None,
+                disposable_scratch: false,
             }],
             strided_initializers: vec![StridedInitializer {
                 resource: "strided/wide".into(),
@@ -4769,6 +4788,7 @@ mod tests {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "host".into(),
@@ -4781,6 +4801,7 @@ mod tests {
                     address: Some(0x1000_0000_0000),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             strided_initializers: vec![StridedInitializer {
@@ -4930,6 +4951,7 @@ mod tests {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "d1".into(),
@@ -4942,6 +4964,7 @@ mod tests {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "h0".into(),
@@ -4954,6 +4977,7 @@ mod tests {
                     address: Some(0x1000_0000_0000),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             strided_initializers: vec![StridedInitializer {
@@ -5096,6 +5120,7 @@ mod tests {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "host3d".into(),
@@ -5108,6 +5133,7 @@ mod tests {
                     address: Some(0x1000_0000_0000),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             strided_initializers: vec![StridedInitializer {
@@ -5256,6 +5282,7 @@ mod tests {
                 address: Some(0x1000_0000_0000),
                 memory: Memory::MappedHost,
                 sizing: None,
+                disposable_scratch: false,
             }],
             strided_initializers: vec![StridedInitializer {
                 resource: "strided/wide_padded".into(),

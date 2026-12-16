@@ -3121,6 +3121,7 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     address: Some(host_va),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "compute_state".into(),
@@ -3133,6 +3134,7 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     address: Some(device_va),
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             modules: vec![Module {
@@ -3609,6 +3611,7 @@ extern "C" __global__ void step_emit_completion(
                     address: Some(host_va),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "io_buf".into(),
@@ -3621,6 +3624,7 @@ extern "C" __global__ void step_emit_completion(
                     address: Some(device_va),
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             modules: vec![Module {
@@ -3916,6 +3920,7 @@ extern "C" __global__ void worker_ignore_stop(
                 address: Some(host_va),
                 memory: Memory::MappedHost,
                 sizing: None,
+                disposable_scratch: false,
             }],
             modules: vec![Module {
                 name: "timeout_mod".into(),
@@ -4296,6 +4301,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     address: Some(host_va),
                     memory: Memory::MappedHost,
                     sizing: None,
+                    disposable_scratch: false,
                 },
                 Allocation {
                     name: "compute_state".into(),
@@ -4308,6 +4314,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     address: None,
                     memory: Memory::Device,
                     sizing: None,
+                    disposable_scratch: false,
                 },
             ],
             modules: vec![Module {
@@ -4891,6 +4898,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                 address: None,
                 memory: Memory::Device,
                 sizing: None,
+                disposable_scratch: false,
             }],
             modules: vec![Module {
                 name: "compute_mod".into(),
@@ -5552,6 +5560,7 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
                         address: None,
                         memory: Memory::Device,
                         sizing: None,
+                        disposable_scratch: false,
                     }],
                     modules: vec![Module {
                         name: "m".into(),

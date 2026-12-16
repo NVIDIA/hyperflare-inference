@@ -1681,6 +1681,7 @@ fn external_allocations_isolating(
                         .collect(),
                 ),
                 sizing: None,
+                disposable_scratch: false,
             })
         })
         .collect()
@@ -4189,6 +4190,7 @@ pub(crate) fn capture_rank(
         deployment_id: request.deployment_id.clone(),
         payload_leases: Default::default(),
     };
+    let explicit_roots: HashSet<String> = request.roots.iter().cloned().collect();
     let mut roots = request.roots.clone();
     for init in &request.strided_initializers {
         for field in &init.fields {
@@ -4373,6 +4375,7 @@ pub(crate) fn capture_rank(
                 memory: "device".into(),
                 snapshot_spans: None,
                 sizing: None,
+                disposable_scratch: false,
             };
             downloader.for_each(&global, &[(0, size as u64)], |offset, bytes| {
                 let mut redacted = Vec::new();
@@ -4541,6 +4544,7 @@ pub(crate) fn capture_rank(
                         _ => 0,
                     },
                     sizing,
+                    disposable_scratch: false,
                 });
                 if let Some(source) = source {
                     append_resource(&mut output, file, source)?;
@@ -4613,6 +4617,30 @@ pub(crate) fn capture_rank(
         append_resource(&mut output, name, source)?;
     }
     super::binding::finish_rank(request, &mut output)?;
+    {
+        let rank_bundle = &mut output.index.ranks[0];
+        let evidence = DisposableScratchEvidence {
+            explicit_roots: &explicit_roots,
+            direct_graph_targets: &reach.direct_graph_targets,
+            graph_targets: &reach.graph_targets,
+            module_global_targets: &reach.module_global_targets,
+            indirect_allocation_targets: &reach.indirect_allocation_targets,
+            tensor_map_targets: &reach.tensor_map_targets,
+            peer_addresses: &request.peer_addresses,
+            peer_mappings: &request.peer_mappings,
+            peer_memory: &output.index.peer_memory,
+            rank: request.rank as u32,
+        };
+        certify_disposable_scratch(
+            &mut output.allocations,
+            &mut rank_bundle.allocations,
+            rank_bundle.execution.as_ref(),
+            rank_bundle.roce.as_ref(),
+            &rank_bundle.modules,
+            &output.strided_initializers,
+            &evidence,
+        );
+    }
     if request.options.reuse_weights.is_some() {
         output.weight_payload = resolve_weight_payload(request, &allocations, &mut output,
             Some((&mut downloader, device_allocations.as_slice())))?;
@@ -4678,6 +4706,168 @@ fn validate_graph_grammar_event_wait(
     Ok(())
 }
 
+struct DisposableScratchEvidence<'a> {
+    explicit_roots: &'a HashSet<String>,
+    direct_graph_targets: &'a HashSet<String>,
+    graph_targets: &'a HashMap<String, HashSet<String>>,
+    module_global_targets: &'a HashSet<String>,
+    indirect_allocation_targets: &'a HashSet<String>,
+    tensor_map_targets: &'a HashSet<String>,
+    peer_addresses: &'a [u64],
+    peer_mappings: &'a [(u64, u64)],
+    peer_memory: &'a [wire::PeerMemory],
+    rank: u32,
+}
+
+fn is_disposable_scratch_certified(
+    alloc: &Allocation,
+    wire_alloc: &wire::Allocation,
+    disallowed_names: &HashSet<String>,
+    disallowed_ranges: &[(u64, u64)],
+    direct_graph_targets: &HashSet<String>,
+) -> bool {
+    if !alloc.disposable_scratch {
+        return false;
+    }
+    if wire_alloc.memory != wire::Memory::Device as i32
+        || alloc.memory != "device"
+        || !alloc.preserve_address
+        || wire_alloc.sizing.is_some()
+        || alloc.sizing.is_some()
+        || wire_alloc.nbytes == 0
+        || !wire_alloc.alignment.is_power_of_two()
+        || wire_alloc.nbytes % wire_alloc.alignment != 0
+    {
+        return false;
+    }
+    let Some(addr) = wire_alloc.address else {
+        return false;
+    };
+    let Some(end) = addr.checked_add(wire_alloc.nbytes) else {
+        return false;
+    };
+    if addr == 0 || addr % wire_alloc.alignment != 0 {
+        return false;
+    }
+    if !wire_alloc.data_spans.is_empty()
+        || wire_alloc.file.is_some()
+        || !wire_alloc.relocations.is_empty()
+        || !alloc.relocations.is_empty()
+    {
+        return false;
+    }
+    !disallowed_names.contains(wire_alloc.name.as_str())
+        && !helios_core::runtime_core::range_overlaps_any(addr, end, disallowed_ranges)
+        && direct_graph_targets.contains(&wire_alloc.name)
+}
+
+/// Authoritatively certifies candidate `disposable_scratch` allocations.
+///
+/// Any candidate that fails any structural lifetime invariant is silently
+/// downgraded to `disposable_scratch = false` on both `wire_allocs` and
+/// `allocations`. Explicit `TensorMap` exclusion applies to
+/// `RelocationKind::TensorMap` / `"tensor_map"` relocations (discovered kernels
+/// pass raw by-value `CUtensorMap` descriptors scanned into
+/// `direct_graph_targets`).
+fn certify_disposable_scratch(
+    allocations: &mut [Allocation],
+    wire_allocs: &mut [wire::Allocation],
+    execution: Option<&wire::Execution>,
+    roce: Option<&wire::RoceTransport>,
+    modules: &[wire::Module],
+    strided_initializers: &[super::ResolvedStridedInitializer],
+    evidence: &DisposableScratchEvidence<'_>,
+) {
+    assert_eq!(allocations.len(), wire_allocs.len());
+    let mut disallowed_names: HashSet<String> = HashSet::new();
+    for name in evidence.explicit_roots {
+        disallowed_names.insert(name.clone());
+    }
+    for name in evidence.module_global_targets {
+        disallowed_names.insert(name.clone());
+    }
+    for name in evidence.indirect_allocation_targets {
+        disallowed_names.insert(name.clone());
+    }
+    for name in evidence.tensor_map_targets {
+        disallowed_names.insert(name.clone());
+    }
+    for init in strided_initializers {
+        for field in &init.fields {
+            disallowed_names.insert(field.allocation.clone());
+        }
+    }
+    for alloc in wire_allocs.iter() {
+        for relocation in &alloc.relocations {
+            if let Some(target) = relocation.target.as_ref() {
+                disallowed_names.insert(target.allocation.clone());
+            }
+        }
+    }
+    for module in modules {
+        for global in &module.globals {
+            for relocation in &global.relocations {
+                if let Some(target) = relocation.target.as_ref() {
+                    disallowed_names.insert(target.allocation.clone());
+                }
+            }
+        }
+    }
+    if let Some(exec) = execution {
+        helios_core::runtime_core::visit_disposable_scratch_execution_disallowed(exec, |name| {
+            disallowed_names.insert(name.to_owned());
+        });
+        for worker in &exec.persistent_workers {
+            if let Some(targets) = evidence.graph_targets.get(&worker.graph) {
+                for target in targets {
+                    disallowed_names.insert(target.clone());
+                }
+            }
+        }
+        for tuning_graph in &exec.tuning_graphs {
+            if let Some(targets) = evidence.graph_targets.get(&tuning_graph.name) {
+                for target in targets {
+                    disallowed_names.insert(target.clone());
+                }
+            }
+        }
+    }
+
+    let Ok(mut disallowed_ranges) =
+        helios_core::runtime_core::disposable_scratch_transport_and_peer_ranges(
+            roce,
+            evidence.peer_memory,
+            evidence.rank,
+        )
+    else {
+        for (alloc, wire_alloc) in allocations.iter_mut().zip(wire_allocs.iter_mut()) {
+            alloc.disposable_scratch = false;
+            wire_alloc.disposable_scratch = false;
+        }
+        return;
+    };
+    for &addr in evidence.peer_addresses {
+        disallowed_ranges.push((addr, addr.saturating_add(1)));
+    }
+    for &(addr, nbytes) in evidence.peer_mappings {
+        if nbytes > 0 {
+            disallowed_ranges.push((addr, addr.saturating_add(nbytes)));
+        }
+    }
+
+    for (alloc, wire_alloc) in allocations.iter_mut().zip(wire_allocs.iter_mut()) {
+        let certified = is_disposable_scratch_certified(
+            alloc,
+            wire_alloc,
+            &disallowed_names,
+            &disallowed_ranges,
+            evidence.direct_graph_targets,
+        );
+        wire_alloc.disposable_scratch = certified;
+        alloc.disposable_scratch = certified;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4693,6 +4883,7 @@ mod tests {
             memory: "device".into(),
             snapshot_spans: None,
             sizing: None,
+            disposable_scratch: false,
         }
     }
 
@@ -4800,6 +4991,7 @@ mod tests {
                 memory: "device".into(),
                 snapshot_spans: None,
                 sizing: None,
+                disposable_scratch: false,
             }],
             module_globals: vec![],
             external: vec![],
@@ -6974,6 +7166,7 @@ mod tests {
             memory: "device".into(),
             snapshot_spans: None,
             sizing: None,
+            disposable_scratch: false,
         };
         let pooled = Allocation {
             name: "pool".into(),
@@ -6991,6 +7184,7 @@ mod tests {
                 "maximum": 4,
                 "minimum": 1,
             })),
+            disposable_scratch: false,
         };
         let valid = crate::export::StridedInitializerInput {
             source_path: seg.clone(),
@@ -7104,6 +7298,7 @@ mod tests {
             memory: "device".into(),
             snapshot_spans: None,
             sizing: None,
+            disposable_scratch: false,
         };
         let zero = storage_ranges(&ranges)?;
         without_zero_ranges(&mut allocation, &zero);
@@ -7875,6 +8070,7 @@ mod tests {
             memory: "device".into(),
             snapshot_spans: None,
             sizing: None,
+            disposable_scratch: false,
         }];
         let external = vec![
             (0x6000_0000_0000, 0x0008_0000),
@@ -7919,6 +8115,7 @@ mod tests {
                 memory: "device".into(),
                 snapshot_spans: None,
                 sizing: None,
+                disposable_scratch: false,
             },
             Allocation {
                 name: "device-1".into(),
@@ -7931,6 +8128,7 @@ mod tests {
                 memory: "device".into(),
                 snapshot_spans: None,
                 sizing: None,
+                disposable_scratch: false,
             },
         ];
         // Inactive tail of device-0 meets inactive head of device-1 at 0x7000_0040_0000.
@@ -8124,6 +8322,7 @@ mod tests {
                 memory: "mapped_host".into(),
                 snapshot_spans: None,
                 sizing: None,
+                disposable_scratch: false,
             };
             let host_declared = vec![
                 host_alloc("host-0", host_dev[0]),
@@ -8178,6 +8377,7 @@ mod tests {
                 memory: memory.into(),
                 snapshot_spans: None,
                 sizing: None,
+                disposable_scratch: false,
             }
         };
         let limit = 1u64 << 44;
@@ -8390,5 +8590,496 @@ mod tests {
         );
         assert!(device_reservation_range(0x800_0000_0000, 2 << 20, (1 << 30) + 1).is_err());
         assert!(device_reservation_range(u64::MAX - 16, 32, 2 << 20).is_err());
+    }
+
+    #[test]
+    fn certify_disposable_scratch_certifies_valid_and_rejects_every_negative_control() {
+        struct Case {
+            alloc: Allocation,
+            wire_alloc: wire::Allocation,
+            execution: Option<wire::Execution>,
+            roce: Option<wire::RoceTransport>,
+            modules: Vec<wire::Module>,
+            strided: Vec<crate::export::ResolvedStridedInitializer>,
+            explicit_roots: HashSet<String>,
+            direct_graph_targets: HashSet<String>,
+            graph_targets: HashMap<String, HashSet<String>>,
+            module_global_targets: HashSet<String>,
+            indirect_allocation_targets: HashSet<String>,
+            tensor_map_targets: HashSet<String>,
+            peer_addresses: Vec<u64>,
+            peer_mappings: Vec<(u64, u64)>,
+            peer_memory: Vec<wire::PeerMemory>,
+        }
+
+        let make_valid = || {
+            let mut alloc = allocation("scratch", 0x8000_0000, 4096);
+            alloc.initialize = "zero".into();
+            alloc.disposable_scratch = true;
+            let wire_alloc = wire::Allocation {
+                name: "scratch".into(),
+                nbytes: 4096,
+                alignment: 256,
+                file: None,
+                data_spans: vec![],
+                relocations: vec![],
+                address: Some(0x8000_0000),
+                memory: wire::Memory::Device as i32,
+                sizing: None,
+                disposable_scratch: false,
+            };
+            let mut graph_targets = HashMap::new();
+            graph_targets.insert("prefill".into(), HashSet::from(["scratch".into()]));
+            Case {
+                alloc,
+                wire_alloc,
+                execution: Some(wire::Execution::default()),
+                roce: None,
+                modules: vec![],
+                strided: vec![],
+                explicit_roots: HashSet::new(),
+                direct_graph_targets: HashSet::from(["scratch".into()]),
+                graph_targets,
+                module_global_targets: HashSet::new(),
+                indirect_allocation_targets: HashSet::new(),
+                tensor_map_targets: HashSet::new(),
+                peer_addresses: vec![],
+                peer_mappings: vec![],
+                peer_memory: vec![],
+            }
+        };
+
+        let run = |case: Case| -> bool {
+            let mut allocs = vec![case.alloc];
+            let mut wire_allocs = vec![case.wire_alloc];
+            let evidence = DisposableScratchEvidence {
+                explicit_roots: &case.explicit_roots,
+                direct_graph_targets: &case.direct_graph_targets,
+                graph_targets: &case.graph_targets,
+                module_global_targets: &case.module_global_targets,
+                indirect_allocation_targets: &case.indirect_allocation_targets,
+                tensor_map_targets: &case.tensor_map_targets,
+                peer_addresses: &case.peer_addresses,
+                peer_mappings: &case.peer_mappings,
+                peer_memory: &case.peer_memory,
+                rank: 0,
+            };
+            certify_disposable_scratch(
+                &mut allocs,
+                &mut wire_allocs,
+                case.execution.as_ref(),
+                case.roce.as_ref(),
+                &case.modules,
+                &case.strided,
+                &evidence,
+            );
+            assert_eq!(
+                allocs[0].disposable_scratch,
+                wire_allocs[0].disposable_scratch
+            );
+            wire_allocs[0].disposable_scratch
+        };
+
+        // Positive control: valid candidate is certified true.
+        assert!(run(make_valid()));
+
+        // Non-candidate stays false even when all invariants pass.
+        let mut non_candidate = make_valid();
+        non_candidate.alloc.disposable_scratch = false;
+        assert!(!run(non_candidate));
+
+        // 1. Non-device memory (MappedHost and Peer).
+        let mut c = make_valid();
+        c.alloc.memory = "mapped_host".into();
+        c.wire_alloc.memory = wire::Memory::MappedHost as i32;
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.alloc.memory = "peer".into();
+        c.wire_alloc.memory = wire::Memory::Peer as i32;
+        assert!(!run(c));
+
+        // 2. Relocatable (preserve_address == false / address == None).
+        let mut c = make_valid();
+        c.alloc.preserve_address = false;
+        c.wire_alloc.address = None;
+        assert!(!run(c));
+
+        // 3. Runtime-sized (sizing.is_some()).
+        let mut c = make_valid();
+        c.alloc.sizing = Some(serde_json::json!({"capacity": 1, "unit_bytes": 4096, "maximum": 4}));
+        c.wire_alloc.sizing = Some(wire::Sizing {
+            capacity: wire::Capacity::KvPages as i32,
+            unit_bytes: 4096,
+            maximum: 4,
+            minimum: 0,
+            pin_in_device: false,
+        });
+        assert!(!run(c));
+
+        // 4. Misaligned nbytes.
+        let mut c = make_valid();
+        c.alloc.nbytes = 300;
+        c.wire_alloc.nbytes = 300;
+        assert!(!run(c));
+
+        // 5. Non-empty data_spans / file.
+        let mut c = make_valid();
+        c.wire_alloc.file = Some("storage-0.bin".into());
+        c.wire_alloc.data_spans.push(wire::Span {
+            offset: 0,
+            nbytes: 64,
+            filename: String::new(),
+        });
+        assert!(!run(c));
+
+        // 6. Strided initializer targeting scratch.
+        let mut c = make_valid();
+        c.strided.push(crate::export::ResolvedStridedInitializer {
+            source_path: PathBuf::from("slab.bin"),
+            source_offset: 0,
+            record_stride: 64,
+            record_count: 1,
+            fields: vec![crate::export::ResolvedStridedField {
+                allocation: "scratch".into(),
+                destination_offset: 0,
+                destination_stride: 64,
+                source_offset: 0,
+                nbytes: 64,
+                inner_count: 0,
+                inner_source_stride: 0,
+                inner_destination_stride: 0,
+            }],
+            payload_name: None,
+        });
+        assert!(!run(c));
+
+        // 7. Outgoing relocation on scratch.
+        let mut c = make_valid();
+        c.wire_alloc.relocations.push(wire::Relocation {
+            offset: 0,
+            target: Some(wire::Reference {
+                allocation: "other".into(),
+                offset: 0,
+            }),
+            kind: wire::RelocationKind::Pointer as i32,
+        });
+        assert!(!run(c));
+
+        // 8. TensorMap target.
+        let mut c = make_valid();
+        c.tensor_map_targets.insert("scratch".into());
+        assert!(!run(c));
+
+        // 9. Execution.buffers reference.
+        let mut c = make_valid();
+        c.execution.as_mut().unwrap().buffers.push(wire::Buffer {
+            name: "state".into(),
+            nbytes: 64,
+            dtype: "u8".into(),
+            shape: vec![64],
+            strides: vec![1],
+            reference: Some(wire::Reference {
+                allocation: "scratch".into(),
+                offset: 0,
+            }),
+        });
+        assert!(!run(c));
+
+        // 10. Execution.persistent_workers stop_flag and metrics.
+        let mut c = make_valid();
+        c.execution
+            .as_mut()
+            .unwrap()
+            .persistent_workers
+            .push(wire::PersistentWorker {
+                worker_sm_count: 4,
+                graph: "worker".into(),
+                stop_flag: Some(wire::Reference {
+                    allocation: "scratch".into(),
+                    offset: 0,
+                }),
+                metrics: None,
+                metrics_count: 0,
+            });
+        assert!(!run(c));
+
+        // 11. Execution.async_transfers device_pool.
+        let mut c = make_valid();
+        c.execution
+            .as_mut()
+            .unwrap()
+            .async_transfers
+            .push(wire::AsyncTransfer {
+                name: "x".into(),
+                device_pool: "scratch".into(),
+                ..Default::default()
+            });
+        assert!(!run(c));
+
+        // 12. Execution.grammar_delivery buffer.
+        let mut c = make_valid();
+        let exec = c.execution.as_mut().unwrap();
+        exec.buffers.push(wire::Buffer {
+            name: "g_masks".into(),
+            nbytes: 64,
+            dtype: "i32".into(),
+            shape: vec![16],
+            strides: vec![1],
+            reference: Some(wire::Reference {
+                allocation: "scratch".into(),
+                offset: 0,
+            }),
+        });
+        exec.grammar_delivery = Some(wire::GrammarDelivery {
+            mailbox_buffer: "m".into(),
+            row_mask_index_buffer: "r".into(),
+            masks_buffer: "g_masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 1,
+            mask_words: 1,
+            commit_token_capacity: 1,
+            readiness_interval: None,
+        });
+        assert!(!run(c));
+
+        // 13. RoceTransport region and counters overlap.
+        let mut c = make_valid();
+        c.roce = Some(wire::RoceTransport {
+            region_address: 0x8000_0000,
+            region_bytes: 1024,
+            ..Default::default()
+        });
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.roce = Some(wire::RoceTransport {
+            counters_address: 0x8000_0800,
+            counters_bytes: 256,
+            ..Default::default()
+        });
+        assert!(!run(c));
+
+        // 14. PeerMemory (owner, reader, peer_addresses, peer_mappings).
+        let mut c = make_valid();
+        c.peer_addresses.push(0x8000_0000);
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.peer_mappings.push((0x8000_0000, 4096));
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.peer_memory.push(wire::PeerMemory {
+            owner: 0,
+            address: 0x8000_0000,
+            nbytes: 4096,
+            readers: vec![0, 1],
+        });
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.peer_memory.push(wire::PeerMemory {
+            owner: 1,
+            address: 0x8000_0000,
+            nbytes: 4096,
+            readers: vec![0, 1],
+        });
+        assert!(!run(c));
+
+        // 15. Explicit roots.
+        let mut c = make_valid();
+        c.explicit_roots.insert("scratch".into());
+        assert!(!run(c));
+
+        // 16. Module global target.
+        let mut c = make_valid();
+        c.module_global_targets.insert("scratch".into());
+        assert!(!run(c));
+
+        // 17. Indirect allocation edge.
+        let mut c = make_valid();
+        c.indirect_allocation_targets.insert("scratch".into());
+        assert!(!run(c));
+
+        // 18. Not directly referenced by any graph node.
+        let mut c = make_valid();
+        c.direct_graph_targets.clear();
+        assert!(!run(c));
+
+        // 19. Referenced by an Execution.tuning_graphs graph.
+        let mut c = make_valid();
+        c.graph_targets
+            .insert("tune_prefill".into(), HashSet::from(["scratch".into()]));
+        c.execution
+            .as_mut()
+            .unwrap()
+            .tuning_graphs
+            .push(wire::TuningGraph {
+                name: "tune_prefill".into(),
+                outputs: vec![],
+                status_buffer: "status".into(),
+            });
+        assert!(!run(c));
+
+        // 20. Referenced by an Execution.persistent_workers graph.
+        let mut c = make_valid();
+        c.graph_targets
+            .insert("bg_worker".into(), HashSet::from(["scratch".into()]));
+        c.execution
+            .as_mut()
+            .unwrap()
+            .persistent_workers
+            .push(wire::PersistentWorker {
+                worker_sm_count: 4,
+                graph: "bg_worker".into(),
+                stop_flag: None,
+                metrics: None,
+                metrics_count: 0,
+            });
+        assert!(!run(c));
+
+        // 21. Extra boundary & field-level invariants for mutation coverage:
+        // alloc.memory / wire_alloc.memory individually, preserve_address alone,
+        // address == None alone, address == 0, misaligned address, address overflow,
+        // nbytes == 0, non-power-of-two alignment, alloc.sizing / wire_alloc.sizing
+        // individually, file-only, data_spans-only, alloc.relocations-only,
+        // incoming relocation from another wire_alloc, incoming relocation from module global,
+        // zero peer_address / peer_mapping ignored, and RoCE address overflow fail-closed.
+        let mut c = make_valid();
+        c.alloc.memory = "mapped_host".into();
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.wire_alloc.memory = wire::Memory::MappedHost as i32;
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.alloc.preserve_address = false;
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.wire_alloc.address = None;
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.wire_alloc.address = Some(0);
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.wire_alloc.address = Some(0x8000_0008);
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.wire_alloc.address = Some(u64::MAX - 255);
+        c.wire_alloc.nbytes = 512;
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.wire_alloc.nbytes = 0;
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.wire_alloc.alignment = 300;
+        c.wire_alloc.nbytes = 300;
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.alloc.sizing = Some(serde_json::json!({"capacity": 1}));
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.wire_alloc.sizing = Some(wire::Sizing {
+            capacity: wire::Capacity::KvPages as i32,
+            unit_bytes: 4096,
+            maximum: 4,
+            minimum: 0,
+            pin_in_device: false,
+        });
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.wire_alloc.file = Some("storage-0.bin".into());
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.wire_alloc.data_spans.push(wire::Span {
+            offset: 0,
+            nbytes: 64,
+            filename: String::new(),
+        });
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.alloc.relocations.push(Relocation {
+            offset: 0,
+            target: crate::export::Reference {
+                allocation: "other".into(),
+                offset: 0,
+            },
+            kind: "pointer".into(),
+        });
+        assert!(!run(c));
+        let mut c = make_valid();
+        c.modules.push(wire::Module {
+            name: "m".into(),
+            file: "m.cubin".into(),
+            globals: vec![wire::Global {
+                symbol: "g".into(),
+                file: "g.bin".into(),
+                nbytes: 8,
+                relocations: vec![wire::Relocation {
+                    offset: 0,
+                    target: Some(wire::Reference {
+                        allocation: "scratch".into(),
+                        offset: 0,
+                    }),
+                    kind: wire::RelocationKind::Pointer as i32,
+                }],
+            }],
+        });
+        assert!(!run(c));
+        // Incoming relocation from a sibling wire_alloc disqualifies scratch.
+        {
+            let valid = make_valid();
+            let mut sibling_alloc = allocation("other", 0x9000_0000, 4096);
+            sibling_alloc.disposable_scratch = false;
+            let sibling_wire = wire::Allocation {
+                name: "other".into(),
+                nbytes: 4096,
+                alignment: 256,
+                address: Some(0x9000_0000),
+                memory: wire::Memory::Device as i32,
+                relocations: vec![wire::Relocation {
+                    offset: 0,
+                    target: Some(wire::Reference {
+                        allocation: "scratch".into(),
+                        offset: 0,
+                    }),
+                    kind: wire::RelocationKind::Pointer as i32,
+                }],
+                ..Default::default()
+            };
+            let mut allocs = vec![valid.alloc, sibling_alloc];
+            let mut wire_allocs = vec![valid.wire_alloc, sibling_wire];
+            let evidence = DisposableScratchEvidence {
+                explicit_roots: &valid.explicit_roots,
+                direct_graph_targets: &valid.direct_graph_targets,
+                graph_targets: &valid.graph_targets,
+                module_global_targets: &valid.module_global_targets,
+                indirect_allocation_targets: &valid.indirect_allocation_targets,
+                tensor_map_targets: &valid.tensor_map_targets,
+                peer_addresses: &valid.peer_addresses,
+                peer_mappings: &valid.peer_mappings,
+                peer_memory: &valid.peer_memory,
+                rank: 0,
+            };
+            certify_disposable_scratch(
+                &mut allocs,
+                &mut wire_allocs,
+                valid.execution.as_ref(),
+                None,
+                &[],
+                &[],
+                &evidence,
+            );
+            assert!(!allocs[0].disposable_scratch);
+            assert!(!wire_allocs[0].disposable_scratch);
+        }
+        // Zero-address peer_addresses and zero-length peer_mappings do not trigger false overlaps.
+        let mut c = make_valid();
+        c.peer_addresses.push(0);
+        c.peer_mappings.push((0x8000_0800, 0));
+        assert!(run(c));
+        // Overflowing transport range fails closed.
+        let mut c = make_valid();
+        c.roce = Some(wire::RoceTransport {
+            region_address: u64::MAX - 8,
+            region_bytes: 16,
+            ..Default::default()
+        });
+        assert!(!run(c));
     }
 }

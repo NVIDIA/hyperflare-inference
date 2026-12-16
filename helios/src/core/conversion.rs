@@ -2798,6 +2798,7 @@ mod tests {
                 memory: runtime::Memory::Device as i32,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             initializers: vec![wire::Initializer {
                 allocation: "weights".into(),
@@ -3829,6 +3830,7 @@ mod tests {
                     memory: runtime::Memory::Device as i32,
                     sizing: None,
                     relocations: vec![],
+                    disposable_scratch: false,
                 }],
                 initializers: vec![
                     wire::Initializer {
@@ -6648,6 +6650,7 @@ mod tests {
                     memory: runtime::Memory::Device as i32,
                     sizing: None,
                     relocations: vec![],
+                    disposable_scratch: false,
                 }],
                 initializers: vec![wire::Initializer {
                     allocation: "weights".into(),
@@ -6857,6 +6860,7 @@ mod tests {
                 memory: runtime::Memory::Device as i32,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }];
             let mut strided_initializers = Vec::new();
             let mut external_extents = Vec::new();
@@ -6899,6 +6903,7 @@ mod tests {
                     memory: runtime::Memory::Device as i32,
                     sizing: None,
                     relocations: vec![],
+                    disposable_scratch: false,
                 });
                 allocations.push(wire::Allocation {
                     name: "w2".into(),
@@ -6908,6 +6913,7 @@ mod tests {
                     memory: runtime::Memory::Device as i32,
                     sizing: None,
                     relocations: vec![],
+                    disposable_scratch: false,
                 });
                 strided_initializers.push(wire::StridedInitializer {
                     source: Some(wire::PayloadUse {
@@ -7143,6 +7149,7 @@ mod tests {
                         memory: runtime::Memory::Device as i32,
                         sizing: None,
                         relocations: vec![],
+                        disposable_scratch: false,
                     },
                     wire::Allocation {
                         name: "unique".into(),
@@ -7152,6 +7159,7 @@ mod tests {
                         memory: runtime::Memory::Device as i32,
                         sizing: None,
                         relocations: vec![],
+                        disposable_scratch: false,
                     },
                 ],
                 initializers: vec![
@@ -7605,6 +7613,7 @@ mod tests {
                     memory: runtime::Memory::Device as i32,
                     sizing: None,
                     relocations: vec![],
+                    disposable_scratch: false,
                 },
                 wire::Allocation {
                     name: "a1".into(),
@@ -7614,6 +7623,7 @@ mod tests {
                     memory: runtime::Memory::Device as i32,
                     sizing: None,
                     relocations: vec![],
+                    disposable_scratch: false,
                 },
                 wire::Allocation {
                     name: "ak".into(),
@@ -7623,6 +7633,7 @@ mod tests {
                     memory: runtime::Memory::Device as i32,
                     sizing: None,
                     relocations: vec![],
+                    disposable_scratch: false,
                 },
             ],
             initializers: vec![
@@ -8111,6 +8122,7 @@ mod tests {
                 memory: runtime::Memory::Device as i32,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             initializers: vec![
                 wire::Initializer {
@@ -8637,6 +8649,7 @@ mod tests {
                         memory: runtime::Memory::Device as i32,
                         sizing: None,
                         relocations: vec![],
+                        disposable_scratch: false,
                     }],
                     initializers: vec![wire::Initializer {
                         allocation: "w".into(),
@@ -9012,6 +9025,7 @@ mod tests {
                     memory: runtime::Memory::Device as i32,
                     sizing: None,
                     relocations: vec![],
+                    disposable_scratch: false,
                 }],
                 initializers: vec![wire::Initializer {
                     allocation: "w".into(),

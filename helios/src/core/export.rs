@@ -2587,6 +2587,7 @@ mod tests {
                             memory: 0,
                             sizing: None,
                             relocations: vec![],
+                            disposable_scratch: false,
                         }],
                         graphs: vec![wire::Graph {
                             name: "decode".into(),
@@ -2744,6 +2745,7 @@ mod tests {
                             memory: 0,
                             sizing: None,
                             relocations: vec![],
+                            disposable_scratch: false,
                         }],
                         ..Default::default()
                     },
@@ -3066,6 +3068,7 @@ mod tests {
                 memory: 0,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             initializers: vec![
                 wire::Initializer {
@@ -3285,6 +3288,7 @@ mod tests {
                 memory: 0,
                 sizing: None,
                 relocations: vec![],
+                disposable_scratch: false,
             }],
             modules: vec![wire::Module {
                 name: "kernel".into(),
