@@ -23,7 +23,7 @@ fn client(agent: &str, flags: &[&str]) -> Client {
 
 fn model() -> Model {
     Model::from_info(
-        SERVED,
+        serde_json::from_value(json!({"id": SERVED})).unwrap(),
         &json!({
             "model_info": {"flare.context_length": 65536},
             "capabilities": ["completion", "tools", "thinking"]
@@ -85,11 +85,16 @@ fn omitting_the_core_selects_local_discovery_and_rejects_loading_options() {
 }
 
 #[test]
-fn discovery_uses_the_advertised_model_and_only_supplies_a_saved_key_on_challenge() {
+fn discovery_authenticates_private_servers_and_only_supplies_a_saved_key_on_challenge() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
-    for protected in [false, true] {
+    for (credential, id, protected) in [
+        (Credential::Saved(KEY), SERVED, false),
+        (Credential::Saved(KEY), SERVED, true),
+        (Credential::Private(KEY), MODEL, true),
+    ] {
+        let challenge = protected && matches!(credential, Credential::Saved(_));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
@@ -115,34 +120,104 @@ fn discovery_uses_the_advertised_model_and_only_supplies_a_saved_key_on_challeng
                     reader.read_exact(&mut bytes).unwrap();
                     assert_eq!(
                         serde_json::from_slice::<Value>(&bytes).unwrap(),
-                        json!({"model":SERVED})
+                        json!({"model":id})
                     );
                 }
                 let body = body.to_string();
                 write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             };
-            if protected {
+            if challenge {
                 respond("GET /v1/models ", None, "401 Unauthorized", json!({}));
             }
             respond(
                 "GET /v1/models ",
                 protected.then_some(KEY),
                 "200 OK",
-                json!({"data":[{"id":SERVED}]}),
+                json!({"data":[{
+                    "id": id, "root": "checkpoint",
+                    "max_model_len": 262144,
+                    "architecture": {"input_modalities":["text","image"],"output_modalities":["text"]},
+                    "flare": {
+                        "default_max_tokens": 262144,
+                        "sampling_defaults": {"temperature":1.0, "top_k":20, "top_p":0.95, "min_p":0.0},
+                        "sampling_ranges": {"temperature":{"min":0.7,"max":1.0},"top_k":null},
+                        "thinking_token_budget": 1536
+                    }
+                }]}),
             );
             respond(
                 "POST /api/show ",
                 Some(if protected { KEY } else { "local" }),
                 "200 OK",
-                json!({"capabilities":["completion","vision"],"model_info":{"flare.context_length":8192}}),
+                json!({"capabilities":["completion","tools","thinking"],"model_info":{"general.name":id}}),
             );
         });
-        let (model, key) = Model::attached(&base, KEY).unwrap();
+        let (model, key) = Model::discover(&base, credential).unwrap();
         server.join().unwrap();
         assert_eq!(key, if protected { KEY } else { "local" });
-        assert_eq!(model.id, SERVED);
-        assert_eq!(model.context, 8192);
-        assert!(model.vision && !model.tools);
+        assert_eq!(model.id, id);
+        assert_eq!(model.flare["sampling_defaults"]["top_k"], 20);
+        assert_eq!(model.flare["thinking_token_budget"], 1536);
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = client("opencode", &[])
+            .command(dir.path(), &base, key, &model)
+            .unwrap();
+        let config: Value = serde_json::from_str(env(&cmd, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        let entry = &config["providers"]["flare"]["models"][id];
+        assert_eq!(entry["limit"], json!({"context":262144, "output":32768}));
+        assert_eq!(entry["capabilities"]["input"], json!(["text", "image"]));
+        assert_eq!(entry["capabilities"]["output"], json!(["text"]));
+        assert_eq!(entry["capabilities"]["tools"], true);
+        assert_eq!(entry["capabilities"]["reasoning"]["supported"], true);
+        assert_eq!(entry["capabilities"]["temperature"], true);
+        assert_eq!(entry["body"], json!({}));
+    }
+}
+
+#[test]
+fn discovery_uses_show_only_for_missing_card_fields() {
+    let info = json!({
+        "model_info":{"general.name":SERVED, "flare.context_length":8192},
+        "capabilities":["completion","vision"]
+    });
+    let discover = |card| Model::from_info(serde_json::from_value(card).unwrap(), &info).unwrap();
+    let legacy = discover(json!({"id":SERVED}));
+    assert_eq!(legacy.context, 8192);
+    assert!(legacy.vision && !legacy.tools && !legacy.thinking);
+    assert!(!legacy.adjustable_temperature());
+
+    let partial = discover(json!({
+        "id":SERVED, "max_model_len":4096,
+        "architecture":{"input_modalities":["text"]},
+        "flare":{"sampling_ranges":{"temperature":{"min":1.0,"max":1.0}}}
+    }));
+    assert_eq!(partial.context, 4096);
+    assert!(!partial.vision && !partial.adjustable_temperature());
+    let dir = tempfile::tempdir().unwrap();
+    client("vscode", &["--temp", "0.8"])
+        .command(dir.path(), BASE, KEY, &partial)
+        .unwrap();
+    let config = read(dir.path(), "User/chatLanguageModels.json");
+    let entry = &config[0]["models"][0];
+    assert_eq!(entry["vision"], false);
+    assert_eq!(entry["maxInputTokens"], 3072);
+    assert_eq!(entry["maxOutputTokens"], 1024);
+    assert_eq!(entry["modelOptions"], json!({"temperature":0.8}));
+}
+
+#[test]
+fn discovery_rejects_a_changed_model_invalid_limit_or_non_text_card() {
+    let info = json!({
+        "model_info":{"general.name":SERVED, "flare.context_length":8192},
+        "capabilities":["completion","vision"]
+    });
+    for card in [
+        json!({"id":"other"}),
+        json!({"id":SERVED,"max_model_len":1}),
+        json!({"id":SERVED,"architecture":{"input_modalities":["image"]}}),
+        json!({"id":SERVED,"architecture":{"output_modalities":["video"]}}),
+    ] {
+        assert!(Model::from_info(serde_json::from_value(card).unwrap(), &info).is_err());
     }
 }
 
@@ -276,7 +351,7 @@ fn invalid_options_fail_before_loading() {
     assert!(client("vscode", &["--min-p", "0"]).validate().is_err());
     assert!(
         Model::from_info(
-            SERVED,
+            serde_json::from_value(json!({"id": SERVED})).unwrap(),
             &json!({
                 "capabilities":["image_generation"], "model_info":{"flare.context_length":4096}
             })

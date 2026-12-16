@@ -90,8 +90,7 @@ flare start dsh --model /data/models/model.safetensors -- headless "Explain the 
 
 **Running server.** Flare connects over loopback using `--port`, then
 `server.port`, then 8000. It uses the configured loopback address or the
-loopback address for the configured IP family. Flare requests the single
-advertised model ID from `/v1/models`. If authentication is required,
+loopback address for the configured IP family. If authentication is required,
 `--api-key-file` overrides `server.api_key`. Only use a trusted listener and
 client with a serving key. Loading options such as `--gpus` require `--model`.
 If discovery fails, Flare exits without launching the client. Closing the
@@ -104,8 +103,13 @@ Hugging Face repository of Flare cores. Each private server uses
 `127.0.0.1`, the alias `flare`, and a fresh API key. The OS assigns a free
 port unless `--port N` selects one. The client takes the dashboard's place.
 
-In both modes, Flare queries `/api/show` for the effective context length
-and capabilities. The core must produce text.
+**Model discovery.** Both modes read one model card from `GET /v1/models`
+and send its served ID to `POST /api/show`. The card supplies the shared
+prompt and output limit (`max_model_len`) and the input and output types
+under `architecture`. The second response supplies tool and thinking
+capabilities. For older cards, its context length, vision and completion
+flags fill in missing fields. Flare rejects a change of model ID, an invalid
+context length or a model that cannot accept and produce text.
 
 | Agent | Executable and session settings | Request flags |
 | --- | --- | --- |
@@ -120,7 +124,10 @@ and capabilities. The core must produce text.
 
 The request flags are `--temp` (alias `--temperature`), `--top-p`, `--top-k`,
 `--min-p`, and `--reasoning-effort`. Flare passes explicit values to the
-client. [Core sampling bounds and reasoning semantics](api.md#reasoning-sampling-and-usage)
+client. OpenCode advertises adjustable temperature when the card declares
+a nonempty range with distinct bounds. The launcher leaves sampling
+defaults and the server's thinking token budget out of the request body.
+[Core sampling bounds and reasoning semantics](api.md#reasoning-sampling-and-usage)
 still apply. Clients with a fixed output budget receive a quarter of the
 context, capped at 32,768 tokens. Arguments after `--` go to the client
 as separate arguments and may override its settings.

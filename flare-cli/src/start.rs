@@ -15,6 +15,7 @@ use std::{
 
 use clap::{Args, ValueEnum};
 use ring::rand::{SecureRandom, SystemRandom};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -90,85 +91,131 @@ fn probability(value: &str) -> std::result::Result<f64, String> {
         .ok_or_else(|| "expected a probability between 0 and 1".into())
 }
 
+enum Credential<'a> {
+    Private(&'a str),
+    Saved(&'a str),
+}
+
+#[derive(Deserialize)]
+struct Catalog {
+    data: Vec<Card>,
+}
+
+#[derive(Deserialize)]
+struct Card {
+    id: String,
+    max_model_len: Option<u32>,
+    #[serde(default)]
+    architecture: Architecture,
+    #[serde(default)]
+    flare: Value,
+}
+
+#[derive(Default, Deserialize)]
+struct Architecture {
+    input_modalities: Option<Vec<String>>,
+    output_modalities: Option<Vec<String>>,
+}
+
 struct Model {
     id: String,
     context: u64,
     vision: bool,
     thinking: bool,
     tools: bool,
+    flare: Value,
 }
 
 impl Model {
-    fn http() -> ureq::Agent {
+    fn discover<'a>(base: &str, credential: Credential<'a>) -> Result<(Self, &'a str)> {
         // Keep credentials on the selected loopback listener.
-        ureq::Agent::config_builder()
+        let http: ureq::Agent = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(5)))
             .build()
-            .into()
-    }
-
-    fn attached<'a>(base: &str, key: &'a str) -> Result<(Self, &'a str)> {
-        let http = Self::http();
+            .into();
         let url = format!("{base}/v1/models");
-        // Avoid passing a saved credential to a client when the listener is public.
-        // Some clients still require a nonempty API key for local providers.
-        let (mut response, key) = match http.get(&url).call() {
-            Ok(response) => (response, "local"),
-            Err(ureq::Error::StatusCode(401)) if !key.is_empty() => {
-                let response = http
-                    .get(&url)
-                    .header("authorization", format!("Bearer {key}"))
-                    .call()?;
-                (response, key)
-            }
-            Err(error) => return Err(error.into()),
+        let authenticated = |key: &str| {
+            http.get(&url)
+                .header("authorization", format!("Bearer {key}"))
+                .call()
         };
-        let catalog: Value = serde_json::from_str(&response.body_mut().read_to_string()?)?;
-        let cards = catalog["data"]
-            .as_array()
-            .ok_or("invalid /v1/models response")?;
-        let [card] = cards.as_slice() else {
-            return Err("expected exactly one loaded Flare model".into());
+        let (mut response, key) = match credential {
+            Credential::Private(key) => (authenticated(key)?, key),
+            // Some clients require a nonempty key even on a public listener.
+            // Never give them a saved credential unless the server requires it.
+            Credential::Saved(key) => match http.get(&url).call() {
+                Ok(response) => (response, "local"),
+                Err(ureq::Error::StatusCode(401)) if !key.is_empty() => (authenticated(key)?, key),
+                Err(error) => return Err(error.into()),
+            },
         };
-        let id = card["id"]
-            .as_str()
-            .filter(|id| !id.trim().is_empty())
-            .ok_or("missing served model ID")?;
-        let model = Self::discover(&http, base, key, id)?;
-        Ok((model, key))
-    }
-
-    fn discover(http: &ureq::Agent, base: &str, key: &str, id: &str) -> Result<Self> {
+        let catalog: Catalog = serde_json::from_str(&response.body_mut().read_to_string()?)?;
+        let [card]: [Card; 1] = catalog
+            .data
+            .try_into()
+            .map_err(|_| "expected exactly one loaded Flare model")?;
+        if card.id.trim().is_empty() {
+            return Err("missing served model ID".into());
+        }
+        if matches!(credential, Credential::Private(_)) && card.id != MODEL {
+            return Err("unexpected model ID on the private Flare server".into());
+        }
         let mut response = http
             .post(format!("{base}/api/show"))
             .header("authorization", format!("Bearer {key}"))
             .header("content-type", "application/json")
-            .send(json!({"model": id}).to_string())?;
+            .send(json!({"model": card.id}).to_string())?;
         let info = serde_json::from_str(&response.body_mut().read_to_string()?)?;
-        Self::from_info(id, &info)
+        Ok((Self::from_info(card, &info)?, key))
     }
 
-    fn from_info(id: &str, info: &Value) -> Result<Self> {
+    fn from_info(card: Card, info: &Value) -> Result<Self> {
+        let details = &info["model_info"];
+        if details
+            .get("general.name")
+            .is_some_and(|name| name != &card.id)
+        {
+            return Err("model ID changed between /v1/models and /api/show".into());
+        }
         let capabilities = info["capabilities"]
             .as_array()
             .ok_or("missing model capabilities")?;
         let has = |name: &str| capabilities.iter().any(|cap| cap == name);
-        if !has("completion") {
+        let input = card.architecture.input_modalities;
+        let output = card.architecture.output_modalities;
+        if input
+            .as_ref()
+            .is_some_and(|types| !types.iter().any(|t| t == "text"))
+        {
+            return Err("coding clients require a core with text input".into());
+        }
+        if !output.map_or_else(
+            || has("completion"),
+            |types| types.iter().any(|t| t == "text"),
+        ) {
             return Err("coding clients require a core with text output".into());
         }
-        let context = info["model_info"]["flare.context_length"]
-            .as_u64()
+        let context = card
+            .max_model_len
+            .map(u64::from)
+            .or_else(|| details["flare.context_length"].as_u64())
             .filter(|&n| n >= 2)
             .ok_or("missing or invalid model context length")?;
         Ok(Self {
-            id: id.into(),
+            id: card.id,
             context,
-            vision: has("vision"),
+            vision: input.map_or_else(|| has("vision"), |types| types.iter().any(|t| t == "image")),
             thinking: has("thinking"),
             tools: has("tools"),
+            flare: card.flare,
         })
+    }
+
+    fn adjustable_temperature(&self) -> bool {
+        let range = &self.flare["sampling_ranges"]["temperature"];
+        matches!((range["min"].as_f64(), range["max"].as_f64()), (Some(min), Some(max)) if min < max)
     }
 }
 
@@ -216,7 +263,7 @@ impl Client {
         running: impl Fn() -> bool,
     ) -> Result<ExitCode> {
         let base = format!("http://{address}");
-        let model = Model::discover(&Model::http(), &base, key, MODEL)?;
+        let (model, key) = Model::discover(&base, Credential::Private(key))?;
         self.launch(&base, key, &model, running)
     }
 
@@ -227,7 +274,7 @@ impl Client {
         running: impl Fn() -> bool,
     ) -> Result<ExitCode> {
         let base = format!("http://{address}");
-        let (model, key) = Model::attached(&base, key).map_err(|error| {
+        let (model, key) = Model::discover(&base, Credential::Saved(key)).map_err(|error| {
             if matches!(error.downcast_ref::<ureq::Error>(), Some(ureq::Error::StatusCode(401 | 403))) {
                 format!("Flare at {base} rejected authentication. Check --api-key-file or server.api_key.")
             } else {
@@ -312,7 +359,7 @@ impl Client {
                             "name": "Flare", "body": body,
                             "limit": {"context": context, "output": output},
                             "capabilities": {"tools": model.tools, "input": input, "output": ["text"],
-                                "temperature": self.temperature.is_some(), "reasoning": {"supported": model.thinking}}
+                                "temperature": model.adjustable_temperature(), "reasoning": {"supported": model.thinking}}
                         }}
                     }}
                 });
