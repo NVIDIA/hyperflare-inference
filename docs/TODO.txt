@@ -183,12 +183,15 @@
     packed pool runs and physical multi-host CUDA GKV1 encode/decode require
     separate qualification.
 
-[ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 (CPU proxy) and
-    Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on four DGX Sparks:
-    other recipes, TP2 and TP3, and --roce-chain on hosts cabled as a chain.
-    Close each when preparation, export, native serving, signed-core
-    verification, and coordinated shutdown complete on that configuration.
-    See multi-host.md#roce-ring-and-chain-transport.
+[ ] Qualify RoCE ring and chain transport beyond GLM-5.3 Flash / Qwen3.8-Flash
+    TP4 (CPU proxy) and Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on
+    four DGX Sparks, and Qwen4-35B-A3B-NVFP4 TP2 (--roce-ring and --roce-chain,
+    default hardware hairpin and --roce-proxy, zero intermediate transit hops)
+    on two DGX Sparks: other recipes, TP3, and 3+/4-node --roce-chain on hosts
+    cabled as a chain with intermediate transit hops. Close each when
+    preparation, export, native serving, signed-core verification, and
+    coordinated shutdown complete on that configuration. See
+    multi-host.md#roce-ring-and-chain-transport.
 
 [ ] Verify ConnectX-7 peer reachability and measure throughput with MTU 1500
     and MTU 9000 on direct and switched DGX Spark fabrics before preferring
