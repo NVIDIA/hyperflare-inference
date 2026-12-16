@@ -744,6 +744,55 @@ impl Layout {
         Ok(())
     }
 
+    /// Append permanent device-VRAM tails for `pin_in_device` planes across `[D_perm, total_pages)`
+    /// and optional host-VMM tails for unpinned planes across `[D_device, total_pages)` while
+    /// leaving the elastic band `[D_perm, D_device)` unmapped in this layout (owned exclusively by
+    /// `RankSharedPool`).
+    pub(super) fn append_shared_pool_tails(
+        &mut self,
+        geometry: &CacheGeometry,
+        permanent_pages: u64,
+        device_pages: u64,
+        pinned_planes: &[bool],
+    ) -> Result<()> {
+        if pinned_planes.len() != geometry.planes.len() {
+            return Err(invalid("pinned plane mask length must match KV plane count"));
+        }
+        let alignments = vec![self.alignment; geometry.planes.len()];
+        let (pinned_device_tails, unpinned_host_tails) =
+            super::shared_pool::compute_pinned_and_host_tails(
+                geometry,
+                permanent_pages,
+                device_pages,
+                pinned_planes,
+                &alignments,
+            )?;
+        let row_end = (geometry.row_capacity * geometry.row.unit_bytes)
+            .div_ceil(self.alignment)
+            * self.alignment;
+        for (plane, offset, bytes) in pinned_device_tails {
+            self.chunks.push(Chunk {
+                plane,
+                offset,
+                bytes,
+                row_offset: row_end,
+                row_bytes: 0,
+                tier: ChunkTier::Device,
+            });
+        }
+        for (plane, offset, bytes) in unpinned_host_tails {
+            self.chunks.push(Chunk {
+                plane,
+                offset,
+                bytes,
+                row_offset: row_end,
+                row_bytes: 0,
+                tier: ChunkTier::Host,
+            });
+        }
+        Ok(())
+    }
+
     /// Physical bytes backed by `(device_vram, host_vmm)` across fixed execution rows and KV chunks.
     pub(super) fn tier_bytes(&self) -> (u64, u64) {
         let (_, granule, tail) = self.fixed_segments();
@@ -4258,14 +4307,33 @@ impl Layout {
                 read_only: false,
             });
         }
-        for plane in &geometry.planes {
-            let bytes = plane_nbytes
+        for (plane_idx, plane) in geometry.planes.iter().enumerate() {
+            let max_bytes = plane_nbytes
                 .iter()
                 .find(|(name, _)| *name == plane.name)
-                .map(|(_, bytes)| *bytes)
+                .map(|(_, bytes)| *bytes as u64)
                 .unwrap_or(0);
-            if bytes > 0 {
-                zero_ranges.push((plane.address, bytes));
+            if max_bytes == 0 {
+                continue;
+            }
+            let mut spans: Vec<(u64, u64)> = self
+                .chunks
+                .iter()
+                .filter(|chunk| chunk.plane == plane_idx && chunk.bytes > 0)
+                .map(|chunk| (chunk.offset, chunk.offset + chunk.bytes))
+                .collect();
+            spans.sort_unstable();
+            let mut coalesced: Vec<(u64, u64)> = Vec::new();
+            for (start, end) in spans {
+                if let Some(last) = coalesced.last_mut().filter(|last| start <= last.1) {
+                    last.1 = last.1.max(end);
+                } else {
+                    coalesced.push((start, end));
+                }
+            }
+            for (start, end) in coalesced {
+                debug_assert!(end <= max_bytes);
+                zero_ranges.push((plane.address + start, (end - start) as usize));
             }
         }
         let allocation_names = std::iter::once(geometry.row.name.clone())

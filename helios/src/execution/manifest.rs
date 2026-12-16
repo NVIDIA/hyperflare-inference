@@ -705,6 +705,9 @@ pub struct ExecutionManifest {
     /// Non-diffusion graph indices whose `output_bindings` include an `AUDIO_PCM_F32`
     /// buffer and therefore encode per-step `output_samples` in `CompletionRecord` word 7.
     pub audio_output_graphs: Vec<usize>,
+    /// Optional single-owner VMM sharing binding between phase-exclusive disposable scratch
+    /// allocations and the elastic device-VRAM KV page band `[D_perm, D_perm + D_elastic)`.
+    pub shared_pool: Option<super::SharedPoolBinding>,
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
@@ -1502,6 +1505,81 @@ impl ExecutionManifest {
                 ExecutionError::Manifest,
                 "peer_copy_graphs length must match graphs when populated",
             ));
+        }
+        if let Some(shared_pool) = &self.shared_pool {
+            if shared_pool.permanent_kv_pages == 0 || shared_pool.elastic_kv_pages == 0 {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "shared_pool requires positive permanent and elastic KV page counts",
+                ));
+            }
+            if shared_pool.graph_requires_shared_pool.len() != self.graphs.len() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "shared_pool.graph_requires_shared_pool length must match graphs",
+                ));
+            }
+            let mut any_shared_graph = false;
+            for (graph, &requires) in self
+                .graphs
+                .iter()
+                .zip(shared_pool.graph_requires_shared_pool.iter())
+            {
+                if requires {
+                    any_shared_graph = true;
+                    let phase_exclusive = matches!(
+                        graph.kind,
+                        GraphKind::Prefill
+                            | GraphKind::TerminalPrefill
+                            | GraphKind::ScoredPrefill
+                            | GraphKind::Mixed
+                            | GraphKind::Vision
+                            | GraphKind::DiffusionEncode
+                    );
+                    if !phase_exclusive {
+                        return Err(Error::execution(
+                            ExecutionError::Manifest,
+                            format!(
+                                "resident graph {} ({:?}) cannot require shared disposable scratch pool",
+                                graph.name, graph.kind
+                            ),
+                        ));
+                    }
+                }
+            }
+            if !any_shared_graph {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "shared_pool requires at least one phase-exclusive graph referencing it",
+                ));
+            }
+            let Some(device_pages) = shared_pool
+                .permanent_kv_pages
+                .checked_add(shared_pool.elastic_kv_pages)
+            else {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "shared_pool device KV page count overflows u32",
+                ));
+            };
+            if let Some(cache) = &self.cache {
+                if u64::from(device_pages) > cache.page_capacity {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "shared_pool device KV pages exceed cache.page_capacity",
+                    ));
+                }
+                if cache
+                    .snapshot_pages
+                    .iter()
+                    .any(|range| !range.is_empty() && range.end > shared_pool.permanent_kv_pages)
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "shared_pool forbids snapshot aliases in the elastic KV band",
+                    ));
+                }
+            }
         }
         let mut names = HashSet::new();
         let mut host_spans = HashMap::<&str, (usize, usize)>::new();

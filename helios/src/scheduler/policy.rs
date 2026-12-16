@@ -4080,6 +4080,14 @@ impl RequestScheduler {
     ) -> Option<ScheduledPlan> {
         let mut candidates = self.candidates.borrow_mut();
         self.candidates_with_curves(&mut candidates, values, age_price, curves);
+        if self.mask_shared_pool_graphs {
+            candidates.retain(|c| !self.candidate_requires_shared_pool(c));
+            if self.has_active_snapshot_phase()
+                && candidates.iter().any(|c| c.kind == GraphKind::Snapshot)
+            {
+                candidates.retain(|c| c.kind == GraphKind::Snapshot);
+            }
+        }
         let ordinary_count = self.prune_padding(&mut candidates);
         let compare = |a: &Candidate, b: &Candidate| self.compare_candidates(a, b);
         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
@@ -4100,6 +4108,9 @@ impl RequestScheduler {
             let chunk = if self.policy.ttft_max_chunk == 0 { usize::MAX } else { self.policy.ttft_max_chunk };
             let mut forced = Vec::new();
             self.ttft_candidates(&mut forced, r, values, age_price, curves);
+            if self.mask_shared_pool_graphs {
+                forced.retain(|c| !self.candidate_requires_shared_pool(c));
+            }
             let count = self.prune_padding(&mut forced);
             // Prompt tokens the round advances; fewest chunks first, then value rate.
             let progress = |c: &Candidate| {

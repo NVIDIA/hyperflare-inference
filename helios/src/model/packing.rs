@@ -52,6 +52,14 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    /// Force every active request slot to re-upload its full page-table views on the next
+    /// submission after in-place physical `PageId` relocation.
+    pub fn invalidate_page_tables(&mut self) {
+        for view in &mut self.pages {
+            view.fill((0, 0));
+        }
+    }
+
     pub fn new(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<Self> {
         config.contract.validate(manifest)?;
         let graphs = manifest

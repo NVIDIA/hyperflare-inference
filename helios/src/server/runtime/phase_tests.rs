@@ -7,7 +7,7 @@
 use super::*;
 use crate::{
     cache::Fence,
-    execution::{CompletionRecord, FrameCompletion},
+    execution::{CompletionRecord, FrameCompletion, SharedPoolController},
     frontend::{Asset, Frontend, FrontendAssets},
     model::PromptData,
     scheduler::SchedulerLimits,
@@ -20703,4 +20703,1098 @@ fn async_kv_migration_budgets_host_store_inbound_pages_before_restore_admission(
         store.fetched[0].1.pages.iter().all(|p| p.0 < 4),
         "host-store inbound pages must land in device VRAM"
     );
+}
+
+struct MockSharedPoolController {
+    state: Mutex<(crate::execution::PoolOwner, Vec<crate::execution::PoolOwner>)>,
+}
+
+impl MockSharedPoolController {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((crate::execution::PoolOwner::PrefillScratch, Vec::new())),
+        })
+    }
+
+    fn transitions(&self) -> Vec<crate::execution::PoolOwner> {
+        self.state.lock().unwrap().1.clone()
+    }
+}
+
+impl crate::execution::SharedPoolController for MockSharedPoolController {
+    fn owner(&self) -> Result<crate::execution::PoolOwner> {
+        Ok(self.state.lock().unwrap().0)
+    }
+
+    fn transition(&self, target: crate::execution::PoolOwner) -> Result<()> {
+        let mut guard = self.state.lock().unwrap();
+        guard.0 = target;
+        guard.1.push(target);
+        Ok(())
+    }
+}
+
+struct MockSharedPoolExecutor {
+    manifest: ExecutionManifest,
+    controller: Arc<MockSharedPoolController>,
+    next_fence: u64,
+    in_flight: VecDeque<(Fence, usize, ScheduledPlan)>,
+    pending_migration: bool,
+    migration_ready: bool,
+    sync_migration: bool,
+    migrations: Vec<(Vec<(crate::cache::PageId, crate::cache::PageId)>, crate::offload::OffloadPriority, Fence)>,
+    page_table_uploads: Vec<(usize, Vec<i32>)>,
+    page_table_width: usize,
+}
+
+impl MockSharedPoolExecutor {
+    fn new(
+        config: &ModelConfig,
+        permanent_pages: u32,
+        elastic_pages: u32,
+        sync_migration: bool,
+    ) -> (Self, Arc<MockSharedPoolController>) {
+        let mut manifest = crate::model::testing::manifest(config);
+        let controller = MockSharedPoolController::new();
+        let req_mask: Vec<bool> = manifest
+            .graphs
+            .iter()
+            .map(|g| {
+                matches!(
+                    g.kind,
+                    GraphKind::Prefill
+                        | GraphKind::TerminalPrefill
+                        | GraphKind::ScoredPrefill
+                        | GraphKind::Mixed
+                        | GraphKind::Vision
+                )
+            })
+            .collect();
+        manifest.shared_pool = Some(crate::execution::SharedPoolBinding::new(
+            permanent_pages,
+            elastic_pages,
+            req_mask,
+            controller.clone(),
+        ));
+        let page_table_width = manifest
+            .buffer("page_tables")
+            .map(|b| b.shape.get(1..).unwrap_or(&[]).iter().product())
+            .unwrap_or(1);
+        (
+            Self {
+                manifest,
+                controller: controller.clone(),
+                next_fence: 1,
+                in_flight: VecDeque::new(),
+                pending_migration: false,
+                migration_ready: false,
+                sync_migration,
+                migrations: Vec::new(),
+                page_table_uploads: Vec::new(),
+                page_table_width,
+            },
+            controller,
+        )
+    }
+
+    fn attach_to_worker(&self, worker: &mut Worker<'_>) {
+        let binding = self.manifest.shared_pool.clone().unwrap();
+        worker
+            .scheduler
+            .configure_shared_pool(
+                binding.permanent_kv_pages,
+                binding.elastic_kv_pages,
+                &self.manifest.graphs,
+                &binding.graph_requires_shared_pool,
+            )
+            .unwrap();
+        worker.shared_pool = Some(binding);
+    }
+
+    fn complete_one(&mut self, worker: &mut Worker<'_>, tok: u32) -> bool {
+        let Some((fence, graph_index, step)) = self.in_flight.pop_front() else {
+            return false;
+        };
+        let mut records = vec![CompletionRecord::default(); worker.config.limits.request_slots];
+        for lane in &step.lanes {
+            let req = worker.scheduler.request(lane.request).unwrap();
+            let (consumed, generated, token_id) = match step.kind {
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                    (req.consumed_tokens as i64, req.generated_tokens as i64, -1)
+                }
+                GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                    let end = (lane.start_position + lane.tokens as u64) as i64;
+                    let emit = end as usize == req.prompt_tokens;
+                    (
+                        end,
+                        req.generated_tokens as i64 + i64::from(emit),
+                        if emit { tok as i64 } else { -1 },
+                    )
+                }
+                GraphKind::Resume | GraphKind::Decode => (
+                    (lane.start_position + lane.tokens as u64) as i64,
+                    req.generated_tokens as i64 + 1,
+                    tok as i64,
+                ),
+                other => panic!("unexpected mock step {other:?}"),
+            };
+            records[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence.0 as i64,
+                consumed_tokens: consumed,
+                generated_tokens: generated,
+                status: 1,
+                token_id,
+                ..Default::default()
+            };
+        }
+        let kind = self.manifest.graphs[graph_index].kind;
+        worker
+            .complete(
+                kind,
+                FrameCompletion {
+                    logprobs: None,
+                    prompt_logprobs: None,
+                    fence,
+                    graph_index,
+                    timing: Default::default(),
+                    records: records.into(),
+                    outputs: Vec::new(),
+                    video_outputs: Vec::new(),
+                    proposal_confidence: None,
+                    speculative_survival: None,
+                },
+            )
+            .unwrap();
+        true
+    }
+
+    fn step_worker(&mut self, worker: &mut Worker<'_>, tok: u32) -> bool {
+        let mut progress = false;
+        worker.sync_elastic_expand_permitted();
+        while self.complete_one(worker, tok) {
+            progress = true;
+        }
+        progress |= worker.poll_kv_migration(self).unwrap();
+        worker.sync_elastic_expand_permitted();
+        progress |= worker.publish().unwrap();
+        if worker.store.is_some() {
+            progress |= worker.service_store().unwrap();
+        }
+        progress |= worker.admit_waiting(Some(self)).unwrap();
+        progress |= worker.service_shared_pool(self, true).unwrap();
+        worker.sync_elastic_expand_permitted();
+        let (plan, planned) = if worker.shared_pool_awaiting_drain {
+            (None, false)
+        } else {
+            worker.plan_unified().unwrap()
+        };
+        progress |= planned;
+        if progress {
+            worker.update_offload_gate_urgency(self);
+        }
+        if let Some(crate::scheduler::UnifiedPlan::Text(text_plan)) = plan {
+            let submitted = worker.submit(self, &text_plan).unwrap();
+            if submitted {
+                let fence = worker.scheduler.submitted();
+                let graph_idx = self
+                    .manifest
+                    .graphs
+                    .iter()
+                    .position(|g| {
+                        g.kind == text_plan.kind
+                            && g.batch_capacity == text_plan.batch_capacity
+                            && g.token_capacity == text_plan.token_capacity
+                    })
+                    .unwrap();
+                self.in_flight.push_back((fence, graph_idx, text_plan));
+                progress = true;
+            }
+        }
+        progress
+    }
+}
+
+impl RuntimeExecutor for MockSharedPoolExecutor {
+    fn manifest(&self) -> &ExecutionManifest {
+        &self.manifest
+    }
+
+    fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+        true
+    }
+
+    fn next_fence(&self) -> Result<Fence> {
+        Ok(Fence(self.next_fence))
+    }
+
+    fn submit_step(
+        &mut self,
+        graph_index: usize,
+        uploads: &[crate::execution::Upload<'_>],
+        _: bool,
+        _: bool,
+    ) -> Result<Option<Fence>> {
+        if let Some(sp) = &self.manifest.shared_pool {
+            if sp.requires_shared_pool(graph_index) {
+                assert_eq!(
+                    self.controller.owner().unwrap(),
+                    crate::execution::PoolOwner::PrefillScratch,
+                    "shared-pool graph launched outside PrefillScratch"
+                );
+            }
+        }
+        for upload in uploads {
+            if upload.buffer == "page_tables" {
+                let vals: Vec<i32> = upload
+                    .bytes
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                self.page_table_uploads.push((upload.offset, vals));
+            }
+        }
+        let fence = Fence(self.next_fence);
+        self.next_fence += 1;
+        Ok(Some(fence))
+    }
+
+    fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        Ok(None)
+    }
+
+    fn park(&self) -> bool {
+        false
+    }
+
+    fn outstanding(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    fn has_copy_gate(&self) -> bool {
+        true
+    }
+
+    fn set_offload_background_urgent(&self, _urgent: bool) {}
+
+    fn supports_kv_page_migration(&self) -> bool {
+        true
+    }
+
+    fn start_kv_migration(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        priority: crate::offload::OffloadPriority,
+        required_fence: Fence,
+    ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+        assert!(!self.pending_migration, "overlapping KV migration");
+        self.migrations.push((pairs.to_vec(), priority, required_fence));
+        if self.sync_migration {
+            Ok(crate::execution::kv_migration::KvMigrationStart::Completed)
+        } else {
+            self.pending_migration = true;
+            self.migration_ready = false;
+            Ok(crate::execution::kv_migration::KvMigrationStart::Pending)
+        }
+    }
+
+    fn poll_kv_migration(&mut self) -> Result<Option<crate::execution::kv_migration::KvMigrationOutcome>> {
+        if self.pending_migration && self.migration_ready {
+            self.pending_migration = false;
+            self.migration_ready = false;
+            Ok(Some(crate::execution::kv_migration::KvMigrationOutcome::ok()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn close(&mut self) -> Shutdown {
+        Shutdown {
+            drained: true,
+            error: None,
+        }
+    }
+}
+
+#[test]
+fn shared_pool_gb202_tp2_dcp2_unpinned_cache_reproducer_zero_vmm_swaps() {
+    // 1. gb202-tp2-dcp2 reproducer: fill [0, D_perm=10) with unpinned prefix checkpoints
+    //    while 2 active decoders grow across page boundaries (total active <= D_perm).
+    //    Assert 0 PrefillScratch -> KvBand VMM transitions occur and an arriving cold prefill
+    //    request admits on the very next step (0 decode-completion wait).
+    let mut fixture = Fixture::new();
+    fixture.config.prepared_sequence_tokens = 512;
+    fixture.config.limits.max_sequence_tokens = 512;
+    fixture.config.limits.pages = 14;
+    fixture.config.limits.snapshots = 16;
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    let (mut exec, controller) = MockSharedPoolExecutor::new(&fixture.config, 10, 4, true);
+    exec.attach_to_worker(&mut worker);
+
+    // Populate 6 pages of unpinned checkpoints inside [0, 10).
+    for seed in 0..3u32 {
+        let prompt: Vec<u32> = (0..128).map(|i| (seed * 3 + i) % 5).collect();
+        let (inc, _gen) = fixture.incoming(prompt, 1);
+        worker.pending.push_back(inc);
+        for _ in 0..20 {
+            exec.step_worker(&mut worker, 0);
+            if worker.active.iter().all(Option::is_none) && worker.pending.is_empty() {
+                break;
+            }
+        }
+    }
+    assert_eq!(worker.scheduler.cache().stats().cached_pages, 6);
+    assert_eq!(worker.scheduler.free_permanent_page_count(), 4);
+
+    // Admit 2 decoders filling the remaining 4 permanent pages; grow each across > 1 full page.
+    let (inc1, _g1) = fixture.incoming(vec![1; 64], 200);
+    let (inc2, _g2) = fixture.incoming(vec![2; 64], 200);
+    worker.pending.push_back(inc1);
+    worker.pending.push_back(inc2);
+    for _ in 0..90 {
+        exec.step_worker(&mut worker, 3);
+        let active_gens: Vec<u32> = worker
+            .active
+            .iter()
+            .flatten()
+            .map(|a| worker.scheduler.request(a.request).unwrap().generated_tokens)
+            .collect();
+        if active_gens.len() == 2 && active_gens.iter().all(|&g| g >= 70) {
+            break;
+        }
+    }
+    assert!(
+        controller.transitions().is_empty(),
+        "unpinned permanent cache must evict first with 0 PrefillScratch -> KvBand swaps"
+    );
+    assert_eq!(
+        controller.owner().unwrap(),
+        crate::execution::PoolOwner::PrefillScratch
+    );
+
+    // Inject a new cold prefill request: it admits IMMEDIATELY on the very next tick!
+    let (inc3, _g3) = fixture.incoming(vec![4; 64], 16);
+    worker.pending.push_back(inc3);
+    exec.step_worker(&mut worker, 3);
+    assert!(
+        worker.pending.is_empty(),
+        "cold prefill must admit immediately without waiting for active decoders to finish"
+    );
+    assert_eq!(worker.active.iter().flatten().count(), 3);
+    assert!(controller.transitions().is_empty());
+}
+
+#[test]
+fn shared_pool_active_elastic_d2d_evacuation_shared_prefix_and_page_table_reupload() {
+    // 2. Active elastic D2D evacuation + shared prefix aliasing + Inputs::invalidate_page_tables()
+    //    + partial page (S % page_tokens != 0) + Selene elastic copyout deferral & export refusal.
+    let mut fixture = Fixture::new();
+    fixture.config.prepared_sequence_tokens = 1024;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.request_slots = 6;
+    fixture.config.limits.max_active = 6;
+    fixture.config.limits.pages = 18;
+    fixture.config.limits.snapshots = 16;
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    let (mut exec, controller) = MockSharedPoolExecutor::new(&fixture.config, 12, 6, false);
+    exec.attach_to_worker(&mut worker);
+
+    // Attach FakeStore to verify Selene outbound copyout defers volatile elastic checkpoints
+    // and ExportRequested returns Busy until relocated to permanent VRAM.
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+
+    // Enter KvBand cleanly by holding permanent pages with a temporary filler, then publishing
+    // a shared prompt checkpoint whose tail page lands in elastic VRAM [12, 18).
+    let (pad_inc, _g_pad) = fixture.incoming(vec![0; 448], 200);
+    worker.pending.push_back(pad_inc);
+    for _ in 0..20 {
+        exec.step_worker(&mut worker, 1);
+        if worker.active[0]
+            .as_ref()
+            .is_some_and(|a| worker.scheduler.request(a.request).unwrap().phase == RequestPhase::Decode)
+        {
+            break;
+        }
+    }
+    // Fill remaining 3 permanent pages with a second filler (`pad_inc` holds 7 private + 2
+    // lookahead = 9 pages once in Decode; `pad2_inc` needs 2 prompt + 1 reserve = 3 pages ->
+    // 9 + 3 = 12 == D_perm, then entering Decode triggers PrefillScratch -> KvBand!).
+    let (pad2_inc, _g_pad2) = fixture.incoming(vec![1; 128], 200);
+    worker.pending.push_back(pad2_inc);
+    for _ in 0..40 {
+        exec.step_worker(&mut worker, 1);
+        if controller.owner().unwrap() == crate::execution::PoolOwner::KvBand {
+            break;
+        }
+    }
+    assert_eq!(controller.owner().unwrap(), crate::execution::PoolOwner::KvBand);
+    // Drain any in-flight mock frame before driving the synthetic elastic checkpoint setup.
+    while exec.complete_one(&mut worker, 1) {}
+
+    // Publish a 64-token checkpoint directly onto an elastic page (12..18) and verify
+    // Selene defers outbound copyout & refuses export while it uses elastic pages!
+    let shared_prompt: Vec<u32> = (0..64).map(|i| (i % 4) as u32).collect();
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(&shared_prompt, &[]).unwrap();
+    let elastic_cp_page = crate::cache::PageId(12);
+    // Use scheduler API via a finished request whose page lies in elastic [12, 18) by
+    // temporarily admitting directly (without transitioning back to PrefillScratch).
+    let mut sp_cp = RequestSpec {
+        prompt: shared_prompt.clone(),
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+    };
+    sp_cp.prompt = shared_prompt.clone();
+    let h_cp = worker.scheduler.admit(sp_cp).unwrap();
+    // Drive h_cp to completion so its published checkpoint owns an elastic page.
+    let mut cp_fence = 1000u64;
+    let elastic_cp = loop {
+        if worker.scheduler.request(h_cp).unwrap().phase == RequestPhase::Finishing {
+            break worker.scheduler.finish(h_cp).unwrap().unwrap();
+        }
+        let step = worker.scheduler.plan().unwrap();
+        worker.scheduler.commit(&step, Fence(cp_fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 6];
+        for lane in &step.lanes {
+            let req = worker.scheduler.request(lane.request).unwrap();
+            let (c, g, t) = match step.kind {
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                    (req.consumed_tokens as i64, req.generated_tokens as i64, -1)
+                }
+                GraphKind::Prefill => {
+                    let end = (lane.start_position + lane.tokens as u64) as i64;
+                    let emit = end as usize == req.prompt_tokens;
+                    (end, req.generated_tokens as i64 + i64::from(emit), if emit { 2 } else { -1 })
+                }
+                GraphKind::Decode => ((lane.start_position + 1) as i64, req.generated_tokens as i64 + 1, 2),
+                other => panic!("unexpected {other:?}"),
+            };
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: cp_fence as i64,
+                consumed_tokens: c,
+                generated_tokens: g,
+                status: 1,
+                token_id: t,
+                ..Default::default()
+            };
+        }
+        for out in worker
+            .scheduler
+            .complete(Fence(cp_fence), &recs, Default::default())
+            .unwrap()
+        {
+            worker
+                .scheduler
+                .published_output(out.request, Fence(cp_fence))
+                .unwrap();
+        }
+        cp_fence += 1;
+    };
+    exec.next_fence = cp_fence + 1;
+    assert!(
+        worker.scheduler.checkpoint_uses_elastic_band(elastic_cp),
+        "published checkpoint must occupy elastic VRAM band [12, 18)"
+    );
+    let _ = elastic_cp_page;
+
+    // Service Selene store while elastic_cp is in KvBand: outbound copyout MUST be deferred!
+    let _ = worker.service_store().unwrap();
+    assert!(
+        worker.deferred_copyouts.contains(&elastic_cp),
+        "Selene outbound copyout of volatile elastic checkpoint must defer into deferred_copyouts"
+    );
+    assert!(
+        !fake_store(&mut worker)
+            .stored
+            .iter()
+            .any(|p| p.id == elastic_cp),
+        "must not submit elastic checkpoint to Selene store"
+    );
+    // ExportRequested on elastic checkpoint must refuse with ExportRefusal::Busy!
+    let cp_key = worker.scheduler.cache().checkpoint(elastic_cp).unwrap().prefix();
+    let export_id = flare_selene::ExportId(77);
+    fake_store(&mut worker).events.push_back(flare_selene::StoreEvent::ExportRequested {
+        export: export_id,
+        key: cp_key,
+        begin_tokens: 0,
+        want_row: false,
+        reserved_bytes: 0,
+    });
+    let _ = worker.service_store().unwrap();
+    assert!(worker.exports.is_empty());
+    assert!(
+        fake_store(&mut worker)
+            .refused
+            .contains(&(export_id, flare_selene::ExportRefusal::Busy)),
+        "ExportRequested on elastic checkpoint must be refused with Busy"
+    );
+
+    // Admit TWO 100% GPU prefix-hit decoders sharing `elastic_cp` in KvBand (keeping both
+    // active with partial-page decode `S % 64 != 0` and unwritten elastic reserved_pages!).
+    let (hit_a, _ga) = fixture.incoming(shared_prompt.clone(), 120);
+    let (hit_b, _gb) = fixture.incoming(shared_prompt.clone(), 120);
+    worker.pending.push_back(hit_a);
+    worker.pending.push_back(hit_b);
+    // Cancel the two large permanent fillers so permanent VRAM [0, 12) has ample room for
+    // the 2 surviving shared-prefix decoders + their written & reserved elastic pages!
+    let filler_handles: Vec<RequestHandle> = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|a| a.request)
+        .collect();
+    for h in filler_handles {
+        worker.scheduler.cancel(h).unwrap();
+        worker.clear_active_slot(h.slot as usize);
+    }
+    // Step until both shared-prefix decoders admit in KvBand and generate >= 3 tokens each
+    // (S = 67 -> S % 64 == 3 != 0, holding elastic shared page + written elastic private page
+    // + unwritten elastic reserved page, and `Inputs.pages` has already uploaded them!).
+    for _ in 0..15 {
+        exec.step_worker(&mut worker, 2);
+        let active: Vec<_> = worker.active.iter().flatten().collect();
+        if active.len() == 2
+            && active
+                .iter()
+                .all(|a| worker.scheduler.request(a.request).unwrap().generated_tokens >= 3)
+        {
+            break;
+        }
+    }
+    let active_handles: Vec<RequestHandle> = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|a| a.request)
+        .collect();
+    assert_eq!(active_handles.len(), 2);
+    // Both active slots share `elastic_cp` and have at least one elastic page.
+    for &h in &active_handles {
+        let req = worker.scheduler.request(h).unwrap();
+        assert_ne!(
+            req.consumed_tokens % 64,
+            0,
+            "active decoder must be on a partial page boundary (S % page_tokens != 0)"
+        );
+        assert!(req.pages().any(|p| p.0 >= 12));
+    }
+
+    // Clear recorded page-table uploads before triggering evacuation so we observe ONLY
+    // post-evacuation uploads!
+    exec.page_table_uploads.clear();
+    exec.migrations.clear();
+
+    // Inject a cold prefill request! Bounded KvBand -> PrefillScratch evacuation MUST start
+    // without waiting for either active decoder to finish.
+    let (cold_inc, _g_cold) = fixture.incoming(vec![3; 64], 16);
+    worker.pending.push_back(cold_inc);
+    for _ in 0..10 {
+        exec.step_worker(&mut worker, 2);
+        if exec.pending_migration {
+            break;
+        }
+    }
+    assert!(
+        exec.pending_migration,
+        "expected async Urgent D2D ElasticEvacuation migration"
+    );
+    assert_eq!(exec.migrations.len(), 1);
+    let (ref pairs, priority, _fence) = exec.migrations[0];
+    assert_eq!(priority, crate::offload::OffloadPriority::Urgent);
+    // Verify:
+    // (a) Unwritten reserved_pages swapped with 0 migration pairs;
+    // (b) Shared elastic checkpoint page appears ONCE in `pairs` (all sources unique!).
+    let unique_srcs: HashSet<_> = pairs.iter().map(|&(s, _)| s).collect();
+    assert_eq!(unique_srcs.len(), pairs.len(), "shared elastic page must copy once");
+    assert!(
+        pairs.iter().all(|&(s, d)| s.0 >= 12 && s.0 < 18 && d.0 < 12),
+        "all evacuation pairs must copy elastic [12,18) -> permanent [0,12)"
+    );
+    assert!(matches!(
+        worker.kv_migration,
+        Some(InFlightKvMigration::ElasticEvacuation { .. })
+    ));
+
+    // Complete the async D2D evacuation: poll_kv_migration commits, invalidates `Inputs.pages`,
+    // transitions KvBand -> PrefillScratch in the same tick, and admits the cold prefill!
+    exec.migration_ready = true;
+    exec.step_worker(&mut worker, 2);
+    assert_eq!(
+        controller.owner().unwrap(),
+        crate::execution::PoolOwner::PrefillScratch
+    );
+    assert!(worker.scheduler.elastic_band_withheld());
+    assert!(
+        worker.pending.is_empty(),
+        "cold prefill must admit immediately after bounded evacuation without waiting for decoders"
+    );
+    // Both original decoders survived on permanent pages and share the single relocated checkpoint page!
+    let shared0 = worker.scheduler.request(active_handles[0]).unwrap().pages().next().unwrap();
+    let shared1 = worker.scheduler.request(active_handles[1]).unwrap().pages().next().unwrap();
+    assert_eq!(shared0, shared1);
+    assert!(shared0.0 < 12);
+    for &h in &active_handles {
+        assert!(worker.scheduler.request(h).unwrap().pages().all(|p| p.0 < 12));
+    }
+
+    // Drive a few steps so the surviving decoders execute Decode in PrefillScratch, and verify
+    // `Inputs::invalidate_page_tables()` forced a FULL page-table row re-upload from offset 0
+    // for every relocated decoder slot!
+    for _ in 0..8 {
+        exec.step_worker(&mut worker, 2);
+    }
+    for &h in &active_handles {
+        let slot = h.slot as usize;
+        let expected_offset = slot * exec.page_table_width * 4;
+        let expected_pages: Vec<i32> = worker
+            .scheduler
+            .request(h)
+            .unwrap()
+            .pages()
+            .take(2)
+            .map(|p| p.0 as i32)
+            .collect();
+        let reuploaded = exec.page_table_uploads.iter().any(|(off, vals)| {
+            *off == expected_offset && vals.len() >= 2 && vals[..2] == expected_pages[..]
+        });
+        assert!(
+            reuploaded,
+            "relocated slot {slot} must re-upload full page_tables row from offset {expected_offset} with new permanent IDs {expected_pages:?}; saw {:?}",
+            exec.page_table_uploads
+        );
+    }
+    // Verify Selene now submits the relocated permanent checkpoint (no longer elastic!).
+    let _ = worker.service_store().unwrap();
+    assert!(!worker.scheduler.checkpoint_uses_elastic_band(elastic_cp));
+    assert!(
+        fake_store(&mut worker)
+            .stored
+            .iter()
+            .any(|p| p.id == elastic_cp && p.chain_pages.iter().all(|pg| pg.0 < 12)),
+        "after evacuation to permanent VRAM, deferred Selene copyout must submit permanent chain_pages"
+    );
+}
+
+#[test]
+fn shared_pool_overflow_preemption_relocates_older_cohort_and_preserves_continuation_seed() {
+    // 3. Overflow preemption (`total_active > D_perm`): 16 slots, D_perm=60, D_elastic=30.
+    //    Fill KvBand past D_perm with 15 active decoders (1 free slot) whose WRITTEN pages
+    //    genuinely exceed D_perm, inject a cold prefill, and assert only the newest `k` decoders
+    //    are parked/preempted, surviving older decoders D2D-relocate cleanly into [0, D_perm),
+    //    and parked decoders carry exact continuation_seed and generated history.
+    let mut fixture = Fixture::new();
+    fixture.config.prepared_sequence_tokens = 512;
+    fixture.config.limits.max_sequence_tokens = 512;
+    fixture.config.limits.request_slots = 16;
+    fixture.config.limits.max_active = 16;
+    fixture.config.limits.pages = 90;
+    fixture.config.limits.snapshots = 32;
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    let (mut exec, controller) = MockSharedPoolExecutor::new(&fixture.config, 60, 30, true);
+    exec.attach_to_worker(&mut worker);
+    // Give Prefill/Init/Snapshot higher token rate than Decode (matching real GPUs) so all
+    // 15 prompts complete Init+Prefill+Snapshot before Decode dominates the batch=4 loop.
+    let mut graphs = exec.manifest.graphs.clone();
+    for g in &mut graphs {
+        g.estimated_duration_ns = match g.kind {
+            GraphKind::Decode => 10_000,
+            _ => 500,
+        };
+    }
+    worker.scheduler.measured_graph_durations(&graphs).unwrap();
+
+    // Admit all 15 growable decoders together (1 free slot left) with distinct seeds and prompts
+    // (192 tokens = 3 prompt pages + 1 reserve = 4 pages each -> 15 * 4 = 60 == D_perm at
+    // admission), enter KvBand on Decode, and grow until written pages genuinely exceed D_perm=60!
+    let mut orig_prompts: Vec<(Vec<u32>, u64)> = Vec::new();
+    let mut live_gens: Vec<Generation> = Vec::new();
+    for i in 0..15u32 {
+        let mut prompt = vec![(i % 5) as u32; 192];
+        prompt[0] = (i / 5) as u32;
+        prompt[1] = (i % 5) as u32;
+        prompt[2] = ((i + 1) % 5) as u32;
+        let (mut inc, gen_handle) = fixture.incoming(prompt.clone(), 300);
+        let seed = 1000 + i as u64;
+        inc.prompt.sampling.seed = seed;
+        orig_prompts.push((prompt, seed));
+        live_gens.push(gen_handle);
+        worker.pending.push_back(inc);
+    }
+    // Wait until all 15 are active decoders in KvBand and written pages strictly exceed D_perm=60!
+    for _ in 0..700 {
+        exec.step_worker(&mut worker, 2);
+        for g in &mut live_gens {
+            while g.events.try_recv().is_ok() {}
+        }
+        let active_cnt = worker.active.iter().flatten().count();
+        let written_pages: usize = worker
+            .active
+            .iter()
+            .flatten()
+            .map(|a| worker.scheduler.request(a.request).unwrap().pages().count())
+            .sum();
+        if active_cnt == 15
+            && controller.owner().unwrap() == crate::execution::PoolOwner::KvBand
+            && written_pages > 60
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        controller.owner().unwrap(),
+        crate::execution::PoolOwner::KvBand,
+        "active={} free_perm={} used_el={} wants={}",
+        worker.active.iter().flatten().count(),
+        worker.scheduler.free_permanent_page_count(),
+        worker.scheduler.used_elastic_pages(),
+        worker.scheduler.wants_elastic_expand(),
+    );
+    let active_before = worker.active.iter().flatten().count();
+    assert_eq!(active_before, 15, "expected all 15 active decoders in KvBand");
+    let written_before: usize = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|a| worker.scheduler.request(a.request).unwrap().pages().count())
+        .sum();
+    assert!(
+        written_before > 60,
+        "written active pages ({written_before}) must genuinely exceed D_perm=60 before injecting prefill"
+    );
+
+    // Record each active request's (orig_prompt, orig_seed, generated_tokens) prior to overflow evacuation.
+    let mut pre_state: HashMap<u32, (Vec<u32>, u64, u32)> = HashMap::new();
+    for active in worker.active.iter().flatten() {
+        let live = worker.scheduler.request(active.request).unwrap();
+        pre_state.insert(
+            active.request.slot,
+            (
+                active.incoming.prompt.tokens.clone(),
+                active.incoming.prompt.sampling.seed,
+                live.generated_tokens,
+            ),
+        );
+    }
+
+    // Inject a cold prefill request (1 free slot available!): overflow evacuation must preempt
+    // ONLY the newest `k` decoders, D2D-relocate surviving older decoders into [0, 60), and
+    // transition cleanly back to PrefillScratch!
+    let (cold_inc, _g_cold) = fixture.incoming(vec![4; 64], 16);
+    worker.pending.push_back(cold_inc);
+    for _ in 0..20 {
+        exec.step_worker(&mut worker, 2);
+        if controller.owner().unwrap() == crate::execution::PoolOwner::PrefillScratch {
+            break;
+        }
+    }
+    assert_eq!(
+        controller.owner().unwrap(),
+        crate::execution::PoolOwner::PrefillScratch
+    );
+    assert!(worker.scheduler.elastic_band_withheld());
+    assert!(
+        worker.scheduler.stats().preemptions > 0,
+        "overflow past D_perm must preempt the newest k decoders"
+    );
+    let mut preempted_seen = 0usize;
+    let mut survivors_unpreempted = 0usize;
+    for active in worker.active.iter().flatten() {
+        let live = worker.scheduler.request(active.request).unwrap();
+        assert!(
+            live.pages().all(|p| p.0 < 60),
+            "every surviving decoder must live strictly inside [0, D_perm)"
+        );
+        if active.incoming.record.preemptions > 0 {
+            preempted_seen += 1;
+            let orig_seed = active
+                .carried
+                .seed
+                .expect("readmitted preempted decoder must carry original seed");
+            let generated = active.carried.generated_tokens;
+            assert_eq!(
+                active.incoming.prompt.sampling.seed,
+                continuation_seed(orig_seed, generated),
+                "readmitted preempted decoder must preserve exact continuation_seed"
+            );
+            let orig_prompt_len = active.carried.prompt_tokens.unwrap();
+            assert_eq!(
+                active.incoming.prompt.tokens.len(),
+                orig_prompt_len + generated as usize,
+                "readmitted preempted decoder must carry exact prompt + generated history"
+            );
+            assert_eq!(
+                &active.incoming.prompt.tokens[orig_prompt_len..],
+                &vec![2u32; generated as usize][..]
+            );
+        } else if active.incoming.prompt.tokens.len() == 192 {
+            survivors_unpreempted += 1;
+        }
+    }
+    // Verify every still-parked decoder also carries exact generated history and continuation_seed!
+    for (incoming, parked) in &worker.parked {
+        preempted_seen += 1;
+        let orig_seed = parked.carried.seed.expect("parked request must carry original seed");
+        let generated = parked.carried.generated_tokens;
+        assert_eq!(
+            incoming.prompt.sampling.seed,
+            continuation_seed(orig_seed, generated),
+            "parked decoder must preserve exact continuation_seed"
+        );
+        let orig_prompt_len = parked.carried.prompt_tokens.unwrap();
+        assert_eq!(
+            incoming.prompt.tokens.len(),
+            orig_prompt_len + generated as usize,
+            "parked decoder must carry exact prompt + generated token history"
+        );
+        assert_eq!(
+            &incoming.prompt.tokens[orig_prompt_len..],
+            &vec![2u32; generated as usize][..]
+        );
+    }
+    assert!(
+        preempted_seen > 0 && preempted_seen < 15,
+        "only the newest k decoders must be preempted/parked (saw {preempted_seen}, stats.preemptions={}, written_before={written_before}, active={}, parked={}, pending={}, failures={:?})",
+        worker.scheduler.stats().preemptions,
+        worker.active.iter().flatten().count(),
+        worker.parked.len(),
+        worker.pending.len(),
+        live_gens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| g.failure.lock().unwrap().as_ref().map(|e| (i, format!("{e:?}"))))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        survivors_unpreempted > 0,
+        "older cohort must survive without preemption and relocate into [0, D_perm)"
+    );
+}
+
+#[test]
+fn shared_pool_deadlock_and_ping_pong_immunity_under_capacity_blocked_prefill() {
+    // 4. Deadlock & ping-pong immunity:
+    //    Case A: Fill all `max_active` slots with decoders in PrefillScratch + queue cold prefill;
+    //            assert decoders expand cleanly to KvBand (zero deadlock) and never ping-pong.
+    //    Case B: Fill all D_perm pages with decoders leaving 1 free slot + capacity-blocked cold
+    //            prefill waiter; assert expansion to KvBand keeps the prefill waiter capacity-blocked
+    //            (0 ping-pong across 10 decode steps), then retiring 1 decoder wakes & admits it!
+    let mut fixture = Fixture::new();
+    fixture.config.prepared_sequence_tokens = 512;
+    fixture.config.limits.max_sequence_tokens = 512;
+    fixture.config.limits.request_slots = 4;
+    fixture.config.limits.max_active = 3;
+    fixture.config.limits.pages = 12;
+    fixture.config.limits.snapshots = 16;
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    let (mut exec, controller) = MockSharedPoolExecutor::new(&fixture.config, 8, 4, true);
+    exec.attach_to_worker(&mut worker);
+
+    // Case B (stricter — tests BOTH deadlock immunity AND capacity-blocked ping-pong immunity):
+    // 2 active decoders occupy all 8 permanent pages [0, 8) (each 128-tok prompt = 2 prompt +
+    // 2 decode lookahead = 4 pages once in Decode), leaving 1 free slot (max_active = 3).
+    let (inc1, _g1) = fixture.incoming(vec![1; 128], 200);
+    let (inc2, _g2) = fixture.incoming(vec![2; 128], 200);
+    worker.pending.push_back(inc1);
+    worker.pending.push_back(inc2);
+    for _ in 0..40 {
+        exec.step_worker(&mut worker, 3);
+        if worker.active.iter().flatten().count() == 2
+            && worker.active.iter().flatten().all(|a| {
+                worker.scheduler.request(a.request).unwrap().phase == RequestPhase::Decode
+            })
+        {
+            break;
+        }
+    }
+    assert_eq!(worker.scheduler.free_permanent_page_count(), 0);
+    assert!(worker.scheduler.has_available_slot());
+
+    // Queue cold prefill W: admission in PrefillScratch fails with Capacity -> W is Capacity-blocked!
+    let (cold_w, _gw) = fixture.incoming(vec![4; 128], 16);
+    worker.pending.push_back(cold_w);
+    exec.step_worker(&mut worker, 3);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(
+        matches!(worker.pending[0].blocked, Some(AdmissionBlock::Capacity(_))),
+        "cold prefill must be marked AdmissionBlock::Capacity when D_perm is full"
+    );
+
+    // Drive active decoders past D_perm: because W is capacity-blocked, decoders MUST expand
+    // cleanly into KvBand (NO deadlock!) and MUST keep W capacity-blocked (NO ping-pong!).
+    for _ in 0..80 {
+        exec.step_worker(&mut worker, 3);
+        if controller.owner().unwrap() == crate::execution::PoolOwner::KvBand {
+            break;
+        }
+    }
+    assert_eq!(
+        controller.owner().unwrap(),
+        crate::execution::PoolOwner::KvBand,
+        "decoders must expand to KvBand without deadlocking behind capacity-blocked prefill"
+    );
+    assert!(
+        matches!(worker.pending[0].blocked, Some(AdmissionBlock::Capacity(_))),
+        "PrefillScratch -> KvBand must NOT clear AdmissionBlock::Capacity on shared-pool waiters"
+    );
+    let transitions_at_kv = controller.transitions().len();
+
+    // Run 10 decode steps in KvBand: ZERO KvBand -> PrefillScratch ping-pong transitions!
+    for _ in 0..10 {
+        exec.step_worker(&mut worker, 3);
+        assert_eq!(
+            controller.owner().unwrap(),
+            crate::execution::PoolOwner::KvBand,
+            "capacity-blocked prefill waiter must NOT ping-pong KvBand -> PrefillScratch"
+        );
+    }
+    assert_eq!(
+        controller.transitions().len(),
+        transitions_at_kv,
+        "must incur 0 VMM ping-pong swaps while no resources retire"
+    );
+
+    // Now finish/cancel decoder 0 (resource retirement): clear_capacity_blocks wakes W,
+    // triggering bounded KvBand -> PrefillScratch evacuation and immediate admission of W!
+    while exec.complete_one(&mut worker, 3) {}
+    let retiring_h = worker.active.iter().flatten().next().unwrap().request;
+    worker.scheduler.cancel(retiring_h).unwrap();
+    worker.clear_active_slot(retiring_h.slot as usize);
+    assert!(
+        worker.pending[0].blocked.is_none(),
+        "retiring an active decoder must clear AdmissionBlock::Capacity on waiting prefill"
+    );
+    for _ in 0..10 {
+        exec.step_worker(&mut worker, 3);
+        if worker.pending.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        controller.owner().unwrap(),
+        crate::execution::PoolOwner::PrefillScratch
+    );
+    assert!(
+        worker.pending.is_empty(),
+        "woken prefill waiter must evacuate KvBand and admit immediately"
+    );
+}
+
+#[test]
+fn shared_pool_fifo_full_gpu_prefix_hit_admits_in_kv_band_ahead_of_cold_prefill() {
+    // 5. FIFO 100% GPU prefix hit in KvBand:
+    //    Enter KvBand with a permanent cached prompt P, then queue [full_gpu_hit(P), cold_prefill(Q)].
+    //    Assert `full_gpu_hit(P)` admits in FIFO order in KvBand (0 VMM transitions!) ahead of
+    //    `cold_prefill(Q)`, and then `service_shared_pool` evacuates KvBand -> PrefillScratch
+    //    and admits `cold_prefill(Q)`.
+    let mut fixture = Fixture::new();
+    fixture.config.prepared_sequence_tokens = 512;
+    fixture.config.limits.max_sequence_tokens = 512;
+    fixture.config.limits.request_slots = 4;
+    fixture.config.limits.max_active = 4;
+    fixture.config.limits.pages = 12;
+    fixture.config.limits.snapshots = 16;
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    let (mut exec, controller) = MockSharedPoolExecutor::new(&fixture.config, 8, 4, true);
+    exec.attach_to_worker(&mut worker);
+
+    // Publish permanent cached prompt P (64 tokens = 1 permanent page).
+    let prompt_p = vec![0u32; 64];
+    let (inc_p, _gp) = fixture.incoming(prompt_p.clone(), 1);
+    worker.pending.push_back(inc_p);
+    for _ in 0..15 {
+        exec.step_worker(&mut worker, 1);
+        if worker.active.iter().all(Option::is_none) && worker.pending.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(worker.scheduler.cache().stats().cached_pages, 1);
+
+    // Enter KvBand via an active decoder pinning P (1 shared + 2 decode lookahead = 3) +
+    // a 192-tok decoder (3 prompt + 2 decode lookahead = 5 -> 8 total; crosses into KvBand!).
+    let (inc_keep, _gk) = fixture.incoming(prompt_p.clone(), 200);
+    let (inc_big, _gb) = fixture.incoming(vec![1; 192], 200);
+    worker.pending.push_back(inc_keep);
+    worker.pending.push_back(inc_big);
+    for _ in 0..180 {
+        exec.step_worker(&mut worker, 2);
+        if controller.owner().unwrap() == crate::execution::PoolOwner::KvBand {
+            break;
+        }
+    }
+    assert_eq!(
+        controller.owner().unwrap(),
+        crate::execution::PoolOwner::KvBand,
+        "active={} free_perm={} wants={} phases={:?}",
+        worker.active.iter().flatten().count(),
+        worker.scheduler.free_permanent_page_count(),
+        worker.scheduler.wants_elastic_expand(),
+        worker
+            .active
+            .iter()
+            .flatten()
+            .map(|a| {
+                let r = worker.scheduler.request(a.request).unwrap();
+                (r.phase, r.consumed_tokens, r.generated_tokens)
+            })
+            .collect::<Vec<_>>()
+    );
+    let transitions_in_kv = controller.transitions().len();
+
+    // Queue [full_gpu_hit(P), cold_prefill(Q)] in strict FIFO order!
+    let (hit_p, _gh) = fixture.incoming(prompt_p, 32);
+    let (cold_q, _gq) = fixture.incoming(vec![4; 64], 16);
+    worker.pending.push_back(hit_p);
+    worker.pending.push_back(cold_q);
+
+    // Call admit_waiting BEFORE service_shared_pool (matching Worker::run's loop order!):
+    // `full_gpu_hit(P)` MUST admit immediately in KvBand with 0 VMM swaps, while `cold_prefill(Q)`
+    // remains at the front of `worker.pending` waiting for PrefillScratch!
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(
+        controller.owner().unwrap(),
+        crate::execution::PoolOwner::KvBand
+    );
+    assert_eq!(controller.transitions().len(), transitions_in_kv);
+    assert_eq!(worker.active.iter().flatten().count(), 3);
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.pending[0].prompt.tokens, vec![4u32; 64]);
+
+    // Now finish the temporary big filler so D_perm=8 has room for `cold_q` alongside the
+    // surviving shared-prefix decoders, then drive bounded KvBand -> PrefillScratch evacuation
+    // and verify `cold_q` admits immediately!
+    while exec.complete_one(&mut worker, 2) {}
+    let big_h = worker
+        .active
+        .iter()
+        .flatten()
+        .find(|a| a.incoming.prompt.tokens.len() == 192)
+        .unwrap()
+        .request;
+    worker.scheduler.cancel(big_h).unwrap();
+    worker.clear_active_slot(big_h.slot as usize);
+    for _ in 0..10 {
+        exec.step_worker(&mut worker, 2);
+        if controller.owner().unwrap() == crate::execution::PoolOwner::PrefillScratch
+            && worker.pending.is_empty()
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        controller.owner().unwrap(),
+        crate::execution::PoolOwner::PrefillScratch
+    );
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 3);
 }

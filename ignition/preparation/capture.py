@@ -716,17 +716,17 @@ def _pool_cache_key(pool):
     return ("id", pool_id) if pool_id is not None else ("object", id(pool))
 
 
-def _resolve_capture_pools(names, signatures, *, warmup_storage, pool, split_phase_pools=False):
-    """Route phase-exclusive graphs to ``prefill_graph_pool`` when opt-in splitting applies.
+def _resolve_capture_pools(names, signatures, *, warmup_storage, pool, split_phase_pools=True):
+    """Route phase-exclusive graphs to ``prefill_graph_pool`` when splitting applies.
 
-    Splitting activates only when ``split_phase_pools`` is true,
+    Splitting activates when ``split_phase_pools`` is true (default),
     ``warmup_storage`` supplies ``prefill_graph_pool()``, ``pool`` names
     ``warmup_storage.graph_pool`` (either the ``MemPool`` object or its ``id``
     tuple), and ``names`` includes at least one phase-exclusive kind together
     with either a resident kind or an already-created ``_prefill_graph_pool``
-    from an earlier split call. Default single-pool, single-kind, synthetic,
-    trial-pool, and benchmark captures keep the caller's single ``pool``
-    unchanged without creating an empty second pool.
+    from an earlier split call. Opt-out ``split_phase_pools=False``, single-kind,
+    synthetic, trial-pool, and benchmark captures keep the caller's single
+    ``pool`` unchanged without creating an empty second pool.
     """
     if not split_phase_pools or not _is_storage_graph_pool(warmup_storage, pool):
         return {name: pool for name in names}, ()
@@ -1104,7 +1104,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      warmup_storage=None, capture_names=None, before_run=None,
                      report_catalog=True, retain_forwards=False, compile_options=None,
                      cycle_compiled_warmup=False,
-                     split_phase_pools=False,
+                     split_phase_pools=True,
                      compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "vision")):
     """Retain compiled resources and capture with an optional b12x IPC runtime.
 
@@ -1119,11 +1119,13 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     separately reset groups on separate streams (see ``isolated_capture_stream``).
     ``retain_graphs`` keeps templates and executables for export when
     ``warmup_storage`` supplies external CUDA pool owners.
-    ``split_phase_pools`` (default ``False``) opts mixed catalogs captured into
-    ``warmup_storage.graph_pool`` into isolating phase-exclusive kinds
+    ``split_phase_pools`` (default ``True``) isolates phase-exclusive kinds
     (``prefill``, ``terminal_prefill``, ``scored_prefill``, ``mixed``,
-    ``vision``, ``audio_encode``, ``diffusion_encode``) into
-    ``warmup_storage.prefill_graph_pool()`` with independent per-pool priming.
+    ``vision``, ``audio_encode``, ``diffusion_encode``) of mixed catalogs captured into
+    ``warmup_storage.graph_pool`` into ``warmup_storage.prefill_graph_pool()``
+    with independent per-pool priming so Helios can reuse the certified
+    disposable scratch handles as elastic device-VRAM KV capacity. Pass
+    ``split_phase_pools=False`` to keep a single shared capture pool.
     ``before_run`` restores caller-owned trial inputs outside compiled warmup
     and graph capture; it is unused for the ordinary serving catalog.
     ``retain_forwards`` preserves guarded Python execution for eager diagnostics.

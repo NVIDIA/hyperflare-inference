@@ -70,6 +70,87 @@ fn fp8_cache_buffers_use_single_byte_elements() {
 }
 
 #[test]
+fn manifest_validate_enforces_shared_pool_invariants() {
+    struct MockController(std::sync::Mutex<PoolOwner>);
+    impl SharedPoolController for MockController {
+        fn owner(&self) -> crate::Result<PoolOwner> {
+            Ok(*self.0.lock().unwrap())
+        }
+        fn transition(&self, target: PoolOwner) -> crate::Result<()> {
+            *self.0.lock().unwrap() = target;
+            Ok(())
+        }
+    }
+
+    let controller: std::sync::Arc<dyn SharedPoolController> =
+        std::sync::Arc::new(MockController(std::sync::Mutex::new(
+            PoolOwner::PrefillScratch,
+        )));
+    let mut value = manifest();
+    let mut prefill = value.graphs[0].clone();
+    prefill.name = "prefill_64".into();
+    prefill.kind = GraphKind::Prefill;
+    prefill.handle = value.graphs.iter().map(|g| g.handle).max().unwrap_or(0) + 1;
+    prefill.batch_capacity = 1;
+    prefill.token_capacity = 64;
+    prefill.packed_token_capacity = 0;
+    prefill.prefill_capacity = 0;
+    value.graphs.push(prefill);
+    let mask: Vec<bool> = value
+        .graphs
+        .iter()
+        .map(|g| matches!(g.kind, GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Vision))
+        .collect();
+    assert!(mask.iter().any(|&b| b), "fixture manifest must include a phase-exclusive graph");
+    value.cache = Some(flare_selene::CacheGeometry {
+        page_tokens: 128,
+        page_capacity: 24,
+        row_capacity: 4,
+        row: flare_selene::Plane {
+            name: "rows".into(),
+            address: 0,
+            unit_bytes: 2 << 20,
+        },
+        planes: vec![flare_selene::Plane {
+            name: "kv".into(),
+            address: 0,
+            unit_bytes: 18432,
+        }],
+        placement: Default::default(),
+        codec_fields: Vec::new(),
+        snapshot_pages: vec![0..8, 8..16],
+    });
+    value.shared_pool = Some(SharedPoolBinding::new(
+        16,
+        8,
+        mask.clone(),
+        std::sync::Arc::clone(&controller),
+    ));
+    value.validate().unwrap();
+
+    // Reject snapshot alias overlapping elastic band [16, 24).
+    value.cache.as_mut().unwrap().snapshot_pages[1] = 14..18;
+    assert!(value.validate().is_err());
+    value.cache.as_mut().unwrap().snapshot_pages[1] = 8..16;
+
+    // Reject resident graph marked as requiring shared pool.
+    let mut bad_resident = mask.clone();
+    if let Some(pos) = value
+        .graphs
+        .iter()
+        .position(|g| matches!(g.kind, GraphKind::Decode | GraphKind::Init | GraphKind::Resume))
+    {
+        bad_resident[pos] = true;
+        value.shared_pool.as_mut().unwrap().graph_requires_shared_pool = bad_resident;
+        assert!(value.validate().is_err());
+    }
+
+    // Reject graph mask length mismatch.
+    value.shared_pool.as_mut().unwrap().graph_requires_shared_pool = vec![true];
+    assert!(value.validate().is_err());
+}
+
+#[test]
 fn tensor_parallel_capacity_rejects_more_than_sixteen_ranks() {
     let pairs: Vec<_> = (0..16)
         .map(|_| {
@@ -209,7 +290,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         graphs: vec![graph],
         async_transfer_channels: 0,
         queued_upload_module: None,
-        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), shared_pool: None,
     }
 }
 

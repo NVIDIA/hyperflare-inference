@@ -971,6 +971,36 @@ impl PrefixCheckpointCache {
         if !node.ready || node.pins != 0 || node.last_use > self.completed {
             return Err("cannot remap pages of an active, pinned, or unreadied checkpoint".into());
         }
+        self.remap_tail_pages_unchecked_pins(id, swaps)
+    }
+
+    /// Atomically replaces physical `PageId`s in `id`'s `tail_pages` at a confirmed GPU-idle
+    /// barrier (`node.ready && node.last_use <= self.completed`, zero external DMA pins) while
+    /// internal request or inbound-ticket pins remain attached.
+    ///
+    /// Preserves exact `owned_pages`, `tail_pages`, `ready_tail_pages`, and `pinned_tail_pages`
+    /// conservation; callers MUST refresh `LiveRequest.shared_pages` and invalidate GPU
+    /// `Inputs` page-table upload caches before submitting subsequent frames.
+    pub fn remap_tail_pages_at_idle(
+        &mut self,
+        id: CheckpointId,
+        swaps: &[(PageId, PageId)],
+    ) -> Result<()> {
+        if swaps.is_empty() {
+            return Ok(());
+        }
+        let node = self.checkpoint(id)?;
+        if !node.ready || node.last_use > self.completed {
+            return Err("cannot remap pages of an active or unreadied checkpoint".into());
+        }
+        self.remap_tail_pages_unchecked_pins(id, swaps)
+    }
+
+    fn remap_tail_pages_unchecked_pins(
+        &mut self,
+        id: CheckpointId,
+        swaps: &[(PageId, PageId)],
+    ) -> Result<()> {
         let mut mapping = HashMap::with_capacity(swaps.len());
         let mut destinations = HashSet::with_capacity(swaps.len());
         for &(old, new) in swaps {
@@ -1418,6 +1448,107 @@ impl PrefixCheckpointCache {
             } else {
                 continue;
             };
+            report.pages_scheduled += retired.pages.len();
+            report.snapshots_scheduled += 1;
+            report.retired.push(retired);
+        }
+        report
+    }
+
+    /// Returns `(CheckpointId, pin_count, range_pages)` for every ready node whose own
+    /// `tail_pages` intersect `[start, end)`.
+    pub fn checkpoints_owning_page_range(
+        &self,
+        start: u32,
+        end: u32,
+    ) -> Vec<(CheckpointId, u64, Vec<PageId>)> {
+        if start >= end || self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for node in self.nodes.values() {
+            if !node.ready {
+                continue;
+            }
+            let pages: Vec<PageId> = node
+                .tail_pages
+                .iter()
+                .copied()
+                .filter(|p| p.0 >= start && p.0 < end)
+                .collect();
+            if !pages.is_empty() {
+                out.push((node.id, node.pins, pages));
+            }
+        }
+        out
+    }
+
+    /// Returns true if `id` or any of its ancestors holds a KV page in `[start, end)`.
+    pub fn checkpoint_uses_page_range(&self, id: CheckpointId, start: u32, end: u32) -> bool {
+        if start >= end {
+            return false;
+        }
+        let Ok(chain) = self.chain(id) else {
+            return false;
+        };
+        chain.into_iter().any(|node_id| {
+            self.nodes[&node_id]
+                .tail_pages
+                .iter()
+                .any(|p| p.0 >= start && p.0 < end)
+        })
+    }
+
+    /// Retire every removable ready checkpoint whose tail pages or any ancestor's tail pages
+    /// intersect `[start, end)`, retiring descendants before ancestors while preserving pure
+    /// outside-range prefixes, pinned entries, and GPU read retirement fences.
+    pub fn evict_unpinned_in_page_range(&mut self, start: u32, end: u32) -> EvictionReport {
+        let mut report = EvictionReport::default();
+        if start >= end || self.nodes.is_empty() {
+            return report;
+        }
+        // `self.nodes` is keyed by monotonically increasing `CheckpointId` (`parent < child`),
+        // so forward iteration propagates range membership top-down in one pass.
+        let mut children: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
+        let mut touches_range: HashSet<CheckpointId> = HashSet::new();
+        for node in self.nodes.values() {
+            if let Some(parent) = node.parent {
+                children.entry(parent).or_default().push(node.id);
+            }
+            let own = node.tail_pages.iter().any(|p| p.0 >= start && p.0 < end);
+            let ancestor = node.parent.is_some_and(|p| touches_range.contains(&p));
+            if own || ancestor {
+                touches_range.insert(node.id);
+            }
+        }
+        if touches_range.is_empty() {
+            return report;
+        }
+        // Reverse `CheckpointId` order visits every descendant strictly before its parent.
+        let mut ordered: Vec<CheckpointId> = touches_range.into_iter().collect();
+        ordered.sort_unstable_by(|a, b| b.cmp(a));
+        for id in ordered {
+            let Some((ready, pins, child_count, parent)) = self
+                .nodes
+                .get(&id)
+                .map(|node| (node.ready, node.pins, node.child_count, node.parent))
+            else {
+                continue;
+            };
+            if !ready || pins != 0 || child_count != 0 {
+                continue;
+            }
+            let only_child = if let Some(parent_id) = parent {
+                let list = children.entry(parent_id).or_default();
+                if let Some(pos) = list.iter().position(|&c| c == id) {
+                    list.swap_remove(pos);
+                }
+                Some(if list.len() == 1 { Some(list[0]) } else { None })
+            } else {
+                None
+            };
+            children.remove(&id);
+            let retired = self.retire_leaf_with_only_child(id, only_child, None);
             report.pages_scheduled += retired.pages.len();
             report.snapshots_scheduled += 1;
             report.retired.push(retired);

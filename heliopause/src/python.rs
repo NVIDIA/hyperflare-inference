@@ -443,6 +443,7 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         peer_copy_graphs: Vec::new(),
         video_outputs: Vec::new(),
         audio_output_graphs: Vec::new(),
+        shared_pool: None,
         tuning_graphs,
         persistent_workers,
     })

@@ -573,7 +573,7 @@ mod tests {
                     tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), shared_pool: None,
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,

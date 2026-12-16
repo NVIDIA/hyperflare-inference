@@ -4062,7 +4062,7 @@ mod confidence_tests {
                     rank_zero_only: true,
                 }],
             }],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), shared_pool: None,
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
@@ -4540,6 +4540,7 @@ mod confidence_tests {
             collectives: None,
             async_transfers: None,
             grammar_delivery: None,
+            shared_pool: None,
         };
 
         let mut executor = unsafe { GraphExecutor::new(manifest) }.unwrap();
