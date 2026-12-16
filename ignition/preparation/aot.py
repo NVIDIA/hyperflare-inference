@@ -993,19 +993,24 @@ class BoundForward:
         self.artifact = wrapper(self.artifact.fn, guards, backend)
         return released
 
+    def _retire_artifact(self) -> bool:
+        if not isinstance(self.artifact, (_GuardedForwardCall, _GuardedStageCall)):
+            return False
+        backend = self.artifact.backend
+        retire = getattr(backend, "retire_after_capture", None)
+        if retire is not None:
+            retire()
+        self.artifact = _CapturedForwardResources(backend)
+        return True
+
     def retire_after_capture(self):
         """Release Python guards and backend compilation metadata while retaining CUDA kernel owners."""
-        if isinstance(self.artifact, (_GuardedForwardCall, _GuardedStageCall)):
-            backend = self.artifact.backend
-            retire = getattr(backend, "retire_after_capture", None)
-            if retire is not None:
-                retire()
-            self.artifact = _CapturedForwardResources(backend)
+        if self._retire_artifact():
             # Guard retirement runs per captured or trial forward while the full model
-            # catalog stays live. Collect young temporaries here (escalating to
-            # generation 2 only under low host RAM) and scan the full heap once at the
-            # phase boundary.
-            release_unused(generation=0)
+            # catalog stays live. Collect young and retired gen-1 cycles here (escalating
+            # to generation 2 under low host RAM unless guarded against heavy VmSwap on
+            # > 16 GiB Linux hosts) and scan the full heap once at the phase boundary.
+            release_unused(generation=1)
 
 
 def _composite_carry_bytes(stages, templates) -> int:
@@ -1115,9 +1120,13 @@ class CompiledCompositeForward:
         return released
 
     def retire_after_capture(self):
+        retired = False
         for bound in self.templates.values():
-            bound.retire_after_capture()
+            if bound._retire_artifact():
+                retired = True
         self.stages = ()
+        if retired:
+            release_unused(generation=1)
 
 
 @dataclass
@@ -1760,7 +1769,7 @@ class ForwardCache:
                                 cached_hits.add(name)
                                 sizes_cache[name] = bound.capture_allocation_sizes
                                 bound = None
-                                release_unused(generation=0)
+                                release_unused(generation=1)
                             else:
                                 loaded[name] = bound
                         paths[name] = path
@@ -1793,7 +1802,7 @@ class ForwardCache:
                         stage_sizes_cache[tkey] = bound.capture_allocation_sizes
                         stage_paths[tkey] = path
                         bound = None
-                        release_unused(generation=0)
+                        release_unused(generation=1)
                         stage.update(advance=1)
                     else:
                         missing_items.append(_CompileUnit(
@@ -1910,7 +1919,7 @@ class ForwardCache:
                                 )
                                 selections.release(warmed)
                                 del bound, warmed
-                                release_unused(generation=0)
+                                release_unused(generation=1)
                             else:
                                 warmed.prepare_capture()
                                 selections.release(warmed)
@@ -2019,7 +2028,10 @@ class ForwardCache:
             for bound in unique_bounds:
                 selections.release(bound)
             templates.clear()
-            release_unused(generation=0)
+            unique_bounds = None
+            bound = None
+            composite = None
+            release_unused(generation=1)
             return result
         composite.prepare_capture()
         for bound in unique_bounds:
@@ -2109,7 +2121,7 @@ class ForwardCache:
                             sizes_cache[unit.item_key] = bound.capture_allocation_sizes
                             restored[index] = None, path
                             bound = None
-                            release_unused(generation=0)
+                            release_unused(generation=1)
                         else:
                             restored[index] = bound, path
                     else:
@@ -2130,7 +2142,7 @@ class ForwardCache:
                             sizes_cache[unit.target_key] = bound.capture_allocation_sizes
                             restored[index] = None, path
                             bound = None
-                            release_unused(generation=0)
+                            release_unused(generation=1)
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             finally:
@@ -2426,8 +2438,10 @@ class ForwardCache:
                             for bound in unique_bounds:
                                 selections.release(bound)
                             templates.clear()
+                            unique_bounds = None
+                            bound = None
                             composite = None
-                            release_unused(generation=0)
+                            release_unused(generation=1)
                         else:
                             released += composite.prepare_capture()
                             for bound in unique_bounds:
@@ -2494,7 +2508,7 @@ class ForwardCache:
                         )
                         selections.release(bound)
                         bound = None
-                        release_unused(generation=0)
+                        release_unused(generation=1)
                     else:
                         released += bound.prepare_capture()
                         selections.release(bound)
