@@ -15,24 +15,39 @@
 
 use std::io::Write;
 use std::net::{Ipv4Addr, TcpStream};
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 use std::sync::atomic::{Ordering, fence};
-use std::time::{Duration, Instant};
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
+use std::time::Duration;
+use std::time::Instant;
 
-use super::{Failure, constant_time_equal, hmac_sha256};
-use super::phase2::{read_exact_until, write_all_until};
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
+use super::constant_time_equal;
+use super::{Failure, hmac_sha256};
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
+use super::phase2::read_exact_until;
+use super::phase2::write_all_until;
 
 /// Post-ACK wire mode byte sent by the prober when the listener enabled RDMA capability.
 pub const MODE_TCP_ONLY: u8 = 0;
 pub const MODE_RDMA_ONESHOT_QP: u8 = 1;
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 const STATUS_OK: u8 = 0;
 const STATUS_ERR: u8 = 1;
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 const PEER_INFO_BYTES: usize = 38;
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 const SENTINEL_BYTES: usize = 32;
 const MAX_ERR_BYTES: usize = 512;
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 const RDMA_BUFFER_BYTES: usize = 4096;
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
+const CQ_SPIN_DURATION: Duration = Duration::from_micros(200);
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 const CQ_POLL_INTERVAL: Duration = Duration::from_micros(50);
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 /// Local RoCEv2 endpoint parameters needed to open an HCA and form a RoCEv2 RC QP.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RdmaLocalEndpoint {
@@ -41,6 +56,7 @@ pub struct RdmaLocalEndpoint {
     pub traffic_class: u8,
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 /// Port attributes returned when opening an HCA for a one-shot rail probe.
 #[derive(Clone, Copy, Debug)]
 pub struct ProbePortInfo {
@@ -49,6 +65,7 @@ pub struct ProbePortInfo {
     pub gid: [u8; 16],
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 /// Registered memory region metadata.
 #[derive(Clone, Copy, Debug)]
 pub struct ProbeRegisteredMr<M: Copy> {
@@ -57,6 +74,7 @@ pub struct ProbeRegisteredMr<M: Copy> {
     pub rkey: u32,
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 /// Created RC QP metadata in INIT state.
 #[derive(Clone, Copy, Debug)]
 pub struct ProbeCreatedQp<Q: Copy> {
@@ -64,6 +82,7 @@ pub struct ProbeCreatedQp<Q: Copy> {
     pub qp_num: u32,
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 /// Connection parameters for transitioning an RC QP from INIT -> RTR -> RTS.
 #[derive(Clone, Copy, Debug)]
 pub struct ProbeQpConnect {
@@ -75,6 +94,7 @@ pub struct ProbeQpConnect {
     pub traffic_class: u8,
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 /// Work completion polled from a CQ.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProbeWorkCompletion {
@@ -83,6 +103,7 @@ pub struct ProbeWorkCompletion {
     pub vendor_err: u32,
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 /// Minimal RDMA verbs surface required for a one-shot rail probe, implemented over Helios's
 /// `LiveVerbs` on RoCE-capable Linux builds and over a mock backend in deterministic CPU tests.
 pub trait ProbeVerbs: Send + Sync {
@@ -308,59 +329,85 @@ impl ProbeVerbs for LiveProbeVerbs {
     }
 }
 
-/// Resolve the live local RoCEv2 HCA, GID index, and traffic class owning `local_ip` (and matching
-/// `expected_device` when provided) under the host's configured RoCE `selection`.
+/// Pre-discovered local RoCEv2 fabric snapshot shared across all rail listeners or prober workers
+/// in one `FABRIC_CHECK` round so `roce_fabric::discover()` runs once per host instead of once per
+/// directed rail connection.
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
-pub fn discover_local_endpoint(
-    selection: &flare_helios::execution::roce_fabric::Selection,
-    local_ip: Ipv4Addr,
-    expected_device: Option<&str>,
-) -> Result<RdmaLocalEndpoint, String> {
-    use flare_helios::execution::roce_fabric;
-    let fabric = roce_fabric::discover(selection)
-        .map_err(|e| format!("failed to discover local RoCE fabric: {e}"))?;
-    let traffic_class = u8::try_from(fabric.traffic_class)
-        .map_err(|_| format!("invalid RoCE traffic class {}", fabric.traffic_class))?;
-    for (idx, ep) in fabric.endpoints.iter().enumerate() {
-        let Some((ip, _)) = ep.ipv4 else {
-            continue;
-        };
-        if ip != local_ip {
-            continue;
-        }
-        if let Some(dev) = expected_device
-            && ep.name != dev
-        {
-            continue;
-        }
-        let gid_raw = fabric.gid_index_for(idx).ok_or_else(|| {
-            format!(
-                "local RoCE device {} ({local_ip}) has no active IPv4 RoCEv2 GID index",
-                ep.name
-            )
-        })?;
-        let gid_index = u8::try_from(gid_raw).map_err(|_| {
-            format!(
-                "local RoCE device {} GID index {gid_raw} exceeds u8 range",
-                ep.name
-            )
-        })?;
-        return Ok(RdmaLocalEndpoint {
-            device: ep.name.clone(),
-            gid_index,
-            traffic_class,
-        });
+pub struct LocalEndpointResolver {
+    fabric: Result<flare_helios::execution::roce_fabric::Fabric, String>,
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
+impl LocalEndpointResolver {
+    pub fn discover(selection: &flare_helios::execution::roce_fabric::Selection) -> Self {
+        let fabric = flare_helios::execution::roce_fabric::discover(selection)
+            .map_err(|e| format!("failed to discover local RoCE fabric: {e}"));
+        Self { fabric }
     }
-    match expected_device {
-        Some(dev) => Err(format!(
-            "local RoCE device {dev} owning IP {local_ip} was not found in active RDMA inventory"
-        )),
-        None => Err(format!(
-            "no active local RoCE device owning IP {local_ip} was found in RDMA inventory"
-        )),
+
+    pub fn resolve(
+        &self,
+        local_ip: Ipv4Addr,
+        expected_device: Option<&str>,
+    ) -> Result<RdmaLocalEndpoint, String> {
+        let fabric = match &self.fabric {
+            Ok(f) => f,
+            Err(msg) => return Err(msg.clone()),
+        };
+        let traffic_class = u8::try_from(fabric.traffic_class)
+            .map_err(|_| format!("invalid RoCE traffic class {}", fabric.traffic_class))?;
+        for (idx, ep) in fabric.endpoints.iter().enumerate() {
+            let Some((ip, _)) = ep.ipv4 else {
+                continue;
+            };
+            if ip != local_ip {
+                continue;
+            }
+            if let Some(dev) = expected_device
+                && ep.name != dev
+            {
+                continue;
+            }
+            let gid_raw = fabric.gid_index_for(idx).ok_or_else(|| {
+                format!(
+                    "local RoCE device {} ({local_ip}) has no active IPv4 RoCEv2 GID index",
+                    ep.name
+                )
+            })?;
+            let gid_index = u8::try_from(gid_raw).map_err(|_| {
+                format!(
+                    "local RoCE device {} GID index {gid_raw} exceeds u8 range",
+                    ep.name
+                )
+            })?;
+            return Ok(RdmaLocalEndpoint {
+                device: ep.name.clone(),
+                gid_index,
+                traffic_class,
+            });
+        }
+        match expected_device {
+            Some(dev) => Err(format!(
+                "local RoCE device {dev} owning IP {local_ip} was not found in active RDMA inventory"
+            )),
+            None => Err(format!(
+                "no active local RoCE device owning IP {local_ip} was found in RDMA inventory"
+            )),
+        }
     }
 }
 
+#[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
+pub struct LocalEndpointResolver;
+
+#[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
+impl LocalEndpointResolver {
+    pub fn discover(_selection: &flare_helios::execution::roce_fabric::Selection) -> Self {
+        Self
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 /// RAII container owning one HCA, CQ, MR, RC QP, and registered host buffer in strict reverse
 /// teardown order (`QP -> MR -> CQ -> HCA -> buffer`).
 struct OneShotQp<'a, B: ProbeVerbs> {
@@ -376,6 +423,7 @@ struct OneShotQp<'a, B: ProbeVerbs> {
     buf: Box<[u8; RDMA_BUFFER_BYTES]>,
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 impl<'a, B: ProbeVerbs> OneShotQp<'a, B> {
     fn open(backend: &'a B, ep: &RdmaLocalEndpoint) -> Result<Self, String> {
         let (hca, port) = backend.open_hca(&ep.device, ep.gid_index)?;
@@ -462,13 +510,19 @@ impl<'a, B: ProbeVerbs> OneShotQp<'a, B> {
             )
             .map_err(|rc| format!("ibv_post_send(IBV_WR_RDMA_WRITE) failed with errno {rc}"))?;
         let mut wcs = [ProbeWorkCompletion::default(); 2];
+        let spin_until = deadline.min(Instant::now() + CQ_SPIN_DURATION);
         loop {
             match self.backend.poll_cq(cq, &mut wcs) {
                 Ok(0) => {
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         return Err("RDMA write completion timed out".into());
                     }
-                    std::thread::sleep(CQ_POLL_INTERVAL);
+                    if now < spin_until {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::sleep(CQ_POLL_INTERVAL);
+                    }
                 }
                 Ok(n) => {
                     for wc in &wcs[..n] {
@@ -497,6 +551,7 @@ impl<'a, B: ProbeVerbs> OneShotQp<'a, B> {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 impl<B: ProbeVerbs> Drop for OneShotQp<'_, B> {
     fn drop(&mut self) {
         if let Some(qp) = self.qp.take() {
@@ -512,6 +567,7 @@ impl<B: ProbeVerbs> Drop for OneShotQp<'_, B> {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RdmaPeerInfo {
     qpn: u32,
@@ -522,6 +578,7 @@ struct RdmaPeerInfo {
     rkey: u32,
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 impl RdmaPeerInfo {
     fn encode(&self) -> [u8; PEER_INFO_BYTES] {
         let mut out = [0u8; PEER_INFO_BYTES];
@@ -579,6 +636,7 @@ impl RdmaAuthContext<'_> {
         hmac_sha256(self.token, &msg)
     }
 
+    #[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
     fn data_payload(&self) -> [u8; RDMA_BUFFER_BYTES] {
         let base = self.mac("rdma-data", STATUS_OK, &[]);
         let mut out = [0u8; RDMA_BUFFER_BYTES];
@@ -616,6 +674,7 @@ fn send_auth_msg(
     Ok(())
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 fn recv_auth_msg(
     stream: &mut TcpStream,
     auth: &RdmaAuthContext<'_>,
@@ -659,6 +718,7 @@ fn recv_auth_msg(
     Ok((status, payload.to_vec()))
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 fn sanitize_peer_err(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .chars()
@@ -668,6 +728,7 @@ fn sanitize_peer_err(bytes: &[u8]) -> String {
         .to_owned()
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 fn err_payload(msg: &str) -> &[u8] {
     let bytes = msg.as_bytes();
     if bytes.len() <= MAX_ERR_BYTES {
@@ -682,6 +743,7 @@ fn err_payload(msg: &str) -> &[u8] {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 /// Listener side of one authenticated direct RDMA one-shot RC QP rail exercise.
 pub fn serve_rdma_oneshot_qp<B: ProbeVerbs>(
     stream: &mut TcpStream,
@@ -773,6 +835,7 @@ pub fn serve_rdma_oneshot_qp<B: ProbeVerbs>(
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
 /// Prober side of one authenticated direct RDMA one-shot RC QP rail exercise.
 /// Returns the measured RDMA write completion latency in microseconds.
 pub fn run_rdma_oneshot_qp<B: ProbeVerbs>(
@@ -884,7 +947,7 @@ pub fn run_rdma_oneshot_qp<B: ProbeVerbs>(
 pub fn serve_live_rdma_oneshot_qp(
     stream: &mut TcpStream,
     auth: &RdmaAuthContext<'_>,
-    selection: &flare_helios::execution::roce_fabric::Selection,
+    resolver: &LocalEndpointResolver,
     local_ip: Ipv4Addr,
     expected_device: Option<&str>,
     deadline: Instant,
@@ -903,7 +966,7 @@ pub fn serve_live_rdma_oneshot_qp(
             return Err(msg.into());
         }
     };
-    let endpoint = discover_local_endpoint(selection, local_ip, expected_device);
+    let endpoint = resolver.resolve(local_ip, expected_device);
     serve_rdma_oneshot_qp(stream, auth, &backend, endpoint, deadline)
 }
 
@@ -911,7 +974,7 @@ pub fn serve_live_rdma_oneshot_qp(
 pub fn serve_live_rdma_oneshot_qp(
     stream: &mut TcpStream,
     auth: &RdmaAuthContext<'_>,
-    _selection: &flare_helios::execution::roce_fabric::Selection,
+    _resolver: &LocalEndpointResolver,
     _local_ip: Ipv4Addr,
     _expected_device: Option<&str>,
     deadline: Instant,
@@ -933,7 +996,7 @@ pub fn serve_live_rdma_oneshot_qp(
 pub fn run_live_rdma_oneshot_qp(
     stream: &mut TcpStream,
     auth: &RdmaAuthContext<'_>,
-    selection: &flare_helios::execution::roce_fabric::Selection,
+    resolver: &LocalEndpointResolver,
     local_ip: Ipv4Addr,
     expected_device: &str,
     deadline: Instant,
@@ -955,7 +1018,7 @@ pub fn run_live_rdma_oneshot_qp(
             return Err(msg.into());
         }
     };
-    let endpoint = discover_local_endpoint(selection, local_ip, Some(expected_device));
+    let endpoint = resolver.resolve(local_ip, Some(expected_device));
     run_rdma_oneshot_qp(stream, auth, &backend, endpoint, deadline)
 }
 
@@ -963,7 +1026,7 @@ pub fn run_live_rdma_oneshot_qp(
 pub fn run_live_rdma_oneshot_qp(
     _stream: &mut TcpStream,
     _auth: &RdmaAuthContext<'_>,
-    _selection: &flare_helios::execution::roce_fabric::Selection,
+    _resolver: &LocalEndpointResolver,
     _local_ip: Ipv4Addr,
     _expected_device: &str,
     _deadline: Instant,

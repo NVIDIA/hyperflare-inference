@@ -3027,8 +3027,12 @@ impl Controller {
                     );
                 } else {
                     let reason = outcome.error.as_deref().unwrap_or("probe failed");
+                    let tcp_note = outcome
+                        .latency_us
+                        .map(|us| format!(" (tcp {:.2} ms)", us as f64 / 1000.0))
+                        .unwrap_or_default();
                     println!(
-                        "  fail r{} {} ({} {}) -> r{} {} ({} {}): {reason}",
+                        "  fail r{} {} ({} {}) -> r{} {} ({} {}){tcp_note}: {reason}",
                         outcome.from_rank,
                         outcome.from_node,
                         outcome.local_device,

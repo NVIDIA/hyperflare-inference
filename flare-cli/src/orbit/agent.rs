@@ -12736,4 +12736,82 @@ exit 0
             fs::set_permissions(&marker_path, fs::Permissions::from_mode(0o444)).unwrap();
         }
     }
+
+    #[test]
+    fn fabric_check_listen_validates_devices_and_reports_rdma_flag() {
+        let node = harness(77);
+        let token = "aa".repeat(32);
+
+        // Valid devices map succeeds and reports `rdma: false` for synthetic test fabric endpoints.
+        let ok_reply: Value = serde_json::from_slice(
+            &fabric_check(
+                &node.agent,
+                &json!({
+                    "action": "listen",
+                    "token": token,
+                    "ips": ["127.0.0.1"],
+                    "expected": {"127.0.0.1": 1},
+                    "devices": {"127.0.0.1": "loopback"},
+                    "rdma": true,
+                    "timeout_secs": 1,
+                }),
+            )
+            .expect("valid FABRIC_CHECK listen should succeed"),
+        )
+        .unwrap();
+        assert_eq!(ok_reply["rdma"], false);
+        assert!(ok_reply["listeners"]["127.0.0.1"].as_u64().unwrap() > 0);
+        // Cancel the spawned listener so the test does not wait for timeout_secs.
+        let _ = fabric_check(
+            &node.agent,
+            &json!({"action": "cancel", "token": token}),
+        );
+
+        // Malformed devices (not an IP->HCA string map) is rejected.
+        let bad_err = fabric_check(
+            &node.agent,
+            &json!({
+                "action": "listen",
+                "token": "bb".repeat(32),
+                "ips": ["127.0.0.1"],
+                "expected": {"127.0.0.1": 1},
+                "devices": ["loopback"],
+                "rdma": true,
+                "timeout_secs": 1,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad_err.contains("devices must be a map"),
+            "unexpected error for malformed devices: {bad_err}"
+        );
+
+        // Oversized devices map (> MAX_FABRIC_CHECK_ITEMS) is rejected.
+        let mut oversized = serde_json::Map::new();
+        for i in 0..=crate::orbit::phase2::MAX_FABRIC_CHECK_ITEMS {
+            oversized.insert(
+                format!("127.0.{}.{}", i / 256, i % 256),
+                Value::String(format!("mlx5_{i}")),
+            );
+        }
+        let big_err = fabric_check(
+            &node.agent,
+            &json!({
+                "action": "listen",
+                "token": "cc".repeat(32),
+                "ips": ["127.0.0.1"],
+                "expected": {"127.0.0.1": 1},
+                "devices": Value::Object(oversized),
+                "rdma": true,
+                "timeout_secs": 1,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            big_err.contains("devices map exceeds limit"),
+            "unexpected error for oversized devices: {big_err}"
+        );
+    }
 }
