@@ -3,11 +3,10 @@
     helios/src/runtime_core/model.rs and verifying multi-GPU mask delivery and
     teardown on real TP hardware).
 
-[ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
-    A/B startup timing checks against `main` under Linux THP `enabled=madvise,
-    defrag=madvise` on fragmented and unfragmented memory, plus live RDMA
-    `ibv_reg_mr` registration and 16 KiB/64 KiB ARM64 Linux kernel validation
-    for `eos::map_host` (#616).
+[ ] Validate `eos::map_host` (#616) on 16 KiB and 64 KiB base-page ARM64 Linux
+    kernels (4 KiB ARM64 Linux GB10 `flare run --prefix-cache-memory --prefix-cache-disk`
+    THP `enabled=madvise, defrag=madvise` unfragmented/fragmented startup A/B
+    and live ConnectX-7 RDMA `ibv_reg_mr` registration are qualified).
 
 [ ] Qualify a CheckpointOverlay checkpoint on a second model recipe beyond the
     glm53 recipe in local-inference-lab/hyperflare-recipes (which declares

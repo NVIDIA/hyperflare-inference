@@ -923,3 +923,106 @@ impl VerbsBackend for LiveVerbs {
         format!("status({status})")
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod live_rdma_tests {
+    use super::*;
+
+    fn count_smaps_vmas_covering(start: usize, len: usize) -> usize {
+        let end = start + len;
+        let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+        let mut count = 0usize;
+        for line in smaps.lines() {
+            let Some((range, _)) = line.split_once(' ') else {
+                continue;
+            };
+            let Some((lo_hex, hi_hex)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(lo), Ok(hi)) = (
+                usize::from_str_radix(lo_hex, 16),
+                usize::from_str_radix(hi_hex, 16),
+            ) else {
+                continue;
+            };
+            if lo < end && hi > start {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    #[ignore = "requires live Linux RoCEv2 HCA hardware and libibverbs.so.1"]
+    fn live_roce_ibv_reg_mr_accepts_eos_map_host_mappings() {
+        let fabric = crate::execution::roce_fabric::discover(
+            &crate::execution::roce_fabric::Selection::default(),
+        )
+        .expect("discover live RoCEv2 fabric");
+        assert!(
+            !fabric.endpoints.is_empty(),
+            "expected at least one active RoCEv2 endpoint"
+        );
+        let hca_name = &fabric.endpoints[0].name;
+        let gid_index = u8::try_from(
+            fabric
+                .gid_index_for(0)
+                .expect("endpoint 0 must have an active IPv4 RoCEv2 GID index"),
+        )
+        .expect("GID index fits in u8");
+
+        ensure_libibverbs().expect("open libibverbs.so.1");
+        let verbs = LiveVerbs;
+        let (hca, port) = verbs
+            .open_hca(hca_name, gid_index)
+            .expect("open live RoCEv2 HCA");
+        assert!(port.mtu > 0, "expected positive active RoCE port MTU");
+
+        for &bytes in &[64 * 1024 * 1024usize, 512 * 1024 * 1024usize] {
+            let addr = crate::os::map_host(bytes).expect("eos::map_host failed");
+            let vma_count = count_smaps_vmas_covering(addr, bytes);
+            assert_eq!(
+                vma_count, 1,
+                "eos::map_host({bytes}) must produce one contiguous VMA before ibv_reg_mr, found {vma_count}"
+            );
+            // SAFETY: `addr..addr+bytes` is live mapped host memory until `dereg_mr` + `unmap_host`.
+            let mr = unsafe {
+                verbs
+                    .reg_mr(hca, addr as *mut u8, bytes)
+                    .unwrap_or_else(|e| panic!("ibv_reg_mr failed for eos::map_host({bytes}): {e}"))
+            };
+            assert_ne!(mr.lkey, 0, "expected non-zero MR lkey");
+            assert_ne!(mr.rkey, 0, "expected non-zero MR rkey");
+            verbs.dereg_mr(hca, mr.handle);
+            // SAFETY: `addr` came from `map_host(bytes)` and MR registration has been released.
+            unsafe { crate::os::unmap_host(addr, bytes) };
+        }
+
+        // Also verify ibv_reg_mr on a split-then-merged mapping (simulating adaptive fallback
+        // where an initial sub-range gets MADV_HUGEPAGE and the full range is then re-unified
+        // with MADV_NOHUGEPAGE after attaching a shared anon_vma).
+        let bytes = 64 * 1024 * 1024usize;
+        let addr = crate::os::map_host(bytes).expect("eos::map_host failed for fallback test");
+        unsafe {
+            let ptr = addr as *mut libc::c_void;
+            let _ = libc::madvise(ptr, 16 * 1024 * 1024, libc::MADV_HUGEPAGE);
+            let _ = libc::madvise(ptr, bytes, libc::MADV_NOHUGEPAGE);
+        }
+        let vma_count = count_smaps_vmas_covering(addr, bytes);
+        assert_eq!(
+            vma_count, 1,
+            "re-unified mapping must remain one contiguous VMA before ibv_reg_mr, found {vma_count}"
+        );
+        let mr = unsafe {
+            verbs
+                .reg_mr(hca, addr as *mut u8, bytes)
+                .expect("ibv_reg_mr failed on re-unified eos::map_host mapping")
+        };
+        assert_ne!(mr.lkey, 0);
+        assert_ne!(mr.rkey, 0);
+        verbs.dereg_mr(hca, mr.handle);
+        unsafe { crate::os::unmap_host(addr, bytes) };
+
+        verbs.close_hca(hca);
+    }
+}
