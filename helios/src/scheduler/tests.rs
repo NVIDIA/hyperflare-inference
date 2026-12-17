@@ -724,6 +724,7 @@ pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     }
 }
 pub(super) fn records(
@@ -3001,6 +3002,7 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     assert_eq!(s.request(handle).unwrap().state_slot, StateSlotId(1));
@@ -5949,4 +5951,452 @@ fn completed_migration_clears_pinned_eviction_pressure_for_later_migrations() {
     assert!(s.has_pinned_checkpoints());
     assert!(!s.has_pinned_eviction_pressure());
     s.abort_kv_migration_batch(batch, true).unwrap();
+}
+
+#[test]
+fn cache_write_policy_no_store_skips_publication_and_preserves_shared_reads() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    let mut s = host_scheduler(2, 16, 4);
+    s.policy.checkpoint_extra_work_fraction = 1.0;
+
+    // 1. Seed a shared 64-token prefix checkpoint via an ordinary Default request.
+    let seed_id = seed_checkpoint(&mut s, 1);
+    let seed_tokens = s.cache().checkpoint(seed_id).unwrap().prefix().consumed_tokens;
+    assert_eq!(seed_tokens, 64);
+    assert_eq!(s.stats().cached_checkpoints, 1);
+    let _ = s.take_publications();
+
+    // 2. A NoStore request extending the shared prefix still reuses the 64-token prefix,
+    //    skips all boundary and terminal snapshot captures, and publishes no new checkpoint.
+    let mut no_store = spec(128, 1);
+    no_store.message_boundaries = vec![64, 96];
+    no_store.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let h_ns = s.admit(no_store).unwrap();
+    assert_eq!(s.request(h_ns).unwrap().consumed_tokens, 64);
+    // require_prompt_endpoint_checkpoint is ignored for NoStore.
+    s.require_prompt_endpoint_checkpoint(h_ns).unwrap();
+    assert!(!s.request(h_ns).unwrap().capture_prompt_endpoint);
+
+    let mut fence = 10u64;
+    let mut saw_snapshot = false;
+    while s.request(h_ns).unwrap().phase != RequestPhase::Finishing {
+        let step = s.plan().unwrap();
+        if step.kind == GraphKind::Snapshot {
+            saw_snapshot = true;
+        }
+        s.commit(&step, Fence(fence)).unwrap();
+        let recs = match step.kind {
+            GraphKind::Restore | GraphKind::Init => state_records(&s, &step, fence),
+            GraphKind::Prefill => records(h_ns, fence, 128, 1, 99, 2),
+            _ => state_records(&s, &step, fence),
+        };
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+    }
+    assert!(!saw_snapshot, "NoStore must never schedule a snapshot capture");
+    assert_eq!(s.finish(h_ns).unwrap(), Some(seed_id));
+    assert_eq!(s.stats().cached_checkpoints, 1);
+
+    // 3. Preempting a NoStore request also skips terminal snapshot retention.
+    let mut preempt_ns = spec(64, 4);
+    preempt_ns.prompt = vec![30; 64];
+    preempt_ns.growable_output = true;
+    preempt_ns.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let h_pre = s.admit(preempt_ns).unwrap();
+    init(&mut s, fence);
+    fence += 1;
+    let pref = s.plan().unwrap();
+    s.commit(&pref, Fence(fence)).unwrap();
+    s.complete(
+        Fence(fence),
+        &records(h_pre, fence, 64, 1, 77, 1),
+        Default::default(),
+    )
+    .unwrap();
+    s.finish_early(h_pre, true).unwrap();
+    assert_eq!(s.request(h_pre).unwrap().phase, RequestPhase::Finishing);
+    assert!(s.request(h_pre).unwrap().terminal_snapshot.is_none());
+    assert!(s.finish(h_pre).unwrap().is_none());
+    assert_eq!(s.stats().cached_checkpoints, 1);
+}
+
+#[test]
+fn cache_write_policy_vram_only_suppresses_offload_and_promotes_monotonically() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    let mut s = host_scheduler(2, 16, 4);
+    s.policy.checkpoint_extra_work_fraction = 1.0;
+
+    // 1. VramOnly request publishes a GPU checkpoint at prompt end, but never offers it.
+    let mut vram_req = spec(64, 1);
+    vram_req.prompt = vec![42; 64];
+    vram_req.cache_write_policy = PrefixCacheWritePolicy::VramOnly;
+    let h1 = s.admit(vram_req).unwrap();
+    s.require_prompt_endpoint_checkpoint(h1).unwrap();
+    init(&mut s, 1);
+    let step = s.plan().unwrap();
+    s.commit(&step, Fence(2)).unwrap();
+    s.complete(
+        Fence(2),
+        &records(h1, 2, 64, 1, 88, 2),
+        Default::default(),
+    )
+    .unwrap();
+    retain_prompt(&mut s, 3);
+    let _ = s.finish(h1).unwrap();
+    assert!(s.stats().cached_checkpoints >= 1);
+    assert!(
+        s.take_publications().is_empty(),
+        "VramOnly checkpoint must not be offered to host offload"
+    );
+
+    // 2. Another VramOnly request hits the GPU checkpoint without promoting it to offload.
+    let mut vram_hit = spec(64, 1);
+    vram_hit.prompt = vec![42; 64];
+    vram_hit.cache_write_policy = PrefixCacheWritePolicy::VramOnly;
+    let h2 = s.admit(vram_hit).unwrap();
+    assert_eq!(s.request(h2).unwrap().consumed_tokens, 64);
+    assert!(s.take_publications().is_empty());
+    s.cancel(h2).unwrap();
+    assert!(s.take_publications().is_empty());
+
+    // 3. A NoStore request hitting the VramOnly checkpoint also does not promote it.
+    let mut ns_hit = spec(64, 1);
+    ns_hit.prompt = vec![42; 64];
+    ns_hit.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let h3 = s.admit(ns_hit).unwrap();
+    assert_eq!(s.request(h3).unwrap().consumed_tokens, 64);
+    assert!(s.take_publications().is_empty());
+    s.cancel(h3).unwrap();
+    assert!(s.take_publications().is_empty());
+
+    // 4. An unrestricted Default request hitting the VramOnly checkpoint promotes it monotonically.
+    let mut default_hit = spec(64, 1);
+    default_hit.prompt = vec![42; 64];
+    default_hit.cache_write_policy = PrefixCacheWritePolicy::Default;
+    let h4 = s.admit(default_hit).unwrap();
+    assert_eq!(s.request(h4).unwrap().consumed_tokens, 64);
+    let offered = s.take_publications();
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].key.consumed_tokens, 64);
+    s.cancel(h4).unwrap();
+}
+
+#[test]
+fn cache_write_policy_vram_only_compaction_heir_is_never_leaked() {
+    let mut s = host_scheduler(2, 16, 4);
+    s.enable_evictions();
+    let mut history = crate::cache::PrefixHistory::new(s.identity);
+    history.append(&[55u32; 128], &[]).unwrap();
+    let epoch1 = s.cache.new_use_epoch().unwrap();
+    let page_a = s.pop_free_page().unwrap();
+    let snap_a = s.free_snapshots.pop_first().unwrap();
+    let parent_id = s
+        .cache
+        .publish_with_options(
+            &history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![page_a],
+                snapshot: StateSnapshot {
+                    id: snap_a,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            crate::cache::PublishOptions {
+                role: RetentionRole::Endpoint,
+                use_epoch: epoch1,
+                record_existing_hit: false,
+                cost: crate::cache::CheckpointCost::default(),
+                allow_offload: true,
+            },
+        )
+        .unwrap()
+        .id();
+    s.record_publication(parent_id);
+    assert_eq!(s.take_publications().len(), 1);
+
+    let epoch2 = s.cache.new_use_epoch().unwrap();
+    let page_b = s.pop_free_page().unwrap();
+    let snap_b = s.free_snapshots.pop_first().unwrap();
+    let child_id = s
+        .cache
+        .publish_with_options(
+            &history,
+            &Publication {
+                parent: Some(parent_id),
+                consumed_tokens: 128,
+                tail_pages: vec![page_b],
+                snapshot: StateSnapshot {
+                    id: snap_b,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+            crate::cache::PublishOptions {
+                role: RetentionRole::Endpoint,
+                use_epoch: epoch2,
+                record_existing_hit: false,
+                cost: crate::cache::CheckpointCost::default(),
+                allow_offload: false,
+            },
+        )
+        .unwrap()
+        .id();
+    assert!(s.publication(child_id).is_none());
+
+    // Evicting/compacting parent_id into its sole VramOnly child must not leak child_id as an heir.
+    let report = s.evict(crate::cache::EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    assert_eq!(report.retired.len(), 1);
+    assert_eq!(report.retired[0].checkpoint, parent_id);
+    assert_eq!(report.retired[0].heir, Some(child_id));
+    let evictions = s.take_evictions();
+    assert_eq!(evictions.len(), 1);
+    assert!(
+        evictions[0].heir.is_none(),
+        "VramOnly compaction child must not be emitted as a host-offload heir"
+    );
+    assert!(s.take_publications().is_empty());
+}
+
+#[test]
+fn cache_write_policy_promotes_multi_level_vram_only_chain_root_to_leaf() {
+    let mut s = host_scheduler(2, 16, 4);
+    let mut history = crate::cache::PrefixHistory::new(s.identity);
+    history.append(&[61u32; 128], &[]).unwrap();
+
+    let epoch1 = s.cache.new_use_epoch().unwrap();
+    let p1 = s.pop_free_page().unwrap();
+    let s1 = s.free_snapshots.pop_first().unwrap();
+    let root = s
+        .cache
+        .publish_with_options(
+            &history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![p1],
+                snapshot: StateSnapshot {
+                    id: s1,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            crate::cache::PublishOptions {
+                role: RetentionRole::Anchor,
+                use_epoch: epoch1,
+                record_existing_hit: false,
+                cost: crate::cache::CheckpointCost::default(),
+                allow_offload: false,
+            },
+        )
+        .unwrap()
+        .id();
+
+    let epoch2 = s.cache.new_use_epoch().unwrap();
+    let p2 = s.pop_free_page().unwrap();
+    let s2 = s.free_snapshots.pop_first().unwrap();
+    let child = s
+        .cache
+        .publish_with_options(
+            &history,
+            &Publication {
+                parent: Some(root),
+                consumed_tokens: 128,
+                tail_pages: vec![p2],
+                snapshot: StateSnapshot {
+                    id: s2,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+            crate::cache::PublishOptions {
+                role: RetentionRole::Endpoint,
+                use_epoch: epoch2,
+                record_existing_hit: false,
+                cost: crate::cache::CheckpointCost::default(),
+                allow_offload: false,
+            },
+        )
+        .unwrap()
+        .id();
+    assert!(!s.cache.checkpoint(root).unwrap().allows_offload());
+    assert!(!s.cache.checkpoint(child).unwrap().allows_offload());
+
+    // An unrestricted admission hitting `child` must promote and offer parent-before-child.
+    let mut req = spec(128, 1);
+    req.prompt = vec![61u32; 128];
+    let h = s.admit(req).unwrap();
+    let offered = s.take_publications();
+    let depths: Vec<u64> = offered.iter().map(|p| p.key.consumed_tokens).collect();
+    assert_eq!(
+        depths,
+        vec![64, 128],
+        "promoted chain must be offered in root-to-leaf order"
+    );
+    assert_eq!(offered[1].ancestors, vec![offered[0].key]);
+    s.cancel(h).unwrap();
+}
+
+#[test]
+fn cache_write_policy_deferred_default_checkpoint_not_offered_by_restricted_hits() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    let mut s = host_scheduler(2, 16, 4);
+    let mut history = crate::cache::PrefixHistory::new(s.identity);
+    history.append(&[77u32; 64], &[]).unwrap();
+
+    // Publish an un-offered (deferred) Default terminal checkpoint in VRAM.
+    let epoch = s.cache.new_use_epoch().unwrap();
+    let page = s.pop_free_page().unwrap();
+    let snap = s.free_snapshots.pop_first().unwrap();
+    let deferred_id = s
+        .cache
+        .publish_with_options(
+            &history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![page],
+                snapshot: StateSnapshot {
+                    id: snap,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            crate::cache::PublishOptions {
+                role: RetentionRole::Endpoint,
+                use_epoch: epoch,
+                record_existing_hit: false,
+                cost: crate::cache::CheckpointCost::default(),
+                allow_offload: true,
+            },
+        )
+        .unwrap()
+        .id();
+    assert!(s.take_publications().is_empty());
+
+    // Neither NoStore nor VramOnly hits (or their subsequent cancellation) may trigger a host offer.
+    for policy in [
+        PrefixCacheWritePolicy::NoStore,
+        PrefixCacheWritePolicy::VramOnly,
+    ] {
+        let mut req = spec(64, 1);
+        req.prompt = vec![77u32; 64];
+        req.cache_write_policy = policy;
+        let h = s.admit(req).unwrap();
+        assert_eq!(s.request(h).unwrap().prefix, Some(deferred_id));
+        assert!(
+            s.take_publications().is_empty(),
+            "{policy:?} hit on deferred Default checkpoint must not emit a host offer"
+        );
+        s.cancel(h).unwrap();
+        assert!(
+            s.take_publications().is_empty(),
+            "{policy:?} cancel on deferred Default checkpoint must not emit a host offer"
+        );
+    }
+
+    // An unrestricted Default hit offers the deferred checkpoint normally.
+    let mut req = spec(64, 1);
+    req.prompt = vec![77u32; 64];
+    let h = s.admit(req).unwrap();
+    let offered = s.take_publications();
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].key.consumed_tokens, 64);
+    s.cancel(h).unwrap();
+}
+
+#[test]
+fn cache_write_policy_inbound_ticket_gates_offload_and_promotes_on_default_join() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    // 1. VramOnly-only inbound restore publishes a VRAM checkpoint with allow_offload=false
+    //    and emits zero host publications.
+    let mut s = host_scheduler(2, 16, 4);
+    let mut vram_req = spec(128, 1);
+    vram_req.prompt = vec![81u32; 128];
+    vram_req.cache_write_policy = PrefixCacheWritePolicy::VramOnly;
+    let plan = s.plan_admission(&vram_req).unwrap();
+    let key64 = plan.history().key_at(64).unwrap();
+    let admitted = s
+        .admit_planned(
+            vram_req,
+            plan,
+            Some(InboundRequest {
+                key: key64,
+                consumed_tokens: 64,
+                pages: 1,
+            }),
+        )
+        .unwrap();
+    assert!(admitted.ticket.is_some());
+    assert!(s.finish_inbound(key64, true).unwrap().is_empty());
+    let restored_id = s.request(admitted.handle).unwrap().prefix.unwrap();
+    assert!(
+        !s.cache.checkpoint(restored_id).unwrap().allows_offload(),
+        "VramOnly inbound restore must create allow_offload=false checkpoint"
+    );
+    assert!(
+        s.take_publications().is_empty(),
+        "VramOnly inbound restore must emit no host publication"
+    );
+    s.cancel(admitted.handle).unwrap();
+
+    // 2. Mixed-policy join: a VramOnly restore over the VramOnly 64-token ancestor is joined
+    //    by a Default waiter; finishing the ticket must promote both the ancestor and the
+    //    restored child in root-to-leaf order.
+    let mut vram_ext = spec(192, 1);
+    vram_ext.prompt = vec![81u32; 192];
+    vram_ext.cache_write_policy = PrefixCacheWritePolicy::VramOnly;
+    let plan_v = s.plan_admission(&vram_ext).unwrap();
+    assert_eq!(plan_v.resident_tokens(), 64);
+    let key128 = plan_v.history().key_at(128).unwrap();
+    let a1 = s
+        .admit_planned(
+            vram_ext,
+            plan_v,
+            Some(InboundRequest {
+                key: key128,
+                consumed_tokens: 128,
+                pages: 1,
+            }),
+        )
+        .unwrap();
+    assert!(a1.ticket.is_some());
+
+    let mut default_ext = spec(192, 1);
+    default_ext.prompt = vec![81u32; 192];
+    let plan_d = s.plan_admission(&default_ext).unwrap();
+    let a2 = s
+        .admit_planned(
+            default_ext,
+            plan_d,
+            Some(InboundRequest {
+                key: key128,
+                consumed_tokens: 128,
+                pages: 1,
+            }),
+        )
+        .unwrap();
+    assert!(a2.ticket.is_none(), "Default waiter must join existing ticket");
+    // Drain the ancestor promotion triggered by the Default admission itself, then finish ticket.
+    let pre = s.take_publications();
+    assert_eq!(pre.iter().map(|p| p.key.consumed_tokens).collect::<Vec<_>>(), vec![64]);
+    assert!(s.finish_inbound(key128, true).unwrap().is_empty());
+    let post = s.take_publications();
+    assert_eq!(
+        post.iter().map(|p| p.key.consumed_tokens).collect::<Vec<_>>(),
+        vec![128],
+        "Default joiner must promote the ticket's restored child to allow_offload=true"
+    );
+    assert_eq!(post[0].ancestors, vec![key64]);
+    s.cancel(a1.handle).unwrap();
+    s.cancel(a2.handle).unwrap();
 }

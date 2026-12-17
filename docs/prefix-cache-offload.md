@@ -205,7 +205,13 @@ the worker return without waiting; `poll` drains completions and failures.
 **Copy-at-publish and retry gating.** The worker calls `store` on each offered
 GPU checkpoint without waiting for GPU pressure: message and prompt checkpoints
 at publication, terminal checkpoints on exact resume (including preemption), and
-compaction heirs with refreshed descendant offers. A `PublishedCheckpoint`
+compaction heirs with refreshed descendant offers. Requests carrying HTTP `Cache-Control: no-store` read existing GPU VRAM
+prefixes, skip host/pool inbound restores, and skip GPU checkpoint publication
+and host-offload offers; requests carrying `Cache-Control: vram-only` publish
+or restore GPU checkpoints in VRAM without offering or announcing them (or
+emitting them as compaction heirs) to the host store unless an unrestricted
+request later reuses the checkpoint or joins an in-flight restore ticket. A
+`PublishedCheckpoint`
 carries up to 256 offered ancestors (nearest first, strictly decreasing tokens),
 complete page chain, tail count, bucket digest, and row slot.
 

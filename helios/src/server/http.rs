@@ -314,12 +314,74 @@ fn abort_choices(
     }
 }
 
+/// Parse HTTP `Cache-Control` request directives (RFC 9111 §5.2.1 / §5.2.3) into
+/// a per-request prefix-cache write ceiling.
+///
+/// Recognizes `no-store` (publish no new checkpoints) and `vram-only` (publish
+/// GPU checkpoints without offering them to any host store), combining multiple
+/// header values and picking the strictest directive (`NoStore > VramOnly > Default`).
+/// Other valid directives (including `no-cache`, `max-age`, and unknown extension
+/// tokens) are ignored so reverse proxies that inject `no-cache` do not disable
+/// prefix-cache reads.
+pub(super) fn parse_cache_control_write_policy(
+    headers: &axum::http::HeaderMap,
+) -> std::result::Result<crate::cache::PrefixCacheWritePolicy, &'static str> {
+    use crate::cache::PrefixCacheWritePolicy;
+    let mut policy = PrefixCacheWritePolicy::Default;
+    for value in headers.get_all(axum::http::header::CACHE_CONTROL) {
+        let raw = value
+            .to_str()
+            .map_err(|_| "cache-control header must be valid ASCII")?;
+        let bytes = raw.as_bytes();
+        let mut start = 0usize;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for i in 0..=bytes.len() {
+            let at_end = i == bytes.len();
+            if !at_end {
+                let b = bytes[i];
+                if in_quotes {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_quotes = false;
+                    }
+                    continue;
+                }
+                if b == b'"' {
+                    in_quotes = true;
+                    continue;
+                }
+                if b != b',' {
+                    continue;
+                }
+            }
+            let part = raw[start..i].trim();
+            start = i + 1;
+            if part.is_empty() {
+                continue;
+            }
+            let token = part.split('=').next().unwrap_or("").trim();
+            if token.eq_ignore_ascii_case("no-store") {
+                policy = policy.max(PrefixCacheWritePolicy::NoStore);
+            } else if token.eq_ignore_ascii_case("vram-only") {
+                policy = policy.max(PrefixCacheWritePolicy::VramOnly);
+            }
+        }
+    }
+    Ok(policy)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn start_generation(
     state: Arc<HttpState>,
     protocol: Protocol,
     mode: StartMode,
     bytes: axum::body::Bytes,
     encoding: String,
+    cache_write_policy: crate::cache::PrefixCacheWritePolicy,
     ingress: Arc<OwnedSemaphorePermit>,
     ws_local_cache: Option<Arc<CachedResponse>>,
     admitted_at: Instant,
@@ -347,6 +409,7 @@ pub(super) async fn start_generation(
         let _ingress = preparation_ingress;
         let mut decoded =
             decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        decoded.request.options.cache_write_policy = cache_write_policy;
         if is_websocket {
             decoded.stream = true;
         }
@@ -1093,6 +1156,14 @@ pub(super) async fn generate(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("identity")
         .to_owned();
+    let cache_write_policy = if count {
+        crate::cache::PrefixCacheWritePolicy::Default
+    } else {
+        match parse_cache_control_write_policy(request.headers()) {
+            Ok(policy) => policy,
+            Err(message) => return error(protocol, StatusCode::BAD_REQUEST, message),
+        }
+    };
     let bytes = match tokio::time::timeout(
         std::time::Duration::from_secs(60),
         axum::body::to_bytes(request.into_body(), state.max_body_bytes),
@@ -1123,6 +1194,7 @@ pub(super) async fn generate(
         },
         bytes,
         encoding,
+        cache_write_policy,
         ingress,
         None,
         admitted_at,
@@ -1557,6 +1629,49 @@ mod tests {
                 panic!("unexpected previous_response_not_found: {id}");
             }
         }
+    }
+
+    #[test]
+    fn parse_cache_control_write_policy_handles_rfc9111_directives_and_precedence() {
+        use crate::cache::PrefixCacheWritePolicy;
+        use axum::http::{HeaderMap, HeaderValue, header::CACHE_CONTROL};
+
+        let parse = |values: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(CACHE_CONTROL, HeaderValue::from_bytes(value).unwrap());
+            }
+            parse_cache_control_write_policy(&headers)
+        };
+
+        assert_eq!(parse(&[]), Ok(PrefixCacheWritePolicy::Default));
+        assert_eq!(
+            parse(&[b"no-cache, max-age=0, private, must-revalidate"]),
+            Ok(PrefixCacheWritePolicy::Default)
+        );
+        assert_eq!(
+            parse(&[b"extension=\"no-store, vram-only\", foo=\"a\\\"b, no-store\""]),
+            Ok(PrefixCacheWritePolicy::Default)
+        );
+        assert_eq!(parse(&[b"vram-only"]), Ok(PrefixCacheWritePolicy::VramOnly));
+        assert_eq!(
+            parse(&[b"no-cache, VRAM-ONLY, max-age=60"]),
+            Ok(PrefixCacheWritePolicy::VramOnly)
+        );
+        assert_eq!(parse(&[b"no-store"]), Ok(PrefixCacheWritePolicy::NoStore));
+        assert_eq!(
+            parse(&[b"vram-only, NO-STORE"]),
+            Ok(PrefixCacheWritePolicy::NoStore)
+        );
+        assert_eq!(
+            parse(&[b"vram-only", b"no-store"]),
+            Ok(PrefixCacheWritePolicy::NoStore)
+        );
+        assert_eq!(
+            parse(&[b"no-store", b"vram-only"]),
+            Ok(PrefixCacheWritePolicy::NoStore)
+        );
+        assert!(parse(&[b"\xff"]).is_err());
     }
 }
 

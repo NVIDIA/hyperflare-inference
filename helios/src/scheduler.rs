@@ -39,8 +39,9 @@ use std::sync::Arc;
 
 use crate::cache::{
     CheckpointId, CompletionUpdate, ConditioningEvent, EvictionReport, EvictionTarget, Fence,
-    Lookup, PageId, PrefixCheckpointCache, PrefixHistory, PrefixKey, Publication, PublishResult,
-    ReclaimStep, Reclaimable, SnapshotId, StateSnapshot, RetentionRole, RetentionRank,
+    Lookup, PageId, PrefixCacheWritePolicy, PrefixCheckpointCache, PrefixHistory, PrefixKey,
+    Publication, PublishOptions, PublishResult, ReclaimStep, Reclaimable, RetentionRank,
+    RetentionRole, SnapshotId, StateSnapshot,
 };
 use crate::execution::{CompletionRecord, GraphKind, REQUEST_LANES};
 use flare_selene::{InboundTicket, PublishedCheckpoint};
@@ -265,6 +266,8 @@ pub struct RequestSpec {
     /// (also guards against merging across the interior message anchor when
     /// `prefill_tail_merge` is enabled).
     pub preserve_message_anchor: bool,
+    /// Per-request prefix-cache write ceiling (`Default`, `VramOnly`, or `NoStore`).
+    pub cache_write_policy: PrefixCacheWritePolicy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -344,6 +347,7 @@ pub struct LiveRequest {
     pub preserve_message_anchor: bool,
     pub defer_uneconomical_anchor: bool,
     pub capture_prompt_endpoint: bool,
+    pub cache_write_policy: PrefixCacheWritePolicy,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
     execution_limit: u64,
@@ -888,6 +892,7 @@ struct Ticket {
     demand_epoch: u64,
     role: RetentionRole,
     preserve_boundary: bool,
+    allow_offload: bool,
 }
 
 pub struct RequestScheduler {
@@ -2578,8 +2583,13 @@ impl RequestScheduler {
     /// Require a GPU checkpoint capture at the request's prompt end even when
     /// `checkpoint_extra_work_fraction` is zero, snapshot copy duration is not
     /// yet measured, or an interior message anchor is preserved.
+    ///
+    /// Ignored when the request has `PrefixCacheWritePolicy::NoStore`.
     pub fn require_prompt_endpoint_checkpoint(&mut self, handle: RequestHandle) -> Result<()> {
-        self.request_mut(handle)?.capture_prompt_endpoint = true;
+        let request = self.request_mut(handle)?;
+        if request.cache_write_policy != PrefixCacheWritePolicy::NoStore {
+            request.capture_prompt_endpoint = true;
+        }
         Ok(())
     }
 
@@ -2923,6 +2933,7 @@ impl RequestScheduler {
         if request.consumed_tokens <= request.prefix_tokens
             || request.error_code.is_some()
             || request.deferred_prefill
+            || request.cache_write_policy == PrefixCacheWritePolicy::NoStore
         {
             return Ok(());
         }
@@ -3223,6 +3234,7 @@ impl RequestScheduler {
                         demand_epoch: 0,
                         role: RetentionRole::Endpoint,
                         preserve_boundary: false,
+                        allow_offload: spec.cache_write_policy.allows_offload(),
                     },
                 );
                 ticket = Some(InboundTicket {
@@ -3231,11 +3243,9 @@ impl RequestScheduler {
                     slot: self.snapshot_slot(snapshot),
                 });
             } else {
-                self.tickets
-                    .get_mut(&inbound.key)
-                    .unwrap()
-                    .waiters
-                    .push((handle, fresh_admission));
+                let existing = self.tickets.get_mut(&inbound.key).unwrap();
+                existing.waiters.push((handle, fresh_admission));
+                existing.allow_offload |= spec.cache_write_policy.allows_offload();
             }
         }
         let mut reserved_pages: Vec<_> = (0..reserved_count)
@@ -3299,6 +3309,7 @@ impl RequestScheduler {
             preserve_message_anchor: spec.preserve_message_anchor,
             defer_uneconomical_anchor: false,
             capture_prompt_endpoint: false,
+            cache_write_policy: spec.cache_write_policy,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
             error_code: None,
@@ -3359,10 +3370,15 @@ impl RequestScheduler {
         self.stats.cache_lookup_tokens += looked_up;
         self.stats.cache_hits += u64::from(hit);
         self.stats.reused_tokens += reused;
-        if inbound.is_none()
-            && let Some(id) = lookup.checkpoint
+        if let Some(id) = lookup.checkpoint
+            && spec.cache_write_policy.allows_offload()
         {
-            self.record_publication(id);
+            for promoted in self.cache.promote_offload_chain(id)? {
+                self.record_publication(promoted);
+            }
+            if inbound.is_none() {
+                self.record_publication(id);
+            }
         }
         if prefix.is_some() || inbound.is_some() {
             self.bump_prefix_topology();
@@ -3405,13 +3421,16 @@ impl RequestScheduler {
             .map_or(0, |parent| parent.prefix().consumed_tokens);
         let cost = self.checkpoint_cost(ticket.snapshot, parent_tokens, key.consumed_tokens, None);
         let has_fresh_waiter = ticket.waiters.iter().any(|&(_, fresh)| fresh);
-        let result = match self.cache.publish_with_retention_and_cost(
+        let result = match self.cache.publish_with_options(
             &ticket.history,
             &proposal,
-            ticket.role,
-            ticket.demand_epoch,
-            has_fresh_waiter,
-            cost,
+            PublishOptions {
+                role: ticket.role,
+                use_epoch: ticket.demand_epoch,
+                record_existing_hit: has_fresh_waiter,
+                cost,
+                allow_offload: ticket.allow_offload,
+            },
         ) {
             Ok(result) => result,
             Err(error) => {
@@ -3434,6 +3453,11 @@ impl RequestScheduler {
             self.cache.unpin(parent)?;
         }
         if !ready {
+            if ticket.allow_offload {
+                for promoted in self.cache.promote_offload_chain(id)? {
+                    self.record_publication(promoted);
+                }
+            }
             // The checkpoint becomes ready at a later fence; the waiters are
             // re-admitted rather than left waiting without a ticket.
             for &(handle, _) in &ticket.waiters {
@@ -3449,7 +3473,12 @@ impl RequestScheduler {
                 self.cache.touch(id, ticket.demand_epoch)?;
             }
         }
-        self.record_publication(id);
+        if ticket.allow_offload {
+            for promoted in self.cache.promote_offload_chain(id)? {
+                self.record_publication(promoted);
+            }
+            self.record_publication(id);
+        }
         let snapshot = self.cache.checkpoint(id)?.snapshot();
         let shared_pages = self.cache.page_chain(id)?;
         for (handle, _) in ticket.waiters {
@@ -3514,6 +3543,9 @@ impl RequestScheduler {
 
     pub(crate) fn publication(&self, id: CheckpointId) -> Option<PublishedCheckpoint> {
         let checkpoint = self.cache.checkpoint(id).ok()?;
+        if !checkpoint.allows_offload() {
+            return None;
+        }
         let ancestors =
             self.offered_ancestors(checkpoint.parent(), checkpoint.prefix().consumed_tokens)?;
         let parent = ancestors.first().copied();
@@ -3564,6 +3596,9 @@ impl RequestScheduler {
     }
 
     pub(crate) fn reoffer_publication(&mut self, id: CheckpointId) {
+        if !self.cache.checkpoint(id).is_ok_and(|cp| cp.allows_offload()) {
+            return;
+        }
         if !self.publications.contains(&id) {
             if self.offered_publications.remove(&id) {
                 self.pending_reoffers.insert(id);
@@ -3581,7 +3616,10 @@ impl RequestScheduler {
     }
 
     fn record_publication(&mut self, id: CheckpointId) {
-        if !self.track_publications || !self.offered_publications.insert(id) {
+        if !self.track_publications
+            || !self.cache.checkpoint(id).is_ok_and(|cp| cp.allows_offload())
+            || !self.offered_publications.insert(id)
+        {
             return;
         }
         // Bound queued notifications when the store delays draining them.
@@ -5092,16 +5130,20 @@ impl RequestScheduler {
             capture.consumed_tokens,
             None,
         );
+        let allow_offload = request.cache_write_policy.allows_offload();
         let preserve_boundary = capture.role == RetentionRole::Anchor
             && request.preserve_message_anchor
             && capture.consumed_tokens < request.prompt_tokens as u64;
-        let result = self.cache.publish_with_retention_and_cost(
+        let result = self.cache.publish_with_options(
             &history,
             &proposal,
-            capture.role,
-            request.checkpoints.demand_epoch,
-            true,
-            cost,
+            PublishOptions {
+                role: capture.role,
+                use_epoch: request.checkpoints.demand_epoch,
+                record_existing_hit: true,
+                cost,
+                allow_offload,
+            },
         )?;
         if preserve_boundary {
             self.cache.preserve_boundary(result.id())?;
@@ -5125,8 +5167,15 @@ impl RequestScheduler {
             self.stats.snapshot_publications += 1;
             self.bump_prefix_topology();
         } else {
-            if let PublishResult::Existing { id, ready: true } = result {
-                self.reoffer_publication(id);
+            if allow_offload
+                && let PublishResult::Existing { id, ready } = result
+            {
+                for promoted in self.cache.promote_offload_chain(id)? {
+                    self.record_publication(promoted);
+                }
+                if ready {
+                    self.reoffer_publication(id);
+                }
             }
             self.release_snapshot(capture.snapshot);
             if let PublishResult::Existing { id, ready: true } = result
@@ -5372,21 +5421,25 @@ impl RequestScheduler {
             }
         }
         let request = self.request(handle)?;
-        let publication = (publish && request.terminal_snapshot_ready).then(|| Publication {
-            parent: request.prefix,
-            consumed_tokens: request.consumed_tokens,
-            tail_pages: request.private_pages[..(request.consumed_tokens as usize
-                / self.capabilities.page_tokens
-                - request.prefix_tokens as usize / self.capabilities.page_tokens)]
-                .to_vec(),
-            snapshot: StateSnapshot {
-                id: request
-                    .terminal_snapshot
-                    .expect("completed terminal snapshot owns a destination"),
+        let allow_offload = request.cache_write_policy.allows_offload();
+        let publication = (publish
+            && request.cache_write_policy != PrefixCacheWritePolicy::NoStore
+            && request.terminal_snapshot_ready)
+            .then(|| Publication {
+                parent: request.prefix,
                 consumed_tokens: request.consumed_tokens,
-            },
-            ready_after: request.last_use,
-        });
+                tail_pages: request.private_pages[..(request.consumed_tokens as usize
+                    / self.capabilities.page_tokens
+                    - request.prefix_tokens as usize / self.capabilities.page_tokens)]
+                    .to_vec(),
+                snapshot: StateSnapshot {
+                    id: request
+                        .terminal_snapshot
+                        .expect("completed terminal snapshot owns a destination"),
+                    consumed_tokens: request.consumed_tokens,
+                },
+                ready_after: request.last_use,
+            });
         let refresh_recency = !request.preempted
             && request.error_code.is_none()
             && (publish || request.consumed_tokens > request.admission_reused_tokens
@@ -5403,17 +5456,30 @@ impl RequestScheduler {
                     consumed_tokens,
                     None,
                 );
-                Some(self.cache.publish_with_retention_and_cost(
+                Some(self.cache.publish_with_options(
                     &history,
                     proposal,
-                    RetentionRole::Endpoint,
-                    request.checkpoints.demand_epoch,
-                    true,
-                    cost,
+                    PublishOptions {
+                        role: RetentionRole::Endpoint,
+                        use_epoch: request.checkpoints.demand_epoch,
+                        record_existing_hit: true,
+                        cost,
+                        allow_offload,
+                    },
                 )?)
             }
             None => None,
         };
+        if allow_offload
+            && let Some(PublishResult::Existing { id, ready }) = result
+        {
+            for promoted in self.cache.promote_offload_chain(id)? {
+                self.record_publication(promoted);
+            }
+            if ready {
+                self.record_publication(id);
+            }
+        }
         // Completed work is conversation activity, including a client stop after progress.
         // Preemption and cancellation before inference must not advance cache recency.
         if refresh_recency && let Some(id) = result.map(PublishResult::id).or(prefix) {
@@ -5429,10 +5495,17 @@ impl RequestScheduler {
                 self.cache.touch(parent, epoch)?;
             }
             if self.track_publications {
-                if let Some(parent) = parent {
-                    self.reused.push(self.cache.checkpoint(parent)?.prefix());
+                if let Some(parent) = parent
+                    && let Ok(node) = self.cache.checkpoint(parent)
+                    && node.allows_offload()
+                {
+                    self.reused.push(node.prefix());
                 }
-                self.reused.push(self.cache.checkpoint(id)?.prefix());
+                if let Ok(node) = self.cache.checkpoint(id)
+                    && node.allows_offload()
+                {
+                    self.reused.push(node.prefix());
+                }
             }
         }
         let mut request = self.slots[handle.slot as usize].request.take().unwrap();
@@ -5451,12 +5524,13 @@ impl RequestScheduler {
             snapshot = None;
         }
         if let Some(prefix) = request.prefix {
-            if !publish || request.error_code.is_some() {
+            if allow_offload && (!publish || request.error_code.is_some()) {
                 self.record_publication(prefix);
             }
             self.cache.unpin(prefix)?;
         }
-        if request.preempted
+        if allow_offload
+            && request.preempted
             && let Some(
                 PublishResult::Created { id, ready: true }
                 | PublishResult::Existing { id, ready: true },
@@ -5672,6 +5746,7 @@ mod tail_balance_tests {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -5715,6 +5790,7 @@ mod tail_balance_tests {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -5750,6 +5826,7 @@ mod tail_balance_tests {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -5782,6 +5859,7 @@ mod tail_balance_tests {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -5816,6 +5894,7 @@ mod tail_balance_tests {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         // Span covering 12288 and 15360 forces fallback to 18432 instead of splitting the span.
@@ -5893,6 +5972,7 @@ mod tail_balance_tests {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let req_b = sched
@@ -5905,6 +5985,7 @@ mod tail_balance_tests {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let mut seq = 1u64;
@@ -6151,6 +6232,7 @@ mod tail_balance_tests {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let init_plan = sched.plan().unwrap();
@@ -6192,6 +6274,7 @@ mod tail_balance_tests {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         sched.slots[h_short.slot as usize]
@@ -6224,6 +6307,7 @@ mod tail_balance_tests {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let req_tail = sched.request(h_tail).unwrap();
@@ -6317,6 +6401,7 @@ mod tail_balance_tests {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         // Complete Init for the text request first.
