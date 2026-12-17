@@ -202,7 +202,7 @@ mod retained_cost_qual_tests {
         let mut queued_overlap_ns = Vec::new();
         let mut active_lane_counts = BTreeSet::new();
         let mut graph_counts: BTreeMap<String, usize> = BTreeMap::new();
-        let mut prev_at_ns: Option<u64> = None;
+        let mut prev_sample: Option<(u64, u64)> = None;
 
         for s in samples {
             let orig_idx = match s.selection.origin {
@@ -228,8 +228,10 @@ mod retained_cost_qual_tests {
                 if s.queued {
                     gpu_queued.push(gpu);
                     queued_wait_plus_host_ns.push(delta);
-                    if let Some(prev) = prev_at_ns {
-                        queued_overlap_ns.push(prev.saturating_sub(s.selection.commit_ns));
+                    if let Some((prev_fence, prev_at)) = prev_sample {
+                        if prev_fence.saturating_add(1) == s.fence.0 {
+                            queued_overlap_ns.push(prev_at.saturating_sub(s.selection.commit_ns));
+                        }
                     }
                 } else {
                     gpu_unqueued.push(gpu);
@@ -243,7 +245,7 @@ mod retained_cost_qual_tests {
             *graph_counts
                 .entry(meta[s.graph].persistent_key.clone())
                 .or_default() += 1;
-            prev_at_ns = Some(s.at_ns);
+            prev_sample = Some((s.fence.0, s.at_ns));
         }
 
         let queued_n = gpu_queued.len();
@@ -526,11 +528,21 @@ mod retained_cost_qual_tests {
         }
 
         fn close(mut self) {
-            let rt = Arc::try_unwrap(self.runtime.take().unwrap())
-                .ok()
-                .expect("unique runtime handle");
+            let rt_arc = self.runtime.take().unwrap();
+            let rt = match Arc::try_unwrap(rt_arc) {
+                Ok(rt) => rt,
+                Err(shared) => {
+                    // Never free NativeModel while another handle still owns CUDA replay state.
+                    std::mem::forget((shared, self.owner.take()));
+                    panic!("expected unique ModelRuntime handle at LiveSession::close");
+                }
+            };
             let shutdown = rt.close();
-            assert!(shutdown.drained, "runtime close must drain cleanly");
+            if !shutdown.drained {
+                // Keep NativeModel allocations alive if GPU replay did not drain cleanly.
+                std::mem::forget((rt, self.owner.take()));
+                panic!("runtime close must drain cleanly");
+            }
             drop(rt);
             drop(self.owner.take());
         }
@@ -538,12 +550,24 @@ mod retained_cost_qual_tests {
 
     impl Drop for LiveSession {
         fn drop(&mut self) {
-            if let Some(rt_arc) = self.runtime.take() {
-                if let Ok(rt) = Arc::try_unwrap(rt_arc) {
-                    let _ = rt.close();
+            let Some(rt_arc) = self.runtime.take() else {
+                drop(self.owner.take());
+                return;
+            };
+            match Arc::try_unwrap(rt_arc) {
+                Ok(rt) => {
+                    let shutdown = rt.close();
+                    if shutdown.drained {
+                        drop(rt);
+                        drop(self.owner.take());
+                    } else {
+                        std::mem::forget((rt, self.owner.take()));
+                    }
+                }
+                Err(shared) => {
+                    std::mem::forget((shared, self.owner.take()));
                 }
             }
-            drop(self.owner.take());
         }
     }
 
@@ -935,22 +959,30 @@ mod retained_cost_qual_tests {
             s2.rt().metrics().scheduler_trace.execution_ns[2].load(Ordering::Relaxed);
         let session_acceptance_ns =
             s2.rt().metrics().scheduler_trace.execution_ns[3].load(Ordering::Relaxed);
-        let max_refresh_probe_ns = warm_c1_samples
+        let session_all_samples = warm_c1_samples
             .iter()
             .chain(conc_samples.iter())
             .chain(trans_samples.iter())
-            .chain(post_idle_samples.iter())
+            .chain(post_idle_samples.iter());
+        // RefreshState::complete credits INCOME_RATE only on GPU-timed Ordinary frames
+        // and only the final Refresh probe can drive credit_ns below zero.
+        let ordinary_gpu_ns: u64 = session_all_samples
+            .clone()
+            .filter(|s| s.selection.origin == TimingOrigin::Ordinary)
+            .filter_map(|s| s.gpu_ns)
+            .sum();
+        let last_refresh_probe_ns = session_all_samples
             .filter(|s| s.selection.origin == TimingOrigin::Refresh)
             .map(sample_observed_ns)
-            .max()
+            .last()
             .unwrap_or(0);
-        // Aggregate funded refresh bound: P <= (0.002 / 0.998) * O + D.
+        // Tight aggregate funded refresh bound: P <= (0.002 / 0.998) * O_gpu + D_last.
         let refresh_budget_bound_ns =
-            (0.002 / 0.998) * (session_ordinary_ns as f64) + (max_refresh_probe_ns as f64);
+            (0.002 / 0.998) * (ordinary_gpu_ns as f64) + (last_refresh_probe_ns as f64);
         assert!(
             (session_refresh_ns as f64) <= refresh_budget_bound_ns,
-            "funded refresh expense {session_refresh_ns} ns exceeded budget bound {refresh_budget_bound_ns:.0} ns \
-             (ordinary={session_ordinary_ns} ns, max_probe={max_refresh_probe_ns} ns)"
+            "funded refresh expense {session_refresh_ns} ns exceeded tight budget bound {refresh_budget_bound_ns:.0} ns \
+             (ordinary_gpu={ordinary_gpu_ns} ns, last_probe={last_refresh_probe_ns} ns)"
         );
         println!(
             "{}",
@@ -959,10 +991,11 @@ mod retained_cost_qual_tests {
                 "idle_secs": 31,
                 "session_execution_ms": {
                     "ordinary": session_ordinary_ns as f64 / 1e6,
+                    "ordinary_gpu": ordinary_gpu_ns as f64 / 1e6,
                     "discovery": session_discovery_ns as f64 / 1e6,
                     "refresh": session_refresh_ns as f64 / 1e6,
                     "acceptance": session_acceptance_ns as f64 / 1e6,
-                    "max_refresh_probe": max_refresh_probe_ns as f64 / 1e6,
+                    "last_refresh_probe": last_refresh_probe_ns as f64 / 1e6,
                     "refresh_budget_bound": refresh_budget_bound_ns / 1e6,
                 },
                 "requests": summarize_requests(&post_idle_reqs),
@@ -1036,11 +1069,21 @@ mod retained_cost_qual_tests {
         assert!(poisoned_keys.contains(&target_key));
         std::fs::write(&cache_file, serde_json::to_vec(&cached_json).unwrap()).unwrap();
 
+        let (_, verified_poisoned_map) = read_cost_map(&cache_file);
+        let retained_poisoned_ns = *verified_poisoned_map
+            .get(&target_key)
+            .expect("poisoned target key present before Phase 4 load");
+        assert_eq!(
+            retained_poisoned_ns, poisoned_nanos,
+            "persisted JSON must carry the exact 10x poisoned cost before Phase 4 restart"
+        );
+
         let s3 = LiveSession::start(core_path, &publishers, kv_limit, cache_dir.path());
         let mut rec_reqs = Vec::new();
         let mut rec_samples = Vec::new();
         let mut rec_ordinary_ns = 0u64;
         let mut displaced_ordinary = 0usize;
+        let mut pre_refresh_target_ordinary = 0usize;
         let mut refresh_hit_target_gpu_ns: Option<u64> = None;
         let mut recovered_ordinary = 0usize;
 
@@ -1070,15 +1113,30 @@ mod retained_cost_qual_tests {
                         if gmeta.persistent_key == target_key {
                             if refresh_hit_target_gpu_ns.is_some() {
                                 recovered_ordinary += 1;
+                            } else {
+                                pre_refresh_target_ordinary += 1;
                             }
-                        } else if refresh_hit_target_gpu_ns.is_none() {
+                        } else if refresh_hit_target_gpu_ns.is_none()
+                            && s.selection.freshness != CostFreshness::Unknown
+                            && gmeta.kind == winning_c1_meta.kind
+                            && gmeta.batch == winning_c1_meta.batch
+                            && gmeta.tokens <= winning_c1_meta.tokens
+                            && gmeta.packed <= winning_c1_meta.packed
+                            && gmeta.prefill <= winning_c1_meta.prefill
+                        {
                             displaced_ordinary += 1;
                         }
                     }
                 } else if s.selection.origin == TimingOrigin::Refresh
                     && gmeta.persistent_key == target_key
                 {
-                    refresh_hit_target_gpu_ns = s.gpu_ns.or(Some(s.wall_ns));
+                    assert!(
+                        !s.queued || s.gpu_ns.is_some(),
+                        "queued Refresh probe without GPU event timing cannot validate recovery"
+                    );
+                    if let Some(gpu) = s.gpu_ns {
+                        refresh_hit_target_gpu_ns.get_or_insert(gpu);
+                    }
                 }
             }
             rec_reqs.extend(reqs);
@@ -1109,6 +1167,7 @@ mod retained_cost_qual_tests {
                 "poisoned_ms": poisoned_nanos as f64 / 1e6,
                 "refresh_probe_ms": refresh_hit_target_gpu_ns.map(|v| v as f64 / 1e6),
                 "recovered_persisted_ms": recovered_nanos as f64 / 1e6,
+                "pre_refresh_target_ordinary": pre_refresh_target_ordinary,
                 "displaced_ordinary": displaced_ordinary,
                 "recovered_ordinary": recovered_ordinary,
                 "requests": summarize_requests(&rec_reqs),
@@ -1116,9 +1175,13 @@ mod retained_cost_qual_tests {
             })
         );
 
+        assert_eq!(
+            pre_refresh_target_ordinary, 0,
+            "10x poisoned winning graph must not be selected as Ordinary before Refresh"
+        );
         assert!(
             displaced_ordinary > 0,
-            "10x poisoned winning graph must be displaced by an alternative before refresh"
+            "10x poisoned winning graph must be displaced by a dominated alternative before refresh"
         );
         let probe_ns = refresh_hit_target_gpu_ns
             .expect("funded Refresh must probe the 10x poisoned winning graph");
