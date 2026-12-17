@@ -134,6 +134,27 @@ impl AudioCapabilities {
         self.max_clips > 0
     }
 
+    pub fn output_tokens(
+        &self,
+        frames: usize,
+        preparation: Option<crate::model::contract::AudioPreparationKind>,
+    ) -> usize {
+        match preparation {
+            Some(crate::model::contract::AudioPreparationKind::FishOmni) => {
+                let leave = frames % 100;
+                let rem = if leave == 0 {
+                    0
+                } else {
+                    let f1 = (leave - 1) / 2 + 1;
+                    let f2 = (f1 - 1) / 2 + 1;
+                    (f2 - 1) / 2 + 1
+                };
+                (frames / 100) * 13 + rem
+            }
+            _ => frames.div_ceil(self.frames_per_feature),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self == &Self::disabled() {
             return Ok(());

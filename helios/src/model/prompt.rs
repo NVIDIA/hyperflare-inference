@@ -503,7 +503,7 @@ pub(crate) fn validate_conditioned_audio_inputs(
             let clip_tokens = input.clip.geometry.tokens;
             let valid = frames > 0
                 && frames <= max_frames
-                && clip_tokens == frames.div_ceil(audio.frames_per_feature)
+                && clip_tokens == audio.output_tokens(frames, config.contract.frontend.audio_preparation)
                 && frames.checked_mul(audio.mel_bins) == Some(input.clip.mel_features.len())
                 && input.feature_range.end <= audio.features_per_request;
             valid.then(|| {

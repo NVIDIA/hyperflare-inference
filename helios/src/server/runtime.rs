@@ -4115,8 +4115,12 @@ impl<'a> Worker<'a> {
                             .map(|input| input.clip.geometry.frames)
                             .collect();
                         let feature_base = selected_audios[0].feature_range.start;
+                        let total_features: usize = selected_audios
+                            .iter()
+                            .try_fold(0usize, |acc, input| acc.checked_add(input.clip.geometry.tokens))
+                            .unwrap_or(usize::MAX);
                         self.scheduler
-                            .set_audio_clips(handle, &frames, feature_base)
+                            .set_audio_clips_with_features(handle, &frames, total_features, feature_base)
                     }
                 });
             if let Err(error) = conditioning_result {

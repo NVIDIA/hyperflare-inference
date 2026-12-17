@@ -3780,19 +3780,28 @@ impl RequestScheduler {
         frames: &[usize],
         feature_base: usize,
     ) -> Result<()> {
+        let merge = self.capabilities.audio.frames_per_feature;
+        let total_features = frames
+            .iter()
+            .try_fold(0usize, |total, count| total.checked_add(count.div_ceil(merge)))
+            .ok_or("audio clips exceed prepared feature storage")?;
+        self.set_audio_clips_with_features(handle, frames, total_features, feature_base)
+    }
+
+    pub fn set_audio_clips_with_features(
+        &mut self,
+        handle: RequestHandle,
+        frames: &[usize],
+        total_features: usize,
+        feature_base: usize,
+    ) -> Result<()> {
         let audio = &self.capabilities.audio;
         let maximum = *audio
             .frame_capacities
             .last()
             .ok_or("audio is unsupported")?;
         let maximum_features = audio.features_per_request;
-        let merge = audio.frames_per_feature;
-        if frames.len() > audio.max_clips
-            || frames
-                .iter()
-                .try_fold(0usize, |total, count| total.checked_add(count.div_ceil(merge)))
-                .is_none_or(|total| total > maximum_features)
-        {
+        if frames.len() > audio.max_clips || total_features > maximum_features {
             return Err("audio clips exceed prepared feature storage".into());
         }
         let request = self.request_mut(handle)?;
