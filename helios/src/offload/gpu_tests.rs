@@ -645,7 +645,10 @@ mod composite {
         }
         let mut pool = SlabPool::new(
             layout.page_record_bytes,
-            4 * layout.record_slots(4, true) + flare_selene::offload::intake_slots(&layout, 1),
+            // Keep total slots below `2 * intake_slots` across all row sizes so
+            // `CompositeStore::poll()` spills parked children instead of keeping
+            // them resident in DRAM when `row_slots >= 113`.
+            2 * layout.record_slots(4, true) + flare_selene::offload::intake_slots(&layout, 1),
             flare_selene::offload::intake_slots(&layout, 1),
         )
         .unwrap();

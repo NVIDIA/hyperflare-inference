@@ -1738,6 +1738,10 @@ impl CompositeStore {
             self.parked.values().filter(|parked| parked.writing).count(),
             "DiskJob::Write count must match parked.writing count"
         );
+        assert!(
+            self.parked.keys().all(|key| self.outbound.contains_key(key)),
+            "every parked record must remain tracked in outbound"
+        );
     }
 
     fn clear_spill_stalls(&mut self) {
@@ -12845,6 +12849,10 @@ mod tests {
     #[test]
     fn child_defers_inflight_while_parent_gpu_copy_is_outbound_and_links_delta_once_parked() {
         let Some(directory) = test_directory("composite", "defer-inflight-parent") else {
+            assert!(
+                std::env::var_os("FLARE_REQUIRE_DIRECT_IO").is_none(),
+                "direct I/O required for defer-inflight-parent"
+            );
             return;
         };
         let mut store = composite(&directory, 32, 8, 1 << 30);
@@ -12973,6 +12981,10 @@ mod tests {
         // Part A: when an in-flight GPU-to-DRAM parent copy fails, child wakes on progress
         // and attaches to the nearest resident grandparent instead of dumping a root.
         let Some(dir_a) = test_directory("composite", "defer-inflight-parent-fail") else {
+            assert!(
+                std::env::var_os("FLARE_REQUIRE_DIRECT_IO").is_none(),
+                "direct I/O required for defer-inflight-parent-fail"
+            );
             return;
         };
         let mut store_a = composite(&dir_a, 32, 8, 1 << 30);
@@ -13061,6 +13073,10 @@ mod tests {
         // Part B: when an in-flight GPU-to-DRAM parent settles as unprofitable `dram_only`,
         // child wakes on progress, skips `dram_only` parent, and links under grandparent.
         let Some(dir_b) = test_directory("composite", "defer-inflight-parent-dram-only") else {
+            assert!(
+                std::env::var_os("FLARE_REQUIRE_DIRECT_IO").is_none(),
+                "direct I/O required for defer-inflight-parent-dram-only"
+            );
             return;
         };
         let mut store_b = composite(&dir_b, 32, 8, 1 << 30);
@@ -13130,6 +13146,10 @@ mod tests {
     #[test]
     fn covered_same_page_endpoint_defers_while_message_parent_is_outbound() {
         let Some(directory) = test_directory("composite", "defer-inflight-covered-endpoint") else {
+            assert!(
+                std::env::var_os("FLARE_REQUIRE_DIRECT_IO").is_none(),
+                "direct I/O required for defer-inflight-covered-endpoint"
+            );
             return;
         };
         let mut store = composite(&directory, 32, 8, 1 << 30);
@@ -13189,6 +13209,10 @@ mod tests {
     fn can_retry_slabs_opens_for_inflight_ancestor_under_slab_saturation() {
         let Some(directory) = test_directory("composite", "can-retry-slabs-inflight-ancestor")
         else {
+            assert!(
+                std::env::var_os("FLARE_REQUIRE_DIRECT_IO").is_none(),
+                "direct I/O required for can-retry-slabs-inflight-ancestor"
+            );
             return;
         };
         let mut store = composite(&directory, MAX_SPILLS + 6, MAX_SPILLS + 5, 1 << 30);
