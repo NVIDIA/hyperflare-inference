@@ -846,9 +846,13 @@ def _preflight_weight_reuse(weight_source, model, plan):
         return None
     from ignition.preparation.rebuild_manifest import from_plan
 
+    validate = getattr(weight_source, "validate_preparation", None)
+    if validate is None:
+        raise UsageError("--reuse-weights requires a matching flare-heliopause build. "
+                         "Rebuild or reinstall flare-heliopause for this Ignition version.")
     manifest = from_plan(model, plan)
     try:
-        weight_source.validate_preparation(json.dumps(manifest), plan.world_size, plan.gpus[0].capability)
+        validate(json.dumps(manifest), plan.world_size, plan.gpus[0].capability)
     except ValueError as error:
         raise UsageError(str(error)) from error
     return manifest

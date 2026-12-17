@@ -156,7 +156,13 @@ def test_derive_and_base_preparation_config_embed_parameters(tmp_path):
     assert config.speculative_widths == (1, 2, 4)
 
 
-def test_reuse_rejects_incompatible_plan_before_preparation(tmp_path, monkeypatch):
+def test_reuse_requires_matching_heliopause():
+    with pytest.raises(UsageError, match="matching flare-heliopause"):
+        serve._preflight_weight_reuse(object(), None, None)
+
+
+@pytest.mark.parametrize("multi_host", [False, True])
+def test_reuse_rejects_incompatible_plan_before_preparation(tmp_path, monkeypatch, multi_host):
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text("")
     configuration = Configuration.load(cfg_path)
@@ -174,6 +180,22 @@ def test_reuse_rejects_incompatible_plan_before_preparation(tmp_path, monkeypatc
     monkeypatch.setattr(serve, "fetch", lambda *a, **kw: pytest.fail("download started"))
     monkeypatch.setattr(serve.environment, "apply", lambda *a: pytest.fail("preparation started"))
 
+    if multi_host:
+        from ignition.preparation import host_ranks
+
+        class Rendezvous:
+            def __init__(self, address, ranks, **kwargs):
+                assert ranks == 2
+
+            def accept(self, report):
+                return [host_ranks.local_topology(_gpu(i)) for i in range(2)]
+
+        args.gpus = "0"
+        args.ranks = 2
+        args.rendezvous = "127.0.0.1:12345"
+        monkeypatch.setattr(ResolvedModel, "cached", lambda *_: True)
+        monkeypatch.setattr(host_ranks, "HostRendezvous", Rendezvous)
+
     class Source:
         def validate_preparation(self, manifest, world_size, architecture):
             assert json.loads(manifest)["recipe"] == recipe.name
@@ -182,7 +204,8 @@ def test_reuse_rejects_incompatible_plan_before_preparation(tmp_path, monkeypatc
             raise ValueError("--reuse-weights requires compatible weights")
 
     with pytest.raises(UsageError, match="--reuse-weights requires compatible weights"):
-        serve._prepare(args, weight_source=Source())
+        prepare = serve._export_hosts if multi_host else serve._prepare
+        prepare(args, weight_source=Source())
 
 
 def test_custom_recipe_parameters_forward_through_serve_and_bench(tmp_path, monkeypatch):
