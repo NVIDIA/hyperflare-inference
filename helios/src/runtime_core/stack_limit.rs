@@ -30,6 +30,11 @@
 //!   attributing indirect callers — because `nvlink` emits `.nv.prototype` for ordinary device
 //!   functions even with zero indirect calls — and failing closed at module scope otherwise).
 //!
+//! Undefined CUDA `vprintf` calls are excluded from external-call rejection and call-tree
+//! accumulation so diagnostic printf calls do not prevent loading existing cores. Caller
+//! metadata still contributes to the bound. This compatibility exception does not establish
+//! a portable bound for the driver-provided implementation or require a following trap.
+//!
 //! Frame-only records (`EIATTR_FRAME_SIZE` without `EIATTR_MIN_STACK_SIZE` or
 //! `EIATTR_MAX_STACK_SIZE`) are treated as unbounded because a function's own frame excludes
 //! callees. Cores that do not record a `CU_LIMIT_STACK_SIZE` entry skip ELF analysis and leave
@@ -487,7 +492,7 @@ pub(super) fn kernel_stack_needs(image: &[u8]) -> Result<StackNeeds, String> {
     }
 
     // Per-function .nv.info.<fn>: detect unbounded CRS stack sentinels and unresolved external
-    // calls (allowing CUDA's non-returning fatal trap `__assertfail`).
+    // calls, except CUDA's fatal `__assertfail` and the `vprintf` compatibility exception.
     let mut unbounded_fns: HashSet<&[u8]> = HashSet::new();
     for info in sections
         .iter()
@@ -524,7 +529,7 @@ pub(super) fn kernel_stack_needs(image: &[u8]) -> Result<StackNeeds, String> {
                     for chunk in payload.chunks_exact(4) {
                         let ext_idx = u32_at(chunk, 0)?;
                         let (ext_name, _, ext_shndx) = symbol_entry(symtab.data, strtab, ext_idx)?;
-                        if ext_name != b"__assertfail" && ext_shndx == 0 {
+                        if !matches!(ext_name, b"__assertfail" | b"vprintf") && ext_shndx == 0 {
                             unbounded_fns.insert(fn_name);
                         }
                     }
@@ -579,7 +584,10 @@ pub(super) fn kernel_stack_needs(image: &[u8]) -> Result<StackNeeds, String> {
                     if (caller as usize) >= sym_count || (callee as usize) >= sym_count {
                         return Err("cubin .nv.callgraph symbol index is out of range".into());
                     }
-                    if symbol_name(symtab.data, strtab, callee)? == b"__assertfail" {
+                    let (callee_name, _, callee_shndx) = symbol_entry(symtab.data, strtab, callee)?;
+                    if callee_name == b"__assertfail"
+                        || (callee_shndx == 0 && callee_name == b"vprintf")
+                    {
                         continue;
                     }
                     edges.entry(caller).or_default().push(callee);
@@ -1737,6 +1745,96 @@ mod tests {
     }
 
     #[test]
+    fn cuda_vprintf_exclusion_preserves_transitive_caller_stack_and_unknown_extern_rejection() {
+        // CUDA emits external references in function info, direct-call edges, or both.
+        for (externs, direct) in [(true, false), (false, true), (true, true)] {
+            for (external, expected) in [("vprintf", Some(112)), ("unknown_external", None)] {
+                let mut calls = vec![(0, CG_DIRECT_SENTINEL), (1, 2)];
+                if direct {
+                    calls.push((2, 3));
+                }
+                let external_index = 3u32.to_le_bytes();
+                let helper_info = [(EIATTR_EXTERNS, external_index.as_slice())];
+                let image = build_cubin(&TestCubin {
+                    symbols: &[
+                        ("entry", (STB_GLOBAL << 4) | STT_FUNC, 1),
+                        ("helper", (STB_GLOBAL << 4) | STT_FUNC, 1),
+                        (external, (STB_GLOBAL << 4) | STT_FUNC, 0),
+                    ],
+                    records: &[
+                        (EIATTR_MIN_STACK_SIZE, 1, 32),
+                        (EIATTR_FRAME_SIZE, 1, 32),
+                        (EIATTR_MIN_STACK_SIZE, 2, 80),
+                        (EIATTR_FRAME_SIZE, 2, 80),
+                    ],
+                    calls: &calls,
+                    locals: &[],
+                    fn_infos: &[("helper", if externs { &helper_info } else { &[] })],
+                    include_prototype: false,
+                    raw_callgraph: None,
+                });
+                assert_eq!(
+                    kernel_stack_needs(&image).unwrap()["entry"],
+                    expected,
+                    "{external}, externs={externs}, direct={direct}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn defined_vprintf_is_analyzed_and_recursive_or_unbounded_callers_still_reject() {
+        for defined in [false, true] {
+            for (minimum, recursive) in [
+                (Some(80), false),
+                (None, false),
+                (Some(u32::MAX), false),
+                (Some(80), true),
+            ] {
+                let mut records = vec![(EIATTR_MIN_STACK_SIZE, 1, 32), (EIATTR_FRAME_SIZE, 1, 32)];
+                if let Some(minimum) = minimum {
+                    records.push((EIATTR_FRAME_SIZE, 2, 80));
+                    records.push((EIATTR_MIN_STACK_SIZE, 2, minimum));
+                }
+                let mut calls = vec![(0, CG_DIRECT_SENTINEL), (1, 2)];
+                if recursive {
+                    calls.push((2, 2));
+                }
+                if !defined {
+                    calls.push((2, 3));
+                }
+                let image = build_cubin(&TestCubin {
+                    symbols: &[
+                        ("entry", (STB_GLOBAL << 4) | STT_FUNC, 1),
+                        (
+                            if defined { "vprintf" } else { "helper" },
+                            (STB_GLOBAL << 4) | STT_FUNC,
+                            1,
+                        ),
+                        (
+                            if defined { "unused" } else { "vprintf" },
+                            (STB_GLOBAL << 4) | STT_FUNC,
+                            0,
+                        ),
+                    ],
+                    records: &records,
+                    calls: &calls,
+                    locals: &[],
+                    fn_infos: &[],
+                    include_prototype: false,
+                    raw_callgraph: None,
+                });
+                let expected = (minimum == Some(80) && !recursive).then_some(112);
+                assert_eq!(
+                    kernel_stack_needs(&image).unwrap()["entry"],
+                    expected,
+                    "defined={defined}, minimum={minimum:?}, recursive={recursive}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn recursion_is_scoped_per_root_and_unused_cyclic_siblings_never_poison_bounded_kernels() {
         // Symbols 1..=7 in one cubin:
         // 1, 2: mutual recursion cycle (rec_a <-> rec_b)
@@ -2677,6 +2775,7 @@ mod tests {
         std::fs::write(
             &cu,
             r#"
+#include <stdio.h>
 typedef int (*fn_t)(int);
 __device__ __noinline__ int helper(int x) {
     volatile int buf[16];
@@ -2716,6 +2815,26 @@ extern "C" __global__ void calls_rec(int *out, int n) { *out = rec(n, out); }
 extern "C" __global__ void calls_icall(int *out, fn_t fp, int x) { *out = fp(x); }
 extern "C" __global__ void calls_transitive_icall(int *out, fn_t fp, int x) {
     *out = helper_icall(fp, x);
+}
+__device__ __noinline__ int printf_helper(int x) {
+    volatile int buf[16];
+    buf[x & 15] = x;
+    printf("value %d\n", buf[x & 15]);
+    return buf[x & 15];
+}
+extern "C" __global__ void calls_printf(int *out, int x) {
+    printf("value %d\n", x);
+    *out = x;
+}
+extern "C" __global__ void calls_printf_helper(int *out, int x) {
+    *out = printf_helper(x);
+}
+extern "C" __global__ void calls_printf_then_trap(int *out, int x) {
+    if (x < 0) {
+        printf("invalid value %d\n", x);
+        asm volatile("trap;");
+    }
+    *out = x;
 }
 "#,
         )
@@ -2775,6 +2894,18 @@ extern "C" __global__ void calls_transitive_icall(int *out, fn_t fp, int x) {
         // bounded siblings stay bounded while recursive and direct/transitive indirect-call
         // kernels fail closed with accurate per-kernel attribution.
         let rdc_needs = kernel_stack_needs(&std::fs::read(&rdc_cubin).unwrap()).unwrap();
+        // Acceptance covers both ordinary printf and diagnostic printf-then-trap. It verifies
+        // compiler metadata handling, not the driver implementation's runtime stack use.
+        for needs in [&whole_needs, &rdc_needs] {
+            for name in [
+                "calls_printf",
+                "calls_printf_helper",
+                "calls_printf_then_trap",
+            ] {
+                assert!(needs[name].is_some(), "{name} rejected: {:?}", needs[name]);
+            }
+            assert!(needs["calls_printf_helper"].unwrap() >= 64);
+        }
         assert_eq!(rdc_needs["leaf_zero"], Some(0));
         assert!(
             rdc_needs["leaf_local"].unwrap() >= 128,
