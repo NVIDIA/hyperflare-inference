@@ -1222,6 +1222,10 @@ pub struct Controller {
     step_hints: Mutex<HashMap<u64, usize>>,
     slot_generations: Mutex<[u64; REQUEST_LANES]>,
     active_slots: AtomicU64,
+    /// Monotonically incremented whenever device `row_mask_index_buffer` contents may have been
+    /// lost or re-initialized (for example across VMM sleep/wake), invalidating `Transfers`
+    /// unconstrained fast-path caching.
+    device_index_epoch: AtomicU64,
     cancelled: Arc<AtomicBool>,
     has_replication: Arc<AtomicBool>,
     replication: Arc<Mutex<Option<ReplicationSink>>>,
@@ -1367,6 +1371,7 @@ impl Controller {
             step_hints: Mutex::new(HashMap::new()),
             slot_generations: Mutex::new([0; REQUEST_LANES]),
             active_slots: AtomicU64::new(0),
+            device_index_epoch: AtomicU64::new(0),
             cancelled,
             has_replication,
             replication,
@@ -1890,6 +1895,17 @@ impl Controller {
         }
     }
 
+    /// Invalidate cached host-side knowledge of GPU-resident `row_mask_index_buffer` contents
+    /// (for example after VMM sleep/wake unmaps and zeros device memory) so the next
+    /// unconstrained frame re-uploads `-1` indices before logit masking.
+    pub fn invalidate_device_row_mask_index(&self) {
+        self.device_index_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn device_index_epoch(&self) -> u64 {
+        self.device_index_epoch.load(Ordering::Acquire)
+    }
+
     fn validate_start(&self, sequence: u64, rank: usize) -> Result<()> {
         let frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         if self.cancelled.load(Ordering::Acquire) {
@@ -2302,7 +2318,7 @@ pub(crate) struct Transfers {
     mailbox_words: usize,
     device_row_mask_index: usize,
     device_masks: usize,
-    device_index_unconstrained: bool,
+    device_index_unconstrained_epoch: Option<u64>,
 }
 
 impl Transfers {
@@ -2380,7 +2396,7 @@ impl Transfers {
             mailbox_words: required_words,
             device_row_mask_index: rmi_buf.address,
             device_masks: masks_buf.address,
-            device_index_unconstrained: false,
+            device_index_unconstrained_epoch: None,
         })
     }
 
@@ -2408,7 +2424,8 @@ impl Transfers {
         if dma_rows == 0 {
             let result = (|| -> Result<()> {
                 self.stream.wait(inputs_ready)?;
-                if !self.device_index_unconstrained {
+                let epoch = self.binding.controller.device_index_epoch();
+                if self.device_index_unconstrained_epoch != Some(epoch) {
                     unsafe {
                         match compute {
                             Some(kernel) => kernel.copy(
@@ -2429,7 +2446,7 @@ impl Transfers {
                             )?,
                         }
                     }
-                    self.device_index_unconstrained = true;
+                    self.device_index_unconstrained_epoch = Some(epoch);
                 }
                 unsafe {
                     self.stream.record_borrowed(self.binding.event)?;
@@ -2445,7 +2462,7 @@ impl Transfers {
             return Ok(());
         }
 
-        self.device_index_unconstrained = false;
+        self.device_index_unconstrained_epoch = None;
         let mask_bytes = dma_rows * desc.mask_row_bytes().unwrap();
         let staging = &self
             .binding
@@ -4090,6 +4107,29 @@ mod lifecycle_tests {
         });
         assert!(!unsafe { wait_for_mailbox_flag(Arc::as_ptr(&flag), 99, &cancelled) });
         killer.join().unwrap();
+    }
+
+    #[test]
+    fn device_index_epoch_advances_and_weak_handle_does_not_delay_controller_drop() {
+        let desc = Descriptor {
+            mailbox_buffer: "mailbox".into(),
+            row_mask_index_buffer: "row_mask_index".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ready".into(),
+            max_packed_rows: 8,
+            mask_words: 4,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        };
+        let controller = Controller::new_for_test(desc, 4, 8).unwrap();
+        let weak = Arc::downgrade(&controller);
+        assert_eq!(controller.device_index_epoch(), 0);
+        controller.invalidate_device_row_mask_index();
+        assert_eq!(controller.device_index_epoch(), 1);
+        controller.invalidate_device_row_mask_index();
+        assert_eq!(controller.device_index_epoch(), 2);
+        drop(controller);
+        assert!(weak.upgrade().is_none());
     }
 }
 
