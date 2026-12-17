@@ -253,7 +253,7 @@ mod tests {
             frames.extend(encoder.apply(0, events).unwrap());
 
             let responses = if streaming {
-                frames.into_iter().map(|frame| frame.data).collect()
+                frames.into_iter().map(|frame| (*frame.data).clone()).collect()
             } else {
                 vec![encoder.response()]
             };
