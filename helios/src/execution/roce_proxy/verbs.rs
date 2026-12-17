@@ -928,11 +928,28 @@ impl VerbsBackend for LiveVerbs {
 mod live_rdma_tests {
     use super::*;
 
-    fn count_smaps_vmas_covering(start: usize, len: usize) -> usize {
-        let end = start + len;
+    struct SmapsVma {
+        lo: usize,
+        hi: usize,
+        vm_flags: Vec<String>,
+    }
+
+    fn smaps_vmas_overlapping(start: usize, len: usize) -> Vec<SmapsVma> {
+        let end = start.checked_add(len).expect("mapping range overflow");
         let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
-        let mut count = 0usize;
+        let mut out = Vec::new();
+        let mut current: Option<(usize, usize)> = None;
         for line in smaps.lines() {
+            if let Some(flags_str) = line.strip_prefix("VmFlags:") {
+                if let Some((lo, hi)) = current.take() {
+                    out.push(SmapsVma {
+                        lo,
+                        hi,
+                        vm_flags: flags_str.split_whitespace().map(str::to_owned).collect(),
+                    });
+                }
+                continue;
+            }
             let Some((range, _)) = line.split_once(' ') else {
                 continue;
             };
@@ -945,11 +962,103 @@ mod live_rdma_tests {
             ) else {
                 continue;
             };
-            if lo < end && hi > start {
-                count += 1;
+            if lo < hi && lo < end && hi > start {
+                current = Some((lo, hi));
+            } else {
+                current = None;
             }
         }
-        count
+        out
+    }
+
+    struct HcaGuard {
+        hca: LiveHca,
+    }
+
+    impl Drop for HcaGuard {
+        fn drop(&mut self) {
+            LiveVerbs.close_hca(self.hca);
+        }
+    }
+
+    struct HostMappingGuard {
+        addr: usize,
+        bytes: usize,
+    }
+
+    impl Drop for HostMappingGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.addr` came from `map_host(self.bytes)` and every MR referencing it is
+            // dropped before this guard via Rust's LIFO drop order.
+            unsafe { crate::os::unmap_host(self.addr, self.bytes) };
+        }
+    }
+
+    struct MrGuard<'a> {
+        hca: &'a HcaGuard,
+        mr: LiveMr,
+    }
+
+    impl Drop for MrGuard<'_> {
+        fn drop(&mut self) {
+            LiveVerbs.dereg_mr(self.hca.hca, self.mr);
+        }
+    }
+
+    fn verify_single_vma_reg_mr(
+        hca: &HcaGuard,
+        mapping: &HostMappingGuard,
+        expected_flag: Option<&str>,
+        forbidden_flag: Option<&str>,
+    ) {
+        let end = mapping
+            .addr
+            .checked_add(mapping.bytes)
+            .expect("mapping end overflow");
+        let vmas = smaps_vmas_overlapping(mapping.addr, mapping.bytes);
+        assert_eq!(
+            vmas.len(),
+            1,
+            "eos::map_host({}) must cover one contiguous VMA before ibv_reg_mr, found {}",
+            mapping.bytes,
+            vmas.len()
+        );
+        assert!(
+            vmas[0].lo <= mapping.addr && vmas[0].hi >= end,
+            "single overlapping VMA [{:#x}, {:#x}) does not fully cover [{:#x}, {:#x})",
+            vmas[0].lo,
+            vmas[0].hi,
+            mapping.addr,
+            end
+        );
+        if let Some(flag) = expected_flag {
+            assert!(
+                vmas[0].vm_flags.iter().any(|f| f == flag),
+                "expected VmFlags to contain {flag:?}, got {:?}",
+                vmas[0].vm_flags
+            );
+        }
+        if let Some(flag) = forbidden_flag {
+            assert!(
+                !vmas[0].vm_flags.iter().any(|f| f == flag),
+                "expected VmFlags to omit {flag:?}, got {:?}",
+                vmas[0].vm_flags
+            );
+        }
+        // SAFETY: `mapping` stays live until after `mr_guard` drops and calls `dereg_mr`.
+        let reg = unsafe {
+            LiveVerbs
+                .reg_mr(hca.hca, mapping.addr as *mut u8, mapping.bytes)
+                .unwrap_or_else(|e| {
+                    panic!("ibv_reg_mr failed for eos::map_host({}): {e}", mapping.bytes)
+                })
+        };
+        let _mr_guard = MrGuard {
+            hca,
+            mr: reg.handle,
+        };
+        assert_ne!(reg.lkey, 0, "expected non-zero MR lkey");
+        assert_ne!(reg.rkey, 0, "expected non-zero MR rkey");
     }
 
     #[test]
@@ -971,58 +1080,57 @@ mod live_rdma_tests {
         )
         .expect("GID index fits in u8");
 
-        ensure_libibverbs().expect("open libibverbs.so.1");
-        let verbs = LiveVerbs;
-        let (hca, port) = verbs
+        let (hca_handle, port) = LiveVerbs
             .open_hca(hca_name, gid_index)
             .expect("open live RoCEv2 HCA");
+        let hca = HcaGuard { hca: hca_handle };
         assert!(port.mtu > 0, "expected positive active RoCE port MTU");
 
         for &bytes in &[64 * 1024 * 1024usize, 512 * 1024 * 1024usize] {
-            let addr = crate::os::map_host(bytes).expect("eos::map_host failed");
-            let vma_count = count_smaps_vmas_covering(addr, bytes);
-            assert_eq!(
-                vma_count, 1,
-                "eos::map_host({bytes}) must produce one contiguous VMA before ibv_reg_mr, found {vma_count}"
-            );
-            // SAFETY: `addr..addr+bytes` is live mapped host memory until `dereg_mr` + `unmap_host`.
-            let mr = unsafe {
-                verbs
-                    .reg_mr(hca, addr as *mut u8, bytes)
-                    .unwrap_or_else(|e| panic!("ibv_reg_mr failed for eos::map_host({bytes}): {e}"))
+            let mapping = HostMappingGuard {
+                addr: crate::os::map_host(bytes).expect("eos::map_host failed"),
+                bytes,
             };
-            assert_ne!(mr.lkey, 0, "expected non-zero MR lkey");
-            assert_ne!(mr.rkey, 0, "expected non-zero MR rkey");
-            verbs.dereg_mr(hca, mr.handle);
-            // SAFETY: `addr` came from `map_host(bytes)` and MR registration has been released.
-            unsafe { crate::os::unmap_host(addr, bytes) };
+            verify_single_vma_reg_mr(&hca, &mapping, None, None);
         }
 
-        // Also verify ibv_reg_mr on a split-then-merged mapping (simulating adaptive fallback
-        // where an initial sub-range gets MADV_HUGEPAGE and the full range is then re-unified
-        // with MADV_NOHUGEPAGE after attaching a shared anon_vma).
+        // Exercise a genuine mid-mapping VMA split and whole-range re-merge before `ibv_reg_mr`:
+        // normalize to MADV_NOHUGEPAGE, apply MADV_HUGEPAGE to the first 16 MiB so Linux splits
+        // the VMA into >= 2 entries, then re-unify the full 64 MiB with MADV_NOHUGEPAGE and verify
+        // a single contiguous `nh` (non-`hg`) VMA registers cleanly with `ibv_reg_mr`.
         let bytes = 64 * 1024 * 1024usize;
-        let addr = crate::os::map_host(bytes).expect("eos::map_host failed for fallback test");
-        unsafe {
-            let ptr = addr as *mut libc::c_void;
-            let _ = libc::madvise(ptr, 16 * 1024 * 1024, libc::MADV_HUGEPAGE);
-            let _ = libc::madvise(ptr, bytes, libc::MADV_NOHUGEPAGE);
-        }
-        let vma_count = count_smaps_vmas_covering(addr, bytes);
-        assert_eq!(
-            vma_count, 1,
-            "re-unified mapping must remain one contiguous VMA before ibv_reg_mr, found {vma_count}"
-        );
-        let mr = unsafe {
-            verbs
-                .reg_mr(hca, addr as *mut u8, bytes)
-                .expect("ibv_reg_mr failed on re-unified eos::map_host mapping")
+        let mapping = HostMappingGuard {
+            addr: crate::os::map_host(bytes).expect("eos::map_host failed for split/merge test"),
+            bytes,
         };
-        assert_ne!(mr.lkey, 0);
-        assert_ne!(mr.rkey, 0);
-        verbs.dereg_mr(hca, mr.handle);
-        unsafe { crate::os::unmap_host(addr, bytes) };
-
-        verbs.close_hca(hca);
+        let ptr = mapping.addr as *mut libc::c_void;
+        let rc_init = unsafe { libc::madvise(ptr, bytes, libc::MADV_NOHUGEPAGE) };
+        assert_eq!(
+            rc_init,
+            0,
+            "initial madvise(MADV_NOHUGEPAGE) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let rc_split = unsafe { libc::madvise(ptr, 16 * 1024 * 1024, libc::MADV_HUGEPAGE) };
+        assert_eq!(
+            rc_split,
+            0,
+            "split madvise(MADV_HUGEPAGE) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let split_vmas = smaps_vmas_overlapping(mapping.addr, bytes);
+        assert!(
+            split_vmas.len() >= 2,
+            "expected MADV_HUGEPAGE on leading 16 MiB of MADV_NOHUGEPAGE mapping to split VMA, found {}",
+            split_vmas.len()
+        );
+        let rc_merge = unsafe { libc::madvise(ptr, bytes, libc::MADV_NOHUGEPAGE) };
+        assert_eq!(
+            rc_merge,
+            0,
+            "re-unify madvise(MADV_NOHUGEPAGE) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        verify_single_vma_reg_mr(&hca, &mapping, Some("nh"), Some("hg"));
     }
 }
