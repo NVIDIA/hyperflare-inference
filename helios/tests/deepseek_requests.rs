@@ -872,6 +872,174 @@ fn non_strict_deepseek_required_and_named_tool_choice_compile_dsml_grammars() {
 }
 
 #[test]
+fn non_wire_identifier_tool_names_skip_dsml_required_and_named_grammar() {
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let f = Fixture::new(encoder);
+        for name in [
+            "weird\"name".to_owned(),
+            "weird name".to_owned(),
+            "weird<name>".to_owned(),
+            "weird｜name".to_owned(),
+            "a".repeat(257),
+        ] {
+            let tools = json!([
+                {"type":"function","function":{"name": name, "parameters":{"type":"object"}}}
+            ]);
+            for tool_choice in [
+                json!("required"),
+                json!({"type":"function","function":{"name": name}}),
+            ] {
+                let request = f
+                    .prepare(json!({"tools": tools, "tool_choice": tool_choice}))
+                    .unwrap();
+                assert!(
+                    request.prompt.grammar.is_none(),
+                    "{encoder:?} {name:?} {tool_choice}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_strict_deepseek_required_and_named_tool_choice_keep_lark_grammar() {
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let f = Fixture::new(encoder);
+        let tools = json!([
+            {"type":"function","function":{"name":"calculator",
+                "parameters":{"type":"object","properties":{"expression":{"type":"string"}}}}}
+        ]);
+        for tool_choice in [
+            json!("required"),
+            json!({"type":"function","function":{"name":"calculator"}}),
+        ] {
+            let options = json!({
+                "tools": tools,
+                "tool_choice": tool_choice,
+                "grammar": "start: /yes/"
+            });
+            let request = f.prepare(options.clone()).unwrap();
+            assert!(request.prompt.grammar.is_some(), "{encoder:?} {tool_choice}");
+            assert!(
+                f.accepts(options.clone(), "Thinking.</think>yes"),
+                "{encoder:?} {tool_choice}"
+            );
+            assert!(
+                !f.accepts(options.clone(), "Thinking.</think>maybe"),
+                "{encoder:?} {tool_choice}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_strict_deepseek_required_and_named_tool_choice_validate_structured_output() {
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let f = Fixture::new(encoder);
+        let (block, invoke, parameter) = if encoder == PromptEncoder::DeepseekV4 {
+            ("tool_calls", "invoke", "parameter")
+        } else {
+            (" calls", " invoke", " parameter")
+        };
+        let tools = json!([
+            {"type":"function","function":{"name":"calculator",
+                "parameters":{"type":"object","properties":{"expression":{"type":"string"}}}}}
+        ]);
+        let call = format!(
+            "<｜DSML｜{block}><｜DSML｜{invoke} name=\"calculator\"><｜DSML｜{parameter} name=\"expression\" string=\"true\">7 * 8</｜DSML｜{parameter}></｜DSML｜{invoke}></｜DSML｜{block}>"
+        );
+        let schema = json!({
+            "type":"object",
+            "properties":{"answer":{"type":"string"}},
+            "required":["answer"],
+            "additionalProperties":false
+        });
+        for tool_choice in [
+            json!("required"),
+            json!({"type":"function","function":{"name":"calculator"}}),
+        ] {
+            for response_format in [
+                json!({"type":"json_object"}),
+                json!({"type":"json_schema","json_schema":{
+                    "name":"answer","strict":true,"schema":schema.clone()
+                }}),
+            ] {
+                let options = json!({
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                    "response_format": response_format
+                });
+                let request = f.prepare(options.clone()).unwrap();
+                assert!(request.prompt.grammar.is_some(), "{encoder:?} {tool_choice}");
+                assert!(
+                    !f.accepts(options.clone(), "Thinking.</think>{\"answer\":\"42\"}"),
+                    "{encoder:?} {tool_choice}: direct JSON answer must be rejected"
+                );
+                assert!(
+                    f.accepts(options.clone(), &format!("Thinking.</think>{call}")),
+                    "{encoder:?} {tool_choice}: declared DSML call must be accepted"
+                );
+            }
+            for (invalid_schema, expected_error) in [
+                (
+                    json!({"type":"object","dependentRequired":{"answer":["answer"]}}),
+                    "unsupported JSON-schema keyword",
+                ),
+                (
+                    json!({
+                        "type":"object",
+                        "properties":{"answer":{"type":"string","format":"not-a-format"}},
+                        "required":["answer"],
+                        "additionalProperties":false
+                    }),
+                    "strict tool JSON schema",
+                ),
+            ] {
+                let options = json!({
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                    "response_format":{"type":"json_schema","json_schema":{
+                        "name":"answer","strict":true,"schema":invalid_schema
+                    }}
+                });
+                let error = match f.prepare(options) {
+                    Ok(_) => panic!("{encoder:?} {tool_choice}: invalid schema was admitted"),
+                    Err(error) => error.to_string(),
+                };
+                assert!(
+                    error.contains(expected_error),
+                    "{encoder:?} {tool_choice}: unexpected error {error}"
+                );
+            }
+        }
+        let large_schema = json!({
+            "type":"object",
+            "properties":{"answer":{"type":"string"}},
+            "required":["answer"],
+            "additionalProperties":false,
+            "description":"x".repeat(261_500)
+        });
+        for tool_choice in [
+            json!("required"),
+            json!({"type":"function","function":{"name":"calculator"}}),
+        ] {
+            let options = json!({
+                "tools": tools,
+                "tool_choice": tool_choice,
+                "response_format":{"type":"json_schema","json_schema":{
+                    "name":"answer","strict":true,"schema":large_schema.clone()
+                }}
+            });
+            let request = f.prepare(options).unwrap();
+            assert!(
+                request.prompt.grammar.is_some(),
+                "{encoder:?} {tool_choice}: large valid schema must compile"
+            );
+        }
+    }
+}
+
+#[test]
 fn strict_deepseek_required_and_named_tool_choice_reject_pre_tool_prose() {
     for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
         let f = Fixture::new(encoder);
@@ -918,7 +1086,6 @@ fn strict_deepseek_required_and_named_tool_choice_reject_pre_tool_prose() {
         ), "{encoder:?}");
     }
 }
-
 
 #[test]
 fn strict_function_tools_constrain_dsml_for_v4_and_v41_and_parse_end_to_end() {

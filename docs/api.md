@@ -515,8 +515,11 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   non-thinking `required` opens the DSML block. When the prompt does not
   pre-open the DSML block, DeepSeek V4/V4.1 required and named selection attach
   a DSML tool-call grammar that enters the tool block directly after reasoning
-  without preceding prose; custom token stops, `ignore_eos`, or a Lark answer
-  grammar prevent that grammar attachment. Required and named selection
+  without preceding prose; custom token stops, `ignore_eos`, a Lark answer
+  grammar, or a selected tool name outside the DSML wire identifier set
+  (quotes, angle brackets, `&`, `\`, `｜`, whitespace, control characters, or
+  >256 bytes) prevent that grammar attachment and fall back to unconstrained
+  generation with post-completion validation. Required and named selection
   validate ≥1 completed declared call (missing -> HTTP 500 or terminal SSE
   error).
   Responses maps text custom tools via `{"input": string}` (with Lark/regex

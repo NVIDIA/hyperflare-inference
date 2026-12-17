@@ -388,12 +388,12 @@ fn prepare_inference_inner(
             .find(|(_, m)| m == dsml_name)
             .cloned()
     });
-    let requires_dsml_choice_grammar = raw.is_none()
-        && frontend.prompt_encoder().renders_tool_choice()
-        && matches!(
-            request.tool_choice,
-            ToolChoice::Required | ToolChoice::Named(_)
-        )
+    let require_call = matches!(
+        request.tool_choice,
+        ToolChoice::Required | ToolChoice::Named(_)
+    );
+    let requires_dsml_choice_grammar = frontend.prompt_encoder().renders_tool_choice()
+        && require_call
         && !request.tools.is_empty()
         && envelope.as_ref().is_some_and(|e| !e.tool_body_start)
         && tool_syntax
@@ -402,12 +402,12 @@ fn prepare_inference_inner(
         && dsml_token.is_some()
         && opts.token_stops.is_empty()
         && !opts.ignore_eos
-        && !requests_continuation(
-            options
-                .get("continue_final_message")
-                .or_else(|| frontend.template_default("continue_final_message")),
-        )
-        && !matches!(opts.constraint, Some(Constraint::Lark(_)));
+        && !matches!(opts.constraint, Some(Constraint::Lark(_)))
+        && request
+            .tools
+            .iter()
+            .filter(|tool| selected_tool(tool))
+            .all(|tool| crate::grammar::strict::valid_wire_ident(&tool.native_name()));
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
         if has_active_strict_tool || has_compilable_custom_grammar || requires_dsml_choice_grammar {
             request
@@ -446,10 +446,7 @@ fn prepare_inference_inner(
             syntax: tool_syntax,
             dsml_token,
             allow_undeclared: request.tool_choice == ToolChoice::Auto,
-            require_call: matches!(
-                request.tool_choice,
-                ToolChoice::Required | ToolChoice::Named(_)
-            ),
+            require_call,
             single_call: !request.parallel_tool_calls,
         };
         Some(compiler.compile_presented_strict_tools(answer_constraint, envelope.as_ref(), &plan, output.as_mut().map(|o| &mut o.content))?)
