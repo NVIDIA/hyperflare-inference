@@ -179,11 +179,11 @@ graphs) to fail active requests before publishing step completions. Malformed
 commands fail validation and increment `rejected_cmds` without stopping the
 channel.
 
-Each channel allows up to 16 in-flight storage reads and 16 in-flight H2D
-transfers, with at most 4 background operations of each kind, plus 2 in-flight
-D2H transfers. Linux uses a 128-entry `io_uring` submission ring per channel.
-The worker reserves 18 CUDA events so that every in-flight transfer can use
-its own event even when a batch falls back to individual copies.
+Each channel allows up to 16 in-flight storage reads (at most 4 background) and
+64 in-flight H2D transfers (at most 16 background), plus 2 in-flight D2H
+transfers. Linux uses a 128-entry `io_uring` submission ring per channel. The
+worker reserves 66 CUDA events so that every in-flight transfer can use its own
+event even when a batch falls back to individual copies.
 
 While the channel's CUDA context is current, the worker queries
 `cuStreamGetGreenCtx` on the H2D stream immediately after creation. Only a
@@ -196,7 +196,7 @@ When batching is available, the worker coalesces consecutive eligible H2D
 transfers of the same priority with pairwise disjoint `DEVICE_POOL` destinations
 into one stream-ordered `cuMemcpyBatchAsync_v2` call behind one CUDA event.
 The CUDA wrapper limits batches to 16 MiB and 4096 entries. The channel's
-in-flight limit further restricts each batch to at most 16 commands. Every
+in-flight limit further restricts each batch to at most 64 commands. Every
 coalesced command keeps its own completion slot, signal cookie, byte telemetry,
 and fault reporting. Coalescing stops at the first DMA with a different
 priority, an overlapping destination, or a size that would exceed the batch

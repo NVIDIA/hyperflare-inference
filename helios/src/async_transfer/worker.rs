@@ -51,8 +51,8 @@ const BUSY_PARK_INTERVAL: Duration = Duration::from_micros(50);
 const IDLE_PARK_INTERVAL: Duration = Duration::from_micros(200);
 const DEFAULT_MAX_TOTAL_IO: usize = 16;
 const DEFAULT_MAX_BG_IO: usize = 4;
-const DEFAULT_MAX_TOTAL_DMA: usize = 16;
-const DEFAULT_MAX_BG_DMA: usize = 4;
+const DEFAULT_MAX_TOTAL_DMA: usize = 64;
+const DEFAULT_MAX_BG_DMA: usize = 16;
 const DEFAULT_MAX_D2H: usize = 2;
 const DEFAULT_BOUNCE_SLOTS: usize = 16;
 const MAX_BOUNCE_SLOTS: usize = 32;
@@ -1449,6 +1449,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let mut h2d_batch_srcs = [0u64; DEFAULT_MAX_TOTAL_DMA];
     let mut h2d_batch_sizes = [0usize; DEFAULT_MAX_TOTAL_DMA];
     let mut submit_batch = |memcpy_batch: MemcpyBatch, ops: &[BatchH2dOp]| {
+        debug_assert!(ops.len() <= DEFAULT_MAX_TOTAL_DMA);
         for (i, op) in ops.iter().enumerate() {
             h2d_batch_dsts[i] = op.dst_addr;
             h2d_batch_srcs[i] = op.src_gpu;
@@ -2035,7 +2036,10 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             let mut aliased = first.src_gpu != 0;
             h2d_batch_ops.push(first);
             if let Some(memcpy_batch) = cuda.memcpy_batch {
-                while aliased && h2d_batch_ops.len() < BATCH_ENTRIES && batch_bytes < BATCH_BYTES {
+                while aliased
+                    && h2d_batch_ops.len() < BATCH_ENTRIES.min(DEFAULT_MAX_TOTAL_DMA)
+                    && batch_bytes < BATCH_BYTES
+                {
                     let Some(next) = scheduler.pop_next_dma_if(|next| {
                         next.priority == first_dma.priority
                             && next.nbytes <= (BATCH_BYTES - batch_bytes) as u64
@@ -4202,7 +4206,14 @@ mod unit_tests {
 
         impl TestRig {
             fn new(completion_slots: u32, bounce_slots: usize) -> Self {
-                let ring_capacity = 16u32;
+                Self::with_ring_capacity(16, completion_slots, bounce_slots)
+            }
+
+            fn with_ring_capacity(
+                ring_capacity: u32,
+                completion_slots: u32,
+                bounce_slots: usize,
+            ) -> Self {
                 let ctrl_bytes =
                     required_control_bytes(ring_capacity, completion_slots).unwrap() as usize;
                 let control = vec![AlignedLine([0u8; 64]); ctrl_bytes.div_ceil(64)];
@@ -5014,6 +5025,122 @@ mod unit_tests {
                         6
                     );
                     assert_eq!(rig.cuda_state.event_record_calls.load(Ordering::Acquire), 6);
+                }
+            }
+        }
+
+        #[test]
+        fn batched_h2d_coalesces_above_sixteen_ops_and_falls_back_within_event_pool() {
+            const OPS: usize = DEFAULT_MAX_TOTAL_DMA;
+            for fail_batch in [false, true] {
+                let mut rig = TestRig::with_ring_capacity(OPS as u32, OPS as u32, 16);
+                for i in 0..OPS {
+                    let base = i * 4096;
+                    rig.host_pool[base..base + 4096].fill((0x40 + i) as u8);
+                }
+                rig.cuda_state
+                    .fail_memcpy_batch
+                    .store(fail_batch, Ordering::Release);
+                // Stage 64 disjoint same-priority Demand H2D commands (full DEFAULT_MAX_TOTAL_DMA
+                // ceiling, > old limit of 16) before spawning the worker so one pass coalesces all
+                // 64 into a single batch or falls back to 64 individual copies within the 66-event pool.
+                for i in 0..OPS as u64 {
+                    rig.push_cmd(TransferCommand {
+                        opcode: Opcode::HostToDev as u32,
+                        priority: Priority::Demand as u32,
+                        extent_id: 0,
+                        completion_slot: i as u32,
+                        host_offset: i * 4096,
+                        device_offset: i * 4096,
+                        nbytes: 4096,
+                        epoch: 0,
+                        signal_value: 200 + i,
+                        _reserved: 0,
+                    });
+                }
+                let mut ops = fake_cuda_ops();
+                ops.memcpy_batch = Some(fake_memcpy_batch);
+                let stream_ptr = (&*rig.cuda_state as *const FakeCudaState) as usize;
+                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+                let cfg = ChannelConfig {
+                    name: "batch-depth-64".into(),
+                    rank: 0,
+                    device_pool_base: rig.dev_pool.as_ptr() as u64,
+                    device_pool_bytes: rig.dev_pool.len() as u64,
+                    host_pool_bytes: rig.host_pool.len() as u64,
+                    control_address: rig.control_addr(),
+                    control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                        .unwrap() as usize,
+                    device_completions_base: rig.dev_comp.as_ptr() as u64,
+                    completion_slots: rig.completion_slots,
+                    ring_capacity: rig.ring_capacity,
+                    alignment: 4096,
+                    extents: vec![ExtentEntry {
+                        file_index: 0,
+                        offset: 0,
+                        nbytes: 4096,
+                    }],
+                };
+                let args = WorkerThreadArgs {
+                    config: cfg,
+                    cuda: ops,
+                    driver: None,
+                    context: 1,
+                    copy_stream: stream_ptr,
+                    d2h_stream: stream_ptr,
+                    host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                    host_pool_len: rig.host_pool.len(),
+                    bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                    bounce_pool_len: rig.bounce_pool.len(),
+                    bounce_slot_bytes: 4096,
+                    bounce_slots: 4,
+                    use_write_value64: true,
+                    drain_mode: rig.drain_mode.clone(),
+                    atomic_state: rig.atomic_state.clone(),
+                    fatal_error: rig.fatal_error.clone(),
+                    io_backend: Box::new(ScriptedIoBackend::new()),
+                    ready_tx,
+                };
+                let handle = thread::spawn(move || worker_main(args));
+                ready_rx.recv().unwrap().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while (0..OPS as u32).any(|s| rig.dev_comp(s) < 200 + u64::from(s))
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_micros(50));
+                }
+                rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+                let exit = handle.join().unwrap();
+                assert!(matches!(exit, WorkerExit::Drained(true, _)));
+                for i in 0..OPS {
+                    assert_eq!(rig.dev_comp(i as u32), 200 + i as u64);
+                    assert_eq!(rig.host_comp(i as u32), 200 + i as u64);
+                    let base = i * 4096;
+                    assert!(
+                        rig.dev_pool[base..base + 4096]
+                            .iter()
+                            .all(|&b| b == (0x40 + i) as u8),
+                        "H2D data mismatch on op {i} (fail_batch={fail_batch})"
+                    );
+                }
+                if !fail_batch {
+                    assert_eq!(rig.cuda_state.batch_calls.load(Ordering::Acquire), 1);
+                    assert_eq!(rig.cuda_state.batch_entries.load(Ordering::Acquire), OPS);
+                    assert_eq!(
+                        rig.cuda_state.single_upload_calls.load(Ordering::Acquire),
+                        0
+                    );
+                    assert_eq!(rig.cuda_state.event_record_calls.load(Ordering::Acquire), 1);
+                } else {
+                    assert_eq!(rig.cuda_state.batch_calls.load(Ordering::Acquire), 0);
+                    assert_eq!(
+                        rig.cuda_state.single_upload_calls.load(Ordering::Acquire),
+                        OPS
+                    );
+                    assert_eq!(
+                        rig.cuda_state.event_record_calls.load(Ordering::Acquire),
+                        OPS
+                    );
                 }
             }
         }
