@@ -97,6 +97,39 @@ to the serving host's address. Use `--api-key-file /path/to/api-key` to enable
 authentication; clients then send `Authorization: Bearer KEY`. The file contains
 the key itself. Serving has no authentication by default unless configured.
 
+### Start a coding client
+
+If `flare run` is already serving a model, open a second terminal in your
+project directory. With OpenCode 2 on your `PATH`, run
+
+```sh
+flare start opencode
+```
+
+Flare discovers the model on the local server and configures OpenCode for
+this session. Closing OpenCode leaves the server running. The default port
+is 8000 or the value of `server.port` in your configuration. Use `--port N`
+to select a different port and `--api-key-file PATH` for a protected server.
+
+To start a private server and stop it when OpenCode exits, supply a core
+with `--model` on a machine with a compatible GPU.
+
+```sh
+flare start opencode --model local-inference-lab/Qwen3.8-Flash-Next-FLARE \
+  --gpus 0 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --reasoning-effort high
+```
+
+`--model` also accepts a local prepared core or a cached model name. Flare
+checks publisher trust as it does for `flare run`. Omit sampling flags to
+leave sampling to the client and core. Flare clamps sampling values to the
+core's declared ranges.
+
+Choose `opencode`, `claude`, `codex`, `vscode`, `dsh`, `hermes`, `openclaw`, or
+`pi`. For VS Code, select **Flare** in Chat and close the new window to
+end the client session.
+See [client settings and supported flags](docs/cli-design.md#coding-client-sessions)
+for temporary storage and client-specific limits.
+
 ## Cluster through Orbit
 
 This example serves a two-rank multi-host core on two DGX Sparks named

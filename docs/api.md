@@ -920,6 +920,9 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
 
 ## Clients and tests
 
+Use [`flare start`](cli-design.md#coding-client-sessions) to launch a coding
+client with temporary settings for a running local server or a private core.
+
 OpenAI SDK uses `base_url="http://127.0.0.1:8000/v1"`; Anthropic SDK uses
 `base_url="http://127.0.0.1:8000"`. Client configs:
 [Claude Code](clients/claude-code.json), [Codex](clients/codex.toml), and

@@ -43,6 +43,8 @@ pub struct Cli {
 pub enum Command {
     /// Serve a local core or download a prepared core from Hugging Face.
     Run(Box<Run>),
+    /// Open a coding client on a running local Flare server or serve a core with --model.
+    Start(Box<Start>),
     /// Download a prepared core from the hardware's Hugging Face revision.
     Download(Download),
     /// Summarize a core's metadata, with optional memory, graph, and frontend details.
@@ -79,6 +81,83 @@ pub enum Command {
     /// Monitor live Parallax expert-movement and persistent-worker telemetry.
     #[command(alias = "worker")]
     Parallax(ParallaxArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(after_help = "Examples:\n  flare start opencode\n  flare start opencode --model local-inference-lab/Qwen3.8-Flash-Next-FLARE --gpus 0 --temp 1 --top-p 0.95 --top-k 20 --min-p 0 --reasoning-effort high")]
+pub struct Start {
+    #[command(flatten)]
+    pub client: crate::start::Client,
+
+    /// Start a private server for this core. Omit to use the model already served locally.
+    #[arg(long, value_name = "CORE")]
+    pub model: Option<PathBuf>,
+
+    /// Loopback port. Defaults to server.port or 8000 when attaching, a free port with --model.
+    #[arg(long)]
+    pub port: Option<u16>,
+
+    /// Serving key for an existing listener. Overrides server.api_key.
+    #[arg(long, value_name = "PATH", conflicts_with = "model")]
+    pub api_key_file: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub serving: ServingOptions,
+}
+
+impl Start {
+    pub fn attach_address(
+        &self,
+        matches: &clap::ArgMatches,
+        server: &flare::configuration::Server,
+    ) -> Result<SocketAddr, String> {
+        // A running server cannot apply loading options. Derive the check from the
+        // shared flag definitions so it also covers Hub options and explicit defaults.
+        let options = ServingOptions::augment_args(clap::Command::new("start"));
+        for arg in options.get_arguments() {
+            if matches.value_source(arg.get_id().as_str())
+                == Some(clap::parser::ValueSource::CommandLine)
+            {
+                let option = arg.get_long().unwrap_or(arg.get_id().as_str());
+                return Err(format!("--{option} requires --model to start a server"));
+            }
+        }
+        let port = self
+            .port
+            .or_else(|| server.port.map(|p| p.get()))
+            .unwrap_or(8000);
+        if port == 0 {
+            return Err("choose the running server's port or use --model to allocate a free port".into());
+        }
+        let host = match server.host {
+            Some(ip) if ip.is_loopback() => ip,
+            Some(IpAddr::V6(_)) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            _ => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        };
+        Ok(SocketAddr::new(host, port))
+    }
+}
+
+impl Cli {
+    /// Only sessions that own a server go through core resolution and loading.
+    pub fn into_session(mut self) -> (Self, Option<crate::start::Client>) {
+        let Command::Start(start) = self.command else {
+            return (self, None);
+        };
+        if start.model.is_none() {
+            self.command = Command::Start(start);
+            return (self, None);
+        }
+        self.command = Command::Run(Box::new(Run {
+            core: start.model,
+            port: start.port.unwrap_or(0),
+            served_model_name: Some(crate::start::MODEL.into()),
+            no_advertise: true,
+            serving: start.serving,
+            ..Run::orbit_defaults()
+        }));
+        (self, Some(start.client))
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1685,7 +1764,7 @@ impl std::ops::Deref for Run {
 }
 
 impl Run {
-    /// Default `Run` arguments used by `flare orbit apply` when resolving saved group cores.
+    /// Defaults for local client sessions and saved Orbit group cores.
     pub fn orbit_defaults() -> Self {
         Self {
             core: None,

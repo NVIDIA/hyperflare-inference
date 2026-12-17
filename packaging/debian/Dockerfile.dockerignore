@@ -15,6 +15,12 @@ flare-cli/**
 !flare-cli/Cargo.lock
 !flare-cli/src/
 !flare-cli/src/**
+!docs/
+docs/**
+!docs/clients/
+docs/clients/**
+!docs/clients/codex.toml
+!docs/clients/codex-models.json
 !selene/
 selene/**
 !selene/Cargo.toml

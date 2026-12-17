@@ -50,6 +50,7 @@ if [[ ! "$version" =~ ^[0-9][A-Za-z0-9.+:~\-]*$ ]]; then
 fi
 inputs=(
     flare flare-cli helios eos selene selene-manager
+    docs/clients/codex.toml docs/clients/codex-models.json
     LICENSE NOTICE THIRD_PARTY_NOTICES.md
     packaging/licenses.py packaging/license-supplements packaging/debian
 )
