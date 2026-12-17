@@ -6,7 +6,13 @@
 
 //! Domain-agnostic GPU virtual memory sleep and wake control contracts.
 
+use std::time::Duration;
+
 use crate::{AdmissionError, Error, Result};
+
+/// Aggregate maximum time wake-time startup tuning graphs may run across one wake transition
+/// (covers large NVMe pool pre-warm while staying below the 600 s multi-rank peer wake timeout).
+pub(crate) const WAKE_TUNING_TIMEOUT: Duration = Duration::from_secs(540);
 
 /// Physical backing retention policy while the server is sleeping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +184,16 @@ pub trait SleepController: Send + Sync {
 
     /// Recreate VMM physical backing, restore multi-VA aliases, P2P access, and weights, and restart workers.
     fn wake(&self) -> Result<WakeOutcome>;
+
+    /// Recreate VMM physical backing, restore multi-VA aliases, P2P access, and weights, and
+    /// reset/start `Execution.async_transfers` channels without replaying startup tuning graphs.
+    ///
+    /// Multi-host distributed clusters (`RankExecutor::Parallel`) invoke this for the cross-host
+    /// remap and channel-start barrier before dispatching concurrent per-graph `TUNE`/`TUNED`
+    /// replay across all ranks. Single-host controllers and test doubles default to [`Self::wake`].
+    fn wake_without_tuning(&self) -> Result<WakeOutcome> {
+        self.wake()
+    }
 
     /// Returns true when a failed wake left an unconfirmed CUDA stream running on any managed rank.
     /// Callers must treat teardown as undrained and retain GPU and host resources until process exit.

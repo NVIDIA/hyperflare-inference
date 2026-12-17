@@ -1145,6 +1145,9 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn is_multi_host(&self) -> bool {
         false
     }
+    fn has_async_transfers(&self) -> bool {
+        self.manifest().async_transfers.is_some()
+    }
     fn set_offload_background_urgent(&self, urgent: bool);
     fn supports_kv_page_migration(&self) -> bool {
         false
@@ -1180,6 +1183,9 @@ pub(crate) trait RuntimeExecutor: 'static {
         _timeout: std::time::Duration,
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         Ok(None)
+    }
+    fn replay_wake_tuning_graphs(&mut self) -> Result<()> {
+        Ok(())
     }
     fn close(&mut self) -> Shutdown;
 }
@@ -1223,6 +1229,9 @@ impl RuntimeExecutor for RankExecutor {
     fn is_multi_host(&self) -> bool {
         RankExecutor::is_multi_host(self)
     }
+    fn has_async_transfers(&self) -> bool {
+        RankExecutor::has_async_transfers(self)
+    }
     fn set_offload_background_urgent(&self, urgent: bool) {
         RankExecutor::set_offload_background_urgent(self, urgent)
     }
@@ -1260,6 +1269,9 @@ impl RuntimeExecutor for RankExecutor {
         timeout: std::time::Duration,
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         RankExecutor::wake_peers(self, current_level, timeout)
+    }
+    fn replay_wake_tuning_graphs(&mut self) -> Result<()> {
+        RankExecutor::replay_wake_tuning_graphs(self)
     }
     fn close(&mut self) -> Shutdown {
         RankExecutor::close(self)
@@ -3066,12 +3078,6 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep is not configured for this runtime",
                 )
             })?;
-        if executor.is_multi_host() && executor.manifest().async_transfers.is_some() {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "GPU sleep for cores declaring Execution.async_transfers is unsupported on multi-host distributed clusters because wake-time startup tuning replay is not yet coordinated across hosts",
-            ));
-        }
         if let Some(current) = self.sleeping_level() {
             if current == level {
                 let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3267,18 +3273,28 @@ impl<'a> Worker<'a> {
             Ok(local) => local,
             Err(err) => {
                 // If peers slept and rank 0 rejected with a recoverable admission/OOM rollback,
-                // wake peers back up so the cluster returns cleanly to awake.
-                if peer.is_some()
-                    && matches!(err, Error::Admission(_))
-                    && let Err(wake_err) =
+                // wake peers back up so the cluster returns cleanly to awake. Multi-host
+                // async_transfers cores cannot safely roll back once peers unmapped DEVICE_POOL
+                // while rank 0 kept live async-transfer state, so fail closed instead.
+                if peer.is_some() && matches!(err, Error::Admission(_)) {
+                    if executor.is_multi_host() && executor.has_async_transfers() {
+                        return Err(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "sleep rollback cannot safely wake already-sleeping multi-host async_transfers peers after rank 0 rejected ({err})"
+                            ),
+                        ));
+                    }
+                    if let Err(wake_err) =
                         executor.wake_peers(level, std::time::Duration::from_secs(600))
-                {
-                    return Err(Error::execution(
-                        ExecutionError::Worker,
-                        format!(
-                            "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
-                        ),
-                    ));
+                    {
+                        return Err(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
+                            ),
+                        ));
+                    }
                 }
                 return Err(err);
             }
@@ -3327,8 +3343,13 @@ impl<'a> Worker<'a> {
             })?;
         let wake_timeout = std::time::Duration::from_secs(600);
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
+        let multi_host_async = executor.is_multi_host() && executor.has_async_transfers();
         let peer = executor.wake_peers(current_level, wake_timeout)?;
-        let local = match controller.wake() {
+        let local = match if multi_host_async {
+            controller.wake_without_tuning()
+        } else {
+            controller.wake()
+        } {
             Ok(local) => local,
             Err(err) => {
                 // If peers woke and rank 0 hit a recoverable CUDA OOM rollback, return peers to
@@ -3347,6 +3368,9 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        if multi_host_async {
+            executor.replay_wake_tuning_graphs()?;
+        }
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));

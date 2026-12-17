@@ -2914,7 +2914,6 @@ impl NativeModel {
             };
             let vmm = super::sleep::RankVmmState::from_rank(
                 rank,
-                self.cluster.is_some(),
                 &pinned,
                 &payload_backed,
                 &zero_on_level2,

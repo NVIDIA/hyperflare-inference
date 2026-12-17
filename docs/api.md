@@ -346,9 +346,8 @@ paused or sleeping server (`helios/src/server.rs`,
   host backups and reloads from local core files on wake. Transitioning from
   level `1` to level `2` while sleeping drops the host backup without waking;
   level `2` to level `1` returns HTTP 400. Cores using non-VMM device
-  allocations (`cuMemAlloc_v2`), cores declaring `Execution.async_transfers`
-  without resolvable referenced `Execution.tuning_graphs`, and multi-host
-  distributed clusters serving `Execution.async_transfers` cores reject sleep
+  allocations (`cuMemAlloc_v2`) and cores declaring `Execution.async_transfers`
+  without resolvable referenced `Execution.tuning_graphs` reject sleep
   with HTTP 400 (`unsupported_feature`). While sleeping, generation routes
   (including `GET /v1/responses` WebSocket `response.create` frames) return
   HTTP 503 (`server is sleeping`) unless `--wake-on-request` (`[server]
@@ -366,7 +365,11 @@ paused or sleeping server (`helios/src/server.rs`,
   `active_inflight` gauges, and host completion tables while preserving startup
   geometry and cumulative lifetime telemetry counters, restarts async-transfer
   channels and replays referenced `Execution.tuning_graphs` (verifying terminal
-  status `0` under an aggregate 540 s per-rank deadline) before restarting
+  status `0` under an aggregate 540 s per-rank deadline; on multi-host
+  distributed clusters, every rank completes VMM remap, restore, and
+  async-transfer channel startup before the coordinator dispatches concurrent
+  per-graph `TUNE`/`TUNED` replay across all ranks with collective and
+  async-transfer health polling) before restarting
   persistent workers, and resumes HTTP admission if sleep paused it (preserving
   any explicit `Server::pause_admission()`). If CUDA memory allocation fails
   with OOM during wake, newly mapped ranges roll back cleanly and backups stay

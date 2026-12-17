@@ -171,6 +171,21 @@ impl RankExecutorInner {
         }
     }
 
+    fn has_async_transfers(&self) -> bool {
+        match self {
+            Self::Local(executor) => executor.manifest().async_transfers.is_some(),
+            Self::Threaded(executor) => executor.manifest().async_transfers.is_some(),
+            Self::Parallel(executor) => executor.has_async_transfers(),
+        }
+    }
+
+    fn replay_wake_tuning_graphs(&mut self) -> Result<()> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(()),
+            Self::Parallel(executor) => executor.replay_wake_tuning_graphs(),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -357,8 +372,18 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
+    pub(crate) fn replay_wake_tuning_graphs(&mut self) -> Result<()> {
+        self.inner.replay_wake_tuning_graphs()
+    }
+
+    #[cfg(feature = "server")]
     pub(crate) fn is_multi_host(&self) -> bool {
         matches!(self.inner, RankExecutorInner::Parallel(_))
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn has_async_transfers(&self) -> bool {
+        self.inner.has_async_transfers()
     }
 
     /// True when this executor supports copying KV pages between device VRAM and host-backed VMM tiers.

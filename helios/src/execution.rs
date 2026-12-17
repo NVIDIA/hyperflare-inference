@@ -21,6 +21,7 @@ pub mod roce;
 pub mod roce_proxy;
 pub mod roce_fabric;
 mod sleep;
+pub(crate) use sleep::WAKE_TUNING_TIMEOUT;
 pub use sleep::{
     CacheResetReport, IdleSleepLevel, SleepController, SleepLevel, SleepOutcome, SleepStatus,
     WakeOutcome, parse_sleep_on_idle,

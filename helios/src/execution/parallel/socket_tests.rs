@@ -111,6 +111,10 @@ struct EngineState {
     ready_completions: VecDeque<FrameCompletion>,
     tuning_runs: Vec<usize>,
     fail_tuning: Option<(usize, String)>,
+    wake_tuning_runs: Vec<usize>,
+    fail_wake_tuning: Option<(usize, String)>,
+    wake_tuning_barrier: Option<Arc<TimedBarrier>>,
+    wake_tuning_check: Option<Arc<dyn Fn(usize) -> Result<()> + Send + Sync>>,
     fail_finish_startup: Option<String>,
     override_validate_on_call: Option<(usize, Result<Option<Fence>>)>,
     validate_calls: usize,
@@ -495,6 +499,35 @@ impl ParallelRankEngine for MockEngine {
         Ok(())
     }
 
+    fn run_wake_tuning_graph(&mut self, index: usize, _deadline: Instant) -> Result<()> {
+        self.manifest.check_async_transfers()?;
+        if let Some(collectives) = &self.manifest.collectives {
+            collectives.check_running()?;
+        }
+        let (barrier, check) = {
+            let state = self.control.state.lock().unwrap();
+            (state.wake_tuning_barrier.clone(), state.wake_tuning_check.clone())
+        };
+        if let Some(check) = check {
+            check(index)?;
+        }
+        if let Some(barrier) = barrier {
+            barrier.wait()?;
+        }
+        if let Some(collectives) = &self.manifest.collectives {
+            collectives.health()?;
+        }
+        self.manifest.check_async_transfers()?;
+        let mut state = self.control.state.lock().unwrap();
+        state.wake_tuning_runs.push(index);
+        if let Some((fail_index, message)) = &state.fail_wake_tuning
+            && *fail_index == index
+        {
+            return Err(invalid(message.clone()));
+        }
+        Ok(())
+    }
+
     fn finish_startup(&mut self) -> Result<()> {
         let state = self.control.state.lock().unwrap();
         if let Some(message) = &state.fail_finish_startup {
@@ -567,6 +600,7 @@ fn handshake_raw_peer(
     let mut hello = Vec::new();
     number(&mut hello, rank);
     number(&mut hello, world);
+    number(&mut hello, usize::from(manifest.async_transfers.is_some()));
     hello.extend(layout(manifest));
     channel.send(HELLO, &hello).unwrap();
     assert!(channel.receive(READY).unwrap().is_empty());
@@ -592,6 +626,7 @@ fn start_coordinator_with_raw_peers(
             let mut hello = Vec::new();
             number(&mut hello, index + 1);
             number(&mut hello, world);
+            number(&mut hello, usize::from(peer_manifest.async_transfers.is_some()));
             hello.extend(layout(&peer_manifest));
             channel.send(HELLO, &hello).unwrap();
         }
@@ -3193,4 +3228,647 @@ fn socket_peer_transports_all_rank_outputs_and_rank_zero_publishes_its_copy() {
             "{peer_shutdown:?}"
         );
     }
+}
+
+#[test]
+fn multi_host_async_transfers_wake_splits_remap_barrier_and_replays_tuning_concurrently() {
+    use crate::execution::{
+        AsyncTransferHealth, BufferDescriptor, SleepController, SleepLevel, SleepOutcome,
+        SleepStatus, TunedBinding, TuningGraphDescriptor, WakeOutcome,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BarrierPeerSleep {
+        woken_ranks: Arc<AtomicUsize>,
+        wake_calls: AtomicUsize,
+        wake_without_tuning_calls: AtomicUsize,
+        status: Mutex<SleepStatus>,
+    }
+
+    impl BarrierPeerSleep {
+        fn new(woken_ranks: Arc<AtomicUsize>) -> Self {
+            Self {
+                woken_ranks,
+                wake_calls: AtomicUsize::new(0),
+                wake_without_tuning_calls: AtomicUsize::new(0),
+                status: Mutex::new(SleepStatus::default()),
+            }
+        }
+    }
+
+    impl SleepController for BarrierPeerSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            *self.status.lock().unwrap() = SleepStatus {
+                is_sleeping: true,
+                level: Some(level.as_u8()),
+                reclaimed_bytes: 2 << 30,
+                kept_mapped_bytes: 32 << 20,
+                host_backup_bytes: 0,
+            };
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 2 << 30,
+                kept_mapped_bytes: 32 << 20,
+                host_backup_bytes: 0,
+            })
+        }
+
+        fn wake(&self) -> Result<WakeOutcome> {
+            self.wake_calls.fetch_add(1, Ordering::AcqRel);
+            *self.status.lock().unwrap() = SleepStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 2 << 30,
+            })
+        }
+
+        fn wake_without_tuning(&self) -> Result<WakeOutcome> {
+            self.wake_without_tuning_calls.fetch_add(1, Ordering::AcqRel);
+            self.woken_ranks.fetch_add(1, Ordering::AcqRel);
+            *self.status.lock().unwrap() = SleepStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 2 << 30,
+            })
+        }
+
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+    }
+
+    let mut manifest = pipelined_manifest();
+    manifest.buffers.push(BufferDescriptor {
+        name: "tune_status_0".into(),
+        address: 0x30_0000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    manifest.buffers.push(BufferDescriptor {
+        name: "tune_status_1".into(),
+        address: 0x30_1000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    manifest.buffers.push(BufferDescriptor {
+        name: "pool_dir_0".into(),
+        address: 0x31_0000,
+        nbytes: 64,
+        dtype: Dtype::Int32,
+        shape: vec![16],
+        strides: vec![1],
+    });
+    manifest.buffers.push(BufferDescriptor {
+        name: "pool_dir_1".into(),
+        address: 0x32_0000,
+        nbytes: 64,
+        dtype: Dtype::Int32,
+        shape: vec![16],
+        strides: vec![1],
+    });
+    manifest.tuning_graphs = vec![
+        TuningGraphDescriptor {
+            name: "rebuild_pool_0".into(),
+            handle: 0x8001,
+            outputs: vec!["pool_dir_0".into()],
+            status_buffer: "tune_status_0".into(),
+        },
+        TuningGraphDescriptor {
+            name: "rebuild_pool_1".into(),
+            handle: 0x8002,
+            outputs: vec!["pool_dir_1".into()],
+            status_buffer: "tune_status_1".into(),
+        },
+    ];
+    manifest.graphs[0].tuned_bindings = vec![
+        TunedBinding {
+            buffer: "pool_dir_0".into(),
+            tuning_graph: "rebuild_pool_0".into(),
+        },
+        TunedBinding {
+            buffer: "pool_dir_1".into(),
+            tuning_graph: "rebuild_pool_1".into(),
+        },
+    ];
+    manifest.async_transfers = Some(AsyncTransferHealth::new(Arc::new(|| Ok(()))));
+
+    let woken_ranks = Arc::new(AtomicUsize::new(0));
+    let tuning_barrier = TimedBarrier::new(3);
+    let barrier_check: Arc<dyn Fn(usize) -> Result<()> + Send + Sync> = {
+        let woken = woken_ranks.clone();
+        Arc::new(move |index| {
+            let count = woken.load(Ordering::Acquire);
+            if count != 3 {
+                return Err(invalid(format!(
+                    "wake tuning graph {index} started before all 3 ranks completed VMM remap/channel start (woken={count})"
+                )));
+            }
+            Ok(())
+        })
+    };
+
+    let local_ctrl = MockControl::new();
+    let peer1_ctrl = MockControl::new();
+    let peer2_ctrl = MockControl::new();
+    for ctrl in [&local_ctrl, &peer1_ctrl, &peer2_ctrl] {
+        let mut s = ctrl.state.lock().unwrap();
+        s.wake_tuning_barrier = Some(tuning_barrier.clone());
+        s.wake_tuning_check = Some(barrier_check.clone());
+    }
+
+    let sleep1 = Arc::new(BarrierPeerSleep::new(woken_ranks.clone()));
+    let sleep2 = Arc::new(BarrierPeerSleep::new(woken_ranks.clone()));
+    let (r1, p1) = crate::execution::rank_stream::test_pair().unwrap();
+    let (r2, p2) = crate::execution::rank_stream::test_pair().unwrap();
+
+    let t1 = {
+        let m = manifest.clone();
+        let c = peer1_ctrl.clone();
+        let sc: Arc<dyn SleepController> = sleep1.clone();
+        thread::spawn(move || {
+            serve_rank_with_controller(
+                p1,
+                1,
+                3,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(m, c),
+                Some(sc),
+            )
+        })
+    };
+    let t2 = {
+        let m = manifest.clone();
+        let c = peer2_ctrl.clone();
+        let sc: Arc<dyn SleepController> = sleep2.clone();
+        thread::spawn(move || {
+            serve_rank_with_controller(
+                p2,
+                2,
+                3,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(m, c),
+                Some(sc),
+            )
+        })
+    };
+
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(manifest.clone(), vec![r1, r2], move |m| {
+        Ok(MockEngine::new(m, lc))
+    })
+    .unwrap();
+    assert_eq!(local_ctrl.state.lock().unwrap().tuning_runs, vec![0, 1]);
+    assert_eq!(peer1_ctrl.state.lock().unwrap().tuning_runs, vec![0, 1]);
+    assert_eq!(peer2_ctrl.state.lock().unwrap().tuning_runs, vec![0, 1]);
+
+    // Sleep all peers.
+    coord.validate_peers_sleep(SleepLevel::Level2).unwrap();
+    coord
+        .sleep_peers(SleepLevel::Level2, Duration::from_secs(30))
+        .unwrap();
+
+    // Stage 1: cross-host VMM remap + channel-start barrier (peers first, then rank 0).
+    let woke_peers = coord
+        .wake_peers(SleepLevel::Level2, Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(woke_peers.restored_bytes, 4 << 30);
+    assert_eq!(sleep1.wake_without_tuning_calls.load(Ordering::Acquire), 1);
+    assert_eq!(sleep1.wake_calls.load(Ordering::Acquire), 0);
+    assert_eq!(sleep2.wake_without_tuning_calls.load(Ordering::Acquire), 1);
+    assert_eq!(sleep2.wake_calls.load(Ordering::Acquire), 0);
+    assert_eq!(woken_ranks.load(Ordering::Acquire), 2);
+    // Neither peer has launched wake tuning yet.
+    assert!(peer1_ctrl.state.lock().unwrap().wake_tuning_runs.is_empty());
+    assert!(peer2_ctrl.state.lock().unwrap().wake_tuning_runs.is_empty());
+
+    // Rank 0 completes its own VMM remap + channel start.
+    woken_ranks.fetch_add(1, Ordering::AcqRel);
+
+    // Stage 2: concurrent per-graph TUNE/TUNED replay across all 3 ranks (coupled by 3-party
+    // TimedBarrier so any serialization or missing pre-launch TUNE publish would deadlock).
+    coord.replay_wake_tuning_graphs().unwrap();
+    assert_eq!(tuning_barrier.arrivals(), 6);
+    assert_eq!(local_ctrl.state.lock().unwrap().wake_tuning_runs, vec![0, 1]);
+    assert_eq!(peer1_ctrl.state.lock().unwrap().wake_tuning_runs, vec![0, 1]);
+    assert_eq!(peer2_ctrl.state.lock().unwrap().wake_tuning_runs, vec![0, 1]);
+
+    // Post-wake normal step executes cleanly across all 3 ranks.
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    while local_ctrl.state.lock().unwrap().submitted.is_empty() {
+        assert!(coord.poll().unwrap().is_none());
+        thread::sleep(Duration::from_millis(1));
+    }
+    peer1_ctrl.wait_submitted(1);
+    peer2_ctrl.wait_submitted(1);
+    local_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 100));
+    peer1_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 110));
+    peer2_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 120));
+    assert_eq!(poll_until_some(&mut coord).fence, Fence(1));
+
+    let s0 = coord.close();
+    drop(coord);
+    assert!(s0.drained && s0.error.is_none(), "{s0:?}");
+    let s1 = t1.join().unwrap();
+    let s2 = t2.join().unwrap();
+    assert!(s1.drained && s1.error.is_none(), "{s1:?}");
+    assert!(s2.drained && s2.error.is_none(), "{s2:?}");
+}
+
+#[test]
+fn multi_host_async_transfers_wake_tuning_failure_poisons_and_drains_cleanly() {
+    use crate::execution::{
+        AsyncTransferHealth, BufferDescriptor, TunedBinding, TuningGraphDescriptor,
+    };
+
+    let mut manifest = pipelined_manifest();
+    manifest.buffers.push(BufferDescriptor {
+        name: "tune_status_0".into(),
+        address: 0x30_0000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    manifest.buffers.push(BufferDescriptor {
+        name: "tune_status_1".into(),
+        address: 0x30_1000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    manifest.buffers.push(BufferDescriptor {
+        name: "pool_dir_0".into(),
+        address: 0x31_0000,
+        nbytes: 64,
+        dtype: Dtype::Int32,
+        shape: vec![16],
+        strides: vec![1],
+    });
+    manifest.buffers.push(BufferDescriptor {
+        name: "pool_dir_1".into(),
+        address: 0x32_0000,
+        nbytes: 64,
+        dtype: Dtype::Int32,
+        shape: vec![16],
+        strides: vec![1],
+    });
+    manifest.tuning_graphs = vec![
+        TuningGraphDescriptor {
+            name: "rebuild_pool_0".into(),
+            handle: 0x8001,
+            outputs: vec!["pool_dir_0".into()],
+            status_buffer: "tune_status_0".into(),
+        },
+        TuningGraphDescriptor {
+            name: "rebuild_pool_1".into(),
+            handle: 0x8002,
+            outputs: vec!["pool_dir_1".into()],
+            status_buffer: "tune_status_1".into(),
+        },
+    ];
+    manifest.graphs[0].tuned_bindings = vec![
+        TunedBinding {
+            buffer: "pool_dir_0".into(),
+            tuning_graph: "rebuild_pool_0".into(),
+        },
+        TunedBinding {
+            buffer: "pool_dir_1".into(),
+            tuning_graph: "rebuild_pool_1".into(),
+        },
+    ];
+    manifest.async_transfers = Some(AsyncTransferHealth::new(Arc::new(|| Ok(()))));
+
+    let local_ctrl = MockControl::new();
+    let peer1_ctrl = MockControl::new();
+    let peer2_ctrl = MockControl::new();
+    peer1_ctrl.state.lock().unwrap().fail_wake_tuning =
+        Some((0, "simulated peer 1 wake tuning fault".into()));
+
+    let (r1, p1) = crate::execution::rank_stream::test_pair().unwrap();
+    let (r2, p2) = crate::execution::rank_stream::test_pair().unwrap();
+
+    let t1 = {
+        let m = manifest.clone();
+        let c = peer1_ctrl.clone();
+        thread::spawn(move || {
+            serve_rank_with_controller(
+                p1,
+                1,
+                3,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(m, c),
+                None,
+            )
+        })
+    };
+    let t2 = {
+        let m = manifest.clone();
+        let c = peer2_ctrl.clone();
+        thread::spawn(move || {
+            serve_rank_with_controller(
+                p2,
+                2,
+                3,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(m, c),
+                None,
+            )
+        })
+    };
+
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(manifest.clone(), vec![r1, r2], move |m| {
+        Ok(MockEngine::new(m, lc))
+    })
+    .unwrap();
+
+    let err = coord.replay_wake_tuning_graphs().unwrap_err();
+    assert!(
+        err.to_string().contains("simulated peer 1 wake tuning fault"),
+        "{err}"
+    );
+    // Graph 0 ran on every rank (no peer stranded), and graph 1 was never dispatched after failure.
+    assert_eq!(local_ctrl.state.lock().unwrap().wake_tuning_runs, vec![0]);
+    assert_eq!(peer1_ctrl.state.lock().unwrap().wake_tuning_runs, vec![0]);
+    assert_eq!(peer2_ctrl.state.lock().unwrap().wake_tuning_runs, vec![0]);
+    // Coordinator is poisoned and rejects subsequent submissions.
+    assert!(coord.submit(0, &[], false).is_err());
+
+    let s0 = coord.close();
+    drop(coord);
+    assert!(!s0.drained && s0.error.is_some(), "{s0:?}");
+    let s1 = t1.join().unwrap();
+    let s2 = t2.join().unwrap();
+    // Both peers received DRAIN and ran local close() before RELEASE was withheld on poison.
+    assert_eq!(peer1_ctrl.state.lock().unwrap().close_calls, 1);
+    assert_eq!(peer2_ctrl.state.lock().unwrap().close_calls, 1);
+    assert!(!s1.drained && s1.error.is_some(), "{s1:?}");
+    assert!(!s2.drained && s2.error.is_some(), "{s2:?}");
+}
+
+#[test]
+fn multi_host_async_transfers_partial_peer_sleep_fails_closed_without_partial_wake() {
+    use crate::execution::{
+        AsyncTransferHealth, SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SelectiveSleep {
+        reject: AtomicBool,
+        wake_calls: AtomicUsize,
+        status: Mutex<SleepStatus>,
+    }
+
+    impl SelectiveSleep {
+        fn new(reject: bool) -> Self {
+            Self {
+                reject: AtomicBool::new(reject),
+                wake_calls: AtomicUsize::new(0),
+                status: Mutex::new(SleepStatus::default()),
+            }
+        }
+    }
+
+    impl SleepController for SelectiveSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            if self.reject.load(Ordering::Acquire) {
+                return Err(Error::admission(
+                    AdmissionError::Capacity,
+                    "simulated host RAM OOM during sleep",
+                ));
+            }
+            *self.status.lock().unwrap() = SleepStatus {
+                is_sleeping: true,
+                level: Some(level.as_u8()),
+                reclaimed_bytes: 1 << 30,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            };
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 1 << 30,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            })
+        }
+
+        fn wake(&self) -> Result<WakeOutcome> {
+            self.wake_calls.fetch_add(1, Ordering::AcqRel);
+            *self.status.lock().unwrap() = SleepStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 1 << 30,
+            })
+        }
+
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+    }
+
+    let mut manifest = pipelined_manifest();
+    manifest.async_transfers = Some(AsyncTransferHealth::new(Arc::new(|| Ok(()))));
+
+    let local_ctrl = MockControl::new();
+    let peer1_ctrl = MockControl::new();
+    let peer2_ctrl = MockControl::new();
+    let sleep1 = Arc::new(SelectiveSleep::new(true));
+    let sleep2 = Arc::new(SelectiveSleep::new(true));
+    let (r1, p1) = crate::execution::rank_stream::test_pair().unwrap();
+    let (r2, p2) = crate::execution::rank_stream::test_pair().unwrap();
+
+    let t1 = {
+        let m = manifest.clone();
+        let c = peer1_ctrl.clone();
+        let sc: Arc<dyn SleepController> = sleep1.clone();
+        thread::spawn(move || {
+            serve_rank_with_controller(
+                p1,
+                1,
+                3,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(m, c),
+                Some(sc),
+            )
+        })
+    };
+    let t2 = {
+        let m = manifest.clone();
+        let c = peer2_ctrl.clone();
+        let sc: Arc<dyn SleepController> = sleep2.clone();
+        thread::spawn(move || {
+            serve_rank_with_controller(
+                p2,
+                2,
+                3,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(m, c),
+                Some(sc),
+            )
+        })
+    };
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(manifest.clone(), vec![r1, r2], move |m| {
+        Ok(MockEngine::new(m, lc))
+    })
+    .unwrap();
+
+    // 1. All peers reject before unmapping: recoverable AdmissionError, coordinator stays healthy.
+    let err = coord
+        .sleep_peers(SleepLevel::Level1, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(matches!(err, Error::Admission(AdmissionError::Capacity(_))));
+    assert_eq!(sleep1.wake_calls.load(Ordering::Acquire), 0);
+    assert_eq!(sleep2.wake_calls.load(Ordering::Acquire), 0);
+
+    // 2. Peer 1 sleeps while Peer 2 rejects: must fail closed and poison WITHOUT waking Peer 1.
+    sleep1.reject.store(false, Ordering::Release);
+    let err = coord
+        .sleep_peers(SleepLevel::Level1, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(matches!(err, Error::Execution(_)), "{err:?}");
+    assert!(err.to_string().contains("partial sleep split"), "{err}");
+    assert_eq!(sleep1.wake_calls.load(Ordering::Acquire), 0);
+    assert!(sleep1.status().is_sleeping);
+    assert!(coord.submit(0, &[], false).is_err());
+
+    let s0 = coord.close();
+    drop(coord);
+    assert!(!s0.drained && s0.error.is_some(), "{s0:?}");
+    let s1 = t1.join().unwrap();
+    let s2 = t2.join().unwrap();
+    // Both peers received DRAIN and ran local close() before RELEASE was withheld on poison.
+    assert_eq!(peer1_ctrl.state.lock().unwrap().close_calls, 1);
+    assert_eq!(peer2_ctrl.state.lock().unwrap().close_calls, 1);
+    assert!(!s1.drained && s1.error.is_some(), "{s1:?}");
+    assert!(!s2.drained && s2.error.is_some(), "{s2:?}");
+}
+
+#[test]
+fn multi_host_asymmetric_async_transfers_and_aggregate_wake_budget_propagation() {
+    use crate::execution::{
+        AsyncTransferHealth, BufferDescriptor, TunedBinding, TuningGraphDescriptor,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Rank 0 has async_transfers = None, Peer 1 has async_transfers = Some(...).
+    // HELLO propagates peer async_transfers so cluster_has_async_transfers() is true.
+    let mut manifest0 = pipelined_manifest();
+    manifest0.buffers.push(BufferDescriptor {
+        name: "tune_status_0".into(),
+        address: 0x30_0000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    manifest0.buffers.push(BufferDescriptor {
+        name: "tune_status_1".into(),
+        address: 0x30_1000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    manifest0.buffers.push(BufferDescriptor {
+        name: "pool_dir_0".into(),
+        address: 0x31_0000,
+        nbytes: 64,
+        dtype: Dtype::Int32,
+        shape: vec![16],
+        strides: vec![1],
+    });
+    manifest0.buffers.push(BufferDescriptor {
+        name: "pool_dir_1".into(),
+        address: 0x32_0000,
+        nbytes: 64,
+        dtype: Dtype::Int32,
+        shape: vec![16],
+        strides: vec![1],
+    });
+    manifest0.tuning_graphs = vec![
+        TuningGraphDescriptor {
+            name: "rebuild_pool_0".into(),
+            handle: 0x8001,
+            outputs: vec!["pool_dir_0".into()],
+            status_buffer: "tune_status_0".into(),
+        },
+        TuningGraphDescriptor {
+            name: "rebuild_pool_1".into(),
+            handle: 0x8002,
+            outputs: vec!["pool_dir_1".into()],
+            status_buffer: "tune_status_1".into(),
+        },
+    ];
+    manifest0.graphs[0].tuned_bindings = vec![
+        TunedBinding {
+            buffer: "pool_dir_0".into(),
+            tuning_graph: "rebuild_pool_0".into(),
+        },
+        TunedBinding {
+            buffer: "pool_dir_1".into(),
+            tuning_graph: "rebuild_pool_1".into(),
+        },
+    ];
+    let mut manifest1 = manifest0.clone();
+    manifest1.async_transfers = Some(AsyncTransferHealth::new(Arc::new(|| Ok(()))));
+
+    let local_ctrl = MockControl::new();
+    let peer_ctrl = MockControl::new();
+    let sleep_ms = Arc::new(AtomicU64::new(60));
+    let sleep_ms_hook = sleep_ms.clone();
+    local_ctrl.state.lock().unwrap().wake_tuning_check = Some(Arc::new(move |index| {
+        if index == 0 {
+            thread::sleep(Duration::from_millis(sleep_ms_hook.load(Ordering::Acquire)));
+        }
+        Ok(())
+    }));
+
+    let (r1, p1) = crate::execution::rank_stream::test_pair().unwrap();
+    let pc = peer_ctrl.clone();
+    let t1 = thread::spawn(move || {
+        serve_rank_with_controller(
+            p1,
+            1,
+            2,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(manifest1, pc),
+            None,
+        )
+    });
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(manifest0, vec![r1], move |m| {
+        Ok(MockEngine::new(m, lc))
+    })
+    .unwrap();
+
+    // Even though rank 0 has async_transfers = None, cluster-wide flag is true via peer HELLO.
+    assert!(coord.has_async_transfers());
+
+    // Graph 0 consumes 60 ms against a 40 ms aggregate budget -> graph 1 must be rejected BEFORE
+    // dispatch so the peer never launches graph 1 with an expired aggregate deadline.
+    let err = coord
+        .replay_wake_tuning_graphs_with_timeout(Duration::from_millis(40))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeded aggregate completion deadline"),
+        "{err}"
+    );
+    assert_eq!(local_ctrl.state.lock().unwrap().wake_tuning_runs, vec![0]);
+    assert_eq!(peer_ctrl.state.lock().unwrap().wake_tuning_runs, vec![0]);
+
+    let s0 = coord.close();
+    drop(coord);
+    assert!(!s0.drained && s0.error.is_some());
+    let _ = t1.join().unwrap();
 }

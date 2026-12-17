@@ -22,7 +22,7 @@ use std::{
 
 use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, OwnedUpload, RankStream, SleepController,
-    SleepLevel, SleepOutcome, Upload, WakeOutcome,
+    SleepLevel, SleepOutcome, Upload, WAKE_TUNING_TIMEOUT, WakeOutcome,
     threaded::protocol,
     watchdog::{
         RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard, WatchdogState,
@@ -188,6 +188,9 @@ trait ParallelRankEngine {
     fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
         Ok(())
     }
+    fn run_wake_tuning_graph(&mut self, _index: usize, _deadline: Instant) -> Result<()> {
+        Ok(())
+    }
     fn finish_startup(&mut self) -> Result<()> {
         Ok(())
     }
@@ -276,6 +279,9 @@ impl ParallelRankEngine for GraphExecutor {
     fn run_tuning_graph(&mut self, index: usize) -> Result<()> {
         GraphExecutor::run_tuning_graph(self, index)
     }
+    fn run_wake_tuning_graph(&mut self, index: usize, deadline: Instant) -> Result<()> {
+        GraphExecutor::run_wake_tuning_graph(self, index, deadline)
+    }
     fn finish_startup(&mut self) -> Result<()> {
         GraphExecutor::finish_startup(self)
     }
@@ -308,6 +314,7 @@ impl ParallelRankEngine for GraphExecutor {
 struct ParallelCoordinator<E: ParallelRankEngine> {
     local: E,
     peers: Vec<Peer>,
+    cluster_has_async_transfers: bool,
     pending: VecDeque<Pending>,
     prepare_buf: Vec<u8>,
     #[cfg(unix)]
@@ -364,16 +371,25 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         manifest.validate()?;
         wire::validate_completion_packet(&manifest)?;
         let expected = layout(&manifest);
+        let mut cluster_has_async_transfers = manifest.async_transfers.is_some();
         let mut peers = Vec::new();
         for (index, socket) in sockets.into_iter().enumerate() {
             let mut channel = Channel::new(socket)?;
             let hello = channel.receive(HELLO)?;
             let mut reader = Reader(&hello);
-            if reader.number()? != index + 1 || reader.number()? != world || reader.0 != expected {
+            let peer_rank = reader.number()?;
+            let peer_world = reader.number()?;
+            let peer_has_async = reader.number()?;
+            if peer_rank != index + 1
+                || peer_world != world
+                || peer_has_async > 1
+                || reader.0 != expected
+            {
                 return Err(invalid(
                     "tensor-parallel rank identity, protocol version, graph I/O schema, or cache ownership layout differs",
                 ));
             }
+            cluster_has_async_transfers |= peer_has_async != 0;
             peers.push(Peer {
                 channel,
             });
@@ -463,6 +479,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         Ok(Self {
             local,
             peers,
+            cluster_has_async_transfers,
             pending: VecDeque::with_capacity(2),
             prepare_buf: Vec::new(),
             #[cfg(unix)]
@@ -565,6 +582,14 @@ impl TensorParallelExecutor {
         timeout: Duration,
     ) -> Result<WakeOutcome> {
         self.0.wake_peers(current_level, timeout)
+    }
+
+    pub(crate) fn has_async_transfers(&self) -> bool {
+        self.0.has_async_transfers()
+    }
+
+    pub(crate) fn replay_wake_tuning_graphs(&mut self) -> Result<()> {
+        self.0.replay_wake_tuning_graphs()
     }
 
     #[cfg(feature = "server")]
@@ -1287,6 +1312,16 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 return Err(err);
             }
             if any_slept && allow_rollback {
+                if self.cluster_has_async_transfers {
+                    // Peers that already slept unmapped DEVICE_POOL while non-sleeping peers and
+                    // rank 0 kept live async-transfer state; waking only sleeping peers without a
+                    // cluster-wide reset and tuning replay would leave zeroed DEVICE_POOL state.
+                    let split = invalid(format!(
+                        "partial sleep split multi-host async_transfers peer ranks: {err}"
+                    ));
+                    self.poison = Some(split.clone());
+                    return Err(split);
+                }
                 // Roll back peers that already slept so the cluster remains awake and consistent.
                 if let Err(wake_err) = self.wake_peers_inner(None, WAKE_TIMEOUT) {
                     let fatal = invalid(format!(
@@ -1369,6 +1404,116 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             return Err(err);
         }
         Ok(WakeOutcome { restored_bytes })
+    }
+
+    /// Replay every referenced startup tuning graph concurrently across rank zero and all peers
+    /// after the cross-host VMM remap and async-transfer channel-start barrier has completed.
+    ///
+    /// For each graph index, `TUNE` is published to every peer before rank zero launches locally
+    /// so cross-rank collectives inside tuning graphs enter concurrently without deadlocking.
+    fn has_async_transfers(&self) -> bool {
+        self.cluster_has_async_transfers
+    }
+
+    fn replay_wake_tuning_graphs(&mut self) -> Result<()> {
+        self.replay_wake_tuning_graphs_with_timeout(WAKE_TUNING_TIMEOUT)
+    }
+
+    fn replay_wake_tuning_graphs_with_timeout(&mut self, budget: Duration) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+            let error = invalid("cannot replay wake tuning graphs while frames are outstanding");
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        let order = self.local.manifest().referenced_tuning_graphs();
+        if order.is_empty() {
+            let error = invalid("wake tuning replay requested with no referenced tuning graphs");
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        let deadline = Instant::now() + budget;
+        self.watchdog_state.record_progress();
+        for index in order {
+            let mut index_bytes = Vec::new();
+            number(&mut index_bytes, index);
+            for (sent, peer) in self.peers.iter_mut().enumerate() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let err = Error::execution(
+                        crate::ExecutionError::Drain,
+                        format!(
+                            "wake tuning graph {index} exceeded aggregate completion deadline before dispatch"
+                        ),
+                    );
+                    self.poison = Some(err.clone());
+                    return Err(err);
+                }
+                let remaining_ms = remaining
+                    .as_millis()
+                    .clamp(1, WAKE_TUNING_TIMEOUT.as_millis()) as usize;
+                let mut payload = index_bytes.clone();
+                number(&mut payload, remaining_ms);
+                #[cfg(not(unix))]
+                if let Err(error) = peer.channel.nonblocking(false) {
+                    let err = invalid(format!(
+                        "wake tuning rank {} channel preparation failed: {error}",
+                        sent + 1
+                    ));
+                    self.poison = Some(err.clone());
+                    return Err(err);
+                }
+                if let Err(error) = peer.channel.send_until(TUNE, &payload, deadline) {
+                    let err = invalid(format!(
+                        "wake tuning rank {} dispatch failed: {error}",
+                        sent + 1
+                    ));
+                    self.poison = Some(err.clone());
+                    return Err(err);
+                }
+            }
+            let mut failure = self.local.run_wake_tuning_graph(index, deadline).err();
+            let reply_deadline = deadline.max(Instant::now() + Duration::from_secs(10));
+            for (peer_idx, peer) in self.peers.iter_mut().enumerate() {
+                match peer.channel.receive_until(TUNED, reply_deadline) {
+                    Ok(reply) if reply.starts_with(&index_bytes) => {
+                        if reply.len() != index_bytes.len() {
+                            failure.get_or_insert_with(|| {
+                                invalid(format!(
+                                    "wake tuning graph {index} failed on rank {}: {}",
+                                    peer_idx + 1,
+                                    String::from_utf8_lossy(&reply[index_bytes.len()..]),
+                                ))
+                            });
+                        }
+                    }
+                    Ok(_) => {
+                        let err = invalid(format!(
+                            "wake tuning completion identity differs on rank {}",
+                            peer_idx + 1
+                        ));
+                        self.poison = Some(err.clone());
+                        return Err(err);
+                    }
+                    Err(error) => {
+                        let err = invalid(format!(
+                            "wake tuning completion from rank {} failed: {error}",
+                            peer_idx + 1
+                        ));
+                        self.poison = Some(err.clone());
+                        return Err(err);
+                    }
+                }
+            }
+            self.watchdog_state.record_progress();
+            if let Some(error) = failure {
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn close(&mut self) -> Shutdown {
@@ -1542,6 +1687,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
     let mut completion_buf = Vec::new();
     let mut idle_since: Option<Instant> = None;
     let mut roce_paused = false;
+    let mut wake_tuning_deadline: Option<Instant> = None;
     loop {
         let active = executor.outstanding() != 0 || prepared.is_some();
         if active {
@@ -1564,10 +1710,11 @@ fn serve_rank_loop<E: ParallelRankEngine>(
         if let Some((tag, bytes)) = message {
             if tag == DRAIN {
                 watchdog_state.begin_close();
-            } else if tag == SLEEP || tag == WAKE {
-                // Sleep backup and level-2 disk reload can legitimately exceed the 150 s step
-                // watchdog stall timeout; keep the watchdog idle across idle VMM transitions
-                // while retaining peer-exit and active-step stall detection.
+            } else if tag == SLEEP || tag == WAKE || tag == TUNE {
+                // Sleep backup, level-2 disk reload, and post-wake tuning replay can legitimately
+                // exceed the 150 s step watchdog stall timeout (up to 540 s aggregate for wake
+                // tuning); keep the watchdog idle across idle VMM transitions while retaining
+                // peer-exit, collective-health, and active-step stall detection.
                 watchdog_state.mark_idle();
                 watchdog_state.record_progress();
             } else {
@@ -1692,6 +1839,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                             channel.send(SLEPT, &reply)?;
                         }
                         SLEEP_OP_EXECUTE => {
+                            wake_tuning_deadline = None;
                             executor.synchronize_idle()?;
                             let reply = match controller.sleep(level) {
                                 Ok(outcome) => {
@@ -1729,7 +1877,8 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         watchdog_state.record_progress();
                         continue;
                     };
-                    let reply = match controller.wake() {
+                    wake_tuning_deadline = None;
+                    let reply = match controller.wake_without_tuning() {
                         Ok(outcome) => {
                             let mut out = Vec::with_capacity(9);
                             out.push(REPLY_OK);
@@ -1742,6 +1891,44 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         Err(err) => return Err(err),
                     };
                     channel.send(WOKEN, &reply)?;
+                    watchdog_state.record_progress();
+                }
+                TUNE => {
+                    if roce_paused {
+                        return Err(invalid("rank wake tuning arrived while RoCE collectives are paused"));
+                    }
+                    if active {
+                        return Err(invalid("rank wake tuning arrived with outstanding frames"));
+                    }
+                    let mut reader = Reader(&bytes);
+                    let index = reader.number()?;
+                    let remaining_ms = reader.number()? as u64;
+                    reader.end()?;
+                    let mut reply = Vec::new();
+                    number(&mut reply, index);
+                    let result = if remaining_ms == 0 {
+                        Err(Error::execution(
+                            crate::ExecutionError::Drain,
+                            format!(
+                                "wake tuning graph {index} arrived with expired aggregate budget"
+                            ),
+                        ))
+                    } else {
+                        let budget = Duration::from_millis(remaining_ms).min(WAKE_TUNING_TIMEOUT);
+                        let msg_deadline = Instant::now() + budget;
+                        let effective_deadline = match wake_tuning_deadline {
+                            Some(existing) => existing.min(msg_deadline),
+                            None => {
+                                wake_tuning_deadline = Some(msg_deadline);
+                                msg_deadline
+                            }
+                        };
+                        executor.run_wake_tuning_graph(index, effective_deadline)
+                    };
+                    if let Err(error) = result {
+                        reply.extend(error.to_string().as_bytes());
+                    }
+                    channel.send(TUNED, &reply)?;
                     watchdog_state.record_progress();
                 }
                 MIGRATE_KV => {
@@ -1972,6 +2159,7 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
             let mut hello = Vec::new();
             number(&mut hello, rank);
             number(&mut hello, world);
+            number(&mut hello, usize::from(executor.manifest().async_transfers.is_some()));
             hello.extend(layout(executor.manifest()));
             channel.send(HELLO, &hello)?;
             for index in executor.manifest().referenced_tuning_graphs() {

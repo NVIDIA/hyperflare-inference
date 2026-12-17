@@ -141,6 +141,10 @@ impl Channel {
     }
 
     pub fn send(&mut self, tag: u8, data: &[u8]) -> Result<()> {
+        self.send_until(tag, data, Instant::now() + TIMEOUT)
+    }
+
+    pub fn send_until(&mut self, tag: u8, data: &[u8], deadline: Instant) -> Result<()> {
         if self.write_corrupted {
             return Err(invalid(
                 "tensor-parallel control stream is unusable after partial write",
@@ -155,7 +159,6 @@ impl Channel {
         header[0] = tag;
         header[1..].copy_from_slice(&(data.len() as u32).to_le_bytes());
         let total = 5 + data.len();
-        let deadline = Instant::now() + TIMEOUT;
         let mut written = 0usize;
         let mut retrying = false;
         let mut adjusted_write_timeout = false;
@@ -485,7 +488,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        11,
+        12,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,

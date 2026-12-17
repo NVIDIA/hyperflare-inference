@@ -3332,7 +3332,6 @@ mod tests {
             let empty = HashSet::new();
             let vmm = Arc::new(Mutex::new(RankVmmState::from_rank(
                 &owner,
-                false,
                 &empty,
                 &empty,
                 &empty,

@@ -1049,63 +1049,182 @@ impl GraphExecutor {
         if self.startup_ready || order.get(self.startup_next) != Some(&index) {
             return Err("startup tuning graph order differs from the manifest".into());
         }
+        let deadline = Instant::now() + std::time::Duration::from_secs(120);
+        self.execute_tuning_graph(index, deadline, true)?;
+        self.startup_next += 1;
+        Ok(())
+    }
+
+    pub(super) fn run_wake_tuning_graph(&mut self, index: usize, deadline: Instant) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if !self.startup_ready {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "wake tuning graph arrived before startup completed",
+            ));
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "wake tuning graph arrived with outstanding frames",
+            ));
+        }
+        if !self.manifest.referenced_tuning_graphs().contains(&index) {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                format!("wake tuning graph index {index} is not a referenced tuning graph"),
+            ));
+        }
+        self.execute_tuning_graph(index, deadline, false)
+    }
+
+    fn execute_tuning_graph(
+        &mut self,
+        index: usize,
+        deadline: Instant,
+        is_startup: bool,
+    ) -> Result<()> {
         let graph = &self.manifest.tuning_graphs[index];
+        let graph_name = graph.name.clone();
+        let graph_handle = graph.handle;
         let status = self.manifest.buffer(&graph.status_buffer)?;
-        let resources = self.resources.as_ref().ok_or("executor is closed")?;
-        let mut reset = resources.model.host_buffer(4)?;
-        reset.bytes_mut().copy_from_slice(&(-1i32).to_ne_bytes());
-        let readback = resources.model.host_buffer(4)?;
-        let completed = resources.model.event()?;
-        let started = Instant::now();
-        let result = (|| -> Result<()> {
-            self.manifest.check_async_transfers()?;
-            // Pinned buffers remain alive until the event confirms all transfers.
-            unsafe { resources.model.upload(status.address, &reset, 0, 4)?; }
-            resources.model.launch(graph.handle)?;
-            unsafe { resources.model.download(&readback, status.address, 4)?; }
-            resources.model.record(&completed)?;
-            while !completed.completed()? {
-                if started.elapsed() > std::time::Duration::from_secs(120) {
+        let status_address = status.address;
+        let (reset, readback, completed, enqueued, result) = {
+            let resources = self.resources.as_ref().ok_or_else(|| {
+                Error::execution(ExecutionError::Closed, "executor is closed")
+            })?;
+            let mut reset = resources.model.host_buffer(4)?;
+            reset.bytes_mut().copy_from_slice(&(-1i32).to_ne_bytes());
+            let readback = resources.model.host_buffer(4)?;
+            let completed = resources.model.event()?;
+            let mut enqueued = false;
+            let result = (|| -> Result<()> {
+                if Instant::now() >= deadline {
                     if let Some(collectives) = &self.manifest.collectives {
-                        collectives.health()?;
+                        collectives.check_running()?;
                     }
-                    return Err("startup tuning graph completion deadline expired".into());
+                    return Err(Error::execution(
+                        ExecutionError::Drain,
+                        if is_startup {
+                            "startup tuning graph completion deadline expired".to_string()
+                        } else {
+                            format!(
+                                "wake tuning graph {:?} exceeded aggregate completion deadline",
+                                graph_name
+                            )
+                        },
+                    ));
                 }
                 if let Some(collectives) = &self.manifest.collectives {
                     collectives.check_running()?;
                 }
                 self.manifest.check_async_transfers()?;
-                std::thread::sleep(std::time::Duration::from_micros(50));
-            }
-            if let Some(collectives) = &self.manifest.collectives {
-                collectives.health()?;
-            }
-            self.manifest.check_async_transfers()?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            // Record after any accepted commands so even a failed enqueue can drain.
-            let drained = resources.model.record(&completed).and_then(|()| {
-                loop {
-                    if completed.completed()? { return Ok(()); }
-                    if started.elapsed() > std::time::Duration::from_secs(120) {
-                        return Err("startup CUDA drain deadline expired".into());
+                // Pinned buffers remain alive until the event confirms all transfers.
+                enqueued = true;
+                unsafe { resources.model.upload(status_address, &reset, 0, 4)?; }
+                resources.model.launch(graph_handle)?;
+                unsafe { resources.model.download(&readback, status_address, 4)?; }
+                resources.model.record(&completed)?;
+                while !completed.completed()? {
+                    if Instant::now() >= deadline {
+                        if let Some(collectives) = &self.manifest.collectives {
+                            collectives.check_running()?;
+                        }
+                        return Err(Error::execution(
+                            ExecutionError::Drain,
+                            if is_startup {
+                                "startup tuning graph completion deadline expired".to_string()
+                            } else {
+                                format!(
+                                    "wake tuning graph {:?} exceeded aggregate completion deadline",
+                                    graph_name
+                                )
+                            },
+                        ));
                     }
+                    if let Some(collectives) = &self.manifest.collectives {
+                        collectives.check_running()?;
+                    }
+                    self.manifest.check_async_transfers()?;
                     std::thread::sleep(std::time::Duration::from_micros(50));
                 }
-            });
+                if let Some(collectives) = &self.manifest.collectives {
+                    collectives.health()?;
+                }
+                self.manifest.check_async_transfers()?;
+                Ok(())
+            })();
+            (reset, readback, completed, enqueued, result)
+        };
+        if let Err(error) = result {
+            let drained = if !enqueued {
+                Ok(())
+            } else {
+                let drain_deadline = if is_startup {
+                    deadline
+                } else {
+                    Instant::now() + std::time::Duration::from_secs(5)
+                };
+                let resources = self.resources.as_ref().expect("resources checked above");
+                // Record after any accepted commands so even a failed enqueue can drain.
+                resources.model.record(&completed).and_then(|()| {
+                    loop {
+                        if completed.completed()? {
+                            return Ok(());
+                        }
+                        if Instant::now() >= drain_deadline {
+                            return Err(Error::execution(
+                                ExecutionError::Drain,
+                                if is_startup {
+                                    "startup CUDA drain deadline expired"
+                                } else {
+                                    "wake tuning CUDA drain deadline expired"
+                                },
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
+                })
+            };
             if drained.is_err() {
-                // Constructor failure cannot return an undrained ownership lease.
-                eprintln!("startup tuning failed before CUDA drain: {error}; terminating the CUDA process");
-                std::process::abort();
+                if is_startup {
+                    // Constructor failure cannot return an undrained ownership lease.
+                    eprintln!("startup tuning failed before CUDA drain: {error}; terminating the CUDA process");
+                    std::process::abort();
+                }
+                // Retain pinned buffers, event, and executor resources until process exit rather
+                // than freeing host or device memory still referenced by an unconfirmed stream.
+                std::mem::forget((reset, readback, completed));
+                self.poison = Some(error.clone());
+                self.abandon(error.clone());
+                return Err(error);
+            }
+            if !is_startup {
+                self.poison = Some(error.clone());
             }
             return Err(error);
         }
-        let status = i32::from_ne_bytes(readback.bytes().try_into().unwrap());
-        if status != 0 {
-            return Err(format!("startup tuning graph {:?} failed with status {status}", graph.name).into());
+        let status_value = i32::from_ne_bytes(readback.bytes().try_into().unwrap());
+        if status_value != 0 {
+            let err = Error::execution(
+                ExecutionError::Worker,
+                format!(
+                    "{} tuning graph {:?} failed with status {status_value}",
+                    if is_startup { "startup" } else { "wake" },
+                    graph_name
+                ),
+            );
+            if !is_startup {
+                self.poison = Some(err.clone());
+            }
+            return Err(err);
         }
-        self.startup_next += 1;
         Ok(())
     }
 

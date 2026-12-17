@@ -19555,3 +19555,269 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
     assert!(!lookup_hit(&mut store_worker, Some("tenant-b")));
     assert!(!lookup_hit(&mut store_worker, None));
 }
+
+#[test]
+fn multi_host_async_transfers_sleep_wake_splits_remap_barrier_and_replays_tuning() {
+    use crate::execution::{
+        AsyncTransferHealth, SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct OrderedSleep {
+        log: Arc<Mutex<Vec<&'static str>>>,
+        wake_calls: AtomicUsize,
+        wake_without_tuning_calls: AtomicUsize,
+        next_sleep_err: Mutex<Option<Error>>,
+        next_wake_err: Mutex<Option<Error>>,
+        status: Mutex<SleepStatus>,
+    }
+
+    impl OrderedSleep {
+        fn new(log: Arc<Mutex<Vec<&'static str>>>) -> Arc<Self> {
+            Arc::new(Self {
+                log,
+                wake_calls: AtomicUsize::new(0),
+                wake_without_tuning_calls: AtomicUsize::new(0),
+                next_sleep_err: Mutex::new(None),
+                next_wake_err: Mutex::new(None),
+                status: Mutex::new(SleepStatus::default()),
+            })
+        }
+    }
+
+    impl SleepController for OrderedSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            self.log.lock().unwrap().push("local_sleep");
+            if let Some(err) = self.next_sleep_err.lock().unwrap().take() {
+                return Err(err);
+            }
+            let outcome = SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 2 << 30,
+                kept_mapped_bytes: 32 << 20,
+                host_backup_bytes: 0,
+            };
+            *self.status.lock().unwrap() = SleepStatus {
+                is_sleeping: true,
+                level: Some(level.as_u8()),
+                reclaimed_bytes: outcome.reclaimed_bytes,
+                kept_mapped_bytes: outcome.kept_mapped_bytes,
+                host_backup_bytes: outcome.host_backup_bytes,
+            };
+            Ok(outcome)
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            self.wake_calls.fetch_add(1, Ordering::AcqRel);
+            self.log.lock().unwrap().push("local_wake");
+            *self.status.lock().unwrap() = SleepStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 2 << 30,
+            })
+        }
+        fn wake_without_tuning(&self) -> Result<WakeOutcome> {
+            self.wake_without_tuning_calls.fetch_add(1, Ordering::AcqRel);
+            self.log.lock().unwrap().push("local_wake_without_tuning");
+            if let Some(err) = self.next_wake_err.lock().unwrap().take() {
+                return Err(err);
+            }
+            *self.status.lock().unwrap() = SleepStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 2 << 30,
+            })
+        }
+    }
+
+    struct MultiHostAsyncExecutor {
+        manifest: ExecutionManifest,
+        log: Arc<Mutex<Vec<&'static str>>>,
+        replay_err: Option<Error>,
+    }
+
+    impl RuntimeExecutor for MultiHostAsyncExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn is_multi_host(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn sleep_peers(
+            &mut self,
+            level: SleepLevel,
+            _timeout: Duration,
+        ) -> Result<Option<SleepOutcome>> {
+            self.log.lock().unwrap().push("sleep_peers");
+            Ok(Some(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 3 << 30,
+                kept_mapped_bytes: 16 << 20,
+                host_backup_bytes: 0,
+            }))
+        }
+        fn wake_peers(
+            &mut self,
+            _current_level: SleepLevel,
+            _timeout: Duration,
+        ) -> Result<Option<WakeOutcome>> {
+            self.log.lock().unwrap().push("wake_peers");
+            Ok(Some(WakeOutcome {
+                restored_bytes: 3 << 30,
+            }))
+        }
+        fn replay_wake_tuning_graphs(&mut self) -> Result<()> {
+            self.log.lock().unwrap().push("replay_wake_tuning_graphs");
+            if let Some(err) = self.replay_err.take() {
+                return Err(err);
+            }
+            Ok(())
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities(&fixture.config),
+    )
+    .unwrap();
+    let (_tx, rx) = mpsc::sync_channel(4);
+    let (_admin_tx, admin_rx) = mpsc::sync_channel(4);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mock = OrderedSleep::new(log.clone());
+    let controller_dyn: Arc<dyn SleepController> = mock.clone();
+    let sleep_state = Arc::new(Mutex::new(SleepStatus::default()));
+    let health = AtomicBool::new(true);
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        rx,
+        admin_rx,
+        Arc::new(Mutex::new(Some(controller_dyn))),
+        sleep_state.clone(),
+        4,
+    );
+    worker.attach_health(&health);
+
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    manifest.async_transfers = Some(AsyncTransferHealth::new(Arc::new(|| Ok(()))));
+    let mut executor = MultiHostAsyncExecutor {
+        manifest,
+        log: log.clone(),
+        replay_err: None,
+    };
+
+    // 1. Sleep succeeds across peers + rank 0.
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: SleepLevel::Level2,
+                timeout: Duration::from_secs(5),
+                reply: reply_tx,
+            },
+        )
+        .unwrap();
+    let report = reply_rx.recv().unwrap().unwrap();
+    assert_eq!(report.reclaimed_bytes, 5 << 30);
+    assert!(sleep_state.lock().unwrap().is_sleeping);
+
+    // 2. Recoverable OOM on rank 0 wake_without_tuning rolls back peers cleanly and stays retryable.
+    *mock.next_wake_err.lock().unwrap() = Some(Error::admission(
+        AdmissionError::Capacity,
+        "simulated rank 0 wake OOM",
+    ));
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .unwrap();
+    let err = reply_rx.recv().unwrap().unwrap_err();
+    assert!(matches!(err, Error::Admission(AdmissionError::Capacity(_))));
+    assert!(sleep_state.lock().unwrap().is_sleeping);
+
+    // 3. Retry wake succeeds in exact order: wake_peers -> wake_without_tuning -> replay_wake_tuning_graphs.
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .unwrap();
+    let woke = reply_rx.recv().unwrap().unwrap();
+    assert_eq!(woke.restored_bytes, 5 << 30);
+    assert!(!sleep_state.lock().unwrap().is_sleeping);
+    assert_eq!(mock.wake_calls.load(Ordering::Acquire), 0);
+    assert_eq!(mock.wake_without_tuning_calls.load(Ordering::Acquire), 2);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "sleep_peers",
+            "local_sleep",
+            "wake_peers",
+            "local_wake_without_tuning",
+            "sleep_peers",
+            "wake_peers",
+            "local_wake_without_tuning",
+            "replay_wake_tuning_graphs",
+        ]
+    );
+
+    // 4. Local sleep rejection after peers already slept fails closed without waking peers.
+    log.lock().unwrap().clear();
+    *mock.next_sleep_err.lock().unwrap() = Some(Error::admission(
+        AdmissionError::Capacity,
+        "simulated rank 0 backup OOM",
+    ));
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let fatal = worker.handle_admin_command(
+        &mut executor,
+        AdminCommand::Sleep {
+            level: SleepLevel::Level2,
+            timeout: Duration::from_secs(5),
+            reply: reply_tx,
+        },
+    );
+    assert!(fatal.is_err());
+    assert!(matches!(reply_rx.recv().unwrap().unwrap_err(), Error::Execution(_)));
+    assert_eq!(*log.lock().unwrap(), vec!["sleep_peers", "local_sleep"]);
+}
