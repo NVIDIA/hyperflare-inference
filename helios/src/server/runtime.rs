@@ -662,6 +662,10 @@ struct Incoming {
     prompt_scored: usize,
     /// Retry admission only after the relevant progress event occurs.
     blocked: Option<AdmissionBlock>,
+    /// Bounded deadline for idle outbound VRAM pin waiting (`DeviceOutboundDrain`).
+    device_outbound_deadline: Option<std::time::Instant>,
+    /// Set once `device_outbound_deadline` expires so a request waits at most once.
+    device_outbound_waited: bool,
     /// Pool lookup started on arrival. A ticket that will never be answered is
     /// replaced when next selected for admission; pending tickets survive until
     /// prefill submission.
@@ -692,6 +696,10 @@ enum AdmissionBlock {
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
+    /// Waiting on idle outbound host-cache pins to release device VRAM for a VRAM-fitting
+    /// request on a two-tier pool; wakes when `service_store()` unpins, outbound drains,
+    /// the scheduler becomes busy, or the bounded deadline expires.
+    DeviceOutboundDrain(std::time::Instant),
     /// Waiting for an intra-batch shared-prompt leader to finish prompt preparation
     /// and publish its prompt-end checkpoint before admitting into `Restore`.
     GroupLeader(u64),
@@ -703,12 +711,18 @@ impl AdmissionBlock {
     fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize, usize, usize)) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
-            Self::StoreInbound | Self::GroupLeader(_) | Self::KvMigration => true,
+            Self::StoreInbound | Self::DeviceOutboundDrain(_) | Self::GroupLeader(_) | Self::KvMigration => true,
         }
     }
 
     fn is_resource_pressure(self) -> bool {
-        matches!(self, Self::Capacity(_) | Self::StoreInbound | Self::KvMigration)
+        matches!(
+            self,
+            Self::Capacity(_)
+                | Self::StoreInbound
+                | Self::DeviceOutboundDrain(_)
+                | Self::KvMigration
+        )
     }
 }
 
@@ -731,6 +745,12 @@ enum InFlightKvMigration {
 enum HostAdmission {
     Admitted(RequestHandle, Option<crate::offload::LookupOutcome>),
     DeferredStoreInbound,
+    DeferredDeviceOutbound,
+}
+
+enum DeviceTieredAdmission {
+    Admitted(crate::scheduler::Admitted),
+    DeferredDeviceOutbound,
 }
 
 /// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
@@ -2610,6 +2630,8 @@ impl ModelRuntime {
                 host_lookup: true,
                 readmitted: false,
                 blocked: None,
+                device_outbound_deadline: None,
+                device_outbound_waited: false,
                 pool_lookup: None,
                 pool_lookup_started: None,
                 pool_lookup_reissued: false,
@@ -3193,9 +3215,7 @@ impl<'a> Worker<'a> {
             progress |= planned;
             // Planning can evict host-resident checkpoints, freeing host destination pages.
             let mut changed_after_demotion_attempt = planned;
-            if progress {
-                self.update_offload_gate_urgency(executor);
-            }
+            self.update_offload_gate_urgency(executor);
             if let Some(step) = step {
                 let submitted = match step {
                     crate::scheduler::UnifiedPlan::Text(text_plan) => {
@@ -3317,15 +3337,20 @@ impl<'a> Worker<'a> {
     ) -> Result<()> {
         match command {
             AdminCommand::CacheReset(reply) => {
-                if self.sleeping_level().is_some() {
-                    let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
-                    return Ok(());
+                let result = self.handle_cache_reset(executor);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
                 }
-                let result = self.scheduler.reset_prefix_cache();
-                self.flush_store_evictions();
-                self.update_metrics();
-                let _ = reply.send(result);
-                Ok(())
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result.map(|_| ())
+                } else {
+                    Ok(())
+                }
             }
             AdminCommand::Sleep {
                 level,
@@ -3740,11 +3765,96 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn handle_cache_reset<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+    ) -> Result<crate::execution::CacheResetReport> {
+        const OUTBOUND_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        if self.sleeping_level().is_some() {
+            return Ok(crate::execution::CacheResetReport::default());
+        }
+        if self.store.is_some() {
+            let idle = self.scheduler.active_request_count() == 0 && executor.outstanding() == 0;
+            if idle {
+                // Discard pending and deferred outbound publications before evicting so an
+                // idle cache reset never initiates new outbound host-cache pins.
+                let _ = self.scheduler.take_publications();
+                self.deferred_stores.clear();
+                self.queue_retry_seq.clear();
+                self.deferred_copyouts.clear();
+                self.yield_capture_priority = false;
+            } else {
+                // Preserve queued publications for surviving active/pinned checkpoints; any
+                // checkpoint evicted by `reset_prefix_cache()` drops lazily on the next pass.
+                for publication in self.scheduler.take_publications() {
+                    if !self.deferred_copyouts.contains(&publication.id) {
+                        self.deferred_copyouts.push(publication.id);
+                    }
+                }
+            }
+            let prev_draining = self.draining_for_sleep;
+            self.draining_for_sleep = true;
+            let drain_result = (|| -> Result<()> {
+                if idle {
+                    let started = std::time::Instant::now();
+                    if executor.has_copy_gate() && !self.offload_background_urgent {
+                        self.offload_background_urgent = true;
+                        executor.set_offload_background_urgent(true);
+                    }
+                    loop {
+                        let _ = self.service_store()?;
+                        let stats = self.store.as_ref().unwrap().stats();
+                        if !self.scheduler.has_pinned_checkpoints()
+                            || (stats.outbound_in_flight == 0 && self.exports.is_empty())
+                        {
+                            break;
+                        }
+                        if self.stop.load(Ordering::Acquire)
+                            || started.elapsed() >= OUTBOUND_DRAIN_TIMEOUT
+                        {
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                } else {
+                    // Active requests are running: reap already-finished outbound transfers
+                    // without blocking execution steps.
+                    let _ = self.service_store()?;
+                }
+                Ok(())
+            })();
+            self.draining_for_sleep = prev_draining;
+            if idle {
+                let _ = self.scheduler.take_publications();
+                self.deferred_stores.clear();
+                self.queue_retry_seq.clear();
+                self.deferred_copyouts.clear();
+                self.yield_capture_priority = false;
+            }
+            self.update_offload_gate_urgency(executor);
+            drain_result?;
+        }
+        let result = self.scheduler.reset_prefix_cache();
+        self.flush_store_evictions();
+        self.update_metrics();
+        result
+    }
+
+    fn has_device_outbound_waiter(&self) -> bool {
+        self.pending
+            .iter()
+            .chain(self.parked.iter().map(|(incoming, _)| incoming))
+            .any(|incoming| {
+                matches!(incoming.blocked, Some(AdmissionBlock::DeviceOutboundDrain(_)))
+            })
+    }
+
     fn idle_wait(&self) -> std::time::Duration {
         if self
             .store
             .as_ref()
             .is_some_and(|store| store.stats().inbound_in_flight > 0)
+            || self.has_device_outbound_waiter()
             || self.preparing_image.is_some()
             || self.scheduler.stats().inbound_waiting > 0
             || self.omni.as_ref().is_some_and(|omni| !omni.waiting.is_empty())
@@ -3818,7 +3928,8 @@ impl<'a> Worker<'a> {
                 || !self.deferred_stores.is_empty()
                 || !self.deferred_copyouts.is_empty()
                 || self.scheduler.has_pending_publications()
-                || self.scheduler.has_inbound_waiting())
+                || self.scheduler.has_inbound_waiting()
+                || self.has_device_outbound_waiter())
     }
 
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -4508,10 +4619,21 @@ impl<'a> Worker<'a> {
     ) -> Result<(bool, bool)> {
         self.reconcile_fanout_groups();
         let mut progress = false;
+        const DEVICE_OUTBOUND_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
         while self.scheduler.has_available_slot() {
             self.reconcile_fanout_groups();
             let now = std::time::Instant::now();
+            let scheduler_busy = self.scheduler.active_request_count() > 0
+                || executor.as_deref().is_some_and(|e| e.outstanding() > 0);
             for incoming in self.pending.iter_mut().chain(self.parked.iter_mut().map(|(incoming, _)| incoming)) {
+                if let Some(AdmissionBlock::DeviceOutboundDrain(deadline)) = incoming.blocked {
+                    if scheduler_busy {
+                        incoming.blocked = None;
+                    } else if now >= deadline {
+                        incoming.blocked = None;
+                        incoming.device_outbound_waited = true;
+                    }
+                }
                 if incoming.is_group_follower() {
                     continue;
                 }
@@ -4645,6 +4767,12 @@ impl<'a> Worker<'a> {
                 .derived_cache_salt
                 .as_deref()
                 .or_else(|| incoming.prompt.cache_salt());
+            let migration_enabled = executor.as_deref().is_some_and(|e| {
+                e.supports_kv_page_migration() && (!e.is_multi_host() || e.outstanding() == 0)
+            });
+            let defer_on_outbound_vram_pins = migration_enabled
+                && !incoming.device_outbound_waited
+                && (self.store_outbound_in_flight > 0 || !self.exports.is_empty());
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
@@ -4666,6 +4794,7 @@ impl<'a> Worker<'a> {
                     &mut self.row_restore_latency,
                     self.metrics,
                     &mut incoming.restore_wait,
+                    defer_on_outbound_vram_pins,
                 )
             } else {
                 admit_with_checkpoint_accounting(
@@ -4674,8 +4803,8 @@ impl<'a> Worker<'a> {
                     &incoming.prompt.core_parameters,
                     effective_cache_salt,
                     checkpoint_accounting,
+                    defer_on_outbound_vram_pins,
                 )
-                .map(|handle| HostAdmission::Admitted(handle, None))
             };
             progress |= moved_any;
             let handle = match admission {
@@ -4687,6 +4816,17 @@ impl<'a> Worker<'a> {
                 }
                 Ok(HostAdmission::DeferredStoreInbound) => {
                     incoming.blocked = Some(AdmissionBlock::StoreInbound);
+                    match parked {
+                        Some(parked) => self.parked.insert(position, (incoming, parked)),
+                        None => self.pending.insert(position, incoming),
+                    }
+                    continue;
+                }
+                Ok(HostAdmission::DeferredDeviceOutbound) => {
+                    let deadline = *incoming
+                        .device_outbound_deadline
+                        .get_or_insert_with(|| std::time::Instant::now() + DEVICE_OUTBOUND_DRAIN_WAIT);
+                    incoming.blocked = Some(AdmissionBlock::DeviceOutboundDrain(deadline));
                     match parked {
                         Some(parked) => self.parked.insert(position, (incoming, parked)),
                         None => self.pending.insert(position, incoming),
@@ -6505,6 +6645,7 @@ impl<'a> Worker<'a> {
     fn service_store(&mut self) -> Result<bool> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
+        let had_device_outbound_waiter = self.has_device_outbound_waiter();
         let Some(store) = self.store.as_mut() else {
             return Ok(false);
         };
@@ -6602,7 +6743,7 @@ impl<'a> Worker<'a> {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .is_sleeping;
-                    if self.draining_for_sleep || is_sleeping {
+                    if self.draining_for_sleep || is_sleeping || had_device_outbound_waiter {
                         store.export_refused(export, flare_selene::ExportRefusal::Busy);
                     } else {
                         let next = next_admission(&self.scheduler, &self.parked, &self.pending);
@@ -6636,7 +6777,8 @@ impl<'a> Worker<'a> {
         for key in self.scheduler.take_reused() {
             store.reused(key);
         }
-        if released || fetched {
+        let outbound_idle = poll_stats.outbound_in_flight == 0 && self.exports.is_empty();
+        if released || fetched || (had_device_outbound_waiter && outbound_idle) {
             for incoming in self
                 .pending
                 .iter_mut()
@@ -6645,6 +6787,7 @@ impl<'a> Worker<'a> {
                 let clear = match incoming.blocked {
                     Some(AdmissionBlock::Capacity(_)) => released,
                     Some(AdmissionBlock::StoreInbound) => fetched,
+                    Some(AdmissionBlock::DeviceOutboundDrain(_)) => released || outbound_idle,
                     Some(AdmissionBlock::GroupLeader(_) | AdmissionBlock::KvMigration) | None => false,
                 };
                 if clear {
@@ -6699,9 +6842,8 @@ impl<'a> Worker<'a> {
         let store_stats = store.stats();
         let current_progress = store_stats.progress;
         self.store_outbound_in_flight = store_stats.outbound_in_flight;
-        let retry = current_progress != self.store_progress;
-        self.store_progress = current_progress;
         if self.draining_for_sleep {
+            self.store_progress = current_progress;
             let _ = self.scheduler.take_publications();
             self.metrics.store(store.stats());
             for handle in requeued {
@@ -6709,6 +6851,24 @@ impl<'a> Worker<'a> {
             }
             return Ok(progress);
         }
+        if had_device_outbound_waiter {
+            // Defer new outbound copy-outs while a VRAM-fitting request is waiting to admit
+            // so newly unpinned VRAM is not immediately re-pinned before `admit_waiting`.
+            // Leave `self.store_progress` untouched so the next full pass still observes
+            // the progress edge for queued `deferred_stores` retries.
+            for publication in self.scheduler.take_publications() {
+                if !self.deferred_copyouts.contains(&publication.id) {
+                    self.deferred_copyouts.push(publication.id);
+                }
+            }
+            self.metrics.store(store.stats());
+            for handle in requeued {
+                self.requeue(handle, false);
+            }
+            return Ok(progress);
+        }
+        let retry = current_progress != self.store_progress;
+        self.store_progress = current_progress;
         let mut pending = Pending::new();
         for publication in self.scheduler.take_publications() {
             pending.claim(publication, None, true);
@@ -7387,21 +7547,50 @@ fn begin_pool_lookup(
     true
 }
 
+fn admit_planned_with_device_tiering(
+    scheduler: &mut RequestScheduler,
+    spec: RequestSpec,
+    plan: crate::scheduler::AdmissionPlan,
+    inbound: Option<crate::scheduler::InboundRequest>,
+    accounting: Option<crate::scheduler::CheckpointAccounting>,
+    defer_on_outbound_vram_pins: bool,
+) -> Result<DeviceTieredAdmission> {
+    if defer_on_outbound_vram_pins
+        && scheduler.device_vram_blocked_by_idle_pins(&spec, &plan, inbound.as_ref())
+    {
+        return Ok(DeviceTieredAdmission::DeferredDeviceOutbound);
+    }
+    Ok(DeviceTieredAdmission::Admitted(
+        scheduler.admit_planned_with_checkpoint_accounting(spec, plan, inbound, accounting)?,
+    ))
+}
+
 fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
     core_parameters: &crate::model::CoreParameters,
     cache_salt: Option<&str>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
-) -> Result<RequestHandle> {
+    defer_on_outbound_vram_pins: bool,
+) -> Result<HostAdmission> {
     let plan = scheduler.plan_admission_with_core_parameters_and_salt(
         &spec,
         core_parameters,
         cache_salt,
     )?;
-    Ok(scheduler
-        .admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?
-        .handle)
+    match admit_planned_with_device_tiering(
+        scheduler,
+        spec,
+        plan,
+        None,
+        accounting,
+        defer_on_outbound_vram_pins,
+    )? {
+        DeviceTieredAdmission::Admitted(admitted) => {
+            Ok(HostAdmission::Admitted(admitted.handle, None))
+        }
+        DeviceTieredAdmission::DeferredDeviceOutbound => Ok(HostAdmission::DeferredDeviceOutbound),
+    }
 }
 
 /// Estimated GPU prefill nanoseconds saved by starting at `candidate_tokens` instead of
@@ -7536,6 +7725,7 @@ fn admit_with_host_store(
     row_restore_latency: &mut RowRestoreLatency,
     metrics: &super::metrics::Metrics,
     restore_wait: &mut RestoreWait,
+    defer_on_outbound_vram_pins: bool,
 ) -> Result<HostAdmission> {
     let HostAdmissionProbe {
         spec,
@@ -7567,16 +7757,21 @@ fn admit_with_host_store(
     let result = (|| {
         use crate::offload::LookupOutcome;
         if plan.resident_tokens() == plan.history().token_count() {
-            return Ok(HostAdmission::Admitted(
-                scheduler.admit_planned_with_checkpoint_accounting(
-                    spec,
-                    plan,
-                    None,
-                    accounting.clone(),
-                )?
-                .handle,
+            return match admit_planned_with_device_tiering(
+                scheduler,
+                spec,
+                plan,
                 None,
-            ));
+                accounting.clone(),
+                defer_on_outbound_vram_pins,
+            )? {
+                DeviceTieredAdmission::Admitted(admitted) => {
+                    Ok(HostAdmission::Admitted(admitted.handle, None))
+                }
+                DeviceTieredAdmission::DeferredDeviceOutbound => {
+                    Ok(HostAdmission::DeferredDeviceOutbound)
+                }
+            };
         }
         let conditioned_inputs = conditioned_inputs_from_images(conditioned_images);
         let mut outcome = LookupOutcome::NoMatch;
@@ -7649,17 +7844,24 @@ fn admit_with_host_store(
             }
         };
         let Some((hit, source, transfer_seconds, prefill_saved_seconds)) = selected else {
-            let handle = scheduler.admit_planned_with_checkpoint_accounting(
+            let admitted = match admit_planned_with_device_tiering(
+                scheduler,
                 spec,
                 plan,
                 None,
                 accounting.clone(),
-            )?
-            .handle;
+                defer_on_outbound_vram_pins,
+            )? {
+                DeviceTieredAdmission::Admitted(admitted) => admitted,
+                DeviceTieredAdmission::DeferredDeviceOutbound => {
+                    return Ok(HostAdmission::DeferredDeviceOutbound);
+                }
+            };
+            let handle = admitted.handle;
             // Lookups and cost histograms count once per admitted request, not per waiting probe.
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
-            return Ok(HostAdmission::Admitted(handle, Some(outcome)));
+            return Ok(HostAdmission::Admitted(admitted.handle, Some(outcome)));
         };
         if !scheduler.has_inbound_ticket(&hit.key) && !store.can_fetch(&hit) {
             if store.inbound_in_flight() > 0
@@ -7668,17 +7870,24 @@ fn admit_with_host_store(
                 return Ok(HostAdmission::DeferredStoreInbound);
             }
             restore_wait.retry_at = None;
-            let handle = scheduler.admit_planned_with_checkpoint_accounting(
+            let admitted = match admit_planned_with_device_tiering(
+                scheduler,
                 spec,
                 plan,
                 None,
                 accounting.clone(),
-            )?
-            .handle;
+                defer_on_outbound_vram_pins,
+            )? {
+                DeviceTieredAdmission::Admitted(admitted) => admitted,
+                DeviceTieredAdmission::DeferredDeviceOutbound => {
+                    return Ok(HostAdmission::DeferredDeviceOutbound);
+                }
+            };
+            let handle = admitted.handle;
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
             return Ok(HostAdmission::Admitted(
-                handle,
+                admitted.handle,
                 Some(LookupOutcome::EnqueueRejected),
             ));
         }
@@ -7687,13 +7896,18 @@ fn admit_with_host_store(
             consumed_tokens: hit.consumed_tokens,
             pages: hit.pages,
         };
-        let admitted = match scheduler.admit_planned_with_checkpoint_accounting(
+        let admitted = match admit_planned_with_device_tiering(
+            scheduler,
             spec.clone(),
             plan,
             Some(inbound),
             accounting.clone(),
+            defer_on_outbound_vram_pins,
         ) {
-            Ok(admitted) => admitted,
+            Ok(DeviceTieredAdmission::Admitted(admitted)) => admitted,
+            Ok(DeviceTieredAdmission::DeferredDeviceOutbound) => {
+                return Ok(HostAdmission::DeferredDeviceOutbound);
+            }
             Err(Error::Admission(AdmissionError::Capacity(failure))) => {
                 // Resource holders may release snapshot backing without another admission.
                 // Bound that wait by the same restore advantage used for fetch gating.
@@ -7703,13 +7917,22 @@ fn admit_with_host_store(
                     return Err(Error::Admission(AdmissionError::Capacity(failure)));
                 }
                 restore_wait.retry_at = None;
-                let handle = admit_with_checkpoint_accounting(
+                let handle = match admit_with_checkpoint_accounting(
                     scheduler,
                     spec,
                     core_parameters,
                     cache_salt,
                     accounting.clone(),
-                )?;
+                    defer_on_outbound_vram_pins,
+                )? {
+                    HostAdmission::Admitted(handle, _) => handle,
+                    HostAdmission::DeferredDeviceOutbound => {
+                        return Ok(HostAdmission::DeferredDeviceOutbound);
+                    }
+                    HostAdmission::DeferredStoreInbound => {
+                        return Ok(HostAdmission::DeferredStoreInbound);
+                    }
+                };
                 record_cost_samples(&cost_samples);
                 scheduler.record_host_lookup();
                 return Ok(HostAdmission::Admitted(
@@ -7740,14 +7963,21 @@ fn admit_with_host_store(
             // No event follows a rejected fetch; this request is the ticket's only
             // waiter, so retire it and admit the request again without the store.
             scheduler.finish_inbound(key, false)?;
-            return admit_with_checkpoint_accounting(
+            return match admit_with_checkpoint_accounting(
                 scheduler,
                 spec,
                 core_parameters,
                 cache_salt,
                 Some(admitted_accounting),
-            )
-            .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
+                defer_on_outbound_vram_pins,
+            )? {
+                HostAdmission::Admitted(handle, _) => Ok(HostAdmission::Admitted(
+                    handle,
+                    Some(LookupOutcome::EnqueueRejected),
+                )),
+                HostAdmission::DeferredDeviceOutbound => Ok(HostAdmission::DeferredDeviceOutbound),
+                HostAdmission::DeferredStoreInbound => Ok(HostAdmission::DeferredStoreInbound),
+            };
         }
         Ok(HostAdmission::Admitted(
             admitted.handle,
@@ -8151,6 +8381,8 @@ mod tests {
             prompt_score_end: 0,
             prompt_scored: 0,
             blocked: None,
+            device_outbound_deadline: None,
+            device_outbound_waited: false,
             pool_lookup: None,
             pool_lookup_started: None,
             pool_lookup_reissued: false,

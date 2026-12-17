@@ -680,6 +680,15 @@ accepts, so rejected requests never mutate VRAM:
   whose use during the copy has not completed, keeps its source pages, and its
   destination pages return to `free_pages`. A failed batch returns destination
   pages only when the copy stream confirmed drain; otherwise they stay withheld.
+- **Outbound offload pin coordination:** when the scheduler is idle on a
+  two-tier pool and an incoming request's private tail fits within the VRAM
+  tier (`tail_pages <= device_pages`), unpinned free/reclaimable VRAM cannot
+  cover it, and releasing unrelated outbound-pinned device pages makes the tail
+  fit, admission defers (`DeviceOutboundDrain`, bounded by a 5 s one-shot wait
+  and cleared immediately if another request makes the scheduler busy),
+  elevates the background offload copy gate to urgent, and suppresses new
+  outbound pins (preserving `store_progress` retry edges) until those transfers
+  unpin so the request admits into VRAM instead of spilling into host RAM.
 - **Formal lifecycle verification:** `verification/helios-lifecycle/KvMigration.tla`
   and `helios/src/scheduler/kv_migration_lifecycle_tests.rs` check page
   ownership, pin/quiescence gating, snapshot-alias disjointness, and rollback
