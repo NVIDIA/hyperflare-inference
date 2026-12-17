@@ -103,6 +103,8 @@ pub(super) struct RankVmmState {
     peer_readers: HashMap<u64, Vec<(usize, i32)>>,
     persistent_worker: Option<Arc<PersistentWorkerRuntime>>,
     async_transfers: Vec<Arc<AsyncTransferRuntime>>,
+    /// Weak reference so `RankVmmState` never extends `Controller` past `release_grammar_delivery`.
+    grammar_delivery: Option<Weak<crate::grammar_delivery::Controller>>,
     wake_tuning_graphs: Vec<WakeTuningGraph>,
     has_non_vmm_device_allocations: bool,
     fixed_allocations: Vec<FixedVmmAllocation>,
@@ -182,6 +184,10 @@ impl RankVmmState {
             peer_readers: rank.peer_readers.clone(),
             persistent_worker: rank.persistent_worker.clone(),
             async_transfers: rank.async_transfers.clone(),
+            grammar_delivery: rank
+                .grammar_delivery
+                .as_ref()
+                .map(|binding| Arc::downgrade(&binding.controller)),
             wake_tuning_graphs,
             has_non_vmm_device_allocations,
             fixed_allocations,
@@ -208,6 +214,7 @@ impl RankVmmState {
     /// currently mapped VMM range during `NativeResources` teardown.
     pub(super) fn take_teardown_mappings(&mut self) -> Vec<(u64, usize)> {
         self.poisoned = true;
+        self.grammar_delivery = None;
         self.wake_tuning_graphs.clear();
         self.host_backups.clear();
         self.tuning_backups.clear();
@@ -580,6 +587,9 @@ impl RankVmmState {
             }
             Ok::<(), Error>(())
         };
+        if unmapped_any {
+            self.invalidate_grammar_delivery_device_index();
+        }
         if let Err(err) = unmap_result {
             if unmapped_any {
                 self.poisoned = true;
@@ -861,7 +871,14 @@ impl RankVmmState {
         Ok((WakeOutcome { restored_bytes }, staged))
     }
 
+    fn invalidate_grammar_delivery_device_index(&self) {
+        if let Some(controller) = self.grammar_delivery.as_ref().and_then(Weak::upgrade) {
+            controller.invalidate_device_row_mask_index();
+        }
+    }
+
     fn commit_wake(&mut self) {
+        self.invalidate_grammar_delivery_device_index();
         self.host_backups.clear();
         self.tuning_backups.clear();
         self.host_backup_bytes = 0;
@@ -2576,6 +2593,7 @@ mod tests {
             peer_readers: HashMap::new(),
             persistent_worker: None,
             async_transfers: vec![Arc::clone(&channel)],
+            grammar_delivery: None,
             wake_tuning_graphs: vec![
                 WakeTuningGraph {
                     name: "test_pool_init".into(),
@@ -3217,6 +3235,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             peer_readers: HashMap::new(),
             persistent_worker: Some(Arc::clone(&persistent_worker)),
             async_transfers: Vec::new(),
+            grammar_delivery: None,
             wake_tuning_graphs: Vec::new(),
             has_non_vmm_device_allocations: false,
             fixed_allocations: vec![FixedVmmAllocation {
@@ -3626,6 +3645,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             peer_readers: HashMap::new(),
             persistent_worker: None,
             async_transfers: Vec::new(),
+            grammar_delivery: None,
             wake_tuning_graphs: Vec::new(),
             has_non_vmm_device_allocations: false,
             fixed_allocations: vec![FixedVmmAllocation {
@@ -3764,5 +3784,377 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
         guard.cleanup_checked().unwrap();
+    }
+
+    #[test]
+    fn live_cuda_vmm_sleep_wake_invalidates_grammar_delivery_unconstrained_index() {
+        use crate::cuda::Stream;
+        use crate::execution::{
+            BufferDescriptor, Dtype, ExecutionManifest, GraphDescriptor, GraphKind, SamplingMode,
+        };
+        use crate::grammar_delivery::{Binding, Controller, Descriptor, Transfers, mailbox_words};
+        use crate::runtime_core::driver::{
+            Access, CU_DEVICE_ATTRIBUTE_INTEGRATED, CopyEndpoint, CopyParams,
+        };
+        use std::ffi::c_void;
+
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+
+        let driver = Arc::new(Driver::load().unwrap());
+        let mut device = 0i32;
+        let mut context = null_mut();
+        let mut integrated = 0i32;
+        let mut granularity = 0usize;
+        let props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location { kind: 1, device: 0 },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(INTEGRATED)",
+                    (driver.device_attribute)(&mut integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, device),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity",
+                    (driver.granularity)(&mut granularity, &props, 0),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxCreate", (driver.context_create)(&mut context, 0, device))
+                .unwrap();
+        }
+        let integrated = integrated != 0;
+        let slab_bytes = granularity.max(2 * 1024 * 1024);
+        let max_packed_rows = 4usize;
+        let mask_words = 4usize;
+        let req_cap = 1usize;
+        let commit_cap = 4usize;
+        let rmi_bytes = max_packed_rows * std::mem::size_of::<i32>();
+        let masks_bytes = max_packed_rows * mask_words * std::mem::size_of::<i32>();
+        let mb_words = mailbox_words(req_cap, commit_cap).unwrap();
+        let mb_bytes = mb_words * std::mem::size_of::<i64>();
+        let rmi_offset = 0u64;
+        let masks_offset = 256u64;
+
+        let mut slab_va = 0u64;
+        let mut snap_rmi = 0u64;
+        let mut ready_event = null_mut();
+        let mut graph = null_mut();
+        let mut graph_exec = null_mut();
+        let mut wait_node = null_mut();
+        let mut copy_node = null_mut();
+
+        let ctx_usize = context as usize;
+        let model_stream = Stream::open(ctx_usize, device).unwrap();
+        let inputs_ready = model_stream.event().unwrap();
+        let mut mailbox_host_buf = model_stream.mapped_host_buffer(mb_bytes).unwrap();
+        mailbox_host_buf.bytes_mut().fill(0);
+        let mailbox_dev_addr = model_stream.mapped_address(&mailbox_host_buf).unwrap();
+
+        unsafe {
+            driver
+                .check("cuCtxSetCurrent", (driver.context_set)(context))
+                .unwrap();
+            driver
+                .check(
+                    "cuMemAddressReserve",
+                    (driver.reserve)(&mut slab_va, slab_bytes, granularity, 0, 0),
+                )
+                .unwrap();
+            let mut physical = 0u64;
+            driver
+                .check(
+                    "cuMemCreate",
+                    (driver.physical_create)(&mut physical, slab_bytes, &props, 0),
+                )
+                .unwrap();
+            let map_rc = (driver.map)(slab_va, slab_bytes, 0, physical, 0);
+            (driver.physical_release)(physical);
+            driver.check("cuMemMap", map_rc).unwrap();
+            let access = Access {
+                location: Location { kind: 1, device },
+                flags: 3,
+            };
+            driver
+                .check("cuMemSetAccess", (driver.access)(slab_va, slab_bytes, &access, 1))
+                .unwrap();
+            driver
+                .check("cuMemsetD8(slab)", (driver.zero)(slab_va, 0, slab_bytes))
+                .unwrap();
+
+            driver
+                .check("cuMemAlloc(snap_rmi)", (driver.allocate)(&mut snap_rmi, rmi_bytes))
+                .unwrap();
+            driver
+                .check("cuEventCreate", (driver.event_create)(&mut ready_event, 0x2))
+                .unwrap();
+            driver
+                .check("cuGraphCreate", (driver.graph_create)(&mut graph, 0))
+                .unwrap();
+            driver
+                .check(
+                    "cuGraphAddEventWaitNode",
+                    (driver.graph_event_wait)(&mut wait_node, graph, std::ptr::null(), 0, ready_event),
+                )
+                .unwrap();
+            let dev_ep = |ptr: u64| CopyEndpoint {
+                x: 0,
+                y: 0,
+                z: 0,
+                lod: 0,
+                memory_type: 2,
+                host: null_mut(),
+                device: ptr,
+                array: null_mut(),
+                reserved: null_mut(),
+                pitch: 0,
+                height: 0,
+            };
+            let rmi_copy = CopyParams {
+                source: dev_ep(slab_va + rmi_offset),
+                destination: dev_ep(snap_rmi),
+                width: rmi_bytes,
+                height: 1,
+                depth: 1,
+            };
+            driver
+                .check(
+                    "cuGraphAddMemcpyNode",
+                    (driver.graph_copy)(&mut copy_node, graph, &wait_node, 1, &rmi_copy, context),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (driver.graph_instantiate)(&mut graph_exec, graph, 0),
+                )
+                .unwrap();
+        }
+
+        let desc = Descriptor {
+            mailbox_buffer: "grammar_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows,
+            mask_words,
+            commit_token_capacity: commit_cap,
+            readiness_interval: None,
+        };
+        let gd_controller = Controller::new(desc, req_cap, commit_cap, ctx_usize, device).unwrap();
+        let binding = Binding {
+            controller: Arc::clone(&gd_controller),
+            event: ready_event as usize,
+        };
+        let manifest = ExecutionManifest {
+            abi_version: 6,
+            completion_token_capacity: commit_cap,
+            context: ctx_usize,
+            device,
+            max_active: req_cap,
+            input_frame_bytes: 16,
+            buffers: vec![
+                BufferDescriptor {
+                    name: "grammar_mailbox".into(),
+                    address: mailbox_dev_addr,
+                    nbytes: mb_bytes,
+                    dtype: Dtype::Int64,
+                    shape: vec![mb_words],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "grammar_row_mask_index".into(),
+                    address: (slab_va + rmi_offset) as usize,
+                    nbytes: rmi_bytes,
+                    dtype: Dtype::Int32,
+                    shape: vec![max_packed_rows],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "grammar_masks".into(),
+                    address: (slab_va + masks_offset) as usize,
+                    nbytes: masks_bytes,
+                    dtype: Dtype::Int32,
+                    shape: vec![max_packed_rows, mask_words],
+                    strides: vec![mask_words, 1],
+                },
+            ],
+            graphs: vec![GraphDescriptor {
+                name: "spec".into(),
+                kind: GraphKind::Speculative,
+                sampling_mode: SamplingMode::General,
+                handle: graph_exec as usize,
+                batch_capacity: 1,
+                token_capacity: 4,
+                packed_token_capacity: 4,
+                prefill_capacity: 0,
+                draft_tokens: 3,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                output_bindings: vec![],
+                tuned_bindings: vec![],
+                grammar_delivery: true,
+            }],
+            collectives: None,
+            async_transfers: None,
+            engram: None,
+            grammar_delivery: Some(binding.clone()),
+            cache: None,
+            offload: None,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            peer_copy_graphs: vec![],
+            video_outputs: vec![],
+            tuning_graphs: vec![],
+            persistent_workers: vec![],
+        };
+        let mut transfers = Transfers::new(binding, &manifest, false).unwrap();
+
+        let reload_path = std::env::temp_dir().join(format!("flare_gd_vmm_test_{}.bin", std::process::id()));
+        std::fs::write(&reload_path, b"").unwrap();
+        let mut allocation_bases = HashMap::new();
+        allocation_bases.insert("grammar_state".to_owned(), slab_va);
+        let mut active_mappings = HashMap::new();
+        active_mappings.insert("grammar_state".to_owned(), vec![(slab_va, slab_bytes)]);
+        let vmm = Arc::new(Mutex::new(RankVmmState {
+            driver: Arc::clone(&driver),
+            context,
+            execution_context: context,
+            device,
+            rank: 0,
+            integrated,
+            multi_host: false,
+            peer_readers: HashMap::new(),
+            persistent_worker: None,
+            async_transfers: Vec::new(),
+            grammar_delivery: Some(Arc::downgrade(&gd_controller)),
+            wake_tuning_graphs: Vec::new(),
+            has_non_vmm_device_allocations: false,
+            fixed_allocations: vec![FixedVmmAllocation {
+                name: "grammar_state".into(),
+                address: slab_va,
+                nbytes: slab_bytes,
+                pinned: false,
+                preserve_in_level1: false,
+                zero_on_level2_wake: true,
+            }],
+            shared_cache: None,
+            allocation_bases,
+            reload_plan: Some(DeviceReloadPlan {
+                source_path: reload_path.clone(),
+                device_plan: DeviceLoadPlan::empty(),
+                relocations: Vec::new(),
+                capacity_target: None,
+                tuning_output_spans: Vec::new(),
+            }),
+            active_mappings,
+            sleeping_level: None,
+            poisoned: false,
+            undrained_wake_work: false,
+            reclaimed_bytes: 0,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+            host_backups: Vec::new(),
+            tuning_backups: Vec::new(),
+        }));
+        let sleep_controller = ModelSleepController::new(vec![Arc::downgrade(&vmm)]);
+
+        let run_unconstrained = |transfers: &mut Transfers, seq: u64| -> Vec<i32> {
+            gd_controller.stage_step_hint(seq, 0);
+            model_stream.record(&inputs_ready).unwrap();
+            transfers.enqueue(seq, 4, &inputs_ready, None).unwrap();
+            model_stream.launch(graph_exec as usize).unwrap();
+            model_stream.synchronize().unwrap();
+            transfers.finish(seq).unwrap();
+            let mut host_rmi = vec![0i32; max_packed_rows];
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyDtoH(snap_rmi)",
+                        (driver.download)(host_rmi.as_mut_ptr() as *mut c_void, snap_rmi, rmi_bytes),
+                    )
+                    .unwrap();
+            }
+            host_rmi
+        };
+
+        // 1. Pre-sleep unconstrained steps populate `dev_rmi` with `-1` and warm the fast-path cache.
+        assert_eq!(run_unconstrained(&mut transfers, 1), vec![-1; max_packed_rows]);
+        assert_eq!(run_unconstrained(&mut transfers, 2), vec![-1; max_packed_rows]);
+        let epoch_before_sleep = gd_controller.device_index_epoch();
+
+        // 2. Real VMM sleep + wake unmaps `grammar_state` and re-zeros `dev_rmi` to `0`.
+        let sleep_level = sleep_controller.default_sleep_level();
+        sleep_controller.sleep(sleep_level).unwrap();
+        sleep_controller.wake().unwrap();
+        assert!(gd_controller.device_index_epoch() > epoch_before_sleep);
+
+        let mut raw_after_wake = vec![-1i32; max_packed_rows];
+        unsafe {
+            driver
+                .check("cuCtxSetCurrent(verify)", (driver.context_set)(context))
+                .unwrap();
+            driver
+                .check(
+                    "cuMemcpyDtoH(raw_after_wake)",
+                    (driver.download)(
+                        raw_after_wake.as_mut_ptr() as *mut c_void,
+                        slab_va + rmi_offset,
+                        rmi_bytes,
+                    ),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            raw_after_wake,
+            vec![0; max_packed_rows],
+            "VMM wake must zero device row_mask_index_buffer, reproducing the bug precondition"
+        );
+
+        // 3. First unconstrained frame after wake MUST re-upload `-1` rather than leaving `0`.
+        assert_eq!(run_unconstrained(&mut transfers, 3), vec![-1; max_packed_rows]);
+        // 4. Subsequent unconstrained frame continues working on the re-warmed fast path.
+        assert_eq!(run_unconstrained(&mut transfers, 4), vec![-1; max_packed_rows]);
+
+        // 5. Dropping `transfers` and `gd_controller` drops the last strong `Controller` reference
+        //    even while `vmm` still exists (Weak handle never delays teardown).
+        let weak_gd = Arc::downgrade(&gd_controller);
+        drop(transfers);
+        drop(manifest);
+        drop(gd_controller);
+        assert!(weak_gd.upgrade().is_none());
+
+        unsafe {
+            driver
+                .check("cuCtxSetCurrent(cleanup)", (driver.context_set)(context))
+                .unwrap();
+            let remaining = vmm.lock().unwrap().take_teardown_mappings();
+            for (addr, len) in remaining {
+                let _ = (driver.unmap)(addr, len);
+            }
+            let _ = (driver.release_address)(slab_va, slab_bytes);
+            let _ = (driver.free)(snap_rmi);
+            let _ = (driver.executable_destroy)(graph_exec);
+            let _ = (driver.graph_destroy)(graph);
+            let _ = (driver.event_destroy)(ready_event);
+            drop(inputs_ready);
+            drop(mailbox_host_buf);
+            drop(model_stream);
+            let _ = (driver.context_destroy)(context);
+        let _ = std::fs::remove_file(&reload_path);
+        }
     }
 }
