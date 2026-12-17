@@ -58,7 +58,30 @@ def _keep_reserve(plan, usage) -> None:
                             f"[memory] reserve requires {plan.reserve_bytes / gib:.1f} GiB.")
 
 
-def _server_options(configuration, model, plan) -> dict:
+def _audio_input_body_bytes(recipe, prepared) -> int:
+    """Return HTTP request body headroom needed for reference-audio uploads when declared."""
+    declared = int(getattr(recipe, "audio_bytes", 0) or 0)
+    local = getattr(prepared, "model", prepared)
+    contract = (getattr(local, "server_config", None) or {}).get("model_contract") or {}
+    audio_input = contract.get("audio_input") or {}
+    max_samples = int(audio_input.get("max_samples") or 0)
+    if max_samples > 0:
+        channels = max(1, int(audio_input.get("channels") or 1))
+        # Reserve space for uncompressed float32/PCM WAV + multipart framing overhead (minimum 16 MiB).
+        declared = max(declared, 16 << 20, max_samples * channels * 8)
+    return declared
+
+
+def _apply_prepared_body_limit(options: dict, plan, prepared) -> dict:
+    """Refresh max_body_bytes once preparation has populated model_contract.audio_input."""
+    extra = _audio_input_body_bytes(plan.recipe, prepared)
+    if extra > 0:
+        base = plan.max_images * plan.recipe.image_bytes + plan.declared_context * _BODY_BYTES_PER_TOKEN
+        options["max_body_bytes"] = min(_MAX_BODY_BYTES, max(options["max_body_bytes"], base + extra))
+    return options
+
+
+def _server_options(configuration, model, plan, *, prepared=None) -> dict:
     """Derive native server settings independently of preparation's physical KV backing."""
     recipe, checkpoint = plan.recipe, plan.checkpoint
     return {
@@ -68,7 +91,9 @@ def _server_options(configuration, model, plan) -> dict:
         "queue_capacity": 4 * plan.concurrency, "frontend_workers": plan.concurrency,
         "max_body_bytes": min(
             _MAX_BODY_BYTES,
-            plan.max_images * recipe.image_bytes + plan.declared_context * _BODY_BYTES_PER_TOKEN,
+            plan.max_images * recipe.image_bytes
+            + plan.declared_context * _BODY_BYTES_PER_TOKEN
+            + _audio_input_body_bytes(recipe, prepared),
         ),
         "context_hint": "context is limited by the checkpoint and available cache capacity",
         "capacity_hint": "--max-concurrency sets the request limit; a lower [memory] reserve leaves more KV pages",
@@ -1057,6 +1082,7 @@ def _export_hosts(args, *, destination=None):
                     kernel_cache=configuration.directory("kernel_cache"), progress=progress,
                     retain_graphs=True, core_storage=storage, ranks=rendezvous)
         with prepared:
+            _apply_prepared_body_limit(options, plan, prepared)
             with phase(progress, "Export native cores", live=False) as stage:
                 from ignition.preparation.rebuild_manifest import from_plan
 
@@ -1152,7 +1178,7 @@ def _prepare(args, *, destination=None):
         with prepared:
             usage = model.recipe.usage(prepared)
             _keep_reserve(plan, usage)
-            options = _server_options(configuration, model, plan)
+            options = _server_options(configuration, model, plan, prepared=prepared)
             from ignition.preparation.model_core import export_core
 
             publisher = _publisher(configuration, args, model, hub_cache)
@@ -1285,6 +1311,7 @@ def debug_serve(args) -> int:
             model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
             kernel_cache=configuration.directory("kernel_cache"), progress=progress,
             **preparation_options)
+    _apply_prepared_body_limit(options, plan, prepared)
     if plan.speculation is not None and plan.speculation.packed_verification:
         local_model = prepared.model if hasattr(prepared, "model") else prepared
         if not any(

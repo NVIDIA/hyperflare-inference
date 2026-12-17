@@ -169,18 +169,19 @@ fn sampling_ranges(value: wire::SamplingRanges) -> Result<crate::model::Sampling
 
 #[cfg(test)]
 pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_json::Value> {
-    frontend_settings_for(value, false)
+    frontend_settings_for(value, false, false)
 }
 
 pub(super) fn frontend_settings_for(
     value: wire::FrontendSettings,
     diffusion: bool,
+    speech_only: bool,
 ) -> Result<serde_json::Value> {
     let encoder = wire::PromptEncoder::try_from(value.prompt_encoder)
         .map_err(|_| invalid("unsupported prompt encoder"))?;
-    if !diffusion && encoder == wire::PromptEncoder::PromptRawText {
+    if !diffusion && !speech_only && encoder == wire::PromptEncoder::PromptRawText {
         return Err(invalid(
-            "raw text prompt encoding is only supported for diffusion models",
+            "raw text prompt encoding is only supported for diffusion or speech-only models",
         ));
     }
     let tokens = required(value.tokenizer, "tokenizer settings")?;
@@ -2674,9 +2675,23 @@ mod payload_tests {
                 ..Default::default()
             },
             false,
+            false,
         ).is_err());
+        // Speech-only AR TTS cores accept PromptRawText, while still requiring non-empty eos_token_ids.
+        assert!(frontend_settings_for(raw_frontend.clone(), false, true).is_err());
+        let speech_decoded = frontend_settings_for(
+            wire::FrontendSettings {
+                eos_token_ids: vec![2150],
+                ..raw_frontend.clone()
+            },
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(speech_decoded["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
+        assert_eq!(speech_decoded["eos_token_ids"], serde_json::json!([2150]));
         // Diffusion cores accept PromptRawText and empty eos_token_ids.
-        let decoded = frontend_settings_for(raw_frontend, true).unwrap();
+        let decoded = frontend_settings_for(raw_frontend, true, false).unwrap();
         assert_eq!(decoded["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
         assert_eq!(decoded["eos_token_ids"], serde_json::json!([]));
 
