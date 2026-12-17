@@ -157,7 +157,7 @@ impl Checkpoint {
     pub(crate) fn preserves_boundary(&self) -> bool {
         self.preserve_boundary
     }
-    #[cfg(test)]
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn last_use_fence(&self) -> Fence {
         self.last_use
     }
@@ -260,6 +260,9 @@ pub struct PrefixCheckpointCache {
     /// Monotonic GDSF inflation clock (ns per freed VRAM page) advanced on leaf
     /// evictions so recomputation value and recency unify without turnover cliffs.
     inflation_l: u128,
+    /// Monotonic counter advanced whenever checkpoint publication, readiness, unpinning, or
+    /// page remapping could expose a newly demotable idle device checkpoint.
+    demotion_epoch: u64,
 }
 
 impl PrefixCheckpointCache {
@@ -292,6 +295,7 @@ impl PrefixCheckpointCache {
             pinned_tail_pages: 0,
             direct_pinned_checkpoints: 0,
             inflation_l: 0,
+            demotion_epoch: 0,
         })
     }
 
@@ -305,6 +309,7 @@ impl PrefixCheckpointCache {
             self.unready_checkpoints += 1;
         }
         self.tail_pages += node.tail_pages.len();
+        self.demotion_epoch = self.demotion_epoch.wrapping_add(1);
     }
 
     /// Remove a checkpoint leaving `nodes` from the counts `stats` reports.
@@ -757,6 +762,7 @@ impl PrefixCheckpointCache {
             ancestor_node.pins -= 1;
             if ancestor_node.pins == 0 {
                 self.pinned_tail_pages -= ancestor_node.tail_pages.len();
+                self.demotion_epoch = self.demotion_epoch.wrapping_add(1);
             }
         }
         Ok(())
@@ -921,6 +927,55 @@ impl PrefixCheckpointCache {
             .sum()
     }
 
+    /// Selects the nearest ready, GPU-quiescent ancestor in `leaf`'s chain (from leaf toward root)
+    /// that holds at least one host VMM page (`page_id >= device_pages`) and whose pin count
+    /// matches `expected_pins(id)` (e.g. held solely by live requests with no external host-store
+    /// copy-out or inbound restore pins).
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn promotable_host_checkpoint_matching_pins(
+        &self,
+        leaf: CheckpointId,
+        device_pages: u32,
+        mut expected_pins: impl FnMut(CheckpointId) -> u64,
+    ) -> Option<(CheckpointId, u64)> {
+        let chain = self.chain(leaf).ok()?;
+        chain.into_iter().find_map(|id| {
+            let node = &self.nodes[&id];
+            let expected = expected_pins(id);
+            (node.ready
+                && node.pins == expected
+                && node.last_use <= self.completed
+                && node.tail_pages.iter().any(|p| p.0 >= device_pages))
+            .then_some((id, expected))
+        })
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn idle_cached_pages(&self) -> usize {
+        self.tail_pages.saturating_sub(self.pinned_tail_pages)
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn demotion_epoch(&self) -> u64 {
+        self.demotion_epoch
+    }
+
+    /// Earliest GPU completion fence at which any currently unpinned, ready, non-quiescent
+    /// checkpoint holding device pages becomes eligible for demotion.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn next_quiescent_device_demotion_fence(&self, device_pages: u32) -> Option<Fence> {
+        self.nodes
+            .values()
+            .filter(|node| {
+                node.ready
+                    && node.pins == 0
+                    && node.last_use > self.completed
+                    && node.tail_pages.iter().any(|p| p.0 < device_pages)
+            })
+            .map(|node| node.last_use)
+            .min()
+    }
+
     /// Atomically replaces physical page IDs owned by an idle, unpinned, GPU-quiescent
     /// checkpoint after its KV planes have been copied to the destination page slots.
     pub fn remap_tail_pages(
@@ -935,6 +990,34 @@ impl PrefixCheckpointCache {
         if !node.ready || node.pins != 0 || node.last_use > self.completed {
             return Err("cannot remap pages of an active, pinned, or unreadied checkpoint".into());
         }
+        self.apply_tail_page_remaps(id, swaps)
+    }
+
+    /// Same as [`Self::remap_tail_pages`], allowing an exact `expected_pins` count when the
+    /// caller simultaneously updates every pinned active request referencing this checkpoint
+    /// while no GPU submission or external copy-out is in flight.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn remap_tail_pages_with_pins(
+        &mut self,
+        id: CheckpointId,
+        swaps: &[(PageId, PageId)],
+        expected_pins: u64,
+    ) -> Result<()> {
+        if swaps.is_empty() {
+            return Ok(());
+        }
+        let node = self.checkpoint(id)?;
+        if !node.ready || node.pins != expected_pins || node.last_use > self.completed {
+            return Err("cannot remap pages of an active, pinned, or unreadied checkpoint".into());
+        }
+        self.apply_tail_page_remaps(id, swaps)
+    }
+
+    fn apply_tail_page_remaps(
+        &mut self,
+        id: CheckpointId,
+        swaps: &[(PageId, PageId)],
+    ) -> Result<()> {
         let mut mapping = HashMap::with_capacity(swaps.len());
         let mut destinations = HashSet::with_capacity(swaps.len());
         for &(old, new) in swaps {
@@ -965,6 +1048,7 @@ impl PrefixCheckpointCache {
                 *page = new;
             }
         }
+        self.demotion_epoch = self.demotion_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -1483,6 +1567,9 @@ impl PrefixCheckpointCache {
         }
         self.unready_checkpoints -= update.published.len();
         self.ready_checkpoints += update.published.len();
+        if !update.published.is_empty() {
+            self.demotion_epoch = self.demotion_epoch.wrapping_add(1);
+        }
         self.retirement.retain(|record| {
             if record.retire_after > completed {
                 return true;

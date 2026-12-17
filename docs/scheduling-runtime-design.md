@@ -593,7 +593,9 @@ Hybrid models combine these requirements; every prepared model shares one
 page-growth policy driven by page size, draft-page headroom, and
 continuation-row extent (never model names or per-model flags). Admission
 reserves the prompt plus one output page (including image/conditioned requests)
-without pre-reserving full output history; reservations grow a page ahead of
+without pre-reserving full output history (on two-tier KV pools, admission may
+demote cold idle checkpoints to leave bounded free VRAM output headroom without
+reserving those pages on the request); reservations grow a page ahead of
 decode rounds, evicting unpinned prefix pages first while admission waits in
 the bounded queue during shortage. Blocked reservations never prevent smaller
 queued requests from using available resources; initial reservations exceeding
@@ -608,7 +610,7 @@ pool end at that length. Image and conditioned requests retain reconstructible
 sources and re-plan image work from the restored endpoint
 ([multimodal identity](gpu-prefix-cache.md#multimodal-identity)).
 
-### Online KV tiering at admission
+### Online KV tiering at admission and between steps
 
 When host-backed CUDA VMM extends the KV pool beyond device VRAM
 (`device_pages < pages`, configured via `RequestScheduler::set_device_pages`),
@@ -620,32 +622,72 @@ page-table remapping via D2D copies during page migration).
 Active requests allocate lowest page IDs first (`BTreeSet::pop_first`), filling
 device VRAM before overflowing into host VMM.
 
-Inter-tier migration runs only on an idle scheduler (`active_request_count() == 0`,
-no pending submissions, `executor.outstanding() == 0`) inside planned admission
-after `can_admit_planned` succeeds, so synchronous plane copies never stall
-concurrent decoders or mutate VRAM for rejected requests:
+Admission-time inter-tier migration runs on an idle scheduler
+(`active_request_count() == 0`, no pending submissions, `executor.outstanding()
+== 0`) inside planned admission after `can_admit_planned` succeeds, so failed
+admissions never mutate VRAM:
 
-- **Subtree-aware coalesced demotion:** `begin_device_demotion_batch_excluding`
-  ranks all idle, unpinned, GPU-quiescent checkpoints holding device pages in a
-  single bottom-up pass that propagates descendant reuse protection and access
-  recency upward (within each protection tier, access recency precedes
-  `child_count > 0` and `RetentionRole`, so every child demotes before its own
-  ancestor while hot session leaves are not demoted ahead of dead sessions'
-  interior checkpoints) while excluding the incoming prefix hit's ancestor chain.
-  The full admission demotion demand coalesces across cold checkpoints into one
+- **Subtree-aware coalesced demotion and output headroom:**
+  `begin_device_demotion_batch_excluding` ranks all idle, unpinned,
+  GPU-quiescent checkpoints holding device pages in a single bottom-up pass that
+  propagates descendant reuse protection and access recency upward (within each
+  protection tier, access recency precedes `child_count > 0` and
+  `RetentionRole`, so every child demotes before its own ancestor while hot
+  session leaves are not demoted ahead of dead sessions' interior checkpoints)
+  while excluding the incoming prefix hit's ancestor chain. The admission
+  demotion target covers `tail_pages + promotable_host_pages +
+  output_headroom_pages` (capped at `device_page_capacity()`), where
+  `output_headroom_pages` clears up to `DEFAULT_KV_DEVICE_OUTPUT_HEADROOM_PAGES`
+  (`16`) extra free device pages—clamped to the request's `execution_limit`—for
+  `growable_output` decode-bound requests (`!spec.prompt_logprobs` and
+  `spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS`, where
+  `MIN_PROMOTE_DECODE_TOKENS = 8`) without pre-reserving those pages on the
+  request, so subsequent page-ahead decode growth lands in VRAM rather than
+  spilling to host VMM. The demand coalesces across cold checkpoints into one
   synchronized plane-copy batch (chunked internally by
   `GraphExecutor::migrate_kv_pages`) targeting unaliased host VMM pages.
-- **Selective promotion on hit:** decode-bound prefix hits
-  (`!spec.prompt_logprobs` and `spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS`,
-  where `MIN_PROMOTE_DECODE_TOKENS = 8`) promote unpinned host VMM prefix pages
-  back into device VRAM while reserving VRAM for the request's private tail
-  pages, then refresh `AdmissionPlan` in place before commit. Short replies
-  (`max_new_tokens < 8`) and `prompt_logprobs` requests attend directly to host
-  VMM pages without bulk promotion.
+- **Selective promotion on hit:** decode-bound prefix hits promote unpinned host
+  VMM prefix pages back into device VRAM while reserving VRAM for the request's
+  private tail pages, then refresh `AdmissionPlan` in place before commit. Short
+  replies (`max_new_tokens < 8`) and `prompt_logprobs` requests attend directly
+  to host VMM pages without bulk promotion or headroom demotion.
+- **Bounded inter-step active KV maintenance:** when requests are active and the
+  GPU pipeline is quiescent (`executor.outstanding() == 0`,
+  `submissions.is_empty()`), `Worker::maintain_active_device_kv` bounds each
+  pass to at most `DEFAULT_KV_DEVICE_OUTPUT_HEADROOM_PAGES` (`16`) pages of
+  demotion and `16` pages of promotion so active decode-bound requests
+  (`!Inbound`, `!Finishing`, not awaiting a terminal `Snapshot`, `!preempted`,
+  `!prompt_logprobs`, `max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS`,
+  `generated_tokens < max_new_tokens`) recover VRAM residency after concurrent
+  peers finish or cold checkpoints become idle. When active decode-bound
+  requests hold promotable host-VMM pages (excluding externally pinned shared
+  checkpoints) or free device VRAM falls below the low watermark (`4` pages)
+  with more than half a page of remaining output budget, cold unpinned
+  checkpoints demote first (exhausted scans are memoized across decode steps
+  until checkpoint state, quiescence fences, or free host pages change). Free
+  VRAM is then assigned in strict priority order: (1) host-VMM `private_pages`
+  (`begin/commit/abort_active_private_promotion`, pre-validating all
+  `(RequestHandle, page_idx, old)` entries atomically before commit), (2)
+  host-VMM `shared_pages` on ready, GPU-quiescent ancestor checkpoints pinned
+  solely by active request slots (`begin/commit/abort_active_prefix_promotion`
+  via `PrefixCheckpointCache::remap_tail_pages_with_pins`, requiring exact
+  pin-count equality so external host-store or restore pins block remapping,
+  and updating every referencing slot's `shared_pages` atomically), and (3)
+  zero-copy metadata rehoming of unused `reserved_pages` onto any remaining
+  free VRAM. Immediately upon committing any active private or prefix
+  promotion, the worker invalidates `model::Inputs`'s incremental `page_tables`
+  upload cursors (`Inputs::invalidate_page_tables_for_slot`) for every remapped
+  slot so the next step upload rewrites the full remapped page table on every
+  rank before freed host pages can be reused. Maintenance `migrate_kv_pages`
+  errors abort with `drained = false` so unconfirmed-drain destination pages
+  stay quarantined and propagate the executor error (matching planned-admission
+  migration, since real executors poison themselves on copy failure).
 - **Formal lifecycle verification:** `verification/helios-lifecycle/KvMigration.tla`
   and `helios/src/scheduler/kv_migration_lifecycle_tests.rs` check page
-  ownership, pin/quiescence gating, snapshot-alias disjointness, and rollback
-  conservation across demotion, promotion, and abort paths.
+  ownership, pin/quiescence gating (including active-slot-pinned prefix
+  promotion under exact pin-count matching), snapshot-alias disjointness, and
+  rollback conservation across demotion, idle and active promotion, and abort
+  paths.
 
 ### Reclaimed snapshot-aliased KV pages (read-side masking contract)
 

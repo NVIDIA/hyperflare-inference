@@ -16388,6 +16388,502 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
 }
 
 #[test]
+fn worker_maintain_active_device_kv_prioritizes_hot_pages_memoizes_and_quarantines_on_error() {
+    struct MaintainKvStubExecutor {
+        manifest: ExecutionManifest,
+        migrations: Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>,
+        fail_next: bool,
+    }
+
+    impl RuntimeExecutor for MaintainKvStubExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+            true
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _graph: usize,
+            _uploads: &[crate::execution::Upload<'_>],
+            _empty: bool,
+            _feedback: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(Some(Fence(1)))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+        fn supports_kv_page_migration(&self) -> bool {
+            true
+        }
+        fn migrate_kv_pages(
+            &mut self,
+            pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        ) -> Result<()> {
+            if self.fail_next {
+                self.fail_next = false;
+                return Err("injected transient migration error".into());
+            }
+            self.migrations.push(pairs.to_vec());
+            Ok(())
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_active = 4;
+    fixture.config.limits.request_slots = 4;
+    fixture.config.limits.max_sequence_tokens = 512;
+    fixture.config.limits.pages = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 16 total pages: [0..4) device VRAM, [4..16) host VMM, 64 tokens/page.
+    worker.scheduler.set_device_pages(4);
+    worker
+        .scheduler
+        .scored_prefill_graphs(&[fixture.config.limits.prefill_chunk_size])
+        .unwrap();
+    let mut exec = MaintainKvStubExecutor {
+        manifest: TimingStubExecutor::new(&fixture.config).manifest,
+        migrations: Vec::new(),
+        fail_next: false,
+    };
+
+    // Publish one idle checkpoint and demote it to host VMM so `idle_cached_pages() > 0` while
+    // zero demotable device checkpoints exist (exercises demotion-exhaustion memoization).
+    let h_seed = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![9; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let mut fence = 1u64;
+    for expected_kind in [GraphKind::Init, GraphKind::Prefill, GraphKind::Snapshot] {
+        let step = worker.scheduler.plan().unwrap();
+        assert_eq!(step.kind, expected_kind);
+        worker.scheduler.commit(&step, Fence(fence)).unwrap();
+        let tok = (expected_kind == GraphKind::Prefill).then_some(5);
+        let frame = completion(&worker, &step, fence, tok);
+        for out in worker
+            .scheduler
+            .complete(Fence(fence), &frame.records, Default::default())
+            .unwrap()
+        {
+            worker
+                .scheduler
+                .published_output(out.request, Fence(fence))
+                .unwrap();
+        }
+        fence += 1;
+    }
+    let _cp_host = worker.scheduler.finish(h_seed).unwrap().unwrap();
+    let demote = worker.scheduler.begin_device_demotion(4).unwrap().unwrap();
+    worker.scheduler.commit_device_demotion(demote).unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 4);
+
+    // Occupy 3 device pages with peer A (128 prompt + 64 output = 3 pages) and 1 device page
+    // with peer C (10 prompt + 50 output = 1 page, stays active through B's prefill) -> 0 free device pages.
+    let h_a = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: (0..128).map(|i| 100 + i).collect(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 64,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let h_c = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: (0..10).map(|i| 200 + i).collect(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 50,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+
+    // Admit decode-bound B (128 prompt + 128 output, growable -> 3 host pages) and a
+    // prompt_logprobs peer P (64 prompt + 64 output -> 2 host pages).
+    let h_b = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: (0..128).map(|i| 300 + i).collect(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: true,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let h_p = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: (0..64).map(|i| 400 + i).collect(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 64,
+            grammar_constrained: false,
+            prompt_logprobs: true,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+
+    // Advance B through Init + Prefill chunks until B holds 2 host private_pages and 1 host reserved_page.
+    while worker.scheduler.request(h_b).unwrap().private_pages().len() < 2 {
+        let step = worker.scheduler.plan().unwrap();
+        worker.scheduler.commit(&step, Fence(fence)).unwrap();
+        let token = match step.kind {
+            GraphKind::Prefill | GraphKind::ScoredPrefill | GraphKind::Decode => Some(7),
+            _ => None,
+        };
+        let frame = completion(&worker, &step, fence, token);
+        for out in worker
+            .scheduler
+            .complete(Fence(fence), &frame.records, Default::default())
+            .unwrap()
+        {
+            worker
+                .scheduler
+                .published_output(out.request, Fence(fence))
+                .unwrap();
+        }
+        fence += 1;
+    }
+    assert_eq!(worker.scheduler.request(h_b).unwrap().private_pages().len(), 2);
+    assert!(worker
+        .scheduler
+        .request(h_b)
+        .unwrap()
+        .private_pages()
+        .iter()
+        .all(|p| p.0 >= 4));
+    assert!(worker
+        .scheduler
+        .request(h_b)
+        .unwrap()
+        .reserved_pages()
+        .iter()
+        .all(|p| p.0 >= 4));
+
+    // Free exactly 1 device page by cancelling C.
+    worker.scheduler.cancel(h_c).unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 1);
+
+    // 1. Priority order: the single free device page MUST promote one of B's hot private_pages,
+    // NOT get stolen by rehoming B's or P's speculative reserved_pages!
+    let p_res_before = worker.scheduler.request(h_p).unwrap().reserved_pages().to_vec();
+    assert!(worker.maintain_active_device_kv(&mut exec).unwrap());
+    assert_eq!(exec.migrations.len(), 1);
+    assert_eq!(exec.migrations[0].len(), 1);
+    assert_eq!(
+        worker
+            .scheduler
+            .request(h_b)
+            .unwrap()
+            .private_pages()
+            .iter()
+            .filter(|p| p.0 < 4)
+            .count(),
+        1,
+        "hot private page must claim the single free VRAM page ahead of reserved_pages"
+    );
+    assert!(
+        worker
+            .scheduler
+            .request(h_b)
+            .unwrap()
+            .reserved_pages()
+            .iter()
+            .all(|p| p.0 >= 4),
+        "speculative reserved_pages must not steal VRAM from hot private_pages"
+    );
+    assert_eq!(worker.scheduler.request(h_p).unwrap().reserved_pages(), p_res_before.as_slice());
+
+    // 2. Migration failure propagation and quarantine: cancel A to expose 3 device pages, inject
+    // an error on the next migrate_kv_pages call, and verify maintain_active_device_kv propagates
+    // the executor error while quarantining the unconfirmed destination page (drained=false).
+    worker.scheduler.cancel(h_a).unwrap();
+    let free_dev_before_err = worker.scheduler.free_device_page_count();
+    assert_eq!(free_dev_before_err, 3);
+    exec.fail_next = true;
+    assert!(
+        worker.maintain_active_device_kv(&mut exec).is_err(),
+        "migration error must propagate immediately so poisoned executors do not enter plan_unified"
+    );
+    assert_eq!(
+        worker.scheduler.free_device_page_count(),
+        free_dev_before_err - 1,
+        "unconfirmed-drain failure must quarantine the reserved destination page"
+    );
+
+    // 3. Subsequent pass succeeds: promotes B's remaining host private_page AND rehomes B's
+    // reserved_page (while still excluding prompt_logprobs P).
+    assert!(worker.maintain_active_device_kv(&mut exec).unwrap());
+    assert!(worker
+        .scheduler
+        .request(h_b)
+        .unwrap()
+        .private_pages()
+        .iter()
+        .all(|p| p.0 < 4));
+    assert!(worker
+        .scheduler
+        .request(h_b)
+        .unwrap()
+        .reserved_pages()
+        .iter()
+        .all(|p| p.0 < 4));
+    assert_eq!(worker.scheduler.request(h_p).unwrap().reserved_pages(), p_res_before.as_slice());
+    // Demotion scan refreshes once after Step 3 freed two host pages, then stays memoized on
+    // subsequent passes with no further changes.
+    assert!(worker.kv_demotion_exhausted.is_some());
+    assert!(!worker.maintain_active_device_kv(&mut exec).unwrap());
+    let memo = worker
+        .kv_demotion_exhausted
+        .expect("exhausted idle-device demotion scan should be memoized");
+    assert!(!worker.maintain_active_device_kv(&mut exec).unwrap());
+    assert_eq!(worker.kv_demotion_exhausted, Some(memo));
+
+    worker.scheduler.cancel(h_b).unwrap();
+    worker.scheduler.cancel(h_p).unwrap();
+}
+
+#[test]
+fn worker_maintain_active_device_kv_invalidates_inputs_page_tables_for_private_and_prefix_promotion()
+{
+    struct RecordingKvExecutor {
+        manifest: ExecutionManifest,
+        migrations: Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>,
+    }
+
+    impl RuntimeExecutor for RecordingKvExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+            true
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _graph: usize,
+            _uploads: &[crate::execution::Upload<'_>],
+            _empty: bool,
+            _feedback: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(Some(Fence(1)))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+        fn supports_kv_page_migration(&self) -> bool {
+            true
+        }
+        fn migrate_kv_pages(
+            &mut self,
+            pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        ) -> Result<()> {
+            self.migrations.push(pairs.to_vec());
+            Ok(())
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_active = 4;
+    fixture.config.limits.request_slots = 4;
+    fixture.config.limits.max_sequence_tokens = 256;
+    fixture.config.prepared_sequence_tokens = 256;
+    fixture.config.limits.pages = 16;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 16 total pages: [0..4) device VRAM, [4..16) host VMM, 64 tokens/page.
+    worker.scheduler.set_device_pages(4);
+    let mut exec = RecordingKvExecutor {
+        manifest: TimingStubExecutor::new(&fixture.config).manifest,
+        migrations: Vec::new(),
+    };
+
+    // Publish prefix checkpoint cp_b (64 tokens = 1 page) and demote it to host VMM (PageId >= 4).
+    let (seed_inc, _seed_gen) = fixture.incoming(vec![7; 64], 1);
+    sender.send(WorkerMessage::Text(vec![seed_inc])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let mut fence = 1u64;
+    for expected_kind in [GraphKind::Init, GraphKind::Prefill, GraphKind::Snapshot] {
+        let step = planned(&mut worker, expected_kind, fence);
+        let tok = (expected_kind == GraphKind::Prefill).then_some(5);
+        worker
+            .complete(expected_kind, completion(&worker, &step, fence, tok))
+            .unwrap();
+        let _ = worker.publish().unwrap();
+        fence += 1;
+    }
+    let demote = worker.scheduler.begin_device_demotion(4).unwrap().unwrap();
+    worker.scheduler.commit_device_demotion(demote).unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 4);
+
+    // Admit peer A occupying all 4 device pages (192 prompt + 64 growable output = 4 pages).
+    let (inc_a, _gen_a) = fixture.incoming(vec![1; 192], 64);
+    sender.send(WorkerMessage::Text(vec![inc_a])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h_a = worker
+        .active
+        .iter()
+        .flatten()
+        .next()
+        .unwrap()
+        .request;
+    assert_eq!(worker.scheduler.free_device_page_count(), 0);
+
+    // Admit decode-bound request B hitting host-resident cp_b (65 prompt tokens, 64 output tokens).
+    // B binds host shared_pages (cp_b) and host reserved/private pages.
+    let (inc_b, _gen_b) = fixture.incoming(vec![7; 65], 64);
+    sender.send(WorkerMessage::Text(vec![inc_b])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h_b = worker
+        .active
+        .iter()
+        .flatten()
+        .find(|a| a.request != h_a)
+        .unwrap()
+        .request;
+
+    // Advance via real `reserve_and_pack` until B enters Decode so `Inputs::pages` has cached
+    // B's host PageIds [shared_host, private_host] for `(h_b.slot, h_b.generation)`.
+    while worker.scheduler.request(h_b).unwrap().phase != crate::scheduler::RequestPhase::Decode {
+        let step = worker.plan().unwrap().0.unwrap();
+        worker.reserve_and_pack(&step, Fence(fence)).unwrap();
+        let tok = matches!(step.kind, GraphKind::Prefill | GraphKind::Decode).then_some(3);
+        worker
+            .complete(step.kind, completion(&worker, &step, fence, tok))
+            .unwrap();
+        let _ = worker.publish().unwrap();
+        fence += 1;
+    }
+    let host_pages: Vec<crate::cache::PageId> =
+        worker.scheduler.request(h_b).unwrap().pages().collect();
+    assert_eq!(host_pages.len(), 2);
+    assert!(host_pages.iter().all(|p| p.0 >= 4));
+
+    // Retire peer A so device pages (directly free or cold-demotable) become recoverable, then
+    // verify a Decode step BEFORE maintenance emits zero `page_tables` uploads for B.
+    worker.retire(&[h_a]).unwrap();
+    assert!(worker.scheduler.free_device_page_count() >= 1);
+    let pre_step = worker.plan().unwrap().0.unwrap();
+    assert_eq!(pre_step.kind, GraphKind::Decode);
+    worker.reserve_and_pack(&pre_step, Fence(fence)).unwrap();
+    assert!(
+        crate::model::Inputs::uploads(worker.inputs.as_ref().unwrap())
+            .iter()
+            .all(|u| u.buffer != "page_tables"),
+        "incremental Inputs::pages cursor should skip redundant page_tables upload before promotion"
+    );
+    worker
+        .complete(
+            GraphKind::Decode,
+            completion(&worker, &pre_step, fence, Some(3)),
+        )
+        .unwrap();
+    let _ = worker.publish().unwrap();
+    fence += 1;
+
+    // Run inter-step active KV maintenance: promotes BOTH B's private page AND B's shared prefix
+    // checkpoint into device VRAM (< 4) and invalidates B's `Inputs::pages` cursor.
+    assert!(worker.maintain_active_device_kv(&mut exec).unwrap());
+    let promoted_pages: Vec<crate::cache::PageId> =
+        worker.scheduler.request(h_b).unwrap().pages().collect();
+    assert_eq!(promoted_pages.len(), 2);
+    assert!(
+        promoted_pages.iter().all(|p| p.0 < 4),
+        "both shared and private pages of B must promote to device VRAM: {promoted_pages:?}"
+    );
+    assert_ne!(promoted_pages, host_pages);
+
+    // Pack the very next Decode step for the SAME `(h_b.slot, h_b.generation)` and page count:
+    // `Inputs::pack` MUST re-upload the full remapped device `page_tables` entries.
+    let post_step = worker.plan().unwrap().0.unwrap();
+    assert_eq!(post_step.kind, GraphKind::Decode);
+    worker.reserve_and_pack(&post_step, Fence(fence)).unwrap();
+    let uploads = crate::model::Inputs::uploads(worker.inputs.as_ref().unwrap());
+    let page_upload = uploads
+        .iter()
+        .find(|u| u.buffer == "page_tables")
+        .expect("promoted active request must re-upload remapped GPU page_tables");
+    let mut expected_bytes = Vec::with_capacity(8);
+    for page in &promoted_pages {
+        expected_bytes.extend_from_slice(&(page.0 as i32).to_le_bytes());
+    }
+    assert_eq!(
+        page_upload.bytes,
+        expected_bytes.as_slice(),
+        "re-uploaded GPU page_tables must carry promoted device PageIds, not freed host PageIds"
+    );
+
+    worker
+        .complete(
+            GraphKind::Decode,
+            completion(&worker, &post_step, fence, Some(3)),
+        )
+        .unwrap();
+    worker.retire(&[h_b]).unwrap();
+}
+
+#[test]
 fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix() {
     let mut fixture = Fixture::new();
     fixture.config.limits.max_sequence_tokens = 256;

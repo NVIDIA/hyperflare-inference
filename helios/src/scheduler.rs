@@ -70,10 +70,38 @@ pub struct KvPageMigrationBatch {
     pub pairs: Vec<(PageId, PageId)>,
 }
 
+/// Reserved device-VRAM promotion plan for host-VMM `private_pages` owned exclusively by
+/// active decode-bound requests.
+#[cfg(any(feature = "server", test))]
+#[derive(Clone, Debug)]
+pub(crate) struct ActivePrivateMigrationPlan {
+    entries: Vec<(RequestHandle, usize, PageId, PageId)>,
+    pub(crate) pairs: Vec<(PageId, PageId)>,
+}
+
+/// Reserved device-VRAM promotion plan for host-VMM `shared_pages` on a checkpoint pinned
+/// solely by active requests (with no external host-store copy-out or restore ticket pins).
+#[cfg(any(feature = "server", test))]
+#[derive(Clone, Debug)]
+pub(crate) struct ActivePrefixMigrationPlan {
+    pub(crate) checkpoint: CheckpointId,
+    expected_pins: u64,
+    pub(crate) pairs: Vec<(PageId, PageId)>,
+}
+
 /// Minimum expected decode tokens before promoting host VMM prefix pages back into device
 /// VRAM. Very short replies (e.g. `max_new_tokens == 1`) and `prompt_logprobs` requests attend
 /// directly to host VMM pages rather than paying bulk PCIe promotion bandwidth for a single step.
 pub const MIN_PROMOTE_DECODE_TOKENS: u32 = 8;
+
+/// Target extra device VRAM pages demoted on `growable_output` admission so multi-page
+/// generation stays in VRAM instead of spilling to host VMM after the first output page.
+pub const DEFAULT_KV_DEVICE_OUTPUT_HEADROOM_PAGES: usize = 16;
+
+/// Low-free-VRAM watermark that triggers bounded inter-step headroom demotion for active
+/// `growable_output` decode requests.
+#[cfg(any(feature = "server", test))]
+const KV_DEVICE_GROWTH_LOW_WATERMARK_PAGES: usize = 4;
 
 /// Read-only device VRAM residency summary for a validated candidate admission plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +110,9 @@ pub struct DeviceAdmissionDemand {
     /// Private/reserved pages admission will allocate beyond the matched prefix (including
     /// inbound host-store restore pages when creating a new restore ticket).
     pub tail_pages: usize,
+    /// Additional device VRAM headroom requested for `growable_output` decoding beyond the
+    /// initial 1-page reservation in `tail_pages`.
+    pub output_headroom_pages: usize,
     /// Unpinned host VMM pages along `hit_checkpoint`'s ancestor chain eligible for promotion.
     pub promotable_host_pages: usize,
 }
@@ -371,6 +402,16 @@ impl LiveRequest {
 
     pub fn checkpoint_accounting(&self) -> CheckpointAccounting {
         self.checkpoints.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn private_pages(&self) -> &[PageId] {
+        &self.private_pages
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_pages(&self) -> &[PageId] {
+        &self.reserved_pages
     }
 
     fn prefill_kind(&self) -> GraphKind {
@@ -889,6 +930,8 @@ pub struct RequestScheduler {
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
     rounds_scratch: std::cell::RefCell<rounds::RoundsScratch>,
     visited_checkpoints_scratch: std::cell::RefCell<std::collections::HashSet<CheckpointId>>,
+    #[allow(dead_code)]
+    active_shared_scratch: std::cell::RefCell<std::collections::HashSet<PageId>>,
     /// Incremented whenever active requests or live inbound tickets change their
     /// checkpoint prefix set, keeping `active_request_kv_pages` O(1) across decode steps.
     prefix_topology_epoch: u64,
@@ -1013,6 +1056,7 @@ impl RequestScheduler {
             visited_checkpoints_scratch: std::cell::RefCell::new(
                 std::collections::HashSet::with_capacity(limits.request_slots),
             ),
+            active_shared_scratch: std::cell::RefCell::new(std::collections::HashSet::new()),
             prefix_topology_epoch: 0,
             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
             retired: Vec::new(),
@@ -2122,9 +2166,22 @@ impl RequestScheduler {
         } else {
             0
         };
+        let output_headroom_pages = if spec.growable_output
+            && !spec.prompt_logprobs
+            && spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
+        {
+            let full_pages =
+                self.admission_pages(spec.prompt.len(), spec.max_new_tokens, false, consumed);
+            let initial_pages =
+                self.admission_pages(spec.prompt.len(), spec.max_new_tokens, true, consumed);
+            DEFAULT_KV_DEVICE_OUTPUT_HEADROOM_PAGES.min(full_pages.saturating_sub(initial_pages))
+        } else {
+            0
+        };
         Some(DeviceAdmissionDemand {
             hit_checkpoint: plan.lookup.checkpoint,
             tail_pages,
+            output_headroom_pages,
             promotable_host_pages,
         })
     }
@@ -2191,20 +2248,13 @@ impl RequestScheduler {
             self.stats.device_pages_demoted.saturating_add(moved as u64);
         Ok(moved)
     }
-    /// Reserves up to `max_pages` unaliased device VRAM destination slots and pins the nearest idle
-    /// ancestor of `leaf` holding host VMM pages (most-recent pages first) so the executor can
-    /// promote its KV planes back into VRAM before a prefix-hit request runs.
-    pub fn begin_device_promotion(
+    /// Reserves up to `max_pages` unaliased device VRAM destination slots and pins `checkpoint`
+    /// for promoting its host-VMM tail pages (most-recent pages first).
+    fn reserve_checkpoint_promotion_pages(
         &mut self,
-        leaf: CheckpointId,
+        checkpoint: CheckpointId,
         max_pages: usize,
-    ) -> Result<Option<KvPageMigrationPlan>> {
-        if max_pages == 0 || self.device_pages >= self.limits.pages {
-            return Ok(None);
-        }
-        let Some(checkpoint) = self.cache.promotable_host_checkpoint(leaf, self.device_pages) else {
-            return Ok(None);
-        };
+    ) -> Result<Option<Vec<(PageId, PageId)>>> {
         let sources: Vec<PageId> = self
             .cache
             .checkpoint(checkpoint)?
@@ -2238,6 +2288,26 @@ impl RequestScheduler {
             .take(count)
             .zip(destinations)
             .collect();
+        Ok(Some(pairs))
+    }
+
+    /// Reserves up to `max_pages` unaliased device VRAM destination slots and pins the nearest idle
+    /// ancestor of `leaf` holding host VMM pages (most-recent pages first) so the executor can
+    /// promote its KV planes back into VRAM before a prefix-hit request runs.
+    pub fn begin_device_promotion(
+        &mut self,
+        leaf: CheckpointId,
+        max_pages: usize,
+    ) -> Result<Option<KvPageMigrationPlan>> {
+        if max_pages == 0 || self.device_pages >= self.limits.pages {
+            return Ok(None);
+        }
+        let Some(checkpoint) = self.cache.promotable_host_checkpoint(leaf, self.device_pages) else {
+            return Ok(None);
+        };
+        let Some(pairs) = self.reserve_checkpoint_promotion_pages(checkpoint, max_pages)? else {
+            return Ok(None);
+        };
         Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))
     }
     /// Completes a host-VMM-to-device-VRAM checkpoint page promotion after GPU copy completion,
@@ -2398,6 +2468,454 @@ impl RequestScheduler {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    #[cfg(any(feature = "server", test))]
+    fn is_active_decode_bound(req: &LiveRequest) -> bool {
+        !matches!(req.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+            && !(req.phase == RequestPhase::Snapshot && req.boundary_capture.is_none())
+            && !req.preempted()
+            && !req.prompt_logprobs
+            && req.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
+            && req.generated_tokens < req.max_new_tokens
+    }
+
+    /// O(1) key identifying whether a previously exhausted idle-device demotion scan could now
+    /// succeed without consulting `cache.completed()` on every decode step.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn kv_demotion_key(&self) -> (u64, usize, usize) {
+        (
+            self.cache.demotion_epoch(),
+            self.free_pages.len().saturating_sub(self.free_device_pages),
+            self.cache.idle_cached_pages(),
+        )
+    }
+
+    /// Earliest GPU completion fence at which any currently unpinned, ready, non-quiescent
+    /// checkpoint holding device pages becomes eligible for demotion.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn next_quiescent_device_demotion_fence(&self) -> Option<Fence> {
+        self.cache
+            .next_quiescent_device_demotion_fence(self.device_pages)
+    }
+
+    /// Counts how many additional device VRAM pages active decode-bound requests need:
+    /// - host-VMM pages currently held by active decode-bound requests (private, shared, reserved), plus
+    /// - growth headroom when any active `growable_output` request drops below the free-VRAM low watermark.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn active_device_kv_shortfall(&self) -> usize {
+        if self.device_pages >= self.limits.pages
+            || !self.submissions.is_empty()
+            || self.active_request_count() == 0
+        {
+            return 0;
+        }
+        let free_dev = self.free_device_page_count();
+        let low_watermark =
+            KV_DEVICE_GROWTH_LOW_WATERMARK_PAGES.min(DEFAULT_KV_DEVICE_OUTPUT_HEADROOM_PAGES);
+        let mut host_active_pages = 0usize;
+        let mut has_host_shared = false;
+        let mut needs_growth_headroom = false;
+        for slot in &self.slots {
+            let Some(req) = slot.request.as_ref() else {
+                continue;
+            };
+            if !Self::is_active_decode_bound(req) {
+                continue;
+            }
+            host_active_pages = host_active_pages
+                .saturating_add(
+                    req.reserved_pages
+                        .iter()
+                        .filter(|p| p.0 >= self.device_pages)
+                        .count(),
+                )
+                .saturating_add(
+                    req.private_pages
+                        .iter()
+                        .filter(|p| p.0 >= self.device_pages)
+                        .count(),
+                );
+            if !has_host_shared && req.shared_pages.iter().any(|p| p.0 >= self.device_pages) {
+                has_host_shared = true;
+            }
+            if req.growable_output && free_dev < low_watermark {
+                let seq_remaining = self
+                    .execution_limit(req.prompt_tokens, req.max_new_tokens)
+                    .saturating_sub(req.prompt_tokens.saturating_add(req.generated_tokens as usize));
+                let remaining = (req.max_new_tokens.saturating_sub(req.generated_tokens) as usize)
+                    .min(seq_remaining);
+                if remaining > self.capabilities.page_tokens / 2 {
+                    needs_growth_headroom = true;
+                }
+            }
+        }
+        if has_host_shared {
+            // Only count host shared pages on checkpoints that are actually promotable (pinned
+            // solely by active request slots and GPU-quiescent) so externally pinned checkpoints
+            // (e.g. host-store copy-out) never trigger unneeded cold VRAM demotions.
+            let active_pins = self.active_slot_checkpoint_pins();
+            let completed = self.cache.completed();
+            let mut counted_shared = self.active_shared_scratch.borrow_mut();
+            counted_shared.clear();
+            for slot in &self.slots {
+                let Some(req) = slot.request.as_ref() else {
+                    continue;
+                };
+                if !Self::is_active_decode_bound(req) {
+                    continue;
+                }
+                let Some(leaf) = req.prefix else {
+                    continue;
+                };
+                if !req.shared_pages.iter().any(|p| p.0 >= self.device_pages) {
+                    continue;
+                }
+                if let Ok(chain) = self.cache.chain(leaf) {
+                    for id in chain {
+                        let Ok(node) = self.cache.checkpoint(id) else {
+                            continue;
+                        };
+                        let expected = active_pins.get(&id).copied().unwrap_or(0);
+                        if !node.ready()
+                            || node.pin_count() != expected
+                            || node.last_use_fence() > completed
+                        {
+                            continue;
+                        }
+                        for &p in node.tail_pages() {
+                            if p.0 >= self.device_pages && counted_shared.insert(p) {
+                                host_active_pages = host_active_pages.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if host_active_pages == 0 && !needs_growth_headroom {
+            return 0;
+        }
+        let growth_need = if needs_growth_headroom {
+            DEFAULT_KV_DEVICE_OUTPUT_HEADROOM_PAGES
+        } else {
+            0
+        };
+        let desired = host_active_pages
+            .saturating_add(growth_need)
+            .min(self.device_pages as usize);
+        desired.saturating_sub(free_dev)
+    }
+
+    /// Zero-copy metadata swap moving unused host-VMM `reserved_pages` on active decode-bound
+    /// requests to currently-free unaliased device VRAM pages so future generated tokens land
+    /// directly in VRAM.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn rehome_active_reserved_pages_to_device(&mut self) -> usize {
+        if self.device_pages >= self.limits.pages
+            || !self.submissions.is_empty()
+            || self.free_device_page_count() == 0
+        {
+            return 0;
+        }
+        let mut swapped = 0usize;
+        for slot_idx in 0..self.slots.len() {
+            if self.free_device_page_count() == 0 {
+                break;
+            }
+            let eligible = self.slots[slot_idx].request.as_ref().is_some_and(|req| {
+                Self::is_active_decode_bound(req)
+                    && req.reserved_pages.iter().any(|p| p.0 >= self.device_pages)
+            });
+            if !eligible {
+                continue;
+            }
+            let mut host_indices = Vec::new();
+            if let Some(req) = self.slots[slot_idx].request.as_ref() {
+                for (i, p) in req.reserved_pages.iter().enumerate() {
+                    if p.0 >= self.device_pages {
+                        host_indices.push(i);
+                    }
+                }
+            }
+            let mut replacements = Vec::new();
+            for idx in host_indices {
+                let Some(dst) = self
+                    .free_pages
+                    .range(..PageId(self.device_pages))
+                    .copied()
+                    .find(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+                else {
+                    break;
+                };
+                self.remove_free_page(dst);
+                replacements.push((idx, dst));
+            }
+            if replacements.is_empty() {
+                continue;
+            }
+            let mut returned_host = Vec::with_capacity(replacements.len());
+            if let Some(req) = self.slots[slot_idx].request.as_mut() {
+                for (idx, dst) in replacements {
+                    let old = std::mem::replace(&mut req.reserved_pages[idx], dst);
+                    returned_host.push(old);
+                    swapped += 1;
+                }
+                // Keep lower (device) PageIds at the tail so `reserved_pages.pop()` uses VRAM first.
+                req.reserved_pages.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            }
+            for old in returned_host {
+                debug_assert_eq!(self.page_snapshot_refs[old.0 as usize], 0);
+                self.insert_free_page(old);
+            }
+        }
+        swapped
+    }
+
+    /// Reserves free device VRAM slots to promote host-VMM `private_pages` owned exclusively by
+    /// active decode-bound requests while `self.submissions.is_empty()`.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn begin_active_private_promotion(
+        &mut self,
+        max_pages: usize,
+    ) -> Option<ActivePrivateMigrationPlan> {
+        if max_pages == 0
+            || self.device_pages >= self.limits.pages
+            || !self.submissions.is_empty()
+            || self.free_device_page_count() == 0
+        {
+            return None;
+        }
+        let has_host_private = self.slots.iter().any(|slot| {
+            slot.request.as_ref().is_some_and(|req| {
+                Self::is_active_decode_bound(req)
+                    && req.private_pages.iter().any(|p| p.0 >= self.device_pages)
+            })
+        });
+        if !has_host_private {
+            return None;
+        }
+        let destinations: Vec<PageId> = self
+            .free_pages
+            .range(..PageId(self.device_pages))
+            .copied()
+            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+            .take(max_pages)
+            .collect();
+        if destinations.is_empty() {
+            return None;
+        }
+        let mut dst_iter = destinations.into_iter();
+        let mut entries = Vec::new();
+        let mut pairs = Vec::new();
+        for slot in &self.slots {
+            let Some(req) = slot.request.as_ref() else {
+                continue;
+            };
+            if !Self::is_active_decode_bound(req) {
+                continue;
+            }
+            // Promote newest tail pages first (most recently generated / attended).
+            for (page_idx, &src) in req.private_pages.iter().enumerate().rev() {
+                if src.0 < self.device_pages {
+                    continue;
+                }
+                let Some(dst) = dst_iter.next() else {
+                    break;
+                };
+                entries.push((req.handle, page_idx, src, dst));
+                pairs.push((src, dst));
+            }
+            if entries.len() == max_pages {
+                break;
+            }
+        }
+        if pairs.is_empty() {
+            return None;
+        }
+        for &(_, dst) in &pairs {
+            self.remove_free_page(dst);
+        }
+        Some(ActivePrivateMigrationPlan { entries, pairs })
+    }
+
+    /// Atomically commits a host-VMM-to-device-VRAM private page promotion after GPU copy
+    /// completion. Pre-validates every `(handle, page_idx, old)` entry before mutating scheduler
+    /// state and returns `(moved_pages, remapped_slots)` so the worker invalidates `Inputs::pages`.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn commit_active_private_promotion(
+        &mut self,
+        plan: ActivePrivateMigrationPlan,
+    ) -> Result<(usize, Vec<usize>)> {
+        let valid = plan.entries.iter().all(|&(handle, page_idx, old, _)| {
+            self.slots
+                .get(handle.slot as usize)
+                .and_then(|slot| slot.request.as_ref())
+                .is_some_and(|req| {
+                    req.handle == handle && req.private_pages.get(page_idx) == Some(&old)
+                })
+        });
+        if !valid {
+            self.release_unaliased_destinations(&plan.pairs);
+            return Err("active private promotion plan no longer matches live request pages".into());
+        }
+        let moved = plan.entries.len();
+        let mut remapped_slots = Vec::new();
+        for (handle, page_idx, old, new) in plan.entries {
+            let slot_idx = handle.slot as usize;
+            let req = self.slots[slot_idx].request.as_mut().unwrap();
+            req.private_pages[page_idx] = new;
+            if !remapped_slots.contains(&slot_idx) {
+                remapped_slots.push(slot_idx);
+            }
+            debug_assert_eq!(self.page_snapshot_refs[old.0 as usize], 0);
+            self.insert_free_page(old);
+        }
+        self.stats.device_pages_promoted = self
+            .stats
+            .device_pages_promoted
+            .saturating_add(moved as u64);
+        Ok((moved, remapped_slots))
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn abort_active_private_promotion(
+        &mut self,
+        migration: ActivePrivateMigrationPlan,
+        drained: bool,
+    ) {
+        if drained {
+            self.release_unaliased_destinations(&migration.pairs);
+        }
+    }
+
+    /// Counts pins held strictly by live request slots on each checkpoint.
+    #[cfg(any(feature = "server", test))]
+    fn active_slot_checkpoint_pins(&self) -> HashMap<CheckpointId, u64> {
+        let mut counts: HashMap<CheckpointId, u64> = HashMap::new();
+        for slot in &self.slots {
+            if let Some(leaf) = slot.request.as_ref().and_then(|req| req.prefix) {
+                if let Ok(chain) = self.cache.chain(leaf) {
+                    for id in chain {
+                        *counts.entry(id).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        counts
+    }
+
+    /// Reserves free device VRAM slots to promote host-VMM `shared_pages` on a checkpoint pinned
+    /// solely by active decode-bound requests (e.g. a request admitted during `C=2` whose prefix
+    /// stayed in host VMM and now has VRAM available after a peer finishes or cold checkpoints demote).
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn begin_active_prefix_promotion(
+        &mut self,
+        max_pages: usize,
+    ) -> Result<Option<ActivePrefixMigrationPlan>> {
+        if max_pages == 0
+            || self.device_pages >= self.limits.pages
+            || !self.submissions.is_empty()
+            || self.free_device_page_count() == 0
+        {
+            return Ok(None);
+        }
+        let has_host_shared = self.slots.iter().any(|slot| {
+            slot.request.as_ref().is_some_and(|req| {
+                Self::is_active_decode_bound(req)
+                    && req.prefix.is_some()
+                    && req.shared_pages.iter().any(|p| p.0 >= self.device_pages)
+            })
+        });
+        if !has_host_shared {
+            return Ok(None);
+        }
+        let active_pins = self.active_slot_checkpoint_pins();
+        let mut target: Option<(CheckpointId, u64)> = None;
+        for slot in &self.slots {
+            let Some(req) = slot.request.as_ref() else {
+                continue;
+            };
+            if !Self::is_active_decode_bound(req) {
+                continue;
+            }
+            let Some(leaf) = req.prefix else {
+                continue;
+            };
+            if let Some(found) = self.cache.promotable_host_checkpoint_matching_pins(
+                leaf,
+                self.device_pages,
+                |id| active_pins.get(&id).copied().unwrap_or(0),
+            ) {
+                target = Some(found);
+                break;
+            }
+        }
+        let Some((checkpoint, expected_pins)) = target else {
+            return Ok(None);
+        };
+        let Some(pairs) = self.reserve_checkpoint_promotion_pages(checkpoint, max_pages)? else {
+            return Ok(None);
+        };
+        Ok(Some(ActivePrefixMigrationPlan {
+            checkpoint,
+            expected_pins,
+            pairs,
+        }))
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn commit_active_prefix_promotion(
+        &mut self,
+        plan: ActivePrefixMigrationPlan,
+    ) -> Result<(usize, Vec<usize>)> {
+        let moved = plan.pairs.len();
+        self.cache.unpin(plan.checkpoint)?;
+        if let Err(error) = self.cache.remap_tail_pages_with_pins(
+            plan.checkpoint,
+            &plan.pairs,
+            plan.expected_pins,
+        ) {
+            self.release_unaliased_destinations(&plan.pairs);
+            return Err(error);
+        }
+        let mapping: HashMap<PageId, PageId> = plan.pairs.iter().copied().collect();
+        let mut remapped_slots = Vec::new();
+        for (slot_idx, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(req) = slot.request.as_mut() {
+                let mut touched = false;
+                for page in &mut req.shared_pages {
+                    if let Some(&new) = mapping.get(page) {
+                        *page = new;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    remapped_slots.push(slot_idx);
+                }
+            }
+        }
+        for &(old, _) in &plan.pairs {
+            debug_assert_eq!(self.page_snapshot_refs[old.0 as usize], 0);
+            self.insert_free_page(old);
+        }
+        self.stats.device_pages_promoted = self
+            .stats
+            .device_pages_promoted
+            .saturating_add(moved as u64);
+        Ok((moved, remapped_slots))
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn abort_active_prefix_promotion(
+        &mut self,
+        migration: ActivePrefixMigrationPlan,
+        drained: bool,
+    ) -> Result<()> {
+        self.cache.unpin(migration.checkpoint)?;
+        if drained {
+            self.release_unaliased_destinations(&migration.pairs);
+        }
+        Ok(())
     }
     pub fn free_snapshot_count(&self) -> usize {
         self.free_snapshots.len()

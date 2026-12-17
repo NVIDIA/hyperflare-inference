@@ -383,6 +383,18 @@ impl Inputs {
         self.staging.uploads()
     }
 
+    /// Resets incremental `page_tables` upload cursors for `slot` across all page-table views so
+    /// the next [`Self::pack`] re-uploads the full remapped page table after in-place active KV
+    /// page promotion.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn invalidate_page_tables_for_slot(&mut self, slot: usize) {
+        for view in &mut self.pages {
+            if let Some(cursor) = view.get_mut(slot) {
+                *cursor = (0, 0);
+            }
+        }
+    }
+
     pub fn completion_contract(
         &self,
         step: &crate::scheduler::ScheduledStep,

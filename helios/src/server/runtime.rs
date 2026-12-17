@@ -2840,6 +2840,9 @@ struct Worker<'a> {
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     cost_cache_backoff: std::time::Duration,
     next_fanout_group: u64,
+    /// Memoized `(prefix_topology_epoch, completed_fence, idle_cached_pages)` when inter-step
+    /// cold-checkpoint demotion found no unpinned device candidates, avoiding repeated tree scans.
+    kv_demotion_exhausted: Option<(u64, usize, usize, Option<crate::cache::Fence>)>,
 }
 
 fn async_grammar_coverage(manifest: &ExecutionManifest) -> (bool, bool) {
@@ -3006,6 +3009,7 @@ impl<'a> Worker<'a> {
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
             cost_cache_backoff: std::time::Duration::from_secs(10),
             next_fanout_group: 0,
+            kv_demotion_exhausted: None,
         }
     }
 
@@ -3117,6 +3121,9 @@ impl<'a> Worker<'a> {
                 progress |= self.service_store()?;
             }
             progress |= self.admit_waiting(Some(executor))?;
+            if progress {
+                progress |= self.maintain_active_device_kv(executor)?;
+            }
             let (step, planned) = self.plan_unified()?;
             progress |= planned;
             if progress {
@@ -3213,6 +3220,124 @@ impl<'a> Worker<'a> {
         if self.scheduler.take_evictions_lost() {
             store.evictions_lost();
         }
+    }
+
+    /// Resets incremental GPU `page_tables` upload cursors for every slot whose live
+    /// `private_pages` or `shared_pages` were remapped in place so the next step upload rewrites
+    /// the device page table before freed host pages can be reused.
+    fn invalidate_remapped_page_tables(&mut self, slots: &[usize]) {
+        if let Some(inputs) = self.inputs.as_mut() {
+            for &slot in slots {
+                inputs.invalidate_page_tables_for_slot(slot);
+            }
+        }
+    }
+
+    /// Bounded device-VRAM maintenance for active decode-bound requests between GPU steps
+    /// (whenever `executor.outstanding() == 0` and state progressed): demotes up to
+    /// `DEFAULT_KV_DEVICE_OUTPUT_HEADROOM_PAGES` cold unpinned idle checkpoint pages when active
+    /// requests hold host-VMM pages or run low on growth headroom, promotes hot active
+    /// `private_pages` and `shared_pages` back into VRAM first (amortized per step) while
+    /// invalidating `Inputs::pages` for every remapped slot, and finally zero-copy rehomes unused
+    /// host `reserved_pages` into any leftover VRAM.
+    ///
+    /// On `migrate_kv_pages` error (which poisons real executors), aborts with `drained = false`
+    /// so unconfirmed-drain destinations stay quarantined and propagates the executor error,
+    /// matching [`prepare_device_kv_for_planned_admission`].
+    fn maintain_active_device_kv<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
+        const MAX_STEP_PAGES: usize = crate::scheduler::DEFAULT_KV_DEVICE_OUTPUT_HEADROOM_PAGES;
+        if executor.outstanding() != 0
+            || !executor.supports_kv_page_migration()
+            || self.scheduler.active_request_count() == 0
+        {
+            return Ok(false);
+        }
+        let mut moved_any = false;
+        let shortfall = self.scheduler.active_device_kv_shortfall();
+        if shortfall > 0 {
+            let (epoch, free_host, idle_cached) = self.scheduler.kv_demotion_key();
+            let exhausted = idle_cached == 0
+                || free_host == 0
+                || self.kv_demotion_exhausted.is_some_and(
+                    |(saved_epoch, saved_host_free, saved_idle, wait_fence)| {
+                        saved_epoch == epoch
+                            && free_host <= saved_host_free
+                            && saved_idle == idle_cached
+                            && wait_fence.is_none_or(|f| self.scheduler.completed() < f)
+                    },
+                );
+            if !exhausted {
+                let demote_budget = shortfall.min(MAX_STEP_PAGES);
+                match self
+                    .scheduler
+                    .begin_device_demotion_batch_excluding(demote_budget, None)?
+                {
+                    Some(batch) => {
+                        self.kv_demotion_exhausted = None;
+                        match executor.migrate_kv_pages(&batch.pairs) {
+                            Ok(()) => {
+                                self.scheduler.commit_device_demotion_batch(batch)?;
+                                moved_any = true;
+                            }
+                            Err(error) => {
+                                // Keep `drained = false` because on multi-rank executors a peer
+                                // rank may still have an in-flight copy; propagate the error since
+                                // real executors poison themselves on migration failure.
+                                let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    None => {
+                        let wait_fence = self.scheduler.next_quiescent_device_demotion_fence();
+                        self.kv_demotion_exhausted =
+                            Some((epoch, free_host, idle_cached, wait_fence));
+                    }
+                }
+            }
+        }
+        let mut promote_budget = MAX_STEP_PAGES;
+        while promote_budget > 0 && self.scheduler.free_device_page_count() > 0 {
+            let Some(plan) = self.scheduler.begin_active_private_promotion(promote_budget) else {
+                break;
+            };
+            match executor.migrate_kv_pages(&plan.pairs) {
+                Ok(()) => {
+                    let (moved, remapped_slots) =
+                        self.scheduler.commit_active_private_promotion(plan)?;
+                    self.invalidate_remapped_page_tables(&remapped_slots);
+                    promote_budget = promote_budget.saturating_sub(moved);
+                    moved_any = true;
+                }
+                Err(error) => {
+                    self.scheduler.abort_active_private_promotion(plan, false);
+                    return Err(error);
+                }
+            }
+        }
+        while promote_budget > 0 && self.scheduler.free_device_page_count() > 0 {
+            let Some(plan) = self.scheduler.begin_active_prefix_promotion(promote_budget)? else {
+                break;
+            };
+            match executor.migrate_kv_pages(&plan.pairs) {
+                Ok(()) => {
+                    let (moved, remapped_slots) =
+                        self.scheduler.commit_active_prefix_promotion(plan)?;
+                    self.invalidate_remapped_page_tables(&remapped_slots);
+                    promote_budget = promote_budget.saturating_sub(moved);
+                    moved_any = true;
+                }
+                Err(error) => {
+                    let _ = self.scheduler.abort_active_prefix_promotion(plan, false);
+                    return Err(error);
+                }
+            }
+        }
+        // Rehome unused speculative `reserved_pages` only after hot attended private/shared pages.
+        if self.scheduler.rehome_active_reserved_pages_to_device() > 0 {
+            moved_any = true;
+        }
+        Ok(moved_any)
     }
 
     fn poll_admin_command<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
@@ -7052,6 +7177,7 @@ fn prepare_device_kv_for_planned_admission<'m>(
     let target_device = demand
         .tail_pages
         .saturating_add(demand.promotable_host_pages)
+        .saturating_add(demand.output_headroom_pages)
         .min(scheduler.device_page_capacity() as usize);
     let demote_need = target_device.saturating_sub(scheduler.free_device_page_count());
     if demote_need > 0

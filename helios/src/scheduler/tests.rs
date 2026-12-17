@@ -377,6 +377,291 @@ fn promote_on_hit_restores_host_checkpoint_to_device_and_excludes_hit_from_demot
 }
 
 #[test]
+fn growable_output_admission_requests_output_headroom_pages() {
+    let mut s = scheduler(2, 40, 4);
+    s.set_device_pages(16);
+    s.scored_prefill_graphs(STANDARD_PREFILL_CAPACITIES).unwrap();
+
+    let mut growable_long = spec(64, 512);
+    growable_long.growable_output = true;
+    let plan_long = s.plan_admission(&growable_long).unwrap();
+    let demand_long = s
+        .device_admission_demand_for_plan(&growable_long, &plan_long, None)
+        .unwrap();
+    // 512 max_new_tokens at 64 tok/page = 8 output pages; 1 already in tail_pages -> 7 extra.
+    assert_eq!(demand_long.output_headroom_pages, 7);
+
+    // Unaligned prompt whose initial_pages (3 pages = 192 tokens) already covers prompt + max_new (135)
+    // must ask for 0 extra headroom pages, unlike a naive ceil(max_new/64) - 1 calculation.
+    let mut aligned_covered = spec(65, 70);
+    aligned_covered.growable_output = true;
+    let plan_covered = s.plan_admission(&aligned_covered).unwrap();
+    let demand_covered = s
+        .device_admission_demand_for_plan(&aligned_covered, &plan_covered, None)
+        .unwrap();
+    assert_eq!(demand_covered.output_headroom_pages, 0);
+
+    // At max_sequence_tokens (2048) with speculation enabled, execution_limit clamps to 2048 so
+    // prompt=1920, max_new=128 requests 1 extra output page (32 - 31) rather than overflowing.
+    s.enable_speculation(&[1, 16]).unwrap();
+    let mut at_limit = spec(1920, 128);
+    at_limit.growable_output = true;
+    let plan_at_limit = s.plan_admission(&at_limit).unwrap();
+    let demand_at_limit = s
+        .device_admission_demand_for_plan(&at_limit, &plan_at_limit, None)
+        .unwrap();
+    assert_eq!(demand_at_limit.output_headroom_pages, 1);
+
+    let mut logprobs = spec(64, 512);
+    logprobs.growable_output = true;
+    logprobs.prompt_logprobs = true;
+    let plan_logprobs = s.plan_admission(&logprobs).unwrap();
+    let demand_logprobs = s
+        .device_admission_demand_for_plan(&logprobs, &plan_logprobs, None)
+        .unwrap();
+    assert_eq!(demand_logprobs.output_headroom_pages, 0);
+
+    let mut growable_short = spec(64, 1);
+    growable_short.growable_output = true;
+    let plan_short = s.plan_admission(&growable_short).unwrap();
+    let demand_short = s
+        .device_admission_demand_for_plan(&growable_short, &plan_short, None)
+        .unwrap();
+    assert_eq!(demand_short.output_headroom_pages, 0);
+
+    let mut fixed = spec(64, 512);
+    fixed.growable_output = false;
+    let plan_fixed = s.plan_admission(&fixed).unwrap();
+    let demand_fixed = s
+        .device_admission_demand_for_plan(&fixed, &plan_fixed, None)
+        .unwrap();
+    assert_eq!(demand_fixed.output_headroom_pages, 0);
+}
+
+#[test]
+fn active_inter_step_kv_maintenance_recovers_post_c2_and_private_host_pages() {
+    // 6 device pages (0..6), 10 host VMM pages (6..16), 64 tokens/page.
+    let mut s = scheduler(2, 16, 4);
+    s.set_device_pages(6);
+
+    let make_spec = |seed: u32, prompt_len: usize, max_new: u32, growable: bool| {
+        let mut r = spec(prompt_len, max_new);
+        r.prompt = (0..prompt_len).map(|i| seed * 1000 + i as u32 + 1).collect();
+        r.growable_output = growable;
+        r
+    };
+
+    // Publish session B (128 tokens = 2 pages), then demote it to host VMM so cp_b lives on host.
+    let b1 = s.admit(make_spec(2, 128, 1, false)).unwrap();
+    let init_b = s.plan().unwrap();
+    s.commit(&init_b, Fence(1)).unwrap();
+    s.complete(Fence(1), &state_records(&s, &init_b, 1), Default::default())
+        .unwrap();
+    let prefill_b = s.plan().unwrap();
+    s.commit(&prefill_b, Fence(2)).unwrap();
+    for out in s
+        .complete(Fence(2), &records(b1, 2, 128, 1, 77, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap_b = s.plan().unwrap();
+    s.commit(&snap_b, Fence(3)).unwrap();
+    s.complete(Fence(3), &state_records(&s, &snap_b, 3), Default::default())
+        .unwrap();
+    let cp_b = s.finish(b1).unwrap().unwrap();
+    while let Some(m) = s.begin_device_demotion(4).unwrap() {
+        s.commit_device_demotion(m).unwrap();
+    }
+    assert_eq!(s.free_device_page_count(), 6);
+
+    // Admit session A occupying all 6 device pages (4 prompt + 2 output = 384 tokens -> 6 pages).
+    let a = s.admit(make_spec(1, 256, 128, false)).unwrap();
+    assert_eq!(s.free_device_page_count(), 0);
+
+    // While A is active (C=2), admit returning turn of B hitting host-resident cp_b.
+    // Because A is active, admission demotion/promotion is skipped and B's tail/reserved pages
+    // also allocate on host VMM (page_id >= 6).
+    let turn2_b = make_spec(2, 132, 128, true);
+    let plan_b2 = s.plan_admission(&turn2_b).unwrap();
+    assert!(
+        s.device_admission_demand_for_plan(&turn2_b, &plan_b2, None)
+            .is_none()
+    );
+    let b2 = s.admit_planned(turn2_b, plan_b2, None).unwrap().handle;
+    assert!(s.request(b2).unwrap().shared_pages.iter().all(|p| p.0 >= 6));
+    assert!(s.request(b2).unwrap().reserved_pages.iter().all(|p| p.0 >= 6));
+
+    // Run A through Init + Prefill, then cancel A and publish cold cp_c occupying 4 VRAM pages
+    // (leaving 2 VRAM pages free), while B runs Restore + Prefill on host VMM so B holds host
+    // shared_pages, private_pages, and reserved_pages.
+    let step_init = s.plan().unwrap();
+    s.commit(&step_init, Fence(4)).unwrap();
+    s.complete(Fence(4), &state_records(&s, &step_init, 4), Default::default())
+        .unwrap();
+    let step_a_prefill = s.plan().unwrap();
+    assert_eq!(step_a_prefill.kind, GraphKind::Prefill);
+    s.commit(&step_a_prefill, Fence(5)).unwrap();
+    for out in s
+        .complete(
+            Fence(5),
+            &records(a, 5, 256, 1, 91, 1),
+            Default::default(),
+        )
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(5)).unwrap();
+    }
+    // Cancel A and publish cold cp_c (4 VRAM pages), leaving 2 VRAM pages free.
+    s.cancel(a).unwrap();
+    let c = s.admit(make_spec(3, 256, 1, false)).unwrap();
+    // Run Restore for B and Init for C, then Prefill C -> Snapshot C -> finish C (cold cp_c occupies 4 VRAM pages!)
+    let mut f = 6u64;
+    let mut b_prefilled = false;
+    let mut cp_c = None;
+    while cp_c.is_none() || !b_prefilled {
+        let st = s.plan().unwrap();
+        s.commit(&st, Fence(f)).unwrap();
+        match st.kind {
+            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                s.complete(Fence(f), &state_records(&s, &st, f), Default::default())
+                    .unwrap();
+                if st.kind == GraphKind::Snapshot && st.lanes.iter().any(|l| l.request == c) {
+                    cp_c = s.finish(c).unwrap();
+                }
+            }
+            GraphKind::Prefill => {
+                let target = st.lanes[0].request;
+                let end_tok = if target == c { 256 } else { 132 };
+                for out in s
+                    .complete(Fence(f), &records(target, f, end_tok, 1, 88, 1), Default::default())
+                    .unwrap()
+                {
+                    s.published_output(out.request, Fence(f)).unwrap();
+                }
+                if target == b2 {
+                    b_prefilled = true;
+                }
+            }
+            other => panic!("unexpected step kind {other:?}"),
+        }
+        f += 1;
+    }
+    let cp_c = cp_c.unwrap();
+    assert_eq!(s.free_device_page_count(), 2);
+    assert!(
+        s.request(b2)
+            .unwrap()
+            .private_pages
+            .iter()
+            .any(|p| p.0 >= 6),
+        "B should have private pages on host VMM before maintenance"
+    );
+
+    // Cold cp_c holds 4 VRAM pages while B holds host pages -> shortfall > 0 -> demote cp_c!
+    let shortfall = s.active_device_kv_shortfall();
+    assert!(shortfall > 0, "expected positive VRAM shortfall while cp_c occupies VRAM");
+    let demote_batch = s
+        .begin_device_demotion_batch_excluding(shortfall, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(demote_batch.plans[0].checkpoint, cp_c);
+    s.commit_device_demotion_batch(demote_batch).unwrap();
+    assert!(s.free_device_page_count() >= 4);
+
+    // Promote B's host private_pages -> VRAM first (hot attended pages before speculative reserved).
+    let priv_plan = s.begin_active_private_promotion(16).unwrap();
+    assert!(priv_plan.pairs.iter().all(|&(src, dst)| src.0 >= 6 && dst.0 < 6));
+    let (priv_moved, priv_slots) = s.commit_active_private_promotion(priv_plan).unwrap();
+    assert!(priv_moved >= 1);
+    assert_eq!(priv_slots, vec![b2.slot as usize]);
+    assert!(s.request(b2).unwrap().private_pages.iter().all(|p| p.0 < 6));
+
+    // External pin (e.g. host-cache outbound copy-out) MUST block active prefix promotion.
+    s.pin_checkpoint(cp_b).unwrap();
+    assert!(s.begin_active_prefix_promotion(16).unwrap().is_none());
+    s.unpin_checkpoint(cp_b).unwrap();
+
+    // Once external pin releases, active prefix promotion moves cp_b AND updates b2.shared_pages!
+    let pref_plan = s.begin_active_prefix_promotion(16).unwrap().unwrap();
+    assert_eq!(pref_plan.checkpoint, cp_b);
+    assert_eq!(pref_plan.pairs.len(), 2);
+    assert!(pref_plan.pairs.iter().all(|&(src, dst)| src.0 >= 6 && dst.0 < 6));
+    let (pref_moved, pref_slots) = s.commit_active_prefix_promotion(pref_plan).unwrap();
+    assert_eq!(pref_moved, 2);
+    assert_eq!(pref_slots, vec![b2.slot as usize]);
+
+    // Rehome unused speculative reserved_pages -> VRAM with zero GPU copy after hot pages.
+    s.rehome_active_reserved_pages_to_device();
+    assert!(s.request(b2).unwrap().reserved_pages.iter().all(|p| p.0 < 6));
+    assert!(
+        s.request(b2)
+            .unwrap()
+            .pages()
+            .chain(s.request(b2).unwrap().reserved_pages.iter().copied())
+            .all(|p| p.0 < 6),
+        "all of B's shared, private, and reserved pages should now reside in device VRAM"
+    );
+    s.cancel(b2).unwrap();
+}
+
+#[test]
+fn external_pin_excludes_host_prefix_from_active_shortfall() {
+    let mut s = scheduler(2, 16, 4);
+    s.set_device_pages(6);
+
+    // Publish 2-page checkpoint cp_b (128 tokens) and demote it to host VMM.
+    let mut seed_spec = spec(128, 1);
+    seed_spec.prompt = (0..128).map(|i| 500 + i).collect();
+    let seed = s.admit(seed_spec.clone()).unwrap();
+    let init = s.plan().unwrap();
+    s.commit(&init, Fence(1)).unwrap();
+    s.complete(Fence(1), &state_records(&s, &init, 1), Default::default())
+        .unwrap();
+    let prefill = s.plan().unwrap();
+    s.commit(&prefill, Fence(2)).unwrap();
+    for out in s
+        .complete(Fence(2), &records(seed, 2, 128, 1, 11, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap = s.plan().unwrap();
+    s.commit(&snap, Fence(3)).unwrap();
+    s.complete(Fence(3), &state_records(&s, &snap, 3), Default::default())
+        .unwrap();
+    let cp_b = s.finish(seed).unwrap().unwrap();
+    while let Some(m) = s.begin_device_demotion(4).unwrap() {
+        s.commit_device_demotion(m).unwrap();
+    }
+    assert_eq!(s.free_device_page_count(), 6);
+
+    // Fill 5 device pages with non-growable peer A (256 prompt + 64 output = 5 pages).
+    let mut spec_a = spec(256, 64);
+    spec_a.prompt = (0..256).map(|i| 1000 + i).collect();
+    let a = s.admit(spec_a).unwrap();
+    assert_eq!(s.free_device_page_count(), 1);
+
+    // Admit non-growable decode-bound B hitting host-resident cp_b (128 prompt + 64 output ->
+    // 2 host shared_pages + 1 device reserved page -> free_device_page_count() == 0).
+    let mut spec_b = spec(128, 64);
+    spec_b.prompt = seed_spec.prompt;
+    let b = s.admit(spec_b).unwrap();
+    assert_eq!(s.free_device_page_count(), 0);
+    assert_eq!(s.active_device_kv_shortfall(), 2);
+
+    // An external pin on cp_b (e.g. host-store copy-out) blocks promotion and must therefore
+    // exclude cp_b's 2 host pages from active_device_kv_shortfall() to avoid over-demotion.
+    s.pin_checkpoint(cp_b).unwrap();
+    assert_eq!(s.active_device_kv_shortfall(), 0);
+    s.unpin_checkpoint(cp_b).unwrap();
+    assert_eq!(s.active_device_kv_shortfall(), 2);
+
+    s.cancel(b).unwrap();
+    s.cancel(a).unwrap();
+}
+
+#[test]
 fn coalesced_demotion_batch_moves_multiple_checkpoints_including_parent_and_child() {
     let mut s = scheduler(4, 16, 4);
     s.set_device_pages(8);

@@ -903,6 +903,7 @@ impl RequestScheduler {
             projection_scratch: std::cell::RefCell::new(cache_memory::ProjectionScratch::default()),
             rounds_scratch: std::cell::RefCell::new(rounds::RoundsScratch::default()),
             visited_checkpoints_scratch: std::cell::RefCell::new(std::collections::HashSet::new()),
+            active_shared_scratch: std::cell::RefCell::new(std::collections::HashSet::new()),
             prefix_topology_epoch: 0,
             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
             retired: Vec::new(),

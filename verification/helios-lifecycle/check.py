@@ -36,8 +36,8 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "ASYNC_TRANSFER_EDGE ", 23),
           ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
            "COPY_ENGINE_GATE_EDGE ", 14),
-          ("KvMigration", "scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model",
-           "KV_MIGRATION_EDGE ", 10),
+          ("KvMigration", "scheduler::kv_migration_lifecycle_tests::",
+           "KV_MIGRATION_EDGE ", 13),
           ("ReclaimedPageMasking",
            "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
            "RECLAIMED_PAGE_MASKING_EDGE ", 10),
@@ -739,6 +739,18 @@ def main():
                  "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
                  "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
                  "MigrationHoldsPinAndTier"),
+                ("KvMigration",
+                 "    /\\ before.readerPin = 0\n    /\\ before.cpPins = before.activePin",
+                 "    /\\ TRUE\n    /\\ TRUE",
+                 "MigrationHoldsPinAndTier"),
+                ("KvMigration",
+                 "    /\\ before.cpPins = before.activePin\n    /\\ before.lastUse <= before.done",
+                 "    /\\ before.cpPins = before.activePin\n    /\\ TRUE",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "           !.cpPage = before.migDst,\n           !.activeSharedPage = before.migDst,",
+                 "           !.cpPage = before.migDst,\n           !.activeSharedPage = before.activeSharedPage,",
+                 "ActiveSharedMatchesCheckpoint"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -1021,17 +1033,88 @@ def main():
                  "        if !node.ready || node.pins != 0 || node.last_use > self.completed {",
                  "        if !node.ready || node.pins != 0 {",
                  "remap_tail_pages accepted pinned or non-quiescent checkpoint"),
+                ("remap_tail_pages_with_pins ignores expected_pins mismatch",
+                 "        if !node.ready || node.pins != expected_pins || node.last_use > self.completed {",
+                 "        if !node.ready || node.last_use > self.completed {",
+                 "remap_tail_pages_with_pins accepted mismatched-pin or non-quiescent checkpoint"),
+                ("remap_tail_pages_with_pins ignores last_use quiescence",
+                 "        if !node.ready || node.pins != expected_pins || node.last_use > self.completed {",
+                 "        if !node.ready || node.pins != expected_pins {",
+                 "remap_tail_pages_with_pins accepted mismatched-pin or non-quiescent checkpoint"),
             ])
             check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[10][1], [
                 ("unconfirmed abort returns destination page",
                  "        if drained {\n            self.release_unaliased_destinations(&plan.pairs);",
                  "        if true {\n            self.release_unaliased_destinations(&plan.pairs);",
                  "unconfirmed-drain abort must not return destination page to free_pages"),
+                ("unconfirmed active private abort returns destination page",
+                 "    pub(crate) fn abort_active_private_promotion(\n"
+                 "        &mut self,\n"
+                 "        migration: ActivePrivateMigrationPlan,\n"
+                 "        drained: bool,\n"
+                 "    ) {\n"
+                 "        if drained {\n"
+                 "            self.release_unaliased_destinations(&migration.pairs);\n"
+                 "        }\n"
+                 "    }",
+                 "    pub(crate) fn abort_active_private_promotion(\n"
+                 "        &mut self,\n"
+                 "        migration: ActivePrivateMigrationPlan,\n"
+                 "        drained: bool,\n"
+                 "    ) {\n"
+                 "        if true {\n"
+                 "            self.release_unaliased_destinations(&migration.pairs);\n"
+                 "        }\n"
+                 "    }",
+                 "unconfirmed-drain active private abort must not return destination page to free_pages"),
+                ("unconfirmed active prefix abort returns destination page",
+                 "    pub(crate) fn abort_active_prefix_promotion(\n"
+                 "        &mut self,\n"
+                 "        migration: ActivePrefixMigrationPlan,\n"
+                 "        drained: bool,\n"
+                 "    ) -> Result<()> {\n"
+                 "        self.cache.unpin(migration.checkpoint)?;\n"
+                 "        if drained {\n"
+                 "            self.release_unaliased_destinations(&migration.pairs);\n"
+                 "        }\n"
+                 "        Ok(())\n"
+                 "    }",
+                 "    pub(crate) fn abort_active_prefix_promotion(\n"
+                 "        &mut self,\n"
+                 "        migration: ActivePrefixMigrationPlan,\n"
+                 "        drained: bool,\n"
+                 "    ) -> Result<()> {\n"
+                 "        self.cache.unpin(migration.checkpoint)?;\n"
+                 "        if true {\n"
+                 "            self.release_unaliased_destinations(&migration.pairs);\n"
+                 "        }\n"
+                 "        Ok(())\n"
+                 "    }",
+                 "unconfirmed-drain active prefix abort must not return destination page to free_pages"),
                 ("demotion leaves destination in free_pages",
                  "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            self.remove_free_page(dst);\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
                  "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            let _ = dst;\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
                  "reserved destination still in free_pages"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_maintain_active_device_kv_invalidates_inputs_page_tables_for_private_and_prefix_promotion",
+                [
+                    ("active KV promotion skipped GPU page_tables cursor invalidation",
+                     "    fn invalidate_remapped_page_tables(&mut self, slots: &[usize]) {\n"
+                     "        if let Some(inputs) = self.inputs.as_mut() {\n"
+                     "            for &slot in slots {\n"
+                     "                inputs.invalidate_page_tables_for_slot(slot);\n"
+                     "            }\n"
+                     "        }\n"
+                     "    }",
+                     "    fn invalidate_remapped_page_tables(&mut self, slots: &[usize]) {\n"
+                     "        let _ = slots;\n"
+                     "    }",
+                     "promoted active request must re-upload remapped GPU page_tables"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[7][1], [
                 ("unbounded endpoint leaf eviction",
                  """                        let cost_ns = if role_preserving

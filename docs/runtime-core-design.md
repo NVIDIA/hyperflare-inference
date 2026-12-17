@@ -610,13 +610,24 @@ maps its own local VRAM/host split within its budget. During admission of a
 validated, feasible plan when the scheduler and executor are idle
 (`active_request_count() == 0` and `outstanding() == 0`), the runtime performs
 demand-driven checkpoint page migration across local, threaded, and
-socket-coordinated ranks without stalling concurrent decoders or mutating VRAM
-on failed admissions: unrelated idle checkpoints demote device pages to host
-RAM (propagating descendant recency and reuse protection upward so shared
-system-prompt roots demote last), and decode-bound prefix hits
-(`!prompt_logprobs && max_new_tokens >= 8`) promote host pages back into device
-VRAM and refresh the admission plan in place while reserving device pages for
-new prompt tail and Selene inbound pages. Single-GPU SM103/SM120 and
+socket-coordinated ranks without mutating VRAM on failed admissions: unrelated
+idle checkpoints demote device pages to host RAM (propagating descendant recency
+and reuse protection upward so shared system-prompt roots demote last), and
+decode-bound prefix hits (`!prompt_logprobs && max_new_tokens >= 8`) promote
+host pages back into device VRAM and refresh the admission plan in place while
+reserving device pages for new prompt tail, Selene inbound pages, and up to 16
+free output-headroom pages (`DEFAULT_KV_DEVICE_OUTPUT_HEADROOM_PAGES`, clamped
+by `execution_limit`) for growable decode requests. Between steps while requests
+are active and `outstanding() == 0`, bounded inter-step maintenance (at most 16
+pages per step) demotes cold idle checkpoints when active decode-bound requests
+hold promotable host KV pages or free VRAM drops below the 4-page low
+watermark, promotes active host-resident `private_pages` and active-slot-only
+pinned `shared_pages` (updating referencing slots' page tables atomically under
+exact pin-count matching and invalidating `model::Inputs` incremental
+`page_tables` upload cursors for every remapped slot before the next step
+submits), and rehomes unused `reserved_pages` onto remaining free VRAM; copy
+errors abort with `drained = false` to quarantine unconfirmed destinations and
+propagate the executor error (matching admission migration). Single-GPU SM103/SM120 and
 single-host TP2 SM120 two-tier VMM and migration are live-qualified; cross-host
 multi-node migration and `device_pages` agreement are verified by CPU
 loopback-socket tests only.

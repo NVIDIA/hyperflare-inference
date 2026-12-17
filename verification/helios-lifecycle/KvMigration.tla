@@ -25,6 +25,9 @@ Initial == [
     cpPage |-> 0,
     cpPins |-> 0,
     readerPin |-> 0,
+    activePin |-> 0,
+    activeResPage |-> 0,
+    activeSharedPage |-> 0,
     migDir |-> 0,
     migSrc |-> 0,
     migDst |-> 0,
@@ -33,6 +36,7 @@ Initial == [
 ]
 Init == state = Initial
 
+UnaliasedFree(st) == Bits(st.freeMask) \ {AliasedPage}
 UnaliasedHostFree(st) == (Bits(st.freeMask) \cap HostPages) \ {AliasedPage}
 UnaliasedDeviceFree(st) == (Bits(st.freeMask) \cap DevicePages) \ {AliasedPage}
 
@@ -84,8 +88,57 @@ CommitPromote(before, after) ==
            !.cpPage = before.migDst,
            !.freeMask = Mask(Bits(before.freeMask) \cup {before.migSrc})]
 
+AdmitActive(before, after) ==
+    /\ before.activePin = 0
+    /\ before.migDir = 0
+    /\ UnaliasedFree(before) # {}
+    /\ LET res == MinOf(UnaliasedFree(before))
+       IN after = [before EXCEPT
+              !.activePin = 1,
+              !.activeResPage = res,
+              !.activeSharedPage = before.cpPage,
+              !.cpPins = @ + 1,
+              !.freeMask = Mask(Bits(before.freeMask) \ {res})]
+
+CancelActive(before, after) ==
+    /\ before.activePin = 1
+    /\ before.migDir = 0
+    /\ after = [before EXCEPT
+           !.activePin = 0,
+           !.activeResPage = 0,
+           !.activeSharedPage = 0,
+           !.cpPins = @ - 1,
+           !.freeMask = Mask(Bits(before.freeMask) \cup {before.activeResPage})]
+
+BeginActivePromote(before, after) ==
+    /\ before.migDir = 0
+    /\ before.activePin = 1
+    /\ before.readerPin = 0
+    /\ before.cpPins = before.activePin
+    /\ before.lastUse <= before.done
+    /\ before.cpPage \in HostPages
+    /\ UnaliasedDeviceFree(before) # {}
+    /\ LET dst == MinOf(UnaliasedDeviceFree(before))
+       IN after = [before EXCEPT
+              !.migDir = 3,
+              !.migSrc = before.cpPage,
+              !.migDst = dst,
+              !.cpPins = @ + 1,
+              !.freeMask = Mask(Bits(before.freeMask) \ {dst})]
+
+CommitActivePromote(before, after) ==
+    /\ before.migDir = 3
+    /\ after = [before EXCEPT
+           !.migDir = 0,
+           !.migSrc = 0,
+           !.migDst = 0,
+           !.cpPins = @ - 1,
+           !.cpPage = before.migDst,
+           !.activeSharedPage = before.migDst,
+           !.freeMask = Mask(Bits(before.freeMask) \cup {before.migSrc})]
+
 AbortDrained(before, after) ==
-    /\ before.migDir \in {1, 2}
+    /\ before.migDir \in {1, 2, 3}
     /\ after = [before EXCEPT
            !.migDir = 0,
            !.migSrc = 0,
@@ -94,7 +147,7 @@ AbortDrained(before, after) ==
            !.freeMask = Mask(Bits(before.freeMask) \cup {before.migDst})]
 
 AbortUnconfirmed(before, after) ==
-    /\ before.migDir \in {1, 2}
+    /\ before.migDir \in {1, 2, 3}
     /\ after = [before EXCEPT
            !.migDir = 0,
            !.migSrc = 0,
@@ -131,45 +184,60 @@ Step(before, after) ==
     \/ (\E fence \in 1..2 : UseReader(before, after, fence))
     \/ UnpinReader(before, after)
     \/ (\E fence \in 1..2 : Complete(before, after, fence))
+    \/ AdmitActive(before, after)
+    \/ CancelActive(before, after)
+    \/ BeginActivePromote(before, after)
+    \/ CommitActivePromote(before, after)
 Next == Step(state, state')
 
 WellTyped(st) ==
     /\ st.done \in 0..2
     /\ st.lastUse \in 0..2
     /\ st.cpPage \in Pages
-    /\ st.cpPins \in 0..2
+    /\ st.cpPins \in 0..3
     /\ st.readerPin \in 0..1
-    /\ st.migDir \in 0..2
+    /\ st.activePin \in 0..1
+    /\ st.activeResPage \in Pages
+    /\ st.activeSharedPage \in Pages
+    /\ st.migDir \in 0..3
     /\ st.migSrc \in Pages
     /\ st.migDst \in Pages
     /\ st.freeMask \in 0..31
     /\ st.leakedMask \in 0..31
 
+ActiveResSet(st) == IF st.activePin = 1 THEN {st.activeResPage} ELSE {}
 ReservedSet(st) == IF st.migDir # 0 THEN {st.migDst} ELSE {}
 
 PagePartitionAt(st) ==
     LET cp == {st.cpPage}
         aliased == {AliasedPage}
+        activeRes == ActiveResSet(st)
         free == Bits(st.freeMask)
         res == ReservedSet(st)
         leaked == Bits(st.leakedMask)
     IN /\ cp \cap aliased = {}
+       /\ cp \cap activeRes = {}
        /\ cp \cap free = {}
        /\ cp \cap res = {}
        /\ cp \cap leaked = {}
+       /\ aliased \cap activeRes = {}
        /\ aliased \cap free = {}
        /\ aliased \cap res = {}
        /\ aliased \cap leaked = {}
+       /\ activeRes \cap free = {}
+       /\ activeRes \cap res = {}
+       /\ activeRes \cap leaked = {}
        /\ free \cap res = {}
        /\ free \cap leaked = {}
        /\ res \cap leaked = {}
-       /\ (cp \cup aliased \cup free \cup res \cup leaked) = Pages
+       /\ (cp \cup aliased \cup activeRes \cup free \cup res \cup leaked) = Pages
 
 MigrationHoldsPinAndTierAt(st) ==
-    /\ st.cpPins = st.readerPin + (IF st.migDir # 0 THEN 1 ELSE 0)
+    /\ st.cpPins = st.readerPin + st.activePin + (IF st.migDir # 0 THEN 1 ELSE 0)
     /\ (st.migDir = 0 => st.migSrc = 0 /\ st.migDst = 0)
-    /\ (st.migDir = 1 => st.migSrc = st.cpPage /\ st.migSrc \in DevicePages /\ st.migDst \in HostPages)
-    /\ (st.migDir = 2 => st.migSrc = st.cpPage /\ st.migSrc \in HostPages /\ st.migDst \in DevicePages)
+    /\ (st.migDir = 1 => st.migSrc = st.cpPage /\ st.migSrc \in DevicePages /\ st.migDst \in HostPages /\ st.activePin = 0 /\ st.readerPin = 0)
+    /\ (st.migDir = 2 => st.migSrc = st.cpPage /\ st.migSrc \in HostPages /\ st.migDst \in DevicePages /\ st.activePin = 0 /\ st.readerPin = 0)
+    /\ (st.migDir = 3 => st.migSrc = st.cpPage /\ st.migSrc \in HostPages /\ st.migDst \in DevicePages /\ st.activePin = 1 /\ st.readerPin = 0)
 
 MigrationRequiresQuiescenceAt(st) ==
     st.migDir # 0 => st.lastUse <= st.done
@@ -177,7 +245,12 @@ MigrationRequiresQuiescenceAt(st) ==
 AliasedPageNeverMigratedAt(st) ==
     /\ st.cpPage # AliasedPage
     /\ (st.migDir # 0 => st.migDst # AliasedPage)
+    /\ (st.activePin = 1 => st.activeResPage # AliasedPage)
     /\ AliasedPage \notin Bits(st.leakedMask)
+
+ActiveSharedMatchesCheckpointAt(st) ==
+    /\ (st.activePin = 1 => st.activeSharedPage = st.cpPage)
+    /\ (st.activePin = 0 => st.activeSharedPage = 0 /\ st.activeResPage = 0)
 
 ObservedSafe(st) ==
     /\ WellTyped(st)
@@ -185,18 +258,22 @@ ObservedSafe(st) ==
     /\ MigrationHoldsPinAndTierAt(st)
     /\ MigrationRequiresQuiescenceAt(st)
     /\ AliasedPageNeverMigratedAt(st)
+    /\ ActiveSharedMatchesCheckpointAt(st)
 
 TypeOK == WellTyped(state)
 PagePartition == PagePartitionAt(state)
 MigrationHoldsPinAndTier == MigrationHoldsPinAndTierAt(state)
 MigrationRequiresQuiescence == MigrationRequiresQuiescenceAt(state)
 AliasedPageNeverMigrated == AliasedPageNeverMigratedAt(state)
+ActiveSharedMatchesCheckpoint == ActiveSharedMatchesCheckpointAt(state)
 
 Projection(st) == <<st.done, st.lastUse, st.cpPage, st.cpPins, st.readerPin,
+                    st.activePin, st.activeResPage, st.activeSharedPage,
                     st.migDir, st.migSrc, st.migDst, st.freeMask, st.leakedMask>>
 Decode(v) == [done |-> v[1], lastUse |-> v[2], cpPage |-> v[3], cpPins |-> v[4],
-              readerPin |-> v[5], migDir |-> v[6], migSrc |-> v[7], migDst |-> v[8],
-              freeMask |-> v[9], leakedMask |-> v[10]]
+              readerPin |-> v[5], activePin |-> v[6], activeResPage |-> v[7],
+              activeSharedPage |-> v[8], migDir |-> v[9], migSrc |-> v[10],
+              migDst |-> v[11], freeMask |-> v[12], leakedMask |-> v[13]]
 ObservedState(v) == Decode(v)
 
 AllowedEdge(edge) ==
@@ -216,6 +293,10 @@ AllowedEdge(edge) ==
             [] action[1] = 9 -> UnpinReader(before, after)
             [] action[1] = 10 -> Complete(before, after, action[3])
             [] action[1] = 11 -> after = before
+            [] action[1] = 12 -> AdmitActive(before, after)
+            [] action[1] = 13 -> CancelActive(before, after)
+            [] action[1] = 14 -> BeginActivePromote(before, after)
+            [] action[1] = 15 -> CommitActivePromote(before, after)
             [] OTHER -> FALSE
 
 Spec == Init /\ [][Next]_state

@@ -141,7 +141,17 @@ checkpoint may migrate physical `PageId` backing between device VRAM
 (`0..device_pages`) and host-backed CUDA VMM (`device_pages..pages`, with any
 `Sizing.pin_in_device` KV planes remaining VRAM-resident across all page IDs)
 via `PrefixCheckpointCache::remap_tail_pages` after synchronized plane copies,
-preserving logical page order and KV contents.
+preserving logical page order and KV contents. Between steps while no GPU
+submission is outstanding (`executor.outstanding() == 0`,
+`submissions.is_empty()`), a ready, GPU-quiescent host-resident checkpoint
+pinned solely by active request slots (zero external host-store copy-out or
+restore pins, verified by exact pin-count equality) may likewise promote
+physical `PageId` backing into device VRAM via
+`PrefixCheckpointCache::remap_tail_pages_with_pins` while the scheduler
+atomically updates every referencing slot's `shared_pages` and the worker
+invalidates `model::Inputs` incremental `page_tables` upload cursors for every
+remapped slot before the next step submits, preserving logical page order and
+immutable KV contents.
 
 The continuation state pool reserves row `0` for the null state. For runtime
 concurrency `C` and maximum loaded verification width `W`, request slot `s` owns
