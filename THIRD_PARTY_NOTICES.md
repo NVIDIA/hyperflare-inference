@@ -150,9 +150,9 @@ Build with the locked manifest, then use the same toolchain to package that
 executable. For example, on Linux x86_64:
 
 ```sh
-cargo build --locked --release --manifest-path flare-cli/Cargo.toml
+cargo build --locked --profile dist --manifest-path flare-cli/Cargo.toml
 rustup component add rust-docs
-python3 packaging/archive.py --binary flare-cli/target/release/flare \
+python3 packaging/archive.py --binary flare-cli/target/dist/flare \
   --target x86_64-unknown-linux-gnu --output flare-linux-x86_64.tgz
 ```
 
@@ -162,7 +162,8 @@ dependency notices, and toolchain notices. It copies no Python packages,
 Heliopause extension, model weights, or prepared model assets.
 
 Package the Windows release archive after building the desktop with
-`scripts/build_winui.ps1 -SingleFile` and building `flare.exe`, from the shell
+`scripts/build_winui.ps1 -SingleFile -Dist` and building `flare.exe` with
+`--profile dist`, from the shell
 that `scripts/dev_windows.ps1` configures, so that `cargo` and `rustc` are the
 toolchain that built them. `--winui-packages` names the directory into which
 the build restored the pinned NuGet packages:
@@ -170,7 +171,7 @@ the build restored the pinned NuGet packages:
 ```powershell
 rustup component add rust-docs
 python packaging/archive.py `
-  --binary "$env:LOCALAPPDATA\FlareDev\winui-target\aarch64-pc-windows-msvc\release\flare.exe" `
+  --binary "$env:LOCALAPPDATA\FlareDev\winui-target\aarch64-pc-windows-msvc\dist\flare.exe" `
   --desktop-binary .local-dev/winui/ARM64/SingleFile/flare-app.exe `
   --target aarch64-pc-windows-msvc --winui-packages .local-dev/native-packages `
   --output flare-windows-arm64.zip
