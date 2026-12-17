@@ -527,32 +527,10 @@ mod retained_cost_qual_tests {
             self.runtime.as_ref().unwrap()
         }
 
-        fn close(mut self) {
-            let rt_arc = self.runtime.take().unwrap();
-            let rt = match Arc::try_unwrap(rt_arc) {
-                Ok(rt) => rt,
-                Err(shared) => {
-                    // Never free NativeModel while another handle still owns CUDA replay state.
-                    std::mem::forget((shared, self.owner.take()));
-                    panic!("expected unique ModelRuntime handle at LiveSession::close");
-                }
-            };
-            let shutdown = rt.close();
-            if !shutdown.drained {
-                // Keep NativeModel allocations alive if GPU replay did not drain cleanly.
-                std::mem::forget((rt, self.owner.take()));
-                panic!("runtime close must drain cleanly");
-            }
-            drop(rt);
-            drop(self.owner.take());
-        }
-    }
-
-    impl Drop for LiveSession {
-        fn drop(&mut self) {
+        fn shutdown(&mut self) -> std::result::Result<(), &'static str> {
             let Some(rt_arc) = self.runtime.take() else {
                 drop(self.owner.take());
-                return;
+                return Ok(());
             };
             match Arc::try_unwrap(rt_arc) {
                 Ok(rt) => {
@@ -560,14 +538,31 @@ mod retained_cost_qual_tests {
                     if shutdown.drained {
                         drop(rt);
                         drop(self.owner.take());
+                        Ok(())
                     } else {
+                        // Keep NativeModel allocations alive if GPU replay did not drain cleanly.
                         std::mem::forget((rt, self.owner.take()));
+                        Err("runtime close must drain cleanly")
                     }
                 }
                 Err(shared) => {
+                    // Never free NativeModel while another handle still owns CUDA replay state.
                     std::mem::forget((shared, self.owner.take()));
+                    Err("expected unique ModelRuntime handle at LiveSession::close")
                 }
             }
+        }
+
+        fn close(mut self) {
+            if let Err(msg) = self.shutdown() {
+                panic!("{msg}");
+            }
+        }
+    }
+
+    impl Drop for LiveSession {
+        fn drop(&mut self) {
+            let _ = self.shutdown();
         }
     }
 
@@ -868,9 +863,10 @@ mod retained_cost_qual_tests {
             trans_queued > 0,
             "generation transitions must include queued pipelined frames"
         );
+        let min_distinct_lanes = high_conc.min(3);
         assert!(
-            trans_lane_counts.len() >= 3,
-            "expected >= 3 distinct active lane counts during C=1->C={mid_conc}->C={high_conc}->C=1 transition, got {:?}",
+            trans_lane_counts.len() >= min_distinct_lanes,
+            "expected >= {min_distinct_lanes} distinct active lane counts during C=1->C={mid_conc}->C={high_conc}->C=1 transition, got {:?}",
             trans_lane_counts
         );
         println!(
@@ -964,25 +960,30 @@ mod retained_cost_qual_tests {
             .chain(conc_samples.iter())
             .chain(trans_samples.iter())
             .chain(post_idle_samples.iter());
-        // RefreshState::complete credits INCOME_RATE only on GPU-timed Ordinary frames
+        // RefreshState::complete credits INCOME_RATE via cost::observed_duration_ns
+        // (GPU-timed Ordinary frames, using gpu_ns.max(wall_ns) when unqueued)
         // and only the final Refresh probe can drive credit_ns below zero.
-        let ordinary_gpu_ns: u64 = session_all_samples
+        let ordinary_credited_ns: u64 = session_all_samples
             .clone()
             .filter(|s| s.selection.origin == TimingOrigin::Ordinary)
-            .filter_map(|s| s.gpu_ns)
+            .filter_map(|s| {
+                s.gpu_ns
+                    .filter(|&g| g > 0)
+                    .map(|g| if s.queued { g } else { g.max(s.wall_ns) })
+            })
             .sum();
         let last_refresh_probe_ns = session_all_samples
             .filter(|s| s.selection.origin == TimingOrigin::Refresh)
             .map(sample_observed_ns)
             .last()
             .unwrap_or(0);
-        // Tight aggregate funded refresh bound: P <= (0.002 / 0.998) * O_gpu + D_last.
+        // Tight aggregate funded refresh bound: P <= (0.002 / 0.998) * O_credited + D_last.
         let refresh_budget_bound_ns =
-            (0.002 / 0.998) * (ordinary_gpu_ns as f64) + (last_refresh_probe_ns as f64);
+            (0.002 / 0.998) * (ordinary_credited_ns as f64) + (last_refresh_probe_ns as f64);
         assert!(
             (session_refresh_ns as f64) <= refresh_budget_bound_ns,
             "funded refresh expense {session_refresh_ns} ns exceeded tight budget bound {refresh_budget_bound_ns:.0} ns \
-             (ordinary_gpu={ordinary_gpu_ns} ns, last_probe={last_refresh_probe_ns} ns)"
+             (ordinary_credited={ordinary_credited_ns} ns, last_probe={last_refresh_probe_ns} ns)"
         );
         println!(
             "{}",
@@ -991,7 +992,7 @@ mod retained_cost_qual_tests {
                 "idle_secs": 31,
                 "session_execution_ms": {
                     "ordinary": session_ordinary_ns as f64 / 1e6,
-                    "ordinary_gpu": ordinary_gpu_ns as f64 / 1e6,
+                    "ordinary_credited": ordinary_credited_ns as f64 / 1e6,
                     "discovery": session_discovery_ns as f64 / 1e6,
                     "refresh": session_refresh_ns as f64 / 1e6,
                     "acceptance": session_acceptance_ns as f64 / 1e6,
@@ -1118,7 +1119,9 @@ mod retained_cost_qual_tests {
                             }
                         } else if refresh_hit_target_gpu_ns.is_none()
                             && s.selection.freshness != CostFreshness::Unknown
-                            && gmeta.kind == winning_c1_meta.kind
+                            && (gmeta.kind == winning_c1_meta.kind
+                                || (winning_c1_meta.kind == GraphKind::Speculative
+                                    && gmeta.kind == GraphKind::Decode))
                             && gmeta.batch == winning_c1_meta.batch
                             && gmeta.tokens <= winning_c1_meta.tokens
                             && gmeta.packed <= winning_c1_meta.packed
@@ -1134,6 +1137,12 @@ mod retained_cost_qual_tests {
                         !s.queued || s.gpu_ns.is_some(),
                         "queued Refresh probe without GPU event timing cannot validate recovery"
                     );
+                    if refresh_hit_target_gpu_ns.is_none() {
+                        assert_eq!(
+                            s.selection.retained_ns, poisoned_nanos,
+                            "first Refresh probe must observe the exact 10x restored poisoned cost"
+                        );
+                    }
                     if let Some(gpu) = s.gpu_ns {
                         refresh_hit_target_gpu_ns.get_or_insert(gpu);
                     }
