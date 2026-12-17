@@ -5535,14 +5535,39 @@ fn fabric_check(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
                     })
                     .collect::<Vec<_>>()
             };
-            let listeners = super::phase2::spawn_probe_listeners(
+            let expected_devices: BTreeMap<String, String> = match &request["devices"] {
+                Value::Null => BTreeMap::new(),
+                other => {
+                    let map: BTreeMap<String, String> = serde_json::from_value(other.clone())
+                        .map_err(|_| {
+                            "FABRIC_CHECK devices must be a map of IP to HCA device name"
+                        })?;
+                    if map.len() > super::phase2::MAX_FABRIC_CHECK_ITEMS {
+                        return Err("FABRIC_CHECK devices map exceeds limit".into());
+                    }
+                    map
+                }
+            };
+            let rdma_requested = request["rdma"].as_bool().unwrap_or(false);
+            #[cfg(test)]
+            let rdma_enabled = rdma_requested
+                && super::rdma_probe::compiled_with_rdma()
+                && agent.fabric_endpoints.is_none();
+            #[cfg(not(test))]
+            let rdma_enabled = rdma_requested && super::rdma_probe::compiled_with_rdma();
+            let listeners = super::phase2::spawn_probe_listeners_with_rdma(
                 &listener_specs,
                 &token,
                 listener_timeout,
                 holds,
                 cancel,
+                rdma_enabled,
+                &agent.roce,
+                &expected_devices,
             )?;
-            Ok(json!({"listeners": listeners}).to_string().into_bytes())
+            Ok(json!({"listeners": listeners, "rdma": rdma_enabled})
+                .to_string()
+                .into_bytes())
         }
         Some("probe") => {
             let targets: Vec<super::phase2::RailProbeTarget> =
@@ -5591,10 +5616,11 @@ fn fabric_check(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
             let results = if let Some(prober) = &agent.fabric_prober {
                 prober(&targets, &token)
             } else {
-                super::phase2::run_rail_probes(&targets, &token)
+                super::phase2::run_rail_probes_with_selection(&targets, &token, &agent.roce)
             };
             #[cfg(not(test))]
-            let results = super::phase2::run_rail_probes(&targets, &token);
+            let results =
+                super::phase2::run_rail_probes_with_selection(&targets, &token, &agent.roce);
             Ok(json!({"results": results}).to_string().into_bytes())
         }
         other => Err(format!("unknown FABRIC_CHECK action {other:?}").into()),
