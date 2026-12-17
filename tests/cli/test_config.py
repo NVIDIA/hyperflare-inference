@@ -28,6 +28,7 @@ def test_absent_default_file_yields_built_in_values(tmp_path, monkeypatch):
     assert configuration.get("server.port") == Setting(8000, "default")
     assert configuration.get("server.thinking_token_budget") == Setting(None, "default")
     assert configuration.get("server.advertise") == Setting(True, "default")
+    assert configuration.get("doctor.disable_pcie_relaxed_ordering_warning") == Setting(False, "default")
     assert configuration.reserve_bytes == 0 and configuration.model is None
     assert configuration.directory("hub_cache") == tmp_path / ".cache/huggingface/hub"
     assert configuration.directory("kernel_cache") == tmp_path / ".cache/flare/kernels"
@@ -172,6 +173,8 @@ def test_export_recipe_parameter_keys_are_rejected_in_config_toml(tmp_path, text
 @pytest.mark.parametrize("text, message", [
     ("[memory]\nfraction = 0.9\n", "unknown key fraction"),
     ("[engine]\npages = 4\n", "unknown section"),
+    ("[doctor]\ndisable_pcie_relaxed_ordering_warning = 'true'\n", "must be bool"),
+    ("[doctor]\ndisable_pcie_relaxed_ordering_warnings = true\n", "unknown key"),
     ("[server]\nport = \"8000\"\n", "port in .* must be int"),
     ("[server]\nport = 70000\n", "1 through 65535"),
     ("[server]\nadvertise = \"off\"\n", "advertise in .* must be bool"),
@@ -392,6 +395,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("paths", "embedding_table_share"): '"/tmp/flare-tables"',
         ("roce", "devices"): '["rocep1s0f1", "roceP2p1s0f1"]',
         ("roce", "traffic_class"): "106",
+        ("doctor", "disable_pcie_relaxed_ordering_warning"): "true",
         ("preparation", "checkout"): '"/tmp/recipes"',
         ("updates", "auto"): "false",
     }
@@ -417,6 +421,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     assert loaded.get("memory.kv_cache_extend") == Setting("auto", "[memory]")
     assert loaded.get("memory.kv_cache_limit") == Setting("auto", "[memory]")
     assert loaded.get("server.scheduler_policy") == Setting("throughput", "[server]")
+    assert loaded.get("doctor.disable_pcie_relaxed_ordering_warning") == Setting(True, "[doctor]")
     assert loaded.get("defaults.embedding_table_storage") == Setting("auto", "[defaults]")
     assert loaded.get("prefix_cache.pool") == Setting("tls:127.0.0.1:9443", "[prefix_cache]")
     assert loaded.get("prefix_cache.pool_ca") == Setting("/tmp/ca.pem", "[prefix_cache]")
