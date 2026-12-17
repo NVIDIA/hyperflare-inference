@@ -841,6 +841,7 @@ below; additional optional keys are accepted when added manually:
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `adapter_dirs` (list of additional non-cache-managed adapter directories scanned alongside `<core_cache>/adapters`), `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 | `[updates]` | *(omitted)* | `auto` (`true` or `false`; overrides standalone background auto-updates for installations carrying `install.json`; `deny_unknown_fields` in native Flare) |
+| `[doctor]` | *(omitted)* | `disable_pcie_relaxed_ordering_failure` (boolean, default `false`; `deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
 keys. Native Flare reads `[server]`, `[memory]`, `[defaults]`
@@ -848,8 +849,8 @@ keys. Native Flare reads `[server]`, `[memory]`, `[defaults]`
 (`max_concurrency`, `served_model_name`, `embedding_table_storage`),
 `[prefix_cache]`, `[paths]` (`prefix_cache`, `core_cache`, `video_dir`,
 `audio_voices_dir`, `adapter_dirs`, `embedding_table_share`, read-only `hub_cache`), `[roce]`,
-and `[updates]`, ignoring unused keys
-everywhere except `[prefix_cache]`, `[roce]`, and `[updates]`, which enforce
+`[updates]`, and `[doctor]`, ignoring unused keys everywhere except
+`[prefix_cache]`, `[roce]`, `[updates]`, and `[doctor]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
 `flare/src/controller.rs`) parses and validates the full schema and forwards
 `[server] scheduler_policy`, `[memory]`, `[defaults] embedding_table_storage`,
@@ -867,6 +868,15 @@ when neither flags nor a saved group set `--memory-limit` and never persists
 into saved group definitions. Sampling defaults and bounds, and any declared
 reasoning-effort vocabulary with its served default, come from core metadata
 (only `[server] thinking_token_budget` is configurable).
+
+To suppress the PCIe Relaxed Ordering preflight failure in `flare doctor` and
+`flare run` on a host where PCIe Relaxed Ordering is enabled intentionally, add
+this table to `config.toml`:
+
+```toml
+[doctor]
+disable_pcie_relaxed_ordering_failure = true
+```
 
 ### 3.4 Configuration boundaries
 
@@ -1022,14 +1032,38 @@ Checks Linux host preflight readiness (`flare doctor [--gpus N[,N...]] [--json |
 via NVML without creating a CUDA context:
 
 - **Linux PCIe `TP > 1`** (`not_applicable` if all selected pairs have NVLink):
-  `/proc/driver/nvidia/params` (`EnablePCIERelaxedOrderingMode: 1`,
-  `EnableResizableBar: 1`, `RegistryDwords` with `ForceP2P=0x11`,
-  `RMForceP2PType=1`, `RMPcieP2PType=1` or `2`, `GrdmaPciTopoCheckOverride=1`);
+  `/proc/driver/nvidia/params` (`EnableResizableBar: 1`, `RegistryDwords` with
+  `ForceP2P=0x11`, `RMForceP2PType=1`, `RMPcieP2PType=1` or `2`,
+  `GrdmaPciTopoCheckOverride=1`);
   IOMMU `off` or `identity` (`/sys/bus/pci/devices/<bdf>/iommu_group/type`,
   fallback kernel cmdline); and PCIe ACS (`0x000d`: `ReqRedir`, `CmpltRedir`,
   `UpstreamFwd`, `EgressCtrl` disabled on bridges from selected GPUs' lowest
   common ancestor downward; reading `/sys/bus/pci/devices/<bdf>/config` needs
   `CAP_SYS_ADMIN`, else `unverified` suggesting `sudo flare doctor`).
+- **Optional PCIe Relaxed Ordering.** When the NVIDIA parameters are readable,
+  `EnablePCIERelaxedOrderingMode` set to a non-zero or unrecognized value can
+  cause stale GPU-to-host reads on some platforms. `flare doctor` fails and
+  recommends setting `options nvidia NVreg_EnablePCIERelaxedOrderingMode=0` and
+  reloading the driver or rebooting, and `flare run` Linux PCIe `TP > 1`
+  preflight rejects the host unless the setting is disabled, suppressed in
+  `config.toml`, or bypassed with `--bypass-performance-check`. If enabled
+  intentionally, set `disable_pcie_relaxed_ordering_failure = true` under
+  `[doctor]` in `config.toml` (default `false`). This suppresses only the
+  failure status, not the observation.
+
+  In `--json`, the `checks` entry with `id` `nvidia.enable_pcie_relaxed_ordering_mode`
+  has `expected: null` and `actual` equal to the observed non-empty string (for
+  example, `"1"`, `"0x1"`, or `"0"`), or `null` if the key is absent or empty.
+  A non-zero or unparseable value yields `status: "fail"` and a `remediation`
+  string (pointing to `flare doctor`, the `NVreg_EnablePCIERelaxedOrderingMode=0`
+  modprobe option, and the `[doctor]` opt-out snippet) unless suppressed, which
+  sets `ok: false` and exits nonzero under the unchanged `ok` (no `Fail`)
+  exit-code contract. When the value is `0`, absent/empty, or suppressed by
+  config, the status is `"not_applicable"` and `remediation` is `null`;
+  `detail` identifies an absent key or a suppressed failure. With all required
+  checks passing and no warnings, the human summary is `FAIL` when unsuppressed
+  (exiting nonzero) and `PASS` (with `ok: true`, exiting 0) when `0`, absent,
+  or suppressed.
 - **Linux GB10 / RTX Spark N1X ConnectX-7** (independent of `--gpus`;
   `not_applicable` without PF `15b3:1021`): checks driver, active links,
   RoCEv2 GIDs, IPv4 prefixes, and MTUs (warns on missing driver/link/GID,

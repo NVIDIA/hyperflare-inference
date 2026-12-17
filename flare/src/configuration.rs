@@ -28,6 +28,7 @@ pub struct Configuration {
     pub prefix_cache: PrefixCache,
     pub paths: Paths,
     pub roce: Roce,
+    pub doctor: Doctor,
     pub preparation: Preparation,
     pub updates: Updates,
 }
@@ -107,6 +108,14 @@ pub struct Roce {
     pub devices: Vec<String>,
     /// DSCP in the upper six bits and ECN in the lower two; absent or 0 sends best-effort traffic.
     pub traffic_class: u8,
+}
+
+/// Host-specific diagnostics for `flare doctor` and `flare run` preflight.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Doctor {
+    /// Suppress the PCIe Relaxed Ordering failure without changing the driver setting or required checks.
+    pub disable_pcie_relaxed_ordering_failure: bool,
 }
 
 #[derive(Default, Deserialize)]
