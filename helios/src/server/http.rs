@@ -1013,9 +1013,9 @@ pub(super) async fn start_generation(
                 false,
             );
         }
-        // Choices the runtime cancelled after another choice reached the
-        // parallel-tool-call limit are counted as cancelled there, so they enter no
-        // response histogram. Warmup requests (`generate: false`) run no generation.
+        // Choices the runtime cancelled when a choice reaches the parallel-tool-call
+        // limit are counted as cancelled there, so they enter no response histogram.
+        // Warmup requests (`generate: false`) run no generation.
         if !warmup_only {
             state.runtime.metrics().response_completed(
                 admitted_at.elapsed().as_nanos() as u64,

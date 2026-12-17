@@ -326,6 +326,9 @@ impl RequestOutcome {
     }
 
     fn flush_staged(&self) {
+        if !self.defer_completion {
+            return;
+        }
         if let Some(staged) = self
             .state
             .staged
@@ -339,6 +342,9 @@ impl RequestOutcome {
     }
 
     fn drop_staged(&self) {
+        if !self.defer_completion {
+            return;
+        }
         self.state
             .staged
             .lock()
@@ -368,9 +374,7 @@ impl RequestOutcome {
             _ => None,
         }) {
             Some(OUTCOME_COMPLETED) => {
-                if self.defer_completion {
-                    self.flush_staged();
-                } else if let Some(staged) = completion {
+                if let Some(staged) = completion {
                     self.metrics.request_completed(
                         staged.arrival_ns,
                         &staged.record,
@@ -1215,10 +1219,7 @@ fn trim_incomplete_utf8_tail(
 }
 
 /// Output state retained across readmission, including non-preemptive continuations.
-/// `swapped` is declared before `parked` so drop order decrements `swapped_requests`
-/// before `parked_requests`, preserving `flare_swapped_requests <= flare_parked_requests`.
 struct Parked<'a> {
-    swapped: Option<super::metrics::GaugeGuard<'a>>,
     parked: Option<super::metrics::GaugeGuard<'a>>,
     last_token: Option<u32>,
     stops: super::stops::TokenStops,
@@ -1250,6 +1251,7 @@ impl Active<'_> {
         self.incoming.observe_token(close, reused_prompt_tokens);
         self.last_token = Some(close);
         self.carried.generated_tokens += 1;
+        self.incoming.record.forced_tokens += 1;
         self.emit_output(close, eos, None)
     }
 
@@ -4471,7 +4473,6 @@ impl<'a> Worker<'a> {
                         }
                     };
                     Parked {
-                        swapped: None,
                         parked: None,
                         stops,
                         text_stops,
@@ -4514,7 +4515,7 @@ impl<'a> Worker<'a> {
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
                 incoming.record.max_tokens = incoming.prompt.max_new_tokens
-                    + incoming.prompt.reasoning_cut.as_ref().map_or(0, |cut| cut.after);
+                    .saturating_add(incoming.prompt.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
             }
             if !pending_pool_answer {
                 incoming.clear_pool_lookup();
@@ -5817,13 +5818,9 @@ impl<'a> Worker<'a> {
         let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
         let generated_tokens = active.carried.generated_tokens + generated;
         incoming.prompt.sampling.seed = continuation_seed(seed, generated_tokens);
-        // Acquire `parked` before `swapped` so `flare_swapped_requests <= flare_parked_requests`
-        // holds across concurrent scrapes.
-        let parked_guard = self.metrics.park_request();
-        let swapped = preempted.then(|| self.metrics.swap_request());
+        // A KV-page preemption marks the parked request in the swapped subset.
         let parked = Parked {
-            swapped,
-            parked: Some(parked_guard),
+            parked: Some(self.metrics.park_request(preempted)),
             checkpoint_accounting,
             last_token: active.last_token,
             stops: active.stops,
@@ -6796,8 +6793,7 @@ impl<'a> Worker<'a> {
         self.parked.push_front((
             incoming,
             Parked {
-                swapped: None,
-                parked: Some(self.metrics.park_request()),
+                parked: Some(self.metrics.park_request(false)),
                 checkpoint_accounting: active.checkpoint_accounting,
                 last_token: active.last_token,
                 stops: active.stops,
@@ -6839,7 +6835,6 @@ impl<'a> Worker<'a> {
             request.incoming.fail(error.clone());
         }
         for (request, parked) in &mut self.parked {
-            parked.swapped = None;
             parked.parked = None;
             request.fail(error.clone());
         }

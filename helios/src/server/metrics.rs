@@ -94,14 +94,18 @@ impl From<crate::output::Termination> for FinishReason {
     }
 }
 
-/// RAII guard for a live queue-depth gauge (`flare_parked_requests` or
-/// `flare_swapped_requests`), kept with the continuation across failed admission
-/// attempts and decremented automatically on readmission, cancellation, or drop.
-pub(super) struct GaugeGuard<'a>(&'a AtomicU64);
+/// RAII guard for a live queue-depth gauge (`flare_parked_requests`, with
+/// `flare_swapped_requests` as its packed KV-page preemption subset), kept with
+/// the continuation across failed admission attempts and decremented
+/// automatically on readmission, cancellation, or drop.
+pub(super) struct GaugeGuard<'a> {
+    counter: &'a AtomicU64,
+    delta: u64,
+}
 
 impl Drop for GaugeGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.counter.fetch_sub(self.delta, Ordering::Relaxed);
     }
 }
 
@@ -433,6 +437,9 @@ pub(super) struct RequestRecord {
     pub max_tokens: u32,
     /// Times the request was preempted and parked for readmission.
     pub preemptions: u32,
+    /// Host-injected reasoning-close tokens folded into generated output without
+    /// a model step.
+    pub forced_tokens: u32,
     /// Intervals between successive model steps that committed generated tokens
     /// for the request, merged into the server histogram on completion.
     inter_token: InterTokenIntervals,
@@ -506,7 +513,6 @@ pub(super) struct Metrics {
     verification_drafts: AtomicU64,
     verification_rounds: AtomicU64,
     speculative_draft_tokens: u64,
-    swapped_requests: AtomicU64,
     pub(super) finished: [AtomicU64; FinishReason::LABELS.len()],
     pub admitted: AtomicU64,
     pub http_requests: [AtomicU64; 9],
@@ -577,7 +583,10 @@ pub(super) struct Metrics {
     /// always read consistently in one load.
     request_and_reserved_pages: AtomicU64,
     pub pending: AtomicU64,
-    parked: AtomicU64,
+    /// Packed `(parked_requests << 32) | swapped_requests` so both queue gauges
+    /// are always read consistently in one load and
+    /// `flare_swapped_requests <= flare_parked_requests` holds on every scrape.
+    parked_and_swapped: AtomicU64,
     host_lookups: AtomicU64,
     host_hits: AtomicU64,
     host_reused_tokens: AtomicU64,
@@ -675,14 +684,13 @@ impl Metrics {
         self
     }
 
-    pub(super) fn park_request(&self) -> GaugeGuard<'_> {
-        self.parked.fetch_add(1, Ordering::Relaxed);
-        GaugeGuard(&self.parked)
-    }
-
-    pub(super) fn swap_request(&self) -> GaugeGuard<'_> {
-        self.swapped_requests.fetch_add(1, Ordering::Relaxed);
-        GaugeGuard(&self.swapped_requests)
+    pub(super) fn park_request(&self, swapped: bool) -> GaugeGuard<'_> {
+        let delta = (1u64 << 32) | u64::from(swapped);
+        self.parked_and_swapped.fetch_add(delta, Ordering::Relaxed);
+        GaugeGuard {
+            counter: &self.parked_and_swapped,
+            delta,
+        }
     }
 
     pub(super) fn finish_request(&self, reason: FinishReason) {
@@ -762,17 +770,19 @@ impl Metrics {
                 );
             }
         }
-        // Decode time covers steps after the first committing one; a token that
-        // only a forced reasoning close added has no step and no decode interval.
+        // Decode time covers steps after the first committing one; forced
+        // reasoning-close tokens have no model step and are excluded from the
+        // TPOT denominator.
+        let step_tokens = generated_tokens.saturating_sub(record.forced_tokens);
         if let Some(first) = times.first_token_ns
-            && times.last_token_ns > first
-            && generated_tokens > 1
+            && record.inter_token.counts.iter().any(|&c| c > 0)
+            && step_tokens > 1
         {
-            let decode = times.last_token_ns - first;
+            let decode = times.last_token_ns.saturating_sub(first);
             self.request_decode.observe(&REQUEST_SECONDS, decode);
             self.time_per_output_token.observe(
                 &TOKEN_SECONDS,
-                decode / u64::from(generated_tokens - 1),
+                decode / u64::from(step_tokens - 1),
             );
         }
     }
@@ -780,7 +790,7 @@ impl Metrics {
     /// Records one successful HTTP generation response delivered `elapsed_ns`
     /// after admission. `generated` holds each choice's generated-token count in
     /// response order, `choices` consecutive choices per prompt, and `None` for a
-    /// choice the runtime cancelled, which happens when another choice reaches the
+    /// choice the runtime cancelled, which happens when a choice reaches the
     /// parallel-tool-call limit. Cancelled choices enter neither choice histogram,
     /// and a response without a delivered choice is not observed.
     pub(super) fn response_completed(&self, elapsed_ns: u64, choices: usize, generated: &[Option<u32>]) {
@@ -1908,7 +1918,7 @@ impl Metrics {
             (
                 &self.time_per_output_token,
                 "time_per_output_token_seconds",
-                "Decode time divided by generated tokens after the first, for completed requests whose first token was followed by another committing step.",
+                "Decode time divided by generated tokens after the first, excluding forced reasoning-close tokens, for completed requests whose first token was followed by another committing step.",
             ),
             (
                 &self.inter_token_latency,
@@ -1978,6 +1988,9 @@ impl Metrics {
                 count.load(Ordering::Relaxed)
             );
         }
+        let parked_and_swapped = self.parked_and_swapped.load(Ordering::Relaxed);
+        let parked = parked_and_swapped >> 32;
+        let swapped = parked_and_swapped & 0xffff_ffff;
         for (name, help, value) in [
             (
                 "constrained_max_inflight",
@@ -1988,11 +2001,6 @@ impl Metrics {
                 "active_requests",
                 "Physical model slots with a live request.",
                 &self.active_requests,
-            ),
-            (
-                "swapped_requests",
-                "Requests waiting for readmission after KV page preemption.",
-                &self.swapped_requests,
             ),
             (
                 "free_request_slots",
@@ -2043,11 +2051,6 @@ impl Metrics {
                 "pending_requests",
                 "Requests waiting inside the model scheduler for first admission, excluding its ingress channel.",
                 &self.pending,
-            ),
-            (
-                "parked_requests",
-                "Requests waiting inside the model scheduler for readmission after a preemption, a reasoning budget cut, a speculative-grammar transition, a TML frame guard transition, or a host-store restore that failed or was retried. Includes flare_swapped_requests as its KV-page preemption subset.",
-                &self.parked,
             ),
             (
                 "host_cache_outbound_in_flight",
@@ -2133,6 +2136,20 @@ impl Metrics {
                 value.load(Ordering::Relaxed),
             );
         }
+        metric(
+            &mut text,
+            "swapped_requests",
+            "gauge",
+            "Requests waiting for readmission after KV page preemption.",
+            swapped,
+        );
+        metric(
+            &mut text,
+            "parked_requests",
+            "gauge",
+            "Requests waiting inside the model scheduler for readmission after a preemption, a reasoning budget cut, a speculative-grammar transition, a TML frame guard transition, or a host-store restore that failed or was retried. Includes flare_swapped_requests as its KV-page preemption subset.",
+            parked,
+        );
         if self.host_pool_rates_present.load(Ordering::Acquire) {
             let _ = writeln!(
                 text,
@@ -2538,6 +2555,99 @@ mod tests {
             "flare_inter_token_latency_seconds_count 0",
             "flare_time_to_first_token_seconds_count 1",
             "flare_request_inference_seconds_count 1",
+        ] {
+            assert!(
+                text.contains(&format!("\n{expected}\n")),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn parked_and_swapped_gauges_stay_consistent_across_guard_drops() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let gauges = |text: &str| {
+            let value = |name: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(&format!("flare_{name} ")))
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            (value("parked_requests"), value("swapped_requests"))
+        };
+        let parked = metrics.park_request(false);
+        let (parked_count, swapped_count) = gauges(&metrics.render());
+        assert_eq!((parked_count, swapped_count), (1, 0));
+        let swapped = metrics.park_request(true);
+        let (parked_count, swapped_count) = gauges(&metrics.render());
+        assert_eq!((parked_count, swapped_count), (2, 1));
+        assert!(swapped_count <= parked_count);
+        drop(swapped);
+        assert_eq!(gauges(&metrics.render()), (1, 0));
+        drop(parked);
+        assert_eq!(gauges(&metrics.render()), (0, 0));
+    }
+
+    #[test]
+    fn forced_reasoning_close_tokens_are_excluded_from_tpot_denominator() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let mut record = RequestRecord {
+            forced_tokens: 2,
+            ..Default::default()
+        };
+        record.tokens_committed(1_000_000_000);
+        record.tokens_committed(3_000_000_000);
+        metrics.request_completed(
+            0,
+            &record,
+            CompletedRequest {
+                prompt_tokens: 10,
+                reused_prompt_tokens: 0,
+                generated_tokens: 5,
+            },
+        );
+        let text = metrics.render();
+        for expected in [
+            "flare_request_decode_seconds_sum 2",
+            "flare_time_per_output_token_seconds_sum 1",
+            "flare_time_per_output_token_seconds_bucket{le=\"0.5\"} 0",
+            "flare_time_per_output_token_seconds_bucket{le=\"1\"} 1",
+            "flare_request_generated_tokens_sum 5",
+            "flare_request_generated_tokens_bucket{le=\"8\"} 1",
+        ] {
+            assert!(
+                text.contains(&format!("\n{expected}\n")),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_tick_committing_steps_record_zero_decode_and_tpot_samples() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let mut record = RequestRecord::default();
+        record.tokens_committed(1_000_000_000);
+        record.tokens_committed(1_000_000_000);
+        assert_eq!(record.times.first_token_ns, Some(record.times.last_token_ns));
+        assert_eq!(record.inter_token.counts.iter().sum::<u32>(), 1);
+        metrics.request_completed(
+            0,
+            &record,
+            CompletedRequest {
+                prompt_tokens: 4,
+                reused_prompt_tokens: 0,
+                generated_tokens: 3,
+            },
+        );
+        let text = metrics.render();
+        for expected in [
+            "flare_request_decode_seconds_count 1",
+            "flare_request_decode_seconds_sum 0",
+            "flare_request_decode_seconds_bucket{le=\"0.001\"} 1",
+            "flare_time_per_output_token_seconds_count 1",
+            "flare_time_per_output_token_seconds_sum 0",
+            "flare_time_per_output_token_seconds_bucket{le=\"0.001\"} 1",
         ] {
             assert!(
                 text.contains(&format!("\n{expected}\n")),
@@ -3111,7 +3221,7 @@ mod tests {
             ..SchedulerStats::default()
         });
         metrics.launched(GraphKind::Restore);
-        let _parked = [metrics.park_request(), metrics.park_request()];
+        let _parked = [metrics.park_request(false), metrics.park_request(false)];
         metrics.model_step(3);
         metrics.model_step(20);
         // A step in which no lane made progress is not observed.

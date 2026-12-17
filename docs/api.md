@@ -240,12 +240,13 @@ offload, and async-transfer series. Key invariants:
     `flare_requests_completed_total`, so cancelled and failed requests—including
     deferred output-validation failures, unread stream drops, and event-budget
     overflows—never enter them):* `flare_request_queue_seconds` (arrival to the
-    first model step once its inputs are packed; a pre-token requeue resets this
-    instant so park/restore wait stays in queue time, whereas a post-token
-    requeue preserves it), `flare_request_prefill_seconds`,
+    first model step once its inputs are packed; a pre-token park or requeue
+    resets this instant so park/restore wait stays in queue time, whereas a
+    post-token requeue preserves it), `flare_request_prefill_seconds`,
     `flare_request_inference_seconds`, `flare_time_to_first_token_seconds`,
     `flare_request_decode_seconds`, `flare_time_per_output_token_seconds`
-    (decode and TPOT require a committing step after the first token),
+    (decode and TPOT require a committing step after the first token; forced
+    reasoning-close tokens are excluded from the TPOT denominator),
     `flare_inter_token_latency_seconds` (one interval per committing step after
     the first token, absorbed at completion), `flare_request_prompt_tokens`,
     `flare_request_prefill_computed_tokens` (excluding preemption recomputation),
