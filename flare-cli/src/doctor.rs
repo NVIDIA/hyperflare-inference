@@ -54,7 +54,7 @@ const EXPECTED_REGISTRY_DWORDS: [(&str, &str, &[u64], &str); 4] = [
 ];
 
 const NVIDIA_MODPROBE_REMEDIATION: &str = "Configure /etc/modprobe.d/nvidia.conf with: \
-options nvidia NVreg_EnablePCIERelaxedOrderingMode=1 NVreg_EnableResizableBar=1 \
+options nvidia NVreg_EnableResizableBar=1 \
 NVreg_RegistryDwords=\"ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1\" \
 and reload the driver or reboot.";
 
@@ -613,46 +613,48 @@ pub(crate) fn check_nvidia_params(params_text: std::result::Result<&str, String>
     let params = parse_nvidia_params(text);
     let mut checks = Vec::with_capacity(2 + EXPECTED_REGISTRY_DWORDS.len());
 
-    for (id, key, expected_val, expected_display) in [
-        (
-            "nvidia.enable_pcie_relaxed_ordering_mode",
-            "EnablePCIERelaxedOrderingMode",
-            1u64,
-            "1",
+    let ro_actual = params.get("EnablePCIERelaxedOrderingMode").cloned();
+    checks.push(Check {
+        id: "nvidia.enable_pcie_relaxed_ordering_mode".into(),
+        name: "NVIDIA EnablePCIERelaxedOrderingMode".into(),
+        status: CheckStatus::NotApplicable,
+        expected: None,
+        actual: ro_actual.clone(),
+        detail: format!(
+            "EnablePCIERelaxedOrderingMode: {} (optional; enabling PCIe Relaxed Ordering can cause stale GPU-to-host reads on some platforms)",
+            ro_actual.as_deref().unwrap_or("absent")
         ),
-        (
-            "nvidia.enable_resizable_bar",
-            "EnableResizableBar",
-            1u64,
-            "1",
-        ),
-    ] {
-        let actual = params.get(key).cloned();
-        let matches = actual
-            .as_deref()
-            .and_then(parse_u64_param)
-            .is_some_and(|v| v == expected_val);
-        checks.push(Check {
-            id: id.into(),
-            name: format!("NVIDIA {key}"),
-            status: if matches {
-                CheckStatus::Pass
-            } else {
-                CheckStatus::Fail
-            },
-            expected: Some(expected_display.into()),
-            actual: actual.clone(),
-            detail: if matches {
-                format!("{key}: {}", actual.as_deref().unwrap_or(expected_display))
-            } else {
-                format!(
-                    "{key} is {}; expected {expected_display}",
-                    actual.as_deref().unwrap_or("absent")
-                )
-            },
-            remediation: (!matches).then(|| NVIDIA_MODPROBE_REMEDIATION.into()),
-        });
-    }
+        remediation: None,
+    });
+
+    let rebar_actual = params.get("EnableResizableBar").cloned();
+    let rebar_matches = rebar_actual
+        .as_deref()
+        .and_then(parse_u64_param)
+        .is_some_and(|v| v == 1);
+    checks.push(Check {
+        id: "nvidia.enable_resizable_bar".into(),
+        name: "NVIDIA EnableResizableBar".into(),
+        status: if rebar_matches {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        expected: Some("1".into()),
+        actual: rebar_actual.clone(),
+        detail: if rebar_matches {
+            format!(
+                "EnableResizableBar: {}",
+                rebar_actual.as_deref().unwrap_or("1")
+            )
+        } else {
+            format!(
+                "EnableResizableBar is {}; expected 1",
+                rebar_actual.as_deref().unwrap_or("absent")
+            )
+        },
+        remediation: (!rebar_matches).then(|| NVIDIA_MODPROBE_REMEDIATION.into()),
+    });
 
     let dwords_raw = params.get("RegistryDwords").map(String::as_str).unwrap_or("");
     let dwords = parse_registry_dwords(dwords_raw);
@@ -1458,24 +1460,49 @@ RegistryDwords: "ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoChec
     fn nvidia_params_parser_and_checks_validate_all_required_fields() {
         let checks = check_nvidia_params(Ok(HEALTHY_NVIDIA_PARAMS));
         assert_eq!(checks.len(), 6);
+        let ro = checks
+            .iter()
+            .find(|c| c.id == "nvidia.enable_pcie_relaxed_ordering_mode")
+            .unwrap();
+        assert_eq!(ro.status, CheckStatus::NotApplicable);
+        assert_eq!(ro.expected, None);
+        assert_eq!(ro.actual.as_deref(), Some("1"));
+        assert!(ro.detail.contains("stale GPU-to-host reads"), "{ro:?}");
+        assert!(ro.remediation.is_none());
         assert!(
-            checks.iter().all(|c| c.status == CheckStatus::Pass),
+            checks
+                .iter()
+                .filter(|c| c.id != "nvidia.enable_pcie_relaxed_ordering_mode")
+                .all(|c| c.status == CheckStatus::Pass),
             "{checks:#?}"
         );
 
         // Decimal ForceP2P=17 equals 0x11; RMPcieP2PType=1 (forced BAR1) and 2 (auto) are both
         // accepted; extra whitespace and extra keys (including redundant EnableResizableBar=1 in
-        // RegistryDwords) are accepted.
-        let variant = r#"
-EnablePCIERelaxedOrderingMode: 1
-EnableResizableBar: 1
-RegistryDwords: "OtherKey=42; ForceP2P = 17 ; RMForceP2PType=0x1; RMPcieP2PType=1; GrdmaPciTopoCheckOverride=1; EnableResizableBar=1;"
-"#;
-        let checks = check_nvidia_params(Ok(variant));
-        assert!(
-            checks.iter().all(|c| c.status == CheckStatus::Pass),
-            "{checks:#?}"
-        );
+        // RegistryDwords) are accepted. EnablePCIERelaxedOrderingMode=0 or absent stays informational.
+        for ro_line in [
+            "EnablePCIERelaxedOrderingMode: 1\n",
+            "EnablePCIERelaxedOrderingMode: 0\n",
+            "",
+        ] {
+            let variant = format!(
+                "{ro_line}EnableResizableBar: 1\nRegistryDwords: \"OtherKey=42; ForceP2P = 17 ; RMForceP2PType=0x1; RMPcieP2PType=1; GrdmaPciTopoCheckOverride=1; EnableResizableBar=1;\"\n"
+            );
+            let checks = check_nvidia_params(Ok(&variant));
+            let by_id: BTreeMap<&str, &Check> =
+                checks.iter().map(|c| (c.id.as_str(), c)).collect();
+            assert_eq!(
+                by_id["nvidia.enable_pcie_relaxed_ordering_mode"].status,
+                CheckStatus::NotApplicable
+            );
+            assert!(
+                checks
+                    .iter()
+                    .filter(|c| c.id != "nvidia.enable_pcie_relaxed_ordering_mode")
+                    .all(|c| c.status == CheckStatus::Pass),
+                "{checks:#?}"
+            );
+        }
 
         // Out-of-range RMPcieP2PType=3 or omitted RMPcieP2PType fails.
         for bad_val in [Some("3"), None] {
@@ -1507,7 +1534,12 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
         let by_id: BTreeMap<&str, &Check> = checks.iter().map(|c| (c.id.as_str(), c)).collect();
         assert_eq!(
             by_id["nvidia.enable_pcie_relaxed_ordering_mode"].status,
-            CheckStatus::Fail
+            CheckStatus::NotApplicable
+        );
+        assert!(
+            by_id["nvidia.enable_pcie_relaxed_ordering_mode"]
+                .remediation
+                .is_none()
         );
         assert_eq!(
             by_id["nvidia.enable_resizable_bar"].status,
@@ -1533,12 +1565,14 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
             !by_id.contains_key("nvidia.registry_dwords.enable_resizable_bar"),
             "EnableResizableBar is verified via the top-level driver param, not duplicated in RegistryDwords"
         );
+        let remediation = by_id["nvidia.registry_dwords.force_p2p"]
+            .remediation
+            .as_deref()
+            .unwrap();
+        assert!(remediation.contains("NVreg_RegistryDwords"));
         assert!(
-            by_id["nvidia.registry_dwords.force_p2p"]
-                .remediation
-                .as_deref()
-                .unwrap()
-                .contains("NVreg_RegistryDwords")
+            !remediation.contains("EnablePCIERelaxedOrderingMode"),
+            "suggested modprobe command must not force PCIe Relaxed Ordering: {remediation}"
         );
 
         let missing = check_nvidia_params(Err("cannot read /proc/driver/nvidia/params".into()));
@@ -1849,19 +1883,71 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
         assert!(!failed.is_empty());
         assert!(failed.iter().all(|check| check.id != "pcie.acs"));
         let err = format_run_check_error(&failed);
-        assert!(err.contains("EnablePCIERelaxedOrderingMode"), "{err}");
+        assert!(!err.contains("EnablePCIERelaxedOrderingMode"), "{err}");
         assert!(err.contains("ForceP2P"), "{err}");
         assert!(err.contains("flare doctor"), "{err}");
         assert!(err.contains("--bypass-performance-check"), "{err}");
 
-        // Healthy params + IOMMU pass `evaluate_run_basic_checks` even when ACS config is absent/enabled.
+        // Healthy params + IOMMU pass `evaluate_run_basic_checks` with RO disabled (0) or enabled (1),
+        // even when ACS config is absent/enabled.
+        for ro_val in [0, 1] {
+            fs::write(
+                &params,
+                format!(
+                    "EnablePCIERelaxedOrderingMode: {ro_val}\nEnableResizableBar: 1\nRegistryDwords: \"ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1\"\n"
+                ),
+            )
+            .unwrap();
+            let healthy = evaluate_run_basic_checks(&bdfs, dir.path(), &params, &cmdline);
+            assert!(
+                healthy.is_empty(),
+                "unexpected failures for RO={ro_val}: {healthy:?}"
+            );
+        }
+
+        // Full `flare doctor` passes on PCIe TP>1 when RO is disabled (0) and all required checks pass.
         fs::write(
             &params,
-            "EnablePCIERelaxedOrderingMode: 1\nEnableResizableBar: 1\nRegistryDwords: \"ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1\"\n",
+            "EnablePCIERelaxedOrderingMode: 0\nEnableResizableBar: 1\nRegistryDwords: \"ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1\"\n",
         )
         .unwrap();
-        let healthy = evaluate_run_basic_checks(&bdfs, dir.path(), &params, &cmdline);
-        assert!(healthy.is_empty(), "unexpected failures: {healthy:?}");
+        let healthy_report = evaluate_linux_host(
+            GpuProbe {
+                gpus: vec![
+                    InspectedGpu {
+                        index: 0,
+                        name: "RTX PRO 6000".into(),
+                        pci_bus_id: "0000:05:00.0".into(),
+                        uuid: "GPU-1".into(),
+                    },
+                    InspectedGpu {
+                        index: 1,
+                        name: "RTX PRO 6000".into(),
+                        pci_bus_id: "0000:06:00.0".into(),
+                        uuid: "GPU-2".into(),
+                    },
+                ],
+                interconnect: Interconnect::Pcie,
+                notes: Vec::new(),
+            },
+            dir.path(),
+            &params,
+            &cmdline,
+            &Selection::default(),
+            |_| panic!("RoCE discovery must be skipped on this host"),
+        );
+        assert!(healthy_report.ok, "{healthy_report:#?}");
+        let ro_check = healthy_report
+            .checks
+            .iter()
+            .find(|c| c.id == "nvidia.enable_pcie_relaxed_ordering_mode")
+            .unwrap();
+        assert_eq!(ro_check.status, CheckStatus::NotApplicable);
+        let healthy_plain = render(&healthy_report, Canvas::sized(100, false));
+        assert!(healthy_plain.contains("N/A"), "{healthy_plain}");
+        assert!(healthy_plain.contains("PASS"), "{healthy_plain}");
+        assert!(!healthy_plain.contains("FAIL"), "{healthy_plain}");
+        assert!(!healthy_plain.contains("Remediation"), "{healthy_plain}");
 
         // Full `flare doctor` still reports failures cleanly in plain + JSON.
         fs::write(
