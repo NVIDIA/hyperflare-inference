@@ -330,9 +330,13 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   and `transfer-encoding` are reserved, and case-insensitive header names
   override in the order `[server] otlp_traces_headers`,
   `--otlp-traces-headers-file`, then `--otlp-traces-header`. No `OTEL_*`
-  environment variables are read. `flare orbit run` forwards the five flags to
-  rank zero. Span fields, W3C `traceparent`/`tracestate` propagation, and export
-  buffering are specified in [OTLP LLM trace export](api.md#otlp-llm-trace-export).
+  environment variables are read. `flare orbit run` accepts
+  `--otlp-traces-endpoint`, `--otlp-traces-protocol`, `--otlp-service-name`,
+  and `--otlp-traces-headers-file` and forwards them to rank zero; the headers
+  file path is read on rank zero's node, matching `--api-key-file`, and Orbit
+  rejects inline `--otlp-traces-header`. Span fields, W3C
+  `traceparent`/`tracestate` propagation, and export buffering are specified in
+  [OTLP LLM trace export](api.md#otlp-llm-trace-export).
 - **Host prefix cache and pool.** See
   [tiered prefix cache offload](prefix-cache-offload.md) and
   `flare-cli/src/cli.rs` for `--lossless-kv-compression off|cpu|gpu`,

@@ -8,8 +8,8 @@ use flare_helios::{
     },
     runtime_core::{KvCacheExtend, KvCacheLimit, MemoryLimit, PoolMemoryLimit},
     server::{
-        DEFAULT_OTLP_SERVICE_NAME, OtlpProtocol, OtlpTraceConfig, parse_otlp_header,
-        parse_otlp_protocol,
+        DEFAULT_OTLP_SERVICE_NAME, OtlpProtocol, OtlpTraceConfig, parse_otlp_protocol,
+        upsert_otlp_header,
     },
 };
 use serde::Deserialize;
@@ -454,27 +454,8 @@ impl Configuration {
         });
         let mut resolved: Vec<(String, String)> = Vec::new();
         for (key, value) in entries {
-            let key = key.trim();
-            let value = value.trim();
-            if key.is_empty() {
-                return Err("server.otlp_traces_headers keys must not be empty".into());
-            }
-            if key.contains('=') {
-                return Err(format!(
-                    "server.otlp_traces_headers key {key:?} is not a valid HTTP header name"
-                )
-                .into());
-            }
-            let (key, value) = parse_otlp_header(&format!("{key}={value}"))
+            upsert_otlp_header(&mut resolved, key, value)
                 .map_err(|error| format!("server.otlp_traces_headers: {error}"))?;
-            if let Some(position) = resolved
-                .iter()
-                .position(|(existing, _)| existing.eq_ignore_ascii_case(&key))
-            {
-                resolved[position] = (key, value);
-            } else {
-                resolved.push((key, value));
-            }
         }
         Ok(resolved)
     }

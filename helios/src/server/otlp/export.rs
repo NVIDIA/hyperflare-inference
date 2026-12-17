@@ -32,7 +32,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -51,6 +51,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const QUEUE_CAPACITY: usize = 2048;
 const MAX_BATCH_SPANS: usize = 64;
 const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
 const BATCH_INTERVAL: Duration = Duration::from_millis(500);
 const DROPPED_LOG_INTERVAL_NS: u64 = 30_000_000_000;
 
@@ -89,7 +91,7 @@ pub fn parse_otlp_protocol(text: &str) -> std::result::Result<OtlpProtocol, Stri
     text.parse()
 }
 
-pub(crate) fn validate_header_pair(key: &str, value: &str) -> std::result::Result<(), String> {
+pub fn validate_header_pair(key: &str, value: &str) -> std::result::Result<(), String> {
     if key.is_empty() {
         return Err("OTLP trace header key must not be empty".into());
     }
@@ -106,6 +108,25 @@ pub(crate) fn validate_header_pair(key: &str, value: &str) -> std::result::Resul
         return Err("OTLP trace header value must not contain control characters".into());
     }
     HeaderValue::from_str(value).map_err(|_| "OTLP trace header value is not valid".to_owned())?;
+    Ok(())
+}
+
+pub fn upsert_otlp_header(
+    headers: &mut Vec<(String, String)>,
+    key: &str,
+    value: &str,
+) -> std::result::Result<(), String> {
+    let key = key.trim();
+    let value = value.trim();
+    validate_header_pair(key, value)?;
+    if let Some(position) = headers
+        .iter()
+        .position(|(existing, _): &(String, String)| existing.eq_ignore_ascii_case(key))
+    {
+        headers[position] = (key.to_owned(), value.to_owned());
+    } else {
+        headers.push((key.to_owned(), value.to_owned()));
+    }
     Ok(())
 }
 
@@ -283,18 +304,8 @@ impl OtlpTraceConfig {
         }
         let mut headers = Vec::new();
         for (key, value) in &self.headers {
-            let key = key.trim();
-            let value = value.trim();
-            validate_header_pair(key, value)
+            upsert_otlp_header(&mut headers, key, value)
                 .map_err(|error| crate::Error::from(format!("invalid OTLP trace header: {error}")))?;
-            if let Some(position) = headers
-                .iter()
-                .position(|(existing, _): &(String, String)| existing.eq_ignore_ascii_case(key))
-            {
-                headers[position] = (key.to_owned(), value.to_owned());
-            } else {
-                headers.push((key.to_owned(), value.to_owned()));
-            }
         }
         Ok(ResolvedOtlpConfig {
             endpoint: wire_uri.to_string(),
@@ -550,16 +561,27 @@ impl Exporter {
                 .get("grpc-status")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            let collected = response
-                .into_body()
-                .collect()
-                .await
-                .map_err(|_| "OTLP trace export response body failed".to_owned())?;
-            let trailer_grpc_status = collected
-                .trailers()
-                .and_then(|headers| headers.get("grpc-status"))
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
+            let mut body = response.into_body();
+            let mut body_bytes = 0usize;
+            let mut trailer_grpc_status = None;
+            while let Some(frame) = body.frame().await {
+                let frame = frame
+                    .map_err(|_| "OTLP trace export response body failed".to_owned())?;
+                if let Some(data) = frame.data_ref() {
+                    body_bytes = body_bytes.saturating_add(data.len());
+                    if body_bytes > MAX_RESPONSE_BODY_BYTES {
+                        return Err(format!(
+                            "OTLP trace export response body exceeds {} bytes",
+                            MAX_RESPONSE_BODY_BYTES
+                        ));
+                    }
+                } else if let Some(trailers) = frame.trailers_ref() {
+                    trailer_grpc_status = trailers
+                        .get("grpc-status")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                }
+            }
             Ok::<_, String>((status, header_grpc_status, trailer_grpc_status))
         })
         .await;
@@ -593,12 +615,13 @@ impl Exporter {
 }
 
 enum ExporterMessage {
-    Span(proto::Span),
+    Span(proto::Span, usize),
     Flush(oneshot::Sender<()>),
 }
 
 pub struct OtlpTracer {
     sender: mpsc::Sender<ExporterMessage>,
+    queued_bytes: Arc<AtomicUsize>,
     #[cfg(test)]
     exported_spans: Arc<AtomicU64>,
     dropped_spans: Arc<AtomicU64>,
@@ -612,6 +635,7 @@ pub struct OtlpTracer {
 pub(crate) struct OtlpExporterTask {
     resolved: ResolvedOtlpConfig,
     receiver: mpsc::Receiver<ExporterMessage>,
+    queued_bytes: Arc<AtomicUsize>,
     exported_spans: Arc<AtomicU64>,
     failed_exports: Arc<AtomicU64>,
     log_to_stderr: bool,
@@ -626,6 +650,7 @@ impl OtlpExporterTask {
         let exporter = Exporter::new(&self.resolved);
         let service_name = self.resolved.service_name.clone();
         let mut receiver = self.receiver;
+        let queued_bytes = self.queued_bytes;
         let exported_spans = self.exported_spans;
         let failed_exports = self.failed_exports;
         let log_to_stderr = self.log_to_stderr;
@@ -638,8 +663,8 @@ impl OtlpExporterTask {
         loop {
             tokio::select! {
                 message = receiver.recv() => match message {
-                    Some(ExporterMessage::Span(span)) => {
-                        let span_bytes = span.encoded_len().saturating_add(64);
+                    Some(ExporterMessage::Span(span, span_bytes)) => {
+                        queued_bytes.fetch_sub(span_bytes, Ordering::AcqRel);
                         if !batch.is_empty() && batch_bytes.saturating_add(span_bytes) > MAX_BATCH_BYTES {
                             flush_batch(
                                 &mut batch,
@@ -807,8 +832,10 @@ impl OtlpTracer {
         let exported_spans = Arc::new(AtomicU64::new(0));
         let dropped_spans = Arc::new(AtomicU64::new(0));
         let failed_exports = Arc::new(AtomicU64::new(0));
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
         let tracer = Arc::new(Self {
             sender,
+            queued_bytes: queued_bytes.clone(),
             #[cfg(test)]
             exported_spans: exported_spans.clone(),
             dropped_spans,
@@ -821,6 +848,7 @@ impl OtlpTracer {
         let task = OtlpExporterTask {
             resolved,
             receiver,
+            queued_bytes,
             exported_spans,
             failed_exports,
             log_to_stderr,
@@ -836,11 +864,40 @@ impl OtlpTracer {
     }
 
     pub fn record(&self, span: proto::Span) {
-        if self.sender.try_send(ExporterMessage::Span(span)).is_err() {
-            let dropped = self.dropped_spans.fetch_add(1, Ordering::Relaxed) + 1;
-            if self.log_to_stderr {
-                self.log_dropped(dropped);
+        let span_bytes = span.encoded_len().saturating_add(64);
+        let mut queued = self.queued_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = queued
+                .checked_add(span_bytes)
+                .filter(|&bytes| bytes <= MAX_QUEUE_BYTES)
+            else {
+                self.record_dropped();
+                return;
+            };
+            match self.queued_bytes.compare_exchange_weak(
+                queued,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => queued = actual,
             }
+        }
+        if self
+            .sender
+            .try_send(ExporterMessage::Span(span, span_bytes))
+            .is_err()
+        {
+            self.queued_bytes.fetch_sub(span_bytes, Ordering::AcqRel);
+            self.record_dropped();
+        }
+    }
+
+    fn record_dropped(&self) {
+        let dropped = self.dropped_spans.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.log_to_stderr {
+            self.log_dropped(dropped);
         }
     }
 

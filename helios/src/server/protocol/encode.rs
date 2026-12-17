@@ -782,6 +782,12 @@ impl Encoder {
         if execution_error || (!tool_limit && cause == Termination::Cancelled) {
             self.suppress_timings = true;
         }
+        self.usage[index] = Usage {
+            generated,
+            cached,
+            reasoning: self.usage[index].reasoning,
+            cancelled,
+        };
         if let Some((_, name, _, _)) = self.pending_strict_calls[index].take()
             && cause == Termination::Eos
         {
@@ -829,12 +835,6 @@ impl Encoder {
             "stop"
         };
         self.reasons[index] = Some(reason);
-        self.usage[index] = Usage {
-            generated,
-            cached,
-            reasoning: self.usage[index].reasoning,
-            cancelled,
-        };
         self.stop = stop;
         if matches!(self.protocol, Protocol::Chat | Protocol::Completions) {
             frames.push(self.chunk(

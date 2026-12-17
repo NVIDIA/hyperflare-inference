@@ -18,6 +18,7 @@ pub fn truncate_utf8(mut text: String, max_bytes: usize) -> (String, bool) {
     }
     let boundary = crate::floor_char_boundary(&text, max_bytes);
     text.truncate(boundary);
+    text.shrink_to_fit();
     (text, true)
 }
 

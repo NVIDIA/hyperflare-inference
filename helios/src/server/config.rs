@@ -6,7 +6,7 @@
 
 use super::ServerConfig;
 use super::otlp::{
-    DEFAULT_OTLP_SERVICE_NAME, OtlpTraceConfig, parse_otlp_protocol, validate_header_pair,
+    DEFAULT_OTLP_SERVICE_NAME, OtlpTraceConfig, parse_otlp_protocol, upsert_otlp_header,
 };
 use crate::{
     Result,
@@ -651,19 +651,9 @@ impl Bootstrap {
                     let Some(value) = value.as_str() else {
                         return Err("server configuration otlp_traces_headers values must be strings".into());
                     };
-                    let key = key.trim();
-                    let value = value.trim();
-                    validate_header_pair(key, value).map_err(|error| {
+                    upsert_otlp_header(&mut headers, key, value).map_err(|error| {
                         format!("server configuration otlp_traces_headers: {error}")
                     })?;
-                    if let Some(position) = headers
-                        .iter()
-                        .position(|(existing, _): &(String, String)| existing.eq_ignore_ascii_case(key))
-                    {
-                        headers[position] = (key.to_owned(), value.to_owned());
-                    } else {
-                        headers.push((key.to_owned(), value.to_owned()));
-                    }
                 }
                 headers
             }

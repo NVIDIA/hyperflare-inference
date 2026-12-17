@@ -674,17 +674,11 @@ fn placement_min_per_gpu_bytes(
 fn merge_otlp_headers(
     headers: &mut Vec<(String, String)>,
     overrides: Vec<(String, String)>,
-) {
+) -> Result<(), String> {
     for (key, value) in overrides {
-        if let Some(position) = headers
-            .iter()
-            .position(|(existing, _)| existing.eq_ignore_ascii_case(&key))
-        {
-            headers[position] = (key, value);
-        } else {
-            headers.push((key, value));
-        }
+        flare_helios::server::upsert_otlp_header(headers, &key, &value)?;
     }
+    Ok(())
 }
 
 fn apply_otlp_config(
@@ -702,25 +696,14 @@ fn apply_otlp_config(
     if let Some(path) = headers_file {
         let file_headers = flare_helios::server::load_otlp_headers_file(path)
             .map_err(|error| error.to_string())?;
-        merge_otlp_headers(&mut headers, file_headers);
+        merge_otlp_headers(&mut headers, file_headers).map_err(|error| error.to_string())?;
     }
-    merge_otlp_headers(&mut headers, cli_headers.to_vec());
-    let protocol = match protocol {
-        Some(protocol) => Some(protocol),
-        None => configuration
-            .otlp_traces_protocol()
-            .map_err(|error| error.to_string())?,
-    };
+    merge_otlp_headers(&mut headers, cli_headers.to_vec())
+        .map_err(|error| error.to_string())?;
     let endpoint = endpoint
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let configured_name = match service_name {
-        Some(name) => Some(name.to_owned()),
-        None => configuration
-            .otlp_service_name()
-            .map_err(|error| error.to_string())?,
-    };
-    let service_name = match configured_name {
+    let service_name = match service_name {
         Some(name) => {
             let trimmed = name.trim();
             if trimmed.is_empty() {
@@ -728,7 +711,9 @@ fn apply_otlp_config(
             }
             Some(trimmed.to_owned())
         }
-        None if endpoint.is_some() => Some("flare".to_owned()),
+        None if endpoint.is_some() => {
+            Some(flare_helios::server::DEFAULT_OTLP_SERVICE_NAME.to_owned())
+        }
         None => None,
     };
     if let Some(endpoint) = endpoint {

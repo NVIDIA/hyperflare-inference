@@ -274,7 +274,6 @@ impl Fixture {
                 outcome: outcome.clone(),
                 metrics: self.metrics.clone(),
                 observation: Some(false),
-                timings: Default::default(),
                 record: Default::default(),
                 host_lookup: true,
                 readmitted: false,
@@ -532,7 +531,7 @@ fn worker_complete_records_request_timing_snapshot() {
     // Init is not a forward graph and must not stamp first_step_ns.
     submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
     assert_eq!(
-        worker.active[0].as_ref().unwrap().incoming.timings.get().first_step_ns,
+        worker.active[0].as_ref().unwrap().incoming.timings().first_step_ns,
         None
     );
 
@@ -543,8 +542,7 @@ fn worker_complete_records_request_timing_snapshot() {
         .as_ref()
         .unwrap()
         .incoming
-        .timings
-        .get()
+        .timings()
         .first_step_ns
         .expect("prefill submission stamped");
     assert!(first_step_ns >= before_prefill);
@@ -569,9 +567,14 @@ fn worker_complete_records_request_timing_snapshot() {
         ..Default::default()
     });
     worker.complete(GraphKind::Speculative, frame).unwrap();
-    assert_eq!(generation.request_timings(), RequestTimings::default());
+    let before_publish = generation.request_timings();
+    assert_eq!(before_publish.first_step_ns, Some(first_step_ns));
+    assert!(before_publish.first_token_ns.is_some());
+    assert_eq!(before_publish.offered_drafts, 2);
+    assert_eq!(before_publish.accepted_drafts, 2);
     assert!(worker.publish().unwrap());
     let timings = generation.request_timings();
+    assert_eq!(timings, before_publish);
     assert_eq!(timings.first_step_ns, Some(first_step_ns));
     assert!(timings.first_token_ns.is_some_and(|first| first >= first_step_ns));
     assert!(timings.last_token_ns >= timings.first_token_ns);
@@ -594,7 +597,7 @@ fn worker_submit_filters_graph_kinds_and_requeue_resets_pre_token_submission() {
     // Non-forward Init must not stamp first_step_ns.
     let handle = worker.active[0].as_ref().unwrap().request;
     submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
-    assert_eq!(worker.active(handle).unwrap().incoming.timings.get().first_step_ns, None);
+    assert_eq!(worker.active(handle).unwrap().incoming.timings().first_step_ns, None);
 
     // Pre-token Prefill chunk stamps first_step_ns; requeue before first token clears it.
     submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, None);
@@ -602,14 +605,13 @@ fn worker_submit_filters_graph_kinds_and_requeue_resets_pre_token_submission() {
         .active(handle)
         .unwrap()
         .incoming
-        .timings
-        .get()
+        .timings()
         .first_step_ns
         .expect("prefill stamped");
-    assert_eq!(worker.active(handle).unwrap().incoming.timings.get().first_token_ns, None);
+    assert_eq!(worker.active(handle).unwrap().incoming.timings().first_token_ns, None);
     worker.scheduler.cancel(handle).unwrap();
     worker.requeue(handle, true);
-    assert_eq!(worker.parked.front().unwrap().0.timings.get().first_step_ns, None);
+    assert_eq!(worker.parked.front().unwrap().0.timings().first_step_ns, None);
 
     assert!(worker.metrics.render().contains("\nflare_swapped_requests 0\n"));
 
@@ -618,17 +620,17 @@ fn worker_submit_filters_graph_kinds_and_requeue_resets_pre_token_submission() {
     let readmitted = worker.active.iter().flatten().next().unwrap().request;
     assert_ne!(readmitted, handle);
     submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
-    assert_eq!(worker.active(readmitted).unwrap().incoming.timings.get().first_step_ns, None);
+    assert_eq!(worker.active(readmitted).unwrap().incoming.timings().first_step_ns, None);
     submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, None);
     submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, Some(1));
-    let stamped = worker.active(readmitted).unwrap().incoming.timings.get();
+    let stamped = worker.active(readmitted).unwrap().incoming.timings();
     assert!(stamped.first_step_ns.is_some_and(|ns| ns >= first_attempt_ns));
     assert!(stamped.first_token_ns.is_some_and(|ns| ns >= stamped.first_step_ns.unwrap()));
 
     // Requeue after first token preserves first_step_ns and first_token_ns.
     worker.scheduler.cancel(readmitted).unwrap();
     worker.requeue(readmitted, false);
-    let parked_timings = worker.parked.front().unwrap().0.timings.get();
+    let parked_timings = worker.parked.front().unwrap().0.timings();
     assert_eq!(parked_timings.first_step_ns, stamped.first_step_ns);
     assert_eq!(parked_timings.first_token_ns, stamped.first_token_ns);
 
@@ -21186,6 +21188,9 @@ async fn otlp_tracing_captures_http_stream_disconnect_cancellation() {
             Some(vec!["cancelled".into()])
         );
         assert_eq!(attr_i64(span, "gen_ai.usage.input_tokens"), Some(prompt_tokens as i64));
+        assert_eq!(attr_i64(span, "gen_ai.usage.output_tokens"), Some(1));
+        assert_eq!(attr_i64(span, "gen_ai.usage.cache_read.input_tokens"), Some(1));
+        assert!(attr_f64(span, "gen_ai.server.time_to_first_token").is_some());
         let output = serde_json::from_str::<serde_json::Value>(
             attr_string(span, "gen_ai.output.messages").unwrap(),
         )
@@ -21193,5 +21198,101 @@ async fn otlp_tracing_captures_http_stream_disconnect_cancellation() {
         assert_eq!(output[0]["role"], "assistant");
         assert!(output[0]["parts"].as_array().unwrap().len() > 0);
         assert!(attr_f64(span, "flare.timing.total_ms").unwrap() > 0.0);
+    }
+}
+
+#[tokio::test]
+async fn otlp_tracing_records_partial_usage_when_required_tool_choice_fails_validation() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+    let collector = crate::server::otlp::test_support::start_http_collector(200).await;
+    let config = crate::server::OtlpTraceConfig {
+        endpoint: format!("http://{}", collector.address),
+        protocol: None,
+        service_name: "flare-e2e".into(),
+        headers: Vec::new(),
+    };
+    let tracer = crate::server::otlp::OtlpTracer::start(config.validate().unwrap(), false);
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for_with_tracer(
+        chatml_tool_fixture(),
+        sender,
+        None,
+        &[],
+        Some(tracer.clone()),
+    );
+    let mut body = tool_request_body("/v1/chat/completions", false, 8);
+    body["tool_choice"] = serde_json::json!("required");
+    let response_task = send_http_generate_with_headers(
+        &state,
+        "/v1/chat/completions",
+        body,
+        &[(
+            "traceparent",
+            "00-55555555555555555555555555555555-6666666666666666-01",
+        )],
+    )
+    .await;
+    let incoming = tokio::task::spawn_blocking(move || {
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .into_text()
+            .remove(0)
+    })
+    .await
+    .unwrap();
+    let prompt_tokens = incoming.prompt.tokens.len();
+    let close_think = state
+        .frontend
+        .tokenizer()
+        .token_to_id("</think>")
+        .unwrap();
+    let text_token = state.frontend.tokenizer().token_to_id("b").unwrap();
+    let first_step = crate::server::observation::monotonic_ns();
+    incoming.record_submission(first_step);
+    incoming.record_generated(first_step + 2_000_000);
+    incoming.notify_admission(Ok(()));
+    incoming.observe_token(close_think, 0);
+    incoming.emit_token(close_think);
+    incoming.emit_token(text_token);
+    incoming.emit_finished(GenerationEvent::Finished {
+        prompt_tokens,
+        generated_tokens: 2,
+        reused_prompt_tokens: 0,
+        reason: "stop",
+        termination: crate::output::Termination::Eos,
+        stop_sequence: None,
+    });
+    let response = response_task.await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    tracer.flush(Duration::from_secs(2)).await;
+    assert_eq!(tracer.exported_spans(), 1);
+    {
+        use crate::server::otlp::test_support::{
+            attr_i64, attr_string, span_status_code, span_status_message, span_trace_id,
+        };
+        let collected = collector
+            .collected
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert_eq!(collected.spans.len(), 1);
+        let span = &collected.spans[0];
+        assert_eq!(span_status_code(span), Some(2));
+        assert!(
+            span_status_message(span)
+                .unwrap_or_default()
+                .contains("required tool choice")
+        );
+        assert_eq!(attr_string(span, "error.type"), Some("server_error"));
+        assert_eq!(span_trace_id(span), vec![0x55; 16]);
+        assert_eq!(attr_i64(span, "gen_ai.usage.input_tokens"), Some(prompt_tokens as i64));
+        assert_eq!(attr_i64(span, "gen_ai.usage.output_tokens"), Some(2));
+        let output = serde_json::from_str::<serde_json::Value>(
+            attr_string(span, "gen_ai.output.messages").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(output[0]["role"], "assistant");
+        assert!(!output[0]["parts"].as_array().unwrap().is_empty());
     }
 }

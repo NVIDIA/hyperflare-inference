@@ -916,11 +916,7 @@ pub struct OrbitRun {
     #[arg(long, value_name = "NAME", help_heading = "Serving options")]
     pub otlp_service_name: Option<String>,
 
-    /// Export request header as KEY=VALUE; repeatable and overrides configuration and file headers.
-    #[arg(long, value_name = "KEY=VALUE", action = clap::ArgAction::Append, value_parser = flare_helios::server::parse_otlp_header, help_heading = "Serving options")]
-    pub otlp_traces_header: Vec<(String, String)>,
-
-    /// File of KEY=VALUE export request headers, ignoring blank lines and # comments.
+    /// File on rank zero's node of KEY=VALUE export request headers, ignoring blank lines and # comments.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub otlp_traces_headers_file: Option<PathBuf>,
 
@@ -1005,9 +1001,6 @@ impl OrbitRun {
         if let Some(name) = &self.otlp_service_name {
             options.extend(["--otlp-service-name".into(), name.clone()]);
         }
-        for (key, value) in &self.otlp_traces_header {
-            options.extend(["--otlp-traces-header".into(), format!("{key}={value}")]);
-        }
         if let Some(path) = &self.otlp_traces_headers_file {
             options.extend(["--otlp-traces-headers-file".into(), path.display().to_string()]);
         }
@@ -1051,7 +1044,7 @@ impl OrbitRun {
             otlp_traces_endpoint: self.otlp_traces_endpoint.clone(),
             otlp_traces_protocol: self.otlp_traces_protocol,
             otlp_service_name: self.otlp_service_name.clone(),
-            otlp_traces_header: self.otlp_traces_header.clone(),
+            otlp_traces_header: Vec::new(),
             otlp_traces_headers_file: self.otlp_traces_headers_file.clone(),
             bypass_performance_check: false,
             config_memory_limit: self.config_memory_limit,
@@ -4059,10 +4052,6 @@ mod cache_cli_tests {
             "http/protobuf",
             "--otlp-service-name",
             "flare-cli",
-            "--otlp-traces-header",
-            "Authorization=Bearer token",
-            "--otlp-traces-header",
-            "X-Trace=a=b",
             "--otlp-traces-headers-file",
             "/tmp/headers.txt",
         ])
@@ -4079,8 +4068,6 @@ mod cache_cli_tests {
             ["--otlp-traces-endpoint", "http://collector:4318"],
             ["--otlp-traces-protocol", "http/protobuf"],
             ["--otlp-service-name", "flare-cli"],
-            ["--otlp-traces-header", "Authorization=Bearer token"],
-            ["--otlp-traces-header", "X-Trace=a=b"],
             ["--otlp-traces-headers-file", "/tmp/headers.txt"],
         ] {
             assert!(
@@ -4095,7 +4082,7 @@ mod cache_cli_tests {
             Some(flare_helios::server::OtlpProtocol::HttpProtobuf)
         );
         assert_eq!(args.otlp_service_name.as_deref(), Some("flare-cli"));
-        assert_eq!(args.otlp_traces_header, orbit_run.otlp_traces_header);
+        assert_eq!(args.otlp_traces_header, Vec::new());
         assert_eq!(
             args.otlp_traces_headers_file.as_deref(),
             Some(std::path::Path::new("/tmp/headers.txt"))
@@ -4114,12 +4101,21 @@ mod cache_cli_tests {
         );
         assert_eq!(effective.otlp_traces_protocol, orbit_run.otlp_traces_protocol);
         assert_eq!(effective.otlp_service_name, orbit_run.otlp_service_name);
-        assert_eq!(effective.otlp_traces_header, orbit_run.otlp_traces_header);
+        assert_eq!(effective.otlp_traces_header, Vec::new());
         assert_eq!(
             effective.otlp_traces_headers_file,
             orbit_run.otlp_traces_headers_file
         );
 
+        assert!(Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--otlp-traces-header",
+            "Authorization=Bearer token",
+        ])
+        .is_err());
         assert!(Cli::try_parse_from([
             "flare",
             "run",

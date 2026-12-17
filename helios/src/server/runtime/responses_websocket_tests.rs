@@ -1987,6 +1987,7 @@ async fn websocket_tracing_propagates_context_and_captures_cancellation() {
                 .is_some_and(|tokens| tokens > 0)
         );
         assert!(attr_i64(cancelled, "gen_ai.usage.input_tokens").unwrap() > 0);
+        assert!(attr_i64(cancelled, "gen_ai.usage.output_tokens").unwrap() > 0);
         let input = serde_json::from_str::<Value>(
             attr_string(completed, "gen_ai.input.messages").unwrap(),
         )

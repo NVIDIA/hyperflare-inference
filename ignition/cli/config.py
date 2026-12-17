@@ -13,6 +13,7 @@ import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ignition.errors import UsageError
 from ignition.parameters import AUTOTUNE_EFFORTS
@@ -81,6 +82,57 @@ _BUILT_IN = {
     "roce.traffic_class": 0,
 }
 _SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:([KMGT])(?:iB|B)?)?", re.IGNORECASE)
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_RESERVED_OTLP_HEADERS = frozenset(
+    {"content-type", "content-length", "host", "te", "transfer-encoding"}
+)
+
+
+def _validate_otlp_endpoint(endpoint: str, protocol: str) -> None:
+    """Validate `server.otlp_traces_endpoint` like `OtlpTraceConfig::validate`."""
+    endpoint = endpoint.strip()
+    if not endpoint:
+        return
+    prefix = "server.otlp_traces_endpoint"
+    if any(ch.isspace() for ch in endpoint):
+        raise UsageError(f"{prefix} must not contain whitespace")
+    try:
+        parsed = urlsplit(endpoint)
+        port = parsed.port
+    except ValueError as error:
+        raise UsageError(f"{prefix} is not a valid URI: {error}") from error
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https", "grpc", "grpcs"):
+        raise UsageError(f"{prefix} scheme must be http, https, grpc, or grpcs")
+    authority = parsed.netloc
+    if not authority:
+        raise UsageError(f"{prefix} must include a host")
+    if "@" in authority:
+        raise UsageError(f"{prefix} must not include userinfo")
+    if not parsed.hostname:
+        raise UsageError(f"{prefix} must include a host")
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end == -1:
+            raise UsageError(f"{prefix} has an unterminated IPv6 host")
+        port_tail = authority[end + 1:]
+    else:
+        index = authority.rfind(":")
+        port_tail = authority[index:] if index != -1 else ""
+    if port_tail:
+        port_text = port_tail[1:] if port_tail.startswith(":") else ""
+        if (
+            not port_tail.startswith(":")
+            or not port_text
+            or not port_text.isascii()
+            or not port_text.isdigit()
+            or int(port_text) == 0
+        ):
+            raise UsageError(f"{prefix} has an invalid port")
+    if port is not None and port <= 0:
+        raise UsageError(f"{prefix} port is outside 1 through 65535")
+    if scheme in ("grpc", "grpcs") and protocol in ("http/protobuf", "http"):
+        raise UsageError(f"{prefix} with grpc:// or grpcs:// cannot use http/protobuf")
 
 
 def parse_size(text: str, what: str = "memory size") -> int:
@@ -275,24 +327,35 @@ class Configuration:
                 "server.otlp_traces_protocol must be empty, http/protobuf, http, or grpc"
             )
         service_name = configuration.get("server.otlp_service_name").value
-        if service_name and not service_name.strip():
-            raise UsageError("server.otlp_service_name must not be whitespace-only")
+        if not service_name.strip():
+            raise UsageError("server.otlp_service_name must not be empty")
         headers = configuration.get("server.otlp_traces_headers").value
         for key, value in headers.items():
-            if (
-                not isinstance(key, str)
-                or not key
-                or not isinstance(value, str)
-                or not value
-                or "\r" in key
-                or "\n" in key
-                or "\r" in value
-                or "\n" in value
-            ):
+            if not isinstance(key, str) or not isinstance(value, str):
                 raise UsageError(
-                    "server.otlp_traces_headers in [server] must map non-empty string keys and "
-                    "values without CR or LF"
+                    "server.otlp_traces_headers in [server] must map string keys to string values"
                 )
+            header_key = key.strip()
+            if not header_key:
+                raise UsageError(
+                    "server.otlp_traces_headers in [server] keys must not be empty"
+                )
+            if header_key.lower() in _RESERVED_OTLP_HEADERS:
+                raise UsageError(
+                    f"server.otlp_traces_headers in [server] key {header_key!r} is reserved "
+                    "for the export transport"
+                )
+            if not _HEADER_NAME.fullmatch(header_key):
+                raise UsageError(
+                    f"server.otlp_traces_headers in [server] key {header_key!r} is not a "
+                    "valid HTTP header name"
+                )
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+                raise UsageError(
+                    "server.otlp_traces_headers in [server] values must not contain control "
+                    "characters"
+                )
+        _validate_otlp_endpoint(configuration.get("server.otlp_traces_endpoint").value, protocol)
         return configuration
 
     @staticmethod

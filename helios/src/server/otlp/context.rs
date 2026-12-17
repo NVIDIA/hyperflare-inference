@@ -44,15 +44,17 @@ fn decode_hex(value: &str) -> Option<Vec<u8>> {
 }
 
 pub fn extract_from_headers(headers: &axum::http::HeaderMap) -> Option<IncomingTraceContext> {
-    let raw = headers.get("traceparent")?.to_str().ok()?;
-    let raw = trim_ascii_whitespace(raw);
-    if raw.len() != 55 {
+    let mut traceparents = headers.get_all("traceparent").iter();
+    let raw = traceparents.next()?.to_str().ok()?;
+    if traceparents.next().is_some() {
         return None;
     }
-    if raw.as_bytes()[2] != b'-'
-        || raw.as_bytes()[35] != b'-'
-        || raw.as_bytes()[52] != b'-'
-    {
+    let raw = trim_ascii_whitespace(raw);
+    if raw.len() < 55 {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if bytes[2] != b'-' || bytes[35] != b'-' || bytes[52] != b'-' {
         return None;
     }
     let version = &raw[0..2];
@@ -67,6 +69,13 @@ pub fn extract_from_headers(headers: &axum::http::HeaderMap) -> Option<IncomingT
     {
         return None;
     }
+    if version == "00" {
+        if raw.len() != 55 {
+            return None;
+        }
+    } else if raw.len() > 55 && bytes[55] != b'-' {
+        return None;
+    }
     let trace_id_bytes = decode_hex(trace_id_hex)?;
     let parent_bytes = decode_hex(parent_span_id_hex)?;
     let trace_id: [u8; 16] = trace_id_bytes.as_slice().try_into().ok()?;
@@ -76,22 +85,29 @@ pub fn extract_from_headers(headers: &axum::http::HeaderMap) -> Option<IncomingT
     {
         return None;
     }
-    let trace_state = headers
-        .get("tracestate")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
+    let mut trace_state_parts = Vec::new();
+    for value in headers.get_all("tracestate") {
+        if let Ok(value) = value.to_str() {
             let trimmed = trim_ascii_whitespace(value);
-            if trimmed.is_empty()
-                || trimmed.len() > 512
-                || !trimmed
-                    .bytes()
-                    .all(|byte| byte == b' ' || (0x21..=0x7e).contains(&byte))
-            {
-                None
-            } else {
-                Some(trimmed.to_owned())
+            if !trimmed.is_empty() {
+                trace_state_parts.push(trimmed);
             }
-        });
+        }
+    }
+    let trace_state = if trace_state_parts.is_empty() {
+        None
+    } else {
+        let joined = trace_state_parts.join(",");
+        if joined.len() > 512
+            || !joined
+                .bytes()
+                .all(|byte| byte == b' ' || (0x21..=0x7e).contains(&byte))
+        {
+            None
+        } else {
+            Some(joined)
+        }
+    };
     Some(IncomingTraceContext {
         trace_id,
         parent_span_id,

@@ -415,6 +415,47 @@ fn context_extracts_valid_traceparent_and_rejects_malformed() {
 }
 
 #[test]
+fn context_handles_traceparent_versions_duplicates_and_multiple_tracestate_headers() {
+    let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    let mut duplicate = HeaderMap::new();
+    duplicate.append(
+        "traceparent",
+        HeaderValue::from_static(traceparent),
+    );
+    duplicate.append(
+        "traceparent",
+        HeaderValue::from_static(traceparent),
+    );
+    assert!(context::extract_from_headers(&duplicate).is_none());
+
+    let extended = "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra";
+    let mut headers = HeaderMap::new();
+    headers.insert("traceparent", HeaderValue::from_static(extended));
+    let extracted = context::extract_from_headers(&headers).unwrap();
+    assert_eq!(extracted.trace_id[0], 0x4b);
+    assert_eq!(extracted.parent_span_id[0], 0x00);
+
+    let invalid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra";
+    let mut headers = HeaderMap::new();
+    headers.insert("traceparent", HeaderValue::from_static(invalid));
+    assert!(context::extract_from_headers(&headers).is_none());
+
+    let mut multiple_state = HeaderMap::new();
+    multiple_state.insert("traceparent", HeaderValue::from_static(traceparent));
+    multiple_state.append(
+        "tracestate",
+        HeaderValue::from_static("rojo=00f067aa0ba902b7"),
+    );
+    multiple_state.append("tracestate", HeaderValue::from_static("congo=t61rcWkgMzE"));
+    let extracted = context::extract_from_headers(&multiple_state).unwrap();
+    assert_eq!(
+        extracted.trace_state.as_deref(),
+        Some("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE")
+    );
+}
+
+#[test]
 fn context_ids_are_nonzero_and_unique() {
     let incoming = context::IncomingTraceContext {
         trace_id: [7; 16],
@@ -857,7 +898,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
         reasoning_tokens: 0,
         timings: RequestTimings::default(),
     };
-    let error_trace = ActiveRequestTrace::new(
+    let mut error_trace = ActiveRequestTrace::new(
         dummy_tracer(),
         Protocol::Responses,
         true,
@@ -1146,6 +1187,10 @@ fn export_header_parsing_file_loading_and_validation() {
     assert!(export::parse_otlp_header("transfer-encoding=chunked").is_err());
     assert!(export::parse_otlp_header("Bad Name=value").is_err());
     assert!(export::parse_otlp_header("Authorization=bad\nvalue").is_err());
+    assert_eq!(
+        export::parse_otlp_header("X-Empty=").unwrap(),
+        ("X-Empty".into(), String::new())
+    );
 
     static SERIAL: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
@@ -1455,4 +1500,21 @@ async fn tracer_drops_spans_when_bounded_queue_fills() {
     }
     assert!(tracer.dropped_spans() > 0);
     assert_eq!(tracer.exported_spans(), 0);
+}
+
+#[test]
+fn tracer_drops_spans_when_queue_byte_budget_exceeds_limit() {
+    let resolved = otlp_config("http://collector.test:4318", None, "svc-bytes", Vec::new())
+        .validate()
+        .unwrap();
+    let (tracer, _task) = export::OtlpTracer::prepare(resolved, false);
+    let mut span = sample_span("byte-budget", 92, 102);
+    let payload_bytes = export::MAX_QUEUE_BYTES / 2 + 1024;
+    span.attributes.push(proto::kv_str("payload", "x".repeat(payload_bytes)));
+    let span_bytes = span.encoded_len() + 64;
+    assert!(span_bytes <= export::MAX_QUEUE_BYTES);
+    assert!(2 * span_bytes > export::MAX_QUEUE_BYTES);
+    tracer.record(span.clone());
+    tracer.record(span);
+    assert_eq!(tracer.dropped_spans(), 1);
 }

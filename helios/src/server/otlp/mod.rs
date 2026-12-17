@@ -11,12 +11,12 @@ mod context;
 mod export;
 mod proto;
 
-pub(crate) use export::validate_header_pair;
 pub(crate) use context::{IncomingTraceContext, extract_from_headers, resolve_trace_ids};
 pub(crate) use export::OtlpTracer;
 pub use export::{
     DEFAULT_OTLP_SERVICE_NAME, OtlpProtocol, OtlpTraceConfig, ResolvedOtlpConfig,
-    load_otlp_headers_file, parse_otlp_header, parse_otlp_protocol,
+    load_otlp_headers_file, parse_otlp_header, parse_otlp_protocol, upsert_otlp_header,
+    validate_header_pair,
 };
 
 use super::observation;
@@ -53,6 +53,18 @@ pub struct TraceOutputSummary {
     pub cached_tokens: u64,
     pub reasoning_tokens: u64,
     pub timings: RequestTimings,
+}
+
+pub struct SerializedTraceInput {
+    pub input_messages: (String, bool),
+    pub tool_definitions: Option<(String, bool)>,
+}
+
+pub fn serialize_request_input(decoded: &Decoded) -> SerializedTraceInput {
+    SerializedTraceInput {
+        input_messages: content::serialize_input_messages(&decoded.request.input),
+        tool_definitions: content::serialize_tool_definitions(&decoded.request.tools),
+    }
 }
 
 fn unix_now_ns() -> u64 {
@@ -156,17 +168,25 @@ impl ActiveRequestTrace {
         }
     }
 
+    #[cfg(test)]
     pub fn set_request_details(&mut self, request_id: String, decoded: &Decoded) {
+        let serialized = serialize_request_input(decoded);
+        self.set_request_details_with_serialized(request_id, decoded, serialized);
+    }
+
+    pub fn set_request_details_with_serialized(
+        &mut self,
+        request_id: String,
+        decoded: &Decoded,
+        serialized: SerializedTraceInput,
+    ) {
         self.request_id = Some(request_id);
         self.stream = decoded.stream;
         self.requested_model = decoded.requested_model.clone();
-        let (input_json, input_truncated) =
-            content::serialize_input_messages(&decoded.request.input);
+        let (input_json, input_truncated) = serialized.input_messages;
         self.input_messages = Some((input_json, input_truncated));
         self.content_truncated |= input_truncated;
-        if let Some((tools_json, tools_truncated)) =
-            content::serialize_tool_definitions(&decoded.request.tools)
-        {
+        if let Some((tools_json, tools_truncated)) = serialized.tool_definitions {
             self.tool_definitions = Some((tools_json, tools_truncated));
             self.content_truncated |= tools_truncated;
         }
@@ -301,7 +321,7 @@ impl ActiveRequestTrace {
         }
     }
 
-    fn build_span(&self, end_ns: u64, end_unix_ns: u64, outcome: SpanOutcome<'_>) -> proto::Span {
+    fn build_span(&mut self, end_ns: u64, end_unix_ns: u64, outcome: SpanOutcome<'_>) -> proto::Span {
         let operation = if self.protocol == Protocol::Completions {
             "text_completion"
         } else {
@@ -504,13 +524,13 @@ impl ActiveRequestTrace {
                 i64::try_from(self.choice_count).unwrap_or(i64::MAX),
             ));
         }
-        if let Some((input_json, truncated)) = &self.input_messages {
-            attributes.push(proto::kv_str("gen_ai.input.messages", input_json.as_str()));
-            content_truncated |= *truncated;
+        if let Some((input_json, truncated)) = self.input_messages.take() {
+            attributes.push(proto::kv_str("gen_ai.input.messages", input_json));
+            content_truncated |= truncated;
         }
-        if let Some((tools_json, truncated)) = &self.tool_definitions {
-            attributes.push(proto::kv_str("gen_ai.tool.definitions", tools_json.as_str()));
-            content_truncated |= *truncated;
+        if let Some((tools_json, truncated)) = self.tool_definitions.take() {
+            attributes.push(proto::kv_str("gen_ai.tool.definitions", tools_json));
+            content_truncated |= truncated;
         }
         attributes.push(proto::kv_str("http.request.method", self.method.as_str()));
         attributes.push(proto::kv_str("url.path", self.route.as_str()));

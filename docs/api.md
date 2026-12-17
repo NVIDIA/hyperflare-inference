@@ -230,23 +230,30 @@ keep the tool response and error flag, data-URI images export as `blob`
 descriptors with MIME type and estimated decoded byte size rather than raw
 base64 payloads, and other image references export as URIs. Each content
 attribute is truncated at `1 MiB` of UTF-8; `flare.trace.content_truncated` is
-`true` when truncation occurs. A valid W3C `traceparent` header (version `ff` and
-all-zero trace or parent IDs rejected) supplies the trace ID, parent span ID,
-and optional `tracestate`; malformed headers do not fail the request and start
-a fresh trace. WebSocket handshake headers supply context to every
-`response.create` turn on that socket.
+`true` when truncation occurs. A single valid W3C `traceparent` header
+supplies the trace ID, parent span ID, and optional `tracestate`: duplicate
+header lines, version `ff`, and all-zero trace or parent IDs are rejected,
+while versions `01` through `fe` may carry `-`-separated extensions; multiple
+`tracestate` header lines join with `,`. Malformed headers do not fail the
+request and start a fresh trace. WebSocket handshake headers supply context to
+every `response.create` turn on that socket.
 
 Export uses OTLP/HTTP `http/protobuf` (default path `/v1/traces`) or OTLP/gRPC
 (path `/opentelemetry.proto.collector.trace.v1.TraceService/Export`, binary
 gRPC frame with `te: trailers` and `grpc-status: 0` required). Spans enter a
-bounded 2048-entry queue that drops excess spans rather than blocking request
-handling; the background batcher flushes at 64 spans, an estimated 2 MiB
-payload, 500 ms after the first buffered span, an explicit flush, or channel
-close. HTTP export succeeds on HTTP 2xx; gRPC export requires HTTP 200 and
-`grpc-status: 0`. Connect timeout is 5 s, request timeout is 10 s, and
-`Server::close` flushes buffered spans for up to 3 s. Dropped-span and
+bounded 2048-entry queue capped at 32 MiB of estimated span bytes that drops
+excess spans rather than blocking request handling; the background batcher
+flushes at 64 spans, an estimated 2 MiB payload (a batch-flush trigger, not a
+single-span payload cap), 500 ms after the first buffered span, an explicit
+flush, or channel close. HTTP export succeeds on HTTP 2xx; gRPC export requires
+HTTP 200 and `grpc-status: 0`. Connect timeout is 5 s, request timeout is 10 s,
+and `Server::close` flushes buffered spans for up to 3 s. Dropped-span and
 failed-export diagnostics are rate-limited to one stderr message per 30 s and
-omit header values and endpoint query strings.
+omit header values and endpoint query strings. `flare orbit run` forwards
+`--otlp-traces-endpoint`, `--otlp-traces-protocol`, `--otlp-service-name`, and
+`--otlp-traces-headers-file` to rank zero; the headers file path is resolved on
+rank zero's node, matching `--api-key-file`, and Orbit does not accept inline
+`--otlp-traces-header`.
 
 ## Health and metrics
 
