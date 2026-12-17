@@ -137,6 +137,9 @@ struct EngineTrace {
     submitted: Mutex<Vec<Fence>>,
     migrated: Mutex<Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>>,
     poll_completions_sent: AtomicUsize,
+    park_calls: AtomicUsize,
+    park_returns: AtomicBool,
+    park_wait_budget_us: AtomicU64,
     closed: AtomicBool,
     abandoned: Mutex<Option<String>>,
 }
@@ -147,6 +150,9 @@ impl EngineTrace {
             submitted: Mutex::new(Vec::new()),
             migrated: Mutex::new(Vec::new()),
             poll_completions_sent: AtomicUsize::new(0),
+            park_calls: AtomicUsize::new(0),
+            park_returns: AtomicBool::new(false),
+            park_wait_budget_us: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             abandoned: Mutex::new(None),
         })
@@ -385,6 +391,22 @@ impl ThreadedRankEngine for FakeRankEngine {
         }
         self.trace.migrated.lock().unwrap().push(pairs.to_vec());
         Ok(())
+    }
+
+    fn park(&self) -> bool {
+        self.trace.park_calls.fetch_add(1, Ordering::AcqRel);
+        if self.trace.park_returns.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_micros(200));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn park_wait_budget(&self) -> Option<Duration> {
+        self.trace.park_calls.fetch_add(1, Ordering::AcqRel);
+        let us = self.trace.park_wait_budget_us.load(Ordering::Acquire);
+        (us > 0).then(|| Duration::from_micros(us))
     }
 
     fn close(&mut self) -> Shutdown {
@@ -1907,4 +1929,112 @@ fn disjoint_init_chains_behind_decode_and_commits_peers_before_rank_zero_launch(
         assert_eq!(*trace.submitted.lock().unwrap(), vec![Fence(1), Fence(2)]);
     }
     assert!(coord.close().drained);
+}
+
+#[test]
+fn threaded_coordinator_and_peer_rank_loop_park_and_wake_immediately_on_prepare_and_drain() {
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let (mut local, local_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let (mut peer, peer_trace) = FakeRankEngine::new(manifest, Arc::clone(&release));
+    local_trace.park_returns.store(true, Ordering::Release);
+    // Give the peer a long 250 ms park budget so any uninterruptible sleep would visibly stall
+    // rank zero's pipelined Prepare -> Ready handshake and Drain.
+    peer_trace
+        .park_wait_budget_us
+        .store(250_000, Ordering::Release);
+
+    // Prove peer Commit reaches on_submit ahead of rank-zero local submit across a blocking barrier.
+    let barrier = Arc::new(TimedBarrier::new(2));
+    let b_local = Arc::clone(&barrier);
+    local.on_submit = Some(Box::new(move |_graph, fence, _inflight, _blocks| {
+        b_local.wait(TEST_TIMEOUT);
+        Ok(Some(fence))
+    }));
+    let b_peer = Arc::clone(&barrier);
+    peer.on_submit = Some(Box::new(move |_graph, fence, _inflight, _blocks| {
+        b_peer.wait(TEST_TIMEOUT);
+        Ok(Some(fence))
+    }));
+
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+    // Idle coordinator does not park.
+    assert!(!coord.park());
+    assert_eq!(local_trace.park_calls.load(Ordering::Acquire), 0);
+
+    // Submit frame 1 and verify both coordinator and peer rank_loop park on DispatchRing.
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert!(coord.park());
+    assert!(local_trace.park_calls.load(Ordering::Acquire) >= 1);
+
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while coord.ring.parked.0.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "peer rank_loop never parked on DispatchRing::idle_wake while frame was in flight"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(peer_trace.park_calls.load(Ordering::Acquire) >= 1);
+
+    // Pipeline frame 2 while peer is parked with a 250 ms sleep budget; DispatchRing::prepare_step
+    // must wake the peer immediately rather than waiting out the 250 ms slice.
+    let prepare_start = Instant::now();
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+    assert!(
+        prepare_start.elapsed() < Duration::from_millis(100),
+        "pipelined Prepare stalled on parked peer rank: {:?}",
+        prepare_start.elapsed()
+    );
+
+    // Wait for peer to re-enter parked state with 2 frames in flight, then verify Drain wakes it
+    // immediately as well once completions release.
+    while coord.ring.parked.0.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "peer never re-parked after pipelined frame 2");
+        thread::sleep(Duration::from_millis(1));
+    }
+    release.store(2, Ordering::Release);
+    let drain_start = Instant::now();
+    assert!(coord.close().drained);
+    assert!(
+        drain_start.elapsed() < Duration::from_millis(100),
+        "Drain stalled on parked peer rank: {:?}",
+        drain_start.elapsed()
+    );
+}
+
+#[test]
+fn rank_loop_completion_deadline_expires_promptly_when_park_returns_false() {
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let (local, _local_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let (peer, peer_trace) = FakeRankEngine::new(manifest, Arc::clone(&release));
+    peer_trace.park_wait_budget_us.store(0, Ordering::Release);
+
+    let mut coord = spawn_coordinator(local, vec![peer], Duration::from_millis(50));
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+
+    let start = Instant::now();
+    let deadline = start + TEST_TIMEOUT;
+    let err = loop {
+        match coord.poll() {
+            Err(error) => break error,
+            Ok(Some(c)) => panic!("unexpected completion {c:?} while release == 0"),
+            Ok(None) => {
+                assert!(Instant::now() < deadline, "rank completion deadline did not expire");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    };
+    assert!(
+        err.to_string().contains("deadline expired"),
+        "expected deadline expiry error, got: {err}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "deadline watchdog stalled unexpectedly: {:?}",
+        start.elapsed()
+    );
+    assert!(peer_trace.park_calls.load(Ordering::Acquire) >= 1);
+    let _ = coord.close();
 }

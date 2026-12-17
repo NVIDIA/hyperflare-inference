@@ -19590,3 +19590,200 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
     assert!(!lookup_hit(&mut store_worker, Some("tenant-b")));
     assert!(!lookup_hit(&mut store_worker, None));
 }
+
+#[test]
+fn worker_run_gates_full_pipeline_parks_and_respects_presleeping_state() {
+    // 1. Worker::new observes an already-sleeping SleepStatus immediately (no stale cache).
+    let fixture = Fixture::new();
+    let (_tx, rx) = mpsc::channel();
+    let (_admin_tx, admin_rx) = mpsc::channel();
+    let manifest = crate::model::testing::manifest(&fixture.config);
+    let scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+    )
+    .unwrap();
+    let presleeping = Arc::new(Mutex::new(crate::execution::SleepStatus {
+        is_sleeping: true,
+        level: Some(1),
+        ..Default::default()
+    }));
+    let pre_worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        rx,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        presleeping,
+        4,
+    );
+    assert_eq!(
+        pre_worker.sleeping_level(),
+        Some(crate::execution::SleepLevel::Level1)
+    );
+
+    // 2. Worker::run gates planning when !can_submit_any(), parks while frames are in flight,
+    //    and runs post-progress publish() to deliver Finished promptly.
+    struct FullPipelineStubExecutor {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        inflight: Option<FrameCompletion>,
+        parks_since_submit: AtomicUsize,
+        total_parks: Arc<AtomicUsize>,
+    }
+
+    impl RuntimeExecutor for FullPipelineStubExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+
+        fn can_submit_any(&self) -> bool {
+            self.inflight.is_none()
+        }
+
+        fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+            self.inflight.is_none()
+        }
+
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.next_fence))
+        }
+
+        fn submit_step(
+            &mut self,
+            graph: usize,
+            _uploads: &[crate::execution::Upload<'_>],
+            _empty: bool,
+            _feedback: bool,
+        ) -> Result<Option<Fence>> {
+            if self.inflight.is_some() {
+                return Ok(None);
+            }
+            let fence = Fence(self.next_fence);
+            self.next_fence += 1;
+            let kind = self.manifest.graphs[graph].kind;
+            let mut records = vec![CompletionRecord::default(); 4];
+            records[0] = match kind {
+                GraphKind::Init => CompletionRecord {
+                    generation: 1,
+                    submission_sequence: fence.0 as i64,
+                    consumed_tokens: 0,
+                    generated_tokens: 0,
+                    token_id: -1,
+                    status: 1,
+                    ..Default::default()
+                },
+                GraphKind::Prefill => CompletionRecord {
+                    generation: 1,
+                    submission_sequence: fence.0 as i64,
+                    consumed_tokens: 2,
+                    generated_tokens: 1,
+                    token_id: 2,
+                    status: 1,
+                    ..Default::default()
+                },
+                _ => CompletionRecord {
+                    generation: 1,
+                    submission_sequence: fence.0 as i64,
+                    consumed_tokens: 2,
+                    generated_tokens: 1,
+                    token_id: -1,
+                    status: 1,
+                    ..Default::default()
+                },
+            };
+            self.parks_since_submit.store(0, Ordering::Release);
+            self.inflight = Some(FrameCompletion {
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                outputs: Vec::new(),
+                video_outputs: Vec::new(),
+                fence,
+                graph_index: graph,
+                timing: Default::default(),
+                records: records.into(),
+            });
+            Ok(Some(fence))
+        }
+
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            if self.inflight.is_some() && self.parks_since_submit.load(Ordering::Acquire) >= 2 {
+                return Ok(self.inflight.take());
+            }
+            Ok(None)
+        }
+
+        fn park(&self) -> bool {
+            self.parks_since_submit.fetch_add(1, Ordering::AcqRel);
+            self.total_parks.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+
+        fn outstanding(&self) -> usize {
+            usize::from(self.inflight.is_some())
+        }
+
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, mut generation) = fixture.incoming(vec![0, 1], 1);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    let total_parks = Arc::new(AtomicUsize::new(0));
+    let mut executor = FullPipelineStubExecutor {
+        manifest,
+        next_fence: 1,
+        inflight: None,
+        parks_since_submit: AtomicUsize::new(0),
+        total_parks: Arc::clone(&total_parks),
+    };
+    let stop = &fixture.stop;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut saw_finished = false;
+            loop {
+                match generation.events.try_recv() {
+                    Ok(GenerationEvent::Finished { .. }) => {
+                        saw_finished = true;
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                }
+            }
+            stop.store(true, Ordering::Release);
+            drop(sender);
+            assert!(saw_finished, "worker.run must publish Finished promptly");
+        });
+        worker.run(&mut executor).unwrap();
+    });
+    assert!(
+        total_parks.load(Ordering::Acquire) >= 4,
+        "expected worker.run to park while pipeline was full across Init and Prefill"
+    );
+}
