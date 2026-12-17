@@ -102,8 +102,8 @@ jobs:
                 --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --component rust-docs
               export PATH="$HOME/.cargo/bin:$PATH"
               export CARGO_TARGET_DIR=/tmp/target
-              cargo build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare
-              python3 packaging/archive.py --binary /tmp/target/release/flare \
+              cargo build --locked --profile dist --manifest-path flare-cli/Cargo.toml --bin flare
+              python3 packaging/archive.py --binary /tmp/target/dist/flare \
                 --target "$TARGET" --output "$ARCHIVE"
               chown "$HOST_UID:$HOST_GID" "$ARCHIVE"'
       - name: Verify ELF dependencies and check the archive in clean Ubuntu 22.04 and 24.04 containers
@@ -253,12 +253,12 @@ jobs:
           . ./scripts/dev_windows.ps1
           $env:CARGO_TARGET_DIR = Join-Path $localDev 'winui-target'
           cargo --config "target.${{ matrix.target }}.rustflags=['-C','target-feature=+crt-static']" `
-            build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare --target ${{ matrix.target }}
+            build --locked --profile dist --manifest-path flare-cli/Cargo.toml --bin flare --target ${{ matrix.target }}
           if ($LASTEXITCODE -ne 0) { throw "CLI build failed with exit code $LASTEXITCODE." }
       - name: Package the CLI, desktop client, and license notices
         run: |
           . ./scripts/dev_windows.ps1
-          $cli = Join-Path $localDev 'winui-target\${{ matrix.target }}\release\flare.exe'
+          $cli = Join-Path $localDev 'winui-target\${{ matrix.target }}\dist\flare.exe'
           rustup component add rust-docs
           if ($LASTEXITCODE -ne 0) { throw 'Rust documentation component installation failed.' }
           python packaging/archive.py --binary $cli --desktop-binary .local-dev/winui/${{ matrix.platform }}/SingleFile/flare-app.exe --target ${{ matrix.target }} --winui-packages .local-dev/native-packages --output $env:ARCHIVE
