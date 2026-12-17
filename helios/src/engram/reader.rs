@@ -32,11 +32,22 @@ const LOAD_CHUNK: usize = 8 << 20;
 pub(crate) const MAX_LOAD_READERS: usize = 16;
 /// Upper bound on preallocated uncached coalesced disk gather scratch bytes per table.
 const DISK_BATCH_SCRATCH_MAX_BYTES: usize = 8 << 20;
+#[cfg(test)]
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
 const MAX_GATHER_THREADS: usize = 36;
 const PREFETCH_DISTANCE: usize = 8;
 const LOOKUP_PREFETCH_DISTANCE: usize = 16;
 const GATHER_BYTES_PER_THREAD: usize = 128 << 10;
+/// Target bytes per persistent `GatherPool` worker for cached hit copies and miss scatters.
+const CACHED_HIT_BYTES_PER_THREAD: usize = 64 << 10;
+/// Minimum staged row count to activate x86_64 non-temporal weight stores.
+const NT_STORE_MIN_ROWS: usize = 256;
+/// Minimum unique cache misses required to scatter `miss_output` in destination order on `GatherPool`.
+const MISS_SCATTER_PARALLEL_MIN_MISSES: usize = 256;
+/// Sentinel in `row_sources` indicating a destination row is skipped during the current pass.
+const ROW_SOURCE_SKIP: usize = usize::MAX;
+/// Sentinel in `row_sources` indicating a `-1` padding row that must be zero-filled.
+const ROW_SOURCE_ZERO: usize = usize::MAX - 1;
 
 /// Aggregate concurrency limiter shared across all Engram startup loader groups, tables, and
 /// planes so concurrent direct-I/O worker threads and multi-segment bounce buffers stay bounded
@@ -1054,7 +1065,19 @@ impl Drop for UnixLane {
 impl UnixLane {
     fn new(depth: usize, files: &[Arc<File>]) -> Result<Self> {
         let staging = Aligned::new(depth * CHUNK)?;
-        let ring = IoUring::new(depth as u32).map_err(|e| format!("Engram io_uring: {e}"))?;
+        // Cooperative task_run avoids kernel IPI storms on NVMe completions while staying
+        // safe across thread migrations; fall back cleanly on kernels prior to Linux 5.19.
+        let ring = {
+            let mut builder = IoUring::builder();
+            builder.setup_coop_taskrun();
+            match builder.build(depth as u32) {
+                Ok(ring) => ring,
+                Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+                    IoUring::new(depth as u32).map_err(|e| format!("Engram io_uring: {e}"))?
+                }
+                Err(error) => return Err(format!("Engram io_uring: {error}").into()),
+            }
+        };
         let buffers: Vec<_> = (0..depth)
             .map(|i| libc::iovec {
                 iov_base: staging.at(i).cast(),
@@ -1086,8 +1109,22 @@ impl UnixLane {
         output: UnixOutput,
         stats: &Stats,
     ) -> Result<()> {
+        self.gather_with_overlap::<fn()>(reads, fragments, output, stats, None)
+    }
+
+    /// Execute `reads` on this lane, optionally running `overlap` on CPU immediately after
+    /// submitting the initial SQE batch so NVMe hardware transfers overlap with CPU work
+    /// (such as gathering resident scales into a disjoint output slice).
+    fn gather_with_overlap<F: FnOnce()>(
+        &mut self,
+        reads: &[Read],
+        fragments: &[Fragment],
+        output: UnixOutput,
+        stats: &Stats,
+        overlap: Option<F>,
+    ) -> Result<()> {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.read(reads, fragments, output, stats)
+            self.read_with_overlap(reads, fragments, output, stats, overlap)
         }))
         .unwrap_or_else(|_| {
             let reason = "embedding read worker panicked".to_string();
@@ -1138,12 +1175,51 @@ impl UnixLane {
         }
     }
 
-    fn read(
+    fn push_reads(
+        &mut self,
+        reads: &[Read],
+        next_read: &mut usize,
+        queued_reads: &mut u64,
+        queued_bytes: &mut u64,
+        failure: &mut Option<String>,
+    ) {
+        let mut sq = self.ring.submission();
+        while *next_read < reads.len() && !sq.is_full() {
+            let Some(slot) = self.free_slots.pop() else {
+                break;
+            };
+            let read = &reads[*next_read];
+            let entry = opcode::ReadFixed::new(
+                types::Fixed(read.file as u32),
+                self.staging.at(slot as usize),
+                read.nbytes as u32,
+                slot,
+            )
+            .offset(read.offset)
+            .build()
+            .user_data(slot as u64);
+            // SAFETY: `slot` came from `free_slots`, so no in-flight read
+            // references its registered buffer.
+            if unsafe { sq.push(&entry) }.is_err() {
+                self.free_slots.push(slot);
+                *failure = Some("Engram submission queue full".to_string());
+                break;
+            }
+            self.slot_read[slot as usize] = *next_read;
+            *next_read += 1;
+            self.in_flight += 1;
+            *queued_reads += 1;
+            *queued_bytes += read.nbytes as u64;
+        }
+    }
+
+    fn read_with_overlap<F: FnOnce()>(
         &mut self,
         reads: &[Read],
         fragments: &[Fragment],
         output: UnixOutput,
         stats: &Stats,
+        overlap: Option<F>,
     ) -> Result<()> {
         if let Some(reason) = &self.broken {
             return Err(format!("Engram io_uring lane failed earlier: {reason}").into());
@@ -1160,39 +1236,57 @@ impl UnixLane {
         let mut queued_bytes = 0u64;
         let mut failure: Option<String> = None;
 
+        // When CPU overlap work is supplied, push and submit the initial NVMe batch before
+        // running the overlap closure so storage reads execute concurrently with CPU work.
+        if let Some(overlap_fn) = overlap {
+            if !reads.is_empty() && !self.free_slots.is_empty() {
+                let start_submit = Instant::now();
+                self.push_reads(
+                    reads,
+                    &mut next_read,
+                    &mut queued_reads,
+                    &mut queued_bytes,
+                    &mut failure,
+                );
+                if self.in_flight > 0 {
+                    loop {
+                        match self.ring.submit() {
+                            Ok(_) => break,
+                            Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
+                            Err(error)
+                                if matches!(
+                                    error.raw_os_error(),
+                                    Some(libc::EAGAIN | libc::EBUSY)
+                                ) =>
+                            {
+                                // Leave remaining SQEs in the ring; the main loop submits them.
+                                break;
+                            }
+                            Err(error) => {
+                                let reason = format!("submit Engram reads: {error}");
+                                self.broken = Some(reason.clone());
+                                stats.disk_reads.fetch_add(queued_reads, Ordering::Relaxed);
+                                stats.disk_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
+                                return Err(reason.into());
+                            }
+                        }
+                    }
+                }
+                timing.submit += start_submit.elapsed().as_nanos() as u64;
+            }
+            overlap_fn();
+        }
+
         while (failure.is_none() && next_read < reads.len()) || self.in_flight > 0 {
             let mut now = Instant::now();
             if failure.is_none() && next_read < reads.len() && !self.free_slots.is_empty() {
-                {
-                    let mut sq = self.ring.submission();
-                    while next_read < reads.len() && !sq.is_full() {
-                        let Some(slot) = self.free_slots.pop() else {
-                            break;
-                        };
-                        let read = &reads[next_read];
-                        let entry = opcode::ReadFixed::new(
-                            types::Fixed(read.file as u32),
-                            self.staging.at(slot as usize),
-                            read.nbytes as u32,
-                            slot,
-                        )
-                        .offset(read.offset)
-                        .build()
-                        .user_data(slot as u64);
-                        // SAFETY: `slot` came from `free_slots`, so no in-flight read
-                        // references its registered buffer.
-                        if unsafe { sq.push(&entry) }.is_err() {
-                            self.free_slots.push(slot);
-                            failure = Some("Engram submission queue full".to_string());
-                            break;
-                        }
-                        self.slot_read[slot as usize] = next_read;
-                        next_read += 1;
-                        self.in_flight += 1;
-                        queued_reads += 1;
-                        queued_bytes += read.nbytes as u64;
-                    }
-                }
+                self.push_reads(
+                    reads,
+                    &mut next_read,
+                    &mut queued_reads,
+                    &mut queued_bytes,
+                    &mut failure,
+                );
                 let after_submit = Instant::now();
                 timing.submit += after_submit.duration_since(now).as_nanos() as u64;
                 now = after_submit;
@@ -1425,22 +1519,12 @@ impl DiskReader {
         };
         let begin = Instant::now();
         self.fragments.clear();
+        let has_resident_scales = self.resident_scales.is_some() && planes.scales.is_some();
         let mut base = 0;
         for (ordinal, plane) in planes.iter().enumerate() {
-            if ordinal == 1 {
-                if let Some(scales) = &self.resident_scales {
-                    gather_resident_with_priority(
-                        scales,
-                        plane.row_bytes,
-                        ids,
-                        &mut output[base..],
-                        default_gather_threads(),
-                        priority,
-                        preemptible,
-                    );
-                    base += ids.len() * plane.row_bytes;
-                    continue;
-                }
+            if ordinal == 1 && has_resident_scales {
+                base += ids.len() * plane.row_bytes;
+                continue;
             }
             for (row, id) in ids.iter().copied().enumerate() {
                 let destination = base + row * plane.row_bytes;
@@ -1491,12 +1575,54 @@ impl DiskReader {
             }
         }
         timing.plan = begin.elapsed().as_nanos() as u64;
+
+        let scale_base = ids.len() * planes.weights.row_bytes;
+        let (disk_slice, scale_slice) = if has_resident_scales {
+            // Weights plane `[0..scale_base)` and scales plane `[scale_base..)` are strictly
+            // disjoint, allowing NVMe weight reads and resident scale gathers to overlap.
+            output.split_at_mut(scale_base)
+        } else {
+            (output, &mut [][..])
+        };
+        let resident_scales = self.resident_scales.as_ref();
+        let scale_row_bytes = planes.scale_row_bytes();
+
+        if self.reads.is_empty() {
+            if let Some(scales) = resident_scales
+                && has_resident_scales
+            {
+                gather_resident_with_priority(
+                    scales,
+                    scale_row_bytes,
+                    ids,
+                    scale_slice,
+                    default_gather_threads(),
+                    priority,
+                    preemptible,
+                );
+            }
+            return Ok(());
+        }
+
         #[cfg(unix)]
         {
-            let output = UnixOutput {
-                address: output.as_mut_ptr() as usize,
-                len: output.len(),
+            let disk_output = UnixOutput {
+                address: disk_slice.as_mut_ptr() as usize,
+                len: disk_slice.len(),
             };
+            let gather_scales = resident_scales.filter(|_| has_resident_scales).map(|scales| {
+                move || {
+                    gather_resident_with_priority(
+                        scales,
+                        scale_row_bytes,
+                        ids,
+                        scale_slice,
+                        default_gather_threads(),
+                        priority,
+                        preemptible,
+                    );
+                }
+            });
             if let Some((active_lanes, chunk)) = lane_fanout(self.reads.len(), self.lanes.len()) {
                 let fragments = &self.fragments;
                 let stats = &self.stats;
@@ -1511,12 +1637,18 @@ impl DiskReader {
                                 .name(format!("flare-table-io-{}", index + 1))
                                 .spawn_scoped(scope, move || {
                                     crate::os::unpin_current_thread();
-                                    lane.gather(reads, fragments, output, stats)
+                                    lane.gather(reads, fragments, disk_output, stats)
                                 })
                                 .map_err(|e| format!("start embedding read worker: {e}"))?,
                         );
                     }
-                    let mut result = local.gather(first, fragments, output, stats);
+                    let mut result = local.gather_with_overlap(
+                        first,
+                        fragments,
+                        disk_output,
+                        stats,
+                        gather_scales,
+                    );
                     for worker in joins {
                         let next = worker
                             .join()
@@ -1528,12 +1660,33 @@ impl DiskReader {
                     result
                 })?;
             } else {
-                self.lanes[0].gather(&self.reads, &self.fragments, output, &self.stats)?;
+                self.lanes[0].gather_with_overlap(
+                    &self.reads,
+                    &self.fragments,
+                    disk_output,
+                    &self.stats,
+                    gather_scales,
+                )?;
             }
         }
         #[cfg(windows)]
-        self.windows
-            .gather(&self.reads, &self.fragments, output, &self.stats)?;
+        {
+            self.windows
+                .gather(&self.reads, &self.fragments, disk_slice, &self.stats)?;
+            if let Some(scales) = resident_scales
+                && has_resident_scales
+            {
+                gather_resident_with_priority(
+                    scales,
+                    scale_row_bytes,
+                    ids,
+                    scale_slice,
+                    default_gather_threads(),
+                    priority,
+                    preemptible,
+                );
+            }
+        }
 
         Ok(())
     }
@@ -1566,17 +1719,6 @@ fn prefetch_row(ptr: *const u8, bytes: usize) {
     }
 }
 
-fn gather_thread_count(work_items: usize) -> usize {
-    if work_items < PARALLEL_GATHER_MIN_ROWS {
-        return 1;
-    }
-    std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, MAX_GATHER_THREADS)
-        .min(work_items.div_ceil(PARALLEL_GATHER_MIN_ROWS / 2))
-}
-
 /// Maximum number of sibling TP lanes coalesced into one batched disk gather.
 pub(super) const MAX_COALESCED_LANES: usize = u32::BITS as usize;
 
@@ -1584,6 +1726,12 @@ pub(super) const MAX_COALESCED_LANES: usize = u32::BITS as usize;
 pub(super) struct LaneOutput<'a> {
     pub(super) weights: &'a mut [u8],
     pub(super) scales: Option<&'a mut [u8]>,
+}
+
+#[derive(Clone, Copy)]
+struct LaneDest {
+    weights: *mut u8,
+    scales: *mut u8,
 }
 
 #[inline]
@@ -1594,6 +1742,670 @@ fn locate_lane_row(offsets: &[usize], flat_row: usize) -> (usize, usize) {
         }
     }
     unreachable!("flat_row out of lane offset bounds")
+}
+
+/// Persistent `GatherPool` thread count for cached hit copies and miss scatters.
+/// Uses a lower byte-per-thread threshold than OS thread spawning so medium decode
+/// batches (e.g. 512-1,536 rows = 135-405 KiB) fan out across 2-6 persistent workers.
+#[inline]
+fn cached_hit_gather_threads(rows: usize, row_bytes: usize, max_threads: usize) -> usize {
+    let bytes = rows.saturating_mul(row_bytes);
+    (bytes / CACHED_HIT_BYTES_PER_THREAD).clamp(1, max_threads.max(1))
+}
+
+#[inline]
+fn row_alignment_for_scales(scale_row_bytes: usize) -> usize {
+    if scale_row_bytes > 0 && scale_row_bytes < 64 {
+        64usize.div_ceil(scale_row_bytes)
+    } else {
+        1
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NtStoreIsa {
+    None,
+    Avx2,
+    Avx512,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn nt_store_isa() -> NtStoreIsa {
+    static ISA: std::sync::OnceLock<NtStoreIsa> = std::sync::OnceLock::new();
+    *ISA.get_or_init(|| {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            NtStoreIsa::Avx512
+        } else if std::arch::is_x86_feature_detected!("avx2") {
+            NtStoreIsa::Avx2
+        } else {
+            NtStoreIsa::None
+        }
+    })
+}
+
+#[inline(always)]
+unsafe fn prefetch_row_bytes(ptr: *const u8, row_bytes: usize) {
+    if row_bytes == 264 {
+        prefetch_read(ptr);
+        prefetch_read(unsafe { ptr.add(64) });
+        prefetch_read(unsafe { ptr.add(128) });
+        prefetch_read(unsafe { ptr.add(192) });
+        prefetch_read(unsafe { ptr.add(256) });
+    } else if row_bytes == 256 {
+        prefetch_read(ptr);
+        prefetch_read(unsafe { ptr.add(64) });
+        prefetch_read(unsafe { ptr.add(128) });
+        prefetch_read(unsafe { ptr.add(192) });
+    } else {
+        let mut offset = 0usize;
+        while offset < row_bytes {
+            prefetch_read(unsafe { ptr.add(offset) });
+            offset += 64;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_indexed_interleaved_avx512(
+    payload: &[u8],
+    row_sources: &[usize],
+    dst_w_base: *mut u8,
+    dst_s_base: *mut u8,
+    weight_row_bytes: usize,
+    scale_row_bytes: usize,
+) {
+    use std::arch::x86_64::{_mm512_loadu_si512, _mm512_setzero_si512, _mm512_stream_si512};
+    let stride = weight_row_bytes + scale_row_bytes;
+    let payload_ptr = payload.as_ptr();
+    let payload_len = payload.len();
+    let zero = _mm512_setzero_si512();
+    let init = row_sources.len().min(PREFETCH_DISTANCE);
+    for &slot in &row_sources[..init] {
+        if slot < ROW_SOURCE_ZERO {
+            let start = slot * stride;
+            if start + stride <= payload_len {
+                unsafe { prefetch_row_bytes(payload_ptr.add(start), stride) };
+            }
+        }
+    }
+    for (i, &slot) in row_sources.iter().enumerate() {
+        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE)
+            && next < ROW_SOURCE_ZERO
+        {
+            let start = next * stride;
+            if start + stride <= payload_len {
+                unsafe { prefetch_row_bytes(payload_ptr.add(start), stride) };
+            }
+        }
+        if slot == ROW_SOURCE_SKIP {
+            continue;
+        }
+        let dst_w = unsafe { dst_w_base.add(i * weight_row_bytes) };
+        if slot == ROW_SOURCE_ZERO {
+            let mut off = 0usize;
+            while off < weight_row_bytes {
+                unsafe { _mm512_stream_si512(dst_w.add(off).cast(), zero) };
+                off += 64;
+            }
+            if scale_row_bytes > 0 {
+                unsafe {
+                    std::ptr::write_bytes(dst_s_base.add(i * scale_row_bytes), 0, scale_row_bytes);
+                }
+            }
+        } else {
+            let start = slot * stride;
+            let row = &payload[start..start + stride];
+            let src = row.as_ptr();
+            let mut off = 0usize;
+            while off < weight_row_bytes {
+                let v = unsafe { _mm512_loadu_si512(src.add(off).cast()) };
+                unsafe { _mm512_stream_si512(dst_w.add(off).cast(), v) };
+                off += 64;
+            }
+            if scale_row_bytes > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(weight_row_bytes),
+                        dst_s_base.add(i * scale_row_bytes),
+                        scale_row_bytes,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_indexed_interleaved_avx2(
+    payload: &[u8],
+    row_sources: &[usize],
+    dst_w_base: *mut u8,
+    dst_s_base: *mut u8,
+    weight_row_bytes: usize,
+    scale_row_bytes: usize,
+) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_setzero_si256, _mm256_stream_si256};
+    let stride = weight_row_bytes + scale_row_bytes;
+    let payload_ptr = payload.as_ptr();
+    let payload_len = payload.len();
+    let zero = _mm256_setzero_si256();
+    let init = row_sources.len().min(PREFETCH_DISTANCE);
+    for &slot in &row_sources[..init] {
+        if slot < ROW_SOURCE_ZERO {
+            let start = slot * stride;
+            if start + stride <= payload_len {
+                unsafe { prefetch_row_bytes(payload_ptr.add(start), stride) };
+            }
+        }
+    }
+    for (i, &slot) in row_sources.iter().enumerate() {
+        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE)
+            && next < ROW_SOURCE_ZERO
+        {
+            let start = next * stride;
+            if start + stride <= payload_len {
+                unsafe { prefetch_row_bytes(payload_ptr.add(start), stride) };
+            }
+        }
+        if slot == ROW_SOURCE_SKIP {
+            continue;
+        }
+        let dst_w = unsafe { dst_w_base.add(i * weight_row_bytes) };
+        if slot == ROW_SOURCE_ZERO {
+            let mut off = 0usize;
+            while off < weight_row_bytes {
+                unsafe { _mm256_stream_si256(dst_w.add(off).cast(), zero) };
+                off += 32;
+            }
+            if scale_row_bytes > 0 {
+                unsafe {
+                    std::ptr::write_bytes(dst_s_base.add(i * scale_row_bytes), 0, scale_row_bytes);
+                }
+            }
+        } else {
+            let start = slot * stride;
+            let row = &payload[start..start + stride];
+            let src = row.as_ptr();
+            let mut off = 0usize;
+            while off < weight_row_bytes {
+                let v = unsafe { _mm256_loadu_si256(src.add(off).cast()) };
+                unsafe { _mm256_stream_si256(dst_w.add(off).cast(), v) };
+                off += 32;
+            }
+            if scale_row_bytes > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(weight_row_bytes),
+                        dst_s_base.add(i * scale_row_bytes),
+                        scale_row_bytes,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_indexed_interleaved_scalar(
+    payload: &[u8],
+    row_sources: &[usize],
+    dst_w_base: *mut u8,
+    dst_s_base: *mut u8,
+    weight_row_bytes: usize,
+    scale_row_bytes: usize,
+) {
+    let stride = weight_row_bytes + scale_row_bytes;
+    let payload_ptr = payload.as_ptr();
+    let payload_len = payload.len();
+    let init = row_sources.len().min(PREFETCH_DISTANCE);
+    for &slot in &row_sources[..init] {
+        if slot < ROW_SOURCE_ZERO {
+            let start = slot * stride;
+            if start + stride <= payload_len {
+                unsafe { prefetch_row_bytes(payload_ptr.add(start), stride) };
+            }
+        }
+    }
+    for (i, &slot) in row_sources.iter().enumerate() {
+        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE)
+            && next < ROW_SOURCE_ZERO
+        {
+            let start = next * stride;
+            if start + stride <= payload_len {
+                unsafe { prefetch_row_bytes(payload_ptr.add(start), stride) };
+            }
+        }
+        if slot == ROW_SOURCE_SKIP {
+            continue;
+        }
+        let dst_w = unsafe { dst_w_base.add(i * weight_row_bytes) };
+        if slot == ROW_SOURCE_ZERO {
+            unsafe {
+                std::ptr::write_bytes(dst_w, 0, weight_row_bytes);
+                if scale_row_bytes > 0 {
+                    std::ptr::write_bytes(dst_s_base.add(i * scale_row_bytes), 0, scale_row_bytes);
+                }
+            }
+        } else {
+            let start = slot * stride;
+            let row = &payload[start..start + stride];
+            unsafe {
+                std::ptr::copy_nonoverlapping(row.as_ptr(), dst_w, weight_row_bytes);
+                if scale_row_bytes > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        row.as_ptr().add(weight_row_bytes),
+                        dst_s_base.add(i * scale_row_bytes),
+                        scale_row_bytes,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_indexed_interleaved_chunk(
+    payload: &[u8],
+    row_sources: &[usize],
+    lane_descs: &[LaneDest],
+    lane_offsets: &[usize],
+    chunk_start: usize,
+    chunk_end: usize,
+    weight_row_bytes: usize,
+    scale_row_bytes: usize,
+    allow_nt: bool,
+) {
+    let mut flat = chunk_start;
+    let mut lane = 0usize;
+    while lane + 1 < lane_offsets.len() && lane_offsets[lane + 1] <= flat {
+        lane += 1;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let mut used_nt = false;
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = allow_nt;
+    while flat < chunk_end {
+        let lane_start = lane_offsets[lane];
+        let lane_end = lane_offsets[lane + 1].min(chunk_end);
+        let count = lane_end - flat;
+        if count > 0 {
+            let local_start = flat - lane_start;
+            let dst_w = unsafe { lane_descs[lane].weights.add(local_start * weight_row_bytes) };
+            let dst_s = if scale_row_bytes > 0 {
+                unsafe { lane_descs[lane].scales.add(local_start * scale_row_bytes) }
+            } else {
+                std::ptr::null_mut()
+            };
+            let sources = &row_sources[flat..lane_end];
+            #[cfg(target_arch = "x86_64")]
+            if allow_nt && weight_row_bytes >= 64 && weight_row_bytes % 64 == 0 {
+                match nt_store_isa() {
+                    NtStoreIsa::Avx512 if (dst_w as usize) % 64 == 0 => {
+                        unsafe {
+                            copy_indexed_interleaved_avx512(
+                                payload,
+                                sources,
+                                dst_w,
+                                dst_s,
+                                weight_row_bytes,
+                                scale_row_bytes,
+                            );
+                        }
+                        used_nt = true;
+                        flat = lane_end;
+                        lane += 1;
+                        continue;
+                    }
+                    NtStoreIsa::Avx512 | NtStoreIsa::Avx2 if (dst_w as usize) % 32 == 0 => {
+                        unsafe {
+                            copy_indexed_interleaved_avx2(
+                                payload,
+                                sources,
+                                dst_w,
+                                dst_s,
+                                weight_row_bytes,
+                                scale_row_bytes,
+                            );
+                        }
+                        used_nt = true;
+                        flat = lane_end;
+                        lane += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            unsafe {
+                copy_indexed_interleaved_scalar(
+                    payload,
+                    sources,
+                    dst_w,
+                    dst_s,
+                    weight_row_bytes,
+                    scale_row_bytes,
+                );
+            }
+        }
+        flat = lane_end;
+        lane += 1;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if used_nt {
+        // Flush write-combining buffers on this core before signaling completion
+        // (`remaining.fetch_sub` or `Staging::signal`) so GPU DMA and other cores
+        // observe every non-temporal store.
+        unsafe { std::arch::x86_64::_mm_sfence() };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_indexed_planar_avx512(
+    src_weights: &[u8],
+    src_scales: &[u8],
+    row_sources: &[usize],
+    dst_w_base: *mut u8,
+    dst_s_base: *mut u8,
+    weight_row_bytes: usize,
+    scale_row_bytes: usize,
+) {
+    use std::arch::x86_64::{_mm512_loadu_si512, _mm512_setzero_si512, _mm512_stream_si512};
+    let w_ptr = src_weights.as_ptr();
+    let w_len = src_weights.len();
+    let zero = _mm512_setzero_si512();
+    let init = row_sources.len().min(PREFETCH_DISTANCE);
+    for &idx in &row_sources[..init] {
+        if idx < ROW_SOURCE_ZERO {
+            let start = idx * weight_row_bytes;
+            if start + weight_row_bytes <= w_len {
+                unsafe { prefetch_row_bytes(w_ptr.add(start), weight_row_bytes) };
+            }
+        }
+    }
+    for (i, &idx) in row_sources.iter().enumerate() {
+        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE)
+            && next < ROW_SOURCE_ZERO
+        {
+            let start = next * weight_row_bytes;
+            if start + weight_row_bytes <= w_len {
+                unsafe { prefetch_row_bytes(w_ptr.add(start), weight_row_bytes) };
+            }
+        }
+        if idx == ROW_SOURCE_SKIP {
+            continue;
+        }
+        let dst_w = unsafe { dst_w_base.add(i * weight_row_bytes) };
+        if idx == ROW_SOURCE_ZERO {
+            let mut off = 0usize;
+            while off < weight_row_bytes {
+                unsafe { _mm512_stream_si512(dst_w.add(off).cast(), zero) };
+                off += 64;
+            }
+            if scale_row_bytes > 0 {
+                unsafe {
+                    std::ptr::write_bytes(dst_s_base.add(i * scale_row_bytes), 0, scale_row_bytes);
+                }
+            }
+        } else {
+            let w_start = idx * weight_row_bytes;
+            let w_slice = &src_weights[w_start..w_start + weight_row_bytes];
+            let src_w = w_slice.as_ptr();
+            let mut off = 0usize;
+            while off < weight_row_bytes {
+                let v = unsafe { _mm512_loadu_si512(src_w.add(off).cast()) };
+                unsafe { _mm512_stream_si512(dst_w.add(off).cast(), v) };
+                off += 64;
+            }
+            if scale_row_bytes > 0 {
+                let s_start = idx * scale_row_bytes;
+                let s_slice = &src_scales[s_start..s_start + scale_row_bytes];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        s_slice.as_ptr(),
+                        dst_s_base.add(i * scale_row_bytes),
+                        scale_row_bytes,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_indexed_planar_avx2(
+    src_weights: &[u8],
+    src_scales: &[u8],
+    row_sources: &[usize],
+    dst_w_base: *mut u8,
+    dst_s_base: *mut u8,
+    weight_row_bytes: usize,
+    scale_row_bytes: usize,
+) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_setzero_si256, _mm256_stream_si256};
+    let w_ptr = src_weights.as_ptr();
+    let w_len = src_weights.len();
+    let zero = _mm256_setzero_si256();
+    let init = row_sources.len().min(PREFETCH_DISTANCE);
+    for &idx in &row_sources[..init] {
+        if idx < ROW_SOURCE_ZERO {
+            let start = idx * weight_row_bytes;
+            if start + weight_row_bytes <= w_len {
+                unsafe { prefetch_row_bytes(w_ptr.add(start), weight_row_bytes) };
+            }
+        }
+    }
+    for (i, &idx) in row_sources.iter().enumerate() {
+        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE)
+            && next < ROW_SOURCE_ZERO
+        {
+            let start = next * weight_row_bytes;
+            if start + weight_row_bytes <= w_len {
+                unsafe { prefetch_row_bytes(w_ptr.add(start), weight_row_bytes) };
+            }
+        }
+        if idx == ROW_SOURCE_SKIP {
+            continue;
+        }
+        let dst_w = unsafe { dst_w_base.add(i * weight_row_bytes) };
+        if idx == ROW_SOURCE_ZERO {
+            let mut off = 0usize;
+            while off < weight_row_bytes {
+                unsafe { _mm256_stream_si256(dst_w.add(off).cast(), zero) };
+                off += 32;
+            }
+            if scale_row_bytes > 0 {
+                unsafe {
+                    std::ptr::write_bytes(dst_s_base.add(i * scale_row_bytes), 0, scale_row_bytes);
+                }
+            }
+        } else {
+            let w_start = idx * weight_row_bytes;
+            let w_slice = &src_weights[w_start..w_start + weight_row_bytes];
+            let src_w = w_slice.as_ptr();
+            let mut off = 0usize;
+            while off < weight_row_bytes {
+                let v = unsafe { _mm256_loadu_si256(src_w.add(off).cast()) };
+                unsafe { _mm256_stream_si256(dst_w.add(off).cast(), v) };
+                off += 32;
+            }
+            if scale_row_bytes > 0 {
+                let s_start = idx * scale_row_bytes;
+                let s_slice = &src_scales[s_start..s_start + scale_row_bytes];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        s_slice.as_ptr(),
+                        dst_s_base.add(i * scale_row_bytes),
+                        scale_row_bytes,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_indexed_planar_scalar(
+    src_weights: &[u8],
+    src_scales: &[u8],
+    row_sources: &[usize],
+    dst_w_base: *mut u8,
+    dst_s_base: *mut u8,
+    weight_row_bytes: usize,
+    scale_row_bytes: usize,
+) {
+    let w_ptr = src_weights.as_ptr();
+    let w_len = src_weights.len();
+    let init = row_sources.len().min(PREFETCH_DISTANCE);
+    for &idx in &row_sources[..init] {
+        if idx < ROW_SOURCE_ZERO {
+            let start = idx * weight_row_bytes;
+            if start + weight_row_bytes <= w_len {
+                unsafe { prefetch_row_bytes(w_ptr.add(start), weight_row_bytes) };
+            }
+        }
+    }
+    for (i, &idx) in row_sources.iter().enumerate() {
+        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE)
+            && next < ROW_SOURCE_ZERO
+        {
+            let start = next * weight_row_bytes;
+            if start + weight_row_bytes <= w_len {
+                unsafe { prefetch_row_bytes(w_ptr.add(start), weight_row_bytes) };
+            }
+        }
+        if idx == ROW_SOURCE_SKIP {
+            continue;
+        }
+        let dst_w = unsafe { dst_w_base.add(i * weight_row_bytes) };
+        if idx == ROW_SOURCE_ZERO {
+            unsafe {
+                std::ptr::write_bytes(dst_w, 0, weight_row_bytes);
+                if scale_row_bytes > 0 {
+                    std::ptr::write_bytes(dst_s_base.add(i * scale_row_bytes), 0, scale_row_bytes);
+                }
+            }
+        } else {
+            let w_start = idx * weight_row_bytes;
+            let w_slice = &src_weights[w_start..w_start + weight_row_bytes];
+            unsafe {
+                std::ptr::copy_nonoverlapping(w_slice.as_ptr(), dst_w, weight_row_bytes);
+                if scale_row_bytes > 0 {
+                    let s_start = idx * scale_row_bytes;
+                    let s_slice = &src_scales[s_start..s_start + scale_row_bytes];
+                    std::ptr::copy_nonoverlapping(
+                        s_slice.as_ptr(),
+                        dst_s_base.add(i * scale_row_bytes),
+                        scale_row_bytes,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_indexed_planar_chunk(
+    src_weights: &[u8],
+    src_scales: &[u8],
+    row_sources: &[usize],
+    lane_descs: &[LaneDest],
+    lane_offsets: &[usize],
+    chunk_start: usize,
+    chunk_end: usize,
+    weight_row_bytes: usize,
+    scale_row_bytes: usize,
+    allow_nt: bool,
+) {
+    let mut flat = chunk_start;
+    let mut lane = 0usize;
+    while lane + 1 < lane_offsets.len() && lane_offsets[lane + 1] <= flat {
+        lane += 1;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let mut used_nt = false;
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = allow_nt;
+    while flat < chunk_end {
+        let lane_start = lane_offsets[lane];
+        let lane_end = lane_offsets[lane + 1].min(chunk_end);
+        let count = lane_end - flat;
+        if count > 0 {
+            let local_start = flat - lane_start;
+            let dst_w = unsafe { lane_descs[lane].weights.add(local_start * weight_row_bytes) };
+            let dst_s = if scale_row_bytes > 0 {
+                unsafe { lane_descs[lane].scales.add(local_start * scale_row_bytes) }
+            } else {
+                std::ptr::null_mut()
+            };
+            let sources = &row_sources[flat..lane_end];
+            #[cfg(target_arch = "x86_64")]
+            if allow_nt && weight_row_bytes >= 64 && weight_row_bytes % 64 == 0 {
+                match nt_store_isa() {
+                    NtStoreIsa::Avx512 if (dst_w as usize) % 64 == 0 => {
+                        unsafe {
+                            copy_indexed_planar_avx512(
+                                src_weights,
+                                src_scales,
+                                sources,
+                                dst_w,
+                                dst_s,
+                                weight_row_bytes,
+                                scale_row_bytes,
+                            );
+                        }
+                        used_nt = true;
+                        flat = lane_end;
+                        lane += 1;
+                        continue;
+                    }
+                    NtStoreIsa::Avx512 | NtStoreIsa::Avx2 if (dst_w as usize) % 32 == 0 => {
+                        unsafe {
+                            copy_indexed_planar_avx2(
+                                src_weights,
+                                src_scales,
+                                sources,
+                                dst_w,
+                                dst_s,
+                                weight_row_bytes,
+                                scale_row_bytes,
+                            );
+                        }
+                        used_nt = true;
+                        flat = lane_end;
+                        lane += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            unsafe {
+                copy_indexed_planar_scalar(
+                    src_weights,
+                    src_scales,
+                    sources,
+                    dst_w,
+                    dst_s,
+                    weight_row_bytes,
+                    scale_row_bytes,
+                );
+            }
+        }
+        flat = lane_end;
+        lane += 1;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if used_nt {
+        unsafe { std::arch::x86_64::_mm_sfence() };
+    }
 }
 
 /// The first miss starts a serial disk phase after all cache hits are staged.
@@ -1638,142 +2450,13 @@ pub(super) struct CachedReader {
     requests: Vec<(i64, usize)>,
     miss_ids: Vec<i64>,
     miss_groups: Vec<(usize, usize)>,
-    hit_groups: Vec<(usize, usize, usize)>,
+    /// Flat destination-ordered source table indexed by output row (`0..total_rows`):
+    /// holds a cache slot (or miss index), `ROW_SOURCE_ZERO` for `-1` padding, or
+    /// `ROW_SOURCE_SKIP` for rows left untouched in the current pass.
+    row_sources: Vec<usize>,
     miss_output: Vec<u8>,
     pending_commit: Option<[usize; 2]>,
     max_rows: usize,
-}
-
-#[inline]
-fn for_each_prefetched_hit(
-    hits: &[(usize, usize, usize)],
-    row_bytes: usize,
-    mut copy: impl FnMut(&[u8], usize, usize),
-) {
-    for &(source, _, _) in hits.iter().take(PREFETCH_DISTANCE) {
-        prefetch_row(source as *const u8, row_bytes);
-    }
-    for (index, &(source, begin, end)) in hits.iter().enumerate() {
-        if let Some(&(next_source, _, _)) = hits.get(index + PREFETCH_DISTANCE) {
-            prefetch_row(next_source as *const u8, row_bytes);
-        }
-        // SAFETY: `source` addresses one immutable cached row of `row_bytes`
-        // bytes while no thread mutates `RowCache`.
-        let row = unsafe { std::slice::from_raw_parts(source as *const u8, row_bytes) };
-        copy(row, begin, end);
-    }
-}
-
-fn run_parallel_hit_copy<F>(hits: &[(usize, usize, usize)], copy_slice: F)
-where
-    F: Fn(&[(usize, usize, usize)]) + Sync,
-{
-    let threads = gather_thread_count(hits.len());
-    if threads <= 1 {
-        copy_slice(hits);
-        return;
-    }
-    let chunk = hits.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        let copy_slice = &copy_slice;
-        let mut parts = hits.chunks(chunk);
-        let first = parts.next().unwrap_or(&[]);
-        for part in parts {
-            if std::thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    crate::os::unpin_current_thread();
-                    copy_slice(part);
-                })
-                .is_err()
-            {
-                copy_slice(part);
-            }
-        }
-        copy_slice(first);
-    });
-}
-
-fn copy_cached_hits(
-    hits: &[(usize, usize, usize)],
-    requests: &[(i64, usize)],
-    output: &mut [u8],
-    weights: usize,
-    scales: usize,
-    total_rows: usize,
-) {
-    let scale_base = total_rows * weights;
-    let output_base = output.as_mut_ptr() as usize;
-    let row_bytes = weights + scales;
-    run_parallel_hit_copy(hits, |slice| {
-        for_each_prefetched_hit(slice, row_bytes, |row, begin, end| {
-            for &(_, target) in &requests[begin..end] {
-                // SAFETY: Request groups partition `requests` by unique row ID, so each
-                // `target` output row is written by at most one thread.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        row.as_ptr(),
-                        (output_base + target * weights) as *mut u8,
-                        weights,
-                    );
-                    if scales > 0 {
-                        std::ptr::copy_nonoverlapping(
-                            row.as_ptr().add(weights),
-                            (output_base + scale_base + target * scales) as *mut u8,
-                            scales,
-                        );
-                    }
-                }
-            }
-        });
-    });
-}
-
-/// Stage cached hits into coalesced per-lane destination buffers.
-///
-/// # Safety
-/// Every active lane in `lane_offsets` must have a valid `destinations[lane].0` weights buffer
-/// sized for `(lane_offsets[lane + 1] - lane_offsets[lane]) * weights` bytes, and when
-/// `scales > 0`, a valid `destinations[lane].1 == Some(ptr)` scales buffer sized for
-/// `(lane_offsets[lane + 1] - lane_offsets[lane]) * scales` bytes. Each `hits` source pointer
-/// must remain valid and immutable for `weights + scales` bytes while this call runs, and request
-/// groups must partition `requests` by unique row ID so destination rows are pairwise disjoint.
-unsafe fn copy_cached_hits_lanes(
-    hits: &[(usize, usize, usize)],
-    requests: &[(i64, usize)],
-    lane_offsets: &[usize],
-    destinations: [(usize, Option<usize>); MAX_COALESCED_LANES],
-    weights: usize,
-    scales: usize,
-) {
-    let row_bytes = weights + scales;
-    run_parallel_hit_copy(hits, |slice| {
-        for_each_prefetched_hit(slice, row_bytes, |cached_row, begin, end| {
-            let weights_row = &cached_row[..weights];
-            let scales_row = &cached_row[weights..];
-            for &(_, flat_row) in &requests[begin..end] {
-                let (lane, row_index) = locate_lane_row(lane_offsets, flat_row);
-                let (weights_base, scales_base) = destinations[lane];
-                // SAFETY: Caller guarantees each lane slice covers its row count and request
-                // groups partition `requests` by unique row ID, so every `(lane, row_index)`
-                // destination row is written by at most one thread.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        weights_row.as_ptr(),
-                        (weights_base + row_index * weights) as *mut u8,
-                        weights,
-                    );
-                    if scales > 0 {
-                        let scales_base = scales_base.expect("validated scale lane destination");
-                        std::ptr::copy_nonoverlapping(
-                            scales_row.as_ptr(),
-                            (scales_base + row_index * scales) as *mut u8,
-                            scales,
-                        );
-                    }
-                }
-            }
-        });
-    });
 }
 
 impl CachedReader {
@@ -1787,7 +2470,7 @@ impl CachedReader {
                 size_of::<(i64, usize)>()
                     + size_of::<i64>()
                     + size_of::<(usize, usize)>()
-                    + size_of::<(usize, usize, usize)>()
+                    + size_of::<usize>()
                     + row_bytes,
             )
             .and_then(|n| n.checked_add(size_of::<Self>()))
@@ -1828,11 +2511,11 @@ impl CachedReader {
         let mut requests = allocated(max_rows, (0i64, 0usize))?;
         let mut miss_ids = allocated(max_rows, 0i64)?;
         let mut miss_groups = allocated(max_rows, (0usize, 0usize))?;
-        let mut hit_groups = allocated(max_rows, (0usize, 0usize, 0usize))?;
+        let mut row_sources = allocated(max_rows, ROW_SOURCE_SKIP)?;
         requests.clear();
         miss_ids.clear();
         miss_groups.clear();
-        hit_groups.clear();
+        row_sources.clear();
         let miss_output = allocated(max_rows * row_bytes, 0u8)?;
         let cache = RowCache::new(
             payload_budget,
@@ -1852,7 +2535,7 @@ impl CachedReader {
             requests,
             miss_ids,
             miss_groups,
-            hit_groups,
+            row_sources,
             miss_output,
             pending_commit: None,
             max_rows,
@@ -1864,26 +2547,29 @@ impl CachedReader {
         self.miss_ids.clear();
     }
 
-    fn record_lookup(&mut self, id: i64, hash: u64, begin: usize, end: usize) -> u64 {
-        if let Some(payload) = self.cache.get_hashed(id, hash) {
-            self.hit_groups
-                .push((payload.as_ptr() as usize, begin, end));
-            1
+    fn record_lookup(&mut self, id: i64, hash: u64, begin: usize, end: usize) -> (u64, usize) {
+        if let Some(slot) = self.cache.get_slot_hashed(id, hash) {
+            for &(_, row) in &self.requests[begin..end] {
+                self.row_sources[row] = slot;
+            }
+            (1, end - begin)
         } else {
             self.miss_ids.push(id);
             self.miss_groups.push((begin, end));
-            0
+            (0, 0)
         }
     }
 
-    /// Resolve unique runs in sorted `requests` into hit and miss groups while prefetching
-    /// candidate cache sets and updating cache usage counters in ascending ID order.
-    fn lookup_sorted_requests(&mut self) -> u64 {
+    /// Resolve unique runs in sorted `requests` into destination-ordered `row_sources` hits
+    /// and miss groups while prefetching candidate cache sets and updating cache usage counters
+    /// in ascending ID order. Returns `(unique_hit_ids, total_hit_rows)`.
+    fn lookup_sorted_requests(&mut self) -> (u64, usize) {
         let len = self.requests.len();
         let mut ring = [(0i64, 0u64, 0usize, 0usize); LOOKUP_PREFETCH_DISTANCE];
         let mut head = 0usize;
         let mut pending = 0usize;
         let mut hits = 0u64;
+        let mut hit_rows = 0usize;
         let mut begin = 0usize;
         while begin < len {
             let id = self.requests[begin].0;
@@ -1897,7 +2583,9 @@ impl CachedReader {
                 let (old_id, old_hash, old_begin, old_end) = ring[head];
                 head = (head + 1) % LOOKUP_PREFETCH_DISTANCE;
                 pending -= 1;
-                hits += self.record_lookup(old_id, old_hash, old_begin, old_end);
+                let (h, rows) = self.record_lookup(old_id, old_hash, old_begin, old_end);
+                hits += h;
+                hit_rows += rows;
             }
             let tail = (head + pending) % LOOKUP_PREFETCH_DISTANCE;
             ring[tail] = (id, hash, begin, end);
@@ -1908,21 +2596,52 @@ impl CachedReader {
             let (old_id, old_hash, old_begin, old_end) = ring[head];
             head = (head + 1) % LOOKUP_PREFETCH_DISTANCE;
             pending -= 1;
-            hits += self.record_lookup(old_id, old_hash, old_begin, old_end);
+            let (h, rows) = self.record_lookup(old_id, old_hash, old_begin, old_end);
+            hits += h;
+            hit_rows += rows;
         }
-        hits
+        (hits, hit_rows)
     }
 
     /// Populate `output` from cached hits and direct-I/O misses without inserting
     /// misses into the row cache yet. Returns `true` when [`Self::commit_misses`]
     /// must insert the fetched misses after the caller signals the consumer.
+    #[allow(clippy::too_many_arguments)]
     fn gather_into_output(
         &mut self,
         planes: &Planes,
         ids: &[i64],
         output: &mut [u8],
+        gather_threads: usize,
         priority: GatherPriority,
         preemptible: bool,
+        allow_nt: bool,
+        timing: &mut CachedGatherTiming,
+    ) -> Result<bool> {
+        self.gather_into_output_with_pool(
+            planes,
+            ids,
+            output,
+            gather_threads,
+            priority,
+            preemptible,
+            allow_nt,
+            GatherPool::global(),
+            timing,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_into_output_with_pool(
+        &mut self,
+        planes: &Planes,
+        ids: &[i64],
+        output: &mut [u8],
+        gather_threads: usize,
+        priority: GatherPriority,
+        preemptible: bool,
+        allow_nt: bool,
+        pool: &GatherPool,
         timing: &mut CachedGatherTiming,
     ) -> Result<bool> {
         self.clear_pending_commit();
@@ -1931,30 +2650,51 @@ impl CachedReader {
         }
         let weights = planes.weights.row_bytes;
         let scales = planes.scale_row_bytes();
-        let scale_base = ids.len() * weights;
+        let row_bytes = weights + scales;
+        let total_rows = ids.len();
+        let scale_base = total_rows * weights;
         self.requests.clear();
         self.miss_groups.clear();
-        self.hit_groups.clear();
+        self.row_sources.clear();
+        self.row_sources.resize(total_rows, ROW_SOURCE_SKIP);
+        let mut staged_rows = 0usize;
         for (row, &id) in ids.iter().enumerate() {
             if id < 0 {
-                output[row * weights..(row + 1) * weights].fill(0);
-                if scales > 0 {
-                    output[scale_base + row * scales..scale_base + (row + 1) * scales].fill(0);
-                }
+                self.row_sources[row] = ROW_SOURCE_ZERO;
+                staged_rows += 1;
             } else {
                 self.requests.push((id, row));
             }
         }
         self.requests.sort_unstable_by_key(|&(id, _)| id);
-        let hits = self.lookup_sorted_requests();
-        copy_cached_hits(
-            &self.hit_groups,
-            &self.requests,
-            output,
-            weights,
-            scales,
-            ids.len(),
-        );
+        let (hits, hit_rows) = self.lookup_sorted_requests();
+        staged_rows += hit_rows;
+        if staged_rows > 0 {
+            let lane_offsets = [0usize, total_rows];
+            let lane_descs = [LaneDest {
+                weights: output.as_mut_ptr(),
+                scales: if scales > 0 {
+                    // SAFETY: `output.len() == total_rows * (weights + scales)`.
+                    unsafe { output.as_mut_ptr().add(scale_base) }
+                } else {
+                    std::ptr::null_mut()
+                },
+            }];
+            let threads = cached_hit_gather_threads(staged_rows, row_bytes, gather_threads);
+            let use_nt = allow_nt && staged_rows >= NT_STORE_MIN_ROWS;
+            pool.run_indexed_interleaved(
+                self.cache.payload(),
+                &self.row_sources,
+                &lane_descs,
+                &lane_offsets,
+                weights,
+                scales,
+                threads,
+                priority,
+                preemptible,
+                use_nt,
+            );
+        }
         self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
         self.disk
             .stats
@@ -1968,22 +2708,59 @@ impl CachedReader {
         if let Err(error) = self.disk.gather(
             planes,
             &self.miss_ids,
-            &mut self.miss_output[..count * (weights + scales)],
+            &mut self.miss_output[..count * row_bytes],
             priority,
             preemptible,
         ) {
             self.clear_pending_commit();
             return Err(error);
         }
-        for (index, &(begin, end)) in self.miss_groups.iter().enumerate() {
-            let w = &self.miss_output[index * weights..(index + 1) * weights];
-            let s = &self.miss_output
-                [count * weights + index * scales..count * weights + (index + 1) * scales];
-            for &(_, row) in &self.requests[begin..end] {
-                output[row * weights..(row + 1) * weights].copy_from_slice(w);
-                if scales > 0 {
-                    output[scale_base + row * scales..scale_base + (row + 1) * scales]
-                        .copy_from_slice(s);
+        if count >= MISS_SCATTER_PARALLEL_MIN_MISSES {
+            self.row_sources.fill(ROW_SOURCE_SKIP);
+            let mut miss_dest_rows = 0usize;
+            for (miss_idx, &(begin, end)) in self.miss_groups.iter().enumerate() {
+                for &(_, row) in &self.requests[begin..end] {
+                    self.row_sources[row] = miss_idx;
+                    miss_dest_rows += 1;
+                }
+            }
+            let lane_offsets = [0usize, total_rows];
+            let lane_descs = [LaneDest {
+                weights: output.as_mut_ptr(),
+                scales: if scales > 0 {
+                    unsafe { output.as_mut_ptr().add(scale_base) }
+                } else {
+                    std::ptr::null_mut()
+                },
+            }];
+            let (src_weights, src_scales) =
+                self.miss_output[..count * row_bytes].split_at(count * weights);
+            let threads = cached_hit_gather_threads(miss_dest_rows, row_bytes, gather_threads);
+            let use_nt = allow_nt && miss_dest_rows >= NT_STORE_MIN_ROWS;
+            pool.run_indexed_planar(
+                src_weights,
+                src_scales,
+                &self.row_sources,
+                &lane_descs,
+                &lane_offsets,
+                weights,
+                scales,
+                threads,
+                priority,
+                preemptible,
+                use_nt,
+            );
+        } else {
+            for (index, &(begin, end)) in self.miss_groups.iter().enumerate() {
+                let w = &self.miss_output[index * weights..(index + 1) * weights];
+                let s = &self.miss_output
+                    [count * weights + index * scales..count * weights + (index + 1) * scales];
+                for &(_, row) in &self.requests[begin..end] {
+                    output[row * weights..(row + 1) * weights].copy_from_slice(w);
+                    if scales > 0 {
+                        output[scale_base + row * scales..scale_base + (row + 1) * scales]
+                            .copy_from_slice(s);
+                    }
                 }
             }
         }
@@ -1995,13 +2772,42 @@ impl CachedReader {
     /// one `DiskReader::gather` (`io_uring` submission), scatter cache hits and misses
     /// directly into each lane's `(weights, scales)` output slices, and defer
     /// [`Self::commit_misses`] until after the caller signals all collected ranks together.
+    #[allow(clippy::too_many_arguments)]
     fn gather_batch_into_lanes(
         &mut self,
         planes: &Planes,
         lane_ids: &[&[i64]],
         lane_outputs: &mut [LaneOutput<'_>],
+        gather_threads: usize,
         priority: GatherPriority,
         preemptible: bool,
+        allow_nt: bool,
+        timing: &mut CachedGatherTiming,
+    ) -> Result<bool> {
+        self.gather_batch_into_lanes_with_pool(
+            planes,
+            lane_ids,
+            lane_outputs,
+            gather_threads,
+            priority,
+            preemptible,
+            allow_nt,
+            GatherPool::global(),
+            timing,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_batch_into_lanes_with_pool(
+        &mut self,
+        planes: &Planes,
+        lane_ids: &[&[i64]],
+        lane_outputs: &mut [LaneOutput<'_>],
+        gather_threads: usize,
+        priority: GatherPriority,
+        preemptible: bool,
+        allow_nt: bool,
+        pool: &GatherPool,
         timing: &mut CachedGatherTiming,
     ) -> Result<bool> {
         self.clear_pending_commit();
@@ -2013,6 +2819,7 @@ impl CachedReader {
         }
         let weights = planes.weights.row_bytes;
         let scales = planes.scale_row_bytes();
+        let row_bytes = weights + scales;
         let has_scales = planes.scales.is_some();
         let mut offsets = [0usize; MAX_COALESCED_LANES + 1];
         let mut total_rows = 0usize;
@@ -2045,44 +2852,54 @@ impl CachedReader {
         if total_rows > self.max_rows {
             return Err("embedding gather exceeds the row cache workspace capacity".into());
         }
-        let lane_offsets = &offsets[..=lane_ids.len()];
+        let lane_count = lane_ids.len();
+        let lane_offsets = &offsets[..=lane_count];
         self.requests.clear();
         self.miss_groups.clear();
-        self.hit_groups.clear();
-        for (lane, (ids, out)) in lane_ids.iter().zip(lane_outputs.iter_mut()).enumerate() {
+        self.row_sources.clear();
+        self.row_sources.resize(total_rows, ROW_SOURCE_SKIP);
+        let mut staged_rows = 0usize;
+        for (lane, ids) in lane_ids.iter().enumerate() {
             let base = lane_offsets[lane];
             for (row, &id) in ids.iter().enumerate() {
                 if id < 0 {
-                    out.weights[row * weights..(row + 1) * weights].fill(0);
-                    if let Some(out_s) = out.scales.as_deref_mut() {
-                        out_s[row * scales..(row + 1) * scales].fill(0);
-                    }
+                    self.row_sources[base + row] = ROW_SOURCE_ZERO;
+                    staged_rows += 1;
                 } else {
                     self.requests.push((id, base + row));
                 }
             }
         }
         self.requests.sort_unstable_by_key(|&(id, _)| id);
-        let hits = self.lookup_sorted_requests();
-        let mut destinations = [(0usize, None); MAX_COALESCED_LANES];
-        for (lane, output) in lane_outputs.iter_mut().enumerate() {
-            destinations[lane].0 = output.weights.as_mut_ptr() as usize;
-            destinations[lane].1 = output
-                .scales
-                .as_deref_mut()
-                .map(|scales| scales.as_mut_ptr() as usize);
-        }
-        // SAFETY: Validation above confirmed `lane_outputs` lengths match `lane_offsets` row
-        // counts and `scales.is_some()` whenever `scales > 0`; `RowCache` is not mutated during
-        // the copy and sorted `requests` groups partition destination `(lane, row)` slots.
-        unsafe {
-            copy_cached_hits_lanes(
-                &self.hit_groups,
-                &self.requests,
+        let (hits, hit_rows) = self.lookup_sorted_requests();
+        staged_rows += hit_rows;
+        if staged_rows > 0 {
+            let mut lane_descs = [LaneDest {
+                weights: std::ptr::null_mut(),
+                scales: std::ptr::null_mut(),
+            }; MAX_COALESCED_LANES];
+            for (lane, out) in lane_outputs.iter_mut().enumerate() {
+                lane_descs[lane] = LaneDest {
+                    weights: out.weights.as_mut_ptr(),
+                    scales: out
+                        .scales
+                        .as_deref_mut()
+                        .map_or(std::ptr::null_mut(), <[u8]>::as_mut_ptr),
+                };
+            }
+            let threads = cached_hit_gather_threads(staged_rows, row_bytes, gather_threads);
+            let use_nt = allow_nt && staged_rows >= NT_STORE_MIN_ROWS;
+            pool.run_indexed_interleaved(
+                self.cache.payload(),
+                &self.row_sources,
+                &lane_descs[..lane_count],
                 lane_offsets,
-                destinations,
                 weights,
                 scales,
+                threads,
+                priority,
+                preemptible,
+                use_nt,
             );
         }
         self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
@@ -2098,24 +2915,66 @@ impl CachedReader {
         if let Err(error) = self.disk.gather(
             planes,
             &self.miss_ids,
-            &mut self.miss_output[..count * (weights + scales)],
+            &mut self.miss_output[..count * row_bytes],
             priority,
             preemptible,
         ) {
             self.clear_pending_commit();
             return Err(error);
         }
-        for (index, &(begin, end)) in self.miss_groups.iter().enumerate() {
-            let w = &self.miss_output[index * weights..(index + 1) * weights];
-            let s = &self.miss_output
-                [count * weights + index * scales..count * weights + (index + 1) * scales];
-            for &(_, flat_row) in &self.requests[begin..end] {
-                let (lane, row) = locate_lane_row(lane_offsets, flat_row);
-                lane_outputs[lane].weights[row * weights..(row + 1) * weights].copy_from_slice(w);
-                if scales > 0
-                    && let Some(dst_s) = lane_outputs[lane].scales.as_deref_mut()
-                {
-                    dst_s[row * scales..(row + 1) * scales].copy_from_slice(s);
+        if count >= MISS_SCATTER_PARALLEL_MIN_MISSES {
+            self.row_sources.fill(ROW_SOURCE_SKIP);
+            let mut miss_dest_rows = 0usize;
+            for (miss_idx, &(begin, end)) in self.miss_groups.iter().enumerate() {
+                for &(_, flat_row) in &self.requests[begin..end] {
+                    self.row_sources[flat_row] = miss_idx;
+                    miss_dest_rows += 1;
+                }
+            }
+            let mut lane_descs = [LaneDest {
+                weights: std::ptr::null_mut(),
+                scales: std::ptr::null_mut(),
+            }; MAX_COALESCED_LANES];
+            for (lane, out) in lane_outputs.iter_mut().enumerate() {
+                lane_descs[lane] = LaneDest {
+                    weights: out.weights.as_mut_ptr(),
+                    scales: out
+                        .scales
+                        .as_deref_mut()
+                        .map_or(std::ptr::null_mut(), <[u8]>::as_mut_ptr),
+                };
+            }
+            let (src_weights, src_scales) =
+                self.miss_output[..count * row_bytes].split_at(count * weights);
+            let threads = cached_hit_gather_threads(miss_dest_rows, row_bytes, gather_threads);
+            let use_nt = allow_nt && miss_dest_rows >= NT_STORE_MIN_ROWS;
+            pool.run_indexed_planar(
+                src_weights,
+                src_scales,
+                &self.row_sources,
+                &lane_descs[..lane_count],
+                lane_offsets,
+                weights,
+                scales,
+                threads,
+                priority,
+                preemptible,
+                use_nt,
+            );
+        } else {
+            for (index, &(begin, end)) in self.miss_groups.iter().enumerate() {
+                let w = &self.miss_output[index * weights..(index + 1) * weights];
+                let s = &self.miss_output
+                    [count * weights + index * scales..count * weights + (index + 1) * scales];
+                for &(_, flat_row) in &self.requests[begin..end] {
+                    let (lane, row) = locate_lane_row(lane_offsets, flat_row);
+                    lane_outputs[lane].weights[row * weights..(row + 1) * weights]
+                        .copy_from_slice(w);
+                    if scales > 0
+                        && let Some(dst_s) = lane_outputs[lane].scales.as_deref_mut()
+                    {
+                        dst_s[row * scales..(row + 1) * scales].copy_from_slice(s);
+                    }
                 }
             }
         }
@@ -2274,6 +3133,8 @@ struct PriorityDispatchState {
     held: bool,
     next_ticket: u64,
     waiters: Vec<(GatherPriority, u64)>,
+    #[cfg(test)]
+    acquired_order: Vec<GatherPriority>,
 }
 
 struct PriorityDispatchLock {
@@ -2303,16 +3164,29 @@ impl PriorityDispatchLock {
                 held: false,
                 next_ticket: 0,
                 waiters: Vec::with_capacity(8),
+                #[cfg(test)]
+                acquired_order: Vec::new(),
             }),
             wake: std::sync::Condvar::new(),
             waiter_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
+    #[cfg(test)]
+    fn acquired_order(&self) -> Vec<GatherPriority> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acquired_order
+            .clone()
+    }
+
     fn acquire(&self, priority: GatherPriority) -> PriorityDispatchGuard<'_> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.held && state.waiters.is_empty() {
             state.held = true;
+            #[cfg(test)]
+            state.acquired_order.push(priority);
             return PriorityDispatchGuard { lock: self };
         }
         let ticket = state.next_ticket;
@@ -2330,6 +3204,8 @@ impl PriorityDispatchLock {
         self.waiter_count
             .store(state.waiters.len(), Ordering::Release);
         state.held = true;
+        #[cfg(test)]
+        state.acquired_order.push(priority);
         PriorityDispatchGuard { lock: self }
     }
 
@@ -2343,32 +3219,226 @@ impl PriorityDispatchLock {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GatherOp {
+    ResidentSingle {
+        data: *const u8,
+        data_len: usize,
+        ids: *const i64,
+        output: *mut u8,
+        row_bytes: usize,
+    },
+    ResidentFused {
+        weights: *const u8,
+        weights_len: usize,
+        scales: *const u8,
+        scales_len: usize,
+        ids: *const i64,
+        out_weights: *mut u8,
+        out_scales: *mut u8,
+        weight_row_bytes: usize,
+        scale_row_bytes: usize,
+    },
+    IndexedInterleaved {
+        payload: *const u8,
+        payload_len: usize,
+        row_sources: *const usize,
+        row_sources_len: usize,
+        lane_descs: *const LaneDest,
+        lane_offsets: *const usize,
+        lane_count: usize,
+        weight_row_bytes: usize,
+        scale_row_bytes: usize,
+        allow_nt: bool,
+    },
+    IndexedPlanar {
+        src_weights: *const u8,
+        src_weights_len: usize,
+        src_scales: *const u8,
+        src_scales_len: usize,
+        row_sources: *const usize,
+        row_sources_len: usize,
+        lane_descs: *const LaneDest,
+        lane_offsets: *const usize,
+        lane_count: usize,
+        weight_row_bytes: usize,
+        scale_row_bytes: usize,
+        allow_nt: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
 struct GatherJob {
-    data: *const u8,
-    data_len: usize,
-    scales: *const u8,
-    scales_len: usize,
-    ids: *const i64,
-    ids_len: usize,
-    output: *mut u8,
-    out_scales: *mut u8,
-    row_bytes: usize,
-    scale_row_bytes: usize,
-    threads: usize,
+    op: GatherOp,
+    start_row: usize,
+    slice_end: usize,
+    rows_per_chunk: usize,
+}
+
+impl GatherJob {
+    fn empty() -> Self {
+        Self {
+            op: GatherOp::ResidentSingle {
+                data: std::ptr::null(),
+                data_len: 0,
+                ids: std::ptr::null(),
+                output: std::ptr::null_mut(),
+                row_bytes: 0,
+            },
+            start_row: 0,
+            slice_end: 0,
+            rows_per_chunk: 0,
+        }
+    }
+
+    unsafe fn execute_chunk(self, chunk_idx: usize) {
+        let chunk_start = self
+            .start_row
+            .saturating_add(chunk_idx.saturating_mul(self.rows_per_chunk));
+        if chunk_start >= self.slice_end {
+            return;
+        }
+        let chunk_end = (chunk_start + self.rows_per_chunk).min(self.slice_end);
+        let count = chunk_end - chunk_start;
+        match self.op {
+            GatherOp::ResidentSingle {
+                data,
+                data_len,
+                ids,
+                output,
+                row_bytes,
+            } => unsafe {
+                let data_slice = std::slice::from_raw_parts(data, data_len);
+                let ids_slice = std::slice::from_raw_parts(ids.add(chunk_start), count);
+                let out_slice = std::slice::from_raw_parts_mut(
+                    output.add(chunk_start * row_bytes),
+                    count * row_bytes,
+                );
+                copy_rows(data_slice, row_bytes, ids_slice, out_slice);
+            },
+            GatherOp::ResidentFused {
+                weights,
+                weights_len,
+                scales,
+                scales_len,
+                ids,
+                out_weights,
+                out_scales,
+                weight_row_bytes,
+                scale_row_bytes,
+            } => unsafe {
+                let weights_slice = std::slice::from_raw_parts(weights, weights_len);
+                let scales_slice = std::slice::from_raw_parts(scales, scales_len);
+                let ids_slice = std::slice::from_raw_parts(ids.add(chunk_start), count);
+                let out_w = std::slice::from_raw_parts_mut(
+                    out_weights.add(chunk_start * weight_row_bytes),
+                    count * weight_row_bytes,
+                );
+                let out_s = std::slice::from_raw_parts_mut(
+                    out_scales.add(chunk_start * scale_row_bytes),
+                    count * scale_row_bytes,
+                );
+                copy_rows_fused(
+                    weights_slice,
+                    weight_row_bytes,
+                    scales_slice,
+                    scale_row_bytes,
+                    ids_slice,
+                    out_w,
+                    out_s,
+                );
+            },
+            GatherOp::IndexedInterleaved {
+                payload,
+                payload_len,
+                row_sources,
+                row_sources_len,
+                lane_descs,
+                lane_offsets,
+                lane_count,
+                weight_row_bytes,
+                scale_row_bytes,
+                allow_nt,
+            } => unsafe {
+                let payload_slice = std::slice::from_raw_parts(payload, payload_len);
+                let sources_slice = std::slice::from_raw_parts(row_sources, row_sources_len);
+                let descs_slice = std::slice::from_raw_parts(lane_descs, lane_count);
+                let offsets_slice = std::slice::from_raw_parts(lane_offsets, lane_count + 1);
+                copy_indexed_interleaved_chunk(
+                    payload_slice,
+                    sources_slice,
+                    descs_slice,
+                    offsets_slice,
+                    chunk_start,
+                    chunk_end,
+                    weight_row_bytes,
+                    scale_row_bytes,
+                    allow_nt,
+                );
+            },
+            GatherOp::IndexedPlanar {
+                src_weights,
+                src_weights_len,
+                src_scales,
+                src_scales_len,
+                row_sources,
+                row_sources_len,
+                lane_descs,
+                lane_offsets,
+                lane_count,
+                weight_row_bytes,
+                scale_row_bytes,
+                allow_nt,
+            } => unsafe {
+                let w_slice = std::slice::from_raw_parts(src_weights, src_weights_len);
+                let s_slice = std::slice::from_raw_parts(src_scales, src_scales_len);
+                let sources_slice = std::slice::from_raw_parts(row_sources, row_sources_len);
+                let descs_slice = std::slice::from_raw_parts(lane_descs, lane_count);
+                let offsets_slice = std::slice::from_raw_parts(lane_offsets, lane_count + 1);
+                copy_indexed_planar_chunk(
+                    w_slice,
+                    s_slice,
+                    sources_slice,
+                    descs_slice,
+                    offsets_slice,
+                    chunk_start,
+                    chunk_end,
+                    weight_row_bytes,
+                    scale_row_bytes,
+                    allow_nt,
+                );
+            },
+        }
+    }
+}
+
+struct WorkerSignal {
     generation: u64,
     shutdown: bool,
 }
-// SAFETY: Pointers inside GatherJob reference caller-owned slices whose lifetime strictly outlives
-// the dispatch barrier (`remaining == 0`) before `GatherPool::run` returns.
-unsafe impl Send for GatherJob {}
-unsafe impl Sync for GatherJob {}
+
+/// Per-worker wakeup slot aligned to a cache line so dispatching `k` workers wakes
+/// only workers `0..k` without waking idle threads or contending on a shared mutex.
+#[repr(align(64))]
+struct WorkerWake {
+    state: std::sync::Mutex<WorkerSignal>,
+    cv: std::sync::Condvar,
+}
 
 struct GatherShared {
-    job: std::sync::Mutex<GatherJob>,
-    wake: std::sync::Condvar,
+    job: std::cell::UnsafeCell<GatherJob>,
+    wakes: Vec<WorkerWake>,
     remaining: std::sync::atomic::AtomicUsize,
     panicked: std::sync::atomic::AtomicBool,
 }
+
+// SAFETY: `GatherPool::dispatch_lock` serializes writes to `job`, which happen only when
+// `remaining == 0`. Each dispatched worker synchronizes-with the write via its private
+// `WorkerWake::state` mutex before reading `job`, and publishes completion via
+// `remaining.fetch_sub(1, Ordering::Release)` before the caller observes `remaining == 0`.
+// Raw pointers inside `GatherJob` reference caller-owned buffers live across the barrier.
+unsafe impl Send for GatherShared {}
+unsafe impl Sync for GatherShared {}
 
 struct GatherPool {
     dispatch_lock: PriorityDispatchLock,
@@ -2382,11 +3452,10 @@ impl Drop for GatherPool {
         if self.handles.is_empty() {
             return;
         }
-        {
-            let mut job = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
-            job.shutdown = true;
-            job.generation = job.generation.wrapping_add(1);
-            self.shared.wake.notify_all();
+        for wake in &self.shared.wakes[..self.workers] {
+            let mut sig = wake.state.lock().unwrap_or_else(|e| e.into_inner());
+            sig.shutdown = true;
+            wake.cv.notify_one();
         }
         for handle in self.handles.drain(..) {
             let _ = handle.join();
@@ -2401,118 +3470,59 @@ impl GatherPool {
     }
 
     fn new_with_workers(workers: usize) -> Self {
+        let mut wakes = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            wakes.push(WorkerWake {
+                state: std::sync::Mutex::new(WorkerSignal {
+                    generation: 0,
+                    shutdown: false,
+                }),
+                cv: std::sync::Condvar::new(),
+            });
+        }
         let shared = Arc::new(GatherShared {
-            job: std::sync::Mutex::new(GatherJob {
-                data: std::ptr::null(),
-                data_len: 0,
-                scales: std::ptr::null(),
-                scales_len: 0,
-                ids: std::ptr::null(),
-                ids_len: 0,
-                output: std::ptr::null_mut(),
-                out_scales: std::ptr::null_mut(),
-                row_bytes: 0,
-                scale_row_bytes: 0,
-                threads: 0,
-                generation: 0,
-                shutdown: false,
-            }),
-            wake: std::sync::Condvar::new(),
+            job: std::cell::UnsafeCell::new(GatherJob::empty()),
+            wakes,
             remaining: std::sync::atomic::AtomicUsize::new(0),
             panicked: std::sync::atomic::AtomicBool::new(false),
         });
         let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let worker_id = handles.len();
+        for worker_id in 0..workers {
             let s = shared.clone();
-            if let Ok(handle) = std::thread::Builder::new()
+            let Ok(handle) = std::thread::Builder::new()
                 .name(format!("flare-gather-{}", worker_id + 1))
                 .spawn(move || {
                     crate::os::unpin_current_thread();
+                    let wake = &s.wakes[worker_id];
                     let mut seen = 0u64;
                     loop {
-                        let (
-                            data,
-                            data_len,
-                            scales,
-                            scales_len,
-                            ids,
-                            ids_len,
-                            output,
-                            out_scales,
-                            row_bytes,
-                            scale_row_bytes,
-                            threads,
-                        ) = {
-                            let mut guard = s.job.lock().unwrap_or_else(|e| e.into_inner());
-                            while guard.generation == seen && !guard.shutdown {
-                                guard = s.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        {
+                            let mut sig = wake.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while sig.generation == seen && !sig.shutdown {
+                                sig = wake.cv.wait(sig).unwrap_or_else(|e| e.into_inner());
                             }
-                            if guard.shutdown {
+                            if sig.shutdown {
                                 break;
                             }
-                            seen = guard.generation;
-                            (
-                                guard.data,
-                                guard.data_len,
-                                guard.scales,
-                                guard.scales_len,
-                                guard.ids,
-                                guard.ids_len,
-                                guard.output,
-                                guard.out_scales,
-                                guard.row_bytes,
-                                guard.scale_row_bytes,
-                                guard.threads,
-                            )
-                        };
-                        let chunk_idx = worker_id + 1;
-                        if chunk_idx < threads {
-                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let rows_per = ids_len.div_ceil(threads);
-                                let start = chunk_idx * rows_per;
-                                if start < ids_len {
-                                    let end = (start + rows_per).min(ids_len);
-                                    unsafe {
-                                        let data_slice = std::slice::from_raw_parts(data, data_len);
-                                        let ids_slice =
-                                            std::slice::from_raw_parts(ids.add(start), end - start);
-                                        let out_slice = std::slice::from_raw_parts_mut(
-                                            output.add(start * row_bytes),
-                                            (end - start) * row_bytes,
-                                        );
-                                        if !scales.is_null() {
-                                            let scales_slice =
-                                                std::slice::from_raw_parts(scales, scales_len);
-                                            let out_scales_slice = std::slice::from_raw_parts_mut(
-                                                out_scales.add(start * scale_row_bytes),
-                                                (end - start) * scale_row_bytes,
-                                            );
-                                            copy_rows_fused(
-                                                data_slice,
-                                                row_bytes,
-                                                scales_slice,
-                                                scale_row_bytes,
-                                                ids_slice,
-                                                out_slice,
-                                                out_scales_slice,
-                                            );
-                                        } else {
-                                            copy_rows(data_slice, row_bytes, ids_slice, out_slice);
-                                        }
-                                    }
-                                }
-                            }));
-                            if res.is_err() {
-                                s.panicked.store(true, Ordering::Release);
-                            }
-                            s.remaining.fetch_sub(1, Ordering::Release);
+                            seen = sig.generation;
                         }
+                        // SAFETY: Acquiring `wake.state` and observing the incremented
+                        // `generation` happens-after the dispatcher wrote `s.job`.
+                        let job = unsafe { *s.job.get() };
+                        let chunk_idx = worker_id + 1;
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            unsafe { job.execute_chunk(chunk_idx) };
+                        }));
+                        if res.is_err() {
+                            s.panicked.store(true, Ordering::Release);
+                        }
+                        s.remaining.fetch_sub(1, Ordering::Release);
                     }
                 })
-            {
-                handles.push(handle);
-            }
+            else {
+                break;
+            };
+            handles.push(handle);
         }
         let spawned = handles.len();
         GatherPool {
@@ -2523,45 +3533,60 @@ impl GatherPool {
         }
     }
 
-    fn dispatch_slice(
+    #[cfg(test)]
+    fn worker_wake_counts(&self) -> Vec<u64> {
+        self.shared.wakes[..self.workers]
+            .iter()
+            .map(|wake| wake.state.lock().unwrap_or_else(|e| e.into_inner()).generation)
+            .collect()
+    }
+
+    /// Dispatch a single contiguous row slice `[start_row..slice_end)` across up to `threads`
+    /// threads (caller + `worker_chunks` woken workers). Must be called while holding
+    /// `self.dispatch_lock`.
+    fn dispatch_slice_locked(
         &self,
-        data: &[u8],
-        row_bytes: usize,
-        ids: &[i64],
-        output: &mut [u8],
+        op: GatherOp,
+        start_row: usize,
+        slice_end: usize,
         threads: usize,
+        align_rows: usize,
     ) {
-        if ids.is_empty() {
+        let slice_len = slice_end - start_row;
+        if slice_len == 0 {
             return;
         }
-        let rows_per = ids.len().div_ceil(threads);
-        let active_chunks = ids.len().div_ceil(rows_per);
+        let mut rows_per = slice_len.div_ceil(threads);
+        if align_rows > 1 && rows_per > align_rows {
+            rows_per = rows_per.next_multiple_of(align_rows);
+        }
+        let active_chunks = slice_len.div_ceil(rows_per);
+        let job = GatherJob {
+            op,
+            start_row,
+            slice_end,
+            rows_per_chunk: rows_per,
+        };
         if active_chunks <= 1 {
-            copy_rows(data, row_bytes, ids, output);
+            // SAFETY: Single-chunk execution owns the entire slice directly.
+            unsafe { job.execute_chunk(0) };
             return;
         }
         let worker_chunks = active_chunks - 1;
-        self.shared.panicked.store(false, Ordering::Release);
+        debug_assert!(worker_chunks <= self.workers);
+        // SAFETY: Caller holds `self.dispatch_lock` and previous dispatch finished with
+        // `remaining == 0`, so no worker is reading `self.shared.job`.
+        unsafe { *self.shared.job.get() = job };
+        self.shared.panicked.store(false, Ordering::Relaxed);
         self.shared.remaining.store(worker_chunks, Ordering::Release);
-        {
-            let mut job = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
-            job.data = data.as_ptr();
-            job.data_len = data.len();
-            job.scales = std::ptr::null();
-            job.scales_len = 0;
-            job.ids = ids.as_ptr();
-            job.ids_len = ids.len();
-            job.output = output.as_mut_ptr();
-            job.out_scales = std::ptr::null_mut();
-            job.row_bytes = row_bytes;
-            job.scale_row_bytes = 0;
-            job.threads = active_chunks;
-            job.generation = job.generation.wrapping_add(1);
-            self.shared.wake.notify_all();
+        // Wake only the `worker_chunks` workers assigned to this slice.
+        for wake in &self.shared.wakes[..worker_chunks] {
+            let mut sig = wake.state.lock().unwrap_or_else(|e| e.into_inner());
+            sig.generation = sig.generation.wrapping_add(1);
+            wake.cv.notify_one();
         }
-        let end0 = rows_per.min(ids.len());
         let local_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            copy_rows(data, row_bytes, &ids[..end0], &mut output[..end0 * row_bytes]);
+            unsafe { job.execute_chunk(0) };
         }));
         let mut spins = 0u32;
         while self.shared.remaining.load(Ordering::Acquire) != 0 {
@@ -2581,80 +3606,46 @@ impl GatherPool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_fused_slice(
+    fn run_op(
         &self,
-        weights: &[u8],
-        weight_row_bytes: usize,
-        scales: &[u8],
-        scale_row_bytes: usize,
-        ids: &[i64],
-        out_weights: &mut [u8],
-        out_scales: &mut [u8],
+        op: GatherOp,
+        total_rows: usize,
         threads: usize,
+        priority: GatherPriority,
+        preemptible: bool,
+        align_rows: usize,
     ) {
-        if ids.is_empty() {
+        if total_rows == 0 {
             return;
         }
-        let rows_per = ids.len().div_ceil(threads);
-        let active_chunks = ids.len().div_ceil(rows_per);
-        if active_chunks <= 1 {
-            copy_rows_fused(
-                weights,
-                weight_row_bytes,
-                scales,
-                scale_row_bytes,
-                ids,
-                out_weights,
-                out_scales,
-            );
+        let threads = threads.min(self.workers + 1);
+        if threads <= 1 || total_rows <= 1 {
+            let job = GatherJob {
+                op,
+                start_row: 0,
+                slice_end: total_rows,
+                rows_per_chunk: total_rows,
+            };
+            unsafe { job.execute_chunk(0) };
             return;
         }
-        let worker_chunks = active_chunks - 1;
-        self.shared.panicked.store(false, Ordering::Release);
-        self.shared.remaining.store(worker_chunks, Ordering::Release);
-        {
-            let mut job = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
-            job.data = weights.as_ptr();
-            job.data_len = weights.len();
-            job.scales = scales.as_ptr();
-            job.scales_len = scales.len();
-            job.ids = ids.as_ptr();
-            job.ids_len = ids.len();
-            job.output = out_weights.as_mut_ptr();
-            job.out_scales = out_scales.as_mut_ptr();
-            job.row_bytes = weight_row_bytes;
-            job.scale_row_bytes = scale_row_bytes;
-            job.threads = active_chunks;
-            job.generation = job.generation.wrapping_add(1);
-            self.shared.wake.notify_all();
-        }
-        let end0 = rows_per.min(ids.len());
-        let local_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            copy_rows_fused(
-                weights,
-                weight_row_bytes,
-                scales,
-                scale_row_bytes,
-                &ids[..end0],
-                &mut out_weights[..end0 * weight_row_bytes],
-                &mut out_scales[..end0 * scale_row_bytes],
-            );
-        }));
-        let mut spins = 0u32;
-        while self.shared.remaining.load(Ordering::Acquire) != 0 {
-            if spins < 4096 {
-                std::hint::spin_loop();
-                spins += 1;
-            } else {
-                std::thread::yield_now();
+        let slice_rows = if preemptible && total_rows > PREEMPT_SLICE_ROWS {
+            PREEMPT_SLICE_ROWS
+        } else {
+            total_rows
+        };
+        let mut dispatch = self.dispatch_lock.acquire(priority);
+        let mut offset = 0usize;
+        while offset < total_rows {
+            if offset > 0 && self.dispatch_lock.has_higher_priority_waiter(priority) {
+                drop(dispatch);
+                dispatch = self.dispatch_lock.acquire(priority);
             }
+            let end = (offset + slice_rows).min(total_rows);
+            self.dispatch_slice_locked(op, offset, end, threads, align_rows);
+            offset = end;
         }
-        if let Err(payload) = local_res {
-            std::panic::resume_unwind(payload);
-        }
-        if self.shared.panicked.load(Ordering::Acquire) {
-            panic!("engram gather worker panicked");
-        }
+        drop(dispatch);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2668,37 +3659,14 @@ impl GatherPool {
         priority: GatherPriority,
         preemptible: bool,
     ) {
-        if ids.is_empty() {
-            return;
-        }
-        let threads = threads.min(self.workers + 1);
-        if threads <= 1 || ids.len() <= 1 {
-            copy_rows(data, row_bytes, ids, output);
-            return;
-        }
-        let slice_rows = if preemptible && ids.len() > PREEMPT_SLICE_ROWS {
-            PREEMPT_SLICE_ROWS
-        } else {
-            ids.len()
+        let op = GatherOp::ResidentSingle {
+            data: data.as_ptr(),
+            data_len: data.len(),
+            ids: ids.as_ptr(),
+            output: output.as_mut_ptr(),
+            row_bytes,
         };
-        let mut dispatch = self.dispatch_lock.acquire(priority);
-        let mut offset = 0usize;
-        while offset < ids.len() {
-            if offset > 0 && self.dispatch_lock.has_higher_priority_waiter(priority) {
-                drop(dispatch);
-                dispatch = self.dispatch_lock.acquire(priority);
-            }
-            let end = (offset + slice_rows).min(ids.len());
-            self.dispatch_slice(
-                data,
-                row_bytes,
-                &ids[offset..end],
-                &mut output[offset * row_bytes..end * row_bytes],
-                threads,
-            );
-            offset = end;
-        }
-        drop(dispatch);
+        self.run_op(op, ids.len(), threads, priority, preemptible, 1);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2715,48 +3683,102 @@ impl GatherPool {
         priority: GatherPriority,
         preemptible: bool,
     ) {
-        if ids.is_empty() {
-            return;
-        }
-        let threads = threads.min(self.workers + 1);
-        if threads <= 1 || ids.len() <= 1 {
-            copy_rows_fused(
-                weights,
-                weight_row_bytes,
-                scales,
-                scale_row_bytes,
-                ids,
-                out_weights,
-                out_scales,
-            );
-            return;
-        }
-        let slice_rows = if preemptible && ids.len() > PREEMPT_SLICE_ROWS {
-            PREEMPT_SLICE_ROWS
-        } else {
-            ids.len()
+        let op = GatherOp::ResidentFused {
+            weights: weights.as_ptr(),
+            weights_len: weights.len(),
+            scales: scales.as_ptr(),
+            scales_len: scales.len(),
+            ids: ids.as_ptr(),
+            out_weights: out_weights.as_mut_ptr(),
+            out_scales: out_scales.as_mut_ptr(),
+            weight_row_bytes,
+            scale_row_bytes,
         };
-        let mut dispatch = self.dispatch_lock.acquire(priority);
-        let mut offset = 0usize;
-        while offset < ids.len() {
-            if offset > 0 && self.dispatch_lock.has_higher_priority_waiter(priority) {
-                drop(dispatch);
-                dispatch = self.dispatch_lock.acquire(priority);
-            }
-            let end = (offset + slice_rows).min(ids.len());
-            self.dispatch_fused_slice(
-                weights,
-                weight_row_bytes,
-                scales,
-                scale_row_bytes,
-                &ids[offset..end],
-                &mut out_weights[offset * weight_row_bytes..end * weight_row_bytes],
-                &mut out_scales[offset * scale_row_bytes..end * scale_row_bytes],
-                threads,
-            );
-            offset = end;
-        }
-        drop(dispatch);
+        self.run_op(
+            op,
+            ids.len(),
+            threads,
+            priority,
+            preemptible,
+            row_alignment_for_scales(scale_row_bytes),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_indexed_interleaved(
+        &self,
+        payload: &[u8],
+        row_sources: &[usize],
+        lane_descs: &[LaneDest],
+        lane_offsets: &[usize],
+        weight_row_bytes: usize,
+        scale_row_bytes: usize,
+        threads: usize,
+        priority: GatherPriority,
+        preemptible: bool,
+        allow_nt: bool,
+    ) {
+        debug_assert_eq!(lane_offsets.len(), lane_descs.len() + 1);
+        let op = GatherOp::IndexedInterleaved {
+            payload: payload.as_ptr(),
+            payload_len: payload.len(),
+            row_sources: row_sources.as_ptr(),
+            row_sources_len: row_sources.len(),
+            lane_descs: lane_descs.as_ptr(),
+            lane_offsets: lane_offsets.as_ptr(),
+            lane_count: lane_descs.len(),
+            weight_row_bytes,
+            scale_row_bytes,
+            allow_nt,
+        };
+        self.run_op(
+            op,
+            row_sources.len(),
+            threads,
+            priority,
+            preemptible,
+            row_alignment_for_scales(scale_row_bytes),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_indexed_planar(
+        &self,
+        src_weights: &[u8],
+        src_scales: &[u8],
+        row_sources: &[usize],
+        lane_descs: &[LaneDest],
+        lane_offsets: &[usize],
+        weight_row_bytes: usize,
+        scale_row_bytes: usize,
+        threads: usize,
+        priority: GatherPriority,
+        preemptible: bool,
+        allow_nt: bool,
+    ) {
+        debug_assert_eq!(lane_offsets.len(), lane_descs.len() + 1);
+        let op = GatherOp::IndexedPlanar {
+            src_weights: src_weights.as_ptr(),
+            src_weights_len: src_weights.len(),
+            src_scales: src_scales.as_ptr(),
+            src_scales_len: src_scales.len(),
+            row_sources: row_sources.as_ptr(),
+            row_sources_len: row_sources.len(),
+            lane_descs: lane_descs.as_ptr(),
+            lane_offsets: lane_offsets.as_ptr(),
+            lane_count: lane_descs.len(),
+            weight_row_bytes,
+            scale_row_bytes,
+            allow_nt,
+        };
+        self.run_op(
+            op,
+            row_sources.len(),
+            threads,
+            priority,
+            preemptible,
+            row_alignment_for_scales(scale_row_bytes),
+        );
     }
 }
 
@@ -3335,12 +4357,26 @@ impl Reader {
 
     /// Gather rows for execution step `sequence`, prioritizing lower `(sequence, layer)`
     /// requests when multiple TP ranks / layers contend on `GatherPool`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn gather_into_output_with_sequence(
         &mut self,
         planes: &Planes,
         ids: &[i64],
         output: &mut [u8],
         sequence: u64,
+    ) -> Result<bool> {
+        self.gather_into_output_with_sequence_nt(planes, ids, output, sequence, true)
+    }
+
+    /// Gather rows for execution step `sequence`, enabling x86_64 non-temporal weight stores
+    /// when `allow_nt` is true (destination is read by GPU DMA rather than immediately CPU-copied).
+    pub(super) fn gather_into_output_with_sequence_nt(
+        &mut self,
+        planes: &Planes,
+        ids: &[i64],
+        output: &mut [u8],
+        sequence: u64,
+        allow_nt: bool,
     ) -> Result<bool> {
         self.clear_pending_commit();
         if ids.len().checked_mul(planes.row_bytes()) != Some(output.len()) {
@@ -3371,7 +4407,14 @@ impl Reader {
             Data::Cached(reader) => {
                 let mut timing = CachedGatherTiming::default();
                 let result = reader.gather_into_output(
-                    planes, ids, output, priority, self.preemptible, &mut timing,
+                    planes,
+                    ids,
+                    output,
+                    self.gather_threads,
+                    priority,
+                    self.preemptible,
+                    allow_nt,
+                    &mut timing,
                 );
                 timing.record(&self.stats, 1, begin, result.is_ok());
                 result
@@ -3484,12 +4527,24 @@ impl Reader {
     /// Coalesced multi-lane gather: merge all collected TP ranks' unique disk misses into
     /// one `DiskReader::gather` (`io_uring` submission) and scatter directly into each
     /// rank's `(weights, scales)` output slices.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn gather_batch_into_lanes(
         &mut self,
         planes: &Planes,
         lane_ids: &[&[i64]],
         lane_outputs: &mut [LaneOutput<'_>],
         sequence: u64,
+    ) -> Result<bool> {
+        self.gather_batch_into_lanes_nt(planes, lane_ids, lane_outputs, sequence, true)
+    }
+
+    pub(super) fn gather_batch_into_lanes_nt(
+        &mut self,
+        planes: &Planes,
+        lane_ids: &[&[i64]],
+        lane_outputs: &mut [LaneOutput<'_>],
+        sequence: u64,
+        allow_nt: bool,
     ) -> Result<bool> {
         self.clear_pending_commit();
         if lane_ids.len() != lane_outputs.len()
@@ -3511,7 +4566,14 @@ impl Reader {
             Data::Cached(reader) => {
                 let mut timing = CachedGatherTiming::default();
                 let result = reader.gather_batch_into_lanes(
-                    planes, lane_ids, lane_outputs, priority, self.preemptible, &mut timing,
+                    planes,
+                    lane_ids,
+                    lane_outputs,
+                    self.gather_threads,
+                    priority,
+                    self.preemptible,
+                    allow_nt,
+                    &mut timing,
                 );
                 timing.record(&self.stats, lanes, begin, result.is_ok());
                 result
@@ -5203,7 +6265,6 @@ mod tests {
             cached.requests.clear();
             cached.miss_ids.clear();
             cached.miss_groups.clear();
-            cached.hit_groups.clear();
             let mut next_row = 0usize;
             for id in 0..unique_count as i64 {
                 for _ in 0..1 + (id as usize % 3) {
@@ -5211,29 +6272,46 @@ mod tests {
                     next_row += 1;
                 }
             }
+            let total_rows = cached.requests.len();
+            cached.row_sources.clear();
+            cached.row_sources.resize(total_rows, ROW_SOURCE_SKIP);
             cached.requests.sort_unstable_by_key(|&(id, _)| id);
             let (expected_hits, expected_miss_ids, expected_miss_groups) =
                 expected_lookup_groups(&cached.requests, |id| id % 2 == 0);
-            let hits = cached.lookup_sorted_requests();
+            let expected_hit_rows: usize = expected_hits.iter().map(|&(b, e)| e - b).sum();
+            let (hits, hit_rows) = cached.lookup_sorted_requests();
             assert_eq!(hits, expected_hits.len() as u64);
-            assert_eq!(cached.hit_groups.len(), expected_hits.len());
+            assert_eq!(hit_rows, expected_hit_rows);
             assert_eq!(cached.miss_ids, expected_miss_ids);
             assert_eq!(cached.miss_groups, expected_miss_groups);
-            for (actual, expected) in cached.hit_groups.iter().zip(&expected_hits) {
-                assert_eq!((actual.1, actual.2), *expected);
-                assert_ne!(actual.0, 0);
+            for &(id, row) in &cached.requests {
+                if id % 2 == 0 {
+                    assert!(cached.row_sources[row] < ROW_SOURCE_ZERO);
+                } else {
+                    assert_eq!(cached.row_sources[row], ROW_SOURCE_SKIP);
+                }
             }
-            let total_rows = cached.requests.len();
             let mut output = vec![0xA5u8; total_rows * (weights + scales)];
-            copy_cached_hits(
-                &cached.hit_groups,
-                &cached.requests,
-                &mut output,
-                weights,
-                scales,
-                total_rows,
-            );
             let scale_base = total_rows * weights;
+            if total_rows > 0 {
+                let lane_offsets = [0usize, total_rows];
+                let lane_descs = [LaneDest {
+                    weights: output.as_mut_ptr(),
+                    scales: unsafe { output.as_mut_ptr().add(scale_base) },
+                }];
+                GatherPool::global().run_indexed_interleaved(
+                    cached.cache.payload(),
+                    &cached.row_sources,
+                    &lane_descs,
+                    &lane_offsets,
+                    weights,
+                    scales,
+                    2,
+                    GatherPriority::default(),
+                    false,
+                    false,
+                );
+            }
             let mut expected_output = vec![0xA5u8; output.len()];
             for &(id, row) in &cached.requests {
                 if id % 2 == 0 {
@@ -5266,7 +6344,7 @@ mod tests {
             cached.requests.clear();
             cached.miss_ids.clear();
             cached.miss_groups.clear();
-            cached.hit_groups.clear();
+            cached.row_sources.clear();
             let ids: Vec<i64> = (0..count as i64)
                 .map(|id| id * 7 + count as i64 * 100)
                 .collect();
@@ -5552,5 +6630,895 @@ mod tests {
             lane_median as f64 / 1e6,
             lane_median as f64 / ROWS as f64,
         );
+    }
+
+    #[test]
+    fn gather_pool_wakes_only_assigned_workers_without_thundering_herd() {
+        let pool = GatherPool::new_with_workers(6);
+        assert_eq!(pool.workers, 6);
+        let rows = 512usize;
+        let row_bytes = 256usize;
+        let data: Vec<u8> = (0..rows * row_bytes)
+            .map(|i| ((i * 37 + 11) & 0xff) as u8)
+            .collect();
+        let ids: Vec<i64> = (0..rows as i64).rev().collect();
+        let mut expected = vec![0u8; rows * row_bytes];
+        copy_rows(&data, row_bytes, &ids, &mut expected);
+
+        // Request 2 threads (caller + 1 worker): only worker 0 must wake.
+        let mut out = vec![0xA5u8; rows * row_bytes];
+        pool.run(
+            &data,
+            row_bytes,
+            &ids,
+            &mut out,
+            2,
+            GatherPriority::default(),
+            false,
+        );
+        assert_eq!(out, expected);
+        assert_eq!(pool.worker_wake_counts(), vec![1, 0, 0, 0, 0, 0]);
+
+        // Request 4 threads (caller + 3 workers): only workers 0..3 wake.
+        out.fill(0x5A);
+        pool.run(
+            &data,
+            row_bytes,
+            &ids,
+            &mut out,
+            4,
+            GatherPriority::default(),
+            false,
+        );
+        assert_eq!(out, expected);
+        assert_eq!(pool.worker_wake_counts(), vec![2, 1, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn gather_pool_indexed_hit_copy_matches_reference_across_alignments_nt_and_lanes() {
+        let pool = GatherPool::new_with_workers(4);
+        let table_rows = 1024usize;
+        let total_rows = 1024usize;
+        for (weights, scales) in [(256usize, 8usize), (256usize, 0usize), (80usize, 10usize)] {
+            let stride = weights + scales;
+            // Size cache to 4x table_rows (25% load) so all 1024 IDs insert with zero evictions.
+            let mut cache = RowCache::new(4 << 20, table_rows * 4, stride).unwrap();
+            let mut table_w = vec![0u8; table_rows * weights];
+            let mut table_s = vec![0u8; table_rows * scales];
+            for (i, b) in table_w.iter_mut().enumerate() {
+                *b = ((i * 17 + i / 251) & 0xff) as u8;
+            }
+            for (i, b) in table_s.iter_mut().enumerate() {
+                *b = ((i * 29 + 7) & 0xff) as u8;
+            }
+            for id in 0..table_rows as i64 {
+                let w = &table_w[id as usize * weights..(id as usize + 1) * weights];
+                let s = &table_s[id as usize * scales..(id as usize + 1) * scales];
+                let ins = cache.insert(id, w, s);
+                assert!(ins.added);
+            }
+
+            // Mix hits, duplicates, -1 padding, and untouched skip rows.
+            let ids: Vec<i64> = (0..total_rows)
+                .map(|i| {
+                    if i % 19 == 0 {
+                        -1
+                    } else if i % 13 == 0 {
+                        77
+                    } else {
+                        ((i * 131 + 5) % table_rows) as i64
+                    }
+                })
+                .collect();
+            let mut row_sources = vec![ROW_SOURCE_SKIP; total_rows];
+            let mut planar_sources = vec![ROW_SOURCE_SKIP; total_rows];
+            let mut expected_w = vec![0xCCu8; total_rows * weights];
+            let mut expected_s = vec![0xDDu8; total_rows * scales];
+            for (row, &id) in ids.iter().enumerate() {
+                if row % 37 == 0 {
+                    // Leave untouched (`ROW_SOURCE_SKIP`) to verify sentinel bytes are preserved.
+                    continue;
+                }
+                if id < 0 {
+                    row_sources[row] = ROW_SOURCE_ZERO;
+                    planar_sources[row] = ROW_SOURCE_ZERO;
+                    expected_w[row * weights..(row + 1) * weights].fill(0);
+                    if scales > 0 {
+                        expected_s[row * scales..(row + 1) * scales].fill(0);
+                    }
+                } else {
+                    let slot = cache.get_slot(id).unwrap();
+                    row_sources[row] = slot;
+                    planar_sources[row] = id as usize;
+                    expected_w[row * weights..(row + 1) * weights]
+                        .copy_from_slice(&table_w[id as usize * weights..(id as usize + 1) * weights]);
+                    if scales > 0 {
+                        expected_s[row * scales..(row + 1) * scales].copy_from_slice(
+                            &table_s[id as usize * scales..(id as usize + 1) * scales],
+                        );
+                    }
+                }
+            }
+
+            // Exercise 64B-aligned (AVX-512 NT), 32B-aligned (AVX2 NT), 16B-misaligned (scalar),
+            // and `allow_nt = false` across both single-lane and 3-lane (including empty lane 1)
+            // for BOTH interleaved hit copies and planar miss scatters.
+            let aligned_backing = Aligned::new(total_rows * stride + 4096).unwrap();
+            for (align_offset, allow_nt) in [(0usize, true), (32, true), (16, true), (0, false)] {
+                let dst_slice = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (aligned_backing.0 + align_offset) as *mut u8,
+                        total_rows * stride,
+                    )
+                };
+                let (dst_w, dst_s) = dst_slice.split_at_mut(total_rows * weights);
+                let lane_offsets = [0usize, total_rows];
+                let lane_descs = [LaneDest {
+                    weights: dst_w.as_mut_ptr(),
+                    scales: if scales > 0 {
+                        dst_s.as_mut_ptr()
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                }];
+                dst_w.fill(0xCC);
+                dst_s.fill(0xDD);
+                pool.run_indexed_interleaved(
+                    cache.payload(),
+                    &row_sources,
+                    &lane_descs,
+                    &lane_offsets,
+                    weights,
+                    scales,
+                    4,
+                    GatherPriority::default(),
+                    false,
+                    allow_nt,
+                );
+                assert_eq!(
+                    dst_w,
+                    expected_w.as_slice(),
+                    "single-lane interleaved weights mismatch (w={weights} s={scales} off={align_offset} nt={allow_nt})"
+                );
+                assert_eq!(
+                    dst_s,
+                    expected_s.as_slice(),
+                    "single-lane interleaved scales mismatch (w={weights} s={scales} off={align_offset} nt={allow_nt})"
+                );
+
+                // Planar miss-scatter kernel with the exact same destinations & alignments.
+                dst_w.fill(0xCC);
+                dst_s.fill(0xDD);
+                pool.run_indexed_planar(
+                    &table_w,
+                    &table_s,
+                    &planar_sources,
+                    &lane_descs,
+                    &lane_offsets,
+                    weights,
+                    scales,
+                    4,
+                    GatherPriority::default(),
+                    false,
+                    allow_nt,
+                );
+                assert_eq!(
+                    dst_w,
+                    expected_w.as_slice(),
+                    "single-lane planar weights mismatch (w={weights} s={scales} off={align_offset} nt={allow_nt})"
+                );
+                assert_eq!(
+                    dst_s,
+                    expected_s.as_slice(),
+                    "single-lane planar scales mismatch (w={weights} s={scales} off={align_offset} nt={allow_nt})"
+                );
+
+                // Multi-lane split: lane 0 = 384 rows, lane 1 = 0 rows (empty), lane 2 = 640 rows.
+                let lane_offsets = [0usize, 384, 384, total_rows];
+                let mut l0_w = vec![0xCCu8; 384 * weights];
+                let mut l0_s = vec![0xDDu8; 384 * scales];
+                let mut l2_w_aligned = Aligned::new(640 * weights + 4096).unwrap();
+                let l2_w = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (l2_w_aligned.0 + align_offset) as *mut u8,
+                        640 * weights,
+                    )
+                };
+                l2_w.fill(0xCC);
+                let mut l2_s = vec![0xDDu8; 640 * scales];
+                let lane_descs = [
+                    LaneDest {
+                        weights: l0_w.as_mut_ptr(),
+                        scales: if scales > 0 {
+                            l0_s.as_mut_ptr()
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                    },
+                    LaneDest {
+                        weights: std::ptr::null_mut(),
+                        scales: std::ptr::null_mut(),
+                    },
+                    LaneDest {
+                        weights: l2_w.as_mut_ptr(),
+                        scales: if scales > 0 {
+                            l2_s.as_mut_ptr()
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                    },
+                ];
+                pool.run_indexed_interleaved(
+                    cache.payload(),
+                    &row_sources,
+                    &lane_descs,
+                    &lane_offsets,
+                    weights,
+                    scales,
+                    4,
+                    GatherPriority::default(),
+                    false,
+                    allow_nt,
+                );
+                assert_eq!(l0_w, &expected_w[..384 * weights]);
+                assert_eq!(l2_w, &expected_w[384 * weights..]);
+                if scales > 0 {
+                    assert_eq!(l0_s, &expected_s[..384 * scales]);
+                    assert_eq!(l2_s, &expected_s[384 * scales..]);
+                }
+
+                l0_w.fill(0xCC);
+                l0_s.fill(0xDD);
+                l2_w.fill(0xCC);
+                l2_s.fill(0xDD);
+                pool.run_indexed_planar(
+                    &table_w,
+                    &table_s,
+                    &planar_sources,
+                    &lane_descs,
+                    &lane_offsets,
+                    weights,
+                    scales,
+                    4,
+                    GatherPriority::default(),
+                    false,
+                    allow_nt,
+                );
+                assert_eq!(l0_w, &expected_w[..384 * weights]);
+                assert_eq!(l2_w, &expected_w[384 * weights..]);
+                if scales > 0 {
+                    assert_eq!(l0_s, &expected_s[..384 * scales]);
+                    assert_eq!(l2_s, &expected_s[384 * scales..]);
+                }
+                let _ = &mut l2_w_aligned;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_reader_honors_priority_dispatch_lock_ordering() {
+        let rows = 1024usize;
+        let weights = 256usize;
+        let scales = 8usize;
+        let stride = weights + scales;
+        let table_w: Vec<u8> = (0..rows * weights)
+            .map(|i| ((i * 23 + i / 97) & 0xff) as u8)
+            .collect();
+        let table_s: Vec<u8> = (0..rows * scales)
+            .map(|i| ((i * 41 + 5) & 0xff) as u8)
+            .collect();
+        // Size planes to 4x rows so RowCache holds all 1024 rows at 25% load (zero evictions).
+        let planes = Planes::two(
+            Plane::single(0, 0, rows * 4 * weights, weights),
+            Plane::single(0, (rows * 4 * weights) as u64, rows * 4 * scales, scales),
+        );
+        let ids: Vec<i64> = (0..rows)
+            .map(|i| {
+                if i % 31 == 0 {
+                    -1
+                } else if i % 17 == 0 {
+                    42
+                } else {
+                    i as i64
+                }
+            })
+            .collect();
+        let mut expected_w = Vec::with_capacity(rows * weights);
+        let mut expected_s = Vec::with_capacity(rows * scales);
+        for &id in &ids {
+            if id < 0 {
+                expected_w.extend(std::iter::repeat_n(0u8, weights));
+                expected_s.extend(std::iter::repeat_n(0u8, scales));
+            } else {
+                let idx = id as usize;
+                expected_w.extend_from_slice(&table_w[idx * weights..(idx + 1) * weights]);
+                expected_s.extend_from_slice(&table_s[idx * scales..(idx + 1) * scales]);
+            }
+        }
+        let mut expected = Vec::with_capacity(rows * stride);
+        expected.extend_from_slice(&expected_w);
+        expected.extend_from_slice(&expected_s);
+
+        // Pre-populate three CachedReaders directly without io_uring memlock requirements
+        // so this test runs reliably even under strict 8 MiB shell RLIMIT_MEMLOCK.
+        let make_warmed = || -> CachedReader {
+            let disk = DiskReader::test_stub(Arc::default());
+            let mut cached = CachedReader::new(disk, &planes, 8 << 20, rows).unwrap();
+            for id in 0..rows as i64 {
+                let idx = id as usize;
+                let ins = cached.cache.insert(
+                    id,
+                    &table_w[idx * weights..(idx + 1) * weights],
+                    &table_s[idx * scales..(idx + 1) * scales],
+                );
+                assert!(ins.added);
+            }
+            cached
+        };
+        let mut r_seq1_l1 = make_warmed();
+        let mut r_seq1_l0 = make_warmed();
+        let mut r_seq2_l0 = make_warmed();
+
+        let pool = Arc::new(GatherPool::new_with_workers(2));
+        // Hold the dispatch lock so all three CachedReader threads queue as waiters.
+        let blocker = pool.dispatch_lock.acquire(GatherPriority {
+            sequence: 0,
+            layer: 0,
+        });
+
+        let wait_for_waiters = |expected_waiters: usize| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while pool.dispatch_lock.waiter_count.load(Ordering::Acquire) < expected_waiters {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {expected_waiters} dispatch waiters"
+                );
+                std::thread::yield_now();
+            }
+        };
+
+        std::thread::scope(|scope| {
+            let p1 = Arc::clone(&pool);
+            let p2 = Arc::clone(&pool);
+            let p3 = Arc::clone(&pool);
+            let planes_ref = &planes;
+            let ids_ref = &ids;
+            let expected_ref = &expected;
+            let expected_w_ref = &expected_w;
+            let expected_s_ref = &expected_s;
+
+            // Queue lower-priority Layer 1 first (single-lane), then urgent Layer 0 (2-lane
+            // coalesced), then Sequence 2 Layer 0 (single-lane).
+            let t_l1 = scope.spawn(move || {
+                let mut out = vec![0xA5u8; rows * stride];
+                let mut timing = CachedGatherTiming::default();
+                let pending = r_seq1_l1
+                    .gather_into_output_with_pool(
+                        planes_ref,
+                        ids_ref,
+                        &mut out,
+                        3,
+                        GatherPriority {
+                            sequence: 1,
+                            layer: 1,
+                        },
+                        true,
+                        true,
+                        &p1,
+                        &mut timing,
+                    )
+                    .unwrap();
+                assert!(!pending);
+                assert_eq!(&out, expected_ref);
+            });
+            wait_for_waiters(1);
+
+            let t_l0 = scope.spawn(move || {
+                let (l0_ids, l1_ids) = ids_ref.split_at(512);
+                let mut l0_w = vec![0xA5u8; 512 * weights];
+                let mut l0_s = vec![0xA5u8; 512 * scales];
+                let mut l1_w = vec![0xA5u8; 512 * weights];
+                let mut l1_s = vec![0xA5u8; 512 * scales];
+                let mut lanes = [
+                    LaneOutput {
+                        weights: &mut l0_w,
+                        scales: Some(&mut l0_s),
+                    },
+                    LaneOutput {
+                        weights: &mut l1_w,
+                        scales: Some(&mut l1_s),
+                    },
+                ];
+                let mut timing = CachedGatherTiming::default();
+                let pending = r_seq1_l0
+                    .gather_batch_into_lanes_with_pool(
+                        planes_ref,
+                        &[l0_ids, l1_ids],
+                        &mut lanes,
+                        3,
+                        GatherPriority {
+                            sequence: 1,
+                            layer: 0,
+                        },
+                        false,
+                        true,
+                        &p2,
+                        &mut timing,
+                    )
+                    .unwrap();
+                assert!(!pending);
+                assert_eq!(&l0_w, &expected_w_ref[..512 * weights]);
+                assert_eq!(&l1_w, &expected_w_ref[512 * weights..]);
+                assert_eq!(&l0_s, &expected_s_ref[..512 * scales]);
+                assert_eq!(&l1_s, &expected_s_ref[512 * scales..]);
+            });
+            wait_for_waiters(2);
+
+            let t_s2 = scope.spawn(move || {
+                let mut out = vec![0xA5u8; rows * stride];
+                let mut timing = CachedGatherTiming::default();
+                let pending = r_seq2_l0
+                    .gather_into_output_with_pool(
+                        planes_ref,
+                        ids_ref,
+                        &mut out,
+                        3,
+                        GatherPriority {
+                            sequence: 2,
+                            layer: 0,
+                        },
+                        false,
+                        false,
+                        &p3,
+                        &mut timing,
+                    )
+                    .unwrap();
+                assert!(!pending);
+                assert_eq!(&out, expected_ref);
+            });
+            wait_for_waiters(3);
+
+            drop(blocker);
+            t_l1.join().unwrap();
+            t_l0.join().unwrap();
+            t_s2.join().unwrap();
+        });
+
+        assert_eq!(
+            pool.dispatch_lock.acquired_order(),
+            vec![
+                GatherPriority {
+                    sequence: 0,
+                    layer: 0,
+                },
+                GatherPriority {
+                    sequence: 1,
+                    layer: 0,
+                },
+                GatherPriority {
+                    sequence: 1,
+                    layer: 1,
+                },
+                GatherPriority {
+                    sequence: 2,
+                    layer: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn cached_reader_parallel_miss_scatter_and_overlapped_resident_scales_match_reference() {
+        let rows = 1024usize;
+        let weights = 256usize;
+        let scales = 8usize;
+        let stride = weights + scales;
+        let w_offset = 4096usize;
+        let s_offset = w_offset + rows * weights;
+        let bytes: Vec<u8> = (0..s_offset + rows * scales)
+            .map(|i| ((i * 31 + i / 127 + 3) & 0xff) as u8)
+            .collect();
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-miss-scatter-{}-{:?}.bin",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let file = Arc::new(open_file(&path).unwrap());
+        let planes = Planes::two(
+            Plane::single(0, w_offset as u64, rows * weights, weights),
+            Plane::single(0, s_offset as u64, rows * scales, scales),
+        );
+
+        // Request 600 rows containing >= 320 unique misses (> MISS_SCATTER_PARALLEL_MIN_MISSES=256),
+        // cached hits, duplicates, and -1 padding.
+        let warm_ids: Vec<i64> = (0..128).collect();
+        let query_ids: Vec<i64> = (0..600)
+            .map(|i| {
+                if i % 23 == 0 {
+                    -1
+                } else if i % 11 == 0 {
+                    (i % 128) as i64 // cache hit
+                } else if i % 7 == 0 {
+                    300 // duplicate miss
+                } else {
+                    (128 + (i % 400)) as i64 // unique misses
+                }
+            })
+            .collect();
+        let mut expected_w = Vec::with_capacity(query_ids.len() * weights);
+        let mut expected_s = Vec::with_capacity(query_ids.len() * scales);
+        for &id in &query_ids {
+            if id < 0 {
+                expected_w.extend(std::iter::repeat_n(0u8, weights));
+                expected_s.extend(std::iter::repeat_n(0u8, scales));
+            } else {
+                let ws = w_offset + id as usize * weights;
+                let ss = s_offset + id as usize * scales;
+                expected_w.extend_from_slice(&bytes[ws..ws + weights]);
+                expected_s.extend_from_slice(&bytes[ss..ss + scales]);
+            }
+        }
+        let mut expected = Vec::with_capacity(query_ids.len() * stride);
+        expected.extend_from_slice(&expected_w);
+        expected.extend_from_slice(&expected_s);
+
+        // Test both single-lane and 2-lane coalesced cached gathers with resident_scales=true
+        // (exercising io_uring + resident_scales overlap and parallel miss_output scatter).
+        for workers in [1usize, 2usize] {
+            let mut reader = Reader::from_files_with_depth(
+                std::slice::from_ref(&file),
+                &planes,
+                false,
+                4 << 20,
+                query_ids.len(),
+                Arc::default(),
+                workers,
+                true,
+                8,
+            )
+            .unwrap()
+            .with_gather_threads(4);
+
+            // Warm initial subset so follow-up gather is mixed hit + >=256 parallel miss scatter.
+            assert_eq!(reader.warm(&planes, &warm_ids).unwrap(), warm_ids.len());
+
+            // Single-lane mixed gather.
+            let mut actual = vec![0xA5u8; expected.len()];
+            reader.gather(&planes, &query_ids, &mut actual).unwrap();
+            assert_eq!(actual, expected, "single-lane mixed mismatch (workers={workers})");
+
+            // Second single-lane gather hits 100% cache on GatherPool.
+            let mut actual_hit = vec![0x5Au8; expected.len()];
+            reader.gather(&planes, &query_ids, &mut actual_hit).unwrap();
+            assert_eq!(
+                actual_hit, expected,
+                "single-lane cached hit mismatch (workers={workers})"
+            );
+
+            // All-padding gather with resident_scales=true must zero scales cleanly.
+            let mut pad_out = vec![0xEEu8; 4 * stride];
+            reader
+                .gather(&planes, &[-1, -1, -1, -1], &mut pad_out)
+                .unwrap();
+            assert!(pad_out.iter().all(|&b| b == 0));
+        }
+
+        // Coalesced 2-lane mixed gather with >= 256 unique misses across lanes.
+        let mut reader = Reader::from_files_with_depth(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            4 << 20,
+            query_ids.len(),
+            Arc::default(),
+            2,
+            true,
+            8,
+        )
+        .unwrap()
+        .with_gather_threads(4);
+        assert_eq!(reader.warm(&planes, &warm_ids).unwrap(), warm_ids.len());
+        let (l0_ids, l1_ids) = query_ids.split_at(300);
+        let mut l0_w = vec![0xA5u8; l0_ids.len() * weights];
+        let mut l0_s = vec![0xA5u8; l0_ids.len() * scales];
+        let mut l1_w = vec![0xA5u8; l1_ids.len() * weights];
+        let mut l1_s = vec![0xA5u8; l1_ids.len() * scales];
+        {
+            let mut lanes = [
+                LaneOutput {
+                    weights: &mut l0_w,
+                    scales: Some(&mut l0_s),
+                },
+                LaneOutput {
+                    weights: &mut l1_w,
+                    scales: Some(&mut l1_s),
+                },
+            ];
+            let pending = reader
+                .gather_batch_into_lanes(&planes, &[l0_ids, l1_ids], &mut lanes, 1)
+                .unwrap();
+            assert!(pending);
+        }
+        reader.commit_misses();
+        assert_eq!(l0_w, &expected_w[..300 * weights]);
+        assert_eq!(l0_s, &expected_s[..300 * scales]);
+        assert_eq!(l1_w, &expected_w[300 * weights..]);
+        assert_eq!(l1_s, &expected_s[300 * scales..]);
+
+        // Repeat 2-lane gather on 100% cache hits.
+        l0_w.fill(0x5A);
+        l0_s.fill(0x5A);
+        l1_w.fill(0x5A);
+        l1_s.fill(0x5A);
+        {
+            let mut lanes = [
+                LaneOutput {
+                    weights: &mut l0_w,
+                    scales: Some(&mut l0_s),
+                },
+                LaneOutput {
+                    weights: &mut l1_w,
+                    scales: Some(&mut l1_s),
+                },
+            ];
+            let pending = reader
+                .gather_batch_into_lanes(&planes, &[l0_ids, l1_ids], &mut lanes, 2)
+                .unwrap();
+            assert!(!pending);
+        }
+        assert_eq!(l0_w, &expected_w[..300 * weights]);
+        assert_eq!(l0_s, &expected_s[..300 * scales]);
+        assert_eq!(l1_w, &expected_w[300 * weights..]);
+        assert_eq!(l1_s, &expected_s[300 * scales..]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Release CPU microbenchmark measuring transparent-hugepage `RowCache` lookup
+    /// throughput and `GatherPool` destination-ordered hit copy (single-lane & 2-lane,
+    /// with and without x86_64 non-temporal weight stores).
+    #[test]
+    #[ignore = "release CPU microbenchmark; run explicitly with --release -- --ignored --nocapture"]
+    fn bench_engram_cached_gather_thp_and_gatherpool() {
+        let budget = 512usize << 20;
+        let weights = 256usize;
+        let scales = 8usize;
+        let stride = weights + scales;
+        let table_rows = 2_000_000usize;
+        let mut cache = RowCache::new(budget, table_rows, stride).unwrap();
+        let cap = cache.capacity();
+        let populate = (cap * 7 / 10).min(1_000_000);
+        let mut w_buf = [0u8; 256];
+        let mut s_buf = [0u8; 8];
+        for id in 0..populate as i64 {
+            w_buf[0] = (id & 0xff) as u8;
+            w_buf[255] = ((id >> 8) & 0xff) as u8;
+            s_buf[0] = ((id >> 16) & 0xff) as u8;
+            let _ = cache.insert(id, &w_buf, &s_buf);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            fn read_vma_thp(addr: usize, len: usize) -> (u64, String) {
+                let end = addr + len;
+                let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+                let mut in_vma = false;
+                let mut anon_huge_kb = 0u64;
+                let mut vm_flags = String::new();
+                for line in smaps.lines() {
+                    if let Some((start_hex, end_hex)) =
+                        line.split_whitespace().next().and_then(|r| r.split_once('-'))
+                        && let (Ok(vma_start), Ok(vma_end)) = (
+                            usize::from_str_radix(start_hex, 16),
+                            usize::from_str_radix(end_hex, 16),
+                        )
+                    {
+                        in_vma = (vma_start <= addr && addr < vma_end)
+                            || (vma_start >= addr && vma_start < end);
+                        continue;
+                    }
+                    if in_vma {
+                        if let Some(rest) = line.strip_prefix("AnonHugePages:")
+                            && let Some(kb) = rest
+                                .split_whitespace()
+                                .next()
+                                .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            anon_huge_kb += kb;
+                        } else if let Some(rest) = line.strip_prefix("VmFlags:") {
+                            vm_flags = rest.trim().to_string();
+                        }
+                    }
+                }
+                (anon_huge_kb, vm_flags)
+            }
+
+            // Probe an 8 MiB mapped RowCache so THP allocation is exercised even when a live
+            // host has fragmented buddyinfo with few order-9 blocks free.
+            let probe = RowCache::new(8 << 20, 64_000, stride).unwrap();
+            let (probe_huge_kb, probe_flags) =
+                read_vma_thp(probe.payload().as_ptr() as usize, probe.payload().len());
+            println!(
+                "RowCache 8 MiB probe: payload={:.1} MiB AnonHugePages={} kB ({:.1} MiB) VmFlags=[{}]",
+                probe.payload().len() as f64 / (1024.0 * 1024.0),
+                probe_huge_kb,
+                probe_huge_kb as f64 / 1024.0,
+                probe_flags,
+            );
+            drop(probe);
+
+            let (anon_huge_kb, vm_flags) =
+                read_vma_thp(cache.payload().as_ptr() as usize, cache.payload().len());
+            println!(
+                "RowCache 512 MiB bench: payload={:.1} MiB capacity={cap} populated={populate} AnonHugePages={} kB ({:.1} MiB) VmFlags=[{}]",
+                cache.payload().len() as f64 / (1024.0 * 1024.0),
+                anon_huge_kb,
+                anon_huge_kb as f64 / 1024.0,
+                vm_flags,
+            );
+        }
+
+        let queries = 65_536usize;
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let query_ids: Vec<i64> = (0..queries)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng as usize % populate) as i64
+            })
+            .collect();
+        let mut row_sources = vec![ROW_SOURCE_SKIP; queries];
+
+        // 1. Measure RowCache::get_slot lookup throughput.
+        let lookup_iters = 20usize;
+        let mut hit_count = 0usize;
+        let t0 = Instant::now();
+        for _ in 0..lookup_iters {
+            hit_count = 0;
+            for (row, &id) in query_ids.iter().enumerate() {
+                if let Some(slot) = cache.get_slot(id) {
+                    row_sources[row] = slot;
+                    hit_count += 1;
+                } else {
+                    row_sources[row] = ROW_SOURCE_SKIP;
+                }
+            }
+        }
+        let lookup_ns = t0.elapsed().as_nanos() as f64 / (lookup_iters * queries) as f64;
+        println!(
+            "lookup: queries={queries} hits={hit_count} ({:.1}%) {:.2} ns/row",
+            hit_count as f64 * 100.0 / queries as f64,
+            lookup_ns,
+        );
+
+        let pool = GatherPool::global();
+        let max_threads = default_gather_threads();
+        let copy_iters = 30usize;
+        let aligned_out = Aligned::new(queries * stride + 4096).unwrap();
+        let out_slice =
+            unsafe { std::slice::from_raw_parts_mut(aligned_out.0 as *mut u8, queries * stride) };
+        let (out_w, out_s) = out_slice.split_at_mut(queries * weights);
+        let lane_offsets_1 = [0usize, queries];
+        let lane_descs_1 = [LaneDest {
+            weights: out_w.as_mut_ptr(),
+            scales: out_s.as_mut_ptr(),
+        }];
+
+        // Warm pool threads.
+        pool.run_indexed_interleaved(
+            cache.payload(),
+            &row_sources,
+            &lane_descs_1,
+            &lane_offsets_1,
+            weights,
+            scales,
+            max_threads,
+            GatherPriority::default(),
+            false,
+            true,
+        );
+
+        for allow_nt in [false, true] {
+            let t = Instant::now();
+            for _ in 0..copy_iters {
+                pool.run_indexed_interleaved(
+                    cache.payload(),
+                    &row_sources,
+                    &lane_descs_1,
+                    &lane_offsets_1,
+                    weights,
+                    scales,
+                    max_threads,
+                    GatherPriority::default(),
+                    false,
+                    allow_nt,
+                );
+            }
+            let elapsed = t.elapsed();
+            let ns_per_row = elapsed.as_nanos() as f64 / (copy_iters * queries) as f64;
+            let gb_per_s = (copy_iters * hit_count * stride) as f64 / elapsed.as_secs_f64() / 1e9;
+            println!(
+                "single-lane copy (threads={max_threads}, nt={allow_nt}): {:.2} ns/row, {:.2} GB/s",
+                ns_per_row, gb_per_s,
+            );
+        }
+
+        // 2-lane coalesced copy (32,768 rows per lane = 65,536 total).
+        let half = queries / 2;
+        let aligned_l0 = Aligned::new(half * stride + 4096).unwrap();
+        let aligned_l1 = Aligned::new(half * stride + 4096).unwrap();
+        let l0 = unsafe { std::slice::from_raw_parts_mut(aligned_l0.0 as *mut u8, half * stride) };
+        let l1 = unsafe { std::slice::from_raw_parts_mut(aligned_l1.0 as *mut u8, half * stride) };
+        let (l0_w, l0_s) = l0.split_at_mut(half * weights);
+        let (l1_w, l1_s) = l1.split_at_mut(half * weights);
+        let lane_offsets_2 = [0usize, half, queries];
+        let lane_descs_2 = [
+            LaneDest {
+                weights: l0_w.as_mut_ptr(),
+                scales: l0_s.as_mut_ptr(),
+            },
+            LaneDest {
+                weights: l1_w.as_mut_ptr(),
+                scales: l1_s.as_mut_ptr(),
+            },
+        ];
+        let t = Instant::now();
+        for _ in 0..copy_iters {
+            pool.run_indexed_interleaved(
+                cache.payload(),
+                &row_sources,
+                &lane_descs_2,
+                &lane_offsets_2,
+                weights,
+                scales,
+                max_threads,
+                GatherPriority::default(),
+                false,
+                true,
+            );
+        }
+        let elapsed = t.elapsed();
+        let ns_per_row = elapsed.as_nanos() as f64 / (copy_iters * queries) as f64;
+        let gb_per_s = (copy_iters * hit_count * stride) as f64 / elapsed.as_secs_f64() / 1e9;
+        println!(
+            "2-lane copy (threads={max_threads}, nt=true): {:.2} ns/row, {:.2} GB/s",
+            ns_per_row, gb_per_s,
+        );
+
+        // Medium decode batches (512 and 1,536 rows).
+        for batch_rows in [512usize, 1536usize] {
+            let batch_threads = cached_hit_gather_threads(batch_rows, stride, max_threads);
+            let offsets = [0usize, batch_rows];
+            let descs = [LaneDest {
+                weights: out_w.as_mut_ptr(),
+                scales: out_s.as_mut_ptr(),
+            }];
+            let iters = 200usize;
+            let t = Instant::now();
+            for _ in 0..iters {
+                pool.run_indexed_interleaved(
+                    cache.payload(),
+                    &row_sources[..batch_rows],
+                    &descs,
+                    &offsets,
+                    weights,
+                    scales,
+                    batch_threads,
+                    GatherPriority::default(),
+                    false,
+                    true,
+                );
+            }
+            let elapsed = t.elapsed();
+            let us_per_batch = elapsed.as_secs_f64() * 1e6 / iters as f64;
+            let ns_per_row = elapsed.as_nanos() as f64 / (iters * batch_rows) as f64;
+            println!(
+                "decode batch rows={batch_rows} (threads={batch_threads}): {:.2} us/batch ({:.2} ns/row)",
+                us_per_batch, ns_per_row,
+            );
+        }
     }
 }

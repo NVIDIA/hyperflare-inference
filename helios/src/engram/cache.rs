@@ -7,10 +7,140 @@
 
 use super::reader::prefetch_read;
 use crate::Result;
+use std::ptr::NonNull;
 
 const WAYS: usize = 4;
 const PINNED: u64 = 1 << 63;
 const CLOCK_MASK: u64 = !PINNED;
+/// Minimum allocation size backed by `os::map_host` so large row-cache buffers
+/// receive transparent huge pages while small unit-test budgets stay on `Vec`.
+const HUGEPAGE_THRESHOLD_BYTES: usize = 2 << 20;
+
+enum HostBuffer<T> {
+    Vec(Vec<T>),
+    Mapped {
+        ptr: NonNull<T>,
+        len: usize,
+        byte_len: usize,
+    },
+}
+
+// SAFETY: `HostBuffer<T>` exclusively owns its backing allocation, matching `Vec<T>`.
+unsafe impl<T: Send> Send for HostBuffer<T> {}
+unsafe impl<T: Sync> Sync for HostBuffer<T> {}
+
+impl<T> Drop for HostBuffer<T> {
+    fn drop(&mut self) {
+        if let Self::Mapped { ptr, byte_len, .. } = *self {
+            // SAFETY: `ptr` and `byte_len` came directly from `crate::os::map_host(byte_len)`,
+            // and this `HostBuffer` holds exclusive ownership. All `T` stored in `HostBuffer`
+            // are `Copy` (no element destructors).
+            unsafe {
+                crate::os::unmap_host(ptr.as_ptr() as usize, byte_len);
+            }
+        }
+    }
+}
+
+impl<T> std::ops::Deref for HostBuffer<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Vec(data) => data,
+            Self::Mapped { ptr, len, .. } => {
+                // SAFETY: `ptr` is valid for `len` initialized `T` elements for the
+                // lifetime of `self`.
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) }
+            }
+        }
+    }
+}
+
+impl<T> std::ops::DerefMut for HostBuffer<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self {
+            Self::Vec(data) => data,
+            Self::Mapped { ptr, len, .. } => {
+                // SAFETY: `ptr` is valid for `len` initialized `T` elements and uniquely
+                // borrowed through `&mut self`.
+                unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), *len) }
+            }
+        }
+    }
+}
+
+impl<T: Copy> HostBuffer<T> {
+    fn new_filled(len: usize, value: T, label: &str) -> Result<Self> {
+        const {
+            assert!(!std::mem::needs_drop::<T>());
+            assert!(size_of::<T>() > 0);
+            assert!(align_of::<T>() <= 4096);
+        }
+        let byte_len = len
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| format!("{label}: size overflow"))?;
+        if byte_len >= HUGEPAGE_THRESHOLD_BYTES {
+            let address = crate::os::map_host(byte_len).map_err(|e| format!("{label}: {e}"))?;
+            if address % align_of::<T>() != 0 {
+                // SAFETY: `address` and `byte_len` were just returned by `map_host`.
+                unsafe { crate::os::unmap_host(address, byte_len) };
+                return Err(format!("{label}: mapped host memory is misaligned").into());
+            }
+            let ptr = NonNull::new(address as *mut T)
+                .ok_or_else(|| format!("{label}: mapped host memory returned null"))?;
+            let mut buffer = Self::Mapped { ptr, len, byte_len };
+            buffer.fill(value);
+            return Ok(buffer);
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .map_err(|e| format!("{label}: {e}"))?;
+        data.resize(len, value);
+        Ok(Self::Vec(data))
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Vec(data) => data.capacity() * size_of::<T>(),
+            Self::Mapped { byte_len, .. } => *byte_len,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_mapped(&self) -> bool {
+        matches!(self, Self::Mapped { .. })
+    }
+}
+
+impl HostBuffer<u8> {
+    fn new_zeroed(len: usize, label: &str) -> Result<Self> {
+        if len >= HUGEPAGE_THRESHOLD_BYTES {
+            // `os::map_host` allocates anonymous zeroed pages, applies host THP policy,
+            // and prefaults the entire range before returning.
+            let address = crate::os::map_host(len).map_err(|e| format!("{label}: {e}"))?;
+            let ptr = NonNull::new(address as *mut u8)
+                .ok_or_else(|| format!("{label}: mapped host memory returned null"))?;
+            return Ok(Self::Mapped {
+                ptr,
+                len,
+                byte_len: len,
+            });
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .map_err(|e| format!("{label}: {e}"))?;
+        data.resize(len, 0);
+        // Commit every host page at startup so live gathers avoid first-touch page faults
+        // and immediate allocations are reflected in host memory before cache sizing.
+        for page in data.chunks_mut(4096) {
+            unsafe { page.as_mut_ptr().write_volatile(0) };
+        }
+        Ok(Self::Vec(data))
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -26,8 +156,8 @@ struct EntrySet([Entry; WAYS]);
 const _: () = assert!(size_of::<EntrySet>() == 64 && align_of::<EntrySet>() == 64);
 
 pub(super) struct RowCache {
-    entries: Vec<EntrySet>,
-    payload: Vec<u8>,
+    entries: HostBuffer<EntrySet>,
+    payload: HostBuffer<u8>,
     row_bytes: usize,
     clock: u64,
     frequency: Frequency,
@@ -112,11 +242,7 @@ impl RowCache {
     pub fn new(budget: usize, rows: usize, row_bytes: usize) -> Result<Self> {
         let (history_bytes, capacity) = Self::check_budget(budget, rows, row_bytes)?;
         let sets = capacity / WAYS;
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(sets)
-            .map_err(|e| format!("embedding row cache index: {e}"))?;
-        entries.resize(
+        let entries = HostBuffer::new_filled(
             sets,
             EntrySet(
                 [Entry {
@@ -124,17 +250,12 @@ impl RowCache {
                     accessed: 0,
                 }; WAYS],
             ),
-        );
-        let mut payload = Vec::new();
-        payload
-            .try_reserve_exact(capacity * row_bytes)
-            .map_err(|e| format!("embedding row cache payload: {e}"))?;
-        payload.resize(capacity * row_bytes, 0);
-        // Commit every host page at startup so live gathers avoid first-touch page faults
-        // and immediate allocations are reflected in host memory before cache sizing.
-        for page in payload.chunks_mut(4096) {
-            unsafe { page.as_mut_ptr().write_volatile(0) };
-        }
+            "embedding row cache index",
+        )?;
+        let payload_bytes = capacity
+            .checked_mul(row_bytes)
+            .ok_or("embedding row cache payload size overflow")?;
+        let payload = HostBuffer::new_zeroed(payload_bytes, "embedding row cache payload")?;
         let mut counters = Vec::new();
         counters
             .try_reserve_exact(history_bytes)
@@ -160,8 +281,8 @@ impl RowCache {
     }
 
     pub fn bytes(&self) -> usize {
-        self.entries.capacity() * size_of::<EntrySet>()
-            + self.payload.capacity()
+        self.entries.allocated_bytes()
+            + self.payload.allocated_bytes()
             + self.frequency.counters.capacity()
     }
 
@@ -267,12 +388,28 @@ impl RowCache {
     }
 
     #[inline]
-    pub(super) fn get_hashed(&mut self, id: i64, hash: u64) -> Option<&[u8]> {
+    pub(super) fn get_slot_hashed(&mut self, id: i64, hash: u64) -> Option<usize> {
         self.frequency.observe_hash(hash);
         let slot = self.find_slot_with_hash(id, hash)?;
         let now = self.tick();
         // Consuming a row clears any advisory pin so normal frequency/recency rules manage it.
         self.entry_mut(slot).accessed = now;
+        Some(slot)
+    }
+
+    #[cfg(test)]
+    pub fn get_slot(&mut self, id: i64) -> Option<usize> {
+        self.get_slot_hashed(id, row_hash(id))
+    }
+
+    #[inline]
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    #[cfg(test)]
+    pub(super) fn get_hashed(&mut self, id: i64, hash: u64) -> Option<&[u8]> {
+        let slot = self.get_slot_hashed(id, hash)?;
         Some(&self.payload[slot * self.row_bytes..(slot + 1) * self.row_bytes])
     }
 
@@ -330,7 +467,7 @@ impl RowCache {
         debug_assert!(id >= 0);
         debug_assert_eq!(weights.len() + scales.len(), self.row_bytes);
         let hash = row_hash(id);
-        let slot = self.victim(id, hash);
+        let (slot, _) = self.victim(id, hash);
         let previous = self.entry(slot);
         if previous.id >= 0 && previous.id != id && self.is_pinned(previous) {
             return Insertion {
@@ -350,16 +487,19 @@ impl RowCache {
         }
     }
 
-    fn victim(&self, id: i64, hash: u64) -> usize {
+    /// Selects a slot in the candidate sets for `id`. When both candidate sets are full
+    /// and an existing row must be displaced, returns `(slot, Some(victim_freq))` using the
+    /// frequency estimate already computed during victim selection.
+    fn victim(&self, id: i64, hash: u64) -> (usize, Option<u8>) {
         let (primary, secondary) = self.candidate_sets_from_hash(hash);
         // 1. Update in place if already resident in either candidate set.
         if let Some(slot) = primary.clone().find(|&slot| self.entry(slot).id == id) {
-            return slot;
+            return (slot, None);
         }
         if let Some(ref sec) = secondary
             && let Some(slot) = sec.clone().find(|&slot| self.entry(slot).id == id)
         {
-            return slot;
+            return (slot, None);
         }
         // 2. Power-of-two-choices placement: pick an empty way in the less-occupied
         //    candidate set (breaking ties toward primary to maximize first-probe hits).
@@ -385,9 +525,11 @@ impl RowCache {
             }
         }
         match (free_primary, free_secondary) {
-            (Some(s1), Some(s2)) => return if occ_secondary < occ_primary { s2 } else { s1 },
-            (Some(s1), None) => return s1,
-            (None, Some(s2)) => return s2,
+            (Some(s1), Some(s2)) => {
+                return (if occ_secondary < occ_primary { s2 } else { s1 }, None);
+            }
+            (Some(s1), None) => return (s1, None),
+            (None, Some(s2)) => return (s2, None),
             (None, None) => {}
         }
         // 3. Both candidate sets are full: pick the lowest (pinned, frequency, clock) victim.
@@ -417,21 +559,19 @@ impl RowCache {
                 }
             }
         }
-        best_slot
+        (best_slot, Some(best_key.1))
     }
 
     fn admit(&self, id: i64, hash: u64, accessed: u64) -> Option<usize> {
-        let slot = self.victim(id, hash);
+        let (slot, victim_freq) = self.victim(id, hash);
         let previous = self.entry(slot);
         if previous.id < 0 || previous.id == id {
             return Some(slot);
         }
+        let victim_freq = victim_freq.expect("full-set eviction must provide victim frequency");
         (!self.is_pinned(previous)
             && (self.frequency.estimate_hash(hash), accessed)
-                >= (
-                    self.frequency.estimate(previous.id),
-                    previous.accessed & CLOCK_MASK,
-                ))
+                >= (victim_freq, previous.accessed & CLOCK_MASK))
             .then_some(slot)
     }
 
@@ -444,7 +584,7 @@ impl RowCache {
 
     #[cfg(test)]
     pub(super) fn truncate_payload_for_test(&mut self) {
-        self.payload.clear();
+        self.payload = HostBuffer::Vec(Vec::new());
     }
 }
 
@@ -914,7 +1054,7 @@ mod tests {
         assert_eq!(direct.clock, hashed.clock);
         assert_eq!(direct.frequency.samples, hashed.frequency.samples);
         assert_eq!(direct.frequency.counters, hashed.frequency.counters);
-        assert_eq!(direct.payload, hashed.payload);
+        assert_eq!(direct.payload(), hashed.payload());
         let direct_entries: Vec<_> = direct
             .all_entries()
             .map(|entry| (entry.id, entry.accessed))
@@ -965,6 +1105,146 @@ mod tests {
             if entry.id >= 0 {
                 assert!(seen.insert(entry.id), "duplicate resident row {}", entry.id);
             }
+        }
+    }
+
+    #[test]
+    fn host_buffer_uses_vec_below_threshold_and_mapped_at_or_above_threshold() {
+        // Below 2 MiB threshold: both index and payload stay on Vec.
+        let small_budget = 64 << 10;
+        let small = RowCache::new(small_budget, 4096, 64).unwrap();
+        assert!(!small.entries.is_mapped());
+        assert!(!small.payload.is_mapped());
+        assert!(small.bytes() <= small_budget);
+
+        // Above 2 MiB for both entries and payload: 48 MiB budget with 264 B rows yields
+        // ~176k slots (~2.8 MiB index and ~44 MiB payload), exercising `os::map_host` on both.
+        let large_budget = 48 << 20;
+        let mut large = RowCache::new(large_budget, 200_000, 264).unwrap();
+        assert!(large.entries.is_mapped());
+        assert!(large.payload.is_mapped());
+        assert!(large.bytes() <= large_budget);
+        assert_eq!(large.entries.as_ptr() as usize % 64, 0);
+        assert_eq!(large.payload.as_ptr() as usize % 64, 0);
+        assert!(large.all_entries().all(|e| e.id == -1 && e.accessed == 0));
+        // Spot-check zero initialization of mapped payload across multiple pages.
+        for offset in (0..large.payload.len()).step_by(65_536) {
+            assert_eq!(large.payload[offset], 0);
+        }
+
+        // Verify admission, lookup, update-in-place, advisory pin, and clean Drop on mapped storage.
+        let mut weights = [0u8; 256];
+        let mut scales = [0u8; 8];
+        for id in 0..2048i64 {
+            weights.fill((id & 0xff) as u8);
+            scales.fill(((id >> 4) & 0xff) as u8);
+            let ins = large.insert(id, &weights, &scales);
+            assert!(ins.added && !ins.evicted);
+        }
+        for id in 0..2048i64 {
+            let slot = large.get_slot(id).expect("inserted row must be resident");
+            let row = &large.payload()[slot * 264..(slot + 1) * 264];
+            assert!(row[..256].iter().all(|&b| b == (id & 0xff) as u8));
+            assert!(row[256..].iter().all(|&b| b == ((id >> 4) & 0xff) as u8));
+        }
+        // Advisory pin and in-place overwrite on mapped buffer.
+        weights.fill(0xAB);
+        scales.fill(0xCD);
+        let adv = large.insert_advisory(99_999, &weights, &scales);
+        assert!(adv.added && !adv.evicted);
+        assert_eq!(&large.get(99_999).unwrap()[..256], &[0xAB; 256]);
+        assert_eq!(&large.get(99_999).unwrap()[256..], &[0xCD; 8]);
+        drop(large);
+    }
+
+    #[test]
+    fn host_buffer_mapped_and_vec_eviction_sequences_match_exactly() {
+        // A 4 MiB cache with 264 KiB rows holds 12 slots (3 sets of 4 ways): payload >= 2 MiB
+        // (mapped) while entries < 2 MiB (Vec). Compare against a Vec-only cache of the exact
+        // same capacity (12 slots) and row layout.
+        let row_bytes_mapped = 256 << 10;
+        let mapped_budget = (64 << 10) + 12 * (size_of::<Entry>() + row_bytes_mapped) + (64 << 10);
+        let mut mapped = RowCache::new(mapped_budget, 12, row_bytes_mapped).unwrap();
+        assert!(mapped.payload.is_mapped());
+        assert_eq!(mapped.capacity(), 12);
+
+        let row_bytes_vec = 64;
+        // Choose budget so `history_bytes` matches `mapped.frequency.counters.len()` exactly!
+        let history_bytes = mapped.frequency.counters.len();
+        let mut vec_cache = RowCache::new(
+            history_bytes + 12 * (size_of::<Entry>() + row_bytes_vec),
+            12,
+            row_bytes_vec,
+        )
+        .unwrap();
+        // Force identical frequency table width so sketch collisions match identically.
+        vec_cache.frequency.counters = vec![0; history_bytes];
+        assert!(!vec_cache.payload.is_mapped());
+        assert_eq!(vec_cache.capacity(), mapped.capacity());
+
+        let mapped_buf = vec![0x3Cu8; row_bytes_mapped];
+        let vec_buf = vec![0x3Cu8; row_bytes_vec];
+        for step in 0..200i64 {
+            let id = (step * 7) % 31;
+            let hit_m = mapped.get_slot(id).is_some();
+            let hit_v = vec_cache.get_slot(id).is_some();
+            assert_eq!(hit_m, hit_v, "hit mismatch at step {step}, id {id}");
+            if !hit_m {
+                let ins_m = mapped.insert(id, &mapped_buf, &[]);
+                let ins_v = vec_cache.insert(id, &vec_buf, &[]);
+                assert_eq!((ins_m.added, ins_m.evicted), (ins_v.added, ins_v.evicted));
+            }
+        }
+    }
+
+    #[test]
+    fn victim_returns_exact_frequency_estimate_matching_direct_lookup() {
+        for (budget, rows) in [(16_384, 16), (131_072, 2000)] {
+            let mut cache = RowCache::new(budget, rows, 2048).unwrap();
+            let payload = [0x11u8; 2048];
+            let cap = cache.capacity();
+
+            // Free slot returns `None` for victim frequency.
+            let (free_slot, free_freq) = cache.victim(0, row_hash(0));
+            assert_eq!(cache.entry(free_slot).id, -1);
+            assert!(free_freq.is_none());
+
+            // Fill the cache with varied frequencies so every candidate set becomes full.
+            for id in 0..(cap * 3) as i64 {
+                let reps = (id % 5) + 1;
+                for _ in 0..reps {
+                    let _ = cache.get_slot(id);
+                }
+                let _ = cache.insert(id, &payload, &[]);
+            }
+
+            // In-place resident ID returns `None` for victim frequency.
+            if let Some(resident_id) = cache.all_entries().find(|e| e.id >= 0).map(|e| e.id) {
+                let (slot, freq) = cache.victim(resident_id, row_hash(resident_id));
+                assert_eq!(cache.entry(slot).id, resident_id);
+                assert!(freq.is_none());
+            }
+
+            // Probe candidate IDs not in the cache: whenever both candidate sets are full,
+            // `victim()` returns `Some(freq)` equal to `cache.frequency.estimate(victim_id)`
+            // and `admit()` matches the direct comparison.
+            let mut checked_full = 0usize;
+            for probe in (cap as i64 + 100)..(cap as i64 + 300) {
+                let hash = row_hash(probe);
+                let (slot, freq) = cache.victim(probe, hash);
+                let prev = cache.entry(slot);
+                if prev.id >= 0 && prev.id != probe {
+                    checked_full += 1;
+                    let direct = cache.frequency.estimate(prev.id);
+                    assert_eq!(freq, Some(direct));
+                    let next_clock = cache.clock + 1;
+                    let expected_admit = !cache.is_pinned(prev)
+                        && (cache.frequency.estimate_hash(hash), next_clock)
+                            >= (direct, prev.accessed & CLOCK_MASK);
+                    assert_eq!(cache.admit(probe, hash, next_clock).is_some(), expected_admit);
+                }
+            }
+            assert!(checked_full > 0, "expected full-set victim probes");
         }
     }
 }

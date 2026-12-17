@@ -1165,7 +1165,7 @@ fn wait_published_u32(word: &AtomicU32, seen: u32, spins: &mut u32) {
 }
 
 /// Rows warmed per advisory disk micro-batch before re-checking for a ready real gather.
-const WARM_BATCH_ROWS: usize = 1024;
+const WARM_BATCH_ROWS: usize = 256;
 
 struct WarmAccumulator {
     lanes: usize,
@@ -1736,7 +1736,14 @@ fn gather_and_deliver_ptrs_checked(
         }
         *direct_host_used = false;
     }
-    let pending = reader.gather_into_output_with_sequence(planes, ids, staging_output, sequence)?;
+    let allow_nt = targets.is_empty();
+    let pending = reader.gather_into_output_with_sequence_nt(
+        planes,
+        ids,
+        staging_output,
+        sequence,
+        allow_nt,
+    )?;
     deliver_to_host_targets_ptrs_checked(
         targets,
         retired,
@@ -1938,8 +1945,11 @@ fn gather_and_deliver_batch_ptrs_checked(
     }
 
     let any_direct = direct_host_used.iter().any(|&used| used);
+    // Use non-temporal weight stores only when every lane's destination is consumed directly
+    // by GPU DMA (direct mapped-host target or staging with no CPU follow-up copy).
+    let allow_nt = (0..count).all(|k| direct_host_used[k] || lane_targets[k].is_empty());
     let gather_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        reader.gather_batch_into_lanes(planes, lane_ids, &mut lane_outputs, sequence)
+        reader.gather_batch_into_lanes_nt(planes, lane_ids, &mut lane_outputs, sequence, allow_nt)
     }))
     .unwrap_or_else(|_| Err("Engram reader panicked".into()));
 
