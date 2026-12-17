@@ -45,10 +45,12 @@ const DRAIN_NONE: u8 = 0;
 const DRAIN_PAUSE: u8 = 1;
 const DRAIN_STOP: u8 = 2;
 const ACTIVE_SPIN_WINDOW: Duration = Duration::from_millis(50);
-const BUSY_SPIN_LIMIT: u32 = 512;
 const IDLE_SPIN_LIMIT: u32 = 4096;
 const BUSY_PARK_INTERVAL: Duration = Duration::from_micros(50);
 const IDLE_PARK_INTERVAL: Duration = Duration::from_micros(200);
+/// Bitmask for sampling `Instant::now()` inside hot active-spin loops (every 512 spins)
+/// instead of invoking vDSO `clock_gettime` twice per empty poll iteration.
+const ELAPSED_CHECK_MASK: u32 = 511;
 const DEFAULT_MAX_TOTAL_IO: usize = 16;
 const DEFAULT_MAX_BG_IO: usize = 4;
 const DEFAULT_MAX_TOTAL_DMA: usize = 16;
@@ -1480,6 +1482,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let mut head = header.cmd_head.load(Ordering::Relaxed);
     let mut idle_spins: u32 = 0;
     let mut last_active = Instant::now();
+    let mut active_spin_open = true;
 
     let update_host_comp = |slot: u32, value: u64| {
         // SAFETY: `slot < completion_slots` was validated before enqueue; `host_comp_base` stays
@@ -1763,25 +1766,27 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         }
 
         // 3. Harvest completed storage reads and advance fused DiskToDev ops to DMA queue.
-        io_completions.clear();
-        match args.io_backend.poll_completions(&mut io_completions) {
-            Ok(()) => {
-                if !io_completions.is_empty() {
-                    did_work = true;
-                    for c in io_completions.drain(..) {
-                        if let Some(notice) = scheduler.complete_io(c.op_id, c.ok) {
-                            publish_notice(notice, true, &pending_d2h_events);
+        if scheduler.inflight_io_count() > 0 {
+            io_completions.clear();
+            match args.io_backend.poll_completions(&mut io_completions) {
+                Ok(()) => {
+                    if !io_completions.is_empty() {
+                        did_work = true;
+                        for c in io_completions.drain(..) {
+                            if let Some(notice) = scheduler.complete_io(c.op_id, c.ok) {
+                                publish_notice(notice, true, &pending_d2h_events);
+                            }
                         }
                     }
                 }
+                Err(_) => {
+                    record_fatal_error(ErrorCode::IoFailure);
+                    did_work = true;
+                }
             }
-            Err(_) => {
-                record_fatal_error(ErrorCode::IoFailure);
-                did_work = true;
+            if has_fatal_error() {
+                break;
             }
-        }
-        if has_fatal_error() {
-            break;
         }
 
         // 4. Harvest completed Copy Engine DMA events separately for H2D (`copy_stream`) and
@@ -2314,17 +2319,21 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             sync_telemetry(&scheduler);
             idle_spins = 0;
             last_active = Instant::now();
+            active_spin_open = true;
         } else {
             idle_spins = idle_spins.saturating_add(1);
             let has_inflight = scheduler.inflight_io_count() > 0
                 || scheduler.inflight_dma_count() > 0
                 || scheduler.inflight_d2h_count() > 0;
-            // Active-spin during serving bursts so per-layer demand doorbells avoid OS sleep
-            // latency, then back off cleanly when idle between requests.
-            if has_inflight || last_active.elapsed() < ACTIVE_SPIN_WINDOW {
-                if idle_spins < BUSY_SPIN_LIMIT || last_active.elapsed() < ACTIVE_SPIN_WINDOW {
-                    std::hint::spin_loop();
-                } else if idle_spins < IDLE_SPIN_LIMIT {
+            // Sample `Instant::now()` only every 512 spins during the active-spin burst window
+            // so empty polls do not burn vDSO `clock_gettime` cycles twice per iteration.
+            if active_spin_open && (idle_spins & ELAPSED_CHECK_MASK) == 0 {
+                active_spin_open = last_active.elapsed() < ACTIVE_SPIN_WINDOW;
+            }
+            if active_spin_open {
+                std::hint::spin_loop();
+            } else if has_inflight {
+                if idle_spins < IDLE_SPIN_LIMIT {
                     thread::yield_now();
                 } else {
                     thread::sleep(BUSY_PARK_INTERVAL);

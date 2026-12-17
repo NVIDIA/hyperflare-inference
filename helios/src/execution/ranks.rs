@@ -71,7 +71,16 @@ impl RankExecutorInner {
         match self {
             Self::Local(executor) => executor.park(),
             Self::Parallel(executor) => executor.park(),
-            Self::Threaded(_) => false,
+            Self::Threaded(executor) => executor.park(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn can_submit_any(&self) -> bool {
+        match self {
+            Self::Local(executor) => executor.can_submit(false),
+            Self::Parallel(executor) => executor.can_submit(false),
+            Self::Threaded(executor) => executor.can_submit(false),
         }
     }
 
@@ -290,6 +299,11 @@ impl RankExecutor {
     #[cfg(feature = "server")]
     pub(crate) fn manifest(&self) -> &ExecutionManifest {
         self.inner.manifest()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn can_submit_any(&self) -> bool {
+        !self.leases.should_drain_for_offload() && self.inner.can_submit_any()
     }
 
     #[cfg(feature = "server")]

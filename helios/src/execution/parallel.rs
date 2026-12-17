@@ -221,7 +221,7 @@ impl ParallelRankEngine for GraphExecutor {
         GraphExecutor::outstanding(self)
     }
     fn park(&self) -> bool {
-        GraphExecutor::park(self)
+        GraphExecutor::park_integrated_only(self)
     }
     fn park_sleep_hint(&self) -> Option<Duration> {
         GraphExecutor::park_sleep_hint(self)

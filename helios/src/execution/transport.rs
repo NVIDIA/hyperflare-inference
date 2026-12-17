@@ -500,7 +500,7 @@ fn update_duration_estimate(estimate_ns: u64, observed_ns: u64) -> u64 {
     }
 }
 
-/// Choose between a bounded OS sleep and the low-latency landing wait on an integrated SoC.
+/// Choose between a bounded OS sleep and the low-latency landing wait on Linux.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn decide_park(elapsed_us: u64, expected_us: u64) -> ParkAction {
     if expected_us == 0 {
@@ -523,18 +523,31 @@ fn decide_park(elapsed_us: u64, expected_us: u64) -> ParkAction {
 }
 
 enum ParkMode {
-    /// Discrete GPUs and non-Linux hosts keep zero-overhead spin-yield polling.
+    /// Non-Linux hosts keep zero-overhead spin-yield polling.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Spin,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     Wfet(CompletionWake),
     #[cfg(target_os = "linux")]
     Predictive {
+        /// Integrated SoCs keep the cold-graph fallback sleep and share sleep hints with
+        /// multi-host socket polling; discrete GPUs spin-land on unmeasured graphs and keep
+        /// socket polling sleep-free.
+        integrated: bool,
         #[cfg(target_arch = "aarch64")]
         wfe_wake: Option<CompletionWake>,
     },
 }
 
 impl ParkMode {
+    /// Multi-process / multi-host `parallel.rs` preserves #847's zero-sleep discrete-GPU policy:
+    /// only integrated SoCs (`Wfet` or `Predictive { integrated: true }`) may park inside
+    /// `ParallelRankEngine::park` or lend `park_sleep_hint()` to socket `ppoll`.
+    #[cfg(target_os = "linux")]
+    fn allows_parallel_park(&self) -> bool {
+        !matches!(self, Self::Spin | Self::Predictive { integrated: false, .. })
+    }
+
     #[cfg(target_os = "linux")]
     fn predicted_wait(
         &self,
@@ -542,13 +555,17 @@ impl ParkMode {
         frame: &Pending,
         last_completion: Option<Instant>,
     ) -> ParkAction {
-        if !matches!(self, Self::Predictive { .. }) {
+        let Self::Predictive { integrated, .. } = *self else {
+            return ParkAction::Land;
+        };
+        let expected_us = durations_ns[frame.graph_index] / 1_000;
+        if expected_us == 0 && !integrated {
             return ParkAction::Land;
         }
         // A pipelined frame cannot start before the preceding frame completes.
         let start = frame.dispatched.max(last_completion.unwrap_or(frame.dispatched));
         let elapsed_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        decide_park(elapsed_us, durations_ns[frame.graph_index] / 1_000)
+        decide_park(elapsed_us, expected_us)
     }
 
     fn wake(&self) -> Option<&CompletionWake> {
@@ -557,9 +574,9 @@ impl ParkMode {
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
             Self::Wfet(wake) => Some(wake),
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-            Self::Predictive { wfe_wake } => wfe_wake.as_ref(),
+            Self::Predictive { wfe_wake, .. } => wfe_wake.as_ref(),
             #[cfg(all(not(target_arch = "aarch64"), target_os = "linux"))]
-            Self::Predictive {} => None,
+            Self::Predictive { .. } => None,
         }
     }
 }
@@ -1392,11 +1409,11 @@ impl GraphExecutor {
         } else {
             None
         };
-        let graph_count = manifest.graphs.len();
         #[cfg(target_os = "linux")]
-        let park_mode = if model.is_integrated(manifest.device)? {
+        let park_mode = {
+            let integrated = model.is_integrated(manifest.device)?;
             #[cfg(target_arch = "aarch64")]
-            {
+            if integrated {
                 if host_wait::wfxt_available() {
                     let word = copy.mapped_host_buffer(64)?;
                     let device = copy.mapped_address(&word)?;
@@ -1409,29 +1426,36 @@ impl GraphExecutor {
                     } else {
                         None
                     };
-                    ParkMode::Predictive { wfe_wake }
+                    ParkMode::Predictive {
+                        integrated: true,
+                        wfe_wake,
+                    }
+                }
+            } else {
+                ParkMode::Predictive {
+                    integrated: false,
+                    wfe_wake: None,
                 }
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
-                ParkMode::Predictive {}
+                ParkMode::Predictive { integrated }
             }
-        } else {
-            ParkMode::Spin
         };
         #[cfg(not(target_os = "linux"))]
         let park_mode = ParkMode::Spin;
         #[cfg(target_os = "linux")]
         let graph_duration_ns = if matches!(park_mode, ParkMode::Predictive { .. }) {
-            vec![0; graph_count]
+            manifest
+                .graphs
+                .iter()
+                .map(|graph| graph.estimated_duration_ns)
+                .collect()
         } else {
             Vec::new()
         };
         #[cfg(not(target_os = "linux"))]
-        let graph_duration_ns = {
-            let _ = graph_count;
-            Vec::new()
-        };
+        let graph_duration_ns = Vec::new();
         let engram = manifest
             .engram
             .clone()
@@ -1706,9 +1730,10 @@ impl GraphExecutor {
             && (!grammar_constrained
                 || resources.frames.iter().all(|frame| frame.pending.is_none()))
     }
-    /// On integrated Linux SoCs, wait briefly for the oldest pending frame so the CPU does not
-    /// burn shared SoC power in a `sched_yield` spin loop. Discrete GPUs and non-Linux hosts
-    /// return `false` immediately to preserve minimum-latency spin-yield polling.
+    /// On Linux hosts, wait briefly for the oldest pending frame using hardware wait (`WFET`) on
+    /// supported integrated SoCs or bounded predictive OS sleeps (waking `PARK_LANDING_US` before
+    /// the EMA-predicted completion) on Linux GPUs so host worker and peer rank threads do not burn
+    /// CPU in `sched_yield` spin loops. Non-Linux hosts return `false` immediately.
     pub fn park(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -1739,6 +1764,7 @@ impl GraphExecutor {
                 ParkMode::Predictive {
                     #[cfg(target_arch = "aarch64")]
                     wfe_wake,
+                    ..
                 } => {
                     match resources.park_mode.predicted_wait(
                         &self.graph_duration_ns, pending, self.last_completion_at,
@@ -1785,12 +1811,16 @@ impl GraphExecutor {
             .min_by_key(|pending| pending.fence)
     }
 
-    /// Only predictive parking can lend its sleep interval to a socket wait.
+    /// Only integrated-SoC predictive parking lends its sleep interval to multi-host socket waits;
+    /// discrete GPUs keep socket polling sleep-free to avoid adding `ppoll` latency on peer handoff.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn park_sleep_hint(&self) -> Option<std::time::Duration> {
         #[cfg(target_os = "linux")]
         {
             let resources = self.resources.as_ref()?;
+            if !matches!(resources.park_mode, ParkMode::Predictive { integrated: true, .. }) {
+                return None;
+            }
             let pending = Self::oldest_pending(resources)?;
             match resources.park_mode.predicted_wait(
                 &self.graph_duration_ns, pending, self.last_completion_at,
@@ -1801,6 +1831,61 @@ impl GraphExecutor {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            None
+        }
+    }
+
+    /// Park hook for multi-process `ParallelRankEngine`: delegates to [`Self::park`] only on
+    /// integrated SoCs (`Wfet` / `Predictive { integrated: true }`) so discrete Linux GPUs stay
+    /// 100% sleep-free in `parallel.rs` instead of falling through from `park_sleep_hint() == None`
+    /// into uninterruptible `std::thread::sleep`.
+    pub(super) fn park_integrated_only(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(resources) = self.resources.as_ref() else {
+                return false;
+            };
+            if !resources.park_mode.allows_parallel_park() {
+                return false;
+            }
+        }
+        self.park()
+    }
+
+    /// Bounded wait slice for in-process peer `rank_loop` condvar parking while frames are in
+    /// flight. Unlike [`Self::park`], callers wait on `DispatchRing::idle_wake` so rank zero's
+    /// pipelined `Prepare` or `Drain` wakes peers immediately instead of sleeping out the slice.
+    pub(super) fn park_wait_budget(&self) -> Option<std::time::Duration> {
+        #[cfg(target_os = "linux")]
+        {
+            let resources = self.resources.as_ref()?;
+            let pending = Self::oldest_pending(resources)?;
+            match &resources.park_mode {
+                ParkMode::Spin => None,
+                #[cfg(target_arch = "aarch64")]
+                ParkMode::Wfet(wake) => {
+                    let word = wake.word.address() as *const u32;
+                    // SAFETY: The mapped word is live, aligned and written only by the copy stream.
+                    let seen = unsafe { std::sync::atomic::AtomicU32::from_ptr(word as *mut u32) }
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if (seen.wrapping_sub(pending.fence.0 as u32) as i32) >= 0 {
+                        return None;
+                    }
+                    Some(std::time::Duration::from_micros(WFET_PARK_LIMIT_US))
+                }
+                ParkMode::Predictive { .. } => {
+                    match resources.park_mode.predicted_wait(
+                        &self.graph_duration_ns, pending, self.last_completion_at,
+                    ) {
+                        ParkAction::Sleep(duration) => Some(duration),
+                        ParkAction::Land => None,
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &self.resources;
             None
         }
     }
@@ -3490,14 +3575,36 @@ mod confidence_tests {
             fence: Fence(2), graph_index: 0, blocks_following: false,
             dispatched: Instant::now(), queued: true,
         };
-        let predictive = ParkMode::Predictive {
+        let integrated_predictive = ParkMode::Predictive {
+            integrated: true,
+            #[cfg(target_arch = "aarch64")]
+            wfe_wake: None,
+        };
+        let discrete_predictive = ParkMode::Predictive {
+            integrated: false,
             #[cfg(target_arch = "aarch64")]
             wfe_wake: None,
         };
         for duration in [0, 120_000_000] {
-            assert_eq!(ParkMode::Spin.predicted_wait(&[duration], &pending, None), ParkAction::Land);
-            assert!(matches!(predictive.predicted_wait(&[duration], &pending, None), ParkAction::Sleep(_)));
+            assert_eq!(
+                ParkMode::Spin.predicted_wait(&[duration], &pending, None),
+                ParkAction::Land
+            );
+            assert!(matches!(
+                integrated_predictive.predicted_wait(&[duration], &pending, None),
+                ParkAction::Sleep(_)
+            ));
         }
+        // Unmeasured graphs on discrete GPUs spin-land instead of paying a blind 250 us sleep;
+        // measured long graphs still enter bounded predictive sleeps.
+        assert_eq!(
+            discrete_predictive.predicted_wait(&[0], &pending, None),
+            ParkAction::Land
+        );
+        assert!(matches!(
+            discrete_predictive.predicted_wait(&[120_000_000], &pending, None),
+            ParkAction::Sleep(_)
+        ));
     }
 
     #[test]
@@ -3699,6 +3806,53 @@ mod confidence_tests {
         }
         assert_eq!(word32.0.load(Ordering::Acquire), 11);
         writer32.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discrete_predictive_park_lands_cold_graphs_and_cruises_warm_graphs() {
+        let pending = Pending {
+            logprobs: 0,
+            logprob_width: 0,
+            logprob_token_ids: Vec::new(),
+            prompt_rows: 0,
+            fence: Fence(1),
+            graph_index: 0,
+            blocks_following: false,
+            dispatched: Instant::now(),
+            queued: false,
+        };
+        let discrete = ParkMode::Predictive {
+            integrated: false,
+            #[cfg(target_arch = "aarch64")]
+            wfe_wake: None,
+        };
+        let integrated = ParkMode::Predictive {
+            integrated: true,
+            #[cfg(target_arch = "aarch64")]
+            wfe_wake: None,
+        };
+        // Unmeasured (cold) graphs spin-land on discrete GPUs instead of sleeping 250 us,
+        // while integrated SoCs keep the fallback sleep.
+        assert_eq!(discrete.predicted_wait(&[0], &pending, None), ParkAction::Land);
+        assert_eq!(
+            integrated.predicted_wait(&[0], &pending, None),
+            ParkAction::Sleep(std::time::Duration::from_micros(PARK_FALLBACK_SLEEP_US))
+        );
+        // Warm or manifest-seeded durations cruise in bounded 500 us slices on both.
+        let warm = [120_000_000u64];
+        assert_eq!(
+            discrete.predicted_wait(&warm, &pending, None),
+            ParkAction::Sleep(std::time::Duration::from_micros(PARK_MAX_SLEEP_US))
+        );
+        assert_eq!(
+            integrated.predicted_wait(&warm, &pending, None),
+            ParkAction::Sleep(std::time::Duration::from_micros(PARK_MAX_SLEEP_US))
+        );
+        // Multi-process parallel.rs remains sleep-free on discrete GPUs (#847).
+        assert!(!discrete.allows_parallel_park());
+        assert!(!ParkMode::Spin.allows_parallel_park());
+        assert!(integrated.allows_parallel_park());
     }
 
     #[test]

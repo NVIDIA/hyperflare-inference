@@ -898,11 +898,15 @@ impl TransferScheduler {
     }
 
     /// A batch must stop at the first incompatible DMA, not skip it or take its bounce slot.
+    #[inline]
     pub(super) fn pop_next_dma_if(
         &mut self,
         accept: impl FnOnce(&InflightDma) -> bool,
     ) -> Option<InflightDma> {
-        if self.state != ChannelState::Running || self.inflight_dma.len() >= self.max_total_dma {
+        if self.state != ChannelState::Running
+            || self.inflight_dma.len() >= self.max_total_dma
+            || self.queued_dma_count() == 0
+        {
             return None;
         }
         let bg_used = self.bg_dma_inflight();
@@ -1046,8 +1050,12 @@ impl TransferScheduler {
     ///
     /// Background D2H transfers yield while any `Demand` H2D DMA is active so eviction copies
     /// never compete with latency-critical H2D demand loads.
+    #[inline]
     pub fn pop_next_d2h(&mut self) -> Option<InflightD2h> {
-        if self.state != ChannelState::Running || self.inflight_d2h.len() >= self.max_d2h {
+        if self.state != ChannelState::Running
+            || self.inflight_d2h.len() >= self.max_d2h
+            || self.queued_d2h_count() == 0
+        {
             return None;
         }
         let dem_dma_active = self.dem_dma_inflight() > 0;
