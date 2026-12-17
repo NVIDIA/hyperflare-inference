@@ -42,12 +42,14 @@ fn invalid_audio(message: impl Into<String>) -> Error {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum AudioSettings {
     Gemma4(Gemma4AudioSettings),
+    FishOmni(FishOmniAudioSettings),
 }
 
 impl AudioSettings {
     pub fn preparation_kind(&self) -> crate::model::contract::AudioPreparationKind {
         match self {
             Self::Gemma4(_) => crate::model::contract::AudioPreparationKind::Gemma4,
+            Self::FishOmni(_) => crate::model::contract::AudioPreparationKind::FishOmni,
         }
     }
 }
@@ -94,6 +96,56 @@ impl Gemma4AudioSettings {
         }
         if !self.mel_floor.is_finite() || self.mel_floor <= 0.0 {
             return Err("invalid audio mel_floor".into());
+        }
+        if self.max_audio_tokens == 0 {
+            return Err("invalid audio max_audio_tokens".into());
+        }
+        Ok(())
+    }
+}
+
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FishOmniAudioSettings {
+    pub sample_rate_hz: u32,
+    pub frame_length: u32,
+    pub hop_length: u32,
+    pub fft_length: u32,
+    pub n_mels: u32,
+    pub pad_multiple: u32,
+    pub dynamic_range: f32,
+    pub norm_offset: f32,
+    pub norm_scale: f32,
+    pub max_audio_tokens: u32,
+}
+
+impl FishOmniAudioSettings {
+    pub fn validate(&self) -> Result<()> {
+        if !(MIN_SAMPLE_RATE_HZ..=MAX_SAMPLE_RATE_HZ).contains(&self.sample_rate_hz) {
+            return Err("invalid audio sample_rate_hz".into());
+        }
+        if self.frame_length == 0
+            || self.hop_length == 0
+            || self.fft_length < 2
+            || self.fft_length < self.frame_length
+            || self.fft_length > 65_536
+        {
+            return Err("invalid fish_omni STFT frame, hop, or FFT geometry".into());
+        }
+        if self.n_mels == 0 || self.n_mels > 1024 {
+            return Err("invalid audio mel filterbank bin count".into());
+        }
+        if self.pad_multiple == 0 {
+            return Err("invalid fish_omni pad_multiple".into());
+        }
+        if !self.dynamic_range.is_finite()
+            || self.dynamic_range <= 0.0
+            || !self.norm_offset.is_finite()
+            || !self.norm_scale.is_finite()
+            || self.norm_scale <= 0.0
+        {
+            return Err("invalid fish_omni normalization parameters".into());
         }
         if self.max_audio_tokens == 0 {
             return Err("invalid audio max_audio_tokens".into());
@@ -175,6 +227,22 @@ impl AudioProcessor {
                 );
                 (window, mel_filters)
             }
+            AudioSettings::FishOmni(cfg) => {
+                cfg.validate()?;
+                if cfg.n_mels as usize != capabilities.mel_bins {
+                    return Err("audio frontend n_mels differs from prepared AudioCapacity.mel_bins".into());
+                }
+                let window = periodic_hann_window(cfg.frame_length as usize);
+                let num_freq_bins = cfg.fft_length as usize / 2 + 1;
+                let mel_filters = slaney_mel_filter_bank(
+                    num_freq_bins,
+                    cfg.n_mels as usize,
+                    0.0,
+                    cfg.sample_rate_hz as f64 * 0.5,
+                    cfg.sample_rate_hz as f64,
+                );
+                (window, mel_filters)
+            }
         };
         Ok(Self {
             settings,
@@ -196,6 +264,9 @@ impl AudioProcessor {
             AudioSettings::Gemma4(cfg) => self
                 .gemma4_geometry(cfg, parsed.num_source_samples, parsed.sample_rate_hz)
                 .map(|(_, geometry)| geometry),
+            AudioSettings::FishOmni(cfg) => self
+                .fish_omni_geometry(cfg, parsed.num_source_samples, parsed.sample_rate_hz)
+                .map(|(_, geometry)| geometry),
         }
     }
 
@@ -207,6 +278,12 @@ impl AudioProcessor {
                     self.gemma4_geometry(cfg, parsed.num_source_samples, parsed.sample_rate_hz)?;
                 let clip = decode_wav_samples(&parsed)?;
                 self.extract_gemma4_validated(cfg, &clip, num_samples, geometry)
+            }
+            AudioSettings::FishOmni(cfg) => {
+                let (num_samples, geometry) =
+                    self.fish_omni_geometry(cfg, parsed.num_source_samples, parsed.sample_rate_hz)?;
+                let clip = decode_wav_samples(&parsed)?;
+                self.extract_fish_omni_validated(cfg, &clip, num_samples, geometry)
             }
         }
     }
@@ -236,6 +313,11 @@ impl AudioProcessor {
                 let (num_samples, geometry) =
                     self.gemma4_geometry(cfg, clip.samples.len(), clip.sample_rate_hz)?;
                 self.extract_gemma4_validated(cfg, clip, num_samples, geometry)
+            }
+            AudioSettings::FishOmni(cfg) => {
+                let (num_samples, geometry) =
+                    self.fish_omni_geometry(cfg, clip.samples.len(), clip.sample_rate_hz)?;
+                self.extract_fish_omni_validated(cfg, clip, num_samples, geometry)
             }
         }
     }
@@ -375,6 +457,182 @@ enum WavSampleFormat {
     Float32,
 }
 
+impl AudioProcessor {
+    fn fish_omni_geometry(
+        &self,
+        cfg: &FishOmniAudioSettings,
+        source_samples: usize,
+        sample_rate_hz: u32,
+    ) -> Result<(usize, AudioGeometry)> {
+        let frame_length = cfg.frame_length as usize;
+        let hop_length = cfg.hop_length as usize;
+        let fft_length = cfg.fft_length as usize;
+        let pad_multiple = cfg.pad_multiple as usize;
+        let num_samples = expected_resampled_len(source_samples, sample_rate_hz, cfg.sample_rate_hz)?;
+        let mut padded_len = num_samples.max(fft_length);
+        if pad_multiple > 1 {
+            let rem = padded_len % pad_multiple;
+            if rem != 0 {
+                padded_len = padded_len
+                    .checked_add(pad_multiple - rem)
+                    .ok_or_else(|| invalid_audio("audio length overflows"))?;
+            }
+        }
+        padded_len = padded_len.max(fft_length);
+        let raw_frames = if padded_len < frame_length {
+            0
+        } else {
+            (padded_len - frame_length) / hop_length + 1
+        };
+        // Whisper/Fish convention: drop final STFT frame when > 1 frame.
+        let num_frames = if raw_frames > 1 { raw_frames - 1 } else { raw_frames };
+        if num_frames == 0 {
+            return Err(invalid_audio("audio clip is too short to produce a Mel frame"));
+        }
+        let max_frames = *self
+            .capabilities
+            .frame_capacities
+            .last()
+            .ok_or("audio capabilities lack frame capacities")?;
+        if num_frames > max_frames {
+            return Err(Error::admission(
+                AdmissionError::Context,
+                format!(
+                    "audio clip has {num_frames} Mel frames, exceeding the prepared limit of {max_frames}",
+                ),
+            ));
+        }
+        let tokens = fish_omni_output_tokens(num_frames);
+        if tokens > cfg.max_audio_tokens as usize || tokens > self.capabilities.features_per_request
+        {
+            return Err(Error::admission(
+                AdmissionError::Context,
+                format!(
+                    "audio clip requires {tokens} audio tokens, exceeding the prepared limit of {}",
+                    (cfg.max_audio_tokens as usize).min(self.capabilities.features_per_request)
+                ),
+            ));
+        }
+        Ok((
+            num_samples,
+            AudioGeometry {
+                frames: num_frames,
+                tokens,
+            },
+        ))
+    }
+
+    fn extract_fish_omni_validated(
+        &self,
+        cfg: &FishOmniAudioSettings,
+        clip: &AudioClip,
+        num_samples: usize,
+        geometry: AudioGeometry,
+    ) -> Result<ProcessedAudioClip> {
+        let frame_length = cfg.frame_length as usize;
+        let hop_length = cfg.hop_length as usize;
+        let fft_length = cfg.fft_length as usize;
+        let n_mels = cfg.n_mels as usize;
+        let pad_multiple = cfg.pad_multiple as usize;
+        let num_frames = geometry.frames;
+        let tokens = geometry.tokens;
+        let mut resampled = resample_to(&clip.samples, clip.sample_rate_hz, cfg.sample_rate_hz)?;
+        debug_assert_eq!(resampled.len(), num_samples);
+
+        let mut padded_len = resampled.len().max(fft_length);
+        if pad_multiple > 1 {
+            let rem = padded_len % pad_multiple;
+            if rem != 0 {
+                padded_len += pad_multiple - rem;
+            }
+        }
+        padded_len = padded_len.max(fft_length);
+        if resampled.len() < padded_len {
+            resampled.to_mut().resize(padded_len, 0.0f32);
+        }
+
+        let num_freq_bins = fft_length / 2 + 1;
+        // Precompute exact DFT cos/sin table for arbitrary (non-power-of-two) fft_length (e.g. 400).
+        let two_pi_over_n = 2.0 * std::f64::consts::PI / (fft_length as f64);
+        let mut cos_tbl = vec![0.0f64; num_freq_bins * frame_length];
+        let mut sin_tbl = vec![0.0f64; num_freq_bins * frame_length];
+        for k in 0..num_freq_bins {
+            let base = k * frame_length;
+            let freq = two_pi_over_n * (k as f64);
+            for j in 0..frame_length {
+                let angle = freq * (j as f64);
+                cos_tbl[base + j] = angle.cos();
+                sin_tbl[base + j] = angle.sin();
+            }
+        }
+
+        let mut mel_features = vec![0.0f32; num_frames * n_mels];
+        let mut windowed = vec![0.0f64; frame_length];
+        let mut power = vec![0.0f64; num_freq_bins];
+        let mut global_max = f64::NEG_INFINITY;
+
+        for frame_idx in 0..num_frames {
+            let frame_start = frame_idx * hop_length;
+            for j in 0..frame_length {
+                windowed[j] = (resampled[frame_start + j] as f64) * self.window[j];
+            }
+            for k in 0..num_freq_bins {
+                let base = k * frame_length;
+                let mut re = 0.0f64;
+                let mut im = 0.0f64;
+                for j in 0..frame_length {
+                    let x = windowed[j];
+                    re += x * cos_tbl[base + j];
+                    im -= x * sin_tbl[base + j];
+                }
+                power[k] = re * re + im * im;
+            }
+            let out_row = &mut mel_features[frame_idx * n_mels..(frame_idx + 1) * n_mels];
+            for (filter, out) in self.mel_filters.iter().zip(out_row.iter_mut()) {
+                let mut acc = 0.0f64;
+                for (offset, &w) in filter.weights.iter().enumerate() {
+                    acc += power[filter.first_bin + offset] * w;
+                }
+                let v = acc.max(1e-10).log10();
+                if v > global_max {
+                    global_max = v;
+                }
+                *out = v as f32;
+            }
+        }
+
+        let floor = (global_max - cfg.dynamic_range as f64) as f32;
+        let norm_offset = cfg.norm_offset;
+        let norm_scale = cfg.norm_scale;
+        for val in &mut mel_features {
+            *val = (val.max(floor) + norm_offset) / norm_scale;
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"flare-audio-fish-omni-v1\0");
+        hasher.update(cfg.sample_rate_hz.to_le_bytes());
+        hasher.update(cfg.frame_length.to_le_bytes());
+        hasher.update(cfg.hop_length.to_le_bytes());
+        hasher.update(cfg.fft_length.to_le_bytes());
+        hasher.update(cfg.n_mels.to_le_bytes());
+        hasher.update(cfg.pad_multiple.to_le_bytes());
+        hasher.update((num_frames as u64).to_le_bytes());
+        hasher.update((tokens as u64).to_le_bytes());
+        for &val in &mel_features {
+            hasher.update(val.to_le_bytes());
+        }
+        let identity: [u8; 32] = hasher.finalize().into();
+
+        Ok(ProcessedAudioClip {
+            geometry,
+            mel_features: Arc::from(mel_features),
+            identity,
+        })
+    }
+
+
+}
+
 struct ParsedWav<'a> {
     format: WavSampleFormat,
     channels: u16,
@@ -382,6 +640,96 @@ struct ParsedWav<'a> {
     block_align: u16,
     num_source_samples: usize,
     data: &'a [u8],
+
+}
+
+fn fish_omni_output_tokens(num_frames: usize) -> usize {
+    let leave = num_frames % 100;
+    let rem = if leave == 0 {
+        0
+    } else {
+        let f1 = (leave - 1) / 2 + 1;
+        let f2 = (f1 - 1) / 2 + 1;
+        (f2 - 1) / 2 + 1
+    };
+    (num_frames / 100) * 13 + rem
+}
+
+fn slaney_hz_to_mel(freq: f64) -> f64 {
+    let f_sp = 200.0 / 3.0;
+    let min_log_hz = 1000.0;
+    let min_log_mel = min_log_hz / f_sp;
+    let logstep = 6.4_f64.ln() / 27.0;
+    if freq >= min_log_hz {
+        min_log_mel + (freq / min_log_hz).ln() / logstep
+    } else {
+        freq / f_sp
+    }
+}
+
+fn slaney_mel_to_hz(mel: f64) -> f64 {
+    let f_sp = 200.0 / 3.0;
+    let min_log_hz = 1000.0;
+    let min_log_mel = min_log_hz / f_sp;
+    let logstep = 6.4_f64.ln() / 27.0;
+    if mel >= min_log_mel {
+        min_log_hz * (logstep * (mel - min_log_mel)).exp()
+    } else {
+        f_sp * mel
+    }
+}
+
+fn slaney_mel_filter_bank(
+    num_freq_bins: usize,
+    n_mels: usize,
+    f_min: f64,
+    f_max: f64,
+    sample_rate: f64,
+) -> Vec<MelFilter> {
+    let nyquist = sample_rate * 0.5;
+    let all_freqs: Vec<f64> = (0..num_freq_bins)
+        .map(|i| nyquist * (i as f64) / ((num_freq_bins - 1) as f64))
+        .collect();
+    let m_min = slaney_hz_to_mel(f_min);
+    let m_max = slaney_hz_to_mel(f_max);
+    let f_pts: Vec<f64> = (0..n_mels + 2)
+        .map(|i| slaney_mel_to_hz(m_min + (m_max - m_min) * (i as f64) / ((n_mels + 1) as f64)))
+        .collect();
+
+    let mut filters = Vec::with_capacity(n_mels);
+    for m in 0..n_mels {
+        let f_left = f_pts[m];
+        let f_center = f_pts[m + 1];
+        let f_right = f_pts[m + 2];
+        let enorm = 2.0 / (f_right - f_left);
+        let mut first_bin = None;
+        let mut last_bin = 0usize;
+        let mut dense = vec![0.0f64; num_freq_bins];
+        for (k, &freq) in all_freqs.iter().enumerate() {
+            let down = (freq - f_left) / (f_center - f_left);
+            let up = (f_right - freq) / (f_right - f_center);
+            let w = down.min(up).max(0.0) * enorm;
+            if w > 0.0 {
+                if first_bin.is_none() {
+                    first_bin = Some(k);
+                }
+                last_bin = k;
+                dense[k] = w;
+            }
+        }
+        if let Some(first) = first_bin {
+            filters.push(MelFilter {
+                first_bin: first,
+                weights: dense[first..=last_bin].to_vec(),
+            });
+        } else {
+            filters.push(MelFilter {
+                first_bin: 0,
+                weights: Vec::new(),
+            });
+        }
+    }
+    filters
 }
 
 fn parse_wav_header(bytes: &[u8]) -> Result<ParsedWav<'_>> {
@@ -1411,5 +1759,42 @@ pub(crate) mod tests {
             proc.process_wav(&nan_wav).unwrap_err(),
             Error::Admission(AdmissionError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn fish_omni_geometry_and_mel_extraction() {
+        let settings = AudioSettings::FishOmni(FishOmniAudioSettings {
+            sample_rate_hz: 16_000,
+            frame_length: 400,
+            hop_length: 160,
+            fft_length: 400,
+            n_mels: 128,
+            pad_multiple: 640,
+            dynamic_range: 8.0,
+            norm_offset: 4.0,
+            norm_scale: 4.0,
+            max_audio_tokens: 390,
+        });
+        let caps = crate::model::AudioCapabilities {
+            feature_slots: 2,
+            features_per_request: 390,
+            max_clips: 4,
+            frames_per_feature: 4,
+            frame_capacities: vec![100, 500, 3000],
+            mel_bins: 128,
+        };
+        let proc = AudioProcessor::load(settings, caps).expect("fish_omni load");
+        // 1.0s at 16 kHz -> 97 mel frames -> 13 tokens (matching FishAudioFeatureExtractor)
+        let samples: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        let out = proc
+            .process_pcm(&AudioClip {
+                sample_rate_hz: 16_000,
+                samples,
+            })
+            .expect("fish_omni extract");
+        assert_eq!(out.geometry.frames, 97);
+        assert_eq!(out.geometry.tokens, 13);
+        assert_eq!(out.mel_features.len(), 97 * 128);
+        assert!(out.mel_features.iter().all(|v| v.is_finite()));
     }
 }

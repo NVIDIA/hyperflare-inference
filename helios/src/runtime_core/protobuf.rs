@@ -257,6 +257,18 @@ pub(super) fn frontend_settings_for(
                     "mel_floor": config.mel_floor,
                     "max_audio_tokens": config.max_audio_tokens,
                 }}),
+                Profile::FishOmni(config) => serde_json::json!({"fish_omni": {
+                    "sample_rate_hz": config.sample_rate_hz,
+                    "frame_length": config.frame_length,
+                    "hop_length": config.hop_length,
+                    "fft_length": config.fft_length,
+                    "n_mels": config.n_mels,
+                    "pad_multiple": config.pad_multiple,
+                    "dynamic_range": config.dynamic_range,
+                    "norm_offset": config.norm_offset,
+                    "norm_scale": config.norm_scale,
+                    "max_audio_tokens": config.max_audio_tokens,
+                }}),
             })
         })
         .transpose()?;

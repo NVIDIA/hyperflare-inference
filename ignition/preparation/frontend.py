@@ -48,6 +48,7 @@ IMAGE_PROFILES = frozenset({
 
 AUDIO_PROFILES = frozenset({
     "gemma4",
+    "fish_omni",
 })
 
 _EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
@@ -350,6 +351,27 @@ def audio_settings(profile: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(f"unsupported audio preprocessing profile {profile!r}")
     if not isinstance(payload, Mapping):
         raise ValueError("audio settings payload must be a mapping")
+    if profile == "fish_omni":
+        int_keys = ("sample_rate_hz", "frame_length", "hop_length", "fft_length", "n_mels", "pad_multiple", "max_audio_tokens")
+        float_keys = ("dynamic_range", "norm_offset", "norm_scale")
+        if set(payload) != set(int_keys) | set(float_keys):
+            raise ValueError("unsupported fish_omni audio payload fields")
+        ints = {key: _validate_positive_int(payload[key], key) for key in int_keys}
+        if not (1_000 <= ints["sample_rate_hz"] <= 384_000):
+            raise ValueError("unsupported audio processor sample_rate_hz")
+        if not (2 <= ints["fft_length"] <= 65_536) or ints["fft_length"] < ints["frame_length"]:
+            raise ValueError("unsupported audio processor fft_length")
+        if ints["n_mels"] > 1024:
+            raise ValueError("unsupported audio processor n_mels")
+        floats = {}
+        for key in float_keys:
+            raw = payload[key]
+            if type(raw) not in (int, float) or not math.isfinite(raw):
+                raise ValueError("unsupported audio processor float parameter")
+            floats[key] = float(raw)
+        if floats["dynamic_range"] <= 0.0 or floats["norm_scale"] <= 0.0:
+            raise ValueError("unsupported fish_omni dynamic_range or norm_scale")
+        return {profile: {**ints, **floats}}
     int_keys = ("sample_rate_hz", "frame_length", "hop_length", "fft_length", "n_mels", "max_audio_tokens")
     float_keys = ("min_frequency", "max_frequency", "mel_floor")
     if set(payload) != set(int_keys) | set(float_keys):

@@ -662,6 +662,19 @@ pub(super) fn audio_json(
                 "mel_floor": c.mel_floor,
                 "max_audio_tokens": c.max_audio_tokens,
             }),
+            Profile::FishOmni(c) => json!({
+                "profile": "fish_omni",
+                "sample_rate_hz": c.sample_rate_hz,
+                "frame_length": c.frame_length,
+                "hop_length": c.hop_length,
+                "fft_length": c.fft_length,
+                "n_mels": c.n_mels,
+                "pad_multiple": c.pad_multiple,
+                "dynamic_range": c.dynamic_range,
+                "norm_offset": c.norm_offset,
+                "norm_scale": c.norm_scale,
+                "max_audio_tokens": c.max_audio_tokens,
+            }),
         }
     });
     json!({

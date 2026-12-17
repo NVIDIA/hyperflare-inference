@@ -554,6 +554,7 @@ enum ImageLayoutKind {
 enum AudioPreparationKind {
   AUDIO_PREPARATION_UNSPECIFIED = 0;
   GEMMA4_AUDIO_PREPARATION = 1;
+  FISH_OMNI_AUDIO_PREPARATION = 2;
 }
 message ToolParser {
   ToolParserKind kind = 1;
@@ -727,6 +728,7 @@ message MimoImageSettings {
 message AudioSettings {
   oneof profile {
     Gemma4AudioSettings gemma4 = 1;
+    FishOmniAudioSettings fish_omni = 2;
   }
 }
 message Gemma4AudioSettings {
@@ -739,6 +741,18 @@ message Gemma4AudioSettings {
   float max_frequency = 7;
   float mel_floor = 8;
   uint32 max_audio_tokens = 9;
+}
+message FishOmniAudioSettings {
+  uint32 sample_rate_hz = 1;
+  uint32 frame_length = 2;
+  uint32 hop_length = 3;
+  uint32 fft_length = 4;
+  uint32 n_mels = 5;
+  uint32 pad_multiple = 6;
+  float dynamic_range = 7;
+  float norm_offset = 8;
+  float norm_scale = 9;
+  uint32 max_audio_tokens = 10;
 }
 message Engram {
   // Raw token ID to normalized vocabulary ID; normalization runs only during preparation.
