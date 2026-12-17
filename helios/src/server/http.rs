@@ -913,8 +913,8 @@ pub(super) async fn start_generation(
                                 stop_sequence,
                             )?;
                             if protocol == Protocol::Chat
+                                && observation.writes_finish()
                                 && final_frames.iter().any(|frame| frame.done)
-                                && (observation.token_ids || observation.timestamps)
                             {
                                 let cached = encoder.cached_tokens();
                                 for frame in &mut final_frames {

@@ -76,7 +76,7 @@ impl TokenAutomaton {
         }
 
         let mut extra_edges = Vec::new();
-        for (idx, edges) in raw_edges.iter_mut().enumerate() {
+        for (idx, edges) in raw_edges.iter().enumerate() {
             let len = edges.len();
             debug_assert!(len <= u8::MAX as usize);
             states[idx].edge_len = len as u8;
@@ -84,7 +84,6 @@ impl TokenAutomaton {
                 states[idx].single_token = edges[0].0;
                 states[idx].single_next = edges[0].1;
             } else if len > 1 {
-                edges.sort_unstable_by_key(|&(token, _)| token);
                 states[idx].edge_start = extra_edges.len() as u16;
                 extra_edges.extend_from_slice(edges);
             }
@@ -195,6 +194,7 @@ impl TokenStops {
         })
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, token: u32) -> (Vec<u32>, bool) {
         let mut visible = Vec::new();
         let matched = self.push_into(token, &mut visible);
