@@ -190,6 +190,7 @@ pub(super) struct Decoder<'a, P: ModelOutput> {
     attribute_content: bool,
     next_entries: Vec<super::token_spans::ReturnedLogprob>,
     pending_entries: Vec<super::token_spans::ReturnedLogprob>,
+    pruned_bytes: usize,
     text_bytes: usize,
     reasoning_tokens: u32,
     unattributed_tokens: u32,
@@ -216,6 +217,7 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
             attribute_content: false,
             next_entries: vec![],
             pending_entries: vec![],
+            pruned_bytes: 0,
             text_bytes: 0,
             reasoning_tokens: 0,
             unattributed_tokens: 0,
@@ -463,7 +465,11 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
             }
             result.push(event);
         }
-        self.pending_entries.retain(|entry| entry.start >= consumed);
+        // A buffered tool call can hold the same watermark for many tokens.
+        if consumed > self.pruned_bytes {
+            self.pending_entries.retain(|entry| entry.start >= consumed);
+            self.pruned_bytes = consumed;
+        }
         result
     }
 

@@ -34,6 +34,8 @@ pub enum Candidate {
     InJsonString,
     /// Apparent closing tag appeared inside an open non-JSON argument value.
     IncompleteValue,
+    /// A malformed closed non-strict envelope can become unconstrained content.
+    RawContent,
 }
 
 pub trait ToolDialect {
@@ -46,6 +48,10 @@ pub trait ToolDialect {
     /// True when the entire tool body is a single JSON value, so `TaggedTools` tracks
     /// JSON string boundaries incrementally in O(n) rather than rescanning from byte 0.
     const JSON_BODY: bool = false;
+    /// True when `parse_candidate` may return `Candidate::RawContent` for closed
+    /// malformed non-strict envelopes so `TaggedOutput` retains byte spans while
+    /// buffering the tool envelope.
+    const RAW_CONTENT_FALLBACK: bool = false;
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>>;
     /// Evaluates whether `body` before a candidate closing tag completes a call,
     /// sits inside an open JSON string (`Candidate::InJsonString`), or sits inside
@@ -338,7 +344,7 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
         if self.buffer.len() > 1024 * 1024 {
             return Err("tool call exceeds the 1 MiB parser bound".into());
         }
-        let calls = loop {
+        let events = loop {
             if self.in_json_string {
                 while self.search_from < self.buffer.len() {
                     let b = self.buffer.as_bytes()[self.search_from];
@@ -425,14 +431,23 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
                     self.in_value = false;
                     self.escaped = false;
                     self.outer_closed = outer_closed;
-                    break calls;
+                    break self.emit_calls(calls);
+                }
+                Candidate::RawContent => {
+                    let raw: String = self.buffer.drain(..self.search_from).collect();
+                    self.search_from = 0;
+                    self.in_json_string = false;
+                    self.in_value = false;
+                    self.escaped = false;
+                    self.outer_closed = outer_closed;
+                    break vec![Event::Content(raw)];
                 }
                 Candidate::InJsonString => self.in_json_string = true,
                 Candidate::IncompleteValue => self.in_value = true,
             }
         };
         Ok(Progress {
-            events: self.emit_calls(calls),
+            events,
             remainder: Some(std::mem::take(&mut self.buffer)),
         })
     }
@@ -476,6 +491,7 @@ pub struct TaggedOutput<D: ToolDialect> {
     tool_close: String,
     reasoning: ThinkReasoning<D>,
     tool: Option<TaggedTools<D>>,
+    tool_origin: Option<(usize, String)>,
     calls: usize,
     finishing: bool,
     delimiter_tokens: Vec<(u32, String)>,
@@ -583,6 +599,10 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
                 tools: definitions,
                 index: 0,
             }),
+            tool_origin: (D::RAW_CONTENT_FALLBACK
+                && !config.structured
+                && config.start == OutputStart::ToolBody)
+                .then(|| (0, String::new())),
             calls: 0,
             finishing: false,
             delimiter_tokens: vec![],
@@ -608,8 +628,15 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
         self.spans.clone()
     }
     fn consumed_bytes(&self) -> usize {
-        // Nested reasoning/tool buffers cannot become content, even before their close marker.
-        self.received - self.buffer.len()
+        consumed_watermark(
+            self.received,
+            self.buffer.len(),
+            D::RAW_CONTENT_FALLBACK,
+            self.structured,
+            self.tool_origin.as_ref().map(|(start, _)| *start),
+            matches!(self.mode, Mode::Reasoning) && self.reasoning.tool_ends_reasoning,
+            self.reasoning.buffer.len(),
+        )
     }
     fn push(&mut self, input: Input<'_>) -> Result<Vec<Event>> {
         self.spans.clear();
@@ -661,7 +688,7 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
             self.buffer.clear();
             return match self.mode {
                 Mode::Reasoning => self.reasoning.finish(cause),
-                Mode::Tool => self.tool.as_mut().unwrap().finish(cause),
+                Mode::Tool => self.take_tool().finish(cause),
                 _ => Ok(vec![]),
             };
         }
@@ -671,7 +698,7 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
         match self.mode {
             Mode::Reasoning => output.extend(self.reasoning.finish(cause)?),
             Mode::Tool => {
-                let events = self.tool.as_mut().unwrap().finish(cause)?;
+                let events = self.take_tool().finish(cause)?;
                 self.calls += events
                     .iter()
                     .filter(|event| matches!(event, Event::ToolBegin { .. }))
@@ -692,6 +719,12 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
 }
 
 impl<D: ToolDialect> TaggedOutput<D> {
+    fn take_tool(&mut self) -> TaggedTools<D> {
+        self.mode = Mode::Content;
+        self.tool_origin = None;
+        self.tool.take().unwrap()
+    }
+
     fn parse(&mut self, text: &str) -> Result<Vec<Event>> {
         self.received += text.len();
         self.buffer.push_str(text);
@@ -727,23 +760,43 @@ impl<D: ToolDialect> TaggedOutput<D> {
                     } else {
                         self.tool.as_mut().unwrap().push(Input::Text(&text))?
                     };
-                    self.calls += progress
-                        .events
-                        .iter()
-                        .filter(|event| matches!(event, Event::ToolBegin { .. }))
-                        .count();
-                    output.extend(progress.events);
+                    if !reasoning {
+                        for event in progress.events {
+                            match event {
+                                Event::Content(_) if self.structured => {
+                                    return Err(
+                                        "malformed tool call under structured output".into()
+                                    );
+                                }
+                                Event::Content(body) => {
+                                    let (start, mut full) = self
+                                        .tool_origin
+                                        .take()
+                                        .ok_or("unexpected raw-content fallback without tool origin")?;
+                                    full.push_str(&body);
+                                    self.spans.push(Some(start..start + full.len()));
+                                    output.push(Event::Content(full));
+                                }
+                                other => {
+                                    if matches!(other, Event::ToolBegin { .. }) {
+                                        self.calls += 1;
+                                    }
+                                    output.push(other);
+                                }
+                            }
+                        }
+                    } else {
+                        output.extend(progress.events);
+                    }
                     let Some(remainder) = progress.remainder else {
                         return Ok(output);
                     };
                     self.buffer = remainder;
-                    self.mode = Mode::Content;
                     if reasoning {
+                        self.mode = Mode::Content;
                         self.trim_newlines = if self.reasoning.trim_wrap { 2 } else { 0 };
                     } else {
-                        let outer_closed =
-                            self.tool.as_ref().is_some_and(|tool| tool.outer_closed);
-                        self.tool = None;
+                        let outer_closed = self.take_tool().outer_closed;
                         self.outer_tool_pending = D::FUNCTION.is_some() && !outer_closed;
                     }
                 }
@@ -895,6 +948,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             self.spans.push(Some(start..start + prefix.len()));
                             output.push(Event::Content(prefix.to_owned()));
                         }
+                        let marker_start = self.received - self.buffer.len() + at;
                         self.buffer.drain(
                             ..at + if bare_function {
                                 0
@@ -906,6 +960,15 @@ impl<D: ToolDialect> TaggedOutput<D> {
                         );
                         self.mode = if tool { Mode::Tool } else { Mode::Reasoning };
                         if tool {
+                            self.tool_origin =
+                                (D::RAW_CONTENT_FALLBACK && !self.structured).then(|| {
+                                    let prefix = if bare_function {
+                                        String::new()
+                                    } else {
+                                        self.tool_open.clone()
+                                    };
+                                    (marker_start, prefix)
+                                });
                             self.tool = Some(TaggedTools {
                                 dialect: std::marker::PhantomData,
                                 buffer: String::new(),
@@ -1237,6 +1300,28 @@ fn declared_value(raw: &str, schema: Option<&Value>, depth: usize) -> Result<Dec
     Ok(Declared::NoMatch)
 }
 
+fn consumed_watermark(
+    received: usize,
+    buffer_len: usize,
+    raw_content_fallback: bool,
+    structured: bool,
+    tool_origin_start: Option<usize>,
+    reasoning_tool_ends: bool,
+    reasoning_buffer_len: usize,
+) -> usize {
+    let consumed = received - buffer_len;
+    if raw_content_fallback && !structured {
+        if let Some(start) = tool_origin_start {
+            return start;
+        }
+        // Reasoning can still hand an undecided opener back as tool text.
+        if reasoning_tool_ends {
+            return consumed - reasoning_buffer_len;
+        }
+    }
+    consumed
+}
+
 #[cfg(kani)]
 mod kani_proofs;
 
@@ -1289,6 +1374,11 @@ mod tests {
             })
             .collect();
         assert_eq!(indices, vec![1, 2]);
+        assert!(parser.finish(Termination::Eos).unwrap().is_empty());
+        assert_eq!(
+            parser.push(Input::Text("tail")).unwrap(),
+            [Event::Content("tail".into())]
+        );
 
         // Unconfirmed opener promoted at finish is rejected even if parse_eos would succeed.
         let mut undecided = TaggedOutput::<MultiCallDialect>::new(OutputConfig {
@@ -1316,6 +1406,7 @@ mod tests {
         assert!(tools.finish(Termination::Eos).is_err());
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn tagged_tools_advances_search_cursor_across_multi_kilobyte_streams() {
         use crate::output::chatml::FunctionTags;
@@ -1410,6 +1501,7 @@ mod tests {
         assert_eq!(actual_remainder, expected.remainder);
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn tagged_tools_recovers_from_closing_tags_inside_json_strings() {
         use crate::output::chatml::ChatMlOutput;
@@ -1474,6 +1566,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn tagged_json_advances_cursor_preserves_json_string_state_and_eos() {
         use crate::output::tagged_json::TaggedJson;

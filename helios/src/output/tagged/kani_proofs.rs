@@ -210,3 +210,82 @@ fn miss_search_cursor_preserves_split_closers_and_char_boundaries() {
     kani::cover!(next > search_from, "cursor advances on miss");
     kani::cover!(next == search_from, "cursor stays monotonic when suffix is short");
 }
+
+#[kani::proof]
+fn consumed_watermark_bounds_and_monotonic_transitions() {
+    let received: usize = kani::any();
+    let buffer_len: usize = kani::any();
+    let reasoning_len: usize = kani::any();
+    kani::assume(received <= 1024 * 1024);
+    kani::assume(buffer_len <= received);
+    kani::assume(reasoning_len <= received - buffer_len);
+
+    let fallback: bool = kani::any();
+    let structured: bool = kani::any();
+    let has_origin: bool = kani::any();
+    let origin_start: usize = kani::any();
+    kani::assume(!has_origin || origin_start <= received - buffer_len);
+    let reasoning_tool_ends: bool = kani::any();
+    // `tool_origin` is only populated in `Mode::Tool`, never in `Mode::Reasoning`.
+    kani::assume(!(has_origin && reasoning_tool_ends));
+
+    let wm = consumed_watermark(
+        received,
+        buffer_len,
+        fallback,
+        structured,
+        has_origin.then_some(origin_start),
+        reasoning_tool_ends,
+        reasoning_len,
+    );
+    let consumed = received - buffer_len;
+    assert!(wm <= consumed);
+    if !fallback || structured {
+        assert_eq!(wm, consumed);
+    } else if has_origin {
+        assert_eq!(wm, origin_start);
+    } else if reasoning_tool_ends {
+        assert_eq!(wm, consumed - reasoning_len);
+    } else {
+        assert_eq!(wm, consumed);
+    }
+
+    // Reasoning -> Content (remainder <= old reasoning_len) -> Tool (opener at `at` in remainder)
+    // must keep the watermark monotonically non-decreasing.
+    if fallback && !structured && reasoning_tool_ends {
+        let remainder_len: usize = kani::any();
+        let opener_at: usize = kani::any();
+        kani::assume(remainder_len <= reasoning_len);
+        kani::assume(opener_at <= remainder_len);
+        let content_wm = consumed_watermark(
+            received,
+            remainder_len,
+            true,
+            false,
+            None,
+            false,
+            0,
+        );
+        let marker_start = received - remainder_len + opener_at;
+        let tool_wm = consumed_watermark(
+            received,
+            remainder_len - opener_at,
+            true,
+            false,
+            Some(marker_start),
+            false,
+            0,
+        );
+        assert!(wm <= content_wm);
+        assert!(content_wm <= tool_wm);
+        assert!(tool_wm <= received);
+        kani::cover!(
+            wm < content_wm && content_wm < tool_wm,
+            "strictly advancing reasoning -> content -> tool watermark"
+        );
+    }
+    kani::cover!(
+        fallback && !structured && has_origin && wm < consumed,
+        "tool origin pins watermark below consumed"
+    );
+}
