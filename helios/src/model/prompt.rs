@@ -2083,4 +2083,119 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn fish_omni_audio_admission_validates_chunked_token_count_and_multi_clip_budget() {
+        use crate::cache::ConditioningEvent;
+        use crate::frontend::audio::{AudioGeometry, PreparedAudioInput, ProcessedAudioClip};
+        use crate::model::AudioCapabilities;
+        use crate::model::contract::{AudioPreparationKind, AudioTokenLayout};
+
+        let mut cfg = crate::model::tests::config();
+        cfg.contract.vision = crate::model::VisionCapabilities::disabled();
+        cfg.contract.frontend.image_tokens = None;
+        cfg.contract.frontend.audio_preparation = Some(AudioPreparationKind::FishOmni);
+        cfg.contract.frontend.audio_tokens = Some(AudioTokenLayout {
+            feature_token: 20,
+            start_token: None,
+            end_token: None,
+        });
+        cfg.contract.audio = AudioCapabilities {
+            feature_slots: 2,
+            features_per_request: 20,
+            max_clips: 4,
+            frames_per_feature: 4,
+            frame_capacities: vec![100, 500, 3000],
+            mel_bins: 128,
+        };
+        let make_clip = |id: u8,
+                         frames: usize,
+                         tokens: usize,
+                         token_span: std::ops::Range<usize>,
+                         feature_range: std::ops::Range<usize>| PreparedAudioInput {
+            clip: ProcessedAudioClip {
+                geometry: AudioGeometry { frames, tokens },
+                mel_features: std::sync::Arc::from(vec![0.0; frames * 128]),
+                identity: [id; 32],
+            },
+            token_span,
+            feature_range,
+        };
+
+        // 97 frames under FishOmni produces 13 tokens (NOT Gemma4's div_ceil(97, 4) == 25).
+        let mut ok_tokens = vec![1];
+        ok_tokens.extend(std::iter::repeat_n(20u32, 13));
+        ok_tokens.push(2);
+        let mut ok_idx = vec![-1i32];
+        ok_idx.extend(0..13i32);
+        ok_idx.push(-1);
+        let ok_data = PromptData {
+            positions: (0..ok_tokens.len()).map(|p| [p as i64; 3]).collect(),
+            vision_token_indices: vec![],
+            audio_token_indices: ok_idx,
+            spans: vec![],
+        };
+        validate_conditioned_audio_inputs(
+            &cfg,
+            &ok_tokens,
+            &ok_data,
+            &[make_clip(0x11, 97, 13, 1..14, 0..13)],
+            &[ConditioningEvent { position: 1, identity: [0x11; 32] }],
+        )
+        .unwrap();
+
+        // Reject Gemma4-style div_ceil(97, 4) == 25 under FishOmni.
+        let mut bad_tokens = vec![1];
+        bad_tokens.extend(std::iter::repeat_n(20u32, 25));
+        bad_tokens.push(2);
+        let mut bad_idx = vec![-1i32];
+        bad_idx.extend(0..25i32);
+        bad_idx.push(-1);
+        let bad_data = PromptData {
+            positions: (0..bad_tokens.len()).map(|p| [p as i64; 3]).collect(),
+            vision_token_indices: vec![],
+            audio_token_indices: bad_idx,
+            spans: vec![],
+        };
+        assert!(
+            validate_conditioned_audio_inputs(
+                &cfg,
+                &bad_tokens,
+                &bad_data,
+                &[make_clip(0x11, 97, 25, 1..26, 0..25)],
+                &[ConditioningEvent { position: 1, identity: [0x11; 32] }],
+            )
+            .is_err()
+        );
+
+        // Two clips of 97 frames (13 + 13 = 26 > features_per_request=20) must be rejected.
+        let mut two_tokens = vec![1];
+        two_tokens.extend(std::iter::repeat_n(20u32, 26));
+        two_tokens.push(2);
+        let mut two_idx = vec![-1i32];
+        two_idx.extend(0..26i32);
+        two_idx.push(-1);
+        let two_data = PromptData {
+            positions: (0..two_tokens.len()).map(|p| [p as i64; 3]).collect(),
+            vision_token_indices: vec![],
+            audio_token_indices: two_idx,
+            spans: vec![],
+        };
+        assert!(
+            validate_conditioned_audio_inputs(
+                &cfg,
+                &two_tokens,
+                &two_data,
+                &[
+                    make_clip(0x11, 97, 13, 1..14, 0..13),
+                    make_clip(0x22, 97, 13, 14..27, 13..26),
+                ],
+                &[
+                    ConditioningEvent { position: 1, identity: [0x11; 32] },
+                    ConditioningEvent { position: 14, identity: [0x22; 32] },
+                ],
+            )
+            .is_err()
+        );
+    }
 }

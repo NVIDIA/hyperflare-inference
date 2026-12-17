@@ -3801,7 +3801,10 @@ impl RequestScheduler {
             .last()
             .ok_or("audio is unsupported")?;
         let maximum_features = audio.features_per_request;
-        if frames.len() > audio.max_clips || total_features > maximum_features {
+        if frames.len() > audio.max_clips
+            || total_features == 0
+            || total_features > maximum_features
+        {
             return Err("audio clips exceed prepared feature storage".into());
         }
         let request = self.request_mut(handle)?;

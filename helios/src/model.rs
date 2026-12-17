@@ -125,6 +125,22 @@ pub struct AudioCapabilities {
     pub mel_bins: usize,
 }
 
+/// Convert Mel frame count to FishOmni/Qwen3-Omni audio tokens.
+/// Each 100-frame chunk (`2 * n_window`, `n_window = 50`) passes through three stride-2 Conv2d
+/// layers producing 13 tokens; `leave == 0` must be special-cased because Rust integer division
+/// truncates toward zero instead of flooring `-1 / 2` to `-1`.
+pub fn fish_omni_output_tokens(frames: usize) -> usize {
+    let leave = frames % 100;
+    let rem = if leave == 0 {
+        0
+    } else {
+        let f1 = (leave - 1) / 2 + 1;
+        let f2 = (f1 - 1) / 2 + 1;
+        (f2 - 1) / 2 + 1
+    };
+    (frames / 100) * 13 + rem
+}
+
 impl AudioCapabilities {
     pub fn disabled() -> Self {
         Self::default()
@@ -141,15 +157,7 @@ impl AudioCapabilities {
     ) -> usize {
         match preparation {
             Some(crate::model::contract::AudioPreparationKind::FishOmni) => {
-                let leave = frames % 100;
-                let rem = if leave == 0 {
-                    0
-                } else {
-                    let f1 = (leave - 1) / 2 + 1;
-                    let f2 = (f1 - 1) / 2 + 1;
-                    (f2 - 1) / 2 + 1
-                };
-                (frames / 100) * 13 + rem
+                fish_omni_output_tokens(frames)
             }
             _ => frames.div_ceil(self.frames_per_feature),
         }

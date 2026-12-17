@@ -174,9 +174,15 @@ def _qualified(label: str, noun: str) -> str:
     return f"{label} {noun}" if label else noun
 
 
-def _validate_positive_int(value: Any, name: str) -> int:
+def _validate_positive_int(value: Any, name: str, *, label: str = "image processor") -> int:
     if type(value) is not int or value <= 0:
-        raise ValueError(f"unsupported image processor {name}")
+        raise ValueError(f"unsupported {label} {name}")
+    return value
+
+
+def _validate_positive_uint32(value: Any, name: str, *, label: str = "audio processor") -> int:
+    if type(value) is not int or not 1 <= value < 2**32:
+        raise ValueError(f"unsupported {label} {name}")
     return value
 
 
@@ -356,9 +362,11 @@ def audio_settings(profile: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         float_keys = ("dynamic_range", "norm_offset", "norm_scale")
         if set(payload) != set(int_keys) | set(float_keys):
             raise ValueError("unsupported fish_omni audio payload fields")
-        ints = {key: _validate_positive_int(payload[key], key) for key in int_keys}
+        ints = {key: _validate_positive_uint32(payload[key], key) for key in int_keys}
         if not (1_000 <= ints["sample_rate_hz"] <= 384_000):
             raise ValueError("unsupported audio processor sample_rate_hz")
+        if ints["hop_length"] > ints["frame_length"]:
+            raise ValueError("unsupported audio processor hop_length")
         if not (2 <= ints["fft_length"] <= 65_536) or ints["fft_length"] < ints["frame_length"]:
             raise ValueError("unsupported audio processor fft_length")
         if ints["n_mels"] > 1024:

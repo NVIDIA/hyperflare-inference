@@ -347,3 +347,44 @@ def test_direct_packing_handles_audio_feature_bindings():
     uploads = {name: np.frombuffer(data, dtype=np.int32).tolist() for name, _off, data in pack(layout, step)}
     assert uploads["audio_feature_slot"] == [-1]
     assert uploads["audio_token_indices"] == [-1, -1, -1]
+
+
+def test_fish_omni_audio_settings_validation_and_protobuf_round_trip(tmp_path):
+    import json
+    import pytest
+    from google.protobuf import json_format
+    from ignition.preparation import frontend, runtime_core_pb2 as p
+
+    payload = dict(
+        sample_rate_hz=16000,
+        frame_length=400,
+        hop_length=160,
+        fft_length=400,
+        n_mels=128,
+        pad_multiple=640,
+        dynamic_range=8.0,
+        norm_offset=4.0,
+        norm_scale=4.0,
+        max_audio_tokens=390,
+    )
+    wrapped = frontend.audio_settings("fish_omni", payload)
+    assert wrapped["fish_omni"]["fft_length"] == 400
+    assert wrapped["fish_omni"]["pad_multiple"] == 640
+
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"bos_token": "<s>", "eos_token": "</s>"}))
+    fe = frontend.prepare_frontend(tmp_path, eos_token_ids=[1], audio={"fish_omni": payload})
+    msg = json_format.ParseDict(fe, p.FrontendSettings())
+    assert msg.audio.WhichOneof("profile") == "fish_omni"
+    assert msg.audio.fish_omni.fft_length == 400
+    assert msg.audio.fish_omni.pad_multiple == 640
+
+    for bad, match in (
+        ({**payload, "hop_length": 401}, "hop_length"),
+        ({**payload, "pad_multiple": 2**32}, "pad_multiple"),
+        ({**payload, "max_audio_tokens": 0}, "max_audio_tokens"),
+        ({**payload, "dynamic_range": 0.0}, "dynamic_range"),
+        ({**payload, "norm_scale": -1.0}, "norm_scale"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            frontend.audio_settings("fish_omni", bad)
+

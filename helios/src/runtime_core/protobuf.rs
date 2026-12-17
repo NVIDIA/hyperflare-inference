@@ -2745,7 +2745,7 @@ mod payload_tests {
         });
         let sc_bytes = sc.encode_to_vec();
         let sc_decoded = wire::ServingContract::decode(sc_bytes.as_slice()).unwrap();
-        let sc_json = serving_contract(sc_decoded, 4).unwrap();
+        let sc_json = serving_contract(sc_decoded.clone(), 4).unwrap();
         let parsed: PreparedContract =
             serde_json::from_value(sc_json["model_contract"].clone()).unwrap();
         assert!(parsed.audio.enabled());
@@ -2763,5 +2763,44 @@ mod payload_tests {
                 end_token: Some(258883),
             })
         );
+
+        // FishOmni audio preparation & settings round-trip
+        let mut fish_sc = sc_decoded;
+        let fish_fe = fish_sc.model_contract.as_mut().unwrap().frontend.as_mut().unwrap();
+        fish_fe.audio_preparation = Some(wire::AudioPreparationKind::FishOmniAudioPreparation as i32);
+        let fish_sc_bytes = fish_sc.encode_to_vec();
+        let fish_sc_decoded = wire::ServingContract::decode(fish_sc_bytes.as_slice()).unwrap();
+        let fish_json = serving_contract(fish_sc_decoded, 4).unwrap();
+        let fish_parsed: PreparedContract =
+            serde_json::from_value(fish_json["model_contract"].clone()).unwrap();
+        assert_eq!(
+            fish_parsed.frontend.audio_preparation,
+            Some(AudioPreparationKind::FishOmni)
+        );
+        let fish_frontend = wire::FrontendSettings {
+            eos_token_ids: vec![1],
+            audio: Some(wire::AudioSettings {
+                profile: Some(wire::audio_settings::Profile::FishOmni(
+                    wire::FishOmniAudioSettings {
+                        sample_rate_hz: 16_000,
+                        frame_length: 400,
+                        hop_length: 160,
+                        fft_length: 400,
+                        n_mels: 128,
+                        pad_multiple: 640,
+                        dynamic_range: 8.0,
+                        norm_offset: 4.0,
+                        norm_scale: 4.0,
+                        max_audio_tokens: 390,
+                    },
+                )),
+            }),
+            ..Default::default()
+        };
+        let fish_fe_bytes = fish_frontend.encode_to_vec();
+        let fish_fe_decoded = wire::FrontendSettings::decode(fish_fe_bytes.as_slice()).unwrap();
+        let fish_fe_json = frontend_settings_for(fish_fe_decoded, false).unwrap();
+        assert_eq!(fish_fe_json["audio"]["fish_omni"]["fft_length"], 400);
+        assert_eq!(fish_fe_json["audio"]["fish_omni"]["pad_multiple"], 640);
     }
 }
