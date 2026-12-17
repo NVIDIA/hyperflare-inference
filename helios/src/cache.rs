@@ -1038,6 +1038,29 @@ impl PrefixCheckpointCache {
             .sum()
     }
 
+    /// Counts device VRAM pages (`page_id < device_pages`) held by pinned checkpoints,
+    /// excluding `exclude_leaf` and its ancestor chain. An unknown leaf yields zero.
+    pub fn pinned_device_page_count_excluding(
+        &self,
+        device_pages: u32,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> usize {
+        let excluded: HashSet<CheckpointId> = match exclude_leaf {
+            Some(leaf) => {
+                let Ok(chain) = self.chain(leaf) else {
+                    return 0;
+                };
+                chain.into_iter().collect()
+            }
+            None => HashSet::new(),
+        };
+        self.nodes
+            .values()
+            .filter(|node| node.pins > 0 && !excluded.contains(&node.id))
+            .map(|node| node.tail_pages.iter().filter(|p| p.0 < device_pages).count())
+            .sum()
+    }
+
     /// Atomically replaces physical page IDs owned by an idle, unpinned, GPU-quiescent
     /// checkpoint after its KV planes have been copied to the destination page slots.
     pub fn remap_tail_pages(

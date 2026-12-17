@@ -513,10 +513,20 @@ drains offered checkpoints; `release_after_shutdown` drops tickets.
 ### 2.8 Worker integration
 
 `Worker` (`helios/src/server/runtime.rs`) runs `service_store` before planning
-each step: polling completions, applying inbound/outbound results, delivering
-logical eviction notices (including compaction lineage), refreshing recency via
-`reused`, submitting `store` (taking copy-out pins before the next admission),
-and retrying capacity deferrals after progress.
+when transfers, publications or admission waiters can affect the next step.
+Otherwise it can poll after submission. The worker applies inbound and outbound
+results, delivers logical eviction notices (including compaction lineage) and
+refreshes recency via `reused`. A normal pass submits `store`, taking copy-out
+pins, and retries capacity deferrals after store progress.
+
+If a two-tier admission was waiting for outbound VRAM pins at the start of the
+pass (`had_device_outbound_waiter`), or a busy cache reset is polling once
+(`reap_outbound_only`), the worker instead queues publication IDs in
+`deferred_copyouts`. It takes no new copy-out pins, even if the poll wakes the
+waiter. It preserves `deferred_stores` and leaves `store_progress` unchanged
+so the next normal pass can retry surviving checkpoints. Sleep and idle cache
+reset drains discard outbound publications and deferred work rather than
+resubmitting them.
 
 Admission prices saved prefill time via the scheduler's read-only prefill-delta
 estimator over prepared graph timings (covering terminal/scored variants,
@@ -834,10 +844,15 @@ A mismatch disables the pool with one warning until instance restart.
 **Worker hooks and transfer policy.** `PooledStore` coordinates nonblocking
 worker hooks:
 
-- **Exports and counterfactual headroom:** `ExportRequested` runs atomically on
-  the worker (`Busy`/`NotFound`/`ChainGap`/`NoHeadroom` -> `pin_checkpoint` ->
-  `export_pinned`; `ExportEnded` is the sole unpin, and undrained exports keep
-  their pin). The store refuses chains exceeding `reserved_bytes` (`NoWindows`).
+- **Exports and counterfactual headroom:** The worker refuses `ExportRequested`
+  with `Busy` while asleep, during the transfer drain for sleep or idle cache
+  reset, during a busy reset's single poll (`reap_outbound_only`), or if the
+  pass began with a device outbound waiter. A duplicate active export ID also
+  returns `Busy`. Otherwise the worker checks availability, chain continuity
+  and headroom (`NotFound`, `ChainGap`, `NoHeadroom`) before `pin_checkpoint`
+  and `export_pinned`. A rejected submission releases its pin immediately.
+  An accepted export keeps its pin until `ExportEnded`, including during reset.
+  The store refuses chains exceeding `reserved_bytes` (`NoWindows`).
   `RequestScheduler::export_fits` and
   `PrefixCheckpointCache::reclaimable_if_pinned` check read-only whether free,
   retiring, and reclaimable pages/rows with the export pinned still cover the

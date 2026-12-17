@@ -469,9 +469,23 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   wake, newly mapped ranges roll back cleanly and backups stay intact so
   `POST /v1/wake_up` can be retried once VRAM is free. Idempotent when already
   awake.
-- `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
-  notifies any attached host store, and returns
-  `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
+- `POST /v1/cache/reset` evicts unpinned GPU prefix-cache checkpoints and
+  notifies the attached host store. An awake worker polls KV migration even
+  without a host store. With a store, the worker waits only if there are no
+  active, queued or parked requests, outstanding frames, retiring diffusion
+  requests, image preparations or inbound restore tickets.
+  - An idle worker discards queued outbound publications and retries, then
+    polls transfers and KV migration for up to 30 seconds. Once migration
+    finishes, it stops when no checkpoint pins remain or no outbound transfers
+    or exports remain. A disk spill alone does not delay eviction.
+  - A busy worker polls once without waiting and preserves publications and
+    retries for surviving checkpoints. Both paths refuse new pool export
+    requests with `Busy` while polling. A sleeping worker returns zero counts.
+  - Success returns `reset: true` and the counts `evicted_checkpoints`,
+    `evicted_pages`, `evicted_snapshots` and `remaining_checkpoints`. The wait
+    limit is not an error: a partial reset can return HTTP 200 with
+    `remaining_checkpoints > 0`. A fatal `Error::Execution` instead clears
+    `worker_health` before the error reply and stops the worker.
 
 ## mDNS advertisement
 
