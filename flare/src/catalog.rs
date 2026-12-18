@@ -17,6 +17,16 @@ fn null_default<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// A download hint for the selected platform. Only signed core inspection and
+/// the runtime's memory planner can establish whether a deployment will load.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PublishedBuild {
+    #[default]
+    Unknown,
+    SingleGpu,
+    Unavailable(&'static str),
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct CatalogEntry {
@@ -38,10 +48,8 @@ pub struct CatalogEntry {
     pub parameter_count: Option<u64>,
     #[serde(deserialize_with = "null_default")]
     pub hardware: String,
-    /// Published platform branches matching the requested hardware are a display
-    /// hint; they do not establish core compatibility or memory fit.
     #[serde(skip_deserializing)]
-    pub build_target_match: Option<bool>,
+    pub published_build: PublishedBuild,
     #[serde(deserialize_with = "null_default")]
     pub revision: String,
     #[serde(deserialize_with = "null_default")]
@@ -79,6 +87,8 @@ struct Sibling {
 #[derive(Deserialize)]
 struct Refs {
     branches: Vec<Branch>,
+    #[serde(default, deserialize_with = "null_default")]
+    tags: Vec<Branch>,
 }
 #[derive(Deserialize)]
 struct Branch {
@@ -200,7 +210,18 @@ fn published_metadata(item: &mut HubEntry) {
     item.entry.quantization = quantization.into_iter().collect::<Vec<_>>().join(" / ");
     apply_config(&mut item.entry, &item.config);
 }
-fn candidates(entries: impl IntoIterator<Item = HubEntry>, query: &str) -> Vec<HubEntry> {
+fn repository_entry(id: &str) -> HubEntry {
+    let mut item = HubEntry::default();
+    item.entry.id = id.into();
+    published_metadata(&mut item);
+    item
+}
+
+fn candidates(
+    entries: impl IntoIterator<Item = HubEntry>,
+    query: &str,
+    recommended: Option<&str>,
+) -> Vec<HubEntry> {
     let query = query.trim().to_lowercase();
     let mut unique = BTreeMap::new();
     for mut item in entries {
@@ -215,7 +236,8 @@ fn candidates(entries: impl IntoIterator<Item = HubEntry>, query: &str) -> Vec<H
             && item.entry.tags.iter().any(|tag| tag == "flare");
         if !(explicit_core(&item) || prepared_layout(&item) || publisher || named_and_tagged)
             || item.entry.id.len() > 512
-            || !item.entry.id.to_lowercase().contains(&query)
+            || (recommended != Some(item.entry.id.as_str())
+                && !item.entry.id.to_lowercase().contains(&query))
             || !matches!(crate::hub::repository(&item.entry.id), Ok((_, None)))
         {
             continue;
@@ -223,6 +245,10 @@ fn candidates(entries: impl IntoIterator<Item = HubEntry>, query: &str) -> Vec<H
         published_metadata(&mut item);
         unique.entry(item.entry.id.clone()).or_insert(item);
     }
+    // The desktop also displays its recommendation under a separate model
+    // name. Enrich it first even when the Hub omits it from popular results.
+    let recommendation =
+        recommended.map(|id| unique.remove(id).unwrap_or_else(|| repository_entry(id)));
     let mut entries: Vec<_> = unique.into_values().collect();
     entries.sort_by(|a, b| {
         b.entry
@@ -231,6 +257,9 @@ fn candidates(entries: impl IntoIterator<Item = HubEntry>, query: &str) -> Vec<H
             .then_with(|| a.entry.id.cmp(&b.entry.id))
     });
     entries.truncate(50);
+    if let Some(item) = recommendation {
+        entries.insert(0, item);
+    }
     entries
 }
 fn read<T: DeserializeOwned>(
@@ -279,36 +308,24 @@ fn branch_platform(name: &str) -> Option<&'static str> {
         })
 }
 fn revision_inventory(item: &HubEntry) -> Option<u64> {
-    if item.siblings.is_empty()
-        || item.sha.len() != 40
-        || !item.sha.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if item.siblings.is_empty() || crate::hub::validate_commit(&item.sha).is_err() {
         return None;
     }
     item.siblings
         .iter()
         .try_fold(0u64, |total, file| total.checked_add(file.size?))
 }
-fn select_revision<'a>(
-    branches: &'a BTreeSet<String>,
-    hardware: Option<&str>,
-) -> Option<&'a String> {
-    hardware
-        .and_then(|target| {
-            branches.get(target).or_else(|| {
-                branches.iter().find(|name| branch_platform(name) == Some(target))
-            })
-        })
-        .or_else(|| branches.iter().next())
+#[derive(Clone, Copy)]
+enum Lookup<'a> {
+    Discover(Option<&'a str>),
+    Recommendation(&'a str),
 }
-fn apply_refs(
-    entry: &mut CatalogEntry,
-    refs: Refs,
-    hardware: Option<&str>,
-) -> BTreeSet<String> {
+
+fn apply_refs(entry: &mut CatalogEntry, refs: Refs, lookup: Lookup<'_>) -> Option<(String, bool)> {
     let branches: BTreeSet<_> = refs
         .branches
         .into_iter()
+        .chain(refs.tags)
         .map(|branch| branch.name)
         .filter(|name| name.len() <= 512 && branch_platform(name).is_some())
         .collect();
@@ -316,16 +333,92 @@ fn apply_refs(
         .iter()
         .filter_map(|name| branch_platform(name))
         .collect();
-    entry.build_target_match = hardware
-        .filter(|target| flare_helios::core::naming::PLATFORMS.contains(target))
-        .filter(|_| !platforms.is_empty())
-        .map(|target| platforms.contains(target));
     entry.hardware = platforms
-        .into_iter()
-        .map(str::to_ascii_uppercase)
+        .iter()
+        .map(|name| name.to_ascii_uppercase())
         .collect::<Vec<_>>()
         .join(" / ");
-    branches
+    let fallback = branches.first()?;
+    let hardware = match lookup {
+        Lookup::Discover(hardware) => hardware,
+        Lookup::Recommendation(target) => Some(target),
+    };
+    if let Some(target) = hardware.filter(|t| crate::hub::tp_revision_alias(t)) {
+        if branches.contains(target) {
+            return Some((target.to_owned(), true));
+        }
+        for alias in flare_helios::runtime_core::policy::hub_revision_fallbacks(target, 1) {
+            if branches.contains(&alias) {
+                return Some((alias, true));
+            }
+        }
+        entry.published_build = PublishedBuild::Unavailable(if platforms.contains(target) {
+            "No automatic download for this GPU"
+        } else {
+            "No build listed for this GPU"
+        });
+    }
+    // Another revision can supply display metadata only.
+    matches!(lookup, Lookup::Discover(_)).then(|| (fallback.clone(), false))
+}
+
+/// Group graph files by deployment within the selected core directory. A
+/// pooled single-GPU deployment can share a revision with multi-GPU builds.
+fn published_build(remote: &HubEntry) -> PublishedBuild {
+    use PublishedBuild::*;
+    if remote.siblings.is_empty() || crate::hub::validate_commit(&remote.sha).is_err() {
+        return Unknown;
+    }
+    let files = remote.siblings.iter().map(|file| file.rfilename.clone());
+    let Ok(primary) = crate::hub::choose_file(files, None) else {
+        return Unavailable("Cannot select a unique core file");
+    };
+    // A configuration can describe just one of several deployments. A larger
+    // tensor-parallel size alone cannot rule out a single-GPU alternative.
+    let single_gpu = remote.config["flare"]["tensor_parallel"].as_u64() == Some(1);
+    let mut ranks = BTreeMap::<&str, BTreeSet<u32>>::new();
+    if let Some(directory) = primary
+        .strip_suffix("model.safetensors")
+        .filter(|path| path.is_empty() || path.ends_with('/'))
+    {
+        let prefix = format!("{directory}deployments/");
+        for file in &remote.siblings {
+            let Some(path) = file.rfilename.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some((id, tail)) = path.split_once('/').filter(|(id, _)| !id.is_empty()) else {
+                return Unknown;
+            };
+            let deployment = ranks.entry(id).or_default();
+            let Some(rank) = tail.strip_suffix("/graphs.safetensors") else {
+                continue;
+            };
+            let Some(index) = rank
+                .strip_prefix("rank-")
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                return Unknown;
+            };
+            deployment.insert(index);
+        }
+    }
+    if ranks.is_empty() {
+        return if single_gpu { SingleGpu } else { Unknown };
+    }
+    if ranks
+        .values()
+        .any(|group| group.len() == 1 && group.contains(&0))
+    {
+        return SingleGpu;
+    }
+    if single_gpu
+        || ranks
+            .values()
+            .any(|group| group.is_empty() || !group.iter().copied().eq(0..group.len() as u32))
+    {
+        return Unknown;
+    }
+    Unavailable("Only multi-GPU deployments listed")
 }
 fn apply_revision(entry: &mut CatalogEntry, revision: &str, remote: &HubEntry) {
     entry.revision = revision.into();
@@ -336,17 +429,17 @@ fn apply_revision(entry: &mut CatalogEntry, revision: &str, remote: &HubEntry) {
 }
 fn enrich(
     mut item: HubEntry,
-    hardware: Option<&str>,
+    lookup: Lookup<'_>,
     agent: &ureq::Agent,
     deadline: Instant,
-) -> Option<CatalogEntry> {
+) -> CatalogEntry {
     let base = format!("https://huggingface.co/api/models/{}", item.entry.id);
     if item
         .siblings
         .iter()
         .any(|file| file.rfilename == "config.json")
     {
-        let revision = if item.sha.len() == 40 && item.sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let revision = if crate::hub::validate_commit(&item.sha).is_ok() {
             &item.sha
         } else {
             "main"
@@ -365,24 +458,21 @@ fn enrich(
         }
     }
     if let Some(refs) = optional::<Refs>(agent, &format!("{base}/refs"), 256 * 1024, deadline) {
-        let branches = apply_refs(&mut item.entry, refs, hardware);
-        let revision = select_revision(&branches, hardware);
-        if let Some(revision) = revision {
+        if let Some((revision, matches_target)) = apply_refs(&mut item.entry, refs, lookup) {
             let encoded: String =
                 url::form_urlencoded::byte_serialize(revision.as_bytes()).collect();
-            if let Some(remote) = optional::<HubEntry>(
+            if let Some(mut remote) = optional::<HubEntry>(
                 agent,
                 &format!("{base}/revision/{encoded}?blobs=true"),
                 2 * 1024 * 1024,
                 deadline,
             ) {
-                apply_revision(&mut item.entry, revision, &remote);
+                apply_revision(&mut item.entry, &revision, &remote);
                 if remote
                     .siblings
                     .iter()
                     .any(|file| file.rfilename == "config.json")
-                    && remote.sha.len() == 40
-                    && remote.sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    && crate::hub::validate_commit(&remote.sha).is_ok()
                 {
                     if let Some(config) = optional::<Value>(
                         agent,
@@ -394,13 +484,37 @@ fn enrich(
                         deadline,
                     ) {
                         apply_config(&mut item.entry, &config);
+                        remote.config = config;
                     }
+                }
+                if matches_target {
+                    item.entry.published_build = published_build(&remote);
                 }
             }
         }
     }
-    Some(item.entry)
+    item.entry
 }
+
+fn metadata_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(2)))
+        .build()
+        .into()
+}
+
+/// Check one prepared repository without searching the Hub or reading another
+/// platform's inventory. Missing metadata leaves the recommendation hidden.
+pub(crate) fn recommendation(id: &str, hardware: &str) -> Option<CatalogEntry> {
+    let entry = enrich(
+        repository_entry(id),
+        Lookup::Recommendation(hardware),
+        &metadata_agent(),
+        Instant::now() + Duration::from_secs(4),
+    );
+    (entry.published_build == PublishedBuild::SingleGpu).then_some(entry)
+}
+
 /// Discover published core exports. Hub metadata never establishes trust or fit.
 pub fn search(query: &str) -> crate::settings::Result<Vec<CatalogEntry>> {
     search_for_hardware(query, None)
@@ -414,6 +528,14 @@ pub fn search_for_hardware(
     query: &str,
     hardware: Option<&str>,
 ) -> crate::settings::Result<Vec<CatalogEntry>> {
+    search_with_recommendation(query, hardware, None)
+}
+
+pub(crate) fn search_with_recommendation(
+    query: &str,
+    hardware: Option<&str>,
+    recommended: Option<&str>,
+) -> crate::settings::Result<Vec<CatalogEntry>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
@@ -425,20 +547,17 @@ pub fn search_for_hardware(
     });
     let named = named.map_err(|_| "Hugging Face discovery worker failed")?;
     let entries = match (named, tagged) {
-        (Ok(named), Ok(tagged)) => candidates(named.into_iter().chain(tagged), query),
-        (Ok(entries), Err(_)) | (Err(_), Ok(entries)) => candidates(entries, query),
+        (Ok(named), Ok(tagged)) => candidates(named.into_iter().chain(tagged), query, recommended),
+        (Ok(entries), Err(_)) | (Err(_), Ok(entries)) => candidates(entries, query, recommended),
         (Err(error), Err(_)) => return Err(error),
     };
     let slots: Vec<_> = entries
         .iter()
-        .map(|item| Mutex::new(Some(item.entry.clone())))
+        .map(|item| Mutex::new(item.entry.clone()))
         .collect();
     let cursor = AtomicUsize::new(0);
     let deadline = Instant::now() + Duration::from_secs(12);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(2)))
-        .build()
-        .into();
+    let agent = metadata_agent();
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
@@ -451,14 +570,14 @@ pub fn search_for_hardware(
                         break;
                     };
                     *slots[index].lock().unwrap_or_else(|e| e.into_inner()) =
-                        enrich(item.clone(), hardware, &agent, deadline);
+                        enrich(item.clone(), Lookup::Discover(hardware), &agent, deadline);
                 }
             });
         }
     });
     Ok(slots
         .into_iter()
-        .filter_map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()))
         .collect())
 }
 
@@ -522,96 +641,188 @@ mod tests {
         value.sha = "invalid".into();
         assert_eq!(revision_inventory(&value), None);
     }
-    #[test]
-    fn target_selection_and_display_fallback_are_deterministic() {
-        let branches = ["gb202", "gb10", "gb202-tp8"]
-            .map(String::from)
-            .into_iter()
-            .collect();
-        assert_eq!(
-            select_revision(&branches, Some("gb202")).map(String::as_str),
-            Some("gb202")
-        );
-        assert_eq!(
-            select_revision(&branches, Some("gb300")).map(String::as_str),
-            Some("gb10")
-        );
-        assert_eq!(branch_platform("gb202-tp8"), Some("gb202"));
-        assert_eq!(branch_platform("gb202unrelated"), None);
-        assert_eq!(branch_platform("main"), None);
-        let suffixed = ["gb10", "gb202-tp8"].map(String::from).into_iter().collect();
-        assert_eq!(
-            select_revision(&suffixed, Some("gb202")).map(String::as_str),
-            Some("gb202-tp8")
-        );
+    fn refs(names: &[&str]) -> Refs {
+        serde_json::from_value(json!({"branches": names.iter()
+            .map(|name| json!({"name": name})).collect::<Vec<_>>()}))
+        .unwrap()
     }
+
     #[test]
-    fn published_build_match_uses_all_platform_branches() {
+    fn only_downloadable_revisions_supply_build_hints() {
+        let mut entry = CatalogEntry::default();
+        assert_eq!(
+            apply_refs(
+                &mut entry,
+                refs(&["gb10", "gb202-tp1", "gb202"]),
+                Lookup::Discover(Some("gb202"))
+            ),
+            Some(("gb202".into(), true))
+        );
+        assert_eq!(entry.hardware, "GB10 / GB202");
+        let tagged = serde_json::from_value(json!({
+            "branches":[{"name":"gb202-tp8"}], "tags":[{"name":"gb202-tp1"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            apply_refs(&mut entry, tagged, Lookup::Discover(Some("gb202"))),
+            Some(("gb202-tp1".into(), true))
+        );
+        assert_eq!(entry.published_build, PublishedBuild::Unknown);
+        for (target, published) in [
+            ("gb202", "gb202-tp8"),
+            ("gb202", "gb202-tp1-custom"),
+            ("ad102", "ad102-tp2"),
+            ("ga102", "ga102-tp8"),
+            ("gb10", "gb100-tp1"),
+            ("gb10", "gb10b"),
+        ] {
+            let mut entry = CatalogEntry::default();
+            assert_eq!(
+                apply_refs(
+                    &mut entry,
+                    refs(&[published]),
+                    Lookup::Discover(Some(target))
+                ),
+                Some((published.into(), false))
+            );
+            assert!(matches!(
+                entry.published_build,
+                PublishedBuild::Unavailable(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn exact_platform_and_tp1_alias_match_download_rules_across_platforms() {
         for target in flare_helios::core::naming::PLATFORMS {
             for published in flare_helios::core::naming::PLATFORMS {
-                for suffix in ["", "-tp8"] {
+                for suffix in ["", "-tp1", "-tp8"] {
                     let name = format!("{published}{suffix}");
-                    let refs = serde_json::from_value(json!({"branches": [{"name": name}]})).unwrap();
                     let mut entry = CatalogEntry::default();
-                    apply_refs(&mut entry, refs, Some(target));
+                    let (revision, matched) =
+                        apply_refs(&mut entry, refs(&[&name]), Lookup::Discover(Some(target)))
+                            .unwrap();
+                    let expected = target == published && (suffix.is_empty() || suffix == "-tp1");
                     assert_eq!(entry.hardware, published.to_ascii_uppercase());
-                    assert_eq!(entry.build_target_match, Some(target == published));
+                    assert_eq!(revision, name);
+                    assert_eq!(matched, expected, "{target} and {name}");
+                    let mut recommendation = CatalogEntry::default();
+                    let selected = apply_refs(
+                        &mut recommendation,
+                        refs(&[&name]),
+                        Lookup::Recommendation(target),
+                    );
+                    assert_eq!(selected, expected.then(|| (name.clone(), true)));
+                    assert_eq!(recommendation.published_build, entry.published_build);
+                    assert_eq!(
+                        matches!(entry.published_build, PublishedBuild::Unavailable(_)),
+                        !expected
+                    );
                 }
             }
-            let refs = serde_json::from_value(json!({
-                "branches": flare_helios::core::naming::PLATFORMS
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        let suffix = ["", "-tp1", "-tp8"][i % 3];
-                        json!({"name": format!("{p}{suffix}")})
-                    })
-                    .collect::<Vec<_>>()
-            }))
-            .unwrap();
-            let mut entry = CatalogEntry::default();
-            let branches = apply_refs(&mut entry, refs, Some(target));
-            assert_eq!(entry.build_target_match, Some(true));
-            assert_eq!(branch_platform(select_revision(&branches, Some(target)).unwrap()), Some(target));
-        }
-        // Platforms whose names share a prefix (gb10 vs gb100/gb102/gb10b, gb202 vs gb203)
-        // must never match each other.
-        let branches = ["gb10", "gb100-tp1", "gb102-tp1", "gb10b-tp1", "gb202", "gb203-tp1"]
-            .map(String::from)
-            .into_iter()
-            .collect();
-        for (target, expected) in [
-            ("gb10", "gb10"),
-            ("gb100", "gb100-tp1"),
-            ("gb102", "gb102-tp1"),
-            ("gb10b", "gb10b-tp1"),
-            ("gb202", "gb202"),
-            ("gb203", "gb203-tp1"),
-        ] {
-            assert_eq!(
-                select_revision(&branches, Some(target)).map(String::as_str),
-                Some(expected)
-            );
-            assert_eq!(branch_platform(expected), Some(target));
         }
     }
+
     #[test]
-    fn unknown_builds_or_hardware_do_not_hide_discovery_entries() {
+    fn missing_platform_information_keeps_the_build_status_unknown() {
         for names in [vec![], vec!["main"], vec!["gb10unrelated", "custom-build"]] {
-            let refs = serde_json::from_value(json!({"branches": names.into_iter()
-                .map(|name| json!({"name": name})).collect::<Vec<_>>()})).unwrap();
             let mut entry = CatalogEntry::default();
-            apply_refs(&mut entry, refs, Some("gb10"));
-            assert_eq!(entry.build_target_match, None);
+            assert_eq!(
+                apply_refs(&mut entry, refs(&names), Lookup::Recommendation("gb10")),
+                None
+            );
+            assert_eq!(entry.published_build, PublishedBuild::Unknown);
         }
         for target in [None, Some("unknown")] {
-            let refs = serde_json::from_value(json!({"branches": [{"name": "gb202"}]})).unwrap();
             let mut entry = CatalogEntry::default();
-            apply_refs(&mut entry, refs, target);
-            assert_eq!(entry.build_target_match, None);
+            assert_eq!(
+                apply_refs(
+                    &mut entry,
+                    refs(&["gb202", "gb10"]),
+                    Lookup::Discover(target)
+                ),
+                Some(("gb10".into(), false))
+            );
+            assert_eq!(entry.published_build, PublishedBuild::Unknown);
         }
-        let unverified = item(json!({"hardware": "GB202", "build_target_match": false}));
-        assert_eq!(unverified.entry.build_target_match, None);
+        let unverified = item(json!({"hardware":"GB202", "published_build":"SingleGpu"}));
+        assert_eq!(unverified.entry.published_build, PublishedBuild::Unknown);
+    }
+
+    fn revision(files: &[&str]) -> HubEntry {
+        item(json!({"sha":"1".repeat(40),"siblings":files.iter()
+            .map(|name| json!({"rfilename":name})).collect::<Vec<_>>()}))
+    }
+
+    #[test]
+    fn single_gpu_offload_remains_visible_alongside_larger_deployments() {
+        let mut remote = revision(&[
+            "model.safetensors",
+            "weights/layer-000.safetensors",
+            "deployments/gb202-tp2/rank-0/graphs.safetensors",
+            "deployments/gb202-tp2/rank-1/graphs.safetensors",
+            "deployments/gb202-tp1-pool/rank-0/graphs.safetensors",
+            "deployments/gb202-tp1-pool/rank-0/extents-experts-dir.safetensors",
+        ]);
+        remote.config = json!({"flare":{"tensor_parallel":2}});
+        for file in &mut remote.siblings {
+            file.size = Some(128 << 30);
+        }
+        assert_eq!(revision_inventory(&remote), Some(768 << 30));
+        assert_eq!(published_build(&remote), PublishedBuild::SingleGpu);
+        remote.siblings.reverse();
+        assert_eq!(published_build(&remote), PublishedBuild::SingleGpu);
+    }
+
+    #[test]
+    fn only_complete_multi_gpu_layouts_exclude_a_selected_core() {
+        let mut remote = revision(&[
+            "folder/model.safetensors",
+            "folder/deployments/opaque/rank-0/graphs.safetensors",
+            "folder/deployments/opaque/rank-1/graphs.safetensors",
+            "deployments/unrelated/rank-0/graphs.safetensors",
+        ]);
+        assert_eq!(
+            published_build(&remote),
+            PublishedBuild::Unavailable("Only multi-GPU deployments listed")
+        );
+        remote.config = json!({"flare":{"tensor_parallel":1}});
+        assert_eq!(published_build(&remote), PublishedBuild::Unknown);
+        remote.config = Value::Null;
+        remote.siblings[2].rfilename = "folder/deployments/opaque/rank-2/graphs.safetensors".into();
+        assert_eq!(published_build(&remote), PublishedBuild::Unknown);
+        remote.siblings[2].rfilename = "folder/deployments/opaque/rank-1/graphs.safetensors".into();
+        remote.siblings[3].rfilename = "folder/deployments/pool/rank-0/kernels.safetensors".into();
+        assert_eq!(published_build(&remote), PublishedBuild::Unknown);
+        remote.sha.clear();
+        assert_eq!(published_build(&remote), PublishedBuild::Unknown);
+    }
+
+    #[test]
+    fn primary_selection_handles_packed_cores_companions_and_missing_inventories() {
+        for files in [
+            vec!["README.md"],
+            vec!["first.safetensors", "second.safetensors"],
+        ] {
+            assert!(matches!(
+                published_build(&revision(&files)),
+                PublishedBuild::Unavailable(_)
+            ));
+        }
+        assert_eq!(published_build(&revision(&[])), PublishedBuild::Unknown);
+        let blob = format!("{}.safetensors", "a".repeat(64));
+        let mut packed = revision(&[
+            "large-tp8.safetensors",
+            "large-data-01-of-02.safetensors",
+            &blob,
+        ]);
+        assert_eq!(published_build(&packed), PublishedBuild::Unknown);
+        packed.config = json!({"flare":{"tensor_parallel":8}});
+        assert_eq!(published_build(&packed), PublishedBuild::Unknown);
+        packed.config = json!({"flare":{"tensor_parallel":1}});
+        assert_eq!(published_build(&packed), PublishedBuild::SingleGpu);
+        packed.sha = "bad".into();
+        assert_eq!(published_build(&packed), PublishedBuild::Unknown);
     }
     #[test]
     fn update_time_belongs_to_the_resolved_build_revision() {
@@ -644,23 +855,43 @@ mod tests {
         let values = vec![item(
             json!({"id":"a/Qwen-FLARE","siblings":[{"rfilename":"publisher.json"}],"tags":["nvfp4"],"lastModified":"2026-11-09T03:41:33.000Z","cardData":{"license":"mit"}}),
         )];
-        let mut found = candidates(values, " QWEN ");
+        let mut found = candidates(values, " QWEN ", None);
         assert_eq!(found.len(), 1);
         let agent: ureq::Agent = ureq::Agent::config_builder().build().into();
         let result = enrich(
             found.remove(0),
-            Some("gb10"),
+            Lookup::Discover(Some("gb10")),
             &agent,
             Instant::now() - Duration::from_secs(1),
-        )
-        .unwrap();
+        );
         assert_eq!(result.author, "a");
         assert_eq!(result.license, "mit");
         assert_eq!(result.quantization, "NVFP4");
         assert_eq!(result.revision_bytes, None);
         assert!(result.revision_updated_at.is_empty());
-        assert_eq!(result.build_target_match, None);
+        assert_eq!(result.published_build, PublishedBuild::Unknown);
     }
+    #[test]
+    fn recommendation_gets_one_lookup_even_outside_the_popular_results() {
+        let recommended = "publisher/prepared";
+        let popular = (1..=55).map(|i| {
+            item(json!({
+                "id":format!("author/core-{i}"), "tags":["flare-runtime-core"], "downloads":i
+            }))
+        });
+        let entries = candidates(popular, "", Some(recommended));
+        assert_eq!(entries.len(), 51);
+        assert_eq!(entries[0].entry.id, recommended);
+        assert_eq!(entries[0].entry.author, "publisher");
+        assert_eq!(entries[1].entry.downloads, 55);
+        let listed = item(json!({
+            "id":recommended, "tags":["flare-runtime-core"], "cardData":{"license":"mit"}
+        }));
+        let entries = candidates([listed.clone(), listed], "display alias", Some(recommended));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].entry.license, "mit");
+    }
+
     #[test]
     fn query_deduplicates_sorts_and_rejects_generic_tag_matches() {
         let found = candidates(
@@ -673,6 +904,7 @@ mod tests {
                 item(json!({"id":"a/Flare-TTS","tags":["flare"]})),
             ],
             "core",
+            None,
         );
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].entry.id, "b/core");

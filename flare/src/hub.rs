@@ -185,7 +185,10 @@ fn is_companion(filename: &str) -> bool {
         && bytes[..2].iter().chain(&bytes[6..]).all(u8::is_ascii_digit)
 }
 
-fn choose_file(files: impl IntoIterator<Item = String>, requested: Option<&str>) -> Result<String> {
+pub(crate) fn choose_file(
+    files: impl IntoIterator<Item = String>,
+    requested: Option<&str>,
+) -> Result<String> {
     if let Some(filename) = requested {
         validate_relative(filename)?;
         if !filename.ends_with(".safetensors") || is_companion(filename) {
@@ -3721,7 +3724,7 @@ fn classify_refresh_error(
     HubRefreshFailureKind::Other
 }
 
-fn tp_revision_alias(revision: &str) -> bool {
+pub(crate) fn tp_revision_alias(revision: &str) -> bool {
     flare_helios::core::naming::PLATFORMS.contains(&revision)
 }
 
@@ -3738,7 +3741,7 @@ fn fallback_max_tp(local_gpu_count: usize, tensor_parallel: &[u32]) -> usize {
     local_gpu_count.max(1)
 }
 
-fn validate_commit(commit: &str) -> Result<()> {
+pub(crate) fn validate_commit(commit: &str) -> Result<()> {
     if commit.len() != 40 || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err("Hugging Face returned an invalid commit ID".into());
     }
