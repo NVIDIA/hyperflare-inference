@@ -26,6 +26,7 @@ fn tools() -> Vec<inference::Tool> {
         declared_parameters: true,
         strict: false,
         custom: false,
+        defer_loading: false,
         grammar: None,
     }]
 }
@@ -2545,6 +2546,7 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
                 declared_parameters: true,
                 strict: true,
                 custom: false,
+                defer_loading: false,
                 grammar: None,
             }];
             let mut enc = Encoder::new(
@@ -2931,6 +2933,7 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
                 declared_parameters: true,
                 strict: true,
                 custom: false,
+                defer_loading: false,
                 grammar: None,
             }];
             let mut encoder = Encoder::new(
@@ -3285,6 +3288,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                     declared_parameters: true,
                     strict: false,
                     custom: false,
+                    defer_loading: false,
                     grammar: None,
                 }],
                 ToolChoice::Auto,
@@ -3616,6 +3620,7 @@ fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() 
             declared_parameters: true,
             strict: true,
             custom: false,
+            defer_loading: false,
             grammar: None,
         }];
         let mut enc = Encoder::new(
@@ -5074,4 +5079,1011 @@ fn chat_multi_choice_decode_encoding_per_choice_tool_limit_and_streaming_headers
     assert_eq!(resp["usage"]["prompt_tokens"], 20);
     assert_eq!(resp["usage"]["completion_tokens"], 10);
     assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
+}
+
+fn decode_with(
+    protocol: Protocol,
+    body: Value,
+    drop_hosted_tools: bool,
+) -> crate::Result<Decoded> {
+    decode_with_options(
+        protocol,
+        body,
+        false,
+        DecodeOptions { drop_hosted_tools },
+    )
+}
+
+fn protocol_tool(name: &str, defer_loading: bool) -> inference::Tool {
+    inference::Tool {
+        name: name.into(),
+        namespace: None,
+        namespace_description: None,
+        description: String::new(),
+        parameters: json!({"type":"object","properties":{}}),
+        raw_parameters: None,
+        declared_parameters: true,
+        strict: false,
+        custom: false,
+        defer_loading,
+        grammar: None,
+    }
+}
+
+#[test]
+fn messages_deferred_loading_parses_validates_and_excludes_from_initial_names() {
+    let body = json!({
+        "max_tokens": 32,
+        "messages": [{"role":"user","content":"Hi"}],
+        "tools": [
+            {"name":"loaded","description":"Loaded","input_schema":{"type":"object"}},
+            {"name":"deferred","description":"Deferred","input_schema":{"type":"object"},
+             "defer_loading": true}
+        ]
+    });
+    let request = decode(Protocol::Messages, body.clone(), false)
+        .unwrap()
+        .request;
+    assert_eq!(request.tools.len(), 2);
+    assert!(!request.tools[0].defer_loading);
+    assert!(request.tools[1].defer_loading);
+    let loaded = request.loaded_tool_names();
+    assert!(loaded.contains("loaded"));
+    assert!(!loaded.contains("deferred"));
+
+    let mut all_deferred = body.clone();
+    all_deferred["tools"] = json!([
+        {"name":"a","input_schema":{"type":"object"},"defer_loading":true},
+        {"name":"b","input_schema":{"type":"object"},"defer_loading":true}
+    ]);
+    let error = decode(Protocol::Messages, all_deferred.clone(), false)
+        .err()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        error,
+        "at least one tool must have defer_loading=false; all tools cannot be deferred"
+    );
+    assert!(decode(Protocol::Messages, all_deferred, true).is_err());
+
+    let mut invalid = body;
+    invalid["tools"][1]["defer_loading"] = json!("yes");
+    let error = decode(Protocol::Messages, invalid, false)
+        .err()
+        .unwrap()
+        .to_string();
+    assert_eq!(error, "defer_loading must be boolean");
+}
+
+#[test]
+fn messages_tool_reference_renders_name_and_emits_loaded_tools() {
+    let body = json!({
+        "max_tokens": 64,
+        "system": "Policy",
+        "messages": [
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"call_1","name":"lookup","input":{}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"call_1","content":[
+                    {"type":"text","text":"value"},
+                    {"type":"tool_reference","tool_name":"later"}
+                ]}
+            ]}
+        ],
+        "tools": [
+            {"name":"lookup","input_schema":{"type":"object"}},
+            {"name":"later","description":"Later tool",
+             "input_schema":{"type":"object","properties":{"q":{"type":"string"}}},
+             "defer_loading": true}
+        ]
+    });
+    let request = decode(Protocol::Messages, body, false)
+        .unwrap()
+        .request;
+    let Input::Conversation(messages) = &request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[2].role, inference::Role::User);
+    match &messages[2].parts[0] {
+        inference::Part::ToolResult { content, .. } => {
+            assert_eq!(
+                content,
+                &vec![
+                    inference::Part::Text("value".into()),
+                    inference::Part::Text("later".into()),
+                ]
+            );
+        }
+        other => panic!("expected tool result, got {other:?}"),
+    }
+    let trailing = messages.last().unwrap();
+    assert_eq!(trailing.role, inference::Role::System);
+    assert!(trailing.parts.is_empty());
+    assert_eq!(trailing.added_tools.len(), 1);
+    assert_eq!(trailing.added_tools[0].name, "later");
+    assert!(!trailing.added_tools[0].defer_loading);
+    assert!(request.loaded_tool_names().contains("later"));
+
+    let rendered =
+        template_messages(messages, ToolChoice::Auto, &[], true).unwrap();
+    let last = rendered.last().unwrap();
+    assert_eq!(last["role"], "system");
+    assert_eq!(last["content"], "");
+    assert_eq!(last["_added_tools"][0]["function"]["name"], "later");
+    assert!(last["_added_tools"][0]["function"]
+        .get("defer_loading")
+        .is_none());
+
+    let mut unknown = json!({
+        "max_tokens": 64,
+        "messages": [
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"call_1","name":"lookup","input":{}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"call_1","content":[
+                    {"type":"tool_reference","tool_name":"missing"}
+                ]}
+            ]}
+        ],
+        "tools": [{"name":"lookup","input_schema":{"type":"object"}}]
+    });
+    let error = decode(Protocol::Messages, unknown.clone(), false)
+        .err()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        error,
+        "tool_reference 'missing' not found in available tools"
+    );
+    for bad in [
+        json!({"type":"tool_reference"}),
+        json!({"type":"tool_reference","tool_name":""}),
+        json!({"type":"tool_reference","tool_name":3}),
+    ] {
+        unknown["messages"][1]["content"][0]["content"] = json!([bad]);
+        assert!(decode(Protocol::Messages, unknown.clone(), false).is_err());
+    }
+}
+
+#[test]
+fn messages_tool_addition_requires_system_messages_and_known_tools() {
+    let body = json!({
+        "max_tokens": 64,
+        "system": [
+            {"type":"text","text":"Top policy"},
+            {"type":"tool_addition","tool":{"type":"tool_reference","name":"later"}}
+        ],
+        "messages": [
+            {"role":"user","content":"Hi"},
+            {"role":"system","content":[
+                {"type":"tool_addition","tool":{"type":"tool_reference","name":"later"}}
+            ]},
+            {"role":"system","content":[
+                {"type":"text","text":"Note"},
+                {"type":"tool_addition","tool":{"type":"tool_reference","name":"later"}}
+            ]},
+            {"role":"system","content":"Plain system"}
+        ],
+        "tools": [
+            {"name":"loaded","input_schema":{"type":"object"}},
+            {"name":"later","description":"Later tool",
+             "input_schema":{"type":"object"},"defer_loading":true}
+        ]
+    });
+    let request = decode(Protocol::Messages, body.clone(), false)
+        .unwrap()
+        .request;
+    let Input::Conversation(messages) = &request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[0].role, inference::Role::System);
+    assert_eq!(messages[0].parts, vec![inference::Part::Text("Top policy".into())]);
+    assert_eq!(messages[0].added_tools.len(), 1);
+    assert_eq!(messages[0].added_tools[0].name, "later");
+    assert!(!messages[0].added_tools[0].defer_loading);
+    assert_eq!(messages[1].role, inference::Role::User);
+    assert_eq!(messages[2].role, inference::Role::System);
+    assert!(messages[2].parts.is_empty());
+    assert_eq!(messages[2].added_tools.len(), 1);
+    assert_eq!(messages[3].role, inference::Role::System);
+    assert_eq!(messages[3].parts, vec![inference::Part::Text("Note".into())]);
+    assert_eq!(messages[3].added_tools.len(), 1);
+    assert_eq!(messages[4].role, inference::Role::System);
+    assert_eq!(messages[4].parts, vec![inference::Part::Text("Plain system".into())]);
+    assert!(messages[4].added_tools.is_empty());
+    assert!(request.loaded_tool_names().contains("later"));
+
+    for role in ["user", "assistant"] {
+        let mut misplaced = body.clone();
+        misplaced["system"] = json!("Policy");
+        misplaced["messages"] = json!([
+            {"role": role, "content": [
+                {"type":"tool_addition","tool":{"type":"tool_reference","name":"later"}}
+            ]}
+        ]);
+        let error = decode(Protocol::Messages, misplaced, false)
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            error,
+            "tool_addition blocks can only be in system messages"
+        );
+    }
+    let mut unknown = body.clone();
+    unknown["system"] = json!([
+        {"type":"tool_addition","tool":{"type":"tool_reference","name":"missing"}}
+    ]);
+    let error = decode(Protocol::Messages, unknown, false)
+        .err()
+        .unwrap()
+        .to_string();
+    assert_eq!(error, "tool_addition references unknown tool 'missing'");
+
+    for bad_tool in [
+        json!("later"),
+        json!({"type":"other","name":"later"}),
+        json!({"type":"tool_reference"}),
+        json!({"type":"tool_reference","name":3}),
+    ] {
+        let mut invalid = body.clone();
+        invalid["system"] = json!([{"type":"tool_addition","tool":bad_tool}]);
+        assert!(decode(Protocol::Messages, invalid, false).is_err());
+    }
+}
+
+#[test]
+fn responses_client_tool_search_registers_the_search_function() {
+    let body = json!({
+        "input": "Hi",
+        "tools": [{
+            "type": "tool_search",
+            "execution": "client",
+            "description": "Find tools",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            }
+        }]
+    });
+    let decoded = decode(Protocol::Responses, body, false).unwrap();
+    assert!(decoded.request.client_tool_search);
+    assert_eq!(decoded.request.tools.len(), 1);
+    let tool = &decoded.request.tools[0];
+    assert_eq!(tool.name, "tool_search");
+    assert_eq!(tool.description, "Find tools");
+    assert_eq!(
+        tool.parameters,
+        json!({"type":"object","properties":{"query":{"type":"string"}}})
+    );
+    assert!(tool.declared_parameters);
+    assert!(!tool.strict && !tool.custom && !tool.defer_loading);
+
+    let minimal = decode(
+        Protocol::Responses,
+        json!({"input":"Hi","tools":[{"type":"tool_search","execution":"client"}]}),
+        false,
+    )
+    .unwrap();
+    assert!(minimal.request.client_tool_search);
+    let tool = &minimal.request.tools[0];
+    assert_eq!(tool.name, "tool_search");
+    assert_eq!(tool.description, "");
+    assert_eq!(tool.parameters, json!({"type":"object","properties":{}}));
+    assert!(!tool.declared_parameters);
+
+    for hosted in [
+        json!({"type":"tool_search","execution":"server"}),
+        json!({"type":"tool_search"}),
+    ] {
+        let error = decode(
+            Protocol::Responses,
+            json!({"input":"Hi","tools":[hosted]}),
+            false,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(
+            error,
+            "only client function and text custom tools are supported"
+        );
+    }
+}
+
+#[test]
+fn responses_tool_search_outputs_append_deferred_tools_and_flush_loaded_groups() {
+    let raw_tools = json!([
+        {"type":"function","name":"get_weather","description":"Weather",
+         "parameters":{"type":"object","properties":{"city":{"type":"string"}}}},
+        {"type":"namespace","name":"db","description":"Database helpers","tools":[
+            {"type":"function","name":"query","description":"SQL",
+             "parameters":{"type":"object","properties":{"sql":{"type":"string"}}}}
+        ]},
+        {"type":"custom","name":"notes","format":{"type":"text"}}
+    ]);
+    let body = json!({
+        "input": [
+            {"role":"user","content":"Find tools"},
+            {"type":"tool_search_call","call_id":"call_1",
+             "arguments":"{\"query\":\"weather\"}"},
+            {"type":"tool_search_output","call_id":"call_1","tools":raw_tools}
+        ],
+        "tools": [
+            {"type":"tool_search","execution":"client","description":"Search"},
+            {"type":"function","name":"declared","description":"Declared",
+             "parameters":{"type":"object"}}
+        ]
+    });
+    let decoded = decode(Protocol::Responses, body.clone(), false).unwrap();
+    assert!(decoded.request.client_tool_search);
+    assert_eq!(decoded.request.tools.len(), 5);
+    assert_eq!(
+        decoded.request.tools.iter()
+            .map(|tool| (tool.native_name(), tool.defer_loading))
+            .collect::<Vec<_>>(),
+        vec![
+            ("tool_search".into(), false),
+            ("declared".into(), false),
+            ("get_weather".into(), true),
+            ("db__query".into(), true),
+            ("notes".into(), true),
+        ]
+    );
+    assert_eq!(
+        decoded.request.tools[3].namespace_description.as_deref(),
+        Some("Database helpers")
+    );
+    let Input::Conversation(messages) = &decoded.request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0].role, inference::Role::User);
+    assert_eq!(messages[1].role, inference::Role::Assistant);
+    assert_eq!(messages[2].role, inference::Role::Tool);
+    assert_eq!(messages[3].role, inference::Role::System);
+    assert!(messages[3].parts.is_empty());
+    assert_eq!(
+        messages[3].added_tools.iter()
+            .map(|tool| tool.native_name())
+            .collect::<Vec<_>>(),
+        vec!["get_weather", "db__query", "notes"]
+    );
+    assert!(messages[3].added_tools.iter().all(|tool| !tool.defer_loading));
+    match &messages[1].parts[0] {
+        inference::Part::ToolCall {
+            id, name, arguments, arguments_source
+        } => {
+            assert_eq!(id.as_deref(), Some("call_1"));
+            assert_eq!(name, "tool_search");
+            assert_eq!(arguments, &json!({"query":"weather"}));
+            assert_eq!(arguments_source.as_deref(), Some("{\"query\":\"weather\"}"));
+        }
+        other => panic!("expected tool call, got {other:?}"),
+    }
+    match &messages[2].parts[0] {
+        inference::Part::ToolResult { id, content, is_error, .. } => {
+            assert_eq!(id.as_deref(), Some("call_1"));
+            assert!(!is_error);
+            assert_eq!(
+                content,
+                &vec![inference::Part::Text(
+                    serde_json::to_string(&raw_tools).unwrap()
+                )]
+            );
+        }
+        other => panic!("expected tool result, got {other:?}"),
+    }
+    let loaded = decoded.request.loaded_tool_names();
+    for name in ["get_weather", "db__query", "notes"] {
+        assert!(loaded.contains(name));
+    }
+
+    // Absent or null tools render "[]" and emit no loaded-tool group.
+    for output in [
+        json!({"type":"tool_search_output","call_id":"call_1"}),
+        json!({"type":"tool_search_output","call_id":"call_1","tools":null}),
+    ] {
+        let empty = decode(
+            Protocol::Responses,
+            json!({
+                "input":[
+                    {"role":"user","content":"Hi"},
+                    {"type":"tool_search_call","call_id":"call_1"},
+                    output
+                ],
+                "tools":[{"type":"function","name":"declared","parameters":{"type":"object"}}]
+            }),
+            false,
+        ).unwrap();
+        let Input::Conversation(messages) = empty.request.input else {
+            panic!()
+        };
+        assert_eq!(messages.len(), 3);
+        match &messages[1].parts[0] {
+            inference::Part::ToolCall { arguments, arguments_source, .. } => {
+                assert_eq!(arguments, &json!({}));
+                assert!(arguments_source.is_none());
+            }
+            other => panic!("expected tool call, got {other:?}"),
+        }
+        match &messages[2].parts[0] {
+            inference::Part::ToolResult { content, .. } => {
+                assert_eq!(content, &vec![inference::Part::Text("[]".into())]);
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+    }
+
+    // Duplicate discovered names stay out of tools but join the loaded group.
+    let duplicate = decode(
+        Protocol::Responses,
+        json!({
+            "input":[
+                {"role":"user","content":"Hi"},
+                {"type":"tool_search_call","call_id":"c"},
+                {"type":"tool_search_output","call_id":"c","tools":[
+                    {"type":"function","name":"declared","parameters":{"type":"object"}},
+                    {"type":"function","name":"new_tool","parameters":{"type":"object"}}
+                ]}
+            ],
+            "tools":[{"type":"function","name":"declared","parameters":{"type":"object"}}]
+        }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        duplicate.request.tools.iter()
+            .map(|tool| (tool.name.clone(), tool.defer_loading))
+            .collect::<Vec<_>>(),
+        vec![
+            ("declared".into(), false),
+            ("new_tool".into(), true),
+        ]
+    );
+    let Input::Conversation(messages) = duplicate.request.input else {
+        panic!()
+    };
+    assert_eq!(
+        messages.last().unwrap().added_tools.iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["declared", "new_tool"]
+    );
+
+    // The loaded-tool group is emitted before the next non-tool item.
+    let boundary = decode(
+        Protocol::Responses,
+        json!({
+            "input":[
+                {"role":"user","content":"Hi"},
+                {"type":"tool_search_call","call_id":"c"},
+                {"type":"tool_search_output","call_id":"c","tools":[
+                    {"type":"function","name":"late","parameters":{"type":"object"}}
+                ]},
+                {"role":"user","content":"Next"}
+            ],
+            "tools":[{"type":"function","name":"declared","parameters":{"type":"object"}}]
+        }),
+        false,
+    )
+    .unwrap();
+    let Input::Conversation(messages) = boundary.request.input else {
+        panic!()
+    };
+    assert_eq!(
+        messages.iter().map(|message| message.role).collect::<Vec<_>>(),
+        vec![
+            inference::Role::User,
+            inference::Role::Assistant,
+            inference::Role::Tool,
+            inference::Role::System,
+            inference::Role::User,
+        ]
+    );
+    assert_eq!(messages[3].added_tools[0].name, "late");
+    assert_eq!(messages[4].parts, vec![inference::Part::Text("Next".into())]);
+
+    // Multiple outputs in one tool-result sequence share one loaded-tool group.
+    let sequence = decode(
+        Protocol::Responses,
+        json!({
+            "input":[
+                {"role":"user","content":"Hi"},
+                {"type":"tool_search_call","call_id":"a"},
+                {"type":"tool_search_call","call_id":"b"},
+                {"type":"tool_search_output","call_id":"a","tools":[
+                    {"type":"function","name":"first","parameters":{"type":"object"}}
+                ]},
+                {"type":"tool_search_output","call_id":"b","tools":[
+                    {"type":"function","name":"second","parameters":{"type":"object"}}
+                ]}
+            ],
+            "tools":[{"type":"function","name":"declared","parameters":{"type":"object"}}]
+        }),
+        false,
+    )
+    .unwrap();
+    let Input::Conversation(messages) = sequence.request.input else {
+        panic!()
+    };
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[1].parts.len(), 2);
+    assert_eq!(messages[2].role, inference::Role::Tool);
+    assert_eq!(messages[3].role, inference::Role::Tool);
+    assert_eq!(
+        messages[4].added_tools.iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["first", "second"]
+    );
+
+    let mut non_array = json!({
+        "input":[
+            {"role":"user","content":"Hi"},
+            {"type":"tool_search_call","call_id":"c"},
+            {"type":"tool_search_output","call_id":"c","tools":"bad"}
+        ],
+        "tools":[{"type":"function","name":"declared","parameters":{"type":"object"}}]
+    });
+    assert_eq!(
+        decode(Protocol::Responses, non_array.clone(), false)
+            .err()
+            .unwrap()
+            .to_string(),
+        "tools must be an array"
+    );
+    non_array["input"][2]["tools"] = json!([{"type":"web_search"}]);
+    assert_eq!(
+        decode(Protocol::Responses, non_array.clone(), false)
+            .err()
+            .unwrap()
+            .to_string(),
+        "only client function and text custom tools are supported"
+    );
+    let dropped = decode_with(Protocol::Responses, non_array, true).unwrap();
+    let Input::Conversation(messages) = dropped.request.input else {
+        panic!()
+    };
+    assert_eq!(messages.len(), 3);
+    assert_eq!(dropped.request.tools.len(), 1);
+    match &messages[2].parts[0] {
+        inference::Part::ToolResult { content, .. } => {
+            assert_eq!(
+                content,
+                &vec![inference::Part::Text(
+                    serde_json::to_string(&json!([{"type":"web_search"}])).unwrap()
+                )]
+            );
+        }
+        other => panic!("expected tool result, got {other:?}"),
+    }
+}
+
+#[test]
+fn responses_encoder_emits_client_tool_search_items_without_argument_events() {
+    let search = protocol_tool("tool_search", false);
+    let lookup = protocol_tool("lookup", false);
+    let encoder = |client_tool_search: bool| {
+        let mut enc = Encoder::new(
+            Protocol::Responses,
+            "resp_search".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage::default()],
+            vec![search.clone(), lookup.clone()],
+            ToolChoice::Auto,
+            true,
+            false,
+            json!({}),
+        );
+        enc.set_client_tool_search(client_tool_search);
+        enc
+    };
+
+    let mut enc = encoder(true);
+    enc.start();
+    let frames = enc.apply(0, vec![
+        Event::ToolBegin {
+            index: 0,
+            name: "tool_search".into(),
+            id: Some("call_1".into()),
+        },
+        Event::ToolArguments {
+            index: 0,
+            text: "{\"query\":\"weather\"}".into(),
+        },
+        Event::ToolEnd { index: 0 },
+    ]).unwrap();
+    assert!(frames.iter().any(|frame| {
+        frame.data["type"] == "response.output_item.added"
+            && frame.data["item"]["type"] == "tool_search_call"
+            && frame.data["item"]["execution"] == "client"
+            && frame.data["item"]["status"] == "in_progress"
+            && frame.data["item"]["arguments"] == json!({})
+    }));
+    assert!(!frames.iter().any(|frame| matches!(
+        frame.data["type"].as_str(),
+        Some("response.function_call_arguments.delta" | "response.function_call_arguments.done")
+    )));
+    assert!(frames.iter().any(|frame| {
+        frame.data["type"] == "response.output_item.done"
+            && frame.data["item"]["type"] == "tool_search_call"
+            && frame.data["item"]["status"] == "completed"
+            && frame.data["item"]["call_id"] == "call_1"
+            && frame.data["item"]["execution"] == "client"
+            && frame.data["item"]["arguments"] == json!({"query":"weather"})
+    }));
+    assert_eq!(enc.response()["output"][0]["type"], "tool_search_call");
+    assert_eq!(enc.response()["output"][0]["arguments"], json!({"query":"weather"}));
+
+    // Normal function calls keep function_call items and argument events.
+    let mut lookup_enc = encoder(true);
+    lookup_enc.start();
+    let lookup_frames = lookup_enc.apply(0, vec![
+        Event::ToolBegin {
+            index: 0,
+            name: "lookup".into(),
+            id: Some("call_2".into()),
+        },
+        Event::ToolArguments {
+            index: 0,
+            text: "{\"q\":1}".into(),
+        },
+        Event::ToolEnd { index: 0 },
+    ]).unwrap();
+    assert!(lookup_frames.iter().any(|frame| {
+        frame.data["type"] == "response.output_item.added"
+            && frame.data["item"]["type"] == "function_call"
+    }));
+    assert!(lookup_frames.iter().any(|frame| {
+        frame.data["type"] == "response.function_call_arguments.delta"
+    }));
+    assert!(lookup_frames.iter().any(|frame| {
+        frame.data["type"] == "response.function_call_arguments.done"
+            && frame.data["arguments"] == json!("{\"q\":1}")
+    }));
+    assert_eq!(lookup_enc.response()["output"][0]["type"], "function_call");
+
+    // Without the client_tool_search flag, a tool named tool_search is a function call.
+    let mut plain = encoder(false);
+    plain.start();
+    let plain_frames = plain.apply(0, vec![
+        Event::ToolBegin {
+            index: 0,
+            name: "tool_search".into(),
+            id: Some("call_3".into()),
+        },
+        Event::ToolArguments {
+            index: 0,
+            text: "{\"query\":\"weather\"}".into(),
+        },
+        Event::ToolEnd { index: 0 },
+    ]).unwrap();
+    assert!(plain_frames.iter().any(|frame| {
+        frame.data["type"] == "response.output_item.done"
+            && frame.data["item"]["type"] == "function_call"
+    }));
+    assert!(plain_frames.iter().any(|frame| {
+        frame.data["type"] == "response.function_call_arguments.done"
+    }));
+}
+
+#[test]
+fn hosted_tool_declarations_fail_closed_unless_dropped() {
+    let messages = json!({
+        "max_tokens": 32,
+        "messages": [{"role":"user","content":"Hi"}],
+        "tools": [
+            {"type":"web_search_20250305","name":"web_search","max_uses":5},
+            {"name":"lookup","input_schema":{"type":"object"}}
+        ],
+        "tool_choice": {"type":"tool","name":"web_search"}
+    });
+    assert_eq!(
+        decode(Protocol::Messages, messages.clone(), false)
+            .err()
+            .unwrap()
+            .to_string(),
+        "only client tools are supported; hosted tool types cannot execute locally"
+    );
+    let decoded = decode_with(Protocol::Messages, messages.clone(), true).unwrap();
+    assert_eq!(decoded.request.tools.len(), 1);
+    assert_eq!(decoded.request.tools[0].name, "lookup");
+    assert_eq!(decoded.request.tool_choice, ToolChoice::Auto);
+    let mut named_client = messages.clone();
+    named_client["tool_choice"] = json!({"type":"tool","name":"lookup"});
+    let decoded = decode_with(Protocol::Messages, named_client, true).unwrap();
+    assert_eq!(
+        decoded.request.tool_choice,
+        ToolChoice::Named("lookup".into())
+    );
+    let custom_client = json!({
+        "max_tokens": 32,
+        "messages": [{"role":"user","content":"Hi"}],
+        "tools": [
+            {"type":"web_search_20250305"},
+            {"type":"custom","name":"lookup","input_schema":{"type":"object"}}
+        ]
+    });
+    assert_eq!(
+        decode_with(Protocol::Messages, custom_client, true)
+            .unwrap()
+            .request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["lookup"]
+    );
+
+    let responses = json!({
+        "input": "Hi",
+        "tools": [
+            {"type":"web_search"},
+            {"type":"tool_search","execution":"server"},
+            {"type":"tool_search"},
+            {"type":"function","name":"lookup","parameters":{"type":"object"}}
+        ],
+        "tool_choice": {"type":"function","name":"web_search"}
+    });
+    assert_eq!(
+        decode(Protocol::Responses, responses.clone(), false)
+            .err()
+            .unwrap()
+            .to_string(),
+        "only client function and text custom tools are supported"
+    );
+    let decoded = decode_with(Protocol::Responses, responses.clone(), true).unwrap();
+    assert_eq!(decoded.request.tools.len(), 1);
+    assert_eq!(decoded.request.tools[0].name, "lookup");
+    assert!(!decoded.request.client_tool_search);
+    assert_eq!(decoded.request.tool_choice, ToolChoice::Auto);
+    let mut named_search = responses.clone();
+    named_search["tool_choice"] = json!({"type":"function","name":"tool_search"});
+    let decoded = decode_with(Protocol::Responses, named_search, true).unwrap();
+    assert_eq!(decoded.request.tool_choice, ToolChoice::Auto);
+    let mut namespace_drop = json!({
+        "input":"Hi",
+        "tools":[{"type":"namespace","name":"db","description":"DB","tools":[
+            {"type":"web_search"},
+            {"type":"function","name":"query","parameters":{"type":"object"}}
+        ]}]
+    });
+    assert_eq!(
+        decode(Protocol::Responses, namespace_drop.clone(), false)
+            .err()
+            .unwrap()
+            .to_string(),
+        "only client function and text custom tools are supported"
+    );
+    let decoded = decode_with(Protocol::Responses, namespace_drop.clone(), true).unwrap();
+    assert_eq!(
+        decoded.request.tools.iter()
+            .map(|tool| tool.native_name())
+            .collect::<Vec<_>>(),
+        vec!["db__query"]
+    );
+    namespace_drop["tools"] = json!([{"type":"web_search"}]);
+    let decoded = decode_with(Protocol::Responses, namespace_drop, true).unwrap();
+    assert!(decoded.request.tools.is_empty());
+}
+
+#[test]
+fn hosted_history_blocks_are_skipped_only_when_dropping_hosted_tools() {
+    let messages = json!({
+        "max_tokens": 32,
+        "messages": [
+            {"role":"assistant","content":[
+                {"type":"text","text":"Searching"},
+                {"type":"server_tool_use","id":"srvtoolu_1",
+                 "name":"web_search","input":{"query":"x"}}
+            ]},
+            {"role":"user","content":[
+                {"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[]},
+                {"type":"text","text":"Result"}
+            ]}
+        ]
+    });
+    let error = decode(Protocol::Messages, messages.clone(), false)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("unsupported content type server_tool_use"),
+        "{error}"
+    );
+    let decoded = decode_with(Protocol::Messages, messages.clone(), true).unwrap();
+    let Input::Conversation(messages) = decoded.request.input else {
+        panic!()
+    };
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].parts, vec![inference::Part::Text("Searching".into())]);
+    assert_eq!(messages[1].parts, vec![inference::Part::Text("Result".into())]);
+    let web_result_only = json!({
+        "max_tokens": 32,
+        "messages": [{"role":"assistant","content":[
+            {"type":"web_search_tool_result","tool_use_id":"srv","content":[]}
+        ]}]
+    });
+    let error = decode(Protocol::Messages, web_result_only.clone(), false)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("unsupported content type web_search_tool_result"),
+        "{error}"
+    );
+    assert!(decode_with(Protocol::Messages, web_result_only, true).is_ok());
+
+    let responses = json!({
+        "input": [
+            {"role":"user","content":"Hi"},
+            {"type":"web_search_call","id":"ws_1","status":"completed"},
+            {"role":"user","content":"Continue"}
+        ],
+        "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]
+    });
+    let error = decode(Protocol::Responses, responses.clone(), false)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("unsupported Responses input item web_search_call"), "{error}");
+    let decoded = decode_with(Protocol::Responses, responses, true).unwrap();
+    let Input::Conversation(messages) = decoded.request.input else {
+        panic!()
+    };
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].role, inference::Role::User);
+    assert_eq!(messages[1].role, inference::Role::User);
+    assert_eq!(messages[0].parts[0], inference::Part::Text("Hi".into()));
+    assert_eq!(messages[1].parts[0], inference::Part::Text("Continue".into()));
+
+    let with_search = json!({
+        "input": [
+            {"role":"user","content":"Hi"},
+            {"type":"tool_search_call","call_id":"c"},
+            {"type":"tool_search_output","call_id":"c","tools":[
+                {"type":"function","name":"late","parameters":{"type":"object"}}
+            ]},
+            {"type":"web_search_call","id":"ws_1"},
+            {"role":"user","content":"Continue"}
+        ],
+        "tools":[{"type":"function","name":"declared","parameters":{"type":"object"}}]
+    });
+    let decoded = decode_with(Protocol::Responses, with_search, true).unwrap();
+    let Input::Conversation(messages) = decoded.request.input else {
+        panic!()
+    };
+    assert_eq!(
+        messages.iter().map(|message| message.role).collect::<Vec<_>>(),
+        vec![
+            inference::Role::User,
+            inference::Role::Assistant,
+            inference::Role::Tool,
+            inference::Role::System,
+            inference::Role::User,
+        ]
+    );
+    assert_eq!(messages[3].added_tools[0].name, "late");
+}
+
+#[test]
+fn raw_strict_parameters_align_with_dropped_hosted_tools_and_discovered_tools() {
+    let messages_raw = r#"{
+        "max_tokens": 32,
+        "messages": [{"role":"user","content":"hi"}],
+        "tools": [
+            {"type":"web_search_20250305","name":"web_search"},
+            {"name":"bounded","strict":true,"input_schema":{
+                "type":"object",
+                "properties":{"x":{"type":"integer","minimum":9007199254740993}},
+                "required":["x"],
+                "additionalProperties":false
+            }}
+        ]
+    }"#;
+    let mut decoded = decode_with(
+        Protocol::Messages,
+        serde_json::from_str(messages_raw).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(decoded.request.tools.len(), 1);
+    assert!(decoded.request.tools[0].raw_parameters.is_none());
+    attach_raw_strict_tool_parameters_with_options(
+        Protocol::Messages,
+        messages_raw.as_bytes(),
+        &mut decoded.request.tools,
+        DecodeOptions { drop_hosted_tools: true },
+    )
+    .unwrap();
+    let raw = decoded.request.tools[0].raw_parameters.as_deref().unwrap();
+    assert!(raw.contains("9007199254740993"), "{raw}");
+
+    let responses_raw = r#"{
+        "input": "hi",
+        "tools": [
+            {"type":"web_search"},
+            {"type":"tool_search","execution":"client","description":"Find tools"},
+            {"type":"function","name":"bounded","strict":true,"parameters":{
+                "type":"object",
+                "properties":{"x":{"type":"integer","minimum":9007199254740993}},
+                "required":["x"],
+                "additionalProperties":false
+            }}
+        ]
+    }"#;
+    let mut decoded = decode_with(
+        Protocol::Responses,
+        serde_json::from_str(responses_raw).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert!(decoded.request.client_tool_search);
+    assert_eq!(
+        decoded.request.tools.iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tool_search", "bounded"]
+    );
+    attach_raw_strict_tool_parameters_with_options(
+        Protocol::Responses,
+        responses_raw.as_bytes(),
+        &mut decoded.request.tools,
+        DecodeOptions { drop_hosted_tools: true },
+    )
+    .unwrap();
+    let raw = decoded.request.tools[1].raw_parameters.as_deref().unwrap();
+    assert!(raw.contains("9007199254740993"), "{raw}");
+
+    let discovered_raw = r#"{
+        "input": [
+            {"role":"user","content":"find"},
+            {"type":"tool_search_call","call_id":"c1","arguments":"{}"},
+            {"type":"tool_search_output","call_id":"c1","tools":[
+                {"type":"web_search"},
+                {"type":"function","name":"plain","parameters":{"type":"object"}},
+                {"type":"namespace","name":"db","description":"DB","tools":[
+                    {"type":"function","name":"query","strict":true,"parameters":{
+                        "type":"object",
+                        "properties":{"n":{"type":"integer","minimum":9007199254740993}},
+                        "required":["n"],
+                        "additionalProperties":false
+                    }}
+                ]}
+            ]}
+        ],
+        "tools":[
+            {"type":"tool_search","execution":"client"},
+            {"type":"function","name":"plain","parameters":{"type":"object"}}
+        ]
+    }"#;
+    let mut decoded = decode_with(
+        Protocol::Responses,
+        serde_json::from_str(discovered_raw).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        decoded.request.tools.iter()
+            .map(|tool| tool.native_name())
+            .collect::<Vec<_>>(),
+        vec!["tool_search", "plain", "db__query"]
+    );
+    attach_raw_strict_tool_parameters_with_options(
+        Protocol::Responses,
+        discovered_raw.as_bytes(),
+        &mut decoded.request.tools,
+        DecodeOptions { drop_hosted_tools: true },
+    )
+    .unwrap();
+    assert!(decoded.request.tools[1].raw_parameters.is_none());
+    let raw = decoded.request.tools[2].raw_parameters.as_deref().unwrap();
+    assert!(raw.contains("9007199254740993"), "{raw}");
 }

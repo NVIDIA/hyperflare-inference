@@ -347,6 +347,7 @@ mod tests {
                 role: inference::Role::User,
                 parts: vec![inference::Part::Text(text.to_owned())],
                 phase: None,
+                added_tools: Vec::new(),
             }],
             None,
             Some(json!({"id": id, "object": "response", "text": text})),

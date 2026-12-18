@@ -161,6 +161,7 @@ pub(crate) struct Encoder {
     tools: Vec<Tool>,
     tool_choice: ToolChoice,
     parallel_tool_calls: bool,
+    pub client_tool_search: bool,
     tool_limit_reached: Vec<bool>,
     tool_grammars: std::collections::HashMap<String, crate::grammar::TextGrammar>,
     strict_validators: std::collections::HashMap<String, crate::grammar::TextGrammar>,
@@ -228,6 +229,7 @@ impl Encoder {
             tools,
             tool_choice,
             parallel_tool_calls,
+            client_tool_search: false,
             tool_limit_reached: vec![false; choices],
             tool_grammars: Default::default(),
             strict_validators: Default::default(),
@@ -252,6 +254,9 @@ impl Encoder {
     }
     pub fn set_store(&mut self, store: bool) {
         self.store = store;
+    }
+    pub fn set_client_tool_search(&mut self, enabled: bool) {
+        self.client_tool_search = enabled;
     }
     pub fn assistant_message(&self) -> Option<crate::server::inference::Message> {
         use crate::server::inference::{Message, Part, Role};
@@ -284,6 +289,7 @@ impl Encoder {
             role: Role::Assistant,
             parts,
             phase: None,
+            added_tools: Vec::new(),
         })
     }
     pub fn set_text_format(&mut self, format: Option<Value>) {
@@ -455,7 +461,24 @@ impl Encoder {
                 ..
             } => {
                 let tool = self.tool(name);
-                if tool.is_some_and(|t| t.custom) {
+                if self.client_tool_search && name == "tool_search" {
+                    let args = if complete {
+                        serde_json::from_str::<Value>(arguments)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({}))
+                    } else {
+                        json!({})
+                    };
+                    json!({
+                        "id": id,
+                        "type": "tool_search_call",
+                        "status": status,
+                        "call_id": call_id,
+                        "execution": "client",
+                        "arguments": args,
+                    })
+                } else if tool.is_some_and(|t| t.custom) {
                     let input = if complete {
                         serde_json::from_str::<Value>(arguments)
                             .ok()
@@ -547,6 +570,9 @@ impl Encoder {
                     Block::Text(_) => "response.output_text.delta",
                     Block::Reasoning(_) => "response.reasoning_text.delta",
                     Block::Tool { name, .. } => {
+                        if self.client_tool_search && name == "tool_search" {
+                            return Ok(frames);
+                        }
                         if self.tool(name).is_some_and(|t| t.custom) {
                             return Ok(frames);
                         }
@@ -604,7 +630,7 @@ impl Encoder {
                                 frames.push(self.named("response.custom_tool_call_input.delta",json!({"item_id":self.item_id(i),"output_index":i,"delta":item["input"]})));
                                 frames.push(self.named("response.custom_tool_call_input.done",json!({"item_id":self.item_id(i),"output_index":i,"input":item["input"]})));
                             }
-                        } else {
+                        } else if item["type"] != "tool_search_call" {
                             frames.push(self.named("response.function_call_arguments.done",json!({"item_id":self.item_id(i),"output_index":i,"arguments":item["arguments"]})));
                         }
                     }

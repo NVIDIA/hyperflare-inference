@@ -1931,6 +1931,9 @@ fn apply_settings_to_server_config(settings: &Settings, config: &mut serde_json:
         config["wake_on_request"] = settings.wake_on_request.into();
         config["wake_on_request_from_config"] = true.into();
     }
+    if settings.drop_hosted_tools {
+        config["drop_hosted_tools"] = true.into();
+    }
 }
 
 #[cfg(test)]
@@ -4177,5 +4180,41 @@ mod download_root_workflow_tests {
         apply_settings_to_server_config(&empty_settings, &mut empty_json);
         assert!(empty_json.get("sleep_on_idle_seconds").is_none());
         assert!(empty_json.get("wake_on_request").is_none());
+    }
+
+    #[test]
+    fn desktop_server_config_forwards_drop_hosted_tools_only_when_enabled() {
+        use crate::configuration::Configuration;
+        use std::path::Path;
+
+        let enabled_settings = Settings::resolve(
+            Configuration::parse("[server]\ndrop_hosted_tools = true\n").unwrap(),
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let mut enabled_json = serde_json::json!({});
+        apply_settings_to_server_config(&enabled_settings, &mut enabled_json);
+        assert_eq!(enabled_json["drop_hosted_tools"], true);
+
+        let disabled_settings = Settings::resolve(
+            Configuration::parse("[server]\ndrop_hosted_tools = false\n").unwrap(),
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let mut disabled_json = serde_json::json!({});
+        apply_settings_to_server_config(&disabled_settings, &mut disabled_json);
+        assert!(disabled_json.get("drop_hosted_tools").is_none());
+
+        let empty_settings = Settings::resolve(
+            Configuration::parse("").unwrap(),
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let mut empty_json = serde_json::json!({});
+        apply_settings_to_server_config(&empty_settings, &mut empty_json);
+        assert!(empty_json.get("drop_hosted_tools").is_none());
     }
 }

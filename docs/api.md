@@ -575,6 +575,51 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   preceding assistant message reorder to call order (text+images together;
   missing/duplicate/unknown IDs keep supplied order; never cross another
   assistant message).
+- **Deferred tool loading.** Anthropic Messages client tools accept
+  `defer_loading: true`, but at least one declared tool must have
+  `defer_loading: false`; all-deferred requests return HTTP 400. Deferred
+  schemas stay out of the initial prompt and active strict/custom grammar set
+  until loaded. A `tool_result` content array may include
+  `{"type":"tool_reference","tool_name":"..."}` entries, which render the tool
+  name as result text and emit a trailing mid-conversation system message
+  carrying the referenced client tool (unknown or empty names return HTTP
+  400). A `system` role message or top-level `system` block array may include
+  `{"type":"tool_addition","tool":{"type":"tool_reference","name":"..."}}`
+  entries, which load the named client tool the same way; `tool_addition` in
+  user or assistant messages or naming an unknown tool returns HTTP 400.
+  DeepSeek V4.1 renders loaded schemas under `### Updated Tool Schemas` at
+  that conversation position, while Jinja/TMLv0/DeepSeek V4 render the update
+  inline in system message content and omit deferred schemas from initial
+  `tools`.
+- **Responses dynamic tool loading.** `tools` accepts
+  `{"type":"tool_search","execution":"client","description":...,"parameters":...}`
+  to register a client `tool_search` function with `defer_loading: false` and
+  mark the request's client tool-search mode; `execution: "server"` or omitted
+  `execution` remains a rejected hosted server tool. Input items may include
+  `{"type":"tool_search_call","call_id":"...","arguments":...}` (lowered to a
+  `tool_search` assistant tool call; omitted arguments become `{}`) and
+  `{"type":"tool_search_output","call_id":"...","tools":[...]}` (function,
+  custom, and namespace entries; unique discovered tools join `tools` with
+  `defer_loading: true` while already-declared names are not duplicated, all
+  discovered tools load through a trailing mid-conversation system message at
+  the end of the tool-result sequence, and the tool result renders the raw
+  `tools` array as compact JSON or `"[]"` when absent or null). Responses
+  output emits `tool_search_call` items (`execution: "client"`, object
+  `arguments`) and omits `response.function_call_arguments.delta` and
+  `.done` events when client tool search is enabled; ordinary function calls
+  retain `function_call` items and argument events.
+- **Hosted tool declarations.** Unsupported hosted declarations (Messages
+  `web_search_20250305`, `bash_*`, `code_execution_*`, `computer_*`,
+  `text_editor_*`, and Responses `web_search` or server `tool_search`) return
+  HTTP 400 by default; client tools remain accepted. With opt-in
+  `--drop-hosted-tools` / `--no-drop-hosted-tools` or
+  `[server] drop_hosted_tools = true` (default `false`), hosted declarations are
+  dropped, a named `tool_choice` selecting a dropped hosted tool becomes
+  `auto`, and hosted history blocks (`server_tool_use`,
+  `web_search_tool_result`, Responses `web_search_call`) are skipped instead
+  of rejected. Raw strict-parameter alignment also skips dropped hosted
+  entries and client `tool_search` declarations, and walks
+  `tool_search_output` tool arrays for discovered strict tools.
 - **Strict function tools (`strict: true`) and custom tool grammars.**
   `strict: true` is supported on Chat Completions, Responses function tools, and
   Anthropic Messages client tools across DSML, Qwen/ChatML, GLM, TMLv0, and

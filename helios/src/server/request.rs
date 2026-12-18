@@ -5,6 +5,7 @@
  */
 
 use super::{inference::ToolChoice, runtime::{Prompt, ReasoningCut}};
+pub(super) use super::inference::tool_template_value;
 use crate::{
     AdmissionError, Error, Failure, FrontendError, Result,
     frontend::{Frontend, images::ImageProcessor},
@@ -360,9 +361,13 @@ fn prepare_inference_inner(
         .tools
         .as_ref()
         .map(|t| (t.kind, t.wrapping_newlines as usize, t.tag_separator.clone()));
-    let selected_tool = |tool: &super::inference::Tool| match &request.tool_choice {
-        ToolChoice::Named(name) => tool.native_name() == *name,
-        _ => true,
+    let loaded_tools = request.loaded_tool_names();
+    let selected_tool = |tool: &super::inference::Tool| {
+        loaded_tools.contains(&tool.native_name())
+            && match &request.tool_choice {
+                ToolChoice::Named(name) => tool.native_name() == *name,
+                _ => true,
+            }
     };
     let has_active_strict_tool = request.tool_choice != ToolChoice::None
         && request
@@ -654,6 +659,30 @@ pub(super) fn template_inputs<'a>(
         ),
         Input::Raw(prompts) => (vec![], Some(&prompts[index / request.choices])),
     };
+    let native_deferred_tools = frontend.prompt_encoder() == crate::frontend::PromptEncoder::DeepseekV41;
+    if !native_deferred_tools {
+        for message in normalized.iter_mut() {
+            let Some(added_tools) = message.get("_added_tools").and_then(Value::as_array) else {
+                continue;
+            };
+            let block = format!(
+                "### Updated Tool Schemas\n\n{}",
+                serde_json::to_string(&Value::Array(added_tools.to_vec()))
+                    .map_err(|error| format!("failed to serialize added tools: {error}"))?
+            );
+            match &mut message["content"] {
+                Value::String(text) => {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&block);
+                }
+                Value::Array(parts) => parts.push(serde_json::json!({"type":"text","text":block})),
+                _ => return Err("system instructions require text".into()),
+            }
+            message.as_object_mut().unwrap().remove("_added_tools");
+        }
+    }
     frontend.normalize_inline_system_messages(&mut normalized)?;
     let mut options = opts.template.clone();
     let mut system_schema = None;
@@ -713,32 +742,26 @@ pub(super) fn template_inputs<'a>(
     if request.tool_choice == ToolChoice::None {
         options.insert("tools".into(), Value::Array(vec![]));
     } else if !request.tools.is_empty() {
-        options.insert("tools".into(), Value::Array(request.tools.iter().filter(|tool| {
-            match &request.tool_choice {
+        let omit_undeclared_params =
+            frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0;
+        let emitted_tools = request
+            .tools
+            .iter()
+            .filter(|tool| match &request.tool_choice {
                 ToolChoice::Named(name) => tool.native_name() == *name,
-                _ => true,
-            }
-        }).map(|tool| {
-            let base = match tool
-                .namespace_description
-                .as_deref()
-                .filter(|s| !s.is_empty())
-            {
-                Some(prefix) => format!("{prefix}\n{}", tool.description),
-                None => tool.description.clone(),
-            };
-            let description = if let Some(grammar) = &tool.grammar {
-                format!("{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}", grammar.syntax, grammar.source)
-            } else {
-                base
-            };
-            let mut function = serde_json::json!({"name":tool.native_name(), "description":description, "parameters":tool.parameters});
-            // TMLv0 distinguishes absent parameters from an empty object schema.
-            if !tool.declared_parameters && frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0 {
-                function.as_object_mut().unwrap().remove("parameters");
-            }
-            serde_json::json!({"type":"function", "function":function})
-        }).collect()));
+                _ => native_deferred_tools || !tool.defer_loading,
+            })
+            .map(|tool| {
+                if native_deferred_tools || !tool.defer_loading {
+                    tool_template_value(tool, omit_undeclared_params)
+                } else {
+                    let mut loaded = tool.clone();
+                    loaded.defer_loading = false;
+                    tool_template_value(&loaded, omit_undeclared_params)
+                }
+            })
+            .collect::<Vec<_>>();
+        options.insert("tools".into(), Value::Array(emitted_tools));
     }
     if !options.contains_key("add_generation_prompt")
         && requests_continuation(options.get("continue_final_message"))
@@ -1015,6 +1038,7 @@ mod tests {
             declared_parameters: true,
             strict: true,
             custom: false,
+            defer_loading: false,
             grammar: None,
         };
         let selected = tool(
@@ -1047,6 +1071,7 @@ mod tests {
                 tools: vec![selected.clone()],
                 tool_choice,
                 parallel_tool_calls: true,
+                client_tool_search: false,
                 choices: 1,
             };
             assert!(compile_strict_validators(&compiler, &request).is_ok());

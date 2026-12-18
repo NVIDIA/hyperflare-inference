@@ -90,6 +90,46 @@ fn tool_arguments(value: &Json) -> Result<String> {
     serde_json::to_string(&parsed).map_err(|e| invalid(e.to_string()))
 }
 
+fn parse_tool_definitions(values: &[Json]) -> Result<Vec<ToolDefinition>> {
+    values
+        .iter()
+        .map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            Ok(ToolDefinition {
+                name: function["name"]
+                    .as_str()
+                    .ok_or_else(|| invalid("tool requires a name"))?
+                    .to_owned(),
+                description: function
+                    .get("description")
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| invalid("tool description must be text"))
+                    })
+                    .transpose()?,
+                parameters: function
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({"type":"object","properties":{}})),
+                defer_loading: function
+                    .get("defer_loading")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                strict: function
+                    .get("strict")
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        v.as_bool()
+                            .ok_or_else(|| invalid("tool strict must be a boolean"))
+                    })
+                    .transpose()?,
+            })
+        })
+        .collect()
+}
+
 fn conversation(
     frontend: &Frontend,
     messages: &[Json],
@@ -234,40 +274,10 @@ fn conversation(
     };
     let mut tools = Vec::new();
     if let Some(value) = options.get("tools").filter(|v| !v.is_null()) {
-        for tool in value
+        let values = value
             .as_array()
-            .ok_or_else(|| invalid("tools must be an array"))?
-        {
-            let function = tool.get("function").unwrap_or(tool);
-            tools.push(ToolDefinition {
-                name: function["name"]
-                    .as_str()
-                    .ok_or_else(|| invalid("tool requires a name"))?
-                    .to_owned(),
-                description: function
-                    .get("description")
-                    .filter(|v| !v.is_null())
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| invalid("tool description must be text"))
-                    })
-                    .transpose()?,
-                parameters: function
-                    .get("parameters")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({"type":"object","properties":{}})),
-                defer_loading: false,
-                strict: function
-                    .get("strict")
-                    .filter(|v| !v.is_null())
-                    .map(|v| {
-                        v.as_bool()
-                            .ok_or_else(|| invalid("tool strict must be a boolean"))
-                    })
-                    .transpose()?,
-            });
-        }
+            .ok_or_else(|| invalid("tools must be an array"))?;
+        tools = parse_tool_definitions(values)?;
     }
     if tool_choice == ToolChoice::Required && tools.is_empty() {
         return Err(invalid("required tool choice needs at least one tool"));
@@ -306,11 +316,19 @@ fn conversation(
             return Err(invalid("images require user or tool messages"));
         }
         converted.push(match role {
-            "system" | "developer" => InputMessage::System {
-                content: prompt,
-                image_sources,
-                tools: None,
-            },
+            "system" | "developer" => {
+                let added_tools = message
+                    .get("_added_tools")
+                    .and_then(Json::as_array)
+                    .filter(|tools| !tools.is_empty())
+                    .map(|tools| parse_tool_definitions(tools))
+                    .transpose()?;
+                InputMessage::System {
+                    content: prompt,
+                    image_sources,
+                    tools: added_tools,
+                }
+            }
             "user" => InputMessage::User {
                 content: prompt,
                 image_sources,

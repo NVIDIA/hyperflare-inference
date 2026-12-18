@@ -10,7 +10,10 @@ mod decode;
 pub(in crate::server) mod decisions;
 mod encode;
 use super::{inference, observation::ObservationOptions};
-pub(super) use decode::{attach_raw_strict_tool_parameters, decode};
+pub(super) use decode::{
+    DecodeOptions, attach_raw_strict_tool_parameters,
+    attach_raw_strict_tool_parameters_with_options, decode, decode_with_options,
+};
 pub(super) use encode::{Encoder, Frame, PromptUsage};
 use serde_json::Value;
 

@@ -2730,6 +2730,7 @@ mod tests {
             strict: false,
             custom: false,
             grammar: None,
+            defer_loading: false,
         };
         // One prompt with two choices and parallel tool calls disabled.
         let mut encoder = Encoder::new(

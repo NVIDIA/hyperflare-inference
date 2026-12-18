@@ -158,15 +158,18 @@ fn decode_request(
     encoding: &str,
     limit: usize,
     count: bool,
+    decode_options: protocol::DecodeOptions,
 ) -> std::result::Result<protocol::Decoded, PreparationError> {
     let (body, decoded_bytes) = decode_json_body(bytes, encoding, limit)
         .map_err(|(status, message)| PreparationError::Http(status, message))?;
-    let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
+    let mut decoded = protocol::decode_with_options(protocol, body, count, decode_options)
+        .map_err(preparation_error)?;
     if decoded.request.tools.iter().any(|tool| tool.strict) {
-        protocol::attach_raw_strict_tool_parameters(
+        protocol::attach_raw_strict_tool_parameters_with_options(
             protocol,
             &decoded_bytes,
             &mut decoded.request.tools,
+            decode_options,
         )
         .map_err(preparation_error)?;
     }
@@ -268,6 +271,7 @@ fn splice_responses_conversation(
             role: inference::Role::System,
             parts: vec![inference::Part::Text(text.to_owned())],
             phase: None,
+            added_tools: Vec::new(),
         });
     }
     with_instructions.extend(canonical.iter().cloned());
@@ -345,8 +349,17 @@ pub(super) async fn start_generation(
     let preparation = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
-        let mut decoded =
-            decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        let decode_options = protocol::DecodeOptions {
+            drop_hosted_tools: prepare_state.drop_hosted_tools,
+        };
+        let mut decoded = decode_request(
+            protocol,
+            &bytes,
+            &encoding,
+            prepare_state.max_body_bytes,
+            count,
+            decode_options,
+        )?;
         if is_websocket {
             decoded.stream = true;
         }
@@ -659,6 +672,7 @@ pub(super) async fn start_generation(
     let store_response = protocol == Protocol::Responses && decoded.store;
     encoder.set_previous_response_id(decoded.previous_response_id);
     encoder.set_store(store_response);
+    encoder.set_client_tool_search(decoded.request.client_tool_search);
     encoder.set_text_format(decoded.text_format);
     encoder.set_logprobs(
         decoded.request.options.logprobs.clone(),
@@ -1400,7 +1414,14 @@ mod tests {
         let admit = |protocol: Protocol,
                      raw_body: &str|
          -> std::result::Result<_, PreparationError> {
-            let decoded = decode_request(protocol, raw_body.as_bytes(), "identity", 65_536, false)?;
+            let decoded = decode_request(
+                protocol,
+                raw_body.as_bytes(),
+                "identity",
+                65_536,
+                false,
+                protocol::DecodeOptions::default(),
+            )?;
             request::compile_strict_validators_requiring_raw(&compiler, &decoded.request)
                 .map_err(preparation_error)
         };
@@ -1521,6 +1542,7 @@ mod tests {
             "identity",
             65_536,
             false,
+            protocol::DecodeOptions::default(),
         )
         .ok()
         .expect("valid chat request must decode");
@@ -1540,5 +1562,40 @@ mod tests {
                 panic!("unexpected previous_response_not_found: {id}");
             }
         }
+    }
+
+    #[test]
+    fn decode_request_passes_drop_hosted_tools_options_and_raw_alignment() {
+        let raw = r#"{
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "web_search_20250305", "name": "web_search"},
+                {"name": "lookup", "input_schema": {"type": "object"}}
+            ]
+        }"#;
+        assert!(decode_request(
+            Protocol::Messages,
+            raw.as_bytes(),
+            "identity",
+            65_536,
+            false,
+            protocol::DecodeOptions::default(),
+        )
+        .is_err());
+        let decoded = decode_request(
+            Protocol::Messages,
+            raw.as_bytes(),
+            "identity",
+            65_536,
+            false,
+            protocol::DecodeOptions {
+                drop_hosted_tools: true,
+            },
+        )
+        .ok()
+        .expect("dropped hosted declaration must decode");
+        assert_eq!(decoded.request.tools.len(), 1);
+        assert_eq!(decoded.request.tools[0].name, "lookup");
     }
 }

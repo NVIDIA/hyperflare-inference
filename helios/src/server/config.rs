@@ -602,6 +602,7 @@ impl Bootstrap {
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err("server configuration wake_on_request must be a boolean".into()),
         };
+        let drop_hosted_tools = parse_drop_hosted_tools(object)?;
         let (sleep_on_idle, wake_on_request) = resolve_server_sleep_wake(
             raw_sleep_on_idle,
             sleep_from_config,
@@ -616,6 +617,7 @@ impl Bootstrap {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            drop_hosted_tools,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()
@@ -719,6 +721,14 @@ fn reject_for_diffusion(is_diffusion_only: bool, name: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn parse_drop_hosted_tools(object: &serde_json::Map<String, Value>) -> Result<bool> {
+    match object.get("drop_hosted_tools").filter(|v| !v.is_null()) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err("server configuration drop_hosted_tools must be a boolean".into()),
+    }
 }
 
 fn resolve_server_sleep_wake(
@@ -2405,5 +2415,26 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("no core parameters"), "{error}");
+    }
+
+    #[test]
+    fn drop_hosted_tools_parses_as_an_optional_boolean_configuration() {
+        use serde_json::json;
+        assert!(!ServerConfig::default().drop_hosted_tools);
+        assert!(!parse_drop_hosted_tools(json!({}).as_object().unwrap()).unwrap());
+        assert!(!parse_drop_hosted_tools(json!({"drop_hosted_tools": null}).as_object().unwrap()).unwrap());
+        assert!(!parse_drop_hosted_tools(json!({"drop_hosted_tools": false}).as_object().unwrap()).unwrap());
+        assert!(parse_drop_hosted_tools(json!({"drop_hosted_tools": true}).as_object().unwrap()).unwrap());
+        for invalid in [json!("true"), json!(1), json!([])] {
+            let error = parse_drop_hosted_tools(
+                json!({"drop_hosted_tools": invalid}).as_object().unwrap(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                error,
+                "server configuration drop_hosted_tools must be a boolean"
+            );
+        }
     }
 }
