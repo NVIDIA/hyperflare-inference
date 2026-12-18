@@ -955,6 +955,240 @@ mod synthetic_cuda_fault_tests {
             close_and_assert_poisoned(executor, "all-rank output disagreement");
         }
     }
+
+    fn poll_parallel_until_completion(
+        executor: &mut crate::execution::parallel::TensorParallelExecutor,
+    ) -> FrameCompletion {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(completion) = executor.poll().expect("parallel poll failed") {
+                return completion;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for parallel CUDA completion"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn poll_parallel_until_error(
+        executor: &mut crate::execution::parallel::TensorParallelExecutor,
+        context: &str,
+    ) -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match executor.poll() {
+                Ok(Some(c)) => panic!("{context}: unexpectedly published completion {c:?}"),
+                Ok(None) => {
+                    assert!(Instant::now() < deadline, "{context}: timed out");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(err) => return err.to_string(),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires at least one CUDA device"]
+    fn single_device_two_context_threaded_and_parallel_verify_all_rank_output_readbacks() {
+        use crate::execution::{
+            parallel::{TensorParallelExecutor, serve_rank},
+            rank_stream,
+        };
+
+        let driver = Driver::load().expect("CUDA driver must load");
+        let count = driver
+            .visible_device_uuids()
+            .expect("CUDA device enumeration must succeed")
+            .len();
+        assert!(count >= 1, "expected at least 1 visible CUDA device");
+
+        let payload = tokens_payload([7, 8, 9, 10]);
+        let uploads = tokens_upload(&payload, 0);
+
+        // 1. ThreadedExecutor across 2 contexts on device 0: agreement + divergence fail-closed.
+        {
+            let r0 = SyntheticRank::new(0, false, Some(0x07));
+            let r1 = SyntheticRank::new(0, false, Some(0x07));
+            let mut executor =
+                unsafe { ThreadedExecutor::new(r0.manifest.clone(), vec![r1.manifest.clone()]).unwrap() };
+            let fence = executor.submit(0, &uploads, false).unwrap().unwrap();
+            let completion = poll_until_completion(&mut executor);
+            assert_eq!(completion.fence, fence);
+            assert_eq!(completion.outputs.len(), 1);
+            assert_eq!(completion.outputs[0].buffer_name, "rgb_output");
+            assert_eq!(completion.outputs[0].bytes, output_bytes(0x07));
+            close_and_assert_clean(executor, "two-context threaded output agreement");
+        }
+        {
+            let r0 = SyntheticRank::new(0, false, Some(0x07));
+            let r1 = SyntheticRank::new(0, false, Some(0x1d));
+            let mut executor =
+                unsafe { ThreadedExecutor::new(r0.manifest.clone(), vec![r1.manifest.clone()]).unwrap() };
+            executor.submit(0, &uploads, false).unwrap().unwrap();
+            let err = poll_until_error(&mut executor, "two-context threaded output disagreement");
+            assert!(
+                err.contains(
+                    "rank 1: output readback \"rgb_output\" differs between rank zero and the peer"
+                ),
+                "{err}"
+            );
+            close_and_assert_poisoned(executor, "two-context threaded output disagreement");
+        }
+
+        // 2. TensorParallelExecutor over loopback TCP: agreement + divergence fail-closed.
+        {
+            let r0 = SyntheticRank::new(0, false, Some(0x07));
+            let r1 = SyntheticRank::new(0, false, Some(0x07));
+            let (coord_side, peer_side) = rank_stream::test_tcp_pair().unwrap();
+            let peer_manifest = r1.manifest.clone();
+            let peer_handle = thread::Builder::new()
+                .spawn(move || unsafe { serve_rank(peer_manifest, peer_side, 1, 2) })
+                .unwrap();
+
+            let mut parallel =
+                unsafe { TensorParallelExecutor::new(r0.manifest.clone(), vec![coord_side]).unwrap() };
+            let fence = parallel.submit(0, &uploads, false).unwrap().unwrap();
+            let completion = poll_parallel_until_completion(&mut parallel);
+            assert_eq!(completion.fence, fence);
+            assert_eq!(completion.outputs.len(), 1);
+            assert_eq!(completion.outputs[0].buffer_name, "rgb_output");
+            assert_eq!(completion.outputs[0].bytes, output_bytes(0x07));
+
+            let shutdown = parallel.close();
+            assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+            let peer_shutdown = peer_handle.join().unwrap();
+            assert!(
+                peer_shutdown.drained && peer_shutdown.error.is_none(),
+                "{peer_shutdown:?}"
+            );
+        }
+        {
+            let r0 = SyntheticRank::new(0, false, Some(0x07));
+            let r1 = SyntheticRank::new(0, false, Some(0x1d));
+            let (coord_side, peer_side) = rank_stream::test_tcp_pair().unwrap();
+            let peer_manifest = r1.manifest.clone();
+            let peer_handle = thread::Builder::new()
+                .spawn(move || unsafe { serve_rank(peer_manifest, peer_side, 1, 2) })
+                .unwrap();
+
+            let mut parallel =
+                unsafe { TensorParallelExecutor::new(r0.manifest.clone(), vec![coord_side]).unwrap() };
+            parallel.submit(0, &uploads, false).unwrap().unwrap();
+            let err =
+                poll_parallel_until_error(&mut parallel, "two-context parallel output disagreement");
+            assert!(
+                err.contains(
+                    "rank 1: output readback \"rgb_output\" differs between rank zero and the peer"
+                ),
+                "{err}"
+            );
+            assert_eq!(parallel.outstanding(), 0);
+
+            let shutdown = parallel.close();
+            assert!(!shutdown.drained && shutdown.error.is_some(), "{shutdown:?}");
+            let peer_shutdown = peer_handle.join().unwrap();
+            assert!(
+                peer_shutdown.error.is_some() || !peer_shutdown.drained,
+                "divergent loopback peer should observe coordinator close/abort: {peer_shutdown:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires two CUDA hosts configured via FLARE_OUTPUT_READBACK_*"]
+    fn multi_host_cuda_rank_verifies_all_rank_output_readbacks_before_publication() {
+        use crate::execution::{
+            parallel::{TensorParallelExecutor, serve_rank},
+            rank_stream::RankStream,
+        };
+        use std::net::{TcpListener, TcpStream};
+
+        let role = std::env::var("FLARE_OUTPUT_READBACK_ROLE")
+            .expect("set FLARE_OUTPUT_READBACK_ROLE=coordinator|peer");
+        let addr = std::env::var("FLARE_OUTPUT_READBACK_ADDR")
+            .expect("set FLARE_OUTPUT_READBACK_ADDR=HOST:PORT");
+        let diverge = match std::env::var("FLARE_OUTPUT_READBACK_DIVERGE")
+            .unwrap_or_else(|_| "0".into())
+            .as_str()
+        {
+            "0" => false,
+            "1" => true,
+            other => panic!("FLARE_OUTPUT_READBACK_DIVERGE must be 0 or 1, got {other:?}"),
+        };
+
+        let payload = tokens_payload([7, 8, 9, 10]);
+        let uploads = tokens_upload(&payload, 0);
+
+        match role.as_str() {
+            "coordinator" => {
+                let rank0 = SyntheticRank::new(0, false, Some(0x07));
+                let listener = TcpListener::bind(&addr).expect("bind coordinator TCP listener");
+                let (stream, peer_addr) = listener.accept().expect("accept remote peer TCP stream");
+                stream.set_nodelay(true).expect("set TCP_NODELAY");
+                eprintln!(
+                    "multi-host output readback coordinator accepted peer {peer_addr} (diverge={diverge})"
+                );
+
+                let mut parallel = unsafe {
+                    TensorParallelExecutor::new(rank0.manifest.clone(), vec![RankStream::Tcp(stream)])
+                        .expect("start TensorParallelExecutor")
+                };
+                let fence = parallel.submit(0, &uploads, false).unwrap().unwrap();
+                if diverge {
+                    let err = poll_parallel_until_error(
+                        &mut parallel,
+                        "multi-host all-rank output disagreement",
+                    );
+                    assert!(
+                        err.contains(
+                            "rank 1: output readback \"rgb_output\" differs between rank zero and the peer"
+                        ),
+                        "{err}"
+                    );
+                    assert_eq!(parallel.outstanding(), 0);
+                    let shutdown = parallel.close();
+                    assert!(!shutdown.drained && shutdown.error.is_some(), "{shutdown:?}");
+                } else {
+                    let completion = poll_parallel_until_completion(&mut parallel);
+                    assert_eq!(completion.fence, fence);
+                    assert_eq!(completion.outputs.len(), 1);
+                    assert_eq!(completion.outputs[0].buffer_name, "rgb_output");
+                    assert_eq!(completion.outputs[0].bytes, output_bytes(0x07));
+                    let shutdown = parallel.close();
+                    assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+                }
+            }
+            "peer" => {
+                let pattern = if diverge { 0x1d } else { 0x07 };
+                let rank1 = SyntheticRank::new(0, false, Some(pattern));
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let stream = loop {
+                    match TcpStream::connect(&addr) {
+                        Ok(stream) => break stream,
+                        Err(err) if Instant::now() < deadline => {
+                            let _ = err;
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(err) => panic!("connect to coordinator {addr} failed: {err}"),
+                    }
+                };
+                stream.set_nodelay(true).expect("set TCP_NODELAY");
+                let shutdown =
+                    unsafe { serve_rank(rank1.manifest.clone(), RankStream::Tcp(stream), 1, 2) };
+                if diverge {
+                    assert!(
+                        shutdown.error.is_some() || !shutdown.drained,
+                        "divergent peer should observe coordinator close/abort: {shutdown:?}"
+                    );
+                } else {
+                    assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+                }
+            }
+            other => panic!("unexpected FLARE_OUTPUT_READBACK_ROLE={other:?}"),
+        }
+    }
 }
 
 mod two_gpu_reclaimed_kv_masking_cuda_tests {

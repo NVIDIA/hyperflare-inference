@@ -350,10 +350,13 @@
     qualification remain open below.
 
 [ ] Qualify all-rank `OutputReadback` agreement (`rank_zero_only = false`) on
-    real multi-GPU and multi-host deployments. Close when a tensor-parallel
-    core that serves replicated diffusion outputs passes agreement on live
-    GPUs and a core whose ranks hold different bytes for one binding fails
-    closed without publishing the frame.
+    real multi-GPU and multi-host deployments with an exported tensor-parallel
+    core serving replicated diffusion outputs (synthetic captured-graph CUDA
+    tests in `helios/src/execution/threaded/cuda_tests.rs` now qualify
+    agreement and fail-closed divergence without frame publication across
+    single-host 2-context `ThreadedExecutor`/`TensorParallelExecutor` and a
+    two-host physical GB10 ConnectX-7 TCP deployment; full exported-core
+    qualification remains open).
 
 [ ] Decide whether `OutputReadback` declares a shard layout so ranks that hold
     different bytes of one binding can be assembled into one output on
