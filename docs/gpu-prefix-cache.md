@@ -243,6 +243,9 @@ owner retires and all associated GPU fences complete.
 
 For each complete group of owners, Helios counts writable leaf tails,
 exclusive backing and shared intervals covered by exactly those owners.
+Only pages below `writable_page_id_end()` and outside the live KV cache
+resize hole count as writable. Releasing a page in the hole parks it
+instead of returning it to the free list.
 An ancestor releases its tail only when the group also removes every
 descendant through its last leaf. Compaction transfers those pages to
 the child while it survives.

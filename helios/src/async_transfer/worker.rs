@@ -4618,8 +4618,11 @@ mod unit_tests {
                 signal_value: 500,
                 _reserved: 0,
             });
+            // With `cuStreamWriteValue64` and device completion words, the device word is written
+            // when the DMA is enqueued and the host word only after its event completes, so wait
+            // for both words.
             let deadline = Instant::now() + Duration::from_secs(2);
-            while rig.dev_comp(1) < 500 && Instant::now() < deadline {
+            while (rig.host_comp(1) < 500 || rig.dev_comp(1) < 500) && Instant::now() < deadline {
                 thread::sleep(Duration::from_micros(50));
             }
             assert_eq!(rig.host_comp(1), 500);
@@ -4723,8 +4726,14 @@ mod unit_tests {
                 signal_value: 600,
                 _reserved: 0,
             });
+            // The worker publishes the host word before `ControlHeader` telemetry counts the
+            // completed command, so wait for all three.
             let deadline = Instant::now() + Duration::from_secs(2);
-            while rig.dev_comp(1) < 600 && Instant::now() < deadline {
+            while (rig.host_comp(1) < 600
+                || rig.dev_comp(1) < 600
+                || runtime.snapshot().completed_cmds < 3)
+                && Instant::now() < deadline
+            {
                 thread::sleep(Duration::from_micros(50));
             }
             assert_eq!(rig.host_comp(1), 600);
@@ -4817,8 +4826,11 @@ mod unit_tests {
                 signal_value: 500,
                 _reserved: 0,
             });
+            // With `cuStreamWriteValue64` and device completion words, the device word is written
+            // when the DMA is enqueued and the host word only after its event completes, so wait
+            // for both words.
             let deadline = Instant::now() + Duration::from_secs(2);
-            while rig.dev_comp(1) < 500 && Instant::now() < deadline {
+            while (rig.host_comp(1) < 500 || rig.dev_comp(1) < 500) && Instant::now() < deadline {
                 thread::sleep(Duration::from_micros(50));
             }
             assert_eq!(rig.host_comp(1), 500);
@@ -4900,8 +4912,14 @@ mod unit_tests {
                 signal_value: 100,
                 _reserved: 0,
             });
+            // The device word is written when the DMA is enqueued, the host word after its event
+            // completes, and `ControlHeader` telemetry after that, so wait for all three.
             let deadline = Instant::now() + Duration::from_secs(2);
-            while rig.dev_comp(1) < 100 && Instant::now() < deadline {
+            while (rig.host_comp(1) < 100
+                || rig.dev_comp(1) < 100
+                || runtime.snapshot().completed_cmds < 2)
+                && Instant::now() < deadline
+            {
                 thread::sleep(Duration::from_micros(50));
             }
             assert_eq!(rig.host_comp(1), 100);

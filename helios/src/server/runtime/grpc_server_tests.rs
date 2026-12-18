@@ -236,6 +236,8 @@ async fn spawn_grpc_http_server_with_admin(
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(None)),
         sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
+        balloon_cancel: Arc::new(AtomicBool::new(false)),
+        balloon_transitioning: Arc::new(AtomicBool::new(false)),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
         promotion_epoch: Arc::new(AtomicU64::new(0)),
         config: Arc::new(fixture.config),
