@@ -278,7 +278,12 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   When `--embedding-table-resident-scales` is active, scales are budgeted
   separately and only weight planes count against `--embedding-table-cache-size`;
   `--embedding-table-cache-size 0` promotes no tables and serves all tables
-  uncached from disk. Low-level `--[no-]embedding-table-resident-scales`,
+  uncached from disk. On Linux, `--embedding-table-shm DIR`
+  (`[paths].embedding_table_shm`, default unset for process-private anonymous
+  mappings) coordinates cross-process sharing of RAM-resident planes across
+  independent local server instances through kernel-sealed `memfd` descriptors
+  brokered in `DIR`, with automatic storage tiering reusing planes already live
+  in `DIR`. Low-level `--[no-]embedding-table-resident-scales`,
   `--no-embedding-table-prefetch`, and `--embedding-table-workers` stay hidden
   until auto-derivation is qualified across all hardware.
 - **Served names, listener, video/audio storage, and mDNS.** Cores embed the
@@ -521,7 +526,7 @@ below; additional optional keys are accepted when added manually:
 | `[memory]` | `reserve` | `limit` (full `MemoryLimit`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name`, `embedding_table_storage` |
-| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir` (and alias `package_cache` only when `core_cache` is absent) |
+| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `embedding_table_shm` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or

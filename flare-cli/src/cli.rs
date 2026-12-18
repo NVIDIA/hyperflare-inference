@@ -1437,6 +1437,12 @@ pub struct ServingOptions {
         value_parser = PossibleValuesParser::new(["1", "2", "4", "8"]).map(|value| value.parse::<usize>().unwrap()))]
     pub embedding_table_workers: Option<usize>,
 
+    /// Share RAM-resident auxiliary embedding planes across independent local server processes
+    /// through sealed shared-memory descriptors coordinated in `DIR` (Linux only)
+    /// [default: paths.embedding_table_shm, else process-private].
+    #[arg(long, value_name = "DIR", value_parser = parse_nonempty_path, help_heading = "Serving options")]
+    pub embedding_table_shm: Option<PathBuf>,
+
     /// Maximum drafts per round; 0 disables speculation [default: core setting].
     #[arg(long, value_name = "N", help_heading = "Speculation options")]
     pub mtp_draft_tokens: Option<usize>,
@@ -1508,6 +1514,23 @@ pub struct ServingOptions {
         help_heading = "Prefix cache options"
     )]
     pub prefix_cache_pool_ca: Option<PathBuf>,
+}
+
+fn parse_nonempty_path(value: &str) -> Result<PathBuf, String> {
+    if value.trim().is_empty() {
+        Err("directory path must not be empty".into())
+    } else {
+        Ok(PathBuf::from(value))
+    }
+}
+
+fn normalize_shm_path(path: &std::path::Path) -> PathBuf {
+    if path.is_relative()
+        && let Ok(abs) = std::path::absolute(path)
+    {
+        return abs;
+    }
+    path.to_path_buf()
 }
 
 fn served_model_name(value: &str) -> Result<String, String> {
@@ -1629,6 +1652,7 @@ impl Run {
                 no_embedding_table_resident_scales: false,
                 no_embedding_table_prefetch: false,
                 embedding_table_workers: None,
+                embedding_table_shm: None,
                 mtp_draft_tokens: None,
                 mtp_adaptive_verification: false,
                 no_mtp_adaptive_verification: false,
@@ -1739,6 +1763,13 @@ impl ServingOptions {
         if let Some(workers) = self.embedding_table_workers {
             options.extend(["--embedding-table-workers".into(), workers.to_string()]);
         }
+        if let Some(dir) = &self.embedding_table_shm {
+            let resolved = normalize_shm_path(dir);
+            options.extend([
+                "--embedding-table-shm".into(),
+                resolved.display().to_string(),
+            ]);
+        }
         if let Some(bytes) = self.embedding_table_cache_size {
             options.extend(["--embedding-table-cache-size".into(), bytes.to_string()]);
         }
@@ -1815,6 +1846,10 @@ impl ServingOptions {
             },
             no_embedding_table_prefetch: self.no_embedding_table_prefetch,
             embedding_table_workers: self.embedding_table_workers,
+            embedding_table_shm: self
+                .embedding_table_shm
+                .as_deref()
+                .map(normalize_shm_path),
             max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
             mtp_draft_tokens: self.mtp_draft_tokens,
             mtp_verification_token_budget: None,
@@ -2351,6 +2386,27 @@ mod tests {
         assert_eq!(options.embedding_table_storage, Some(Storage::Ram));
         assert_eq!(options.max_concurrency, Some(3));
         assert_eq!(options.mtp_draft_tokens, Some(0));
+
+        let shm_run = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-storage",
+            "ram",
+            "--embedding-table-shm",
+            "/dev/shm/flare-engram",
+        ]);
+        assert_eq!(
+            shm_run.load_options().embedding_table_shm,
+            Some(PathBuf::from("/dev/shm/flare-engram"))
+        );
+        assert!(
+            shm_run
+                .serving
+                .rank_options(Shape::Mesh)
+                .windows(2)
+                .any(|w| w[0] == "--embedding-table-shm" && w[1] == "/dev/shm/flare-engram")
+        );
 
         let disk = run(&[
             "flare",

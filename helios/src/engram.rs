@@ -10,6 +10,8 @@ mod cache;
 #[cfg(unix)]
 mod prepared;
 mod reader;
+#[cfg(target_os = "linux")]
+mod shm;
 use crate::{
     Error, Result,
     cuda::{Event, PinnedHost, Stream},
@@ -2696,6 +2698,15 @@ impl PreparedReaders {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn has_live_shared_plane(
+    shm_dir: &std::path::Path,
+    plane: &Plane,
+    segments: &[(&std::fs::File, u64, usize)],
+) -> bool {
+    shm::has_live_plane(shm_dir, plane, segments)
+}
+
 impl Shared {
     #[cfg(test)]
     pub(crate) fn layout_fixture(index: Index, ranks: usize) -> Arc<Self> {
@@ -2747,7 +2758,7 @@ impl Shared {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn load_readers_with_plans(
         index: Index,
         files: &[Arc<std::fs::File>],
@@ -2763,6 +2774,43 @@ impl Shared {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&AtomicU64>,
         cancel: Option<&AtomicBool>,
+    ) -> Result<PreparedReaders> {
+        Self::load_readers_with_plans_and_shm(
+            index,
+            files,
+            max_tokens,
+            table_storage,
+            defer_row_cache,
+            workers,
+            gather_threads,
+            resident_scales,
+            thp,
+            load_readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_readers_with_plans_and_shm(
+        index: Index,
+        files: &[Arc<std::fs::File>],
+        max_tokens: usize,
+        table_storage: &[TableStoragePlan],
+        defer_row_cache: bool,
+        workers: usize,
+        gather_threads: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&reader::LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&AtomicU64>,
+        cancel: Option<&AtomicBool>,
+        shm_dir: Option<&std::path::Path>,
     ) -> Result<PreparedReaders> {
         if table_storage.len() != index.tables.len() {
             return Err("embedding table plan count mismatch".into());
@@ -2803,7 +2851,7 @@ impl Shared {
                     let stats = stats.clone();
                     let work: Box<dyn FnOnce() -> Result<reader::Reader> + Send + '_> =
                         Box::new(move || {
-                            reader::Reader::from_files_with_progress_cancel(
+                            reader::Reader::from_files_with_progress_cancel_and_shm(
                                 files,
                                 &table.planes,
                                 table_ram,
@@ -2818,6 +2866,7 @@ impl Shared {
                                 progress_phase,
                                 progress_bytes,
                                 cancel,
+                                shm_dir,
                             )
                             .map(|reader| reader.with_gather_threads(gather_threads))
                         });
@@ -2834,7 +2883,7 @@ impl Shared {
                 .iter()
                 .zip(&table_plans)
                 .map(|(table, &(table_ram, row_cache, rows))| {
-                    reader::Reader::from_files_with_progress_cancel(
+                    reader::Reader::from_files_with_progress_cancel_and_shm(
                         files,
                         &table.planes,
                         table_ram,
@@ -2849,6 +2898,7 @@ impl Shared {
                         progress_phase,
                         progress_bytes,
                         cancel,
+                        shm_dir,
                     )
                     .map(|reader| reader.with_gather_threads(gather_threads))
                 })

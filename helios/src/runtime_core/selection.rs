@@ -36,6 +36,9 @@ pub struct LoadOptions {
     pub no_embedding_table_prefetch: bool,
     /// Disk workers per table: four on Windows, one elsewhere. Share 128 slots and 8 MiB staging.
     pub embedding_table_workers: Option<usize>,
+    /// Optional host directory (`--embedding-table-shm <dir>` / `[paths] embedding_table_shm`)
+    /// coordinating cross-process sealed `memfd` sharing of resident embedding planes on Linux.
+    pub embedding_table_shm: Option<std::path::PathBuf>,
     pub max_concurrency: Option<usize>,
     pub mtp_draft_tokens: Option<usize>,
     /// Select one exact packed verification capacity per batch before proposal sampling.
@@ -134,6 +137,13 @@ impl LoadOptions {
         }
         if let Some(limit) = self.pool_ram_limit {
             limit.validate()?;
+        }
+        if let Some(shm_dir) = &self.embedding_table_shm {
+            if shm_dir.as_os_str().is_empty() {
+                return Err(invalid("--embedding-table-shm directory path must not be empty"));
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(invalid("--embedding-table-shm is only supported on Linux hosts"));
         }
         if let Some(workers) = self.embedding_table_workers {
             if !matches!(workers, 1 | 2 | 4 | 8) {
