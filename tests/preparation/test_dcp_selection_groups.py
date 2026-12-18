@@ -263,7 +263,7 @@ def test_collective_tuning_requires_matching_step_before_authorization(monkeypat
 def _gloo_subgroup_worker(rank, rendezvous, result_queue):
     import time
     from datetime import timedelta
-    from b12x.preparation.types import CollectiveTuningRequirement, FrozenMapping
+    from b12x.preparation.types import CollectiveTuningRequirement, FrozenMapping, PreparationProgress
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4, timeout=timedelta(seconds=30))
     try:
@@ -271,6 +271,27 @@ def _gloo_subgroup_worker(rank, rendezvous, result_queue):
         subgroups = [dist.new_group(ranks=[0, 1], backend="gloo"), dist.new_group(ranks=[2, 3], backend="gloo")]
         coordinator.register_group((0, 1), subgroups[0])
         coordinator.register_group((2, 3), subgroups[1])
+
+        def measure(step, **payload):
+            req = CollectiveTuningRequirement("tp4.reduce", coordinator.ranks, step, FrozenMapping(payload))
+            progress = PreparationProgress(True, False, (), False, ready_collective_tuning=req)
+            peers = coordinator(progress)
+            assert [peer.step for peer in peers] == [step] * 4
+            return [peer.payload for peer in peers]
+
+        queued = measure("queued/1/0/0/0", indices=(0,))
+        assert all(item["indices"] == (0,) for item in queued)
+        samples = measure("samples/1/0/0", indices=(0,), samples=((rank + 1.0, rank + 2.0),), cancel=rank == 2)
+        assert [item["samples"] for item in samples] == [((i + 1.0, i + 2.0),) for i in range(4)]
+        assert [item["cancel"] for item in samples] == [False, False, True, False]
+        assert coordinator.ranks not in coordinator._subgroup_packets
+
+        # Only one progress packet overflows. Its header sends all four ranks
+        # through the deferred payload exchange.
+        count = 512 if rank == 3 else 2
+        large = measure("samples/2/0/0", indices=(1,), samples=((1.0,) * count,), cancel=False)
+        assert [len(item["samples"][0]) for item in large] == [2, 2, 2, 512]
+        assert coordinator.ranks in coordinator._subgroup_packets
 
         heavy = tuple(f"cand-{i:04d}-" + ("x" * 200) for i in range(600))
         req_tp4 = CollectiveTuningRequirement(

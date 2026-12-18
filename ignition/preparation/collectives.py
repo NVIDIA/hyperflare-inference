@@ -25,11 +25,14 @@ class _CollectiveTuningHeader:
     step: object
 
 
-def _all_gather_pickled(group, value, packet, received):
+def _all_gather_pickled(group, value, packet, received, *, compact=None):
     data = pickle.dumps(value, protocol=pickle.DEFAULT_PROTOCOL)
     outgoing = memoryview(packet.numpy())
     incoming = [memoryview(buf.numpy()) for buf in received]
     capacity = len(outgoing) - 8
+    if len(data) > capacity and compact is not None:
+        value = compact(value)
+        data = pickle.dumps(value, protocol=pickle.DEFAULT_PROTOCOL)
     struct.pack_into("<Q", outgoing, 0, len(data))
     if len(data) <= capacity:
         outgoing[8:8 + len(data)] = data
@@ -293,20 +296,33 @@ class CollectivePreparation:
         self._subgroup_packets = {}
 
     def _exchange_progress(self, value):
-        return _all_gather_pickled(self.group, value, self._progress_packet, self._progress_received)
+        return _all_gather_pickled(self.group, value, self._progress_packet, self._progress_received,
+                                   compact=self._compact_progress)
 
-    def _pack_collective_tuning(self, requirement):
+    def _compact_progress(self, value):
+        # Both progress formats put tuning last. Defer oversized samples until
+        # their group is ready instead of gathering objects on every poll.
+        return (*value[:-1], self._pack_collective_tuning(value[-1], inline=False))
+
+    def _pack_collective_tuning(self, requirement, *, inline=True):
         if requirement is None:
             return None
         ranks = tuple(getattr(requirement, "ranks", ()))
         control_groups = getattr(self, "control_groups", None)
         if control_groups and ranks in control_groups:
-            return _CollectiveTuningHeader(
-                getattr(requirement, "key", None),
-                ranks,
-                getattr(requirement, "step", None),
-            )
+            step = getattr(requirement, "step", None)
+            # Full-group launch indices and timing samples have the same recipients
+            # as progress. Keep catalogs and proper subgroup payloads out of polls.
+            if inline and ranks == self.ranks and isinstance(step, str) and step.startswith(("queued/", "samples/")):
+                return requirement
+            return _CollectiveTuningHeader(getattr(requirement, "key", None), ranks, step)
         return requirement
+
+    def _tuning_values(self, requirement, ranks, entries):
+        # All members must enter the payload exchange if any peer sent only a header.
+        if any(isinstance(entry, _CollectiveTuningHeader) for entry in entries):
+            return self._exchange_subgroup_payload(requirement, ranks)
+        return entries
 
     def _exchange_subgroup_payload(self, value, ranks):
         group = self.control_groups[ranks]
@@ -623,9 +639,7 @@ class CollectivePreparation:
                 for item in values
             ):
                 return None
-            if isinstance(local_entry, _CollectiveTuningHeader):
-                return self._exchange_subgroup_payload(local_tuning, local_ranks)
-            return values
+            return self._tuning_values(local_tuning, local_ranks, values)
         local = states[self._local_index()][0]
         ranks = local[0][1]
         states = [item[0] for item in self._members(states, ranks)]
@@ -698,12 +712,8 @@ class CollectivePreparation:
                         or tuple(item[5].ranks) != local_ranks
                         for item in members
                     ):
-                        if isinstance(local[5], _CollectiveTuningHeader):
-                            authorization = {
-                                "collective_tuning": self._exchange_subgroup_payload(local_tuning, local_ranks)
-                            }
-                        else:
-                            authorization = {"collective_tuning": tuple(item[5] for item in members)}
+                        values = tuple(item[5] for item in members)
+                        authorization = {"collective_tuning": self._tuning_values(local_tuning, local_ranks, values)}
                 elif ready and operation == 3:
                     if not any(item[3] is None or tuple(getattr(item[3], "ranks", self.ranks)) != local_ranks
                                for item in members):
