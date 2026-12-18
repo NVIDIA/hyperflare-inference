@@ -66,13 +66,13 @@ flag, and graphs without logprob outputs receive neither flags nor transfers.
 
 ### Measured 258-field vs. 42-field serving cost
 
-Paired interleaved A/B serving benchmarks (4 rounds per core, `42 -> 258 -> 42 -> 258`)
+Paired interleaved A/B serving benchmarks (4 interleaved pairs, `42 -> 258`)
 on an NVIDIA GB10 (`sm_121`, `flare 0.7.6`) comparing two otherwise identical
 `Qwen/Qwen3.5-0.8B` cores (`--mixed-prefill --language-model-only --max-concurrency 16 --autotune-effort off`,
-`C = 16`, `T = 1`) show the 258-field layout and width-masked mixed-graph merge
-within run-to-run noise (`±0.4%`):
+`C = 16`, `T = 1`) show decode throughput and p50 ITL for the 258-field layout
+and width-masked mixed-graph merge within run-to-run noise (`±0.4%`):
 
-| Workload | 42-field core | 258-field core | Delta |
+| Workload | 42-field core | 258-field core | Decode delta |
 | --- | --- | --- | --- |
 | Decode `c = 1`, no logprobs | 137.7 tok/s (p50 ITL 7.197 ms) | 138.2 tok/s (p50 ITL 7.179 ms) | +0.4% |
 | Decode `c = 1`, `K = 20` logprobs | 137.0 tok/s (p50 ITL 7.248 ms) | 137.4 tok/s (p50 ITL 7.234 ms) | +0.3% |
@@ -82,15 +82,17 @@ within run-to-run noise (`±0.4%`):
 | Mixed prompt + decode (64–66 mixed launches/run), `K = 20` logprobs | 90.0 tok/s (p50 ITL 8.015 ms, TTFT 136.7 ms) | 90.0 tok/s (p50 ITL 8.018 ms, TTFT 140.2 ms) | 0.0% |
 | Explicit 128 `logprob_token_ids` (258-field only) | HTTP 400 | `c = 1`: 136.4 tok/s; `c = 4`: 480.6 tok/s; mixed: 89.9 tok/s | — |
 
-In isolated captured-CUDA-graph Triton `_merge` microbenchmarks on GB10 (500
-iterations), the width-masked 258-field merge matches the 42-field merge at
-natural `K = 20` (`1.26` vs. `1.27 µs` at `C = 16, T = 1`; `1.26` vs. `1.25 µs`
-at `C = 32, T = 6`; `1.29` vs. `1.30 µs` at `C = 64, T = 6`) and reaches
-`1.26`–`1.65 µs` at `K = 128`. Persistent device storage (output frames, two
-private mixed-role copies, `logprob_token_ids`, and `logprob_token_id_counts`)
-increases by `91.0 KiB` at `C = 16, T = 1` and `1.93 MiB` at `C = 64, T = 6`.
-Multi-rank TP and higher-concurrency discrete-GPU serving were not separately
-re-measured; this cost is accepted on single-rank GB10.
+In isolated captured-CUDA-graph Triton `ignition/components/logprobs.py:_merge`
+microbenchmarks on GB10 (500 iterations, `BLOCK = 512` for 258-field vs.
+`BLOCK = 64` for the 42-field baseline), the width-masked 258-field merge
+matches the 42-field merge at natural `K = 20` (`1.26` vs. `1.27 µs` at
+`C = 16, T = 1`; `1.26` vs. `1.25 µs` at `C = 32, T = 6`; `1.29` vs. `1.30 µs`
+at `C = 64, T = 6`) and reaches `1.26`–`1.65 µs` at `K = 128`. Persistent device
+storage (output frames, two private mixed-role copies, `logprob_token_ids`, and
+`logprob_token_id_counts`) increases by `89.1 KiB` (`91,200 B`) at `C = 16, T = 1`
+and `1.93 MiB` (`2,023,680 B`) at `C = 64, T = 6`. Multi-rank TP and
+higher-concurrency discrete-GPU serving were not separately re-measured; this
+cost is accepted on single-rank GB10.
 
 ## Writers, commit ordering, and kernel invariants
 
