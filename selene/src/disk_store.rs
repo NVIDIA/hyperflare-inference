@@ -244,15 +244,15 @@ impl Buffers {
 /// The threads and pool every pipeline draws on, with the counters that keep
 /// submissions within the queues' depths so a refusal is a failure, not backpressure.
 struct Resources {
-    /// Declared before `pool` so Drop joins `DiskThread` and copy threads before unmapping slabs.
-    disk: DiskThread,
+    /// Declared before `pool` so Drop joins disk workers and copy threads before unmapping slabs.
+    disk: disk::DiskPool,
     transfers: SharedCopier,
     /// Shared slots for device transfers; host-buffer-only users may omit them.
     pool: Option<SlabPool>,
-    /// Disk jobs submitted whose replies have not been polled.
+    /// Write/maintenance (or single-lane) disk jobs submitted whose replies have not been polled.
     disk_outstanding: usize,
     next_disk: u64,
-    /// Physical `disk::Job::Open` calls submitted by this transport.
+    /// Physical `disk::Job::Open` or single-shot read opens submitted by this transport.
     #[cfg(any(test, feature = "test-support"))]
     disk_opens: u64,
     /// Physical disk window reads submitted by this transport.
@@ -275,8 +275,40 @@ impl Resources {
     }
 
     fn submit_disk(&mut self, job: disk::Job) -> Result<()> {
-        self.disk.submit(job)?;
+        self.disk.submit_write(job)?;
         self.disk_outstanding += 1;
+        Ok(())
+    }
+
+    fn read_space(&self) -> bool {
+        if self.disk.has_dedicated_reads() {
+            self.disk.read_space()
+        } else {
+            self.disk_space()
+        }
+    }
+
+    fn read_lane_space(&self, lane: usize) -> bool {
+        if self.disk.has_dedicated_reads() {
+            self.disk.read_lane_space(lane)
+        } else {
+            self.disk_space()
+        }
+    }
+
+    fn submit_read(&mut self, job: disk::Job) -> Result<usize> {
+        let lane = self.disk.submit_read(job)?;
+        if !self.disk.has_dedicated_reads() {
+            self.disk_outstanding += 1;
+        }
+        Ok(lane)
+    }
+
+    fn submit_read_on(&mut self, lane: usize, job: disk::Job) -> Result<()> {
+        self.disk.submit_read_on(lane, job)?;
+        if !self.disk.has_dedicated_reads() {
+            self.disk_outstanding += 1;
+        }
         Ok(())
     }
 
@@ -1044,6 +1076,7 @@ enum HostDestination {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FileState {
     Unopened,
+    SingleShot,
     Opened,
     Closing,
     Closed,
@@ -1051,6 +1084,7 @@ enum FileState {
 
 struct Segment {
     disk: JobId,
+    read_lane: Option<usize>,
     path: PathBuf,
     /// The indexed header the disk thread validates before reading payloads.
     expected: Header,
@@ -1206,7 +1240,10 @@ impl HostInbound {
                     self.fail(error.with_record_read());
                 }
             },
-            Operation::ReadPacked => {
+            Operation::ReadPacked | Operation::ReadPackedWindow => {
+                if reply.operation == Operation::ReadPackedWindow {
+                    file.state = FileState::Closed;
+                }
                 let window = self
                     .active
                     .iter_mut()
@@ -1234,10 +1271,14 @@ impl HostInbound {
                     Err(error) => self.fail(error.with_record_read()),
                 }
             }
-            Operation::ReadPages | Operation::ReadRow => {
+            Operation::ReadPages | Operation::ReadRow | Operation::ReadWindow => {
+                if reply.operation == Operation::ReadWindow {
+                    file.state = FileState::Closed;
+                }
                 let window = self.active.iter_mut().find(|window| {
                     window.plan.segment == segment
-                        && if reply.operation == Operation::ReadPages {
+                        && if matches!(reply.operation, Operation::ReadPages | Operation::ReadWindow)
+                        {
                             window.plan.index == reply.window
                         } else {
                             window.plan.row
@@ -1308,9 +1349,10 @@ impl HostInbound {
         for segment in &mut self.segments {
             if segment.state == FileState::Opened
                 && segment.reads_left == 0
-                && resources.disk_space()
+                && let Some(lane) = segment.read_lane
+                && resources.read_lane_space(lane)
             {
-                match resources.submit_disk(disk::Job::Close { id: segment.disk }) {
+                match resources.submit_read_on(lane, disk::Job::Close { id: segment.disk }) {
                     Ok(()) => {
                         segment.state = FileState::Closing;
                         self.outstanding += 1;
@@ -1331,11 +1373,11 @@ impl HostInbound {
     fn start_window(&mut self, resources: &mut Resources) -> Result<bool> {
         let plan = self.plans[self.next_window];
         let segment = &mut self.segments[plan.segment];
-        if segment.state == FileState::Unopened {
-            if !resources.disk_space() {
+        if segment.state == FileState::Unopened && segment.reads_left > 1 {
+            if !resources.read_space() {
                 return Ok(false);
             }
-            resources.submit_disk(disk::Job::Open {
+            let lane = resources.submit_read(disk::Job::Open {
                 id: segment.disk,
                 path: segment.path.clone(),
                 expected: segment.expected.clone(),
@@ -1344,6 +1386,7 @@ impl HostInbound {
             {
                 resources.disk_opens += 1;
             }
+            segment.read_lane = Some(lane);
             segment.state = FileState::Opened;
             self.outstanding += 1;
         }
@@ -1376,11 +1419,71 @@ impl HostInbound {
 
     fn submit_reads(&mut self, index: usize, resources: &mut Resources) -> Result<()> {
         let window = &mut self.active[index];
-        let seg = &self.segments[window.plan.segment];
+        let seg = &mut self.segments[window.plan.segment];
         let disk = seg.disk;
+        if seg.state == FileState::Unopened && seg.reads_left == 1 {
+            if !resources.read_space() {
+                return Ok(());
+            }
+            let job = if let Some(layout) = &seg.expected.packed {
+                let first = window.plan.first as usize;
+                let count = window.plan.count;
+                let start_rel = if count == 0 && window.plan.row {
+                    layout.page_offset(layout.page_count())
+                } else {
+                    layout.page_offset(first)
+                };
+                let end_rel = if window.plan.row {
+                    layout.physical_bytes()
+                } else {
+                    layout.page_offset(first + count)
+                };
+                let offset = seg.expected.page_segment + start_rel;
+                let length = usize::try_from(end_rel - start_rel)
+                    .map_err(|_| invalid("packed window length overflow"))?;
+                disk::Job::ReadPackedWindow {
+                    id: disk,
+                    window: window.plan.index,
+                    path: seg.path.clone(),
+                    expected: Box::new(seg.expected.clone()),
+                    offset,
+                    length,
+                }
+            } else {
+                disk::Job::ReadWindow {
+                    id: disk,
+                    window: window.plan.index,
+                    path: seg.path.clone(),
+                    expected: Box::new(seg.expected.clone()),
+                    first: window.plan.first,
+                    pages: window.pages.clone(),
+                    row: window.row.clone(),
+                    expand_replicas: true,
+                }
+            };
+            let lane = resources.submit_read(job)?;
+            seg.read_lane = Some(lane);
+            seg.state = FileState::SingleShot;
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                resources.disk_opens += 1;
+                if !window.disk_read_counted {
+                    window.disk_read_counted = true;
+                    resources.disk_window_reads += 1;
+                }
+            }
+            window.pages_submitted = true;
+            window.row_submitted = true;
+            window.referenced += 1;
+            self.outstanding += 1;
+            return Ok(());
+        }
+        let Some(lane) = seg.read_lane else {
+            return Ok(());
+        };
         if let Some(layout) = &seg.expected.packed {
             if !window.pages_submitted {
-                if !resources.disk_space() {
+                if !resources.read_lane_space(lane) {
                     return Ok(());
                 }
                 let first = window.plan.first as usize;
@@ -1398,12 +1501,15 @@ impl HostInbound {
                 let offset = seg.expected.page_segment + start_rel;
                 let length = usize::try_from(end_rel - start_rel)
                     .map_err(|_| invalid("packed window length overflow"))?;
-                resources.submit_disk(disk::Job::ReadPacked {
-                    id: disk,
-                    window: window.plan.index,
-                    offset,
-                    length,
-                })?;
+                resources.submit_read_on(
+                    lane,
+                    disk::Job::ReadPacked {
+                        id: disk,
+                        window: window.plan.index,
+                        offset,
+                        length,
+                    },
+                )?;
                 #[cfg(any(test, feature = "test-support"))]
                 if !window.disk_read_counted {
                     window.disk_read_counted = true;
@@ -1420,16 +1526,19 @@ impl HostInbound {
             if window.pages.is_empty() {
                 window.pages_submitted = true;
             } else {
-                if !resources.disk_space() {
+                if !resources.read_lane_space(lane) {
                     return Ok(());
                 }
-                resources.submit_disk(disk::Job::ReadPages {
-                    id: disk,
-                    window: window.plan.index,
-                    first: window.plan.first,
-                    buffers: window.pages.clone(),
-                    expand_replicas: true,
-                })?;
+                resources.submit_read_on(
+                    lane,
+                    disk::Job::ReadPages {
+                        id: disk,
+                        window: window.plan.index,
+                        first: window.plan.first,
+                        buffers: window.pages.clone(),
+                        expand_replicas: true,
+                    },
+                )?;
                 #[cfg(any(test, feature = "test-support"))]
                 if !window.disk_read_counted {
                     window.disk_read_counted = true;
@@ -1444,14 +1553,17 @@ impl HostInbound {
             match window.row.clone() {
                 None => window.row_submitted = true,
                 Some(buffers) => {
-                    if !resources.disk_space() {
+                    if !resources.read_lane_space(lane) {
                         return Ok(());
                     }
-                    resources.submit_disk(disk::Job::ReadRow {
-                        id: disk,
-                        buffers,
-                        expand_replicas: true,
-                    })?;
+                    resources.submit_read_on(
+                        lane,
+                        disk::Job::ReadRow {
+                            id: disk,
+                            buffers,
+                            expand_replicas: true,
+                        },
+                    )?;
                     #[cfg(any(test, feature = "test-support"))]
                     if !window.disk_read_counted {
                         window.disk_read_counted = true;
@@ -1471,8 +1583,11 @@ impl HostInbound {
     fn unwind(&mut self, resources: &mut Resources) -> Option<Result<u64>> {
         self.active.retain(|window| window.referenced > 0);
         for segment in &mut self.segments {
-            if segment.state == FileState::Opened && resources.disk_space() {
-                match resources.submit_disk(disk::Job::Close { id: segment.disk }) {
+            if segment.state == FileState::Opened
+                && let Some(lane) = segment.read_lane
+                && resources.read_lane_space(lane)
+            {
+                match resources.submit_read_on(lane, disk::Job::Close { id: segment.disk }) {
                     Ok(()) => {
                         segment.state = FileState::Closing;
                         self.outstanding += 1;
@@ -1515,6 +1630,20 @@ pub struct Staged {
 
 impl Staged {
     pub fn new(pool: Option<SlabPool>, transfers: SharedCopier, disk: DiskThread) -> Self {
+        Self::with_pool(pool, transfers, disk.into_pool())
+    }
+
+    /// Start a staged transport backed by a split write/maintenance lane and
+    /// dedicated read lanes.
+    pub fn start(pool: Option<SlabPool>, transfers: SharedCopier, name: &str) -> Result<Self> {
+        Ok(Self::with_pool(pool, transfers, disk::DiskPool::start(name)?))
+    }
+
+    pub fn with_pool(
+        pool: Option<SlabPool>,
+        transfers: SharedCopier,
+        disk: disk::DiskPool,
+    ) -> Self {
         Self {
             resources: Resources {
                 disk,
@@ -1658,6 +1787,7 @@ impl Staged {
         self.owners.insert(disk, Owner::HostInbound(id, 0));
         let segment = Segment {
             disk,
+            read_lane: None,
             path,
             expected,
             state: FileState::Unopened,
@@ -1697,6 +1827,7 @@ impl Staged {
         self.owners.insert(disk, Owner::HostInbound(id, 0));
         let segment = Segment {
             disk,
+            read_lane: None,
             path,
             expected,
             state: FileState::Unopened,
@@ -1907,8 +2038,16 @@ impl Staged {
 
     fn apply_disk_replies(&mut self, replies: Vec<disk::Reply>) {
         for reply in replies {
-            self.resources.disk_outstanding = self.resources.disk_outstanding.saturating_sub(1);
-            match self.owners.get(&reply.id).copied() {
+            let owner = self.owners.get(&reply.id).copied();
+            if !self.resources.disk.has_dedicated_reads()
+                || matches!(
+                    owner,
+                    Some(Owner::Outbound(_) | Owner::Truncate(_) | Owner::Unlink(_)) | None
+                )
+            {
+                self.resources.disk_outstanding = self.resources.disk_outstanding.saturating_sub(1);
+            }
+            match owner {
                 Some(Owner::Outbound(id)) => {
                     if let Some(record) = self.outbound.get_mut(&id) {
                         record.apply_disk(reply);
@@ -1920,6 +2059,12 @@ impl Staged {
                     }
                 }
                 Some(Owner::SharedSegment(seg_id)) => {
+                    if matches!(
+                        reply.operation,
+                        disk::Operation::ReadWindow | disk::Operation::ReadPackedWindow
+                    ) {
+                        self.owners.remove(&reply.id);
+                    }
                     self.device.apply_disk(seg_id, reply);
                 }
                 Some(Owner::Truncate(_) | Owner::Unlink(_)) => {
@@ -7326,6 +7471,7 @@ mod tests {
         staged.in_flight() == (0, 0)
             && staged.owners.is_empty()
             && staged.resources.disk_outstanding == 0
+            && staged.resources.disk.is_idle()
             && staged.maintenance.is_empty()
             && staged.device.settled()
     }
@@ -9562,17 +9708,15 @@ mod tests {
         assert!(staged.outbound[&JobId(11)].file == TemporaryFile::Unsubmitted);
         assert!(staged.host_inbound[&JobId(12)].segments[0].state == FileState::Unopened);
 
-        // First three freed slots go to inbound (Open, ReadPages, ReadRow).
+        // First freed slot goes to the single-shot inbound read (ReadWindow).
         let mut submitted = 0usize;
-        for expected_inbound in 1..=3 {
-            staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
-            staged.pump_all();
-            submitted += 1;
-            assert_eq!(staged.host_inbound[&JobId(12)].outstanding, expected_inbound);
-            assert!(staged.host_inbound[&JobId(12)].segments[0].state == FileState::Opened);
-            assert!(staged.outbound[&JobId(11)].file == TemporaryFile::Unsubmitted);
-            assert_eq!(staged.maintenance.len(), 1);
-        }
+        staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+        staged.pump_all();
+        submitted += 1;
+        assert_eq!(staged.host_inbound[&JobId(12)].outstanding, 1);
+        assert!(staged.host_inbound[&JobId(12)].segments[0].state == FileState::SingleShot);
+        assert!(staged.outbound[&JobId(11)].file == TemporaryFile::Unsubmitted);
+        assert_eq!(staged.maintenance.len(), 1);
 
         // Next three freed slots go to outbound (Create, WritePages, WriteRow) before maintenance.
         for expected_outbound in 1..=3 {
@@ -9759,11 +9903,11 @@ mod tests {
         enqueue_burst_fetches(&mut store, &mut next_ticket_page, &mut next_slot);
 
         // Add host-buffer reads so inbound has more than `2 * MAINTENANCE_DEFER_LIMIT`
-        // ready disk submissions waiting in `staged.host_inbound`.
+        // ready disk submissions waiting in `staged.host_inbound` (one ReadWindow each).
         let mut host = host_pool();
         let keep_header = store.record(&keys[2]).unwrap().header.clone();
         let keep_path = store.record(&keys[2]).unwrap().path.clone();
-        for extra in 0..8u64 {
+        for extra in 0..(2 * MAINTENANCE_DEFER_LIMIT as u64 + 2) {
             let dst_pages = page_slabs(&mut host, PAGES as usize, 0);
             let dst_row = row_slab(&mut host, 0);
             store

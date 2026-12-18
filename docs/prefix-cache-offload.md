@@ -303,11 +303,17 @@ in `CompositeStore`.
 - **`DiskStore`** rebuilds its index on startup and moves records via
   `DiskTransport` (`Staged`, or `shard::Sharded` in
   [Section 2.14](#214-ranks-on-separate-hosts)). `Staged` shares the slab pool
-  with `MemoryStore` and owns an independent transfer handle and disk thread.
-  For raw device restores, `Staged` reads and verifies replicated shares at
-  stored width. Multiple pages can share one staging slot. A replicated row
-  spans the full width of separate slots. The mapped copier reads each share
-  for every rank, while `read_into` expands replicas for host promotion.
+  with `MemoryStore` and owns an independent transfer handle and a split disk
+  pool (`DiskPool`: one write/maintenance lane and up to 4 dedicated read lanes
+  scaled to host CPUs, sharing one completion channel). Single-window raw and
+  packed reads execute as one `ReadWindow` or `ReadPackedWindow` worker job that
+  opens the file, validates its header in scratch memory, reads its payload,
+  verifies checksums, and closes the handle without separate `Open`/`Close`
+  round-trips. For raw device restores, `Staged` reads and verifies replicated
+  shares at stored width. Multiple pages can share one staging slot. A
+  replicated row spans the full width of separate slots. The mapped copier reads
+  each share for every rank, while `read_into` expands replicas for host
+  promotion.
   Concurrent device `fetch` jobs targeting the same immutable segment share one
   open file handle and coalesce `WINDOW_PAGES`-aligned (64-page) windows across
   both raw v1–v3 staging slots and v4 packed `ReadPacked` buffers; windows free
@@ -406,15 +412,20 @@ contiguous VMA before CUDA registration.
   `mode`, `uid`, `gid`); matching readable entries skip opening `.ckpt` at
   startup while mismatches/unreadable entries fall back to disk (silent media
   errors with unchanged inode metadata surface at read time).
-  `selene/src/disk.rs` drives `io_uring`/IOCP `O_DIRECT` chunked at 8 MiB
-  (whole-record v4 writes use `O_DIRECT` via 4 KiB-aligned zero-padded tail
-  buffers truncated to exact v4 length before `fdatasync`/rename, falling back
-  to buffered I/O only on `EINVAL`; partial streaming writes stay buffered). Raw
-  opens coalesce the 4 KiB header and page checksums within a 1 MiB scratch
-  buffer (`MAX_TAIL_PAGES`), retrying header-only on failure; raw xxh3 hashing
-  fans out across up to 4 scoped threads (`std::thread::scope`) for `>= 4` pages
-  and `>= 4` CPUs. Failed ring submissions drain all kernel-owned buffers before
-  reporting; undrained shutdown retains worker and buffers.
+  `selene/src/disk.rs` drives worker-local `io_uring` (enabling
+  `IORING_SETUP_SINGLE_ISSUER` and `IORING_SETUP_DEFER_TASKRUN` or
+  `IORING_SETUP_COOP_TASKRUN` when supported, falling back to plain `io_uring`)
+  and Windows IOCP `O_DIRECT`, coalescing contiguous spans up to 8 MiB per
+  transfer (whole-record v4 writes use `O_DIRECT` via 4 KiB-aligned zero-padded
+  tail buffers truncated to exact v4 length before `fdatasync`/rename, falling
+  back to buffered I/O only on `EINVAL`; partial streaming writes stay
+  buffered). Raw opens and single-window `ReadWindow` jobs coalesce the 4 KiB
+  header and page checksums within a 1 MiB scratch buffer (`MAX_TAIL_PAGES`),
+  validating the header before touching caller buffers and retrying header-only
+  on failure; raw xxh3 hashing fans out across up to 4 scoped threads
+  (`std::thread::scope`) for `>= 4` pages and `>= 4` CPUs. Failed ring
+  submissions drain all kernel-owned buffers before reporting; undrained
+  shutdown retains worker and buffers.
 
 ### 2.6 Durability, shutdown drain, and expiry
 

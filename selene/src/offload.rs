@@ -7,7 +7,7 @@
 //! Preparation and assembly of local and pooled checkpoint stores.
 pub mod sharded;
 use crate::{
-    CacheGeometry, HostStore, Layout, Result, composite, disk, disk_store, geometry, input, memory,
+    CacheGeometry, HostStore, Layout, Result, composite, disk_store, geometry, input, memory,
     pool, pool::PoolOptions, record, shard, slab,
 };
 use std::{
@@ -960,11 +960,11 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
             let transport: Box<dyn disk_store::DiskTransport> = if !shards.is_empty() {
                 shard::transport(memory_pool.clone(), disk_transfers, shards)?
             } else {
-                Box::new(disk_store::Staged::new(
+                Box::new(disk_store::Staged::start(
                     memory_pool.clone(),
                     disk_transfers,
-                    disk::DiskThread::start("flare-offload-disk")?,
-                ))
+                    "flare-offload-disk",
+                )?)
             };
             let mut store = disk_store::DiskStore::new(
                 directory,
