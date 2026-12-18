@@ -2695,11 +2695,14 @@ impl Worker {
             return;
         }
         let gpu = self.settings.runtime.gpu;
+        let shared = self.shared.clone();
         self.recommendation_check = thread::Builder::new()
             .name("flare-recommendation".into())
             .spawn(move || {
                 let entry = crate::hardware::desktop_platform(gpu).ok().and_then(|platform| {
-                    crate::catalog::recommendation(recommendations::PREPARED_REPOSITORY, &platform)
+                    crate::catalog::recommendation(
+                        recommendations::PREPARED_REPOSITORY, &platform, &shared.closing,
+                    )
                 });
                 (gpu, entry)
             })

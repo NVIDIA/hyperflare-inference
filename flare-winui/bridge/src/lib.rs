@@ -777,10 +777,10 @@ pub unsafe extern "C" fn flare_snapshot_model(
             .models
             .get(index)
             .ok_or("Model index is out of range")?;
-        let (published_build, reason) = match s.metadata.published_build {
-            PublishedBuild::Unknown => (0, "Single-GPU support unknown"),
-            PublishedBuild::SingleGpu => (1, "Single-GPU build listed"),
-            PublishedBuild::Unavailable(reason) => (2, reason),
+        let published_build = match s.metadata.published_build {
+            PublishedBuild::Unknown => 0,
+            PublishedBuild::SingleGpu => 1,
+            PublishedBuild::Unavailable(_) => 2,
         };
         unsafe {
             output(
@@ -814,7 +814,7 @@ pub unsafe extern "C" fn flare_snapshot_model(
                         | (u32::from(s.metadata.rank_count.is_some()) << 3),
                     revision_updated_at: text(&s.metadata.revision_updated_at),
                     published_build,
-                    published_build_reason: text(reason),
+                    published_build_reason: text(s.metadata.published_build.reason()),
                     update_commit: text(s.update.as_ref().map_or("", |update| &update.commit)),
                     update_updated_at: text(s.update.as_ref().map_or("", |update| &update.updated_at)),
                     installed_updated_at: text(&s.installed_updated_at),

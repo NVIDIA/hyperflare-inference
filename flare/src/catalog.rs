@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -25,6 +25,16 @@ pub enum PublishedBuild {
     Unknown,
     SingleGpu,
     Unavailable(&'static str),
+}
+
+impl PublishedBuild {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Unknown => "Single-GPU support unknown",
+            Self::SingleGpu => "Single-GPU build listed",
+            Self::Unavailable(reason) => reason,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -287,15 +297,39 @@ fn fetch(agent: &ureq::Agent, tag_search: bool) -> crate::settings::Result<Vec<H
         .append_pair("direction", "-1");
     read(agent, url.as_str(), 4 * 1024 * 1024)
 }
-fn optional<T: DeserializeOwned>(
-    agent: &ureq::Agent,
-    url: &str,
-    limit: u64,
+struct MetadataClient<'a> {
+    agent: ureq::Agent,
+    endpoint: &'a str,
     deadline: Instant,
-) -> Option<T> {
-    (Instant::now() < deadline)
-        .then(|| read(agent, url, limit).ok())
-        .flatten()
+    closing: Option<&'a AtomicBool>,
+}
+
+impl<'a> MetadataClient<'a> {
+    fn new(timeout: Duration, closing: Option<&'a AtomicBool>) -> Self {
+        Self {
+            agent: ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(2)))
+                .build()
+                .into(),
+            endpoint: "https://huggingface.co",
+            deadline: Instant::now() + timeout,
+            closing,
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        Instant::now() >= self.deadline
+            || self
+                .closing
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn optional<T: DeserializeOwned>(&self, path: &str, limit: u64) -> Option<T> {
+        if self.stopped() {
+            return None;
+        }
+        read(&self.agent, &format!("{}{path}", self.endpoint), limit).ok()
+    }
 }
 fn branch_platform(name: &str) -> Option<&'static str> {
     flare_helios::core::naming::PLATFORMS
@@ -427,13 +461,8 @@ fn apply_revision(entry: &mut CatalogEntry, revision: &str, remote: &HubEntry) {
     entry.revision_updated_at = bounded(remote.last_modified.clone());
     apply_config(entry, &remote.config);
 }
-fn enrich(
-    mut item: HubEntry,
-    lookup: Lookup<'_>,
-    agent: &ureq::Agent,
-    deadline: Instant,
-) -> CatalogEntry {
-    let base = format!("https://huggingface.co/api/models/{}", item.entry.id);
+fn enrich(mut item: HubEntry, lookup: Lookup<'_>, client: &MetadataClient<'_>) -> CatalogEntry {
+    let base = format!("/api/models/{}", item.entry.id);
     if item
         .siblings
         .iter()
@@ -444,28 +473,21 @@ fn enrich(
         } else {
             "main"
         };
-        if let Some(config) = optional::<Value>(
-            agent,
-            &format!(
-                "https://huggingface.co/{}/raw/{revision}/config.json",
-                item.entry.id
-            ),
+        if let Some(config) = client.optional::<Value>(
+            &format!("/{}/raw/{revision}/config.json", item.entry.id),
             64 * 1024,
-            deadline,
         ) {
             item.config = config;
             apply_config(&mut item.entry, &item.config);
         }
     }
-    if let Some(refs) = optional::<Refs>(agent, &format!("{base}/refs"), 256 * 1024, deadline) {
+    if let Some(refs) = client.optional::<Refs>(&format!("{base}/refs"), 256 * 1024) {
         if let Some((revision, matches_target)) = apply_refs(&mut item.entry, refs, lookup) {
             let encoded: String =
                 url::form_urlencoded::byte_serialize(revision.as_bytes()).collect();
-            if let Some(mut remote) = optional::<HubEntry>(
-                agent,
+            if let Some(mut remote) = client.optional::<HubEntry>(
                 &format!("{base}/revision/{encoded}?blobs=true"),
                 2 * 1024 * 1024,
-                deadline,
             ) {
                 apply_revision(&mut item.entry, &revision, &remote);
                 if remote
@@ -474,14 +496,9 @@ fn enrich(
                     .any(|file| file.rfilename == "config.json")
                     && crate::hub::validate_commit(&remote.sha).is_ok()
                 {
-                    if let Some(config) = optional::<Value>(
-                        agent,
-                        &format!(
-                            "https://huggingface.co/{}/raw/{}/config.json",
-                            item.entry.id, remote.sha
-                        ),
+                    if let Some(config) = client.optional::<Value>(
+                        &format!("/{}/raw/{}/config.json", item.entry.id, remote.sha),
                         64 * 1024,
-                        deadline,
                     ) {
                         apply_config(&mut item.entry, &config);
                         remote.config = config;
@@ -496,23 +513,20 @@ fn enrich(
     item.entry
 }
 
-fn metadata_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(2)))
-        .build()
-        .into()
-}
-
 /// Check one prepared repository without searching the Hub or reading another
 /// platform's inventory. Missing metadata leaves the recommendation hidden.
-pub(crate) fn recommendation(id: &str, hardware: &str) -> Option<CatalogEntry> {
+pub(crate) fn recommendation(
+    id: &str,
+    hardware: &str,
+    closing: &AtomicBool,
+) -> Option<CatalogEntry> {
     let entry = enrich(
         repository_entry(id),
         Lookup::Recommendation(hardware),
-        &metadata_agent(),
-        Instant::now() + Duration::from_secs(4),
+        &MetadataClient::new(Duration::from_secs(4), Some(closing)),
     );
-    (entry.published_build == PublishedBuild::SingleGpu).then_some(entry)
+    (!closing.load(Ordering::Acquire) && entry.published_build == PublishedBuild::SingleGpu)
+        .then_some(entry)
 }
 
 /// Discover published core exports. Hub metadata never establishes trust or fit.
@@ -556,13 +570,12 @@ pub(crate) fn search_with_recommendation(
         .map(|item| Mutex::new(item.entry.clone()))
         .collect();
     let cursor = AtomicUsize::new(0);
-    let deadline = Instant::now() + Duration::from_secs(12);
-    let agent = metadata_agent();
+    let client = MetadataClient::new(Duration::from_secs(12), None);
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 loop {
-                    if Instant::now() >= deadline {
+                    if client.stopped() {
                         break;
                     }
                     let index = cursor.fetch_add(1, Ordering::Relaxed);
@@ -570,7 +583,7 @@ pub(crate) fn search_with_recommendation(
                         break;
                     };
                     *slots[index].lock().unwrap_or_else(|e| e.into_inner()) =
-                        enrich(item.clone(), Lookup::Discover(hardware), &agent, deadline);
+                        enrich(item.clone(), Lookup::Discover(hardware), &client);
                 }
             });
         }
@@ -851,18 +864,85 @@ mod tests {
         }
     }
     #[test]
+    fn closing_during_a_recommendation_stops_the_next_request() {
+        use std::{
+            io::{ErrorKind, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let responses = [
+            (
+                "/api/models/a/core/refs",
+                json!({"branches": [{"name": "gb10"}]}),
+            ),
+            (
+                "/api/models/a/core/revision/gb10?blobs=true",
+                json!({
+                    "sha": "1".repeat(40), "siblings": [{"rfilename": "config.json"}]
+                }),
+            ),
+        ];
+        for stop_after in 1..=responses.len() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let closing = AtomicBool::new(false);
+            let client = MetadataClient {
+                endpoint: &endpoint,
+                ..MetadataClient::new(Duration::from_secs(4), Some(&closing))
+            };
+            thread::scope(|scope| {
+                let lookup = scope.spawn(|| {
+                    enrich(
+                        repository_entry("a/core"),
+                        Lookup::Recommendation("gb10"),
+                        &client,
+                    )
+                });
+                for (index, (path, body)) in responses.iter().take(stop_after).enumerate() {
+                    let mut socket = loop {
+                        match listener.accept() {
+                            Ok((socket, _)) => break socket,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                assert!(!lookup.is_finished(), "expected GET {path}");
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) => panic!("expected GET {path}: {e}"),
+                        }
+                    };
+                    let (requested, _, _) =
+                        crate::hub::tests::read_http_request(&mut socket).unwrap();
+                    assert_eq!(requested, *path);
+                    if index + 1 == stop_after {
+                        closing.store(true, Ordering::Release);
+                    }
+                    let body = body.to_string();
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+                let entry = lookup.join().unwrap();
+                assert_eq!(entry.hardware, "GB10");
+                assert_eq!(entry.revision == "gb10", stop_after == 2);
+                assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            });
+        }
+    }
+    #[test]
     fn optional_enrichment_failure_preserves_legacy_candidates() {
         let values = vec![item(
             json!({"id":"a/Qwen-FLARE","siblings":[{"rfilename":"publisher.json"}],"tags":["nvfp4"],"lastModified":"2026-11-09T03:41:33.000Z","cardData":{"license":"mit"}}),
         )];
         let mut found = candidates(values, " QWEN ", None);
         assert_eq!(found.len(), 1);
-        let agent: ureq::Agent = ureq::Agent::config_builder().build().into();
         let result = enrich(
             found.remove(0),
             Lookup::Discover(Some("gb10")),
-            &agent,
-            Instant::now() - Duration::from_secs(1),
+            &MetadataClient::new(Duration::ZERO, None),
         );
         assert_eq!(result.author, "a");
         assert_eq!(result.license, "mit");

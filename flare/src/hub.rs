@@ -14330,7 +14330,7 @@ pub(crate) mod tests {
     }
 
     /// Parse HTTP request line and selected headers (`range`, `authorization`) from one connection.
-    fn read_http_request(
+    pub(crate) fn read_http_request(
         socket: &mut std::net::TcpStream,
     ) -> Option<(String, Option<String>, Option<String>)> {
         socket.set_nonblocking(false).ok()?;
