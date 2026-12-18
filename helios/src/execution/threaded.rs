@@ -1862,6 +1862,12 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             )
         })();
         if result.is_err() {
+            // Release any active undispatched multi-rank grammar staging frames before
+            // draining peers so peer GPU streams waiting on `ready_flags` unblock immediately
+            // rather than stalling for the full drain timeout.
+            if let Some(gd) = &self.local.manifest().grammar_delivery {
+                gd.controller.cancel();
+            }
             self.watchdog_state.record_progress();
             // Best-effort drain and join of any peers that can still exit cleanly so live
             // peer threads are not detached on poisoned teardown.
@@ -2386,13 +2392,7 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
             if Arc::ptr_eq(&a.controller, &b.controller) && a.rank == b.rank {
                 return false;
             }
-            let da = a.controller.descriptor();
-            let db = b.controller.descriptor();
-            if da.max_packed_rows != db.max_packed_rows
-                || da.mask_words != db.mask_words
-                || da.commit_token_capacity != db.commit_token_capacity
-                || da.readiness_interval != db.readiness_interval
-            {
+            if a.controller.descriptor().geometry_key() != b.controller.descriptor().geometry_key() {
                 return false;
             }
         }

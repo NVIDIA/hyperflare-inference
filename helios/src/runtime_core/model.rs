@@ -241,7 +241,10 @@ fn validate_grammar_delivery_topology(
         match (first_gd, gd) {
             (None, None) => {}
             (Some(a), Some(b)) => {
-                if a.max_packed_rows != b.max_packed_rows
+                if a.mailbox_buffer != b.mailbox_buffer
+                    || a.row_mask_index_buffer != b.row_mask_index_buffer
+                    || a.masks_buffer != b.masks_buffer
+                    || a.max_packed_rows != b.max_packed_rows
                     || a.mask_words != b.mask_words
                     || a.commit_token_capacity != b.commit_token_capacity
                     || a.readiness_interval != b.readiness_interval
@@ -5380,6 +5383,16 @@ mod identity_tests {
             &[
                 make_core(Some(replicated_gd.clone()), true),
                 make_core(Some(different_gd), true),
+            ],
+            None,
+        )
+        .is_err());
+        let mut different_buf_gd = replicated_gd.clone();
+        different_buf_gd.masks_buffer = "other_masks".into();
+        assert!(validate_grammar_delivery_topology(
+            &[
+                make_core(Some(replicated_gd.clone()), true),
+                make_core(Some(different_buf_gd), true),
             ],
             None,
         )

@@ -583,13 +583,7 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     }
     number(&mut bytes, usize::from(manifest.grammar_delivery.is_some()));
     if let Some(gd) = &manifest.grammar_delivery {
-        let desc = gd.controller.descriptor();
-        for value in [
-            desc.max_packed_rows,
-            desc.mask_words,
-            desc.commit_token_capacity,
-            desc.readiness_interval.map_or(0, |idx| idx + 1),
-        ] {
+        for value in gd.controller.descriptor().geometry_key() {
             number(&mut bytes, value);
         }
     }
@@ -624,19 +618,6 @@ pub(super) fn read_commit_payload(
     };
     reader.end()?;
     Ok((fence, graph, dma_rows))
-}
-
-pub(super) fn encode_grammar_frame(
-    frame: &crate::grammar_delivery::BroadcastFrame,
-) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(32 + frame.row_mask_index.len() + frame.masks.len());
-    number(&mut bytes, frame.sequence as usize);
-    number(&mut bytes, frame.dma_rows);
-    number(&mut bytes, frame.row_mask_index.len());
-    bytes.extend_from_slice(&frame.row_mask_index);
-    number(&mut bytes, frame.masks.len());
-    bytes.extend_from_slice(&frame.masks);
-    bytes
 }
 
 pub(super) fn decode_grammar_frame(bytes: &[u8]) -> Result<(u64, usize, &[u8], &[u8])> {

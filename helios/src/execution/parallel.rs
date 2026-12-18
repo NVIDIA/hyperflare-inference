@@ -964,9 +964,8 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             ready.swap(false, Ordering::SeqCst);
         }
         while let Ok(frame) = rx.try_recv() {
-            let payload = wire::encode_grammar_frame(&frame);
             for peer in &mut self.peers {
-                peer.channel.send(GRAMMAR, &payload)?;
+                peer.channel.send(GRAMMAR, &frame.payload)?;
             }
             if let Some(pending) = self
                 .pending

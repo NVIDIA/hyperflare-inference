@@ -19,7 +19,7 @@ Graph input uploads use rank-control packets of at most 64 MiB. Larger input set
 tensor-element boundaries within the prepared input-frame extent; small inputs fit in one
 packet. Peers validate the complete upload set before acknowledging readiness, and graph
 replay begins only after every rank is ready. When a committed graph declares
-`Execution.grammar_delivery`, `COMMIT` (`3`) carries the step's `grammar_dma_rows`
+`Execution.grammar_delivery`, `COMMIT` (`4`) carries the step's `grammar_dma_rows`
 (`0` skips extra socket traffic on unconstrained steps), and rank zero forwards evaluated
 compact masks to every peer over `GRAMMAR` (`24`); worst-case `GRAMMAR` packet size
 (`32 + row_mask_index_bytes + masks_bytes`) must fit the 64 MiB control packet limit and
@@ -37,7 +37,7 @@ peer permissions across all ranks before resuming graph execution. When idle, ra
 coordinates online two-tier KV page migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV`
 (`19`), and between-frame RoCE sequence rollover for 32-bit sequence cores (proxy ABIs 9, 10,
 11, and 14) over `PAUSE_ROCE` (`20`), `PAUSED_ROCE` (`21`), `RESET_ROCE` (`22`), and
-`RESUMED_ROCE` (`23`).
+`RESUMED_ROCE` (`23`), and forwards active mid-step grammar masks over `GRAMMAR` (`24`).
 
 ## Requirements
 
