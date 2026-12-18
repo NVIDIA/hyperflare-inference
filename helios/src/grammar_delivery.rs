@@ -1572,6 +1572,11 @@ impl Controller {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_begin_frame(
         &self,
         rank: usize,
@@ -2056,10 +2061,14 @@ impl Controller {
     }
 
     fn validate_start(&self, rank: usize, sequence: u64) -> Result<()> {
-        self.frames
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .validate_start(rank, sequence)
+        let table = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(Error::execution(
+                ExecutionError::Closed,
+                "grammar delivery controller is cancelled",
+            ));
+        }
+        table.validate_start(rank, sequence)
     }
 
     fn begin_frame(
@@ -2068,12 +2077,16 @@ impl Controller {
         sequence: u64,
         fallback_packed_rows: usize,
     ) -> Result<(usize, u32, usize)> {
-        self.frames
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .begin_frame(rank, sequence, || {
-                self.take_step_hint(sequence, fallback_packed_rows)
-            })
+        let mut table = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(Error::execution(
+                ExecutionError::Closed,
+                "grammar delivery controller is cancelled",
+            ));
+        }
+        table.begin_frame(rank, sequence, || {
+            self.take_step_hint(sequence, fallback_packed_rows)
+        })
     }
 
     fn abort_frame(&self, rank: usize, sequence: u64) {
@@ -3825,6 +3838,35 @@ mod lifecycle_tests {
             vec![(fc, gc)],
             "multi-rank cancel must release undispatched peer staging"
         );
+    }
+
+    #[test]
+    fn cancel_before_peer_begin_frame_rejects_start_without_activating_slot() {
+        let desc = Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 8,
+            mask_words: 4,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        };
+        let ctrl = Controller::new_for_test_with_ranks(desc, 4, 8, 2).unwrap();
+        ctrl.stage_step_hint(1, 2);
+        ctrl.cancel();
+
+        assert!(matches!(
+            ctrl.validate_start(1, 1),
+            Err(Error::Execution(ExecutionError::Closed(_)))
+        ));
+        assert!(matches!(
+            ctrl.begin_frame(1, 1, 8),
+            Err(Error::Execution(ExecutionError::Closed(_)))
+        ));
+        assert!(ctrl.test_cancelled_remote_generations().is_empty());
+        let table = ctrl.frames.lock().unwrap();
+        assert!(table.frames.iter().all(|slot| !slot.active));
     }
 
     #[test]

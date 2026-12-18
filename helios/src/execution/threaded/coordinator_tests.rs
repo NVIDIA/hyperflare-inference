@@ -2346,3 +2346,82 @@ fn poisoned_local_submit_failure_cancels_shared_grammar_delivery_before_peer_dra
     );
     assert_eq!(ctrl.test_cancelled_remote_generations(), vec![(1, 1)]);
 }
+
+#[test]
+fn poisoned_local_submit_failure_cancels_before_late_peer_begin_frame() {
+    let base = test_manifest();
+    let desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: "mb".into(),
+        row_mask_index_buffer: "rmi".into(),
+        masks_buffer: "masks".into(),
+        ready_event: "ev".into(),
+        max_packed_rows: 8,
+        mask_words: 4,
+        commit_token_capacity: base.completion_token_capacity,
+        readiness_interval: None,
+    };
+    let ctrl = crate::grammar_delivery::Controller::new_for_test_with_ranks(
+        desc,
+        base.request_capacity(),
+        base.completion_token_capacity,
+        2,
+    )
+    .unwrap();
+
+    let mut m0 = base.clone();
+    m0.graphs[0].grammar_delivery = true;
+    m0.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: Arc::clone(&ctrl),
+        rank: 0,
+        event: 0x10,
+    });
+    let mut m1 = base;
+    m1.graphs[0].grammar_delivery = true;
+    m1.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: Arc::clone(&ctrl),
+        rank: 1,
+        event: 0x20,
+    });
+
+    let release = Arc::new(AtomicU64::new(0));
+    let (mut local, _local_trace) = FakeRankEngine::new(m0, Arc::clone(&release));
+    let (mut peer1, _peer1_trace) = FakeRankEngine::new(m1, Arc::clone(&release));
+
+    // Simulate the race where rank 0 fails local_submit and close() calls gd.controller.cancel()
+    // BEFORE the committed peer thread reaches Controller::begin_frame(1, ...).
+    let ctrl_peer = Arc::clone(&ctrl);
+    peer1.on_submit = Some(Box::new(move |_graph, fence, _in_flight, _blocks| {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !ctrl_peer.test_is_cancelled() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            ctrl_peer.test_is_cancelled(),
+            "close() must cancel shared grammar delivery while peer is lagging"
+        );
+        ctrl_peer.stage_step_hint(fence.0, 2);
+        let err = ctrl_peer
+            .test_begin_frame(1, fence.0, 8)
+            .expect_err("cancelled controller must reject late peer begin_frame");
+        Err(err)
+    }));
+    local.on_submit = Some(Box::new(move |_graph, _fence, _in_flight, _blocks| {
+        Err(invalid("simulated rank-0 failure before peer begin_frame"))
+    }));
+
+    let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
+    let err = coord
+        .submit_step(0, &[], true, true)
+        .expect_err("rank 0 failure must poison coordinator");
+    assert!(err.to_string().contains("simulated rank-0 failure"));
+
+    let started = Instant::now();
+    let shutdown = coord.close();
+    assert!(!shutdown.drained);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "close() must fail-close late peer begin_frame without stalling peer drain (elapsed={:?})",
+        started.elapsed()
+    );
+    assert!(ctrl.test_cancelled_remote_generations().is_empty());
+}
