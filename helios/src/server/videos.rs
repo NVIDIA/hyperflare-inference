@@ -1365,6 +1365,7 @@ pub(super) async fn create(
         total_steps: decoded.total_steps,
         seed: decoded.seed,
         core_parameters: decoded.core_parameters,
+        partial_images: 0,
     };
 
     let generation = match state.generate_video_diffusion(request_payload) {
@@ -1504,7 +1505,7 @@ async fn drive_video_job(
             Some(DiffusionEvent::CompletedVideo(video)) => {
                 break video;
             }
-            Some(DiffusionEvent::Completed(_)) => {
+            Some(DiffusionEvent::Completed(_) | DiffusionEvent::Preview { .. }) => {
                 fail_job_blocking(
                     store,
                     id,
@@ -2933,6 +2934,7 @@ mod tests {
                 total_steps: 2,
                 seed: 7,
                 core_parameters: CoreParameters::default(),
+                partial_images: 0,
             }])
             .unwrap();
         let generation = gens.pop().unwrap();

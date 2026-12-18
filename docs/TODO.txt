@@ -328,11 +328,11 @@
     `helios/src/server/runtime.rs`. Close when verified end-to-end on a
     multi-host RoCE cluster.
 
-[ ] Implement serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
-    standalone `AUDIO_PCM_F32` (without a co-emitted `VIDEO_NV12_U8` track).
-    Close each modality when implemented, covered by scheduler/API and
-    lifecycle tests, and the corresponding `designed, not implemented` marker
-    in helios/model-contract.md is removed.
+[ ] Implement serving routes for `VIDEO_RGB_U8` and standalone `AUDIO_PCM_F32`
+    (without a co-emitted `VIDEO_NV12_U8` track). Close each modality when
+    implemented, covered by scheduler/API and lifecycle tests, and the
+    corresponding `designed, not implemented` marker in helios/model-contract.md
+    is removed.
 
 [ ] Qualify zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`)
     for pure-diffusion runtimes (`ServingRuntime::Diffusion`) against a full

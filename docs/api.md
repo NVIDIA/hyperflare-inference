@@ -17,8 +17,8 @@ Clients execute tools and return results in subsequent turns.
 | `GET /v1/responses/{id}` / `DELETE /v1/responses/{id}` | Stored response ID (`store: true`) | Stored `response` object or `response.deleted` confirmation |
 | `GET /v1/responses` | WebSocket upgrade (`response.create`, `response.cancel`) | Named Responses JSON events over the persistent socket |
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
-| `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
-| `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format; rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
+| `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format, optional `stream` + `partial_images` (`0..=3`) | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
+| `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format, optional `stream` + `partial_images` (`0..=3`); rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
 | `POST /v1/videos` | JSON or multipart text prompt, optional `input_reference` image (I2V), `size` (`WxH` or `auto`), `seconds`, steps, seed, `core_parameters` | Asynchronous `video` job object (`queued`) |
 | `GET /v1/videos` / `GET /v1/videos/{id}` | Video job list or single job ID lookup | List of `video` job records or single job status/progress |
 | `GET /v1/videos/{id}/content` | Completed video ID and optional HTTP `Range` header | Streamed fast-start `video/mp4` (`200` / `206` / `416`) |
@@ -882,11 +882,20 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   `unsupported_feature`), `output_format` (`png`, `jpeg`, `webp`; PNG and WebP
   preserve RGBA alpha when the core emits `IMAGE_RGBA_U8`, while JPEG drops
   alpha), `output_compression` (`1..=100`), `stream` (progress/completion SSE),
-  `seed`, `num_inference_steps`, and core-declared `core_parameters` (plus
-  top-level numeric aliases for any declared parameter name, such as
-  `guidance_scale` and `true_cfg_scale`). Unsupported OpenAI Images fields
-  (`quality`, `style`, `background`, `moderation`, `partial_images`,
-  `input_fidelity`) return HTTP 400 `unsupported_feature`.
+  `partial_images` (`0..=3`, requires `stream: true` and a core advertising
+  `flare.preview_images`, emitting `image_generation.partial_image` SSE frames
+  carrying `type`, `index`, `partial_image_index`
+  (`0..min(partial_images, num_inference_steps)`), `step`, `total_steps`,
+  `b64_json`, `created_at`, `size` (the preview `WxH` dimensions), and
+  `output_format`), `seed`,
+  `num_inference_steps`, and core-declared `core_parameters` (plus top-level
+  numeric aliases for any declared parameter name, such as `guidance_scale` and
+  `true_cfg_scale`). Unsupported OpenAI Images fields (`quality`, `style`,
+  `background`, `moderation`, `input_fidelity`) return HTTP 400
+  `unsupported_feature`; `partial_images > 0` returns HTTP 400
+  `unsupported_feature` on cores without `flare.preview_images` and HTTP 400
+  `invalid_request` when `stream` is not `true` or the value is outside
+  `0..=3`.
 - **`POST /v1/images/edits`.** Enabled when `flare.image_editing` is `true`
   (structural vision support paired with a `DIFFUSION_ENCODE` graph binding
   `IMAGE_FEATURE_SLOT` populated by `VISION` graphs; cores binding direct
@@ -899,9 +908,11 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   prepared resolution nearest the first input image's dimensions. Input images
   exceeding prepared vision patch capacity or the remaining diffusion prompt
   token budget are bicubically downscaled while preserving aspect ratio.
-  Nonempty `mask` inputs and unsupported OpenAI Images fields (`quality`,
-  `style`, `background`, `moderation`, `partial_images`, `input_fidelity`)
-  return HTTP 400 `unsupported_feature`.
+  Supports `partial_images` (`0..=3`) under the same streaming and
+  `flare.preview_images` rules as `/v1/images/generations`, emitting
+  `image_edit.partial_image` SSE frames. Nonempty `mask` inputs and unsupported
+  OpenAI Images fields (`quality`, `style`, `background`, `moderation`,
+  `input_fidelity`) return HTTP 400 `unsupported_feature`.
 - **Negative prompts.** User-supplied `negative_prompt` is intentionally
   unsupported on both `/v1/images/generations` and `/v1/images/edits`. Omitted,
   `null`, or empty-string (`""`) `negative_prompt` values are accepted; a
