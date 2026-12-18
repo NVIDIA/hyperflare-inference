@@ -1917,8 +1917,18 @@ fn catalog_with_library(
     results
 }
 
-fn apply_settings_to_server_config(settings: &Settings, config: &mut serde_json::Value) {
+fn apply_settings_to_server_config(
+    settings: &Settings,
+    served_model_name: Option<&str>,
+    config: &mut serde_json::Value,
+) {
     config["thinking_token_budget"] = serde_json::json!(settings.thinking_token_budget);
+    if let Some(policy) = &settings.scheduler_policy {
+        config["scheduler_policy"] = policy.clone().into();
+    }
+    if let Some(name) = served_model_name {
+        config["served_names"] = serde_json::json!([name]);
+    }
     if let Some(fraction) = settings.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
@@ -3032,6 +3042,11 @@ impl Worker {
             );
         }
         let names = authorized.core.model_names().map_err(|e| e.to_string())?;
+        let served_model_name = self
+            .settings
+            .served_model_name(&names)
+            .map_err(|e| e.to_string())?
+            .map(str::to_owned);
         let gpu = self.settings.runtime.gpu;
         let cuda_ordinal = crate::hardware::desktop_cuda_ordinal(gpu).map_err(|e| e.to_string())?;
         let mut options = self
@@ -3119,7 +3134,7 @@ impl Worker {
         };
         let phase = progress.phase("Load tokenizer", None);
         let mut config = owner.server_config().clone();
-        apply_settings_to_server_config(&self.settings, &mut config);
+        apply_settings_to_server_config(&self.settings, served_model_name.as_deref(), &mut config);
         let mut loaded = match LoadedSession::new(owner, config) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -3133,10 +3148,10 @@ impl Worker {
         loaded.server_config_mut().audio_voices_dir =
             Some(self.settings.audio_voices_directory.clone());
         phase.finish("Tokenizer loaded");
-        loaded
-            .server_config_mut()
-            .served_names
-            .push("flare-local".into());
+        let served_names = &mut loaded.server_config_mut().served_names;
+        if !served_names.iter().any(|name| name == "flare-local") {
+            served_names.push("flare-local".into());
+        }
         if self.shared.cancelled(operation) {
             if let Err(error) = loaded.cancel_load() {
                 self.shared.require_restart(error.to_string());
@@ -4143,7 +4158,7 @@ mod download_root_workflow_tests {
         let opt_out_settings =
             Settings::resolve(opt_out_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
         let mut opt_out_json = serde_json::json!({});
-        apply_settings_to_server_config(&opt_out_settings, &mut opt_out_json);
+        apply_settings_to_server_config(&opt_out_settings, None, &mut opt_out_json);
         assert_eq!(opt_out_json["sleep_on_idle_seconds"], 300);
         assert_eq!(opt_out_json["wake_on_request"], false);
         assert_eq!(opt_out_json["wake_on_request_from_config"], true);
@@ -4157,7 +4172,7 @@ mod download_root_workflow_tests {
         let coupled_settings =
             Settings::resolve(coupled_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
         let mut coupled_json = serde_json::json!({});
-        apply_settings_to_server_config(&coupled_settings, &mut coupled_json);
+        apply_settings_to_server_config(&coupled_settings, None, &mut coupled_json);
         let text_plan = resolve_from_config(&coupled_json, false);
         assert_eq!(text_plan.sleep_on_idle, Some(Duration::from_secs(300)));
         assert!(text_plan.wake_on_request);
@@ -4174,8 +4189,41 @@ mod download_root_workflow_tests {
         )
         .unwrap();
         let mut empty_json = serde_json::json!({});
-        apply_settings_to_server_config(&empty_settings, &mut empty_json);
+        apply_settings_to_server_config(&empty_settings, None, &mut empty_json);
         assert!(empty_json.get("sleep_on_idle_seconds").is_none());
         assert!(empty_json.get("wake_on_request").is_none());
+        assert!(empty_json.get("scheduler_policy").is_none());
+        assert!(empty_json.get("served_names").is_none());
+    }
+
+    #[test]
+    fn apply_settings_forwards_scheduler_policy_and_served_model_name() {
+        let cfg = crate::configuration::Configuration::parse(
+            "[server]\nscheduler_policy = 'throughput'\n[models.demo]\nserved_model_name = 'custom-demo'\n",
+        )
+        .unwrap();
+        let settings =
+            Settings::resolve(cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        let served_name = settings.served_model_name(&["demo"]).unwrap();
+        assert_eq!(served_name, Some("custom-demo"));
+
+        let mut json = serde_json::json!({
+            "served_names": ["core-default-alias"]
+        });
+        apply_settings_to_server_config(&settings, served_name, &mut json);
+        assert_eq!(json["scheduler_policy"], "throughput");
+        assert_eq!(json["served_names"], serde_json::json!(["custom-demo"]));
+
+        let mut unlisted_json = serde_json::json!({
+            "served_names": ["core-default-alias"]
+        });
+        let unlisted_name = settings.served_model_name(&["other"]).unwrap();
+        assert_eq!(unlisted_name, None);
+        apply_settings_to_server_config(&settings, unlisted_name, &mut unlisted_json);
+        assert_eq!(unlisted_json["scheduler_policy"], "throughput");
+        assert_eq!(
+            unlisted_json["served_names"],
+            serde_json::json!(["core-default-alias"])
+        );
     }
 }

@@ -533,10 +533,9 @@ keys. Native Flare reads `[server]`, `[memory]`, `[defaults]`
 everywhere except `[prefix_cache]` and `[roce]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
 `flare/src/controller.rs`) parses and validates the full schema and forwards
-`[memory]` and `[defaults] embedding_table_storage`, while desktop forwarding of
-`[server] scheduler_policy`, `[models.<name>] served_model_name`, and
-`[models.<name>] embedding_table_storage` remains tracked in
-[TODO.txt](TODO.txt). `[roce]` applies to multi-host serving ranks, core
+`[server] scheduler_policy`, `[memory]`, `[defaults] embedding_table_storage`,
+`[models.<name>] served_model_name`, and `[models.<name>]
+embedding_table_storage`. `[roce]` applies to multi-host serving ranks, core
 distribution, the agent's fabric transfers, `flare doctor`, and Ignition
 preparation on the host; it has no command-line flag and is never forwarded to
 other ranks ([RoCE devices and traffic class](multi-host.md#roce-devices-and-traffic-class)).
