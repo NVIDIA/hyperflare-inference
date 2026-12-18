@@ -200,6 +200,10 @@ impl Configuration {
                         .audio_voices_dir(home)
                         .unwrap_or_else(|| crate::cache_support::default_audio_voices_root(home)),
                 });
+                serving.embedding_table_shm = match serving.embedding_table_shm.take() {
+                    Some(dir) => Some(expand(home, &dir)),
+                    None => self.embedding_table_shm(home),
+                };
                 serving.roce = self.roce_selection();
                 serving.hub.core_cache.get_or_insert(cache);
                 serving.hub.hub_cache = Some(hub_cache.clone());
@@ -629,6 +633,25 @@ namespace = "publisher"
         assert_eq!(
             default_run.video_dir.as_deref(),
             Some(Path::new("/home/test/.cache/flare/videos"))
+        );
+        assert_eq!(default_run.embedding_table_shm, None);
+        let (_, shm_configured) = configured(
+            "[paths]\nembedding_table_shm = \"~/engram-shm\"\n",
+            &["flare", "run", "model"],
+            &["org/model"],
+        );
+        assert_eq!(
+            shm_configured.embedding_table_shm.as_deref(),
+            Some(Path::new("/home/test/engram-shm"))
+        );
+        let (_, shm_cli_override) = configured(
+            "[paths]\nembedding_table_shm = \"~/engram-shm\"\n",
+            &["flare", "run", "model", "--embedding-table-shm", "/dev/shm/custom"],
+            &["org/model"],
+        );
+        assert_eq!(
+            shm_cli_override.embedding_table_shm.as_deref(),
+            Some(Path::new("/dev/shm/custom"))
         );
         let options = run.load_options();
         assert_eq!(options.max_concurrency, Some(4));

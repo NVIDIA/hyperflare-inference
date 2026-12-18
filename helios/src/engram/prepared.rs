@@ -139,6 +139,28 @@ impl PreparedTables {
     /// Load checkpoint spans once into sealed RAM-backed files. Serving never
     /// opens or reads the checkpoint files after this constructor succeeds.
     pub fn load(vocabulary: usize, sources: &[TableSource]) -> Result<Self> {
+        Self::load_inner(vocabulary, sources, None)
+    }
+
+    /// Load or attach sealed RAM-backed planes through a host shared-memory
+    /// broker directory (`--embedding-table-shm <dir>`). The first replica
+    /// populates and seals each plane (`F_SEAL_WRITE | F_SEAL_SHRINK |
+    /// F_SEAL_GROW | F_SEAL_SEAL`); concurrent and subsequent replicas attach
+    /// to the same physical RAM pages read-only and publish symmetric peer
+    /// brokers so failover survives creator exit.
+    pub fn load_with_shm(
+        vocabulary: usize,
+        sources: &[TableSource],
+        shm_dir: &std::path::Path,
+    ) -> Result<Self> {
+        Self::load_inner(vocabulary, sources, Some(shm_dir))
+    }
+
+    fn load_inner(
+        vocabulary: usize,
+        sources: &[TableSource],
+        shm_dir: Option<&std::path::Path>,
+    ) -> Result<Self> {
         let index = Self::index(vocabulary, sources)?;
         let load_plane = |source: &PlaneSource, plane: &Plane| -> Result<Arc<reader::Resident>> {
             let segments = source
@@ -150,7 +172,9 @@ impl PreparedTables {
                     Ok((file, segment.offset, segment.nbytes))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(reader::Resident::load_segments(plane, &segments)?))
+            Ok(Arc::new(reader::Resident::load_segments_with_shm(
+                plane, &segments, shm_dir,
+            )?))
         };
         let mut data = Vec::new();
         for (source, table) in sources.iter().zip(&index.tables) {
@@ -468,5 +492,257 @@ mod tests {
         assert_eq!(&output[..row_bytes], &weights[37 + 15 * row_bytes..37 + 16 * row_bytes]);
         assert_eq!(&output[row_bytes..2 * row_bytes], &vec![0u8; row_bytes]);
         assert_eq!(&output[2 * row_bytes..], &weights[37..37 + row_bytes]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shm_dir_shares_sealed_memfd_supports_broker_failover_and_rejects_bad_peers() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixListener;
+
+        let tag = format!("helios-shm-{}", std::process::id());
+        let root = std::env::temp_dir().join(&tag);
+        let shm_dir = std::env::temp_dir().join(format!("fl-shm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let w_path = root.join("weights.bin");
+        let s_path = root.join("scales.bin");
+        let weights: Vec<u8> = (0..10_000)
+            .map(|i| ((i * 29 + i / 32) & 0xFF) as u8)
+            .collect();
+        let scales: Vec<u8> = (0..2_000).map(|i| ((i * 11 + 7) & 0xFF) as u8).collect();
+        std::fs::write(&w_path, &weights).unwrap();
+        std::fs::write(&s_path, &scales).unwrap();
+
+        let sources = [TableSource {
+            weights_plane: PlaneSource {
+                segments: vec![SourceSegment {
+                    path: w_path.clone(),
+                    offset: 128,
+                    nbytes: 16 * 256,
+                }],
+                row_bytes: 256,
+            },
+            heads: 4,
+            weights: "weights".into(),
+            scales: Some((
+                PlaneSource {
+                    segments: vec![SourceSegment {
+                        path: s_path.clone(),
+                        offset: 64,
+                        nbytes: 16 * 8,
+                    }],
+                    row_bytes: 8,
+                },
+                "scales".into(),
+            )),
+            hashes: "hashes".into(),
+            event: "ready".into(),
+            request: Some("requests".into()),
+        }];
+
+        let w_file = File::open(&w_path).unwrap();
+        let w_plane = Plane::single(0, 0, 16 * 256, 256);
+        assert!(!super::super::shm::has_live_plane(
+            &shm_dir,
+            &w_plane,
+            &[(&w_file, 128, 16 * 256)]
+        ));
+
+        // 1. Concurrent startup race: 6 replicas launch simultaneously against an empty shm_dir
+        //    and all converge onto one strictly sealed memfd per plane.
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let tables: Vec<PreparedTables> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    let b = barrier.clone();
+                    let s = &sources;
+                    let d = &shm_dir;
+                    scope.spawn(move || {
+                        b.wait();
+                        PreparedTables::load_with_shm(129280, s, d).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let fd_ino = |fd: i32| -> (u64, u64, i32) {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0);
+            let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+            (st.st_dev, st.st_ino, seals)
+        };
+
+        let expected_seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        let first_descs = tables[0].descriptors();
+        assert_eq!(first_descs.len(), 2);
+        let (w_dev, w_ino, w_seals) = fd_ino(first_descs[0]);
+        let (s_dev, s_ino, s_seals) = fd_ino(first_descs[1]);
+        assert_eq!(w_seals & expected_seals, expected_seals);
+        assert_eq!(s_seals & expected_seals, expected_seals);
+        let probe = [0xAAu8; 4];
+        let write_rc = unsafe { libc::write(first_descs[0], probe.as_ptr().cast(), probe.len()) };
+        assert_eq!(write_rc, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        let mmap_rw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                first_descs[0],
+                0,
+            )
+        };
+        assert_eq!(mmap_rw, libc::MAP_FAILED);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+
+        for peer in &tables[1..] {
+            let descs = peer.descriptors();
+            assert_eq!(fd_ino(descs[0]), (w_dev, w_ino, w_seals));
+            assert_eq!(fd_ino(descs[1]), (s_dev, s_ino, s_seals));
+        }
+        drop(tables);
+        assert!(!super::super::shm::has_live_plane(
+            &shm_dir,
+            &w_plane,
+            &[(&w_file, 128, 16 * 256)]
+        ));
+
+        // 2. Symmetric broker failover: creator populates, peer B attaches, creator drops,
+        //    has_live_plane stays true, peer B gathers cleanly, AND newcomer peer C attaches
+        //    to the exact same memfd inode from peer B's broker without reloading.
+        let owner = PreparedTables::load_with_shm(129280, &sources, &shm_dir).unwrap();
+        let owner_ino = fd_ino(owner.descriptors()[0]).1;
+        assert!(super::super::shm::has_live_plane(
+            &shm_dir,
+            &w_plane,
+            &[(&w_file, 128, 16 * 256)]
+        ));
+        let survivor = PreparedTables::load_with_shm(129280, &sources, &shm_dir).unwrap();
+        assert_eq!(fd_ino(survivor.descriptors()[0]).1, owner_ino);
+        drop(owner);
+        assert!(super::super::shm::has_live_plane(
+            &shm_dir,
+            &w_plane,
+            &[(&w_file, 128, 16 * 256)]
+        ));
+        let newcomer = PreparedTables::load_with_shm(129280, &sources, &shm_dir).unwrap();
+        assert_eq!(fd_ino(newcomer.descriptors()[0]).1, owner_ino);
+
+        let mut reader = reader::Reader::resident(
+            newcomer.data[0].0.clone(),
+            newcomer.data[0].1.clone(),
+            Arc::default(),
+        );
+        let mut out = vec![0u8; 2 * (256 + 8)];
+        reader
+            .gather(&newcomer.index.tables[0].planes, &[15, 0], &mut out)
+            .unwrap();
+        assert_eq!(&out[..256], &weights[128 + 15 * 256..128 + 16 * 256]);
+        assert_eq!(&out[256..512], &weights[128..128 + 256]);
+        assert_eq!(&out[512..520], &scales[64 + 15 * 8..64 + 16 * 8]);
+        assert_eq!(&out[520..528], &scales[64..64 + 8]);
+        drop(reader);
+        drop(newcomer);
+        drop(survivor);
+        assert!(!super::super::shm::has_live_plane(
+            &shm_dir,
+            &w_plane,
+            &[(&w_file, 128, 16 * 256)]
+        ));
+
+        // 3. Stale dead socket recovery (simulating a SIGKILLed prior holder).
+        let dead_sock = super::super::shm::test_plane_socket_path(
+            &shm_dir,
+            &w_plane,
+            &[(&w_file, 128, 16 * 256)],
+            "999999-0",
+        );
+        {
+            let _dead_listener = UnixListener::bind(&dead_sock).unwrap();
+        }
+        assert!(dead_sock.exists());
+        let recovered = PreparedTables::load_with_shm(129280, &sources, &shm_dir).unwrap();
+        assert!(!dead_sock.exists(), "stale dead socket should be reaped");
+        let rec_ino = fd_ino(recovered.descriptors()[0]).1;
+        let peer2 = PreparedTables::load_with_shm(129280, &sources, &shm_dir).unwrap();
+        assert_eq!(fd_ino(peer2.descriptors()[0]).1, rec_ino);
+        drop(peer2);
+        drop(recovered);
+
+        // 4. Fail-closed rejection of unsealed memfd AND tampered-content sealed memfd.
+        let digest =
+            super::super::shm::plane_digest(&w_plane, &[(&w_file, 128, 16 * 256)]).unwrap();
+        let rogue_sock = super::super::shm::test_plane_socket_path(
+            &shm_dir,
+            &w_plane,
+            &[(&w_file, 128, 16 * 256)],
+            "0-rogue",
+        );
+        let _ = std::fs::remove_file(&rogue_sock);
+        let rogue_listener = UnixListener::bind(&rogue_sock).unwrap();
+        let plane_len = w_plane.resident_bytes().unwrap();
+        let rogue = std::thread::spawn(move || {
+            let (stream, _) = rogue_listener.accept().unwrap();
+            let unsealed_fd = unsafe {
+                libc::memfd_create(
+                    c"unsealed-test".as_ptr(),
+                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+                )
+            };
+            assert!(unsealed_fd >= 0);
+            let f = unsafe { File::from_raw_fd(unsealed_fd) };
+            f.set_len(plane_len as u64).unwrap();
+            super::super::shm::test_send_fd(&stream, &digest, f.as_raw_fd()).unwrap();
+        });
+        let err = PreparedTables::load_with_shm(129280, &sources, &shm_dir)
+            .err()
+            .expect("unsealed memfd must be rejected");
+        assert!(
+            err.to_string().contains("immutable"),
+            "unexpected error: {err}"
+        );
+        rogue.join().unwrap();
+        let _ = std::fs::remove_file(&rogue_sock);
+
+        let rogue_listener = UnixListener::bind(&rogue_sock).unwrap();
+        let rogue_tampered = std::thread::spawn(move || {
+            let (stream, _) = rogue_listener.accept().unwrap();
+            let bad_fd = unsafe {
+                libc::memfd_create(
+                    c"tampered-test".as_ptr(),
+                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+                )
+            };
+            assert!(bad_fd >= 0);
+            let mut f = unsafe { File::from_raw_fd(bad_fd) };
+            f.write_all(&vec![0xFFu8; plane_len]).unwrap();
+            let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_ADD_SEALS, expected_seals) };
+            assert_eq!(rc, 0);
+            super::super::shm::test_send_fd(&stream, &digest, f.as_raw_fd()).unwrap();
+        });
+        let err = PreparedTables::load_with_shm(129280, &sources, &shm_dir)
+            .err()
+            .expect("tampered sealed memfd must be rejected by spot-check");
+        assert!(
+            err.to_string().contains("differ from local checkpoint"),
+            "unexpected error: {err}"
+        );
+        rogue_tampered.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&shm_dir);
     }
 }

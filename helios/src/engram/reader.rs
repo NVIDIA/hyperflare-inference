@@ -12,6 +12,7 @@ use crate::{Result, os::ThpAdvice, startup::Phase};
 use io_uring::{EnterFlags, IoUring, opcode, types};
 use std::{
     fs::File,
+    path::Path,
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
@@ -19,13 +20,10 @@ use std::{
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
 
-#[cfg(test)]
-use std::path::Path;
-
 #[cfg(windows)]
 mod windows;
 
-const BLOCK: usize = 4096;
+pub(super) const BLOCK: usize = 4096;
 const CHUNK: usize = 64 << 10;
 const DEPTH: usize = 128;
 const LOAD_CHUNK: usize = 8 << 20;
@@ -269,9 +267,9 @@ struct Read {
     fragments: std::ops::Range<usize>,
 }
 
-struct Aligned(usize, usize);
+pub(super) struct Aligned(pub(super) usize, usize);
 impl Aligned {
-    fn new(nbytes: usize) -> Result<Self> {
+    pub(super) fn new(nbytes: usize) -> Result<Self> {
         Ok(Self(
             crate::os::allocate_aligned(nbytes).map_err(|e| format!("Engram allocation: {e}"))?,
             nbytes,
@@ -294,7 +292,10 @@ pub(crate) struct Resident {
     storage: Aligned,
     /// The sealed memfd backing a shareable resident plane (`None` for process-private tables).
     #[cfg(unix)]
-    file: Option<File>,
+    file: Option<Arc<File>>,
+    /// Symmetric cross-process `SCM_RIGHTS` broker lease when shared via `--embedding-table-shm`.
+    #[cfg(target_os = "linux")]
+    shm_lease: Option<super::shm::ShmLease>,
     skip: usize,
     nbytes: usize,
 }
@@ -368,7 +369,7 @@ impl ResidentMapping {
             format!("map resident embedding table: {error}")
         })?;
         let mapping = Self { address, nbytes };
-        if writable {
+        if writable || thp != ThpAdvice::Default {
             mapping.apply_thp_advice(thp)?;
         }
         // The sealed read-only remap has its own page tables, even after loading
@@ -503,7 +504,7 @@ fn seal_resident_seals(file: &File, seals: i32) -> Result<()> {
     unreachable!()
 }
 
-#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+#[cfg(unix)]
 fn seal_resident(file: &File) -> Result<()> {
     seal_resident_seals(file, RESIDENT_SEALS)
 }
@@ -524,7 +525,7 @@ fn has_resident_seals(seals: i32) -> bool {
 }
 
 impl Resident {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(super) fn load_plane_cancel(
         files: &[Arc<File>],
         plane: &Plane,
@@ -534,6 +535,31 @@ impl Resident {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        Self::load_plane_cancel_with_shm(
+            files,
+            plane,
+            thp,
+            readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_plane_cancel_with_shm(
+        files: &[Arc<File>],
+        plane: &Plane,
+        thp: ThpAdvice,
+        readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        shm_dir: Option<&Path>,
     ) -> Result<Self> {
         let readers = readers.clamp(1, MAX_LOAD_READERS);
         let fill = |address: usize, extent: usize, required: usize| -> Result<()> {
@@ -563,6 +589,34 @@ impl Resident {
                 )
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = shm_dir {
+            let segs: Vec<(&File, u64, usize)> = plane
+                .segments
+                .iter()
+                .map(|seg| (files[seg.file].as_ref(), seg.offset, seg.nbytes))
+                .collect();
+            let (resident, attached) =
+                super::shm::load_or_attach_plane(dir, plane, &segs, thp, cancel, fill)?;
+            if attached {
+                let reported_bytes = if plane.segments.len() == 1 {
+                    plane.resident_bytes()? as u64
+                } else {
+                    plane.nbytes as u64
+                };
+                if let Some(phase) = progress_phase {
+                    phase.advance_bytes(reported_bytes);
+                }
+                if let Some(bytes) = progress_bytes {
+                    bytes.fetch_add(reported_bytes, Ordering::Relaxed);
+                }
+            }
+            return Ok(resident);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if shm_dir.is_some() {
+            return Err("--embedding-table-shm is only supported on Linux hosts".into());
+        }
         Self::initialize_private(plane, thp, fill)
     }
 
@@ -808,11 +862,21 @@ impl Resident {
     }
 
     #[cfg(unix)]
+    #[allow(dead_code)]
     pub(super) fn load_segments(plane: &Plane, segments: &[(File, u64, usize)]) -> Result<Self> {
+        Self::load_segments_with_shm(plane, segments, None)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn load_segments_with_shm(
+        plane: &Plane,
+        segments: &[(File, u64, usize)],
+        shm_dir: Option<&Path>,
+    ) -> Result<Self> {
         if plane.resident_skip() != 0 {
             return Err("assembled embedding planes must start at offset zero".into());
         }
-        Self::initialize(plane, ThpAdvice::Default, |address, _, _| {
+        let fill = |address: usize, _: usize, _: usize| -> Result<()> {
             let mut destination = 0usize;
             for (file, offset, nbytes) in segments {
                 let end = destination
@@ -846,7 +910,66 @@ impl Resident {
                 return Err("embedding source segments do not fill their plane".into());
             }
             Ok(())
-        })
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = shm_dir {
+            let seg_refs: Vec<(&File, u64, usize)> = segments
+                .iter()
+                .map(|(file, offset, nbytes)| (file, *offset, *nbytes))
+                .collect();
+            let (resident, _) = super::shm::load_or_attach_plane(
+                dir,
+                plane,
+                &seg_refs,
+                ThpAdvice::Default,
+                None,
+                fill,
+            )?;
+            return Ok(resident);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if shm_dir.is_some() {
+            return Err("--embedding-table-shm is only supported on Linux hosts".into());
+        }
+        Self::initialize(plane, ThpAdvice::Default, fill)
+    }
+
+    /// Populate a new `memfd`, drop the writable view, apply strict cross-process kernel seals
+    /// (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`), and remap read-only.
+    #[cfg(target_os = "linux")]
+    pub(super) fn initialize_sealed_memfd(
+        plane: &Plane,
+        thp: ThpAdvice,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<Self> {
+        let skip = plane.resident_skip();
+        let required = skip
+            .checked_add(plane.nbytes)
+            .ok_or("resident Engram plane exceeds host range")?;
+        let extent = plane.resident_bytes()?;
+        let descriptor = unsafe {
+            libc::memfd_create(
+                c"flare-engram-shm".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if descriptor < 0 {
+            return Err(format!(
+                "create sealed shm embedding table: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+        // SAFETY: Newly created descriptor exclusively owned until sealed and published.
+        let backing = unsafe { File::from_raw_fd(descriptor) };
+        backing
+            .set_len(extent as u64)
+            .map_err(|e| format!("size sealed shm embedding table: {e}"))?;
+        let storage = ResidentMapping::new(&backing, extent, true, thp)?;
+        fill(storage.address, extent, required)?;
+        drop(storage);
+        seal_resident(&backing)?;
+        Self::from_cross_process_shared(backing, plane, thp)
     }
 
     fn initialize(
@@ -918,6 +1041,8 @@ impl Resident {
                 Ok(Self {
                     storage,
                     file: None,
+                    #[cfg(target_os = "linux")]
+                    shm_lease: None,
                     skip,
                     nbytes: plane.nbytes,
                 })
@@ -932,7 +1057,8 @@ impl Resident {
                     seal_resident_seals(&backing, RESIDENT_FUTURE_SEALS)?;
                     Ok(Self {
                         storage,
-                        file: Some(backing),
+                        file: Some(Arc::new(backing)),
+                        shm_lease: None,
                         skip,
                         nbytes: plane.nbytes,
                     })
@@ -955,12 +1081,35 @@ impl Resident {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_strict_resident_seals(seals: i32) -> bool {
+        seals & RESIDENT_SEALS == RESIDENT_SEALS
+    }
+
     #[cfg(unix)]
     pub(super) fn from_shared(file: File, plane: &Plane) -> Result<Self> {
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
         if seals < 0 || !has_resident_seals(seals) {
             return Err("resident embedding table must have immutable size and contents".into());
         }
+        Self::map_verified_shared(file, plane, ThpAdvice::Default)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn from_cross_process_shared(
+        file: File,
+        plane: &Plane,
+        thp: ThpAdvice,
+    ) -> Result<Self> {
+        let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+        if seals < 0 || !Self::has_strict_resident_seals(seals) {
+            return Err("resident embedding table must have immutable size and contents".into());
+        }
+        Self::map_verified_shared(file, plane, thp)
+    }
+
+    #[cfg(unix)]
+    fn map_verified_shared(file: File, plane: &Plane, thp: ThpAdvice) -> Result<Self> {
         let skip = plane.resident_skip();
         let extent = plane.resident_bytes()?;
         if file
@@ -972,8 +1121,10 @@ impl Resident {
             return Err("shared resident embedding table extent differs from its plane".into());
         }
         Ok(Self {
-            storage: ResidentMapping::new(&file, extent, false, ThpAdvice::Default)?,
-            file: Some(file),
+            storage: ResidentMapping::new(&file, extent, false, thp)?,
+            file: Some(Arc::new(file)),
+            #[cfg(target_os = "linux")]
+            shm_lease: None,
             skip,
             nbytes: plane.nbytes,
         })
@@ -982,7 +1133,22 @@ impl Resident {
     /// The shareable memfd of this plane, or `None` for a process-private plane.
     #[cfg(unix)]
     pub(super) fn descriptor(&self) -> Option<i32> {
-        self.file.as_ref().map(AsRawFd::as_raw_fd)
+        self.file.as_ref().map(|file| file.as_raw_fd())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn shared_file_arc(&self) -> Option<Arc<File>> {
+        self.file.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn attach_shm_lease(&mut self, lease: super::shm::ShmLease) {
+        self.shm_lease = Some(lease);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn logical_bytes(&self) -> &[u8] {
+        self.bytes()
     }
 
     fn bytes(&self) -> &[u8] {
@@ -3020,6 +3186,7 @@ impl Reader {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -3052,10 +3219,11 @@ impl Reader {
             None,
             None,
             None,
+            None,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(super) fn from_files_with_progress_cancel(
         files: &[Arc<File>],
         planes: &Planes,
@@ -3071,6 +3239,43 @@ impl Reader {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        Self::from_files_with_progress_cancel_and_shm(
+            files,
+            planes,
+            resident,
+            row_cache,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            thp,
+            load_readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_files_with_progress_cancel_and_shm(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident: bool,
+        row_cache: RowCacheInit,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        shm_dir: Option<&Path>,
     ) -> Result<Self> {
         Self::from_files_impl(
             files,
@@ -3088,6 +3293,7 @@ impl Reader {
             progress_phase,
             progress_bytes,
             cancel,
+            shm_dir,
         )
     }
 
@@ -3108,6 +3314,7 @@ impl Reader {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        shm_dir: Option<&Path>,
     ) -> Result<Self> {
         if resident && !matches!(row_cache, RowCacheInit::Disabled) {
             return Err("embedding row cache requires disk table storage".into());
@@ -3130,7 +3337,7 @@ impl Reader {
                         let scale_handle = std::thread::Builder::new()
                             .name("flare-table-scales".into())
                             .spawn_scoped(scope, move || {
-                                Resident::load_plane_cancel(
+                                Resident::load_plane_cancel_with_shm(
                                     files,
                                     scale_plane,
                                     thp,
@@ -3139,10 +3346,11 @@ impl Reader {
                                     progress_phase,
                                     progress_bytes,
                                     cancel,
+                                    shm_dir,
                                 )
                             })
                             .map_err(|e| format!("start resident Engram scales loader: {e}"))?;
-                        let weights = Resident::load_plane_cancel(
+                        let weights = Resident::load_plane_cancel_with_shm(
                             files,
                             &planes.weights,
                             thp,
@@ -3151,6 +3359,7 @@ impl Reader {
                             progress_phase,
                             progress_bytes,
                             cancel,
+                            shm_dir,
                         );
                         let scales = scale_handle
                             .join()
@@ -3159,7 +3368,7 @@ impl Reader {
                     })?;
                 Data::Ram(Arc::new(weights), Some(Arc::new(scales)))
             } else {
-                let weights = Resident::load_plane_cancel(
+                let weights = Resident::load_plane_cancel_with_shm(
                     files,
                     &planes.weights,
                     thp,
@@ -3168,6 +3377,7 @@ impl Reader {
                     progress_phase,
                     progress_bytes,
                     cancel,
+                    shm_dir,
                 )?;
                 Data::Ram(Arc::new(weights), None)
             }
@@ -3176,7 +3386,7 @@ impl Reader {
                 DiskReader::from_files_with_depth(files, stats.clone(), workers, total_depth)?;
             if resident_scales {
                 if let Some(scale_plane) = &planes.scales {
-                    disk.resident_scales = Some(Resident::load_plane_cancel(
+                    disk.resident_scales = Some(Resident::load_plane_cancel_with_shm(
                         files,
                         scale_plane,
                         thp,
@@ -3185,6 +3395,7 @@ impl Reader {
                         progress_phase,
                         progress_bytes,
                         cancel,
+                        shm_dir,
                     )?);
                     stats.resident_scale_bytes.fetch_add(
                         scale_plane.resident_bytes()? as u64,
@@ -5020,6 +5231,165 @@ mod tests {
             let permissions = line.split_whitespace().nth(1).unwrap();
             assert_eq!(permissions, "r--p", "{line}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_shm_resident_plane_supports_direct_io_multi_segment_progress_and_smaps_flags() {
+        let bytes_a: Vec<u8> = (0..12_288)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let bytes_b: Vec<u8> = (0..12_288)
+            .map(|i| ((i * 17 + 193) & 0xff) as u8)
+            .collect();
+        let guard_a = TempFileGuard::new("helios-engram-shm-seg-a", &bytes_a);
+        let guard_b = TempFileGuard::new("helios-engram-shm-seg-b", &bytes_b);
+        let files = vec![
+            Arc::new(open_file(&guard_a.0).unwrap()),
+            Arc::new(open_file(&guard_b.0).unwrap()),
+        ];
+
+        let shm_dir =
+            std::env::temp_dir().join(format!("fl-reader-shm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&shm_dir);
+
+        // Single-segment unaligned offset (`offset = 128`) progress parity between creator and attacher.
+        let single_plane = Plane::single(0, 128, 4096, 128);
+        let single_creator_prog = std::sync::atomic::AtomicU64::new(0);
+        let single_creator = Resident::load_plane_cancel_with_shm(
+            &files,
+            &single_plane,
+            ThpAdvice::Default,
+            1,
+            None,
+            None,
+            Some(&single_creator_prog),
+            None,
+            Some(&shm_dir),
+        )
+        .unwrap();
+        let single_attacher_prog = std::sync::atomic::AtomicU64::new(0);
+        let single_attacher = Resident::load_plane_cancel_with_shm(
+            &files,
+            &single_plane,
+            ThpAdvice::Default,
+            1,
+            None,
+            None,
+            Some(&single_attacher_prog),
+            None,
+            Some(&shm_dir),
+        )
+        .unwrap();
+        assert_eq!(
+            single_creator_prog.load(Ordering::Relaxed),
+            single_plane.resident_bytes().unwrap() as u64
+        );
+        assert_eq!(
+            single_attacher_prog.load(Ordering::Relaxed),
+            single_creator_prog.load(Ordering::Relaxed),
+            "single-segment attacher progress must match creator resident_bytes"
+        );
+        assert_eq!(single_attacher.bytes(), &bytes_a[128..128 + 4096]);
+        drop(single_creator);
+        drop(single_attacher);
+
+        // Multi-segment direct-I/O + smaps VmFlags verification.
+        let plane = Plane::from_segments(
+            vec![
+                PlaneSegment {
+                    file: 0,
+                    offset: 64,
+                    nbytes: 4096,
+                },
+                PlaneSegment {
+                    file: 1,
+                    offset: 128,
+                    nbytes: 4096,
+                },
+            ],
+            128,
+        )
+        .unwrap();
+        let mut expected = Vec::with_capacity(8192);
+        expected.extend_from_slice(&bytes_a[64..64 + 4096]);
+        expected.extend_from_slice(&bytes_b[128..128 + 4096]);
+
+        let creator_progress = std::sync::atomic::AtomicU64::new(0);
+        let creator = Resident::load_plane_cancel_with_shm(
+            &files,
+            &plane,
+            ThpAdvice::Huge,
+            2,
+            None,
+            None,
+            Some(&creator_progress),
+            None,
+            Some(&shm_dir),
+        )
+        .unwrap();
+        assert_eq!(creator_progress.load(Ordering::Relaxed), 8192);
+        assert_eq!(creator.bytes(), expected.as_slice());
+        let creator_fd = creator.descriptor().expect("shm resident must carry memfd");
+
+        let attacher_progress = std::sync::atomic::AtomicU64::new(0);
+        let attacher = Resident::load_plane_cancel_with_shm(
+            &files,
+            &plane,
+            ThpAdvice::NoHuge,
+            2,
+            None,
+            None,
+            Some(&attacher_progress),
+            None,
+            Some(&shm_dir),
+        )
+        .unwrap();
+        assert_eq!(
+            attacher_progress.load(Ordering::Relaxed),
+            8192,
+            "attached plane must advance startup progress bytes"
+        );
+        assert_eq!(attacher.bytes(), expected.as_slice());
+        let attacher_fd = attacher.descriptor().expect("attached shm resident must carry memfd");
+
+        let mut st_a: libc::stat = unsafe { std::mem::zeroed() };
+        let mut st_b: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(creator_fd, &mut st_a) }, 0);
+        assert_eq!(unsafe { libc::fstat(attacher_fd, &mut st_b) }, 0);
+        assert_eq!((st_a.st_dev, st_a.st_ino), (st_b.st_dev, st_b.st_ino));
+
+        let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+        let addr = attacher.storage.address;
+        let end = addr + attacher.storage.nbytes;
+        let mut in_vma = false;
+        let mut vm_flags = None;
+        for line in smaps.lines() {
+            if let Some((start_hex, end_hex)) =
+                line.split_whitespace().next().and_then(|r| r.split_once('-'))
+                && let (Ok(vma_start), Ok(vma_end)) = (
+                    usize::from_str_radix(start_hex, 16),
+                    usize::from_str_radix(end_hex, 16),
+                )
+            {
+                in_vma = vma_start <= addr && end <= vma_end;
+                continue;
+            }
+            if in_vma && let Some(flags_line) = line.strip_prefix("VmFlags:") {
+                vm_flags = Some(flags_line);
+                break;
+            }
+        }
+        let vm_flags = vm_flags.expect("missing VmFlags for attached shm mapping");
+        let flags: Vec<&str> = vm_flags.split_whitespace().collect();
+        assert!(flags.contains(&"ms"), "expected shared (VM_MAYSHARE) VMA flag: {vm_flags}");
+        assert!(!flags.contains(&"wr"), "unexpected writable VMA flag: {vm_flags}");
+        assert!(!flags.contains(&"mw"), "unexpected VM_MAYWRITE flag: {vm_flags}");
+        assert!(flags.contains(&"nh"), "expected nh flag: {vm_flags}");
+
+        drop(creator);
+        drop(attacher);
+        let _ = std::fs::remove_dir_all(&shm_dir);
     }
 
     #[cfg(unix)]

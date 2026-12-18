@@ -693,6 +693,33 @@ pub fn resolve_auto_embedding_plan(
     explicit_resident_scales: Option<bool>,
     no_prefetch: bool,
 ) -> ResolvedEmbeddingPlan {
+    resolve_auto_embedding_plan_with_shared(
+        profile,
+        available_budget,
+        false,
+        integrated,
+        explicit_storage,
+        explicit_cache_bytes,
+        explicit_resident_scales,
+        no_prefetch,
+    )
+}
+
+/// Choose automatic embedding storage tier (`ram` -> `disk` with promotion or bounded row cache) within `available_budget`,
+/// accounting for whether every plane in `profile` is already resident in a live local
+/// `--embedding-table-shm` peer broker (so attaching consumes only `staging_and_queue_bytes` of
+/// additional host RAM).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_auto_embedding_plan_with_shared(
+    profile: EmbeddingProfile,
+    available_budget: u64,
+    all_planes_shared: bool,
+    integrated: bool,
+    explicit_storage: Option<Storage>,
+    explicit_cache_bytes: Option<u64>,
+    explicit_resident_scales: Option<bool>,
+    no_prefetch: bool,
+) -> ResolvedEmbeddingPlan {
     if !profile.has_tables {
         return ResolvedEmbeddingPlan::default();
     }
@@ -727,8 +754,15 @@ pub fn resolve_auto_embedding_plan(
     }
 
     // Automatic tiering (`--embedding-table-storage auto`):
-    // 1. Full RAM if all tables + scales + staging fit comfortably in `available_budget`.
-    if explicit_cache_bytes.is_none() && available_budget >= profile.total_ram_bytes() {
+    // 1. Full RAM if all tables + scales + staging fit in `available_budget`, or if a live peer
+    //    broker already holds every resident plane in shared RAM and `available_budget` covers
+    //    per-process staging overhead.
+    let ram_required = if all_planes_shared {
+        profile.staging_and_queue_bytes
+    } else {
+        profile.total_ram_bytes()
+    };
+    if explicit_cache_bytes.is_none() && available_budget >= ram_required {
         return ResolvedEmbeddingPlan {
             storage: Storage::Ram,
             cache_bytes: 0,
@@ -850,6 +884,16 @@ pub struct DiscreteHostMemoryPlan {
 /// 2. `HOST_POOL` (`Execution.async_transfers`), bounded by remaining pinned budget.
 /// 3. `--embedding-table-storage auto` (`ram` -> `disk` with promotion or bounded row cache) from remaining general host RAM.
 pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHostMemoryPlan {
+    plan_discrete_host_memory_with_shared_embeddings(req, false)
+}
+
+/// Execute the discrete-GPU host-RAM waterfall while crediting already-live shared embedding planes
+/// strictly at Step 3 (leaving Step 1 online KV extension and Step 2 `HOST_POOL` bounded by actual
+/// unallocated host RAM).
+pub fn plan_discrete_host_memory_with_shared_embeddings(
+    req: DiscreteHostMemoryRequest,
+    all_planes_shared: bool,
+) -> DiscreteHostMemoryPlan {
     let ranks = req.local_ranks.max(1);
     let os_reserve = if req.apply_host_reserve {
         flare_selene::offload::host_reserve_bytes(req.host_ram_total)
@@ -989,9 +1033,10 @@ pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHost
     let general_for_embeddings = general_initial
         .saturating_sub(kv_extend_host_bytes)
         .saturating_sub(async_consumed);
-    let embedding = resolve_auto_embedding_plan(
+    let embedding = resolve_auto_embedding_plan_with_shared(
         req.embedding,
         general_for_embeddings,
+        all_planes_shared,
         false,
         req.explicit_embedding_storage,
         req.explicit_embedding_cache_bytes,
@@ -1042,6 +1087,15 @@ pub struct UnifiedMemoryPlan {
 /// 3. Surplus DRAM above step 2 promotes `--embedding-table-storage auto` (`ram` -> `disk` with promotion or bounded row cache).
 /// 4. Warm DRAM prefix cache is always `0` (disk-only) and `--kv-cache-extend` is always `off`.
 pub fn plan_unified_memory(req: UnifiedMemoryRequest) -> Result<UnifiedMemoryPlan, String> {
+    plan_unified_memory_with_shared_embeddings(req, false)
+}
+
+/// Execute the unified-memory DRAM waterfall while crediting already-live shared embedding planes
+/// strictly at Step 3 after `DEVICE_POOL` and KV priority reservations.
+pub fn plan_unified_memory_with_shared_embeddings(
+    req: UnifiedMemoryRequest,
+    all_planes_shared: bool,
+) -> Result<UnifiedMemoryPlan, String> {
     let budget_after_fixed = limited_budget(
         req.memory,
         0,
@@ -1057,9 +1111,10 @@ pub fn plan_unified_memory(req: UnifiedMemoryRequest) -> Result<UnifiedMemoryPla
         .saturating_add(req.kv_concurrency_context_bytes);
     let surplus_above_kv = budget_after_fixed.saturating_sub(kv_and_pools);
 
-    let embedding = resolve_auto_embedding_plan(
+    let embedding = resolve_auto_embedding_plan_with_shared(
         req.embedding,
         surplus_above_kv,
+        all_planes_shared,
         true,
         req.explicit_embedding_storage,
         req.explicit_embedding_cache_bytes,
@@ -2494,5 +2549,68 @@ mod tests {
         assert_eq!(discrete_no_scales.storage, Storage::Disk);
         assert!(!discrete_no_scales.resident_scales);
         assert_eq!(discrete_no_scales.cache_bytes, 5 * GIB);
+    }
+
+    #[test]
+    fn shared_shm_planes_promote_second_replica_under_auto_without_inflating_kv_or_pool_ram() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let profile = EmbeddingProfile {
+            has_tables: true,
+            has_scale_planes: true,
+            has_prefetch_mailboxes: true,
+            weight_bytes: 183 * gib,
+            scale_bytes: 6 * gib,
+            smallest_table_weight_bytes: 91 * gib,
+            staging_and_queue_bytes: 128 * mib,
+        };
+        let make_req = || DiscreteHostMemoryRequest {
+            host_ram_free: 31 * gib,
+            host_ram_total: 251 * gib,
+            apply_host_reserve: true,
+            wddm_non_local_budget: None,
+            fixed_mapped_host: 512 * mib,
+            local_ranks: 2,
+            vram_kv_pages: 512,
+            kv_max_pages: 4096,
+            page_width: 128,
+            kv_floor_pages: 512,
+            spillable_bytes_per_page_per_rank: 512 * 1024,
+            kv_extend_mode: KvCacheExtend::Ram,
+            host_vmm_supported: true,
+            has_spillable_kv: true,
+            async_host_pool_wanted_bytes: 4 * gib,
+            embedding: profile,
+            explicit_embedding_storage: None,
+            explicit_embedding_cache_bytes: None,
+            explicit_resident_scales: None,
+            no_embedding_prefetch: false,
+        };
+
+        // Without live shared planes, 31 GiB free host RAM cannot fit 189 GiB in RAM.
+        let mut unshared_req = make_req();
+        unshared_req.kv_extend_mode = KvCacheExtend::Auto;
+        let unshared = plan_discrete_host_memory_with_shared_embeddings(unshared_req, false);
+        assert_eq!(unshared.embedding.storage, Storage::Disk);
+
+        // With all planes already live in `--embedding-table-shm`, `auto` selects `Storage::Ram`
+        // once per-process staging fits, while keeping Step 1/2 pinned budgets bounded by real
+        // unallocated host RAM (31 GiB minus OS reserve and MappedHost).
+        let mut auto_shared_req = make_req();
+        auto_shared_req.kv_extend_mode = KvCacheExtend::Auto;
+        let shared = plan_discrete_host_memory_with_shared_embeddings(auto_shared_req, true);
+        assert_eq!(shared.embedding.storage, Storage::Ram);
+        assert_eq!(shared.embedding.cache_bytes, 0);
+
+        let kv_ram_unshared = plan_discrete_host_memory_with_shared_embeddings(make_req(), false);
+        let kv_ram_shared = plan_discrete_host_memory_with_shared_embeddings(make_req(), true);
+        assert_eq!(
+            kv_ram_shared.kv_extend_host_bytes,
+            kv_ram_unshared.kv_extend_host_bytes
+        );
+        assert_eq!(
+            kv_ram_shared.async_host_pool_budget_bytes,
+            kv_ram_unshared.async_host_pool_budget_bytes
+        );
     }
 }

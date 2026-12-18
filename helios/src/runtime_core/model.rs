@@ -1382,6 +1382,46 @@ impl NativeModel {
                 smallest_table_weight_bytes,
                 staging_and_queue_bytes: staging_bytes.saturating_add(engram_prefetch_queue_bytes),
             };
+            #[cfg(target_os = "linux")]
+            let all_planes_shared = if has_engram
+                && let Some(shm_dir) = options.embedding_table_shm.as_deref()
+            {
+                let mut probe_files = std::collections::BTreeMap::new();
+                let mut all_live = true;
+                'probe: for (index, _) in &engram {
+                    for table in &index.tables {
+                        for plane in table.planes.iter() {
+                            let mut seg_refs = Vec::with_capacity(plane.segments.len());
+                            for seg in &plane.segments {
+                                if !probe_files.contains_key(&seg.file) {
+                                    let Ok(file) = files.direct_file(seg.file) else {
+                                        all_live = false;
+                                        break 'probe;
+                                    };
+                                    probe_files.insert(seg.file, file);
+                                }
+                            }
+                            for seg in &plane.segments {
+                                seg_refs.push((
+                                    probe_files[&seg.file].as_ref(),
+                                    seg.offset,
+                                    seg.nbytes,
+                                ));
+                            }
+                            if !crate::engram::has_live_shared_plane(shm_dir, plane, &seg_refs) {
+                                all_live = false;
+                                break 'probe;
+                            }
+                        }
+                    }
+                }
+                all_live
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let all_planes_shared = false;
+
             let resolved_embedding = if !has_engram {
                 super::policy::ResolvedEmbeddingPlan::default()
             } else if any_integrated {
@@ -1435,26 +1475,30 @@ impl NativeModel {
                     prepared.cache.page_tokens as u64,
                     draft_page_offset,
                 );
-                match super::policy::plan_unified_memory(super::policy::UnifiedMemoryRequest {
-                    memory: super::memory::MemorySnapshot {
-                        free: min_free,
-                        total: min_total,
+                match super::policy::plan_unified_memory_with_shared_embeddings(
+                    super::policy::UnifiedMemoryRequest {
+                        memory: super::memory::MemorySnapshot {
+                            free: min_free,
+                            total: min_total,
+                        },
+                        memory_limit: options.memory_limit,
+                        default_headroom,
+                        fixed_model_bytes,
+                        min_device_pool_bytes,
+                        kv_concurrency_context_bytes: kv_concurrency_bytes,
+                        embedding: embedding_profile,
+                        explicit_embedding_storage: options.embedding_table_storage,
+                        explicit_embedding_cache_bytes: options.embedding_table_cache_bytes,
+                        explicit_resident_scales: options.embedding_table_resident_scales,
+                        no_embedding_prefetch: options.no_embedding_table_prefetch,
                     },
-                    memory_limit: options.memory_limit,
-                    default_headroom,
-                    fixed_model_bytes,
-                    min_device_pool_bytes,
-                    kv_concurrency_context_bytes: kv_concurrency_bytes,
-                    embedding: embedding_profile,
-                    explicit_embedding_storage: options.embedding_table_storage,
-                    explicit_embedding_cache_bytes: options.embedding_table_cache_bytes,
-                    explicit_resident_scales: options.embedding_table_resident_scales,
-                    no_embedding_prefetch: options.no_embedding_table_prefetch,
-                }) {
+                    all_planes_shared,
+                ) {
                     Ok(plan) => plan.embedding,
-                    Err(_) => super::policy::resolve_auto_embedding_plan(
+                    Err(_) => super::policy::resolve_auto_embedding_plan_with_shared(
                         embedding_profile,
                         0,
+                        all_planes_shared,
                         true,
                         options.embedding_table_storage,
                         options.embedding_table_cache_bytes,
@@ -1638,7 +1682,7 @@ impl NativeModel {
                     options.pool_ram_limit,
                 );
                 let discrete_ranks = rank_integrated.iter().filter(|&&i| !i).count() as u64;
-                super::policy::plan_discrete_host_memory(
+                super::policy::plan_discrete_host_memory_with_shared_embeddings(
                     super::policy::DiscreteHostMemoryRequest {
                         host_ram_free: host.free,
                         host_ram_total: host.total,
@@ -1662,6 +1706,7 @@ impl NativeModel {
                         explicit_resident_scales: options.embedding_table_resident_scales,
                         no_embedding_prefetch: options.no_embedding_table_prefetch,
                     },
+                    all_planes_shared,
                 )
                 .embedding
             };
@@ -1693,6 +1738,8 @@ impl NativeModel {
             #[cfg(target_os = "linux")]
             let embedding_thp = if resident_bytes == 0 {
                 ThpAdvice::Default
+            } else if options.embedding_table_shm.is_some() {
+                crate::os::shmem_thp_advice(resident_bytes as usize)
             } else {
                 crate::os::anon_thp_advice(resident_bytes as usize)
             };
@@ -1741,6 +1788,7 @@ impl NativeModel {
                                        tokens_vec: &[usize]|
              -> Result<EngramBgGuard> {
                 let workers = options.embedding_workers();
+                let shm_dir = options.embedding_table_shm.clone();
                 let gather_threads = crate::engram::default_gather_threads();
                 let mut mapped_files = std::collections::BTreeMap::new();
                 let mut direct_files = Vec::new();
@@ -1780,6 +1828,7 @@ impl NativeModel {
                     .name("flare-engram-load".into())
                     .spawn(move || {
                         let direct_files = &direct_files;
+                        let shm_dir_ref = shm_dir.as_deref();
                         let loaded_bytes = bg_loaded_bytes.as_ref();
                         let cancel_ref = bg_cancel.as_ref();
                         let budget_ref = loader_budget.as_ref();
@@ -1792,7 +1841,7 @@ impl NativeModel {
                                     thread::Builder::new()
                                         .name(format!("flare-engram-rank-{position}"))
                                         .spawn_scoped(scope, move || {
-                                            crate::engram::Shared::load_readers_with_plans(
+                                            crate::engram::Shared::load_readers_with_plans_and_shm(
                                                 index,
                                                 direct_files,
                                                 tokens,
@@ -1807,6 +1856,7 @@ impl NativeModel {
                                                 None,
                                                 Some(loaded_bytes),
                                                 Some(cancel_ref),
+                                                shm_dir_ref,
                                             )
                                             .map(|prepared| (ranks, tokens, prepared))
                                         })

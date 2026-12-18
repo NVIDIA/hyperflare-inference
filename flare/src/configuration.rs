@@ -109,6 +109,7 @@ pub struct Paths {
     pub hub_cache: Option<String>,
     pub video_dir: Option<String>,
     pub audio_voices_dir: Option<String>,
+    pub embedding_table_shm: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -255,6 +256,12 @@ impl Configuration {
     /// Directory storing `/v1/audio/voices` uploaded reference audio and metadata.
     pub fn audio_voices_dir(&self, home: &Path) -> Option<PathBuf> {
         nonempty(self.paths.audio_voices_dir.as_deref()).map(|path| expand(home, Path::new(path)))
+    }
+
+    /// Directory coordinating cross-process sealed shared-memory embedding planes on Linux.
+    pub fn embedding_table_shm(&self, home: &Path) -> Option<PathBuf> {
+        nonempty(self.paths.embedding_table_shm.as_deref())
+            .map(|path| expand(home, Path::new(path)))
     }
 
     pub fn api_key(&self, file: Option<&Path>) -> Result<String, Failure> {
