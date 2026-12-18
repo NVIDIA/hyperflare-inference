@@ -20768,6 +20768,7 @@ async fn otlp_tracing_exports_http_protocols_trace_context_and_errors() {
         protocol: None,
         service_name: "flare-e2e".into(),
         headers: vec![("X-E2E".into(), "header".into())],
+        capture_content: true,
     };
     let tracer = crate::server::otlp::OtlpTracer::start(config.validate().unwrap(), false);
     const TRACEPARENT: &str =
@@ -21106,6 +21107,7 @@ async fn otlp_tracing_captures_http_stream_disconnect_cancellation() {
         protocol: None,
         service_name: "flare-e2e".into(),
         headers: Vec::new(),
+        capture_content: true,
     };
     let tracer = crate::server::otlp::OtlpTracer::start(config.validate().unwrap(), false);
     let (sender, receiver) = mpsc::sync_channel(4);
@@ -21211,6 +21213,7 @@ async fn otlp_tracing_records_partial_usage_when_required_tool_choice_fails_vali
         protocol: None,
         service_name: "flare-e2e".into(),
         headers: Vec::new(),
+        capture_content: true,
     };
     let tracer = crate::server::otlp::OtlpTracer::start(config.validate().unwrap(), false);
     let (sender, receiver) = mpsc::sync_channel(4);

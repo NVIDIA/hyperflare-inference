@@ -10,6 +10,7 @@ mod config;
 mod dashboard;
 pub(crate) mod diffusion_runtime;
 mod http;
+pub mod http_connector;
 mod images;
 mod inference;
 mod listener;
@@ -877,9 +878,7 @@ impl Server {
                         config.log_to_stderr,
                         max_connections,
                     );
-                    if let Some(task) = exporter_task {
-                        task.spawn();
-                    }
+                    let exporter_handle = exporter_task.map(|task| task.spawn());
                     worker_alive.store(true, Ordering::Release);
                     let _ = ready_tx.send(Ok(address));
                     let (drain_tx, drain_rx) = oneshot::channel();
@@ -909,6 +908,7 @@ impl Server {
                                 Err(_) => {
                                     serving.abort();
                                     let _ = serving.await;
+                                    tokio::task::yield_now().await;
                                     Ok(())
                                 }
                             }
@@ -916,6 +916,10 @@ impl Server {
                     };
                     if let Some(tracer) = &shutdown_state.tracer {
                         tracer.flush(Duration::from_secs(3)).await;
+                    }
+                    if let Some(handle) = exporter_handle {
+                        handle.abort();
+                        let _ = handle.await;
                     }
                     result
                 })

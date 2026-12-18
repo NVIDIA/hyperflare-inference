@@ -661,6 +661,16 @@ impl Bootstrap {
                 return Err("server configuration otlp_traces_headers must be an object".into());
             }
         };
+        let otlp_traces_capture_content =
+            match object.get("otlp_traces_capture_content").filter(|v| !v.is_null()) {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => {
+                    return Err(
+                        "server configuration otlp_traces_capture_content must be a boolean".into(),
+                    );
+                }
+            };
         let otlp_traces = match otlp_traces_endpoint {
             None => None,
             Some(endpoint) => {
@@ -669,6 +679,7 @@ impl Bootstrap {
                     protocol: otlp_traces_protocol,
                     service_name: otlp_service_name,
                     headers: otlp_traces_headers,
+                    capture_content: otlp_traces_capture_content,
                 };
                 config.validate().map_err(|error| {
                     format!("server configuration otlp_traces: {error}")

@@ -477,6 +477,19 @@ mod runtime_tests {
             otlp.headers,
             vec![("Authorization".into(), "Bearer secret".into())]
         );
+        assert!(!otlp.capture_content);
         assert!(!serde_json::to_string(&settings.runtime).unwrap().contains("secret"));
+
+        let capture_configuration = Configuration::parse(
+            "[server]\notlp_traces_endpoint='http://collector:4318'\notlp_traces_capture_content=true\n",
+        )
+        .unwrap();
+        let capture_settings = Settings::resolve(
+            capture_configuration,
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        assert!(capture_settings.otlp_traces.unwrap().capture_content);
     }
 }

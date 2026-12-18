@@ -103,12 +103,6 @@ impl Configuration {
                 if run.otlp_traces_endpoint.is_none() {
                     run.otlp_traces_endpoint = self.otlp_traces_endpoint().map(str::to_owned);
                 }
-                if run.otlp_traces_protocol.is_none() {
-                    run.otlp_traces_protocol = self.otlp_traces_protocol()?;
-                }
-                if run.otlp_service_name.is_none() {
-                    run.otlp_service_name = self.otlp_service_name()?;
-                }
                 let serving = &mut run.serving;
                 if matches.value_source("kv_cache_limit") != Some(ValueSource::CommandLine) {
                     if let Some(limit) = self.kv_cache_limit()? {
@@ -1491,6 +1485,7 @@ embedding_table_storage = "ram"
 otlp_traces_endpoint = "http://collector:4318"
 otlp_traces_protocol = "grpc"
 otlp_service_name = "flare-config"
+otlp_traces_capture_content = true
 
 [server.otlp_traces_headers]
 Authorization = "Bearer token"
@@ -1500,17 +1495,18 @@ X-Trace = "one"
         let (config, run) = configured(text, &args, &[]);
         assert_eq!(run.otlp_traces_endpoint.as_deref(), Some("http://collector:4318"));
         assert_eq!(
-            run.otlp_traces_protocol,
-            Some(flare_helios::server::OtlpProtocol::Grpc)
-        );
-        assert_eq!(run.otlp_service_name.as_deref(), Some("flare-config"));
-        assert_eq!(
             config.otlp_traces_headers().unwrap(),
             vec![
                 ("Authorization".into(), "Bearer token".into()),
                 ("X-Trace".into(), "one".into()),
             ]
         );
+        let otlp = config.otlp_traces().unwrap().unwrap();
+        assert_eq!(otlp.endpoint, "http://collector:4318");
+        assert_eq!(otlp.protocol, Some(flare_helios::server::OtlpProtocol::Grpc));
+        assert_eq!(otlp.service_name, "flare-config");
+        assert!(otlp.capture_content);
+        assert!(config.otlp_traces_capture_content());
 
         let override_args = [
             "flare",
@@ -1518,31 +1514,28 @@ X-Trace = "one"
             "model.safetensors",
             "--otlp-traces-endpoint",
             "http://override:4318",
-            "--otlp-traces-protocol",
-            "http",
-            "--otlp-service-name",
-            "override",
-            "--otlp-traces-header",
-            "Authorization=CLI",
-            "--otlp-traces-header",
-            "X-Trace=two",
         ];
-        let (_, overridden) = configured(text, &override_args, &[]);
+        let (overridden_config, overridden) = configured(text, &override_args, &[]);
         assert_eq!(
             overridden.otlp_traces_endpoint.as_deref(),
             Some("http://override:4318")
         );
         assert_eq!(
-            overridden.otlp_traces_protocol,
-            Some(flare_helios::server::OtlpProtocol::HttpProtobuf)
-        );
-        assert_eq!(overridden.otlp_service_name.as_deref(), Some("override"));
-        assert_eq!(
-            overridden.otlp_traces_header,
+            overridden_config.otlp_traces_headers().unwrap(),
             vec![
-                ("Authorization".into(), "CLI".into()),
-                ("X-Trace".into(), "two".into()),
+                ("Authorization".into(), "Bearer token".into()),
+                ("X-Trace".into(), "one".into()),
             ]
+        );
+
+        let disabled = Configuration::parse(
+            "[server]\notlp_traces_endpoint = 'http://collector:4318'\notlp_traces_capture_content = false\n",
+        )
+        .unwrap();
+        assert!(!disabled.otlp_traces_capture_content());
+        assert!(!disabled.otlp_traces().unwrap().unwrap().capture_content);
+        assert!(
+            Configuration::parse("[server]\notlp_traces_capture_content = 'true'\n").is_err()
         );
 
         let independent = Configuration::parse(
@@ -1566,6 +1559,7 @@ X-Trace = "one"
             "[server]\notlp_traces_headers = { Authorization = \"bad\\nvalue\" }\n",
             "[server]\notlp_traces_endpoint = 'grpc://collector:4317'\notlp_traces_protocol = 'http/protobuf'\n",
             "[server]\notlp_traces_endpoint = 'http://collector:4318'\notlp_traces_headers = { 'Bad Name' = 'x' }\n",
+            "[server]\notlp_traces_capture_content = 'true'\n",
         ] {
             assert!(Configuration::parse(invalid).is_err(), "{invalid}");
         }

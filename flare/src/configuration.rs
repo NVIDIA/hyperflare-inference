@@ -55,6 +55,7 @@ pub struct Server {
     pub otlp_traces_protocol: Option<String>,
     pub otlp_service_name: Option<String>,
     pub otlp_traces_headers: Option<HashMap<String, String>>,
+    pub otlp_traces_capture_content: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -459,6 +460,10 @@ impl Configuration {
         Ok(resolved)
     }
 
+    pub fn otlp_traces_capture_content(&self) -> bool {
+        self.server.otlp_traces_capture_content.unwrap_or(false)
+    }
+
     pub fn otlp_traces(&self) -> Result<Option<OtlpTraceConfig>, Failure> {
         let protocol = self.otlp_traces_protocol()?;
         let service_name = self.otlp_service_name()?;
@@ -471,6 +476,7 @@ impl Configuration {
             protocol,
             service_name: service_name.unwrap_or_else(|| DEFAULT_OTLP_SERVICE_NAME.to_owned()),
             headers,
+            capture_content: self.otlp_traces_capture_content(),
         };
         config
             .validate()
@@ -639,6 +645,7 @@ embedding_table_storage = "disk"
 otlp_traces_endpoint = "http://collector:4318"
 otlp_traces_protocol = "grpc"
 otlp_service_name = "flare-test"
+otlp_traces_capture_content = true
 
 [server.otlp_traces_headers]
 Authorization = "Bearer token"
@@ -668,6 +675,21 @@ X-Trace = "yes"
         assert_eq!(otlp.protocol, Some(OtlpProtocol::Grpc));
         assert_eq!(otlp.service_name, "flare-test");
         assert_eq!(otlp.headers, headers);
+        assert!(config.otlp_traces_capture_content());
+        assert!(otlp.capture_content);
+
+        let default_capture = Configuration::parse(
+            "[server]\notlp_traces_endpoint = 'http://collector:4318'\n",
+        )
+        .unwrap();
+        assert!(!default_capture.otlp_traces_capture_content());
+        assert!(!default_capture.otlp_traces().unwrap().unwrap().capture_content);
+        let disabled_capture = Configuration::parse(
+            "[server]\notlp_traces_endpoint = 'http://collector:4318'\notlp_traces_capture_content = false\n",
+        )
+        .unwrap();
+        assert!(!disabled_capture.otlp_traces_capture_content());
+        assert!(!disabled_capture.otlp_traces().unwrap().unwrap().capture_content);
 
         let independent = Configuration::parse(
             "[server]\notlp_traces_protocol = 'http'\notlp_service_name = 'flare-other'\n",
@@ -691,6 +713,8 @@ X-Trace = "yes"
             "[server]\notlp_traces_headers = { 'Bad Name' = 'x' }\n",
             "[server]\notlp_traces_endpoint = 'http://collector:4318'\notlp_traces_protocol = 'grpc'\notlp_service_name = '   '\n",
             "[server]\notlp_traces_endpoint = 'grpc://collector:4317'\notlp_traces_protocol = 'http/protobuf'\n",
+            "[server]\notlp_traces_capture_content = 'true'\n",
+            "[server]\notlp_traces_capture_content = 1\n",
         ] {
             assert!(Configuration::parse(invalid).is_err(), "{invalid}");
         }

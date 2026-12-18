@@ -12,7 +12,7 @@ mod export;
 mod proto;
 
 pub(crate) use context::{IncomingTraceContext, extract_from_headers, resolve_trace_ids};
-pub(crate) use export::OtlpTracer;
+pub(crate) use export::{OtlpTracer, PendingSpan};
 pub use export::{
     DEFAULT_OTLP_SERVICE_NAME, OtlpProtocol, OtlpTraceConfig, ResolvedOtlpConfig,
     load_otlp_headers_file, parse_otlp_header, parse_otlp_protocol, upsert_otlp_header,
@@ -53,6 +53,28 @@ pub struct TraceOutputSummary {
     pub cached_tokens: u64,
     pub reasoning_tokens: u64,
     pub timings: RequestTimings,
+}
+
+pub(crate) fn estimate_output_bytes(choices: &[TraceChoiceOutput]) -> usize {
+    choices.iter().fold(0usize, |total, choice| {
+        let blocks_bytes = choice.blocks.iter().fold(0usize, |bytes, block| {
+            bytes.saturating_add(match block {
+                TraceOutputBlock::Text(text) | TraceOutputBlock::Reasoning(text) => text.len(),
+                TraceOutputBlock::ToolCall { id, name, arguments } => {
+                    id.len().saturating_add(name.len()).saturating_add(arguments.len())
+                }
+            })
+        });
+        total
+            .saturating_add(std::mem::size_of::<TraceChoiceOutput>())
+            .saturating_add(
+                choice
+                    .blocks
+                    .len()
+                    .saturating_mul(std::mem::size_of::<TraceOutputBlock>()),
+            )
+            .saturating_add(blocks_bytes)
+    })
 }
 
 pub struct SerializedTraceInput {
@@ -170,25 +192,34 @@ impl ActiveRequestTrace {
 
     #[cfg(test)]
     pub fn set_request_details(&mut self, request_id: String, decoded: &Decoded) {
-        let serialized = serialize_request_input(decoded);
+        let serialized = self
+            .tracer
+            .capture_content()
+            .then(|| serialize_request_input(decoded));
         self.set_request_details_with_serialized(request_id, decoded, serialized);
+    }
+
+    pub fn capture_content(&self) -> bool {
+        self.tracer.capture_content()
     }
 
     pub fn set_request_details_with_serialized(
         &mut self,
         request_id: String,
         decoded: &Decoded,
-        serialized: SerializedTraceInput,
+        serialized: Option<SerializedTraceInput>,
     ) {
         self.request_id = Some(request_id);
         self.stream = decoded.stream;
         self.requested_model = decoded.requested_model.clone();
-        let (input_json, input_truncated) = serialized.input_messages;
-        self.input_messages = Some((input_json, input_truncated));
-        self.content_truncated |= input_truncated;
-        if let Some((tools_json, tools_truncated)) = serialized.tool_definitions {
-            self.tool_definitions = Some((tools_json, tools_truncated));
-            self.content_truncated |= tools_truncated;
+        if let Some(serialized) = serialized {
+            let (input_json, input_truncated) = serialized.input_messages;
+            self.input_messages = Some((input_json, input_truncated));
+            self.content_truncated |= input_truncated;
+            if let Some((tools_json, tools_truncated)) = serialized.tool_definitions {
+                self.tool_definitions = Some((tools_json, tools_truncated));
+                self.content_truncated |= tools_truncated;
+            }
         }
         let options = &decoded.request.options;
         self.max_tokens = options.output_limit;
@@ -321,7 +352,12 @@ impl ActiveRequestTrace {
         }
     }
 
-    fn build_span(&mut self, end_ns: u64, end_unix_ns: u64, outcome: SpanOutcome<'_>) -> proto::Span {
+    fn build_span(
+        &mut self,
+        end_ns: u64,
+        end_unix_ns: u64,
+        outcome: SpanOutcome<'_>,
+    ) -> PendingSpan {
         let operation = if self.protocol == Protocol::Completions {
             "text_completion"
         } else {
@@ -351,6 +387,7 @@ impl ActiveRequestTrace {
             }
         }
         let mut content_truncated = self.content_truncated;
+        let mut output_choices = None;
         if let Some(summary) = outcome.summary {
             let has_usage = outcome.completed
                 || summary.prompt_tokens > 0
@@ -396,11 +433,8 @@ impl ActiveRequestTrace {
                     .choices
                     .iter()
                     .any(|choice| !choice.blocks.is_empty());
-            if include_output {
-                let (output_json, output_truncated) =
-                    content::serialize_output_messages(&summary.choices);
-                attributes.push(proto::kv_str("gen_ai.output.messages", output_json));
-                content_truncated |= output_truncated;
+            if include_output && self.tracer.capture_content() {
+                output_choices = Some(summary.choices.clone());
             }
             let timings = summary.timings;
             if let Some(first_token_ns) = timings.first_token_ns {
@@ -549,7 +583,7 @@ impl ActiveRequestTrace {
         if let Some(error_type) = outcome.error_type {
             attributes.push(proto::kv_str("error.type", error_type));
         }
-        proto::Span {
+        let span = proto::Span {
             trace_id: self.trace_id.to_vec(),
             span_id: self.span_id.to_vec(),
             trace_state: self.trace_state.clone(),
@@ -565,6 +599,11 @@ impl ActiveRequestTrace {
             dropped_attributes_count: 0,
             status: Some(outcome.status),
             flags: 0,
+        };
+        PendingSpan {
+            span,
+            output_choices,
+            content_truncated,
         }
     }
 }

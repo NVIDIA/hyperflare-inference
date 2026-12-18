@@ -431,9 +431,6 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     apply_otlp_config(
         &mut config,
         args.otlp_traces_endpoint.as_deref(),
-        args.otlp_traces_protocol,
-        args.otlp_service_name.as_deref(),
-        &args.otlp_traces_header,
         args.otlp_traces_headers_file.as_deref(),
         &configuration,
     )?;
@@ -674,9 +671,6 @@ fn placement_min_per_gpu_bytes(
 fn apply_otlp_config(
     config: &mut serde_json::Value,
     endpoint: Option<&str>,
-    protocol: Option<flare_helios::server::OtlpProtocol>,
-    service_name: Option<&str>,
-    cli_headers: &[(String, String)],
     headers_file: Option<&std::path::Path>,
     configuration: &config::Configuration,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -691,48 +685,34 @@ fn apply_otlp_config(
                 .map_err(|error| error.to_string())?;
         }
     }
-    for (key, value) in cli_headers {
-        flare_helios::server::upsert_otlp_header(&mut headers, key, value)
-            .map_err(|error| error.to_string())?;
-    }
     let endpoint = endpoint
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let service_name = match service_name {
-        Some(name) => {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
-                return Err("OTLP trace service name must not be empty".into());
-            }
-            Some(trimmed.to_owned())
-        }
-        None => None,
+    let Some(endpoint) = endpoint else {
+        return Ok(());
     };
-    let effective_service_name = if let Some(endpoint) = endpoint {
-        let resolved = service_name
-            .clone()
-            .unwrap_or_else(|| flare_helios::server::DEFAULT_OTLP_SERVICE_NAME.to_owned());
-        let otlp = flare_helios::server::OtlpTraceConfig {
-            endpoint: endpoint.to_owned(),
-            protocol,
-            service_name: resolved.clone(),
-            headers: headers.clone(),
-        };
-        otlp.validate().map_err(|error| error.to_string())?;
-        config["otlp_traces_endpoint"] = endpoint.into();
-        Some(resolved)
-    } else {
-        service_name
+    let otlp = flare_helios::server::OtlpTraceConfig {
+        endpoint: endpoint.to_owned(),
+        protocol: configuration
+            .otlp_traces_protocol()
+            .map_err(|error| error.to_string())?,
+        service_name: configuration
+            .otlp_service_name()
+            .map_err(|error| error.to_string())?
+            .unwrap_or_else(|| flare_helios::server::DEFAULT_OTLP_SERVICE_NAME.to_owned()),
+        headers,
+        capture_content: configuration.otlp_traces_capture_content(),
     };
-    if let Some(protocol) = protocol {
+    otlp.validate().map_err(|error| error.to_string())?;
+    config["otlp_traces_endpoint"] = otlp.endpoint.into();
+    if let Some(protocol) = otlp.protocol {
         config["otlp_traces_protocol"] = protocol.to_string().into();
     }
-    if let Some(service_name) = effective_service_name {
-        config["otlp_service_name"] = service_name.into();
-    }
-    if !headers.is_empty() {
+    config["otlp_service_name"] = otlp.service_name.into();
+    config["otlp_traces_capture_content"] = otlp.capture_content.into();
+    if !otlp.headers.is_empty() {
         let mut map = serde_json::Map::new();
-        for (key, value) in headers {
+        for (key, value) in otlp.headers {
             map.insert(key, serde_json::Value::String(value));
         }
         config["otlp_traces_headers"] = serde_json::Value::Object(map);

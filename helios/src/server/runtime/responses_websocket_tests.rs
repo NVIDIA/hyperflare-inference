@@ -1666,6 +1666,7 @@ async fn http_chat_tracing_captures_reasoning_and_tool_calls() {
         protocol: None,
         service_name: "flare-e2e".into(),
         headers: Vec::new(),
+        capture_content: true,
     };
     let tracer = crate::server::otlp::OtlpTracer::start(config.validate().unwrap(), false);
     const TRACEPARENT: &str =
@@ -1816,6 +1817,7 @@ async fn websocket_tracing_propagates_context_and_captures_cancellation() {
         protocol: None,
         service_name: "flare-e2e".into(),
         headers: Vec::new(),
+        capture_content: true,
     };
     let tracer = crate::server::otlp::OtlpTracer::start(config.validate().unwrap(), false);
     let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(8);

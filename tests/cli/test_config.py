@@ -31,6 +31,7 @@ def test_absent_default_file_yields_built_in_values(tmp_path, monkeypatch):
     assert configuration.get("server.otlp_traces_endpoint") == Setting("", "default")
     assert configuration.get("server.otlp_traces_protocol") == Setting("", "default")
     assert configuration.get("server.otlp_service_name") == Setting("flare", "default")
+    assert configuration.get("server.otlp_traces_capture_content") == Setting(False, "default")
     assert configuration.get("server.otlp_traces_headers") == Setting({}, "default")
     assert configuration.reserve_bytes == 0 and configuration.model is None
     assert configuration.directory("hub_cache") == tmp_path / ".cache/huggingface/hub"
@@ -209,7 +210,15 @@ def test_otlp_trace_settings_defaults_and_validation(tmp_path):
     assert configuration.get("server.otlp_traces_endpoint") == Setting("", "default")
     assert configuration.get("server.otlp_traces_protocol") == Setting("", "default")
     assert configuration.get("server.otlp_service_name") == Setting("flare", "default")
+    assert configuration.get("server.otlp_traces_capture_content") == Setting(False, "default")
     assert configuration.get("server.otlp_traces_headers") == Setting({}, "default")
+
+    for value in (True, False):
+        config = load(tmp_path, f"[server]\notlp_traces_capture_content = {str(value).lower()}\n")
+        assert config.get("server.otlp_traces_capture_content").value is value
+    for literal in ('"true"', '"false"', "1", "0"):
+        with pytest.raises(UsageError, match="otlp_traces_capture_content in .* must be bool"):
+            load(tmp_path, f"[server]\notlp_traces_capture_content = {literal}\n")
 
     for protocol in ("", "http/protobuf", "http", "grpc", "HTTP/PROTOBUF", " GRPC "):
         config = load(tmp_path, f'[server]\notlp_traces_protocol = "{protocol}"\n')
@@ -481,6 +490,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "otlp_traces_endpoint"): '"http://127.0.0.1:4318"',
         ("server", "otlp_traces_protocol"): '"http/protobuf"',
         ("server", "otlp_service_name"): '"flare-test"',
+        ("server", "otlp_traces_capture_content"): "true",
         ("server", "otlp_traces_headers"): '{"Authorization" = "Bearer token"}',
         ("defaults", "max_concurrency"): "4",
         ("defaults", "embedding_table_storage"): '"auto"',

@@ -7,6 +7,8 @@
 //! OTLP trace configuration, validation, transport, and bounded background batching.
 
 use super::proto::{self, ExportTraceServiceRequest};
+use super::{TraceChoiceOutput, content};
+use crate::server::http_connector::HttpsConnector;
 use crate::Result;
 use bytes::Bytes;
 use http::{
@@ -15,34 +17,20 @@ use http::{
 };
 use http_body_util::{BodyExt, Full};
 use hyper_util::{
-    client::legacy::{
-        Client,
-        connect::{Connected, Connection, HttpConnector},
-    },
-    rt::{TokioExecutor, TokioIo, TokioTimer},
+    client::legacy::Client,
+    rt::{TokioExecutor, TokioTimer},
 };
 use prost::Message;
-use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::ServerName;
 use std::{
     fmt,
-    future::Future,
-    io,
-    pin::Pin,
     str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::{
-    net::TcpStream,
-    sync::{mpsc, oneshot},
-};
-use tokio_rustls::TlsConnector;
-use tower_service::Service;
+use tokio::sync::{mpsc, oneshot};
 
 pub const DEFAULT_OTLP_SERVICE_NAME: &str = "flare";
 
@@ -177,6 +165,7 @@ pub struct OtlpTraceConfig {
     pub protocol: Option<OtlpProtocol>,
     pub service_name: String,
     pub headers: Vec<(String, String)>,
+    pub capture_content: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +175,7 @@ pub struct ResolvedOtlpConfig {
     pub protocol: OtlpProtocol,
     pub service_name: String,
     pub headers: Vec<(String, String)>,
+    pub capture_content: bool,
 }
 
 fn parse_port(authority: &str) -> std::result::Result<Option<u16>, String> {
@@ -326,174 +316,12 @@ impl OtlpTraceConfig {
             protocol,
             service_name: service_name.to_owned(),
             headers,
+            capture_content: self.capture_content,
         })
     }
 }
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
-
-fn tls_config(protocol: OtlpProtocol) -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("TLS default protocol versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-    config.alpn_protocols = match protocol {
-        OtlpProtocol::HttpProtobuf => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        OtlpProtocol::Grpc => vec![b"h2".to_vec()],
-    };
-    Arc::new(config)
-}
-
-#[derive(Clone)]
-struct OtlpConnector {
-    http: HttpConnector,
-    tls: TlsConnector,
-    handshake_timeout: Duration,
-}
-
-impl OtlpConnector {
-    fn new(protocol: OtlpProtocol, connect_timeout: Duration) -> Self {
-        let mut http = HttpConnector::new();
-        http.enforce_http(false);
-        http.set_connect_timeout(Some(connect_timeout));
-        http.set_nodelay(true);
-        http.set_keepalive(Some(Duration::from_secs(30)));
-        Self {
-            http,
-            tls: TlsConnector::from(tls_config(protocol)),
-            handshake_timeout: connect_timeout,
-        }
-    }
-}
-
-enum MaybeTlsStream {
-    Plain(TokioIo<TcpStream>),
-    Tls(TokioIo<tokio_rustls::client::TlsStream<TcpStream>>),
-}
-
-impl hyper::rt::Read for MaybeTlsStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            Self::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
-        }
-    }
-}
-
-impl hyper::rt::Write for MaybeTlsStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-            Self::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
-            Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
-        }
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        match self {
-            Self::Plain(stream) => stream.is_write_vectored(),
-            Self::Tls(stream) => stream.is_write_vectored(),
-        }
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
-            Self::Tls(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
-        }
-    }
-}
-
-impl Connection for MaybeTlsStream {
-    fn connected(&self) -> Connected {
-        match self {
-            Self::Plain(stream) => stream.connected(),
-            Self::Tls(stream) => {
-                let (_, session) = stream.inner().get_ref();
-                let mut connected = Connected::new();
-                if session.alpn_protocol() == Some(b"h2") {
-                    connected = connected.negotiated_h2();
-                }
-                connected
-            }
-        }
-    }
-}
-
-impl Service<Uri> for OtlpConnector {
-    type Response = MaybeTlsStream;
-    type Error = BoxError;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
-        self.http.poll_ready(cx).map_err(Into::into)
-    }
-
-    fn call(&mut self, uri: Uri) -> Self::Future {
-        let scheme = uri.scheme_str().unwrap_or("");
-        let is_https = match scheme {
-            "https" => true,
-            "http" => false,
-            other => {
-                let message = format!("unsupported URL scheme: {other}");
-                return Box::pin(async move { Err(io::Error::other(message).into()) });
-            }
-        };
-        let host = uri
-            .host()
-            .map(|host| host.trim_start_matches('[').trim_end_matches(']').to_owned());
-        let tcp_fut = self.http.call(uri);
-        let tls = self.tls.clone();
-        let handshake_timeout = self.handshake_timeout;
-        Box::pin(async move {
-            let tcp_io = tcp_fut.await.map_err(|error| -> BoxError { Box::new(error) })?;
-            if !is_https {
-                return Ok(MaybeTlsStream::Plain(tcp_io));
-            }
-            let host = host.ok_or_else(|| io::Error::other("HTTPS URL missing host"))?;
-            let server_name = ServerName::try_from(host)
-                .map_err(|_| io::Error::other("invalid TLS server name"))?;
-            let tls_stream = tokio::time::timeout(
-                handshake_timeout,
-                tls.connect(server_name, tcp_io.into_inner()),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
-            Ok(MaybeTlsStream::Tls(TokioIo::new(tls_stream)))
-        })
-    }
-}
-
-type OtlpClient = Client<OtlpConnector, Full<Bytes>>;
+type OtlpClient = Client<crate::server::http_connector::HttpsConnector, Full<Bytes>>;
 
 struct Exporter {
     uri: Uri,
@@ -504,7 +332,7 @@ struct Exporter {
 
 impl Exporter {
     fn new(config: &ResolvedOtlpConfig) -> Self {
-        let connector = OtlpConnector::new(config.protocol, CONNECT_TIMEOUT);
+        let connector = HttpsConnector::new(CONNECT_TIMEOUT, config.protocol == OtlpProtocol::Grpc);
         let mut builder = Client::builder(TokioExecutor::new());
         builder
             .timer(TokioTimer::new())
@@ -627,8 +455,14 @@ impl Exporter {
     }
 }
 
+pub(crate) struct PendingSpan {
+    pub span: proto::Span,
+    pub output_choices: Option<Vec<TraceChoiceOutput>>,
+    pub content_truncated: bool,
+}
+
 enum ExporterMessage {
-    Span(proto::Span, usize),
+    Span(PendingSpan, usize),
     Flush(oneshot::Sender<()>),
 }
 
@@ -641,6 +475,7 @@ pub struct OtlpTracer {
     #[cfg(test)]
     failed_exports: Arc<AtomicU64>,
     log_to_stderr: bool,
+    capture_content: bool,
     started: Instant,
     last_dropped_log_ns: AtomicU64,
 }
@@ -655,8 +490,8 @@ pub(crate) struct OtlpExporterTask {
 }
 
 impl OtlpExporterTask {
-    pub(crate) fn spawn(self) {
-        tokio::spawn(self.run());
+    pub(crate) fn spawn(self) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(self.run())
     }
 
     async fn run(self) {
@@ -676,8 +511,29 @@ impl OtlpExporterTask {
         loop {
             tokio::select! {
                 message = receiver.recv() => match message {
-                    Some(ExporterMessage::Span(span, span_bytes)) => {
+                    Some(ExporterMessage::Span(mut pending, span_bytes)) => {
                         queued_bytes.fetch_sub(span_bytes, Ordering::AcqRel);
+                        if let Some(choices) = pending.output_choices.take() {
+                            if let Ok((output_json, output_truncated)) =
+                                tokio::task::spawn_blocking(move || {
+                                    content::serialize_output_messages(&choices)
+                                })
+                                .await
+                            {
+                                pending.span.attributes.push(proto::kv_str(
+                                    "gen_ai.output.messages",
+                                    output_json,
+                                ));
+                                if output_truncated && !pending.content_truncated {
+                                    pending.span.attributes.push(proto::kv_bool(
+                                        "flare.trace.content_truncated",
+                                        true,
+                                    ));
+                                }
+                            }
+                        }
+                        let span = pending.span;
+                        let span_bytes = span.encoded_len();
                         if !batch.is_empty() && batch_bytes.saturating_add(span_bytes) > MAX_BATCH_BYTES {
                             flush_batch(
                                 &mut batch,
@@ -855,6 +711,7 @@ impl OtlpTracer {
             #[cfg(test)]
             failed_exports: failed_exports.clone(),
             log_to_stderr,
+            capture_content: resolved.capture_content,
             started: Instant::now(),
             last_dropped_log_ns: AtomicU64::new(0),
         });
@@ -872,12 +729,19 @@ impl OtlpTracer {
     #[cfg(test)]
     pub fn start(resolved: ResolvedOtlpConfig, log_to_stderr: bool) -> Arc<Self> {
         let (tracer, task) = Self::prepare(resolved, log_to_stderr);
-        task.spawn();
+        let _ = task.spawn();
         tracer
     }
 
-    pub fn record(&self, span: proto::Span) {
-        let span_bytes = span.encoded_len().saturating_add(64);
+    pub fn capture_content(&self) -> bool {
+        self.capture_content
+    }
+
+    pub fn record(&self, pending: PendingSpan) {
+        let mut span_bytes = pending.span.encoded_len().saturating_add(64);
+        if let Some(choices) = pending.output_choices.as_deref() {
+            span_bytes = span_bytes.saturating_add(super::estimate_output_bytes(choices));
+        }
         let mut queued = self.queued_bytes.load(Ordering::Relaxed);
         loop {
             let Some(next) = queued
@@ -899,7 +763,7 @@ impl OtlpTracer {
         }
         if self
             .sender
-            .try_send(ExporterMessage::Span(span, span_bytes))
+            .try_send(ExporterMessage::Span(pending, span_bytes))
             .is_err()
         {
             self.queued_bytes.fetch_sub(span_bytes, Ordering::AcqRel);
@@ -959,4 +823,22 @@ impl OtlpTracer {
     pub fn failed_exports(&self) -> u64 {
         self.failed_exports.load(Ordering::Relaxed)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn finalize_pending_span(mut pending: PendingSpan) -> proto::Span {
+    if let Some(choices) = pending.output_choices.take() {
+        let (output_json, output_truncated) = content::serialize_output_messages(&choices);
+        pending
+            .span
+            .attributes
+            .push(proto::kv_str("gen_ai.output.messages", output_json));
+        if output_truncated && !pending.content_truncated {
+            pending
+                .span
+                .attributes
+                .push(proto::kv_bool("flare.trace.content_truncated", true));
+        }
+    }
+    pending.span
 }

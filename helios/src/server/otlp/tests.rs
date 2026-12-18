@@ -5,8 +5,8 @@
  */
 
 use super::{
-    ActiveRequestTrace, SpanOutcome, TraceChoiceOutput, TraceOutputBlock, TraceOutputSummary,
-    content, context, export, proto, test_support,
+    ActiveRequestTrace, PendingSpan, SpanOutcome, TraceChoiceOutput, TraceOutputBlock,
+    TraceOutputSummary, content, context, export, proto, test_support,
 };
 use crate::{
     server::{
@@ -96,17 +96,22 @@ fn sample_span(name: &str, trace_id: u8, span_id: u8) -> proto::Span {
     }
 }
 
-fn dummy_tracer() -> Arc<export::OtlpTracer> {
+fn tracer_with_capture(capture_content: bool) -> Arc<export::OtlpTracer> {
     let resolved = export::ResolvedOtlpConfig {
         endpoint: "http://127.0.0.1:1/v1/traces".into(),
         uri: "http://127.0.0.1:1/v1/traces".parse().unwrap(),
         protocol: export::OtlpProtocol::HttpProtobuf,
         service_name: "flare".into(),
         headers: Vec::new(),
+        capture_content,
     };
     let (tracer, task) = export::OtlpTracer::prepare(resolved, false);
     drop(task);
     tracer
+}
+
+fn dummy_tracer() -> Arc<export::OtlpTracer> {
+    tracer_with_capture(false)
 }
 
 fn decoded_request(input: Input, tools: Vec<Tool>, choices: usize) -> Decoded {
@@ -693,7 +698,7 @@ fn span_attributes_cover_request_usage_timings_and_cancellation() {
         trace_state: Some("rojo=abc".into()),
     };
     let mut trace = ActiveRequestTrace::new(
-        dummy_tracer(),
+        tracer_with_capture(true),
         Protocol::Messages,
         false,
         "/v1/messages",
@@ -731,7 +736,7 @@ fn span_attributes_cover_request_usage_timings_and_cancellation() {
             accepted_drafts: 2,
         },
     };
-    let span = trace.build_span(
+    let span = export::finalize_pending_span(trace.build_span(
         6_000_000,
         trace.start_unix_ns + 1_000_000_000,
         SpanOutcome {
@@ -746,7 +751,7 @@ fn span_attributes_cover_request_usage_timings_and_cancellation() {
             cancelled: false,
             completed: true,
         },
-    );
+    ));
     assert_eq!(span.name, "chat served-model");
     assert_eq!(span.kind, 2);
     assert_eq!(span.trace_id, vec![7; 16]);
@@ -847,7 +852,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
         1,
     );
     let mut trace = ActiveRequestTrace::new(
-        dummy_tracer(),
+        tracer_with_capture(true),
         Protocol::Chat,
         false,
         "/v1/chat/completions",
@@ -871,7 +876,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
         reasoning_tokens: 0,
         timings: RequestTimings::default(),
     };
-    let span = trace.build_span(
+    let span = export::finalize_pending_span(trace.build_span(
         10_000,
         trace.start_unix_ns + 1_000,
         SpanOutcome {
@@ -886,7 +891,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
             cancelled: true,
             completed: false,
         },
-    );
+    ));
     let input_attr = test_support::attr_string(&span, "gen_ai.input.messages").unwrap();
     assert!(input_attr.len() <= content::MAX_CONTENT_ATTR_BYTES);
     let parsed_input: serde_json::Value =
@@ -925,7 +930,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
         timings: RequestTimings::default(),
     };
     let mut error_trace = ActiveRequestTrace::new(
-        dummy_tracer(),
+        tracer_with_capture(true),
         Protocol::Responses,
         true,
         "/v1/responses",
@@ -935,7 +940,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
         "model".into(),
         None,
     );
-    let error_span = error_trace.build_span(
+    let error_span = export::finalize_pending_span(error_trace.build_span(
         5_000,
         error_trace.start_unix_ns + 1_000,
         SpanOutcome {
@@ -950,7 +955,7 @@ fn span_content_truncation_error_and_cancellation_attributes() {
             cancelled: false,
             completed: false,
         },
-    );
+    ));
     assert_eq!(error_span.status.as_ref().unwrap().code, 2);
     assert_eq!(error_span.status.as_ref().unwrap().message, "invalid request");
     assert_eq!(
@@ -1055,6 +1060,15 @@ fn otlp_config(
         protocol,
         service_name: service_name.to_owned(),
         headers,
+        capture_content: false,
+    }
+}
+
+fn pending_span(span: proto::Span) -> PendingSpan {
+    PendingSpan {
+        span,
+        output_choices: None,
+        content_truncated: false,
     }
 }
 
@@ -1263,8 +1277,8 @@ async fn http_protobuf_export_loopback_exports_and_records_failures() {
     .validate()
     .unwrap();
     let tracer = export::OtlpTracer::start(resolved, false);
-    tracer.record(sample_span("one", 11, 21));
-    tracer.record(sample_span("two", 31, 41));
+    tracer.record(pending_span(sample_span("one", 11, 21)));
+    tracer.record(pending_span(sample_span("two", 31, 41)));
     tracer.flush(Duration::from_secs(5)).await;
     assert_eq!(tracer.exported_spans(), 2);
     assert_eq!(tracer.dropped_spans(), 0);
@@ -1297,7 +1311,7 @@ async fn http_protobuf_export_loopback_exports_and_records_failures() {
     .validate()
     .unwrap();
     let tracer = export::OtlpTracer::start(resolved, false);
-    tracer.record(sample_span("failed", 51, 61));
+    tracer.record(pending_span(sample_span("failed", 51, 61)));
     tracer.flush(Duration::from_secs(5)).await;
     assert_eq!(tracer.exported_spans(), 0);
     assert_eq!(tracer.failed_exports(), 1);
@@ -1437,7 +1451,7 @@ async fn grpc_export_loopback_verifies_frame_and_status() {
     .unwrap();
     assert_eq!(resolved.protocol, export::OtlpProtocol::Grpc);
     let tracer = export::OtlpTracer::start(resolved, false);
-    tracer.record(sample_span("grpc-one", 71, 81));
+    tracer.record(pending_span(sample_span("grpc-one", 71, 81)));
     tracer.flush(Duration::from_secs(5)).await;
     assert_eq!(tracer.exported_spans(), 1);
     assert_eq!(tracer.failed_exports(), 0);
@@ -1471,7 +1485,7 @@ async fn grpc_export_loopback_verifies_frame_and_status() {
     .validate()
     .unwrap();
     let tracer = export::OtlpTracer::start(resolved, false);
-    tracer.record(sample_span("grpc-header", 72, 82));
+    tracer.record(pending_span(sample_span("grpc-header", 72, 82)));
     tracer.flush(Duration::from_secs(5)).await;
     assert_eq!(tracer.exported_spans(), 1);
     assert_eq!(tracer.failed_exports(), 0);
@@ -1490,7 +1504,7 @@ async fn grpc_export_loopback_verifies_frame_and_status() {
     .validate()
     .unwrap();
     let tracer = export::OtlpTracer::start(resolved, false);
-    tracer.record(sample_span("grpc-fail", 73, 83));
+    tracer.record(pending_span(sample_span("grpc-fail", 73, 83)));
     tracer.flush(Duration::from_secs(5)).await;
     assert_eq!(tracer.exported_spans(), 0);
     assert_eq!(tracer.failed_exports(), 1);
@@ -1526,7 +1540,7 @@ async fn tracer_drops_spans_when_bounded_queue_fills() {
     let tracer = export::OtlpTracer::start(resolved, false);
     let span = sample_span("queued", 91, 101);
     for _ in 0..3001 {
-        tracer.record(span.clone());
+        tracer.record(pending_span(span.clone()));
     }
     assert!(tracer.dropped_spans() > 0);
     assert_eq!(tracer.exported_spans(), 0);
@@ -1544,8 +1558,8 @@ fn tracer_drops_spans_when_queue_byte_budget_exceeds_limit() {
     let span_bytes = span.encoded_len() + 64;
     assert!(span_bytes <= export::MAX_QUEUE_BYTES);
     assert!(2 * span_bytes > export::MAX_QUEUE_BYTES);
-    tracer.record(span.clone());
-    tracer.record(span);
+    tracer.record(pending_span(span.clone()));
+    tracer.record(pending_span(span));
     assert_eq!(tracer.dropped_spans(), 1);
 }
 
@@ -1570,6 +1584,48 @@ fn truncate_json_preserves_valid_json_for_large_arrays() {
     assert_eq!(items[0]["parts"][0]["type"], "text");
     assert_eq!(items[0]["parts"][0]["content"], "msg-0");
     assert_eq!(items[1]["parts"][0]["content"], "msg-1");
+}
+
+#[test]
+fn truncate_json_limit_sub_two_bytes_empties_structures_but_keeps_literals() {
+    let oversized_array = json!([1, 2, 3]);
+    let oversized_object = json!({"content": "payload"});
+    assert_eq!(
+        content::truncate_json_with_limit(&oversized_array, 0),
+        (String::new(), true)
+    );
+    assert_eq!(
+        content::truncate_json_with_limit(&oversized_object, 0),
+        (String::new(), true)
+    );
+    assert_eq!(
+        content::truncate_json_with_limit(&oversized_array, 1),
+        (String::new(), true)
+    );
+    assert_eq!(
+        content::truncate_json_with_limit(&oversized_object, 1),
+        (String::new(), true)
+    );
+    assert_eq!(
+        content::truncate_json_with_limit(&json!(0), 1),
+        ("0".to_owned(), false)
+    );
+}
+
+#[test]
+fn truncate_json_limit_bounds_multi_element_array_payload_truncation() {
+    let value = json!([1, 2, {"content": "x".repeat(256)}]);
+    let limit = 80;
+    let (json_text, truncated) = content::truncate_json_with_limit(&value, limit);
+    assert!(truncated);
+    assert!(json_text.len() <= limit);
+    let parsed: Value = serde_json::from_str(&json_text).unwrap();
+    let items = parsed.as_array().unwrap();
+    assert_eq!(items[0], json!(1));
+    assert_eq!(items[1], json!(2));
+    let content = items[2]["content"].as_str().unwrap();
+    assert!(content.starts_with('x'));
+    assert!(content.len() < 256);
 }
 
 #[test]
@@ -1621,4 +1677,142 @@ fn encoder_trace_summary_emits_timings_for_single_choice_and_omits_for_multi_cho
     multi.report_timings(0, timings);
     multi.report_timings(1, timings);
     assert_eq!(multi.trace_summary().timings, RequestTimings::default());
+}
+
+#[test]
+fn default_capture_content_false_omits_message_and_tool_attributes() {
+    let decoded = decoded_request(
+        Input::Conversation(vec![Message {
+            role: Role::User,
+            parts: vec![Part::Text("secret prompt".into())],
+            phase: None,
+        }]),
+        vec![sample_tool()],
+        1,
+    );
+    let mut trace = ActiveRequestTrace::new(
+        dummy_tracer(),
+        Protocol::Chat,
+        false,
+        "/v1/chat/completions",
+        "POST",
+        false,
+        0,
+        "served-model".into(),
+        None,
+    );
+    assert!(!trace.capture_content());
+    trace.set_request_details("req-redacted".into(), &decoded);
+    let summary = TraceOutputSummary {
+        choices: vec![TraceChoiceOutput {
+            blocks: vec![TraceOutputBlock::Text("secret reply".into())],
+            finish_reason: Some("stop"),
+        }],
+        prompt_tokens: 12,
+        image_tokens: 0,
+        output_tokens: 5,
+        cached_tokens: 2,
+        reasoning_tokens: 0,
+        timings: RequestTimings {
+            first_step_ns: Some(1_000_000),
+            first_token_ns: Some(2_000_000),
+            last_token_ns: Some(4_000_000),
+            offered_drafts: 0,
+            accepted_drafts: 0,
+        },
+    };
+    let span = export::finalize_pending_span(trace.build_span(
+        5_000_000,
+        trace.start_unix_ns + 5_000_000,
+        SpanOutcome {
+            status: proto::Status {
+                message: String::new(),
+                code: proto::STATUS_CODE_UNSET,
+            },
+            finish_reasons: Some(vec!["stop".into()]),
+            summary: Some(&summary),
+            http_status: 200,
+            error_type: None,
+            cancelled: false,
+            completed: true,
+        },
+    ));
+    assert_eq!(test_support::attr_string(&span, "gen_ai.input.messages"), None);
+    assert_eq!(test_support::attr_string(&span, "gen_ai.output.messages"), None);
+    assert_eq!(test_support::attr_string(&span, "gen_ai.tool.definitions"), None);
+    assert_eq!(test_support::attr_i64(&span, "gen_ai.usage.input_tokens"), Some(12));
+    assert_eq!(test_support::attr_i64(&span, "gen_ai.usage.output_tokens"), Some(5));
+    assert!(test_support::attr_f64(&span, "gen_ai.server.time_to_first_token").is_some());
+}
+
+#[tokio::test]
+async fn truncate_json_preserves_tool_schema_and_offloaded_output_export() {
+    let big_tool = Tool {
+        name: "huge".into(),
+        namespace: None,
+        namespace_description: None,
+        description: "é🚀\"\\\n".repeat(160_000),
+        parameters: json!({"type": "object", "properties": {"blob": {"description": "z".repeat(400_000)}}}),
+        raw_parameters: None,
+        declared_parameters: true,
+        strict: false,
+        custom: false,
+        grammar: None,
+    };
+    let (tools_json, tools_truncated) = content::serialize_tool_definitions(&[big_tool]).unwrap();
+    assert!(tools_truncated);
+    assert!(tools_json.len() <= content::MAX_CONTENT_ATTR_BYTES);
+    let parsed_tools: Value = serde_json::from_str(&tools_json).unwrap();
+    assert_eq!(parsed_tools[0]["type"], "function");
+    assert_eq!(parsed_tools[0]["name"], "huge");
+
+    let collector = test_support::start_http_collector(200).await;
+    let mut cfg = otlp_config(
+        &format!("http://{}", collector.address),
+        None,
+        "svc-offload",
+        Vec::new(),
+    );
+    cfg.capture_content = true;
+    let tracer = export::OtlpTracer::start(cfg.validate().unwrap(), false);
+    let mut trace = ActiveRequestTrace::new(
+        tracer.clone(),
+        Protocol::Chat,
+        false,
+        "/v1/chat/completions",
+        "POST",
+        false,
+        0,
+        "served-model".into(),
+        None,
+    );
+    trace.finish_ok(TraceOutputSummary {
+        choices: vec![TraceChoiceOutput {
+            blocks: vec![TraceOutputBlock::Text("x".repeat(content::MAX_CONTENT_ATTR_BYTES + 32))],
+            finish_reason: Some("length"),
+        }],
+        prompt_tokens: 3,
+        image_tokens: 0,
+        output_tokens: 100,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        timings: RequestTimings::default(),
+    });
+    tracer.flush(Duration::from_secs(5)).await;
+    let collected = collector
+        .collected
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(collected.spans.len(), 1);
+    let span = &collected.spans[0];
+    let output_attr = test_support::attr_string(span, "gen_ai.output.messages").unwrap();
+    assert!(output_attr.len() <= content::MAX_CONTENT_ATTR_BYTES);
+    let parsed_output: Value = serde_json::from_str(output_attr).unwrap();
+    assert_eq!(parsed_output[0]["role"], "assistant");
+    assert_eq!(parsed_output[0]["finish_reason"], "length");
+    assert_eq!(parsed_output[0]["parts"][0]["type"], "text");
+    assert_eq!(
+        test_support::attr_bool(span, "flare.trace.content_truncated"),
+        Some(true)
+    );
 }

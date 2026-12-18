@@ -14,11 +14,18 @@ use std::io::{self, Write};
 
 pub const MAX_CONTENT_ATTR_BYTES: usize = 1024 * 1024;
 
-struct CountingWriter(usize);
+struct CountingWriter {
+    count: usize,
+    limit: usize,
+}
 
 impl Write for CountingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 += buf.len();
+        let next = self.count.saturating_add(buf.len());
+        if next > self.limit {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "byte limit exceeded"));
+        }
+        self.count = next;
         Ok(buf.len())
     }
 
@@ -27,10 +34,14 @@ impl Write for CountingWriter {
     }
 }
 
-fn json_encoded_len(value: &Value) -> usize {
-    let mut counter = CountingWriter(0);
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.0
+fn fits_json_len(value: &Value, limit: usize) -> bool {
+    let mut counter = CountingWriter { count: 0, limit };
+    serde_json::to_writer(&mut counter, value).is_ok()
+}
+
+fn fits_json_capped(value: &Value, max_leaf_bytes: usize, limit: usize) -> bool {
+    let mut counter = CountingWriter { count: 0, limit };
+    write_json_capped(&mut counter, value, false, max_leaf_bytes).is_ok()
 }
 
 fn is_payload_key(key: &str) -> bool {
@@ -135,12 +146,6 @@ fn write_json_capped<W: Write>(
     }
 }
 
-fn json_encoded_len_capped(value: &Value, max_leaf_bytes: usize) -> usize {
-    let mut counter = CountingWriter(0);
-    let _ = write_json_capped(&mut counter, value, false, max_leaf_bytes);
-    counter.0
-}
-
 pub(super) fn truncate_json_with_limit(value: &Value, max_bytes: usize) -> (String, bool) {
     let mut fast = BoundedVecWriter {
         buf: Vec::new(),
@@ -153,6 +158,9 @@ pub(super) fn truncate_json_with_limit(value: &Value, max_bytes: usize) -> (Stri
         );
     }
     drop(fast);
+    if max_bytes < 2 {
+        return (String::new(), true);
+    }
 
     if let Value::Array(items) = value {
         let mut out = Vec::with_capacity(max_bytes);
@@ -160,8 +168,10 @@ pub(super) fn truncate_json_with_limit(value: &Value, max_bytes: usize) -> (Stri
         let mut first = true;
         for item in items {
             let sep = usize::from(!first);
-            let item_len = json_encoded_len(item);
-            if out.len() + sep + item_len + 1 <= max_bytes {
+            let Some(remaining) = max_bytes.checked_sub(out.len() + sep + 1) else {
+                break;
+            };
+            if fits_json_len(item, remaining) {
                 if !first {
                     out.push(b',');
                 }
@@ -169,14 +179,13 @@ pub(super) fn truncate_json_with_limit(value: &Value, max_bytes: usize) -> (Stri
                 first = false;
                 continue;
             }
-            let remaining = max_bytes.saturating_sub(out.len() + sep + 1);
             let max_str = max_payload_string_len(item, false);
-            if remaining >= 2 && max_str > 0 && json_encoded_len_capped(item, 0) <= remaining {
+            if max_str > 0 && fits_json_capped(item, 0, remaining) {
                 let mut lo = 0usize;
                 let mut hi = max_str.min(remaining);
                 while lo < hi {
                     let mid = lo + (hi - lo).div_ceil(2);
-                    if json_encoded_len_capped(item, mid) <= remaining {
+                    if fits_json_capped(item, mid, remaining) {
                         lo = mid;
                     } else {
                         hi = mid - 1;
@@ -190,6 +199,7 @@ pub(super) fn truncate_json_with_limit(value: &Value, max_bytes: usize) -> (Stri
             break;
         }
         out.push(b']');
+        assert!(out.len() <= max_bytes);
         out.shrink_to_fit();
         return (String::from_utf8(out).expect("JSON output is valid UTF-8"), true);
     }

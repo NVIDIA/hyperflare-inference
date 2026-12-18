@@ -489,7 +489,7 @@ pub(super) async fn start_generation(
     };
     let prepare_state = state.clone();
     let preparation_ingress = ingress.clone();
-    let tracing = trace.is_some();
+    let capture_trace_content = trace.as_ref().is_some_and(|trace| trace.capture_content());
     let preparation = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
@@ -642,7 +642,7 @@ pub(super) async fn start_generation(
             prepared.push(first);
             prepared.extend(clones);
         }
-        let serialized = tracing.then(|| otlp::serialize_request_input(&decoded));
+        let serialized = capture_trace_content.then(|| otlp::serialize_request_input(&decoded));
         Ok((
             decoded,
             prepared,
@@ -768,11 +768,7 @@ pub(super) async fn start_generation(
         state.ids.fetch_add(1, Ordering::Relaxed)
     );
     if let Some(trace) = trace.as_mut() {
-        trace.set_request_details_with_serialized(
-            id.clone(),
-            &decoded,
-            serialized.expect("trace input serialization for an active trace"),
-        );
+        trace.set_request_details_with_serialized(id.clone(), &decoded, serialized);
     }
     let (model, _) = match state.text_runtime() {
         Ok(pair) => pair,

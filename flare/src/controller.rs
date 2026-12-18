@@ -1937,6 +1937,7 @@ fn apply_settings_to_server_config(settings: &Settings, config: &mut serde_json:
             config["otlp_traces_protocol"] = protocol.to_string().into();
         }
         config["otlp_service_name"] = otlp.service_name.clone().into();
+        config["otlp_traces_capture_content"] = otlp.capture_content.into();
         if !otlp.headers.is_empty() {
             let mut headers = serde_json::Map::new();
             for (key, value) in &otlp.headers {
