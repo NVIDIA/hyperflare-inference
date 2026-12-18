@@ -6281,7 +6281,8 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        // 1. All unsupported standard OpenAI Images fields must fail closed with unsupported_feature.
+        // 1. Unsupported standard OpenAI Images fields (plus partial_images on a core without
+        //    IMAGE_PREVIEW_RGB_U8 preview outputs) must fail closed with unsupported_feature.
         for (field, val) in [
             ("quality", json!("high")),
             ("style", json!("vivid")),
@@ -7380,7 +7381,7 @@ mod tests {
         let models: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(models["data"][0]["flare"]["preview_images"], json!(true));
 
-        // 2. Rejections: non-streaming partial_images > 0, out-of-range partial_images > 3, and resolution without preview.
+        // 2. Rejections: non-streaming partial_images > 0 and out-of-range partial_images > 3.
         let (st, _, body) = send_json(
             addr,
             "POST",
@@ -7405,16 +7406,6 @@ mod tests {
             serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
             "invalid_request"
         );
-        let (st, _, body) = send_json(
-            addr,
-            "POST",
-            "/v1/images/generations",
-            Some(json!({ "prompt": "cat", "size": "32x16", "stream": true, "partial_images": 1 })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
-        let err: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(err["error"]["code"], "unsupported_feature");
 
         // 2b. partial_images=0 is accepted on non-streaming requests.
         let (st, _, body) = send_json(
@@ -7595,17 +7586,11 @@ mod tests {
 
         let (mut manifest, mut config) =
             test_diffusion_vision_manifest_and_config(1, Vec::new(), image_pad_id, vocab_size);
-        let target_profile = manifest
-            .graphs
-            .iter()
-            .find(|g| g.kind == GraphKind::DiffusionDenoise)
-            .unwrap()
-            .token_capacity;
         let denoise_indices: Vec<usize> = manifest
             .graphs
             .iter()
             .enumerate()
-            .filter(|(_, g)| g.kind == GraphKind::DiffusionDenoise && g.token_capacity == target_profile)
+            .filter(|(_, g)| g.kind == GraphKind::DiffusionDenoise)
             .map(|(i, _)| i)
             .collect();
         assert!(!denoise_indices.is_empty());

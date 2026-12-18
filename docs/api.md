@@ -16,8 +16,8 @@ Clients execute tools and return results in subsequent turns.
 | `POST /v1/responses` | Stateless Responses input items and instructions | Ordered output items or named SSE events |
 | `GET /v1/responses` | WebSocket upgrade (`response.create`, `response.cancel`) | Named Responses JSON events over the persistent socket |
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
-| `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
-| `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format; rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
+| `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format, optional `stream` + `partial_images` (`0..=3`) | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
+| `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format, optional `stream` + `partial_images` (`0..=3`); rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
 | `POST /v1/videos` | JSON or multipart text prompt, optional `input_reference` image (I2V), `size` (`WxH` or `auto`), `seconds`, steps, seed, `core_parameters` | Asynchronous `video` job object (`queued`) |
 | `GET /v1/videos` / `GET /v1/videos/{id}` | Video job list or single job ID lookup | List of `video` job records or single job status/progress |
 | `GET /v1/videos/{id}/content` | Completed video ID and optional HTTP `Range` header | Streamed fast-start `video/mp4` (`200` / `206` / `416`) |
@@ -795,8 +795,10 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   alpha), `output_compression` (`1..=100`), `stream` (progress/completion SSE),
   `partial_images` (`0..=3`, requires `stream: true` and a core advertising
   `flare.preview_images`, emitting `image_generation.partial_image` SSE frames
-  with `partial_image_index` `0..min(partial_images, num_inference_steps)`),
-  `seed`,
+  carrying `type`, `index`, `partial_image_index`
+  (`0..min(partial_images, num_inference_steps)`), `step`, `total_steps`,
+  `b64_json`, `created_at`, `size` (the preview `WxH` dimensions), and
+  `output_format`), `seed`,
   `num_inference_steps`, and core-declared `core_parameters` (plus top-level
   numeric aliases for any declared parameter name, such as `guidance_scale` and
   `true_cfg_scale`). Unsupported OpenAI Images fields (`quality`, `style`,

@@ -581,6 +581,9 @@ impl DiffusionCatalog {
         let Some(res) = self.resolutions.get(resolution_index) else {
             return false;
         };
+        if res.is_video() {
+            return false;
+        }
         let Ok(profile) = u32::try_from(res.patch_tokens) else {
             return false;
         };

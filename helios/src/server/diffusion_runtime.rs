@@ -743,8 +743,10 @@ pub(crate) fn preview_step_index(step: u32, total_steps: u32, partial_images: u8
         return None;
     }
     let k = u32::from(partial_images.min(MAX_PARTIAL_IMAGES)).min(total_steps);
+    let total = u64::from(total_steps);
+    let k64 = u64::from(k);
     for i in 0..k {
-        let target = ((i + 1) * total_steps + k) / (k + 1);
+        let target = ((u64::from(i + 1) * total + k64) / (k64 + 1)) as u32;
         if target == step {
             return Some(i as u8);
         }
@@ -1018,7 +1020,7 @@ pub(super) fn build_diffusion_generations(
     for (req, permit) in requests.into_iter().zip(permits) {
         let channel_cap = usize::try_from(req.total_steps)
             .unwrap_or(event_capacity)
-            .saturating_add(4)
+            .saturating_add(usize::from(MAX_PARTIAL_IMAGES) + 2)
             .max(event_capacity);
         let (tx, rx) = async_mpsc::channel(channel_cap);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -3118,6 +3120,7 @@ pub(crate) mod tests {
         pub(crate) recorded: Arc<Mutex<Vec<RecordedSubmission>>>,
         pub(crate) rgb_generator: Arc<dyn Fn(u32, u32, u64) -> Vec<u8> + Send + Sync>,
         pub(crate) fail_on_kind: Option<GraphKind>,
+        pub(crate) drop_denoise_outputs: Arc<AtomicBool>,
         pub(crate) hold_gates: HashMap<GraphKind, Arc<AtomicBool>>,
         pub(crate) panic_on_submit: bool,
         pub(crate) closed: Arc<AtomicBool>,
@@ -3148,6 +3151,7 @@ pub(crate) mod tests {
                 recorded: Arc::new(Mutex::new(Vec::new())),
                 rgb_generator,
                 fail_on_kind: None,
+                drop_denoise_outputs: Arc::new(AtomicBool::new(false)),
                 hold_gates: HashMap::new(),
                 panic_on_submit: false,
                 closed: Arc::new(AtomicBool::new(false)),
@@ -3281,7 +3285,11 @@ pub(crate) mod tests {
             }
             let mut outputs = Vec::new();
             let mut video_outputs = Vec::new();
-            if !graph.output_bindings.is_empty() && !failed {
+            if !graph.output_bindings.is_empty()
+                && !failed
+                && !(graph.kind == GraphKind::DiffusionDenoise
+                    && self.drop_denoise_outputs.load(Ordering::Acquire))
+            {
                 let slot = lanes[0].0;
                 let seed = self.slot_seeds.get(&slot).copied().unwrap_or(0);
                 for binding in &graph.output_bindings {
@@ -5983,19 +5991,21 @@ pub(crate) mod tests {
         core_parameters: Vec<CoreParameter>,
     ) -> (ExecutionManifest, ModelConfig) {
         let (mut manifest, mut config) = test_diffusion_manifest_and_config(core_parameters);
-        // Attach IMAGE_PREVIEW_RGB_U8 ([B, 8, 8, 3]) to both 16x16 denoise graphs (indices 1 & 2).
-        for (graph_idx, buf_name, addr) in [
-            (1usize, "preview_16x16_b1", 0x0600_0000usize),
-            (2usize, "preview_16x16_b2", 0x0700_0000usize),
+        // Attach IMAGE_PREVIEW_RGB_U8 uniformly across all image denoise profiles:
+        // 16x16 b1 & b2 (indices 1 & 2, 8x8 preview) and 32x16 b1 (index 3, 16x8 preview).
+        for (graph_idx, buf_name, addr, w, h) in [
+            (1usize, "preview_16x16_b1", 0x0600_0000usize, 8usize, 8usize),
+            (2usize, "preview_16x16_b2", 0x0700_0000usize, 8usize, 8usize),
+            (3usize, "preview_32x16_b1", 0x0780_0000usize, 16usize, 8usize),
         ] {
             let batch = manifest.graphs[graph_idx].batch_capacity;
             manifest.buffers.push(BufferDescriptor {
                 name: buf_name.into(),
                 address: addr,
-                nbytes: batch * 8 * 8 * 3,
+                nbytes: batch * h * w * 3,
                 dtype: Dtype::Uint8,
-                shape: vec![batch, 8, 8, 3],
-                strides: vec![8 * 8 * 3, 8 * 3, 3, 1],
+                shape: vec![batch, h, w, 3],
+                strides: vec![h * w * 3, w * 3, 3, 1],
             });
             manifest.graphs[graph_idx].output_bindings.push(OutputReadback {
                 buffer_name: buf_name.into(),
@@ -6032,6 +6042,9 @@ pub(crate) mod tests {
                 }
             }
         }
+        // Extreme u32 total_steps must not overflow.
+        assert_eq!(preview_step_index(u32::MAX, u32::MAX, 3), None);
+        assert_eq!(preview_step_index(u32::MAX / 2 + 1, u32::MAX, 1), Some(0));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6041,16 +6054,66 @@ pub(crate) mod tests {
         assert!(caps.preview_images);
         let catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();
         assert!(catalog.supports_preview_for_resolution(0));
-        assert!(!catalog.supports_preview_for_resolution(1));
+        assert!(catalog.supports_preview_for_resolution(1));
 
-        // Inconsistent preview across batch sizes of the same profile must fail catalog creation.
+        // 1. Inconsistent preview presence across batch sizes of the same profile fails validation.
         let mut bad_manifest = manifest.clone();
         let mut bad_config = config.clone();
         bad_manifest.graphs[2].output_bindings.clear();
         bad_config.contract.graphs[2].outputs.clear();
+        assert!(CoreCapabilities::from_contract(&bad_config.contract, &bad_manifest).is_err());
         assert!(DiffusionCatalog::from_contract(&bad_manifest, &bad_config.contract).is_err());
 
-        // Declaring IMAGE_PREVIEW_RGB_U8 on a DiffusionDecode graph must be rejected.
+        // 2. Mismatched preview (width, height) across batch sizes of the same profile fails validation.
+        let mut dim_manifest = manifest.clone();
+        let dim_buf = dim_manifest
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "preview_16x16_b2")
+            .unwrap();
+        dim_buf.shape = vec![2, 4, 4, 3];
+        dim_buf.strides = vec![4 * 4 * 3, 4 * 3, 3, 1];
+        dim_buf.nbytes = 2 * 4 * 4 * 3;
+        assert!(CoreCapabilities::from_contract(&config.contract, &dim_manifest).is_err());
+        assert!(DiffusionCatalog::from_contract(&dim_manifest, &config.contract).is_err());
+
+        // 3. Partial image-profile preview (16x16 has preview, 32x16 omits preview) fails validation.
+        let mut partial_profile_manifest = manifest.clone();
+        let mut partial_profile_config = config.clone();
+        partial_profile_manifest.graphs[3].output_bindings.clear();
+        partial_profile_config.contract.graphs[3].outputs.clear();
+        assert!(
+            CoreCapabilities::from_contract(
+                &partial_profile_config.contract,
+                &partial_profile_manifest
+            )
+            .is_err()
+        );
+
+        // 4. Duplicate IMAGE_PREVIEW_RGB_U8 on one DiffusionDenoise graph fails validation.
+        let mut dup_manifest = manifest.clone();
+        let mut dup_config = config.clone();
+        dup_manifest.buffers.push(BufferDescriptor {
+            name: "preview_dup".into(),
+            address: 0x07c0_0000,
+            nbytes: 8 * 8 * 3,
+            dtype: Dtype::Uint8,
+            shape: vec![1, 8, 8, 3],
+            strides: vec![8 * 8 * 3, 8 * 3, 3, 1],
+        });
+        dup_manifest.graphs[1].output_bindings.push(OutputReadback {
+            buffer_name: "preview_dup".into(),
+            rank_zero_only: true,
+        });
+        dup_config.contract.graphs[1].outputs.push(OutputBinding {
+            buffer: "preview_dup".into(),
+            kind: OutputKind::ImagePreviewRgbU8,
+            rate_hz: 0,
+            default_variant: false,
+        });
+        assert!(CoreCapabilities::from_contract(&dup_config.contract, &dup_manifest).is_err());
+
+        // 5. Declaring IMAGE_PREVIEW_RGB_U8 on a DiffusionDecode graph fails validation.
         let mut bad_decode_manifest = manifest.clone();
         let mut bad_decode_config = config.clone();
         bad_decode_manifest.buffers.push(BufferDescriptor {
@@ -6073,6 +6136,8 @@ pub(crate) mod tests {
         });
         assert!(CoreCapabilities::from_contract(&bad_decode_config.contract, &bad_decode_manifest).is_err());
 
+        let drop_denoise = Arc::new(AtomicBool::new(false));
+        let drop_denoise_exec = drop_denoise.clone();
         let exec_manifest = manifest.clone();
         let runtime = DiffusionRuntime::start_with_executor(
             &manifest,
@@ -6081,32 +6146,17 @@ pub(crate) mod tests {
             64,
             DiffusionPolicyConfig::default(),
             move || {
-                Ok(MockDiffusionExecutor::new(
+                let mut exec = MockDiffusionExecutor::new(
                     exec_manifest,
                     Arc::new(|w, h, seed| vec![(seed & 0xff) as u8; (w * h * 3) as usize]),
-                ))
+                );
+                exec.drop_denoise_outputs = drop_denoise_exec;
+                Ok(exec)
             },
         )
         .unwrap();
 
-        // Requesting partial_images on resolution 1 (which has no preview output) fails with Feature.
-        let err = runtime
-            .generate(vec![DiffusionRequest {
-                prompt_tokens: vec![1, 2],
-                prompt_positions: Vec::new(),
-                vision_token_indices: Vec::new(),
-                vision_images: Vec::new(),
-                resolution_index: 1,
-                total_steps: 2,
-                seed: 5,
-                core_parameters: BTreeMap::new(),
-                partial_images: 1,
-            }])
-            .err()
-            .expect("expected Feature error on resolution without preview");
-        assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
-
-        // Batched n=2 generation with partial_images=2 delivers distinct per-row preview bytes.
+        // 6. Batched n=2 generation with partial_images=2 delivers distinct per-row preview bytes.
         let mut gens = runtime
             .generate(vec![
                 DiffusionRequest {
@@ -6163,6 +6213,131 @@ pub(crate) mod tests {
             assert_eq!(previews, vec![(2, 0), (3, 1)]);
             assert!(final_img.is_some());
         }
+
+        // 7. Mid-denoise missing preview readback fails closed via cancel_diffusion without corrupting
+        //    sibling lanes or preventing subsequent reuse and clean drain.
+        let failed_before = runtime.metrics().failed.load(Ordering::Relaxed);
+        drop_denoise.store(true, Ordering::Release);
+        {
+            // Single-lane missing preview readback.
+            let mut single = runtime
+                .generate(vec![DiffusionRequest {
+                    prompt_tokens: vec![1, 2],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 4,
+                    seed: 0x11,
+                    core_parameters: BTreeMap::new(),
+                    partial_images: 2,
+                }])
+                .unwrap();
+            let mut saw_error = false;
+            while let Some(ev) = single[0].events.recv().await {
+                match ev {
+                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Error(err) => {
+                        assert!(err.to_string().contains("preview output readback"), "{err}");
+                        saw_error = true;
+                        break;
+                    }
+                    other => panic!("unexpected event on missing preview readback: {other:?}"),
+                }
+            }
+            assert!(saw_error);
+            assert_eq!(runtime.metrics().failed.load(Ordering::Relaxed), failed_before + 1);
+        }
+        {
+            // Batched B=2: lane 0 requests partial_images=2 (fails closed mid-denoise),
+            // lane 1 requests partial_images=0 (completes its final image cleanly).
+            let mut batch = runtime
+                .generate(vec![
+                    DiffusionRequest {
+                        prompt_tokens: vec![1, 2],
+                        prompt_positions: Vec::new(),
+                        vision_token_indices: Vec::new(),
+                        vision_images: Vec::new(),
+                        resolution_index: 0,
+                        total_steps: 4,
+                        seed: 0x33,
+                        core_parameters: BTreeMap::new(),
+                        partial_images: 2,
+                    },
+                    DiffusionRequest {
+                        prompt_tokens: vec![3, 4],
+                        prompt_positions: Vec::new(),
+                        vision_token_indices: Vec::new(),
+                        vision_images: Vec::new(),
+                        resolution_index: 0,
+                        total_steps: 4,
+                        seed: 0x55,
+                        core_parameters: BTreeMap::new(),
+                        partial_images: 0,
+                    },
+                ])
+                .unwrap();
+            let mut lane0_err = false;
+            while let Some(ev) = batch[0].events.recv().await {
+                match ev {
+                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Error(_) => {
+                        lane0_err = true;
+                        break;
+                    }
+                    other => panic!("lane 0 expected error, got {other:?}"),
+                }
+            }
+            assert!(lane0_err);
+            let mut lane1_img = None;
+            while let Some(ev) = batch[1].events.recv().await {
+                match ev {
+                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Completed(img) => {
+                        assert!(img.bytes.iter().all(|&b| b == 0x55));
+                        lane1_img = Some(img);
+                        break;
+                    }
+                    other => panic!("lane 1 expected Completed, got {other:?}"),
+                }
+            }
+            assert!(lane1_img.is_some());
+            assert_eq!(runtime.metrics().failed.load(Ordering::Relaxed), failed_before + 2);
+        }
+
+        // Runtime remains healthy and reusable after mid-denoise preview cancellation.
+        drop_denoise.store(false, Ordering::Release);
+        let mut recovery = runtime
+            .generate(vec![DiffusionRequest {
+                prompt_tokens: vec![5, 6],
+                prompt_positions: Vec::new(),
+                vision_token_indices: Vec::new(),
+                vision_images: Vec::new(),
+                resolution_index: 1,
+                total_steps: 2,
+                seed: 0x77,
+                core_parameters: BTreeMap::new(),
+                partial_images: 1,
+            }])
+            .unwrap();
+        let mut saw_preview = false;
+        let mut saw_final = false;
+        while let Some(ev) = recovery[0].events.recv().await {
+            match ev {
+                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::Preview { image, .. } => {
+                    assert_eq!((image.width, image.height, image.channels), (16, 8, 3));
+                    saw_preview = true;
+                }
+                DiffusionEvent::Completed(img) => {
+                    assert_eq!((img.width, img.height, img.channels), (32, 16, 3));
+                    saw_final = true;
+                    break;
+                }
+                other => panic!("unexpected recovery event: {other:?}"),
+            }
+        }
+        assert!(saw_preview && saw_final);
 
         let shutdown = runtime.close();
         assert!(shutdown.drained);

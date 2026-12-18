@@ -134,6 +134,8 @@ impl CoreCapabilities {
         let mut image_outputs = Vec::new();
         let mut video_outputs = Vec::new();
         let mut audio_outputs = Vec::new();
+        let mut denoise_preview_profiles: std::collections::HashMap<u64, Option<(u32, u32)>> =
+            std::collections::HashMap::new();
 
         for (graph_index, descriptor) in manifest.graphs.iter().enumerate() {
             let semantics = contract.graph(&descriptor.name)?;
@@ -171,7 +173,7 @@ impl CoreCapabilities {
             }
             let mut graph_video_idx: Option<usize> = None;
             let mut graph_audio: Option<(AudioOutputSpec, bool)> = None;
-            let mut graph_preview_seen = false;
+            let mut graph_preview_dims: Option<(u32, u32)> = None;
             for output in &semantics.outputs {
                 match output.kind {
                     OutputKind::TextTokens => {
@@ -215,7 +217,7 @@ impl CoreCapabilities {
                                     .into(),
                             );
                         }
-                        if graph_preview_seen {
+                        if graph_preview_dims.is_some() {
                             return Err(
                                 "a diffusion_denoise graph may declare at most one IMAGE_PREVIEW_RGB_U8 output"
                                     .into(),
@@ -229,12 +231,8 @@ impl CoreCapabilities {
                             buffer.nbytes,
                             output.rate_hz,
                         )?;
-                        let _ = output
-                            .kind
-                            .image_dimensions(&buffer.shape)
-                            .ok_or("invalid IMAGE_PREVIEW_RGB_U8 output buffer shape")?;
-                        graph_preview_seen = true;
-                        preview_images = true;
+                        let dims = (buffer.shape[2] as u32, buffer.shape[1] as u32);
+                        graph_preview_dims = Some(dims);
                     }
                     OutputKind::VideoRgbU8 => {
                         let buffer = manifest.buffer(&output.buffer)?;
@@ -349,6 +347,37 @@ impl CoreCapabilities {
                     });
                 }
             }
+            if descriptor.kind == crate::execution::GraphKind::DiffusionDenoise {
+                let profile = descriptor.token_capacity as u64;
+                if let Some(&existing) = denoise_preview_profiles.get(&profile) {
+                    if existing != graph_preview_dims {
+                        return Err(format!(
+                            "inconsistent IMAGE_PREVIEW_RGB_U8 declarations across diffusion_denoise batch sizes for {profile} patch tokens"
+                        )
+                        .into());
+                    }
+                } else {
+                    denoise_preview_profiles.insert(profile, graph_preview_dims);
+                }
+            }
+        }
+        if !image_outputs.is_empty() {
+            let mut any_image_preview = false;
+            let mut all_image_preview = true;
+            for variant in &image_outputs {
+                let has_preview = denoise_preview_profiles
+                    .get(&variant.patch_tokens)
+                    .is_some_and(Option::is_some);
+                any_image_preview |= has_preview;
+                all_image_preview &= has_preview;
+            }
+            if any_image_preview && !all_image_preview {
+                return Err(
+                    "IMAGE_PREVIEW_RGB_U8 must be declared across all image diffusion_denoise profiles when enabled"
+                        .into(),
+                );
+            }
+            preview_images = all_image_preview;
         }
         if legacy_implicit_outputs {
             logprobs = manifest.max_top_logprobs()? > 0;
