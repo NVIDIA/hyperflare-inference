@@ -415,7 +415,8 @@ impl RequestScheduler {
         if !policy::terminal_cleanup(request) {
             if prefill {
                 let start = request.consumed_tokens as usize;
-                if !request.prompt_logprobs
+                if !self.mixed_prefill_catalog.is_empty()
+                    && !request.prompt_logprobs
                     && !request.deferred_prefill
                     && !self.prefill_requires_terminal_completion_from(request, start, cut)
                 {

@@ -6032,6 +6032,99 @@ fn mixed_prefill_normalizer_ignores_a_wider_decode_shape_for_a_request_alone() {
     assert_mixed_normalizer_ignores(&[(2, 1, 128)], &[], (2, 8, 2048));
 }
 
+/// Token-rate normalizer of a 300-token prompt with a message anchor at `anchor`, and the mixed
+/// shapes padding dominance offers it. Each entry of `observed` registers a mixed shape
+/// `(rows, decode width, prompt capacity)` and observes it once, running the given number of
+/// prompt tokens from position 0 in the given time.
+fn mixed_normalizer_and_offers(
+    anchor: usize,
+    observed: &[((usize, usize, usize), usize, u64)],
+) -> (f64, Vec<(usize, usize, usize)>) {
+    let shapes: Vec<_> = observed.iter().map(|&((b, w, p), _, ns)| (b, w, p, ns)).collect();
+    let mut s = mixed_engine(4, true, &shapes);
+    let prompt = s
+        .admit(RequestSpec {
+            prompt: vec![1; 300],
+            message_boundaries: vec![anchor],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        })
+        .unwrap();
+    initialize(&mut s, prompt);
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
+    for &((batch, width, capacity), tokens, ns) in observed {
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Mixed,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: 0,
+            mixed: Some(MixedStep { prefill_capacity: capacity, prefill_row: Some(0), speculative: false }),
+            lanes: vec![ScheduledLane { request: prompt, start_position: 0, tokens }],
+            requires_feedback: true,
+        };
+        s.costs.observe(&step, gpu_time(ns));
+    }
+    let (values, age, _) = s.lane_values(s.window_remaining().unwrap_or(0));
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, age);
+    let kept = s.prune_padding(&mut candidates);
+    let offered = candidates[..kept]
+        .iter()
+        .filter(|c| c.kind == GraphKind::Mixed && c.prefill_slot == Some(prompt.slot as usize))
+        .map(|c| (c.batch, c.capacity, c.prefill_capacity))
+        .collect();
+    (s.service_rates(s.request(prompt).unwrap()).0.unwrap(), offered)
+}
+
+/// Asserts that padding dominance offers the prompt both mixed shapes and that the normalizer is
+/// the rate of `fast`, which sorts after `slow` in the order the normalizer reads shapes and is
+/// the faster of the two.
+fn assert_mixed_normalizer_counts_both(
+    anchor: usize,
+    slow: ((usize, usize, usize), usize, u64),
+    fast: ((usize, usize, usize), usize, u64),
+) {
+    let (slow_alone, _) = mixed_normalizer_and_offers(anchor, &[slow]);
+    let (fast_alone, _) = mixed_normalizer_and_offers(anchor, &[fast]);
+    let (both, offered) = mixed_normalizer_and_offers(anchor, &[slow, fast]);
+    assert!(
+        offered.contains(&slow.0) && offered.contains(&fast.0),
+        "padding dominance should offer {:?} and {:?}; offered {offered:?}",
+        slow.0,
+        fast.0
+    );
+    let expected = fast.1 as f64 / (fast.2 as f64 / 1e6);
+    assert!(
+        (fast_alone - expected).abs() < 1e-9 && slow_alone < fast_alone,
+        "shape {:?} alone should set the normalizer to {expected} tok/ms above {slow_alone}: got {fast_alone}",
+        fast.0
+    );
+    assert!(
+        (both - fast_alone).abs() < 1e-9,
+        "with {:?} also counted the normalizer should stay {fast_alone} tok/ms: got {both}",
+        slow.0
+    );
+}
+
+#[test]
+fn mixed_prefill_normalizer_counts_shapes_neither_of_which_dominates() {
+    // Two rows with decode width 8 against four rows with decode width 1: neither has at most
+    // the other's rows and decode width, so the planner offers both for the 16-token chunk.
+    assert_mixed_normalizer_counts_both(16, ((2, 8, 128), 16, 8 * MS), ((4, 1, 2048), 16, MS));
+}
+
+#[test]
+fn mixed_prefill_normalizer_counts_a_larger_capacity_that_does_more_work() {
+    // Equal rows and decode width, but the 128-token shape carries 128 tokens toward the
+    // anchor at 200 and the 2048-token shape carries all 200.
+    assert_mixed_normalizer_counts_both(200, ((2, 1, 128), 128, 8 * MS), ((2, 1, 2048), 200, 2 * MS));
+}
+
 #[test]
 fn gpu_confidence_calibration_corrects_overconfident_forecasts_for_binary_and_survival_paths() {
     for use_survival in [false, true] {
