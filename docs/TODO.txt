@@ -199,12 +199,6 @@
     `--[no-]mtp-adaptive-verification`, `--roce-ring`, `--roce-chain`,
     `--roce-proxy`, `--roce-hairpin`, `--roce-switch-only`).
 
-[ ] Forward `[server] scheduler_policy`, `[models.<name>] served_model_name`,
-    and `[models.<name>] embedding_table_storage` from `config.toml` through
-    the desktop `flare` controller (`flare/src/settings.rs`,
-    `flare/src/controller.rs`); `flare run` already applies all three keys and
-    desktop `Configuration` already parses and validates them.
-
 [ ] Decide whether flare-code bounds a trunk or forked worker loop that makes
     progress without repeating itself: neither the trunk turn loop nor worker
     fork loops have a round or time cap, so a turn ends only when the model
