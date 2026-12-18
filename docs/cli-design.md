@@ -326,8 +326,9 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   default `flare`) sets the OpenTelemetry `service.name` resource attribute.
   Repeatable `--otlp-traces-header KEY=VALUE` and
   `--otlp-traces-headers-file PATH` (ignoring blank lines and `#` comments)
-  supply export request headers; `content-type`, `content-length`, `host`, `te`,
-  and `transfer-encoding` are reserved, and case-insensitive header names
+  supply export request headers; `connection`, `content-length`, `content-type`,
+  `host`, `keep-alive`, `proxy-connection`, `te`, `transfer-encoding`, and
+  `upgrade` are reserved, and case-insensitive header names
   override in the order `[server] otlp_traces_headers`,
   `--otlp-traces-headers-file`, then `--otlp-traces-header`. No `OTEL_*`
   environment variables are read. `flare orbit run` accepts

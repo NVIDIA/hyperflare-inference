@@ -40,6 +40,37 @@ fn is_payload_key(key: &str) -> bool {
     )
 }
 
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(buf.len()) > self.limit {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "byte limit exceeded"));
+        }
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn child_inside_payload(parent_inside: bool, key: &str, value: &Value) -> bool {
+    if parent_inside {
+        return true;
+    }
+    if key == "response" && matches!(value, Value::Array(_)) {
+        // Multi-part tool results hold structured part objects (`type`, `modality`, `mime_type`,
+        // `content`, `uri`); keep part metadata intact and truncate only inner payload keys.
+        return false;
+    }
+    is_payload_key(key)
+}
+
 fn max_payload_string_len(value: &Value, inside_payload: bool) -> usize {
     match value {
         Value::String(text) if inside_payload => text.len(),
@@ -51,7 +82,7 @@ fn max_payload_string_len(value: &Value, inside_payload: bool) -> usize {
         Value::Object(map) => map
             .iter()
             .map(|(key, item)| {
-                max_payload_string_len(item, inside_payload || is_payload_key(key))
+                max_payload_string_len(item, child_inside_payload(inside_payload, key, item))
             })
             .max()
             .unwrap_or(0),
@@ -59,36 +90,72 @@ fn max_payload_string_len(value: &Value, inside_payload: bool) -> usize {
     }
 }
 
-fn truncate_payload_strings(value: &mut Value, inside_payload: bool, max_leaf_bytes: usize) {
+fn write_json_capped<W: Write>(
+    writer: &mut W,
+    value: &Value,
+    inside_payload: bool,
+    max_leaf_bytes: usize,
+) -> io::Result<()> {
     match value {
-        Value::String(text) if inside_payload => {
-            if text.len() > max_leaf_bytes {
+        Value::Null | Value::Bool(_) | Value::Number(_) => {
+            serde_json::to_writer(writer, value).map_err(io::Error::other)
+        }
+        Value::String(text) => {
+            let slice = if inside_payload && text.len() > max_leaf_bytes {
                 let boundary = crate::floor_char_boundary(text, max_leaf_bytes);
-                text.truncate(boundary);
-            }
+                &text[..boundary]
+            } else {
+                text.as_str()
+            };
+            serde_json::to_writer(writer, slice).map_err(io::Error::other)
         }
         Value::Array(items) => {
-            for item in items {
-                truncate_payload_strings(item, inside_payload, max_leaf_bytes);
+            writer.write_all(b"[")?;
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(b",")?;
+                }
+                write_json_capped(writer, item, inside_payload, max_leaf_bytes)?;
             }
+            writer.write_all(b"]")
         }
         Value::Object(map) => {
-            for (key, item) in map.iter_mut() {
-                truncate_payload_strings(item, inside_payload || is_payload_key(key), max_leaf_bytes);
+            writer.write_all(b"{")?;
+            for (index, (key, item)) in map.iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *writer, key).map_err(io::Error::other)?;
+                writer.write_all(b":")?;
+                let next_inside = child_inside_payload(inside_payload, key, item);
+                write_json_capped(writer, item, next_inside, max_leaf_bytes)?;
             }
+            writer.write_all(b"}")
         }
-        _ => {}
     }
 }
 
+fn json_encoded_len_capped(value: &Value, max_leaf_bytes: usize) -> usize {
+    let mut counter = CountingWriter(0);
+    let _ = write_json_capped(&mut counter, value, false, max_leaf_bytes);
+    counter.0
+}
+
 pub(super) fn truncate_json_with_limit(value: &Value, max_bytes: usize) -> (String, bool) {
-    let total_len = json_encoded_len(value);
-    if total_len <= max_bytes {
-        return (value.to_string(), false);
+    let mut fast = BoundedVecWriter {
+        buf: Vec::new(),
+        limit: max_bytes,
+    };
+    if serde_json::to_writer(&mut fast, value).is_ok() {
+        return (
+            String::from_utf8(fast.buf).expect("JSON output is valid UTF-8"),
+            false,
+        );
     }
+    drop(fast);
 
     if let Value::Array(items) = value {
-        let mut out = Vec::with_capacity(max_bytes.min(total_len));
+        let mut out = Vec::with_capacity(max_bytes);
         out.push(b'[');
         let mut first = true;
         for item in items {
@@ -104,29 +171,21 @@ pub(super) fn truncate_json_with_limit(value: &Value, max_bytes: usize) -> (Stri
             }
             let remaining = max_bytes.saturating_sub(out.len() + sep + 1);
             let max_str = max_payload_string_len(item, false);
-            if remaining >= 2 && max_str > 0 {
-                let mut zero = item.clone();
-                truncate_payload_strings(&mut zero, false, 0);
-                if json_encoded_len(&zero) <= remaining {
-                    let mut lo = 0usize;
-                    let mut hi = max_str.min(remaining);
-                    while lo < hi {
-                        let mid = lo + (hi - lo).div_ceil(2);
-                        let mut candidate = item.clone();
-                        truncate_payload_strings(&mut candidate, false, mid);
-                        if json_encoded_len(&candidate) <= remaining {
-                            lo = mid;
-                        } else {
-                            hi = mid - 1;
-                        }
+            if remaining >= 2 && max_str > 0 && json_encoded_len_capped(item, 0) <= remaining {
+                let mut lo = 0usize;
+                let mut hi = max_str.min(remaining);
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    if json_encoded_len_capped(item, mid) <= remaining {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
                     }
-                    let mut fitted = item.clone();
-                    truncate_payload_strings(&mut fitted, false, lo);
-                    if !first {
-                        out.push(b',');
-                    }
-                    let _ = serde_json::to_writer(&mut out, &fitted);
                 }
+                if !first {
+                    out.push(b',');
+                }
+                let _ = write_json_capped(&mut out, item, false, lo);
             }
             break;
         }

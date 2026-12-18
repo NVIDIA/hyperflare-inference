@@ -95,7 +95,17 @@ pub fn validate_header_pair(key: &str, value: &str) -> std::result::Result<(), S
     if key.is_empty() {
         return Err("OTLP trace header key must not be empty".into());
     }
-    for reserved in ["content-type", "content-length", "host", "te", "transfer-encoding"] {
+    for reserved in [
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "transfer-encoding",
+        "upgrade",
+    ] {
         if key.eq_ignore_ascii_case(reserved) {
             return Err(format!(
                 "OTLP trace header {key:?} is reserved for the export transport"

@@ -296,7 +296,18 @@ def test_otlp_trace_settings_defaults_and_validation(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "header", ["Content-Type", "content-length", "Host", "te", "transfer-encoding"]
+    "header",
+    [
+        "Connection",
+        "Content-Type",
+        "content-length",
+        "Host",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "transfer-encoding",
+        "Upgrade",
+    ],
 )
 def test_otlp_trace_reserved_headers_are_rejected(tmp_path, header):
     with pytest.raises(UsageError, match="otlp_traces_headers"):

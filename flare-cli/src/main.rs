@@ -671,16 +671,6 @@ fn placement_min_per_gpu_bytes(
         .map_err(|err| err.to_string().into())
 }
 
-fn merge_otlp_headers(
-    headers: &mut Vec<(String, String)>,
-    overrides: Vec<(String, String)>,
-) -> Result<(), String> {
-    for (key, value) in overrides {
-        flare_helios::server::upsert_otlp_header(headers, &key, &value)?;
-    }
-    Ok(())
-}
-
 fn apply_otlp_config(
     config: &mut serde_json::Value,
     endpoint: Option<&str>,
@@ -696,10 +686,15 @@ fn apply_otlp_config(
     if let Some(path) = headers_file {
         let file_headers = flare_helios::server::load_otlp_headers_file(path)
             .map_err(|error| error.to_string())?;
-        merge_otlp_headers(&mut headers, file_headers).map_err(|error| error.to_string())?;
+        for (key, value) in &file_headers {
+            flare_helios::server::upsert_otlp_header(&mut headers, key, value)
+                .map_err(|error| error.to_string())?;
+        }
     }
-    merge_otlp_headers(&mut headers, cli_headers.to_vec())
-        .map_err(|error| error.to_string())?;
+    for (key, value) in cli_headers {
+        flare_helios::server::upsert_otlp_header(&mut headers, key, value)
+            .map_err(|error| error.to_string())?;
+    }
     let endpoint = endpoint
         .map(str::trim)
         .filter(|value| !value.is_empty());

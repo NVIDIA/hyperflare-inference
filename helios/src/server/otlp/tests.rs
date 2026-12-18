@@ -622,6 +622,30 @@ fn content_serializes_output_messages_and_truncates_utf8() {
     assert_eq!(parsed_utf8[0]["role"], "assistant");
     assert_eq!(parsed_utf8[0]["parts"][0]["type"], "text");
     assert_eq!(parsed_utf8[0]["parts"][0]["content"], "a");
+
+    // Multi-part tool_call_response preserves part metadata keys (`type`, `modality`, `mime_type`)
+    // when squeezed to a tight byte budget.
+    let tool_result = json!([{
+        "role": "tool",
+        "parts": [{
+            "type": "tool_call_response",
+            "id": "call_9",
+            "response": [
+                {"type": "text", "content": "x".repeat(500)},
+                {"type": "blob", "modality": "image", "mime_type": "image/png", "size_bytes": 12}
+            ]
+        }]
+    }]);
+    let (truncated_tr, did_truncate_tr) = content::truncate_json_with_limit(&tool_result, 260);
+    assert!(did_truncate_tr);
+    assert!(truncated_tr.len() <= 260);
+    let parsed_tr: Value = serde_json::from_str(&truncated_tr).unwrap();
+    assert_eq!(parsed_tr[0]["role"], "tool");
+    assert_eq!(parsed_tr[0]["parts"][0]["type"], "tool_call_response");
+    assert_eq!(parsed_tr[0]["parts"][0]["response"][0]["type"], "text");
+    assert_eq!(parsed_tr[0]["parts"][0]["response"][1]["type"], "blob");
+    assert_eq!(parsed_tr[0]["parts"][0]["response"][1]["modality"], "image");
+    assert_eq!(parsed_tr[0]["parts"][0]["response"][1]["mime_type"], "image/png");
 }
 
 #[test]
@@ -1182,11 +1206,15 @@ fn export_header_parsing_file_loading_and_validation() {
     );
     assert!(export::parse_otlp_header("missing-equals").is_err());
     assert!(export::parse_otlp_header("=value").is_err());
+    assert!(export::parse_otlp_header("Connection=keep-alive").is_err());
     assert!(export::parse_otlp_header("Content-Type=application/json").is_err());
     assert!(export::parse_otlp_header("content-length=10").is_err());
     assert!(export::parse_otlp_header("Host=example.test").is_err());
+    assert!(export::parse_otlp_header("keep-alive=timeout=5").is_err());
+    assert!(export::parse_otlp_header("proxy-connection=keep-alive").is_err());
     assert!(export::parse_otlp_header("te=trailers").is_err());
     assert!(export::parse_otlp_header("transfer-encoding=chunked").is_err());
+    assert!(export::parse_otlp_header("Upgrade=h2c").is_err());
     assert!(export::parse_otlp_header("Bad Name=value").is_err());
     assert!(export::parse_otlp_header("Authorization=bad\nvalue").is_err());
     assert_eq!(
