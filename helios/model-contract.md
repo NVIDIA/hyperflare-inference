@@ -179,9 +179,10 @@ input modalities (`text` from `PROMPT_TOKEN` / `PROMPT_AND_PENDING_TOKEN`,
 `IMAGE_FEATURE_SLOT` or `IMAGE_TENSOR`), logprob support, image output variants
 (reading `(width, height)` from each output buffer's `[B, H, W, C]` shape and
 latent `patch_tokens` from the graph's `token_capacity`), video output variants
-(reading `(width, height, frames, fps)` from each `VIDEO_NV12_U8` output and
-pairing any co-emitted `AUDIO_PCM_F32` binding on the same `DIFFUSION_DECODE`
-graph), and `iteration_bounds` from the validated contract and manifest. Cores
+(reading `(width, height, frames, fps)` from each `VIDEO_NV12_U8` or
+even-dimension `VIDEO_RGB_U8` output and pairing any co-emitted
+`AUDIO_PCM_F32` binding on the same `DIFFUSION_DECODE` graph), and
+`iteration_bounds` from the validated contract and manifest. Cores
 whose graphs all omit `GraphContract.outputs` retain backward compatibility by
 deriving `text` from `vocabulary > 0` with text-forward graphs and logprob
 support from registered `completion_logprobs` / `prompt_logprobs` buffers;
@@ -189,8 +190,8 @@ cores that declare any `GraphContract.outputs` entry derive every output
 capability solely from those bindings. Discovery endpoints (`/v1/models`,
 `/v1/model/info`, `/api/show`), mDNS `protocols` advertisement, and HTTP route
 admission consume `CoreCapabilities` directly. Serving routes for
-`IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and standalone diffusion `AUDIO_PCM_F32`
-(without a co-emitted `VIDEO_NV12_U8` track) are designed, not implemented.
+`IMAGE_PREVIEW_RGB_U8` and standalone diffusion `AUDIO_PCM_F32` (without a
+co-emitted video track) are designed, not implemented.
 
 ### Autoregressive speech and voice cloning
 

@@ -991,20 +991,38 @@ mod tests {
             })
         );
 
-        // Unimplemented VIDEO_RGB_U8 (Modality::Video with empty video_outputs) must not
-        // advertise video_generation mode or /v1/videos.
-        let mut rgb_only_caps = caps;
-        rgb_only_caps.video_outputs.clear();
-        let rgb_catalog = ModelCatalog::new(&model, &rgb_only_caps, &[], None);
-        assert_ne!(
+        // VIDEO_RGB_U8 variants advertise video_generation mode and /v1/videos identically.
+        let mut rgb_caps = caps.clone();
+        rgb_caps.video_outputs[0].kind = crate::model::contract::OutputKind::VideoRgbU8;
+        let rgb_catalog = ModelCatalog::new(&model, &rgb_caps, &[], None);
+        assert_eq!(
             rgb_catalog.model_info["model_info"]["mode"],
             "video_generation"
         );
         assert_eq!(
             rgb_catalog.model_info["model_info"]["supported_endpoints"],
+            json!(["/v1/videos"])
+        );
+        assert!(rgb_catalog.ollama_info["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "video_generation"));
+
+        // A core with Modality::Video but no servable video_outputs must not advertise
+        // video_generation mode or /v1/videos.
+        let mut empty_video_caps = caps;
+        empty_video_caps.video_outputs.clear();
+        let empty_catalog = ModelCatalog::new(&model, &empty_video_caps, &[], None);
+        assert_ne!(
+            empty_catalog.model_info["model_info"]["mode"],
+            "video_generation"
+        );
+        assert_eq!(
+            empty_catalog.model_info["model_info"]["supported_endpoints"],
             json!([])
         );
-        assert!(!rgb_catalog.ollama_info["capabilities"]
+        assert!(!empty_catalog.ollama_info["capabilities"]
             .as_array()
             .unwrap()
             .iter()

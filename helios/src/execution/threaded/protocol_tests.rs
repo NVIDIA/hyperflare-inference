@@ -9,7 +9,7 @@ use super::{
 };
 use crate::execution::{
     BufferDescriptor, BufferReadback, CompletionRecord, Dtype, ExecutionTiming, GraphKind,
-    OutputReadback, VideoOutputBinding, EncodedVideoOutput,
+    OutputReadback, VideoOutputBinding, VideoOutputFormat, EncodedVideoOutput,
 };
 use std::collections::{BTreeSet, HashSet};
 
@@ -1018,6 +1018,7 @@ fn rank_outputs_agree_for_nvenc_video_only_video_audio_and_video_before_all_rank
     video_only.video_outputs = vec![VideoOutputBinding {
         graph_index: 0,
         buffer_name: "video_nv12".into(),
+        format: VideoOutputFormat::Nv12U8,
         width: 640,
         height: 360,
         frames: 24,

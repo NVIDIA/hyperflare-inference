@@ -9,12 +9,13 @@ use std::{marker::PhantomData, rc::Rc, time::Instant};
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
     cache::Fence,
-    cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
+    cuda::{BATCH_BYTES, BATCH_ENTRIES, DeviceBuffer, Event, PinnedHost, Stream},
 };
 
 use super::{
     COMPLETION_METADATA_FIELDS, CollectiveHandle, DEFAULT_COMPLETION_TOKEN_CAPACITY, Dtype,
     ExecutionManifest, GraphDescriptor, GraphKind, REQUEST_LANES, ReadinessIntervals,
+    VideoOutputFormat,
 };
 
 /// Frame-completion wake for integrated GPUs whose CPU and GPU share a SoC power budget.
@@ -527,11 +528,83 @@ struct ResolvedOutputReadback {
 
 struct ResolvedVideoEncode {
     buffer_name: String,
+    format: VideoOutputFormat,
     device_address: u64,
     width: u32,
     height: u32,
     frames: u32,
     fps: u32,
+}
+
+/// Preallocated rank-0 conversion staging for `VIDEO_RGB_U8` outputs.
+///
+/// Allocated once during executor startup (zero steady-state allocation): single-frame pinned
+/// host buffers stream RGB24 frames through BT.709 limited-range NV12 conversion into a
+/// contiguous device NV12 clip buffer consumed by NVENC.
+struct RgbVideoStaging {
+    host_rgb_frame: PinnedHost,
+    host_nv12_frame: PinnedHost,
+    device_nv12: DeviceBuffer,
+}
+
+/// Convert one packed RGB24 frame (`[H, W, 3]`, `uint8`) into ITU-R BT.709 limited-range
+/// NV12 (`[H * 3 / 2, W]`, `uint8`, 2×2 box-averaged chroma) using exact 16-bit fixed point.
+///
+/// Matches the `VIDEO_NV12_U8` BT.709 limited-range studio-swing contract (`Y` in `16..=235`,
+/// `Cb`/`Cr` in `16..=240`, neutral gray `R == G == B` maps to `Cb == Cr == 128`).
+pub(crate) fn rgb24_frame_to_nv12(rgb: &[u8], width: u32, height: u32, nv12_out: &mut [u8]) {
+    let w = width as usize;
+    let h = height as usize;
+    debug_assert_eq!(w % 2, 0);
+    debug_assert_eq!(h % 2, 0);
+    debug_assert_eq!(rgb.len(), w * h * 3);
+    debug_assert_eq!(nv12_out.len(), w * h * 3 / 2);
+
+    let (y_plane, uv_plane) = nv12_out.split_at_mut(w * h);
+
+    // Luma plane: Y = 16 + (11966*R + 40255*G + 4064*B + 32768) >> 16
+    for (y_dst, px) in y_plane.iter_mut().zip(rgb.chunks_exact(3)) {
+        let r = i32::from(px[0]);
+        let g = i32::from(px[1]);
+        let b = i32::from(px[2]);
+        let y = 16 + ((11_966 * r + 40_255 * g + 4_064 * b + 32_768) >> 16);
+        *y_dst = y.clamp(16, 235) as u8;
+    }
+
+    // Interleaved 4:2:0 chroma plane (2x2 box average):
+    // Cb = 128 + (-6596*R - 22190*G + 28786*B + 32768) >> 16
+    // Cr = 128 + (28786*R - 26147*G -  2639*B + 32768) >> 16
+    let row_rgb = w * 3;
+    for cy in 0..(h / 2) {
+        let row0 = &rgb[(cy * 2) * row_rgb..(cy * 2 + 1) * row_rgb];
+        let row1 = &rgb[(cy * 2 + 1) * row_rgb..(cy * 2 + 2) * row_rgb];
+        let uv_row = &mut uv_plane[cy * w..(cy + 1) * w];
+        for cx in 0..(w / 2) {
+            let p0 = cx * 6;
+            let r = (i32::from(row0[p0])
+                + i32::from(row0[p0 + 3])
+                + i32::from(row1[p0])
+                + i32::from(row1[p0 + 3])
+                + 2)
+                >> 2;
+            let g = (i32::from(row0[p0 + 1])
+                + i32::from(row0[p0 + 4])
+                + i32::from(row1[p0 + 1])
+                + i32::from(row1[p0 + 4])
+                + 2)
+                >> 2;
+            let b = (i32::from(row0[p0 + 2])
+                + i32::from(row0[p0 + 5])
+                + i32::from(row1[p0 + 2])
+                + i32::from(row1[p0 + 5])
+                + 2)
+                >> 2;
+            let cb = 128 + ((-6_596 * r - 22_190 * g + 28_786 * b + 32_768) >> 16);
+            let cr = 128 + ((28_786 * r - 26_147 * g - 2_639 * b + 32_768) >> 16);
+            uv_row[cx * 2] = cb.clamp(16, 240) as u8;
+            uv_row[cx * 2 + 1] = cr.clamp(16, 240) as u8;
+        }
+    }
 }
 
 struct Pending {
@@ -754,6 +827,7 @@ struct Resources {
     frames: [Frame; 2],
     output_readback: Option<PinnedHost>,
     nvenc: Option<tinymp4::NvencLibrary>,
+    rgb_video_staging: Option<RgbVideoStaging>,
     engram: Option<crate::engram::Transfers>,
     grammar_delivery: Option<crate::grammar_delivery::Transfers>,
     input_copies: InputCopyBatches,
@@ -814,6 +888,9 @@ impl GraphExecutor {
     ) -> Result<Self> {
         manifest.validate()?;
         let mut max_output_bytes = 0usize;
+        let mut max_rgb_frame_bytes = 0usize;
+        let mut max_rgb_nv12_frame_bytes = 0usize;
+        let mut max_rgb_nv12_clip_bytes = 0usize;
         let mut output_readbacks = Vec::with_capacity(manifest.graphs.len());
         let mut video_encodes = Vec::with_capacity(manifest.graphs.len());
         let mut video_dimensions = std::collections::BTreeSet::new();
@@ -831,8 +908,37 @@ impl GraphExecutor {
                 }) {
                     if rank_zero {
                         video_dimensions.insert((video.width, video.height));
+                        if video.format == VideoOutputFormat::RgbU8 {
+                            let pixels = (video.width as usize)
+                                .checked_mul(video.height as usize)
+                                .ok_or_else(|| {
+                                    Error::execution(
+                                        ExecutionError::Manifest,
+                                        "VIDEO_RGB_U8 frame pixel count overflow",
+                                    )
+                                })?;
+                            let rgb_frame = pixels.checked_mul(3).ok_or_else(|| {
+                                Error::execution(
+                                    ExecutionError::Manifest,
+                                    "VIDEO_RGB_U8 frame byte size overflow",
+                                )
+                            })?;
+                            let nv12_frame = rgb_frame / 2;
+                            let nv12_clip = nv12_frame
+                                .checked_mul(video.frames as usize)
+                                .ok_or_else(|| {
+                                    Error::execution(
+                                        ExecutionError::Manifest,
+                                        "VIDEO_RGB_U8 NV12 clip byte size overflow",
+                                    )
+                                })?;
+                            max_rgb_frame_bytes = max_rgb_frame_bytes.max(rgb_frame);
+                            max_rgb_nv12_frame_bytes = max_rgb_nv12_frame_bytes.max(nv12_frame);
+                            max_rgb_nv12_clip_bytes = max_rgb_nv12_clip_bytes.max(nv12_clip);
+                        }
                         graph_videos.push(ResolvedVideoEncode {
                             buffer_name: binding.buffer_name.clone(),
+                            format: video.format,
                             device_address: buffer.address as u64,
                             width: video.width,
                             height: video.height,
@@ -979,6 +1085,15 @@ impl GraphExecutor {
         } else {
             None
         };
+        let rgb_video_staging = if rank_zero && max_rgb_nv12_clip_bytes > 0 {
+            Some(RgbVideoStaging {
+                host_rgb_frame: copy.host_buffer(max_rgb_frame_bytes)?,
+                host_nv12_frame: copy.host_buffer(max_rgb_nv12_frame_bytes)?,
+                device_nv12: copy.alloc_device(max_rgb_nv12_clip_bytes)?,
+            })
+        } else {
+            None
+        };
         let graph_count = manifest.graphs.len();
         #[cfg(target_os = "linux")]
         let park_mode = if model.is_integrated(manifest.device)? {
@@ -1042,6 +1157,7 @@ impl GraphExecutor {
                 frames,
                 output_readback,
                 nvenc,
+                rgb_video_staging,
                 engram,
                 grammar_delivery,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
@@ -1853,7 +1969,7 @@ impl GraphExecutor {
                     .collect()
             }
         };
-        // Encode device-resident `VIDEO_NV12_U8` buffers on rank 0 while
+        // Encode device-resident `VIDEO_NV12_U8` and `VIDEO_RGB_U8` buffers on rank 0 while
         // `frame.pending` still guards the non-pipelined decode output storage.
         let video_outputs = {
             let graph_videos =
@@ -1867,16 +1983,67 @@ impl GraphExecutor {
                     .expect("validated startup NVENC handle for video outputs");
                 let mut encoded = Vec::with_capacity(graph_videos.len());
                 for item in graph_videos {
+                    let device_ptr = match item.format {
+                        VideoOutputFormat::Nv12U8 => item.device_address,
+                        VideoOutputFormat::RgbU8 => {
+                            let staging = resources
+                                .rgb_video_staging
+                                .as_mut()
+                                .expect("validated startup RGB video staging buffers");
+                            let frame_rgb_bytes = (item.width as usize) * (item.height as usize) * 3;
+                            let frame_nv12_bytes = frame_rgb_bytes / 2;
+                            let src_base = item.device_address as usize;
+                            let dst_base = staging.device_nv12.ptr() as usize;
+                            let convert_result = (|| -> Result<()> {
+                                for f in 0..(item.frames as usize) {
+                                    // SAFETY: `frame.transferred` has completed on the
+                                    // non-pipelined decode graph, so `item.device_address`
+                                    // holds all RGB frames and `resources.copy` is idle.
+                                    unsafe {
+                                        resources.copy.download(
+                                            &staging.host_rgb_frame,
+                                            src_base + f * frame_rgb_bytes,
+                                            frame_rgb_bytes,
+                                        )?;
+                                    }
+                                    resources.copy.synchronize()?;
+                                    rgb24_frame_to_nv12(
+                                        &staging.host_rgb_frame.bytes()[..frame_rgb_bytes],
+                                        item.width,
+                                        item.height,
+                                        &mut staging.host_nv12_frame.bytes_mut()[..frame_nv12_bytes],
+                                    );
+                                    // SAFETY: `host_nv12_frame` holds the converted frame and is
+                                    // synchronized before reuse on the next iteration.
+                                    unsafe {
+                                        resources.copy.upload(
+                                            dst_base + f * frame_nv12_bytes,
+                                            &staging.host_nv12_frame,
+                                            0,
+                                            frame_nv12_bytes,
+                                        )?;
+                                    }
+                                    resources.copy.synchronize()?;
+                                }
+                                Ok(())
+                            })();
+                            if let Err(error) = convert_result {
+                                self.poison = Some(error.clone());
+                                return Err(error);
+                            }
+                            staging.device_nv12.ptr()
+                        }
+                    };
                     let input = tinymp4::Nv12ClipInput {
-                        device_ptr: item.device_address,
+                        device_ptr,
                         width: item.width,
                         height: item.height,
                         frame_count: item.frames as usize,
                         fps: item.fps,
                     };
-                    // SAFETY: `frame.transferred` has completed on the non-pipelined decode
-                    // graph, so `item.device_address` holds the complete NV12 sequence and
-                    // `resources.copy` is idle.
+                    // SAFETY: `frame.transferred` (and any RGB->NV12 copy on `resources.copy`)
+                    // has completed on the non-pipelined decode graph, so `device_ptr` holds
+                    // the complete NV12 sequence and `resources.copy` is idle.
                     let res = unsafe {
                         nvenc.encode_nv12_clip(
                             self.manifest.context as *mut std::ffi::c_void,
@@ -3607,8 +3774,7 @@ mod confidence_tests {
         );
     }
 
-    #[test]
-    fn video_nv12_graph_encodes_on_gpu_and_muxes_with_coemitted_audio() {
+    fn run_gpu_video_encode_and_mux_roundtrip(format: VideoOutputFormat) {
         if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
             return;
         }
@@ -3625,7 +3791,20 @@ mod confidence_tests {
         const FRAMES: usize = 24;
         const FPS: u32 = 24;
         const NV12_HEIGHT: usize = HEIGHT * 3 / 2;
-        const VIDEO_BYTES: usize = BATCH * FRAMES * NV12_HEIGHT * WIDTH;
+        let video_bytes = match format {
+            VideoOutputFormat::Nv12U8 => BATCH * FRAMES * NV12_HEIGHT * WIDTH,
+            VideoOutputFormat::RgbU8 => BATCH * FRAMES * HEIGHT * WIDTH * 3,
+        };
+        let (video_shape, video_strides) = match format {
+            VideoOutputFormat::Nv12U8 => (
+                vec![BATCH, FRAMES, NV12_HEIGHT, WIDTH],
+                vec![video_bytes, NV12_HEIGHT * WIDTH, WIDTH, 1],
+            ),
+            VideoOutputFormat::RgbU8 => (
+                vec![BATCH, FRAMES, HEIGHT, WIDTH, 3],
+                vec![video_bytes, HEIGHT * WIDTH * 3, WIDTH * 3, 3, 1],
+            ),
+        };
         const AUDIO_CHANNELS: usize = 2;
         const AUDIO_SAMPLE_RATE: u32 = 24_000;
         const AUDIO_SAMPLES: usize = 24_000;
@@ -3735,8 +3914,8 @@ mod confidence_tests {
         let frame_index = alloc(&mut allocations, 4);
         let submission_sequence = alloc(&mut allocations, 8);
         let completion_records = alloc(&mut allocations, RECORDS_BYTES);
-        let video_input = alloc(&mut allocations, VIDEO_BYTES);
-        let video_output = alloc(&mut allocations, VIDEO_BYTES);
+        let video_input = alloc(&mut allocations, video_bytes);
+        let video_output = alloc(&mut allocations, video_bytes);
         let audio_input = alloc(&mut allocations, AUDIO_BYTES);
         let audio_output = alloc(&mut allocations, AUDIO_BYTES);
 
@@ -3772,7 +3951,7 @@ mod confidence_tests {
                     ),
                 );
             };
-            add_copy(video_input, video_output, VIDEO_BYTES);
+            add_copy(video_input, video_output, video_bytes);
             add_copy(audio_input, audio_output, AUDIO_BYTES);
             driver.check(
                 "cuGraphInstantiateWithFlags",
@@ -3781,7 +3960,7 @@ mod confidence_tests {
         }
 
         let video_host_offset = 64;
-        let audio_host_offset = (video_host_offset + VIDEO_BYTES + 63) & !63;
+        let audio_host_offset = (video_host_offset + video_bytes + 63) & !63;
         let input_frame_bytes = audio_host_offset + AUDIO_BYTES;
 
         let manifest = ExecutionManifest {
@@ -3822,18 +4001,18 @@ mod confidence_tests {
                 BufferDescriptor {
                     name: "video_input".into(),
                     address: video_input as usize,
-                    nbytes: VIDEO_BYTES,
+                    nbytes: video_bytes,
                     dtype: Dtype::Uint8,
-                    shape: vec![BATCH, FRAMES, NV12_HEIGHT, WIDTH],
-                    strides: vec![VIDEO_BYTES, NV12_HEIGHT * WIDTH, WIDTH, 1],
+                    shape: video_shape.clone(),
+                    strides: video_strides.clone(),
                 },
                 BufferDescriptor {
                     name: "video_output".into(),
                     address: video_output as usize,
-                    nbytes: VIDEO_BYTES,
+                    nbytes: video_bytes,
                     dtype: Dtype::Uint8,
-                    shape: vec![BATCH, FRAMES, NV12_HEIGHT, WIDTH],
-                    strides: vec![VIDEO_BYTES, NV12_HEIGHT * WIDTH, WIDTH, 1],
+                    shape: video_shape,
+                    strides: video_strides,
                 },
                 BufferDescriptor {
                     name: "audio_input".into(),
@@ -3878,7 +4057,7 @@ mod confidence_tests {
                     InputBinding {
                         buffer_name: "video_input".into(),
                         host_offset: video_host_offset,
-                        nbytes: VIDEO_BYTES,
+                        nbytes: video_bytes,
                     },
                     InputBinding {
                         buffer_name: "audio_input".into(),
@@ -3903,6 +4082,7 @@ mod confidence_tests {
             video_outputs: vec![VideoOutputBinding {
                 graph_index: 0,
                 buffer_name: "video_output".into(),
+                format,
                 width: WIDTH as u32,
                 height: HEIGHT as u32,
                 frames: FRAMES as u32,
@@ -3920,34 +4100,61 @@ mod confidence_tests {
 
         let mut executor = unsafe { GraphExecutor::new(manifest) }.unwrap();
 
-        // Build 24 frames of moving BT.709 limited-range NV12 color bars.
-        let mut nv12 = vec![0u8; VIDEO_BYTES];
-        let y_plane = WIDTH * HEIGHT;
-        let frame_bytes = NV12_HEIGHT * WIDTH;
-        let bars: [(u8, u8, u8); 4] = [
-            (235, 128, 128), // White
-            (173, 42, 26),   // Green
-            (63, 102, 240),  // Red
-            (32, 240, 118),  // Blue
-        ];
-        for f in 0..FRAMES {
-            let base = f * frame_bytes;
-            let shift = (f * 16) % WIDTH;
-            for y in 0..HEIGHT {
-                for x in 0..WIDTH {
-                    let bar = ((x + shift) % WIDTH) * bars.len() / WIDTH;
-                    nv12[base + y * WIDTH + x] = bars[bar].0;
+        // Build 24 frames of moving color bars in either BT.709 limited-range NV12 or RGB24.
+        let video_payload = match format {
+            VideoOutputFormat::Nv12U8 => {
+                let mut nv12 = vec![0u8; video_bytes];
+                let y_plane = WIDTH * HEIGHT;
+                let frame_bytes = NV12_HEIGHT * WIDTH;
+                let bars: [(u8, u8, u8); 4] = [
+                    (235, 128, 128), // White
+                    (173, 42, 26),   // Green
+                    (63, 102, 240),  // Red
+                    (32, 240, 118),  // Blue
+                ];
+                for f in 0..FRAMES {
+                    let base = f * frame_bytes;
+                    let shift = (f * 16) % WIDTH;
+                    for y in 0..HEIGHT {
+                        for x in 0..WIDTH {
+                            let bar = ((x + shift) % WIDTH) * bars.len() / WIDTH;
+                            nv12[base + y * WIDTH + x] = bars[bar].0;
+                        }
+                    }
+                    for cy in 0..(HEIGHT / 2) {
+                        for cx in 0..(WIDTH / 2) {
+                            let bar = ((cx * 2 + shift) % WIDTH) * bars.len() / WIDTH;
+                            let off = base + y_plane + cy * WIDTH + cx * 2;
+                            nv12[off] = bars[bar].1;
+                            nv12[off + 1] = bars[bar].2;
+                        }
+                    }
                 }
+                nv12
             }
-            for cy in 0..(HEIGHT / 2) {
-                for cx in 0..(WIDTH / 2) {
-                    let bar = ((cx * 2 + shift) % WIDTH) * bars.len() / WIDTH;
-                    let off = base + y_plane + cy * WIDTH + cx * 2;
-                    nv12[off] = bars[bar].1;
-                    nv12[off + 1] = bars[bar].2;
+            VideoOutputFormat::RgbU8 => {
+                let mut rgb = vec![0u8; video_bytes];
+                let frame_bytes = HEIGHT * WIDTH * 3;
+                let bars: [[u8; 3]; 4] = [
+                    [255, 255, 255], // White
+                    [0, 255, 0],     // Green
+                    [255, 0, 0],     // Red
+                    [0, 0, 255],     // Blue
+                ];
+                for f in 0..FRAMES {
+                    let base = f * frame_bytes;
+                    let shift = (f * 16) % WIDTH;
+                    for y in 0..HEIGHT {
+                        for x in 0..WIDTH {
+                            let bar = ((x + shift) % WIDTH) * bars.len() / WIDTH;
+                            let off = base + (y * WIDTH + x) * 3;
+                            rgb[off..off + 3].copy_from_slice(&bars[bar]);
+                        }
+                    }
                 }
+                rgb
             }
-        }
+        };
 
         // Build 1.0 s of 24 kHz stereo float32 planar audio (440 Hz L / 880 Hz R).
         let mut audio_f32 = vec![0f32; AUDIO_CHANNELS * AUDIO_SAMPLES];
@@ -3962,7 +4169,7 @@ mod confidence_tests {
             Upload {
                 buffer: "video_input",
                 offset: 0,
-                bytes: &nv12,
+                bytes: &video_payload,
             },
             Upload {
                 buffer: "audio_input",
@@ -4058,5 +4265,66 @@ mod confidence_tests {
             }
             driver.check("cuCtxDestroy_v2", (driver.context_destroy)(context));
         }
+    }
+
+    #[test]
+    fn video_nv12_graph_encodes_on_gpu_and_muxes_with_coemitted_audio() {
+        run_gpu_video_encode_and_mux_roundtrip(VideoOutputFormat::Nv12U8);
+    }
+
+    #[test]
+    fn video_rgb_u8_graph_encodes_on_gpu_and_muxes_with_coemitted_audio() {
+        run_gpu_video_encode_and_mux_roundtrip(VideoOutputFormat::RgbU8);
+    }
+
+    #[test]
+    fn rgb24_frame_to_nv12_matches_bt709_limited_range_and_chroma_averaging() {
+        // 8x2 frame of 4 2x2 solid color blocks: White, Green, Red, Blue (matching BT.709 bars).
+        let width = 8u32;
+        let height = 2u32;
+        let blocks: [([u8; 3], (u8, u8, u8)); 4] = [
+            ([255, 255, 255], (235, 128, 128)), // White
+            ([0, 255, 0], (173, 42, 26)),       // Green
+            ([255, 0, 0], (63, 102, 240)),      // Red
+            ([0, 0, 255], (32, 240, 118)),      // Blue
+        ];
+        let mut rgb = vec![0u8; (width * height * 3) as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let px = blocks[x / 2].0;
+                let off = (y * width as usize + x) * 3;
+                rgb[off..off + 3].copy_from_slice(&px);
+            }
+        }
+        let mut nv12 = vec![0u8; (width * height * 3 / 2) as usize];
+        rgb24_frame_to_nv12(&rgb, width, height, &mut nv12);
+        let (y_plane, uv_plane) = nv12.split_at((width * height) as usize);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                assert_eq!(y_plane[y * width as usize + x], blocks[x / 2].1.0);
+            }
+        }
+        for (cx, &(_, (_, cb, cr))) in blocks.iter().enumerate() {
+            assert_eq!(uv_plane[cx * 2], cb);
+            assert_eq!(uv_plane[cx * 2 + 1], cr);
+        }
+
+        // Black and neutral grays must hit exact studio-swing Y and neutral chroma (128, 128).
+        let mut gray_rgb = vec![0u8; 2 * 2 * 3];
+        let mut gray_nv12 = vec![0u8; 2 * 2 * 3 / 2];
+        rgb24_frame_to_nv12(&gray_rgb, 2, 2, &mut gray_nv12);
+        assert_eq!(&gray_nv12[..4], &[16, 16, 16, 16]);
+        assert_eq!(&gray_nv12[4..6], &[128, 128]);
+
+        gray_rgb.fill(128);
+        rgb24_frame_to_nv12(&gray_rgb, 2, 2, &mut gray_nv12);
+        assert_eq!(&gray_nv12[4..6], &[128, 128]);
+
+        // 2x2 box averaging: alternating Black (0,0,0) and White (255,255,255) pixels keep
+        // per-pixel luma sharp (16 vs 235) while averaging chroma neutrally to (128, 128).
+        let checker: [u8; 12] = [0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0];
+        rgb24_frame_to_nv12(&checker, 2, 2, &mut gray_nv12);
+        assert_eq!(&gray_nv12[..4], &[16, 235, 235, 16]);
+        assert_eq!(&gray_nv12[4..6], &[128, 128]);
     }
 }

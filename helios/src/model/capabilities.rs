@@ -218,18 +218,7 @@ impl CoreCapabilities {
                         )?;
                         preview_images = true;
                     }
-                    OutputKind::VideoRgbU8 => {
-                        let buffer = manifest.buffer(&output.buffer)?;
-                        output.kind.validate_buffer_layout(
-                            descriptor.batch_capacity,
-                            buffer.dtype,
-                            &buffer.shape,
-                            buffer.nbytes,
-                            output.rate_hz,
-                        )?;
-                        has_video_output = true;
-                    }
-                    OutputKind::VideoNv12U8 => {
+                    OutputKind::VideoRgbU8 | OutputKind::VideoNv12U8 => {
                         let buffer = manifest.buffer(&output.buffer)?;
                         output.kind.validate_buffer_layout(
                             descriptor.batch_capacity,
@@ -239,12 +228,21 @@ impl CoreCapabilities {
                             output.rate_hz,
                         )?;
                         if graph_video_idx.is_some() {
-                            return Err("a graph may declare at most one VIDEO_NV12_U8 output".into());
+                            return Err("a graph may declare at most one video output".into());
                         }
-                        let (width, height, frames) = output
-                            .kind
-                            .video_nv12_dimensions(&buffer.shape)
-                            .ok_or("invalid VIDEO_NV12_U8 output buffer shape")?;
+                        let (width, height, frames) = match output.kind {
+                            OutputKind::VideoNv12U8 => output
+                                .kind
+                                .video_nv12_dimensions(&buffer.shape)
+                                .ok_or("invalid VIDEO_NV12_U8 output buffer shape")?,
+                            OutputKind::VideoRgbU8 => output
+                                .kind
+                                .video_rgb_dimensions(&buffer.shape)
+                                .ok_or(
+                                    "VIDEO_RGB_U8 serving requires even width and height with positive u32 frame count",
+                                )?,
+                            _ => unreachable!(),
+                        };
                         has_video_output = true;
                         graph_video_idx = Some(video_outputs.len());
                         video_outputs.push(VideoOutputVariant {
@@ -358,6 +356,9 @@ impl CoreCapabilities {
         if has_video_output {
             output_modalities.push(Modality::Video);
         }
+        if video_outputs.iter().filter(|variant| variant.default_variant).count() > 1 {
+            return Err("contract may declare at most one default video output variant".into());
+        }
         if has_audio_output {
             output_modalities.push(Modality::Audio);
         }
@@ -403,7 +404,7 @@ impl CoreCapabilities {
         self.output_modalities.contains(&modality)
     }
 
-    /// Whether this core exposes at least one servable NV12 video output variant (`/v1/videos`).
+    /// Whether this core exposes at least one servable video output variant (`/v1/videos`).
     pub fn serves_video(&self) -> bool {
         self.produces(Modality::Video) && !self.video_outputs.is_empty()
     }
@@ -424,7 +425,7 @@ impl CoreCapabilities {
         streaming.find(|v| v.default_variant).or(Some(first))
     }
 
-    /// Verify every `VIDEO_NV12_U8` variant has a unique
+    /// Verify every video output variant (`VIDEO_NV12_U8` or `VIDEO_RGB_U8`) has a unique
     /// `(batch_capacity, width, height, frames, fps)` identity in `manifest`.
     pub fn validate_unique_video_variants(&self, manifest: &ExecutionManifest) -> Result<()> {
         let mut seen = std::collections::HashSet::with_capacity(self.video_outputs.len());
@@ -791,16 +792,139 @@ mod tests {
         short_audio_manifest.buffers[1].nbytes = 2 * short_samples * 4;
         assert!(CoreCapabilities::from_contract(&contract, &short_audio_manifest).is_err());
 
-        // serves_video() is true for VIDEO_NV12_U8 and false for unimplemented VIDEO_RGB_U8.
+        // serves_video() is true for VIDEO_NV12_U8 and VIDEO_RGB_U8 variants, and false when
+        // no video output variants exist.
         assert!(caps.serves_video());
         caps.validate_unique_video_variants(&manifest).unwrap();
         let mut duplicate_video = caps.clone();
         duplicate_video.video_outputs.push(variant.clone());
         assert!(duplicate_video.validate_unique_video_variants(&manifest).is_err());
 
-        let mut rgb_only = caps.clone();
-        rgb_only.video_outputs.clear();
-        assert!(rgb_only.produces(Modality::Video));
-        assert!(!rgb_only.serves_video());
+        let mut empty_video = caps.clone();
+        empty_video.video_outputs.clear();
+        assert!(empty_video.produces(Modality::Video));
+        assert!(!empty_video.serves_video());
+    }
+
+    #[test]
+    fn video_rgb_u8_capabilities_pair_audio_and_reject_odd_dimensions() {
+        let width = 320usize;
+        let height = 240usize;
+        let frames = 25usize;
+        let samples = 24_000usize;
+        let mut contract = crate::model::testing::metadata();
+        contract.vocabulary = 0;
+        contract.graphs.clear();
+        contract.graphs.push(GraphContract {
+            graph: "decode_rgb_video".into(),
+            kind: GraphOperation::DiffusionDecode,
+            inputs: vec![],
+            state: vec![],
+            state_rows_per_request: 1,
+            draft_cursor: None,
+            embedding_tables: vec![],
+            pending_token: None,
+            tuned_bindings: vec![],
+            outputs: vec![
+                OutputBinding {
+                    buffer: "video_rgb".into(),
+                    kind: OutputKind::VideoRgbU8,
+                    rate_hz: 24,
+                    default_variant: true,
+                },
+                OutputBinding {
+                    buffer: "audio_out".into(),
+                    kind: OutputKind::AudioPcmF32,
+                    rate_hz: 24_000,
+                    default_variant: false,
+                },
+            ],
+        });
+        let manifest = ExecutionManifest {
+            engram: None,
+            grammar_delivery: None,
+            collectives: None,
+            async_transfers: None,
+            cache: None,
+            offload: None,
+            abi_version: 2,
+            completion_token_capacity: 16,
+            context: 1,
+            device: 0,
+            max_active: 1,
+            input_frame_bytes: 0,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            buffers: vec![
+                BufferDescriptor {
+                    name: "video_rgb".into(),
+                    address: 0x1000,
+                    nbytes: frames * height * width * 3,
+                    dtype: Dtype::Uint8,
+                    shape: vec![1, frames, height, width, 3],
+                    strides: vec![frames * height * width * 3, height * width * 3, width * 3, 3, 1],
+                },
+                BufferDescriptor {
+                    name: "audio_out".into(),
+                    address: 0x2000,
+                    nbytes: 2 * samples * 4,
+                    dtype: Dtype::Float32,
+                    shape: vec![1, 2, samples],
+                    strides: vec![2 * samples, samples, 1],
+                },
+            ],
+            graphs: vec![GraphDescriptor {
+                name: "decode_rgb_video".into(),
+                handle: 1,
+                kind: GraphKind::DiffusionDecode,
+                batch_capacity: 1,
+                token_capacity: 1200,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                confidence_width: 0,
+                draft_tokens: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+                output_bindings: vec![
+                    OutputReadback {
+                        buffer_name: "video_rgb".into(),
+                        rank_zero_only: true,
+                    },
+                    OutputReadback {
+                        buffer_name: "audio_out".into(),
+                        rank_zero_only: true,
+                    },
+                ],
+                sampling_mode: SamplingMode::General,
+                grammar_delivery: false,
+            }],
+            peer_copy_graphs: vec![],
+            tuning_graphs: vec![],
+            persistent_workers: vec![],
+            video_outputs: vec![],
+            audio_output_graphs: vec![],
+        };
+
+        let caps = CoreCapabilities::from_contract(&contract, &manifest).unwrap();
+        assert!(caps.serves_video());
+        assert_eq!(caps.video_outputs.len(), 1);
+        let variant = &caps.video_outputs[0];
+        assert_eq!(variant.kind, OutputKind::VideoRgbU8);
+        assert_eq!((variant.width, variant.height, variant.frames, variant.fps), (320, 240, 25, 24));
+        assert!(variant.default_variant);
+        assert_eq!(variant.audio.as_ref().map(|a| (a.channels, a.sample_rate)), Some((2, 24_000)));
+        caps.validate_unique_video_variants(&manifest).unwrap();
+
+        // Odd RGB width or height must fail capability derivation (NVENC NV12 requires even W/H).
+        let mut odd_width = manifest.clone();
+        odd_width.buffers[0].shape = vec![1, frames, height, 319, 3];
+        odd_width.buffers[0].nbytes = frames * height * 319 * 3;
+        assert!(CoreCapabilities::from_contract(&contract, &odd_width).is_err());
+
+        let mut odd_height = manifest.clone();
+        odd_height.buffers[0].shape = vec![1, frames, 239, width, 3];
+        odd_height.buffers[0].nbytes = frames * 239 * width * 3;
+        assert!(CoreCapabilities::from_contract(&contract, &odd_height).is_err());
     }
 }

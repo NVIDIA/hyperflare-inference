@@ -2993,4 +2993,172 @@ mod tests {
         let _ = runtime.close();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn video_rgb_u8_http_lifecycle_serves_mp4_and_advertises_capabilities() {
+        let (mut manifest, mut config) = video_manifest_and_config();
+
+        // Replace both NV12 video buffers/outputs with packed RGB24 (`[1, T, H, W, 3]`) variants.
+        let rgb_land_bytes = 24 * 360 * 640 * 3;
+        let rgb_port_bytes = 48 * 640 * 360 * 3;
+        for buf in &mut manifest.buffers {
+            if buf.name == "video_640x360" {
+                buf.shape = vec![1, 24, 360, 640, 3];
+                buf.strides = vec![rgb_land_bytes, 360 * 640 * 3, 640 * 3, 3, 1];
+                buf.nbytes = rgb_land_bytes;
+            } else if buf.name == "video_360x640" {
+                buf.shape = vec![1, 48, 640, 360, 3];
+                buf.strides = vec![rgb_port_bytes, 640 * 360 * 3, 360 * 3, 3, 1];
+                buf.nbytes = rgb_port_bytes;
+            }
+        }
+        config.contract.graphs[4].outputs[0].kind = OutputKind::VideoRgbU8;
+        config.contract.graphs[5].outputs[0].kind = OutputKind::VideoRgbU8;
+        manifest.bind_video_outputs(&config.contract).unwrap();
+        assert_eq!(manifest.video_outputs.len(), 2);
+        assert!(
+            manifest
+                .video_outputs
+                .iter()
+                .all(|v| v.format == crate::execution::VideoOutputFormat::RgbU8)
+        );
+
+        let exec_manifest = manifest.clone();
+        let runtime = Arc::new(
+            super::super::diffusion_runtime::DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                64,
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move || {
+                    Ok(
+                        super::super::diffusion_runtime::tests::MockDiffusionExecutor::new(
+                            exec_manifest,
+                            Arc::new(|_, _, _| Vec::new()),
+                        ),
+                    )
+                },
+            )
+            .unwrap(),
+        );
+        assert!(runtime.capabilities().serves_video());
+        assert_eq!(runtime.capabilities().video_outputs.len(), 2);
+        assert!(
+            runtime
+                .capabilities()
+                .video_outputs
+                .iter()
+                .all(|v| v.kind == OutputKind::VideoRgbU8)
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-video-rgb-http-store-{}-{}",
+            std::process::id(),
+            images::os_random_seed()
+        ));
+        let store = Arc::new(VideoStore::open(dir.clone()).unwrap());
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        let served_names = vec!["video-rgb-alias".to_owned()];
+        let response_model =
+            super::models::response_name(runtime.config(), &served_names).to_owned();
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: super::super::ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend: Arc::new(raw_text_frontend()),
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            max_body_bytes: 4 * 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: super::super::run_id(),
+            ids: AtomicU64::new(1),
+            api_key: None,
+            videos: Some(store),
+            voice_store: None,
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: std::time::Instant::now(),
+            generated: Mutex::new(std::collections::VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: AtomicU64::new(0),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+        });
+        let app = super::super::router(state, &served_names, 4 * 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Discovery advertises /v1/videos and video_generation mode for VIDEO_RGB_U8 cores.
+        let (status, _, body) = http_call(addr, "GET", "/v1/model/info", &[], &[]).await;
+        assert_eq!(status, 200);
+        let info: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(info["data"][0]["model_info"]["mode"], "video_generation");
+        assert!(
+            info["data"][0]["model_info"]["supported_endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "/v1/videos")
+        );
+
+        // 2. Submit a job and poll to completion.
+        let req_body = serde_json::to_vec(&json!({
+            "model": "video-rgb-alias",
+            "prompt": "A sunrise over calm water",
+            "size": "640x360",
+            "seconds": "1"
+        }))
+        .unwrap();
+        let (status, _, body) = http_call(
+            addr,
+            "POST",
+            "/v1/videos",
+            &[("Content-Type", "application/json")],
+            &req_body,
+        )
+        .await;
+        assert_eq!(status, 200, "POST /v1/videos failed: {}", String::from_utf8_lossy(&body));
+        let created: Value = serde_json::from_slice(&body).unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+
+        let mut completed = false;
+        for _ in 0..100 {
+            let (st, _, b) = http_call(addr, "GET", &format!("/v1/videos/{id}"), &[], &[]).await;
+            assert_eq!(st, 200);
+            let job: Value = serde_json::from_slice(&b).unwrap();
+            if job["status"] == "completed" {
+                completed = true;
+                break;
+            }
+            assert_ne!(job["status"], "failed", "job failed: {job}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(completed, "VIDEO_RGB_U8 job did not reach completed status");
+
+        // 3. Download muxed MP4 content.
+        let (status, hdrs, mp4) =
+            http_call(addr, "GET", &format!("/v1/videos/{id}/content"), &[], &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("video/mp4"));
+        assert!(mp4.len() > 128);
+        assert_eq!(&mp4[4..8], b"ftyp");
+
+        serving.abort();
+        let _ = runtime.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

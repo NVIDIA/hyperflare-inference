@@ -637,17 +637,48 @@ impl NativeResources {
 const NVENC_TRANSIENT_HEADROOM_BYTES: u64 = 256 << 20;
 
 fn contract_declares_nvenc_video(contract: &crate::model::PreparedContract) -> bool {
-    contract.graphs.iter().any(|graph| {
-        graph
-            .outputs
-            .iter()
-            .any(|output| output.kind == crate::model::contract::OutputKind::VideoNv12U8)
-    })
+    contract
+        .graphs
+        .iter()
+        .any(|graph| graph.outputs.iter().any(|output| output.kind.is_video()))
 }
 
+/// Device VRAM bytes reserved for the preallocated NV12 conversion staging buffer when
+/// a contract declares `VIDEO_RGB_U8` outputs (`max(T * W * H * 3 / 2)` = `nbytes / 2`).
+fn rgb_video_staging_bytes(
+    contract: &crate::model::PreparedContract,
+    execution: Option<&super::wire::Execution>,
+) -> u64 {
+    let Some(execution) = execution else {
+        return 0;
+    };
+    let mut max_nv12_bytes = 0u64;
+    for graph in &contract.graphs {
+        for output in &graph.outputs {
+            if output.kind != crate::model::contract::OutputKind::VideoRgbU8 {
+                continue;
+            }
+            if let Some(buffer) = execution.buffers.iter().find(|b| b.name == output.buffer) {
+                // [1, T, H, W, 3] uint8 RGB -> [T, H * 3 / 2, W] uint8 NV12 is exactly nbytes / 2.
+                max_nv12_bytes = max_nv12_bytes.max(buffer.nbytes / 2);
+            }
+        }
+    }
+    max_nv12_bytes
+}
+
+#[cfg(test)]
 pub(super) fn headroom(
     config: &serde_json::Value,
     contract: Option<&crate::model::PreparedContract>,
+) -> Result<u64> {
+    headroom_with_execution(config, contract, None)
+}
+
+pub(super) fn headroom_with_execution(
+    config: &serde_json::Value,
+    contract: Option<&crate::model::PreparedContract>,
+    execution: Option<&super::wire::Execution>,
 ) -> Result<u64> {
     let reserve = config
         .get("reserve_bytes")
@@ -658,8 +689,14 @@ pub(super) fn headroom(
         })
         .transpose()?
         .unwrap_or(0);
-    let nvenc_reserve = if contract.is_some_and(contract_declares_nvenc_video) {
-        NVENC_TRANSIENT_HEADROOM_BYTES
+    let nvenc_reserve = if let Some(contract) = contract {
+        if contract_declares_nvenc_video(contract) {
+            NVENC_TRANSIENT_HEADROOM_BYTES
+                .checked_add(rgb_video_staging_bytes(contract, execution))
+                .ok_or_else(|| invalid("memory reserve overflows the device budget"))?
+        } else {
+            0
+        }
     } else {
         0
     };
@@ -3198,7 +3235,11 @@ impl NativeModel {
                 current,
                 loaded,
                 options.memory_limit,
-                headroom(&self.server_config, Some(prepared))?,
+                headroom_with_execution(
+                    &self.server_config,
+                    Some(prepared),
+                    cores.first().and_then(|core| core.execution.as_ref()),
+                )?,
                 rank.integrated,
                 0,
             )?;
@@ -3223,7 +3264,11 @@ impl NativeModel {
         // Peers check local minima before any host enters a collective that maps resources.
         let can_decline_locally = probe || (automatic && self.cluster().is_none());
         // Local host tiers register after cache backing; pool regions register before sizing.
-        let reserve = headroom(&self.server_config, Some(prepared))?;
+        let reserve = headroom_with_execution(
+            &self.server_config,
+            Some(prepared),
+            cores.first().and_then(|core| core.execution.as_ref()),
+        )?;
         let mut contract = prepared.clone();
         // The core also declares graphs excluded by runtime reductions. Their storage
         // requirements must not enlarge the selected cache budget.
@@ -8408,6 +8453,32 @@ Threads:\t48
         assert_eq!(
             headroom(&config, Some(&video_contract)).unwrap(),
             (64 << 20) + HEADROOM_BYTES + NVENC_TRANSIENT_HEADROOM_BYTES
+        );
+
+        // VIDEO_RGB_U8 reserves both NVENC transient headroom and its preallocated NV12
+        // device staging buffer (`nbytes / 2`).
+        video_contract.graphs.last_mut().unwrap().outputs[0].buffer = "video_rgb".into();
+        video_contract.graphs.last_mut().unwrap().outputs[0].kind =
+            crate::model::contract::OutputKind::VideoRgbU8;
+        assert_eq!(
+            headroom(&config, Some(&video_contract)).unwrap(),
+            (64 << 20) + HEADROOM_BYTES + NVENC_TRANSIENT_HEADROOM_BYTES
+        );
+        let rgb_bytes = 24u64 * 720 * 1280 * 3;
+        let execution = super::super::wire::Execution {
+            buffers: vec![super::super::wire::Buffer {
+                name: "video_rgb".into(),
+                nbytes: rgb_bytes,
+                dtype: "uint8".into(),
+                shape: vec![1, 24, 720, 1280, 3],
+                strides: vec![rgb_bytes, 720 * 1280 * 3, 1280 * 3, 3, 1],
+                reference: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            headroom_with_execution(&config, Some(&video_contract), Some(&execution)).unwrap(),
+            (64 << 20) + HEADROOM_BYTES + NVENC_TRANSIENT_HEADROOM_BYTES + (rgb_bytes / 2)
         );
     }
 

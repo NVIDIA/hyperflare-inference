@@ -205,12 +205,23 @@ pub struct OutputReadback {
     pub rank_zero_only: bool,
 }
 
-/// Device-resident NV12 video output encoded directly on rank 0 via NVENC instead of
-/// copying uncompressed frames through pinned host `output_readback` storage.
+/// Pixel storage layout of a video output encoded on rank 0 via NVENC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoOutputFormat {
+    /// Device-resident BT.709 limited-range NV12 (`[1, T, H * 3 / 2, W]`, `uint8`).
+    Nv12U8,
+    /// Device-resident packed RGB24 (`[1, T, H, W, 3]`, `uint8`), converted frame-by-frame to
+    /// BT.709 limited-range NV12 in preallocated staging before NVENC encoding.
+    RgbU8,
+}
+
+/// Device-resident video output encoded on rank 0 via NVENC instead of returning
+/// uncompressed frames through pinned host `output_readback` storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoOutputBinding {
     pub graph_index: usize,
     pub buffer_name: String,
+    pub format: VideoOutputFormat,
     pub width: u32,
     pub height: u32,
     pub frames: u32,
@@ -621,7 +632,7 @@ pub struct ExecutionManifest {
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
     /// Optional dedicated persistent worker graphs launched once after startup tuning.
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
-    /// Device-resident `VIDEO_NV12_U8` outputs encoded directly on rank 0 via NVENC.
+    /// Device-resident `VIDEO_NV12_U8` and `VIDEO_RGB_U8` outputs encoded on rank 0 via NVENC.
     pub video_outputs: Vec<VideoOutputBinding>,
     /// Non-diffusion graph indices whose `output_bindings` include an `AUDIO_PCM_F32`
     /// buffer and therefore encode per-step `output_samples` in `CompletionRecord` word 7.
@@ -688,7 +699,8 @@ impl ExecutionManifest {
             .collect();
     }
 
-    /// Populate `video_outputs` from `VIDEO_NV12_U8` output ports declared in `contract`.
+    /// Populate `video_outputs` from `VIDEO_NV12_U8` and `VIDEO_RGB_U8` output ports declared
+    /// in `contract`.
     pub fn bind_video_outputs(&mut self, contract: &crate::model::PreparedContract) -> Result<()> {
         let mut video_outputs = Vec::new();
         for (graph_index, descriptor) in self.graphs.iter().enumerate() {
@@ -696,9 +708,15 @@ impl ExecutionManifest {
                 continue;
             };
             for output in &semantics.outputs {
-                if output.kind != crate::model::contract::OutputKind::VideoNv12U8 {
-                    continue;
-                }
+                let format = match output.kind {
+                    crate::model::contract::OutputKind::VideoNv12U8 => VideoOutputFormat::Nv12U8,
+                    crate::model::contract::OutputKind::VideoRgbU8 => VideoOutputFormat::RgbU8,
+                    _ => continue,
+                };
+                let kind_label = match format {
+                    VideoOutputFormat::Nv12U8 => "VIDEO_NV12_U8",
+                    VideoOutputFormat::RgbU8 => "VIDEO_RGB_U8",
+                };
                 let readback = descriptor
                     .output_bindings
                     .iter()
@@ -707,7 +725,7 @@ impl ExecutionManifest {
                         Error::execution(
                             ExecutionError::Manifest,
                             format!(
-                                "VIDEO_NV12_U8 output {:?} in graph {} is missing from execution output_bindings",
+                                "{kind_label} output {:?} in graph {} is missing from execution output_bindings",
                                 output.buffer, descriptor.name
                             ),
                         )
@@ -716,7 +734,7 @@ impl ExecutionManifest {
                     return Err(Error::execution(
                         ExecutionError::Manifest,
                         format!(
-                            "VIDEO_NV12_U8 output {:?} in graph {} must declare rank_zero_only = true",
+                            "{kind_label} output {:?} in graph {} must declare rank_zero_only = true",
                             output.buffer, descriptor.name
                         ),
                     ));
@@ -725,7 +743,7 @@ impl ExecutionManifest {
                     return Err(Error::execution(
                         ExecutionError::Manifest,
                         format!(
-                            "VIDEO_NV12_U8 output {:?} in graph {} requires batch_capacity == 1, got {}",
+                            "{kind_label} output {:?} in graph {} requires batch_capacity == 1, got {}",
                             output.buffer, descriptor.name, descriptor.batch_capacity
                         ),
                     ));
@@ -738,18 +756,30 @@ impl ExecutionManifest {
                     buffer.nbytes,
                     output.rate_hz,
                 )?;
-                let (width, height, frames) = output
-                    .kind
-                    .video_nv12_dimensions(&buffer.shape)
-                    .ok_or_else(|| {
-                        Error::execution(
-                            ExecutionError::Manifest,
-                            "VIDEO_NV12_U8 output buffer has invalid NV12 geometry",
-                        )
-                    })?;
+                let (width, height, frames) = match format {
+                    VideoOutputFormat::Nv12U8 => output
+                        .kind
+                        .video_nv12_dimensions(&buffer.shape)
+                        .ok_or_else(|| {
+                            Error::execution(
+                                ExecutionError::Manifest,
+                                "VIDEO_NV12_U8 output buffer has invalid NV12 geometry",
+                            )
+                        })?,
+                    VideoOutputFormat::RgbU8 => output
+                        .kind
+                        .video_rgb_dimensions(&buffer.shape)
+                        .ok_or_else(|| {
+                            Error::execution(
+                                ExecutionError::Manifest,
+                                "VIDEO_RGB_U8 output buffer requires even width and height with positive u32 frame count",
+                            )
+                        })?,
+                };
                 video_outputs.push(VideoOutputBinding {
                     graph_index,
                     buffer_name: output.buffer.clone(),
+                    format,
                     width,
                     height,
                     frames,
@@ -1223,15 +1253,30 @@ impl ExecutionManifest {
                 ));
             }
             let buffer = self.buffer(&video.buffer_name)?;
-            crate::model::contract::OutputKind::VideoNv12U8.validate_buffer_layout(
-                graph.batch_capacity,
-                buffer.dtype,
-                &buffer.shape,
-                buffer.nbytes,
-                video.fps,
-            )?;
-            let expected = crate::model::contract::OutputKind::VideoNv12U8
-                .video_nv12_dimensions(&buffer.shape);
+            let expected = match video.format {
+                VideoOutputFormat::Nv12U8 => {
+                    crate::model::contract::OutputKind::VideoNv12U8.validate_buffer_layout(
+                        graph.batch_capacity,
+                        buffer.dtype,
+                        &buffer.shape,
+                        buffer.nbytes,
+                        video.fps,
+                    )?;
+                    crate::model::contract::OutputKind::VideoNv12U8
+                        .video_nv12_dimensions(&buffer.shape)
+                }
+                VideoOutputFormat::RgbU8 => {
+                    crate::model::contract::OutputKind::VideoRgbU8.validate_buffer_layout(
+                        graph.batch_capacity,
+                        buffer.dtype,
+                        &buffer.shape,
+                        buffer.nbytes,
+                        video.fps,
+                    )?;
+                    crate::model::contract::OutputKind::VideoRgbU8
+                        .video_rgb_dimensions(&buffer.shape)
+                }
+            };
             if expected != Some((video.width, video.height, video.frames)) {
                 return Err(Error::execution(
                     ExecutionError::Manifest,

@@ -4869,7 +4869,8 @@ pub(crate) mod tests {
         assert_eq!(catalog.resolutions[0].channels(), 4);
         assert_eq!(catalog.resolutions[1].channels(), 3);
 
-        // Non-image output kind on a DiffusionDecode graph must be rejected by DiffusionCatalog.
+        // Mismatched output kind (VIDEO_RGB_U8 requires 5D [B, T, H, W, 3] and rate_hz > 0)
+        // on an image DiffusionDecode buffer must be rejected by DiffusionCatalog.
         let mut bad_config = config.clone();
         bad_config
             .contract

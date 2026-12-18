@@ -353,23 +353,30 @@ binding in declaration order); non-zero ranks skip copies marked
 device, any graph with non-empty `output_bindings` drains in-flight frames
 before launch and blocks subsequent frames until its transfer completes.
 
-When a graph declares a `VIDEO_NV12_U8` output in `ModelContract`,
-`ExecutionManifest::bind_video_outputs` records a `VideoOutputBinding` in
-`ExecutionManifest.video_outputs` (`graph_index`, `buffer_name`, `width`,
-`height`, `frames`, `fps`). Every `VIDEO_NV12_U8` output must appear in that
-graph's `output_bindings` with `rank_zero_only = true` so the graph still
-drains before and after launch while excluding non-zero ranks. On rank zero,
+When a graph declares a `VIDEO_NV12_U8` or even-dimension `VIDEO_RGB_U8` output
+in `ModelContract`, `ExecutionManifest::bind_video_outputs` records a
+`VideoOutputBinding` in `ExecutionManifest.video_outputs` (`graph_index`,
+`buffer_name`, `format`, `width`, `height`, `frames`, `fps`). Every video
+output must appear in that graph's `output_bindings` with
+`rank_zero_only = true` and `batch_capacity == 1` so the graph still drains
+before and after launch while excluding non-zero ranks. On rank zero,
 `GraphExecutor` skips pinned-host `output_readback` allocation and D2H copy
 for buffers listed in `video_outputs` (and `max_output_readback_bytes` excludes
-them), probes NVENC H.264/NV12 support at startup, and encodes directly from
-device VRAM into `FrameCompletion.video_outputs` (`Vec<EncodedVideoOutput>`)
-during `poll()` before releasing the frame slot. If NVENC returns an unconfirmed
-drain (`!error.is_drained()`), the executor is poisoned and `close()` reports
-`Shutdown { drained: false, .. }` while retaining `NvencLibrary` and CUDA
-resources until process exit.
+them) and probes NVENC H.264/NV12 support at startup. For `VIDEO_NV12_U8`,
+`poll()` encodes directly from device VRAM into `FrameCompletion.video_outputs`
+(`Vec<EncodedVideoOutput>`) before releasing the frame slot. For `VIDEO_RGB_U8`,
+`GraphExecutor` preallocates single-frame pinned host staging buffers and one
+contiguous device NV12 clip buffer at startup (budgeted in memory headroom
+alongside NVENC transient headroom, with zero steady-state GPU allocation);
+during `poll()`, it streams each frame through ITU-R BT.709 limited-range
+RGB24-to-NV12 conversion into that preallocated NV12 device buffer and encodes
+through NVENC. If NVENC returns an unconfirmed drain (`!error.is_drained()`),
+the executor is poisoned and `close()` reports `Shutdown { drained: false, .. }`
+while retaining `NvencLibrary`, RGB staging, and CUDA resources until process
+exit.
 
 When a non-diffusion graph declares a standalone `AUDIO_PCM_F32` output in
-`ModelContract` (without a co-declared `VIDEO_NV12_U8` output) and lists that
+`ModelContract` (without a co-declared video output) and lists that
 buffer in its execution `output_bindings`, `ExecutionManifest::bind_audio_outputs`
 records its `graph_index` in `ExecutionManifest.audio_output_graphs`. Callers
 constructing an executor from a `ModelContract` invoke `bind_audio_outputs`

@@ -2051,6 +2051,140 @@ fn video_outputs_require_rank_zero_output_binding_and_bypass_host_readback_budge
 }
 
 #[test]
+fn video_rgb_u8_outputs_bind_validate_and_reject_invalid_layouts() {
+    use crate::model::contract::{GraphContract, GraphOperation, OutputBinding, OutputKind};
+
+    let width = 320usize;
+    let height = 240usize;
+    let frames = 24usize;
+    let rgb_bytes = frames * height * width * 3;
+    let audio_bytes = 2 * 24_000 * 4;
+
+    let mut base = manifest();
+    base.buffers.push(BufferDescriptor {
+        name: "video_rgb".into(),
+        address: 0x1000_0000,
+        nbytes: rgb_bytes,
+        dtype: Dtype::Uint8,
+        shape: vec![1, frames, height, width, 3],
+        strides: vec![rgb_bytes, height * width * 3, width * 3, 3, 1],
+    });
+    base.buffers.push(BufferDescriptor {
+        name: "audio_pcm".into(),
+        address: 0x2000_0000,
+        nbytes: audio_bytes,
+        dtype: Dtype::Float32,
+        shape: vec![1, 2, 24_000],
+        strides: vec![2 * 24_000, 24_000, 1],
+    });
+    base.graphs.push(GraphDescriptor {
+        name: "decode_video_rgb".into(),
+        handle: 0x99,
+        kind: GraphKind::DiffusionDecode,
+        batch_capacity: 1,
+        token_capacity: 1024,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        confidence_width: 0,
+        draft_tokens: 0,
+        estimated_duration_ns: 0,
+        sampling_mode: SamplingMode::General,
+        grammar_delivery: false,
+        input_bindings: vec![
+            InputBinding {
+                buffer_name: "frame_index".into(),
+                host_offset: 0,
+                nbytes: 4,
+            },
+            InputBinding {
+                buffer_name: "submission_sequence".into(),
+                host_offset: 8,
+                nbytes: 8,
+            },
+        ],
+        tuned_bindings: vec![],
+        output_bindings: vec![
+            OutputReadback {
+                buffer_name: "video_rgb".into(),
+                rank_zero_only: true,
+            },
+            OutputReadback {
+                buffer_name: "audio_pcm".into(),
+                rank_zero_only: true,
+            },
+        ],
+    });
+
+    let mut contract = crate::model::testing::metadata();
+    contract.graphs.push(GraphContract {
+        graph: "decode_video_rgb".into(),
+        kind: GraphOperation::DiffusionDecode,
+        inputs: vec![],
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+        outputs: vec![
+            OutputBinding {
+                buffer: "video_rgb".into(),
+                kind: OutputKind::VideoRgbU8,
+                rate_hz: 24,
+                default_variant: true,
+            },
+            OutputBinding {
+                buffer: "audio_pcm".into(),
+                kind: OutputKind::AudioPcmF32,
+                rate_hz: 24_000,
+                default_variant: false,
+            },
+        ],
+    });
+
+    // Valid VIDEO_RGB_U8 binding binds with VideoOutputFormat::RgbU8 and excludes RGB clip
+    // bytes from pinned output_readback storage (handled by dedicated single-frame staging).
+    let mut valid = base.clone();
+    valid.bind_video_outputs(&contract).unwrap();
+    valid.validate().unwrap();
+    assert_eq!(valid.video_outputs.len(), 1);
+    assert_eq!(valid.video_outputs[0].format, VideoOutputFormat::RgbU8);
+    assert_eq!(
+        (
+            valid.video_outputs[0].width,
+            valid.video_outputs[0].height,
+            valid.video_outputs[0].frames,
+            valid.video_outputs[0].fps,
+        ),
+        (320, 240, 24, 24)
+    );
+    assert_eq!(valid.max_output_readback_bytes(true).unwrap(), audio_bytes);
+    assert_eq!(valid.max_output_readback_bytes(false).unwrap(), 0);
+
+    // Odd width or height must fail bind_video_outputs and validate().
+    let mut odd_width = base.clone();
+    let odd_w_bytes = frames * height * 319 * 3;
+    let buf = odd_width.buffers.iter_mut().find(|b| b.name == "video_rgb").unwrap();
+    buf.shape = vec![1, frames, height, 319, 3];
+    buf.strides = vec![odd_w_bytes, height * 319 * 3, 319 * 3, 3, 1];
+    buf.nbytes = odd_w_bytes;
+    assert!(odd_width.bind_video_outputs(&contract).is_err());
+
+    let mut odd_height = base.clone();
+    let odd_h_bytes = frames * 239 * width * 3;
+    let buf = odd_height.buffers.iter_mut().find(|b| b.name == "video_rgb").unwrap();
+    buf.shape = vec![1, frames, 239, width, 3];
+    buf.strides = vec![odd_h_bytes, 239 * width * 3, width * 3, 3, 1];
+    buf.nbytes = odd_h_bytes;
+    assert!(odd_height.bind_video_outputs(&contract).is_err());
+
+    // rank_zero_only = false must be rejected.
+    let mut not_r0 = base.clone();
+    not_r0.graphs.last_mut().unwrap().output_bindings[0].rank_zero_only = false;
+    assert!(not_r0.bind_video_outputs(&contract).is_err());
+}
+
+#[test]
 fn decode_records_scopes_nonzero_reserved_to_active_audio_lanes_and_validates_sample_bounds() {
     let encode = |rows: &[CompletionRecord]| -> Vec<u8> {
         rows.iter()

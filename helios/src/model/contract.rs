@@ -143,6 +143,25 @@ impl OutputKind {
         }
     }
 
+    /// Whether this output kind produces a video track (`VIDEO_NV12_U8` or `VIDEO_RGB_U8`).
+    pub const fn is_video(self) -> bool {
+        matches!(self, Self::VideoNv12U8 | Self::VideoRgbU8)
+    }
+
+    /// Return `(width, height, frames)` for `[B, T, H, W, 3]` RGB video buffer shapes.
+    ///
+    /// Serving encodes RGB video outputs to H.264 NV12 4:2:0, so this requires even
+    /// `width` and `height` and a positive `u32` frame count.
+    pub fn video_rgb_dimensions(self, shape: &[usize]) -> Option<(u32, u32, u32)> {
+        if self != Self::VideoRgbU8 || shape.len() != 5 || shape[4] != 3 {
+            return None;
+        }
+        let frames = u32::try_from(shape[1]).ok().filter(|&t| t > 0)?;
+        let height = u32::try_from(shape[2]).ok().filter(|&h| h > 0 && h % 2 == 0)?;
+        let width = u32::try_from(shape[3]).ok().filter(|&w| w > 0 && w % 2 == 0)?;
+        Some((width, height, frames))
+    }
+
     /// Return `(width, height, frames)` for `[B, T, H * 3 / 2, W]` NV12 video buffer shapes.
     pub fn video_nv12_dimensions(self, shape: &[usize]) -> Option<(u32, u32, u32)> {
         if self != Self::VideoNv12U8 || shape.len() != 4 {
@@ -662,13 +681,13 @@ pub struct GraphContract {
 
 impl GraphContract {
     /// Returns the `AUDIO_PCM_F32` output binding when this non-diffusion graph emits
-    /// standalone autoregressive audio (not co-emitted alongside `VIDEO_NV12_U8`).
+    /// standalone autoregressive audio (not co-emitted alongside a video track).
     pub fn standalone_ar_audio_output(&self) -> Option<&OutputBinding> {
         if self.kind.is_diffusion()
             || self
                 .outputs
                 .iter()
-                .any(|output| output.kind == OutputKind::VideoNv12U8)
+                .any(|output| output.kind.is_video())
         {
             return None;
         }
@@ -678,7 +697,7 @@ impl GraphContract {
     }
 
     /// Whether this non-diffusion graph declares a standalone `AUDIO_PCM_F32` output
-    /// (not co-emitted alongside `VIDEO_NV12_U8`).
+    /// (not co-emitted alongside a video track).
     pub fn has_standalone_ar_audio_output(&self) -> bool {
         self.standalone_ar_audio_output().is_some()
     }
