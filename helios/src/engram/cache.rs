@@ -252,21 +252,17 @@ impl RowCache {
     #[inline]
     pub(super) fn prefetch_sets(&self, hash: u64) {
         let (primary, secondary) = self.candidate_set_indices_from_hash(hash);
-        // SAFETY: `candidate_set_indices_from_hash` returns in-bounds set indices for non-empty `entries`.
-        unsafe {
-            prefetch_read(self.entries.as_ptr().add(primary).cast::<u8>());
-            if let Some(secondary) = secondary {
-                prefetch_read(self.entries.as_ptr().add(secondary).cast::<u8>());
-            }
+        prefetch_read(std::ptr::from_ref(&self.entries[primary]).cast::<u8>());
+        if let Some(secondary) = secondary {
+            prefetch_read(std::ptr::from_ref(&self.entries[secondary]).cast::<u8>());
         }
     }
 
     #[inline]
     pub(super) fn prefetch_lookup(&self, hash: u64) {
         self.prefetch_sets(hash);
-        // SAFETY: `indices_from_hash` returns indices within `frequency.counters`.
         for index in self.frequency.indices_from_hash(hash) {
-            unsafe { prefetch_read(self.frequency.counters.as_ptr().add(index)) };
+            prefetch_read(std::ptr::from_ref(&self.frequency.counters[index]));
         }
     }
 
@@ -928,5 +924,47 @@ mod tests {
             .map(|entry| (entry.id, entry.accessed))
             .collect();
         assert_eq!(direct_entries, hashed_entries);
+    }
+
+    #[test]
+    fn lemire_indexing_preserves_hot_set_retention_and_eviction_balance_under_pressure() {
+        // 1,024 four-way sets = 4,096 slots; warm a 1,024-row hot working set, then stream
+        // 4,096 cold one-hit rows through the cache to force sustained eviction pressure.
+        let sets = 1024usize;
+        let row_bytes = 64usize;
+        let set_bytes = (row_bytes + size_of::<Entry>()) * WAYS;
+        let mut cache = RowCache::new(sets * set_bytes + 8192, sets * WAYS, row_bytes).unwrap();
+        assert_eq!(cache.capacity(), sets * WAYS);
+        let payload = [0x3Cu8; 64];
+        let hot_rows = 1024i64;
+        for id in 0..hot_rows {
+            cache.insert(id, &payload, &[]);
+        }
+        for _ in 0..6 {
+            for id in 0..hot_rows {
+                assert!(cache.get(id).is_some());
+            }
+        }
+        let mut evictions = 0usize;
+        for id in 10_000i64..14_096i64 {
+            assert!(cache.get(id).is_none());
+            let ins = cache.insert(id, &payload, &[]);
+            evictions += usize::from(ins.evicted);
+        }
+        assert!(evictions > 0, "oversubscribed stream must exercise eviction");
+        // Hot rows should survive the cold scan at >= 98% retention with zero duplicates.
+        let hot_hits = (0..hot_rows).filter(|&id| cache.get(id).is_some()).count();
+        let retention = hot_hits as f64 / hot_rows as f64;
+        assert!(
+            retention >= 0.98,
+            "expected >=98% hot-set retention under cold scan pressure, got {:.2}%",
+            retention * 100.0
+        );
+        let mut seen = std::collections::HashSet::new();
+        for entry in cache.all_entries() {
+            if entry.id >= 0 {
+                assert!(seen.insert(entry.id), "duplicate resident row {}", entry.id);
+            }
+        }
     }
 }

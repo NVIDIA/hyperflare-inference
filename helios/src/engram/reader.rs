@@ -1679,10 +1679,15 @@ where
         let mut parts = hits.chunks(chunk);
         let first = parts.next().unwrap_or(&[]);
         for part in parts {
-            scope.spawn(move || {
-                crate::os::unpin_current_thread();
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    crate::os::unpin_current_thread();
+                    copy_slice(part);
+                })
+                .is_err()
+            {
                 copy_slice(part);
-            });
+            }
         }
         copy_slice(first);
     });
@@ -1723,11 +1728,20 @@ fn copy_cached_hits(
     });
 }
 
-fn copy_cached_hits_lanes(
+/// Stage cached hits into coalesced per-lane destination buffers.
+///
+/// # Safety
+/// Every active lane in `lane_offsets` must have a valid `destinations[lane].0` weights buffer
+/// sized for `(lane_offsets[lane + 1] - lane_offsets[lane]) * weights` bytes, and when
+/// `scales > 0`, a valid `destinations[lane].1 == Some(ptr)` scales buffer sized for
+/// `(lane_offsets[lane + 1] - lane_offsets[lane]) * scales` bytes. Each `hits` source pointer
+/// must remain valid and immutable for `weights + scales` bytes while this call runs, and request
+/// groups must partition `requests` by unique row ID so destination rows are pairwise disjoint.
+unsafe fn copy_cached_hits_lanes(
     hits: &[(usize, usize, usize)],
     requests: &[(i64, usize)],
     lane_offsets: &[usize],
-    destinations: [(usize, usize); MAX_COALESCED_LANES],
+    destinations: [(usize, Option<usize>); MAX_COALESCED_LANES],
     weights: usize,
     scales: usize,
 ) {
@@ -1739,9 +1753,9 @@ fn copy_cached_hits_lanes(
             for &(_, flat_row) in &requests[begin..end] {
                 let (lane, row_index) = locate_lane_row(lane_offsets, flat_row);
                 let (weights_base, scales_base) = destinations[lane];
-                // SAFETY: Caller validated each lane slice length matches its row count and
-                // request groups partition `requests` by unique row ID, so each
-                // `(lane, row_index)` destination row is written by at most one thread.
+                // SAFETY: Caller guarantees each lane slice covers its row count and request
+                // groups partition `requests` by unique row ID, so every `(lane, row_index)`
+                // destination row is written by at most one thread.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         weights_row.as_ptr(),
@@ -1749,7 +1763,7 @@ fn copy_cached_hits_lanes(
                         weights,
                     );
                     if scales > 0 {
-                        debug_assert_ne!(scales_base, 0);
+                        let scales_base = scales_base.expect("validated scale lane destination");
                         std::ptr::copy_nonoverlapping(
                             scales_row.as_ptr(),
                             (scales_base + row_index * scales) as *mut u8,
@@ -2050,22 +2064,27 @@ impl CachedReader {
         }
         self.requests.sort_unstable_by_key(|&(id, _)| id);
         let hits = self.lookup_sorted_requests();
-        let mut destinations = [(0usize, 0usize); MAX_COALESCED_LANES];
+        let mut destinations = [(0usize, None); MAX_COALESCED_LANES];
         for (lane, output) in lane_outputs.iter_mut().enumerate() {
             destinations[lane].0 = output.weights.as_mut_ptr() as usize;
             destinations[lane].1 = output
                 .scales
                 .as_deref_mut()
-                .map_or(0, |scales| scales.as_mut_ptr() as usize);
+                .map(|scales| scales.as_mut_ptr() as usize);
         }
-        copy_cached_hits_lanes(
-            &self.hit_groups,
-            &self.requests,
-            lane_offsets,
-            destinations,
-            weights,
-            scales,
-        );
+        // SAFETY: Validation above confirmed `lane_outputs` lengths match `lane_offsets` row
+        // counts and `scales.is_some()` whenever `scales > 0`; `RowCache` is not mutated during
+        // the copy and sorted `requests` groups partition destination `(lane, row)` slots.
+        unsafe {
+            copy_cached_hits_lanes(
+                &self.hit_groups,
+                &self.requests,
+                lane_offsets,
+                destinations,
+                weights,
+                scales,
+            );
+        }
         self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
         self.disk
             .stats
