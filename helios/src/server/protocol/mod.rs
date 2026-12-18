@@ -12,8 +12,10 @@ mod encode;
 use super::{inference, observation::ObservationOptions};
 pub(super) use decode::{
     DecodeOptions, attach_raw_strict_tool_parameters,
-    attach_raw_strict_tool_parameters_with_options, decode, decode_with_options,
+    decode, decode_with_options_and_prior,
 };
+#[cfg(test)]
+pub(super) use decode::decode_with_options;
 pub(super) use encode::{Encoder, Frame, PromptUsage};
 use serde_json::Value;
 
@@ -76,6 +78,7 @@ impl Protocol {
 }
 pub(super) struct Decoded {
     pub request: inference::Request,
+    pub own_tool_count: usize,
     pub stream: bool,
     pub echo: bool,
     pub observation: ObservationOptions,

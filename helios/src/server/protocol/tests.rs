@@ -2471,6 +2471,7 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
         Protocol::Messages,
         msg_raw,
         &mut msg_bounded.request.tools,
+        super::DecodeOptions::default(),
     )
     .unwrap();
     assert!(msg_bounded.request.tools[0].raw_parameters.is_some());
@@ -6220,7 +6221,7 @@ fn raw_strict_parameters_align_with_dropped_hosted_tools_and_discovered_tools() 
     .unwrap();
     assert_eq!(decoded.request.tools.len(), 1);
     assert!(decoded.request.tools[0].raw_parameters.is_none());
-    attach_raw_strict_tool_parameters_with_options(
+    attach_raw_strict_tool_parameters(
         Protocol::Messages,
         messages_raw.as_bytes(),
         &mut decoded.request.tools,
@@ -6256,7 +6257,7 @@ fn raw_strict_parameters_align_with_dropped_hosted_tools_and_discovered_tools() 
             .collect::<Vec<_>>(),
         vec!["tool_search", "bounded"]
     );
-    attach_raw_strict_tool_parameters_with_options(
+    attach_raw_strict_tool_parameters(
         Protocol::Responses,
         responses_raw.as_bytes(),
         &mut decoded.request.tools,
@@ -6300,7 +6301,7 @@ fn raw_strict_parameters_align_with_dropped_hosted_tools_and_discovered_tools() 
             .collect::<Vec<_>>(),
         vec!["tool_search", "plain", "db__query"]
     );
-    attach_raw_strict_tool_parameters_with_options(
+    attach_raw_strict_tool_parameters(
         Protocol::Responses,
         discovered_raw.as_bytes(),
         &mut decoded.request.tools,
@@ -6477,4 +6478,81 @@ fn dropped_hosted_tools_count_declarations_and_skipped_history() {
         vec![("helpers__q".into(), false), ("discovered".into(), true)]
     );
     assert!(decoded.request.loaded_tool_names().contains("discovered"));
+}
+
+#[test]
+fn responses_discovered_hosted_tool_drop_downgrades_targeted_hosted_choice() {
+    let body = json!({
+        "input": [
+            {"role": "user", "content": "Find a tool"},
+            {"type": "tool_search_call", "call_id": "c1", "arguments": "{}"},
+            {"type": "tool_search_output", "call_id": "c1", "tools": [
+                {"type": "web_search"},
+                {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+            ]}
+        ],
+        "tool_choice": {"type": "function", "name": "web_search"}
+    });
+    let decoded = decode_with(Protocol::Responses, body, true).unwrap();
+    assert_eq!(decoded.dropped_hosted_tools, 1);
+    assert_eq!(decoded.request.tool_choice, ToolChoice::Auto);
+    decoded.request.validate().unwrap();
+    assert!(
+        decoded
+            .request
+            .tools
+            .iter()
+            .any(|tool| tool.native_name() == "lookup")
+    );
+}
+
+#[test]
+fn responses_discovered_client_tool_preserves_matching_named_choice_after_hosted_drop() {
+    let body = json!({
+        "input": [
+            {"role": "user", "content": "Find a tool"},
+            {"type": "tool_search_call", "call_id": "c1", "arguments": "{}"},
+            {"type": "tool_search_output", "call_id": "c1", "tools": [
+                {"type": "function", "name": "search", "parameters": {"type": "object"}}
+            ]}
+        ],
+        "tools": [
+            {"type": "web_search", "name": "search"}
+        ],
+        "tool_choice": {"type": "function", "name": "search"}
+    });
+    let decoded = decode_with(Protocol::Responses, body, true).unwrap();
+    assert_eq!(decoded.dropped_hosted_tools, 1);
+    assert_eq!(
+        decoded.request.tool_choice,
+        ToolChoice::Named("search".into())
+    );
+    decoded.request.validate().unwrap();
+    assert!(
+        decoded
+            .request
+            .tools
+            .iter()
+            .any(|tool| tool.native_name() == "search")
+    );
+}
+
+#[test]
+fn messages_top_level_added_only_for_loaded_tool_emits_no_empty_system_message() {
+    let body = json!({
+        "max_tokens": 32,
+        "system": [
+            {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "already_loaded"}}
+        ],
+        "messages": [{"role": "user", "content": "Hi"}],
+        "tools": [
+            {"name": "already_loaded", "input_schema": {"type": "object"}}
+        ]
+    });
+    let decoded = decode_with(Protocol::Messages, body, false).unwrap();
+    let Input::Conversation(messages) = decoded.request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].role, inference::Role::User);
 }

@@ -671,11 +671,16 @@ pub(super) fn template_inputs<'a>(
     // shared instruction messages.
     let shared_lowering = !frontend.prompt_encoder().renders_tool_choice();
     let omit_undeclared_params = frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0;
+    let native_deferred_tools = frontend.prompt_encoder().renders_deferred_tools();
+    let inline_only_required = !native_deferred_tools
+        && request.tool_choice == ToolChoice::Required
+        && !request.tools.is_empty()
+        && request.tools.iter().all(|tool| tool.defer_loading);
     let (mut normalized, raw) = match &request.input {
         Input::Conversation(messages) => (
             super::inference::template_messages_with_tool_options(
                 messages,
-                if shared_lowering {
+                if shared_lowering || inline_only_required {
                     request.tool_choice.clone()
                 } else {
                     ToolChoice::Auto
@@ -688,7 +693,6 @@ pub(super) fn template_inputs<'a>(
         ),
         Input::Raw(prompts) => (vec![], Some(&prompts[index / request.choices])),
     };
-    let native_deferred_tools = frontend.prompt_encoder().renders_deferred_tools();
     if !native_deferred_tools {
         for message in normalized.iter_mut() {
             let Some(added_tools) = message.get("_added_tools").and_then(Value::as_array) else {
@@ -745,6 +749,7 @@ pub(super) fn template_inputs<'a>(
     let tool_choice = match request.tool_choice {
         ToolChoice::Auto => None,
         ToolChoice::None => Some("none"),
+        ToolChoice::Required if inline_only_required => Some("auto"),
         ToolChoice::Required => Some("required"),
         ToolChoice::Named(_) => Some("auto"),
     };

@@ -179,6 +179,9 @@ pub struct Request {
 }
 impl Request {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_prior_loaded(false)
+    }
+    pub(crate) fn validate_with_prior_loaded(&self, has_prior_loaded: bool) -> Result<()> {
         let mut names = std::collections::HashSet::new();
         for tool in &self.tools {
             if tool.name.is_empty()
@@ -196,7 +199,7 @@ impl Request {
                 );
             }
         }
-        if !self.tools.is_empty() && self.loaded_tool_names().is_empty() {
+        if !self.tools.is_empty() && !has_prior_loaded && self.loaded_tool_names().is_empty() {
             return Err(
                 "at least one tool must have defer_loading=false; all tools cannot be deferred"
                     .into(),
