@@ -187,6 +187,61 @@ def test_checkpoint_source_requires_a_complete_nonempty_file_range(tmp_path):
             FileSource(checkpoint, offset, size)
 
 
+def test_discover_dense_gemm_arguments_tracks_tma_and_pointer_relocations(monkeypatch):
+    import struct
+
+    from ignition.preparation.runtime_core import Reference, Relocation
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "helios/tests"))
+    from runtime_core_fixture import _discover_dense_gemm_arguments
+
+    ranges = {
+        "input": (0x10000, 0x12080),
+        "weight": (0x20000, 0x24000),
+        "scale": (0x30000, 0x30400),
+        "alpha": (0x40000, 0x40004),
+        "scratch": (0x50000, 0x54100),
+    }
+
+    def pack_ptr(size, address, pos=0):
+        buf = bytearray(size)
+        struct.pack_into("<Q", buf, pos, address)
+        return bytes(buf)
+
+    sizes = [4, 128, 16, 128, 8, 8, 128, 16, 16, 16]
+    raw_params = [
+        bytes(4),
+        pack_ptr(128, 0x10000 + 128),  # input TMA at non-zero index 1
+        pack_ptr(16, 0x10000 + 128, pos=8),  # input pointer at non-zero struct offset
+        pack_ptr(128, 0x20000),  # weight TMA
+        pack_ptr(8, 0x20000),  # weight pointer
+        pack_ptr(8, 0x30000),  # scale pointer
+        pack_ptr(128, 0x50000 + 256),  # scratch TMA
+        pack_ptr(16, 0x50000 + 256),  # scratch pointer
+        pack_ptr(16, 0x40000),  # alpha pointer
+        bytes(16),  # trailing scalar/shape parameter
+    ]
+
+    arguments, input_tma_index = _discover_dense_gemm_arguments(sizes, raw_params, ranges)
+    assert input_tma_index == 1
+    assert [arg.size for arg in arguments] == sizes
+    assert arguments[1].relocations == (Relocation(0, Reference("input", 128), "tensor_map"),)
+    assert arguments[2].relocations == (Relocation(8, Reference("input", 128)),)
+    assert arguments[3].relocations == (Relocation(0, Reference("weight", 0), "tensor_map"),)
+    assert arguments[6].relocations == (Relocation(0, Reference("scratch", 256), "tensor_map"),)
+    assert arguments[9].relocations == ()
+
+    bad_offset = list(raw_params)
+    bad_offset[1] = pack_ptr(128, 0x10000)
+    with pytest.raises(AssertionError, match="expected 128"):
+        _discover_dense_gemm_arguments(sizes, bad_offset, ranges)
+
+    missing_scale = list(raw_params)
+    missing_scale[5] = bytes(8)
+    with pytest.raises(AssertionError, match="scale"):
+        _discover_dense_gemm_arguments(sizes, missing_scale, ranges)
+
+
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires explicit CUDA test opt-in")
 @pytest.mark.parametrize("fixture,binary,expected,recorded", [
     ("runtime_core_fixture.py", "test_runtime_core", "192 graph launches", False),

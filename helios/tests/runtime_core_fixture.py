@@ -6,9 +6,68 @@
 
 import argparse
 import ctypes as C
+import itertools
 import json
 from pathlib import Path
+import struct
 from signing import publisher
+
+
+_EXPECTED_OFFSETS = {"input": 128, "weight": 0, "scale": 0, "alpha": 0, "scratch": 256}
+_REQUIRED_TENSOR_MAPS = frozenset({"input", "weight", "scratch"})
+_REQUIRED_POINTER_FIELDS = frozenset({"input", "weight", "scale", "alpha", "scratch"})
+
+
+def _discover_dense_gemm_arguments(sizes, raw_params, tensor_ranges, expected_offsets=_EXPECTED_OFFSETS):
+    """Build dense_gemm Argument metadata from live parameter bytes instead of hardcoded indices."""
+    from ignition.preparation.runtime_core import Argument, Reference, Relocation
+
+    if len(sizes) != len(raw_params) or not sizes:
+        raise AssertionError(f"expected non-empty parameter list matching raw_params, got {len(sizes)} vs {len(raw_params)}")
+
+    def match_pointer(address):
+        matches = [
+            (name, address - start)
+            for name, (start, end) in tensor_ranges.items()
+            if start <= address < end
+        ]
+        assert len(matches) <= 1, f"ambiguous device pointer {address:#x}: {matches}"
+        return matches[0] if matches else None
+
+    arguments = []
+    tensor_maps = {}
+    pointer_fields = {}
+    for index, (size, raw) in enumerate(zip(sizes, raw_params)):
+        assert len(raw) == size, f"parameter {index} length {len(raw)} != declared size {size}"
+        relocations = []
+        if size == 128:
+            match = match_pointer(struct.unpack_from("<Q", raw, 0)[0])
+            if match is not None:
+                name, offset = match
+                assert offset == expected_offsets[name], (
+                    f"tensor map parameter {index} for {name!r} has offset {offset}, expected {expected_offsets[name]}"
+                )
+                relocations.append(Relocation(0, Reference(name, offset), "tensor_map"))
+                tensor_maps[index] = name
+        else:
+            for pos in range(0, size - 7, 8):
+                match = match_pointer(struct.unpack_from("<Q", raw, pos)[0])
+                if match is not None:
+                    name, offset = match
+                    assert offset == expected_offsets[name], (
+                        f"pointer parameter {index}+{pos} for {name!r} has offset {offset}, expected {expected_offsets[name]}"
+                    )
+                    relocations.append(Relocation(pos, Reference(name, offset)))
+                    pointer_fields.setdefault(index, []).append(name)
+        arguments.append(Argument(size, tuple(relocations)))
+
+    missing_tmas = _REQUIRED_TENSOR_MAPS - set(tensor_maps.values())
+    assert not missing_tmas, f"missing dense_gemm tensor map relocations: {sorted(missing_tmas)}"
+    discovered_pointers = {name for names in pointer_fields.values() for name in names}
+    missing_ptrs = _REQUIRED_POINTER_FIELDS - discovered_pointers
+    assert not missing_ptrs, f"missing dense_gemm pointer relocations: {sorted(missing_ptrs)}"
+    input_tma_index = next(index for index, name in tensor_maps.items() if name == "input")
+    return arguments, input_tma_index
 
 
 def prepare(root, shard_size=64 << 30, legacy=False, *, capacity=65, allocation_padding=0,
@@ -105,29 +164,22 @@ def _prepare(root, images, shard_size, legacy, capacity, allocation_padding,
     assert not status
     pointers = C.cast(params.kernelParams, C.POINTER(C.c_void_p))
     sizes = []
-    for index in range(64):
+    for index in itertools.count():
         status, offset, size = cuda.cuFuncGetParamInfo(params.func, index)
         if status:
             assert status == cuda.CUresult.CUDA_ERROR_INVALID_VALUE
             break
         sizes.append(size)
-    assert sizes == [128, 4, 16, 16, 8, 8, 128, 8, 128, 8, 8, 128, 8, 8, 128,
-                     8, 16, 16, 16, 8, 16, 16, 4, 12, 12, 4, 12, 12, 8, 8, 8]
-    tensor_maps = {0: "input", 6: "weight", 8: "weight", 11: "weight", 14: "scratch"}
-    pointer_fields = {2: "input", 3: "input", 4: "alpha", 5: "alpha", 7: "weight",
-                      9: "scale", 10: "scale", 12: "scale", 13: "scale", 16: "scratch",
-                      28: "alpha", 29: "alpha", 30: "alpha"}
-    arguments = []
+    raw_params = [C.string_at(pointers[index], size) for index, size in enumerate(sizes)]
+    tensor_ranges = {
+        name: (tensor.data_ptr(), tensor.data_ptr() + tensor.numel() * tensor.element_size())
+        for name, tensor in tensors.items()
+        if name in _EXPECTED_OFFSETS
+    }
     def reference(name):
-        return Reference(name, {"input": 128, "scratch": 256}.get(name, 0))
-    for index, size in enumerate(sizes):
-        relocations = ()
-        if index in tensor_maps:
-            relocations = (Relocation(0, reference(tensor_maps[index]), "tensor_map"),)
-        elif index in pointer_fields:
-            relocations = (Relocation(0, reference(pointer_fields[index])),)
-        arguments.append(Argument(size, relocations))
-    descriptor = C.string_at(pointers[0], 128)
+        return Reference(name, _EXPECTED_OFFSETS.get(name, 0))
+    arguments, input_tma_index = _discover_dense_gemm_arguments(sizes, raw_params, tensor_ranges)
+    descriptor = raw_params[input_tma_index]
     tensors["descriptor"] = torch.tensor(list(descriptor), dtype=torch.uint8, device="cuda")
     table_targets = (reference("input"), reference("weight"), reference("scratch"), reference("descriptor"))
     tensors["pointers"] = torch.tensor([tensors[r.allocation].data_ptr() + r.offset for r in table_targets],
