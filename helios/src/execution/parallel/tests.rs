@@ -1143,12 +1143,12 @@ fn socket_parallel_execution_validates_grammar_delivery_roles_and_delivers_remot
         .into_iter()
         .flat_map(i32::to_ne_bytes)
         .collect();
-    let broadcast = crate::grammar_delivery::BroadcastFrame {
-        sequence: 2,
-        dma_rows: 2,
-        row_mask_index: expected_rmi.clone(),
-        masks: expected_masks.clone(),
-    };
+    let broadcast = crate::grammar_delivery::BroadcastFrame::encode(
+        2,
+        2,
+        &expected_rmi,
+        &expected_masks,
+    );
 
     let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
     let commit_barrier = Arc::new(std::sync::Barrier::new(2));

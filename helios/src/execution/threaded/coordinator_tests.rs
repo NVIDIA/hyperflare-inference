@@ -2253,3 +2253,96 @@ fn threaded_coordinator_async_kv_migration_overlaps_pipelined_frames_across_rank
     }
     assert!(coord.close().drained);
 }
+
+#[test]
+fn poisoned_local_submit_failure_cancels_shared_grammar_delivery_before_peer_drain() {
+    let base = test_manifest();
+    let desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: "mb".into(),
+        row_mask_index_buffer: "rmi".into(),
+        masks_buffer: "masks".into(),
+        ready_event: "ev".into(),
+        max_packed_rows: 8,
+        mask_words: 4,
+        commit_token_capacity: base.completion_token_capacity,
+        readiness_interval: None,
+    };
+    let ctrl = crate::grammar_delivery::Controller::new_for_test_with_ranks(
+        desc,
+        base.request_capacity(),
+        base.completion_token_capacity,
+        2,
+    )
+    .unwrap();
+
+    let mut m0 = base.clone();
+    m0.graphs[0].grammar_delivery = true;
+    m0.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: Arc::clone(&ctrl),
+        rank: 0,
+        event: 0x10,
+    });
+    let mut m1 = base;
+    m1.graphs[0].grammar_delivery = true;
+    m1.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: Arc::clone(&ctrl),
+        rank: 1,
+        event: 0x20,
+    });
+
+    let release = Arc::new(AtomicU64::new(0));
+    let (mut local, _local_trace) = FakeRankEngine::new(m0, Arc::clone(&release));
+    let (mut peer1, _peer1_trace) = FakeRankEngine::new(m1, Arc::clone(&release));
+
+    let ctrl_peer = Arc::clone(&ctrl);
+    let peer_began = Arc::new((Mutex::new(false), Condvar::new()));
+    let peer_began_tx = Arc::clone(&peer_began);
+    peer1.on_submit = Some(Box::new(move |_graph, fence, _in_flight, _blocks| {
+        ctrl_peer.stage_step_hint(fence.0, 2);
+        let _ = ctrl_peer.test_begin_frame(1, fence.0, 8)?;
+        let (lock, cv) = &*peer_began_tx;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+        Ok(Some(fence))
+    }));
+    let peer_began_rx = Arc::clone(&peer_began);
+    local.on_submit = Some(Box::new(move |_graph, _fence, _in_flight, _blocks| {
+        let (lock, cv) = &*peer_began_rx;
+        let guard = lock.lock().unwrap();
+        let (done, _) = cv
+            .wait_timeout_while(guard, TEST_TIMEOUT, |started| !*started)
+            .unwrap();
+        assert!(*done, "peer rank 1 did not begin constrained frame");
+        Err(invalid("simulated rank-0 failure before grammar enqueue"))
+    }));
+
+    let ctrl_poll = Arc::clone(&ctrl);
+    let release_poll = Arc::clone(&release);
+    let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
+    let err = coord
+        .submit_step(0, &[], true, true)
+        .expect_err("rank 0 failure must poison coordinator");
+    assert!(err.to_string().contains("simulated rank-0 failure"));
+
+    let watcher = thread::spawn(move || {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while ctrl_poll.test_cancelled_remote_generations().is_empty() && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !ctrl_poll.test_cancelled_remote_generations().is_empty() {
+            release_poll.store(1, Ordering::Release);
+        }
+    });
+
+    let started = Instant::now();
+    let shutdown = coord.close();
+    watcher.join().unwrap();
+    assert!(!shutdown.drained);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "close() must cancel shared grammar delivery before draining peers (elapsed={:?})",
+        started.elapsed()
+    );
+    assert_eq!(ctrl.test_cancelled_remote_generations(), vec![(1, 1)]);
+}

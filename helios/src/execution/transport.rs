@@ -2118,6 +2118,9 @@ impl GraphExecutor {
             std::mem::forget(worker);
         }
         if let Some(resources) = self.resources.take() {
+            if let Some(gd) = &resources.grammar_delivery {
+                gd.cancel();
+            }
             std::mem::forget(resources);
         }
         let shutdown = Shutdown {

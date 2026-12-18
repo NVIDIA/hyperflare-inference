@@ -200,6 +200,16 @@ impl From<Vec<u32>> for CommittedTokens {
 }
 
 impl Descriptor {
+    /// Canonical geometry tuple shared across local layout checks and wire layout hashing.
+    pub(crate) fn geometry_key(&self) -> [usize; 4] {
+        [
+            self.max_packed_rows,
+            self.mask_words,
+            self.commit_token_capacity,
+            self.readiness_interval.map_or(0, |idx| idx + 1),
+        ]
+    }
+
     pub fn row_mask_index_bytes(&self) -> Option<usize> {
         self.max_packed_rows.checked_mul(size_of::<i32>())
     }
@@ -1184,28 +1194,69 @@ enum Command {
     Shutdown,
 }
 
-/// Compact grammar bitmask payload forwarded from rank zero to multi-host peer ranks.
+/// Pre-encoded `GRAMMAR` wire payload forwarded from rank zero to multi-host peer ranks.
+///
+/// Encoding directly into one contiguous wire buffer in the grammar worker avoids
+/// intermediate per-field allocations and a second memcpy on the coordinator thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BroadcastFrame {
+    pub sequence: u64,
+    pub payload: Vec<u8>,
+}
+
+impl BroadcastFrame {
+    pub(crate) fn encode(
+        sequence: u64,
+        dma_rows: usize,
+        row_mask_index: &[u8],
+        masks: &[u8],
+    ) -> Self {
+        let mut payload = Vec::with_capacity(32 + row_mask_index.len() + masks.len());
+        payload.extend_from_slice(&sequence.to_le_bytes());
+        payload.extend_from_slice(&(dma_rows as u64).to_le_bytes());
+        payload.extend_from_slice(&(row_mask_index.len() as u64).to_le_bytes());
+        payload.extend_from_slice(row_mask_index);
+        payload.extend_from_slice(&(masks.len() as u64).to_le_bytes());
+        payload.extend_from_slice(masks);
+        Self { sequence, payload }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode(&self) -> (u64, usize, &[u8], &[u8]) {
+        let p = &self.payload;
+        let sequence = u64::from_le_bytes(p[0..8].try_into().unwrap());
+        let dma_rows = u64::from_le_bytes(p[8..16].try_into().unwrap()) as usize;
+        let rmi_len = u64::from_le_bytes(p[16..24].try_into().unwrap()) as usize;
+        let rmi = &p[24..24 + rmi_len];
+        let masks_off = 24 + rmi_len;
+        let masks_len = u64::from_le_bytes(p[masks_off..masks_off + 8].try_into().unwrap()) as usize;
+        let masks = &p[masks_off + 8..masks_off + 8 + masks_len];
+        (sequence, dma_rows, rmi, masks)
+    }
+}
+
+type BroadcastSink = Arc<Mutex<Option<(mpsc::Sender<BroadcastFrame>, Arc<AtomicBool>)>>>;
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TestDeliveredFrame {
     pub sequence: u64,
     pub dma_rows: usize,
     pub row_mask_index: Vec<u8>,
     pub masks: Vec<u8>,
 }
 
-type BroadcastSink = Arc<Mutex<Option<(mpsc::Sender<BroadcastFrame>, Arc<AtomicBool>)>>>;
-
 #[cfg(test)]
 #[derive(Default)]
 struct TestRemoteDelivery {
-    delivered: Vec<BroadcastFrame>,
+    delivered: Vec<TestDeliveredFrame>,
     cancelled_generations: Vec<(usize, u32)>,
 }
 
-#[derive(Default)]
-struct StepPlans {
-    hints: HashMap<u64, usize>,
-    planned_remote_dma: HashMap<u64, usize>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepPlan {
+    Hinted(usize),
+    Planned(usize),
 }
 
 /// Shared host controller and background `flare-grammar` worker for one rank group.
@@ -1217,7 +1268,7 @@ pub struct Controller {
     staging: Option<Arc<[Staging; STAGING_FRAMES]>>,
     unconstrained_index: Option<PinnedHost>,
     frames: Mutex<FrameTable>,
-    step_plans: Mutex<StepPlans>,
+    step_plans: Mutex<HashMap<u64, StepPlan>>,
     broadcast_sink: BroadcastSink,
     #[cfg(test)]
     test_remote_delivery: Option<Arc<Mutex<TestRemoteDelivery>>>,
@@ -1318,7 +1369,7 @@ impl Controller {
             staging,
             unconstrained_index,
             frames: Mutex::new(frames),
-            step_plans: Mutex::new(StepPlans::default()),
+            step_plans: Mutex::new(HashMap::new()),
             broadcast_sink,
             #[cfg(test)]
             test_remote_delivery,
@@ -1536,7 +1587,7 @@ impl Controller {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_delivered_remote_frames(&self) -> Vec<BroadcastFrame> {
+    pub(crate) fn test_delivered_remote_frames(&self) -> Vec<TestDeliveredFrame> {
         self.test_remote_delivery
             .as_ref()
             .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()).delivered.clone())
@@ -1780,16 +1831,16 @@ impl Controller {
     /// `submit_step`, allowing unconstrained frames to bypass CPU wakeup and DMA entirely.
     pub fn stage_step_hint(&self, sequence: u64, constrained_rows: usize) {
         let mut plans = self.step_plans.lock().unwrap_or_else(|e| e.into_inner());
-        plans
-            .hints
-            .insert(sequence, constrained_rows.min(self.descriptor.max_packed_rows));
+        plans.insert(
+            sequence,
+            StepPlan::Hinted(constrained_rows.min(self.descriptor.max_packed_rows)),
+        );
     }
 
     /// Remove an unused step hint when submission returns `Ok(None)` or fails before launch.
     pub fn clear_step_hint(&self, sequence: u64) {
         let mut plans = self.step_plans.lock().unwrap_or_else(|e| e.into_inner());
-        plans.hints.remove(&sequence);
-        plans.planned_remote_dma.remove(&sequence);
+        plans.remove(&sequence);
     }
 
     /// Resolve and record the exact `dma_rows` for a distributed commit before broadcasting
@@ -1797,7 +1848,7 @@ impl Controller {
     pub(crate) fn plan_remote_step(&self, sequence: u64, fallback_packed_rows: usize) -> usize {
         let mut plans = self.step_plans.lock().unwrap_or_else(|e| e.into_inner());
         let dma_rows = self.resolve_step_hint_locked(&mut plans, sequence, fallback_packed_rows);
-        plans.planned_remote_dma.insert(sequence, dma_rows);
+        plans.insert(sequence, StepPlan::Planned(dma_rows));
         dma_rows
     }
 
@@ -1808,19 +1859,14 @@ impl Controller {
 
     fn resolve_step_hint_locked(
         &self,
-        plans: &mut StepPlans,
+        plans: &mut HashMap<u64, StepPlan>,
         sequence: u64,
         fallback_packed_rows: usize,
     ) -> usize {
-        if let Some(rows) = plans.planned_remote_dma.remove(&sequence) {
-            return rows;
-        }
-        if let Some(rows) = plans.hints.remove(&sequence) {
-            rows
-        } else if self.active_slot_mask() == 0 {
-            0
-        } else {
-            fallback_packed_rows.min(self.descriptor.max_packed_rows)
+        match plans.remove(&sequence) {
+            Some(StepPlan::Planned(rows) | StepPlan::Hinted(rows)) => rows,
+            None if self.active_slot_mask() == 0 => 0,
+            None => fallback_packed_rows.min(self.descriptor.max_packed_rows),
         }
     }
 
@@ -1896,7 +1942,7 @@ impl Controller {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .delivered
-                .push(BroadcastFrame {
+                .push(TestDeliveredFrame {
                     sequence,
                     dma_rows,
                     row_mask_index: row_mask_index.to_vec(),
@@ -2079,18 +2125,11 @@ fn copy_staging_to_broadcast(
     let mask_bytes = dma_rows * descriptor.mask_row_bytes().unwrap();
     let row_mask_index = unsafe {
         std::slice::from_raw_parts(staging.row_mask_index.address() as *const u8, index_bytes)
-    }
-    .to_vec();
+    };
     let masks = unsafe {
         std::slice::from_raw_parts(staging.masks.address() as *const u8, mask_bytes)
-    }
-    .to_vec();
-    BroadcastFrame {
-        sequence,
-        dma_rows,
-        row_mask_index,
-        masks,
-    }
+    };
+    BroadcastFrame::encode(sequence, dma_rows, row_mask_index, masks)
 }
 
 fn run_grammar_worker(
@@ -4936,13 +4975,10 @@ mod cuda_tests {
             );
             let frame = rx.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(ready_flag.load(Ordering::Acquire));
+            let (seq, dma_rows, rmi, masks) = frame.decode();
+            assert_eq!(seq, frame.sequence);
             peer_ctrl
-                .deliver_remote_frame(
-                    frame.sequence,
-                    frame.dma_rows,
-                    &frame.row_mask_index,
-                    &frame.masks,
-                )
+                .deliver_remote_frame(seq, dma_rows, rmi, masks)
                 .unwrap();
 
             root.sync_and_finish(1);
