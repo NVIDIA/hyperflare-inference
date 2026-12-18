@@ -8,15 +8,26 @@
 //! closing wire delimiter instead of leaving a greedy terminal open past it.
 
 use super::strict::{ParameterClose, forbidden_text_expr, grammar_err};
+use super::MAX_GRAMMAR_BYTES;
 use crate::Result;
-use llguidance::derivre::{RegexAst, RegexBuilder};
+use llguidance::derivre::{ExprRef, RegexAst, RegexBuilder};
 use std::collections::{HashMap, HashSet};
+
+const MAX_OVERLAP_EXPRSET_LEN: usize = 16_384;
+const MAX_OVERLAP_STEPS: usize = 32_768;
+const MAX_OVERLAP_DFA_CHECKS: usize = 512;
+const MAX_LARK_DEPTH: usize = 64;
 
 pub(super) fn rewrite_custom_lark_with_close(
     source: &str,
     close_delimiter: ParameterClose<'_>,
     forbidden_substrings: &[&str],
 ) -> Result<String> {
+    if source.len() > MAX_GRAMMAR_BYTES {
+        return Err(grammar_err(format!(
+            "custom tool Lark grammar exceeds {MAX_GRAMMAR_BYTES} bytes"
+        )));
+    }
     let ast = LarkParser::new(source)?.parse_grammar()?;
     let forbid_expr = forbidden_text_expr(close_delimiter, forbidden_substrings);
     let (lower, upper) = fresh_prefixes(source);
@@ -444,7 +455,12 @@ impl<'a> Lexer<'a> {
         i += 1;
         while bytes
             .get(i)
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+            .is_some_and(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || *b == b'_'
+                    || (*b == b'-' && bytes.get(i + 1) != Some(&b'>'))
+            })
         {
             i += 1;
         }
@@ -463,7 +479,12 @@ impl<'a> Lexer<'a> {
         i += 1;
         while bytes
             .get(i)
-            .is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+            .is_some_and(|b| {
+                b.is_ascii_uppercase()
+                    || b.is_ascii_digit()
+                    || *b == b'_'
+                    || (*b == b'-' && bytes.get(i + 1) != Some(&b'>'))
+            })
         {
             i += 1;
         }
@@ -735,6 +756,7 @@ struct LarkParser {
     tokens: Vec<Tok>,
     pos: usize,
     source: String,
+    depth: usize,
 }
 
 impl LarkParser {
@@ -743,6 +765,7 @@ impl LarkParser {
             tokens: Lexer::new(source).lex()?,
             pos: 0,
             source: source.to_owned(),
+            depth: 0,
         })
     }
 
@@ -993,18 +1016,18 @@ impl LarkParser {
     fn parse_expansions(&mut self, def_col: usize, in_group: bool) -> Result<Expansions> {
         let mut aliases = Vec::new();
         aliases.push(self.parse_alias(def_col, in_group)?);
-        while self.match_vbar(in_group) {
+        while self.match_vbar() {
             aliases.push(self.parse_alias(def_col, in_group)?);
         }
         Ok(Expansions(aliases))
     }
 
-    fn match_vbar(&mut self, in_group: bool) -> bool {
+    fn match_vbar(&mut self) -> bool {
         if matches!(self.peek().kind, TokKind::VBar) {
             self.advance();
             return true;
         }
-        if !in_group && matches!(self.peek().kind, TokKind::Newline) {
+        if matches!(self.peek().kind, TokKind::Newline) {
             let mut idx = self.pos;
             while matches!(self.tokens[idx].kind, TokKind::Newline) {
                 idx += 1;
@@ -1134,10 +1157,14 @@ impl LarkParser {
         ) {
             return false;
         }
-        matches!(
-            self.tokens.get(idx + 1).map(|t| &t.kind),
-            Some(TokKind::Colon | TokKind::Dot | TokKind::DoubleColon | TokKind::LBrace | TokKind::LBracket)
-        )
+        match self.tokens.get(idx + 1).map(|t| &t.kind) {
+            Some(TokKind::Colon | TokKind::Dot | TokKind::DoubleColon | TokKind::LBracket) => true,
+            Some(TokKind::LBrace) => !matches!(
+                self.tokens.get(idx + 2).map(|t| &t.kind),
+                Some(TokKind::Comma | TokKind::Number(_))
+            ),
+            _ => false,
+        }
     }
 
     fn parse_expr(&mut self, def_col: usize, in_group: bool) -> Result<Expr> {
@@ -1160,6 +1187,11 @@ impl LarkParser {
                 } else {
                     Some(min)
                 };
+                if let Some(upper) = max
+                    && upper < min
+                {
+                    return Err(self.error_here("range maximum is less than minimum"));
+                }
                 range = Some(QuantRange { min, max });
             }
             TokKind::LBrace => {
@@ -1204,23 +1236,62 @@ impl LarkParser {
         }
     }
 
+    fn with_nesting<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_LARK_DEPTH {
+            return Err(self.error_here(format!(
+                "custom tool Lark grammar exceeds maximum nesting depth ({MAX_LARK_DEPTH})"
+            )));
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
+    }
+
     fn parse_atom(&mut self, def_col: usize, _in_group: bool) -> Result<Atom> {
         let mut negated = false;
         if matches!(self.peek().kind, TokKind::Tilde) {
             self.advance();
             negated = true;
         }
+        if negated {
+            if self.depth >= MAX_LARK_DEPTH {
+                return Err(self.error_here(format!(
+                    "custom tool Lark grammar exceeds maximum nesting depth ({MAX_LARK_DEPTH})"
+                )));
+            }
+            self.depth += 1;
+        }
+        let result = self.parse_atom_body(def_col);
+        if negated {
+            self.depth -= 1;
+        }
+        let atom = result?;
+        if negated {
+            Ok(Atom::Not(Box::new(atom)))
+        } else {
+            Ok(atom)
+        }
+    }
+
+    fn parse_atom_body(&mut self, def_col: usize) -> Result<Atom> {
         let atom = match self.peek().kind.clone() {
             TokKind::LParen => {
                 self.advance();
-                let expansions = self.parse_expansions(def_col, true)?;
-                self.expect(TokKind::RParen)?;
+                let expansions = self.with_nesting(|parser| {
+                    let expansions = parser.parse_expansions(def_col, true)?;
+                    parser.expect(TokKind::RParen)?;
+                    Ok(expansions)
+                })?;
                 Atom::Group(expansions)
             }
             TokKind::LBracket => {
                 self.advance();
-                let expansions = self.parse_expansions(def_col, true)?;
-                self.expect(TokKind::RBracket)?;
+                let expansions = self.with_nesting(|parser| {
+                    let expansions = parser.parse_expansions(def_col, true)?;
+                    parser.expect(TokKind::RBracket)?;
+                    Ok(expansions)
+                })?;
                 Atom::Maybe(expansions)
             }
             TokKind::StringLit { raw, decoded } => {
@@ -1284,11 +1355,7 @@ impl LarkParser {
             }
             _ => return Err(self.error_here("expected expression atom")),
         };
-        if negated {
-            Ok(Atom::Not(Box::new(atom)))
-        } else {
-            Ok(atom)
-        }
+        Ok(atom)
     }
 }
 
@@ -1305,6 +1372,12 @@ fn regex_can_be_empty(pattern: &str, flags: &str) -> Result<bool> {
     Ok(builder.is_nullable(id))
 }
 
+#[derive(Clone, Copy)]
+enum TerminalSource {
+    Ast(usize),
+    Extra(usize),
+}
+
 struct Rewriter<'a> {
     ast: GrammarAst,
     close_delimiter: ParameterClose<'a>,
@@ -1313,7 +1386,8 @@ struct Rewriter<'a> {
     upper: String,
     rule_names: HashSet<String>,
     terminal_names: HashSet<String>,
-    imported_names: HashSet<String>,
+    imported_sources: HashMap<String, String>,
+    terminal_def_index: HashMap<String, TerminalSource>,
     rewritten_rules: HashMap<String, RuleDef>,
     rule_order: Vec<String>,
     extra_terminals: Vec<TerminalDef>,
@@ -1325,9 +1399,16 @@ struct Rewriter<'a> {
     close_terminal_cache: HashMap<String, String>,
     closed_rule_cache: HashMap<String, String>,
     generated_lines: Vec<String>,
+    generated_bytes: usize,
     close_terminal_index: usize,
+    seq_rule_index: usize,
     u_start_name: String,
     skip_opt: Option<String>,
+    overlap_builder: RegexBuilder,
+    overlap_any_bytes: Option<ExprRef>,
+    terminal_expr_memo: HashMap<String, Option<ExprRef>>,
+    overlap_steps: usize,
+    overlap_dfa_checks: usize,
 }
 
 impl<'a> Rewriter<'a> {
@@ -1347,7 +1428,8 @@ impl<'a> Rewriter<'a> {
             upper,
             rule_names: HashSet::new(),
             terminal_names: HashSet::new(),
-            imported_names: HashSet::new(),
+            imported_sources: HashMap::new(),
+            terminal_def_index: HashMap::new(),
             rewritten_rules: HashMap::new(),
             rule_order: Vec::new(),
             extra_terminals: Vec::new(),
@@ -1359,10 +1441,40 @@ impl<'a> Rewriter<'a> {
             close_terminal_cache: HashMap::new(),
             closed_rule_cache: HashMap::new(),
             generated_lines: Vec::new(),
+            generated_bytes: 0,
             close_terminal_index: 0,
+            seq_rule_index: 0,
             u_start_name,
             skip_opt: None,
+            overlap_builder: RegexBuilder::new(),
+            overlap_any_bytes: None,
+            terminal_expr_memo: HashMap::new(),
+            overlap_steps: 0,
+            overlap_dfa_checks: 0,
         }
+    }
+
+    fn check_budget(&self, additional: usize) -> Result<()> {
+        if self.generated_bytes.saturating_add(additional) > MAX_GRAMMAR_BYTES {
+            return Err(grammar_err(format!(
+                "rewritten custom tool Lark grammar exceeds {MAX_GRAMMAR_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+
+    fn push_generated_line(&mut self, line: String) -> Result<()> {
+        self.check_budget(line.len())?;
+        self.generated_bytes += line.len();
+        self.generated_lines.push(line);
+        Ok(())
+    }
+
+    fn emit_seq_rule(&mut self, body: String) -> Result<String> {
+        let name = format!("{}_seq_{}", self.lower, self.seq_rule_index);
+        self.seq_rule_index += 1;
+        self.push_generated_line(format!("{name}: {body}\n"))?;
+        Ok(name)
     }
 
     fn rewrite(mut self) -> Result<String> {
@@ -1370,36 +1482,53 @@ impl<'a> Rewriter<'a> {
         self.normalize_rules()?;
         self.compute_nullability()?;
         self.skip_opt = self.build_skip_opt();
-        self.emit_empty_close();
+        self.emit_empty_close()?;
         let start_name = self.u_start_name.clone();
         let closed_start = self.ensure_closed_rule(&start_name)?;
-        self.generated_lines
-            .push(format!("start: {closed_start}\n"));
+        self.push_generated_line(format!("start: {closed_start}\n"))?;
 
         let mut out = String::new();
+        let ignore_intersection = !self.ast.ignores.is_empty() && self.forbid_expr.is_some();
+        if ignore_intersection {
+            push_out(&mut out, "%llguidance {\"ignore_once\": true}\n")?;
+        }
         self.emit_imports(&mut out)?;
         for declare in &self.ast.declares {
-            out.push_str(declare);
-            out.push('\n');
+            push_out(&mut out, declare)?;
+            push_out(&mut out, "\n")?;
         }
-        for ignore in &self.ast.ignores {
-            out.push_str(&format!("%ignore {}\n", render_expansions(ignore)));
+        if !ignore_intersection {
+            for ignore in &self.ast.ignores {
+                let line = format!("%ignore {}\n", render_expansions(ignore));
+                push_out(&mut out, &line)?;
+            }
         }
         if let Some(forbid_expr) = &self.forbid_expr {
-            out.push_str(&format!(
+            let line = format!(
                 "{}_NO_DELIM: /(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/)\n",
                 self.upper
-            ));
+            );
+            push_out(&mut out, &line)?;
         }
         for terminal in &self.ast.terminals {
-            self.emit_terminal_def(&mut out, terminal);
+            self.emit_terminal_def(&mut out, terminal)?;
         }
         for terminal in &self.extra_terminals {
-            self.emit_terminal_def(&mut out, terminal);
+            self.emit_terminal_def(&mut out, terminal)?;
+        }
+        if ignore_intersection {
+            let combined = self
+                .combined_ignore_expr()
+                .expect("non-empty ignores have a combined expression");
+            let line = format!(
+                "{}_SKIP_RUN: ((({combined})+) & /(?s:.+)/ & {}_NO_DELIM)\n%ignore {}_SKIP_RUN\n",
+                self.upper, self.upper, self.upper
+            );
+            push_out(&mut out, &line)?;
         }
         for name in &self.rule_order {
             let rule = self.rewritten_rules.get(name).unwrap();
-            out.push_str(&format!(
+            let line = format!(
                 "{}{}{}: {}\n",
                 rule.modifiers,
                 rule.name,
@@ -1407,10 +1536,11 @@ impl<'a> Rewriter<'a> {
                     .as_ref()
                     .map_or_else(String::new, |p| format!(".{p}")),
                 render_expansions(&rule.expansions),
-            ));
+            );
+            push_out(&mut out, &line)?;
         }
         for line in &self.generated_lines {
-            out.push_str(line);
+            push_out(&mut out, line)?;
         }
         Ok(out)
     }
@@ -1429,35 +1559,44 @@ impl<'a> Rewriter<'a> {
                 "custom tool Lark grammar requires a 'start' rule",
             ));
         }
-        for terminal in &self.ast.terminals {
+        for (index, terminal) in self.ast.terminals.iter().enumerate() {
             if !self.terminal_names.insert(terminal.name.clone()) {
                 return Err(grammar_err(format!(
                     "custom tool Lark grammar has duplicate terminal {:?}",
                     terminal.name
                 )));
             }
+            self.terminal_def_index
+                .insert(terminal.name.clone(), TerminalSource::Ast(index));
         }
         for import in &self.ast.imports {
-            let locals: Vec<String> = if let Some(names) = &import.names {
-                names.clone()
+            let base = import.path.trim_start_matches('.');
+            let entries: Vec<(String, String)> = if let Some(names) = &import.names {
+                names
+                    .iter()
+                    .map(|name| (name.clone(), format!("{base}.{name}")))
+                    .collect()
             } else if let Some(alias) = &import.alias {
-                vec![alias.clone()]
+                vec![(alias.clone(), base.to_owned())]
             } else {
-                vec![import
-                    .path
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned()]
+                vec![(
+                    import
+                        .path
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    base.to_owned(),
+                )]
             };
-            for local in locals {
+            for (local, source) in entries {
                 if !self.terminal_names.insert(local.clone()) {
                     return Err(grammar_err(format!(
                         "custom tool Lark grammar has duplicate terminal {:?}",
                         local
                     )));
                 }
-                self.imported_names.insert(local);
+                self.imported_sources.insert(local, source);
             }
         }
         Ok(())
@@ -1588,6 +1727,8 @@ impl<'a> Rewriter<'a> {
             priority: None,
             expansions,
         });
+        self.terminal_def_index
+            .insert(name.clone(), TerminalSource::Extra(index));
         self.hoist_cache.insert(key, name.clone());
         name
     }
@@ -1613,7 +1754,7 @@ impl<'a> Rewriter<'a> {
             )?;
             self.terminal_nullable.insert(name, value);
         }
-        for imported in &self.imported_names {
+        for imported in self.imported_sources.keys() {
             self.terminal_nullable.insert(imported.clone(), false);
         }
 
@@ -1645,7 +1786,7 @@ impl<'a> Rewriter<'a> {
         memo: &mut HashMap<String, bool>,
         visiting: &mut HashSet<String>,
     ) -> Result<bool> {
-        if self.imported_names.contains(name) {
+        if self.imported_sources.contains_key(name) {
             return Ok(false);
         }
         if let Some(value) = memo.get(name) {
@@ -1752,7 +1893,7 @@ impl<'a> Rewriter<'a> {
                 }
                 Value::LiteralRange { .. } => Ok(false),
                 Value::Name(name) => {
-                    if defs.contains_key(name) || self.imported_names.contains(name) {
+                    if defs.contains_key(name) || self.imported_sources.contains_key(name) {
                         self.eval_terminal(name, defs, memo, visiting)
                     } else {
                         Ok(false)
@@ -1826,7 +1967,7 @@ impl<'a> Rewriter<'a> {
         }
     }
 
-    fn build_skip_opt(&self) -> Option<String> {
+    fn combined_ignore_expr(&self) -> Option<String> {
         if self.ast.ignores.is_empty() {
             return None;
         }
@@ -1836,8 +1977,16 @@ impl<'a> Rewriter<'a> {
             .iter()
             .map(|expansions| format!("({})", render_expansions(expansions)))
             .collect();
-        let combined = parts.join(" | ");
-        Some(format!("({combined})*"))
+        Some(parts.join(" | "))
+    }
+
+    fn build_skip_opt(&self) -> Option<String> {
+        let combined = self.combined_ignore_expr()?;
+        if self.forbid_expr.is_some() {
+            Some(format!("((({combined})*) & {}_NO_DELIM)", self.upper))
+        } else {
+            Some(format!("({combined})*"))
+        }
     }
 
     fn emit_imports(&self, out: &mut String) -> Result<()> {
@@ -1845,15 +1994,18 @@ impl<'a> Rewriter<'a> {
         for import in &self.ast.imports {
             if self.forbid_expr.is_none() {
                 if let Some(names) = &import.names {
-                    out.push_str(&format!(
+                    let line = format!(
                         "%import {} ({})\n",
                         import.path,
                         names.join(", ")
-                    ));
+                    );
+                    push_out(out, &line)?;
                 } else if let Some(alias) = &import.alias {
-                    out.push_str(&format!("%import {} -> {alias}\n", import.path));
+                    let line = format!("%import {} -> {alias}\n", import.path);
+                    push_out(out, &line)?;
                 } else {
-                    out.push_str(&format!("%import {}\n", import.path));
+                    let line = format!("%import {}\n", import.path);
+                    push_out(out, &line)?;
                 }
                 continue;
             }
@@ -1861,11 +2013,13 @@ impl<'a> Rewriter<'a> {
                 for name in names {
                     let alias = format!("{}_IMP_{counter}_{name}", self.upper);
                     counter += 1;
-                    out.push_str(&format!("%import {}.{} -> {alias}\n", import.path, name));
-                    out.push_str(&format!(
+                    let import_line = format!("%import {}.{} -> {alias}\n", import.path, name);
+                    push_out(out, &import_line)?;
+                    let alias_line = format!(
                         "{name}: ({alias}) & {}_NO_DELIM\n",
                         self.upper
-                    ));
+                    );
+                    push_out(out, &alias_line)?;
                 }
             } else {
                 let local = import.alias.clone().unwrap_or_else(|| {
@@ -1878,60 +2032,64 @@ impl<'a> Rewriter<'a> {
                 });
                 let alias = format!("{}_IMP_{counter}_{local}", self.upper);
                 counter += 1;
-                out.push_str(&format!("%import {} -> {alias}\n", import.path));
-                out.push_str(&format!(
+                let import_line = format!("%import {} -> {alias}\n", import.path);
+                push_out(out, &import_line)?;
+                let alias_line = format!(
                     "{local}: ({alias}) & {}_NO_DELIM\n",
                     self.upper
-                ));
+                );
+                push_out(out, &alias_line)?;
             }
         }
         Ok(())
     }
 
-    fn emit_terminal_def(&self, out: &mut String, terminal: &TerminalDef) {
+    fn emit_terminal_def(&self, out: &mut String, terminal: &TerminalDef) -> Result<()> {
         let expr = render_expansions(&terminal.expansions);
         let priority = terminal
             .priority
             .as_ref()
             .map_or_else(String::new, |p| format!(".{p}"));
-        if self.forbid_expr.is_some() {
-            out.push_str(&format!(
+        let line = if self.forbid_expr.is_some() {
+            format!(
                 "{}{priority}: ({expr}) & {}_NO_DELIM\n",
                 terminal.name, self.upper
-            ));
+            )
         } else {
-            out.push_str(&format!("{}{priority}: ({expr})\n", terminal.name));
-        }
+            format!("{}{priority}: ({expr})\n", terminal.name)
+        };
+        push_out(out, &line)
     }
 
-    fn emit_empty_close(&mut self) {
+    fn emit_empty_close(&mut self) -> Result<()> {
         let empty_close = format!("{}_empty_close", self.lower);
         match (self.close_delimiter, self.skip_opt.as_deref()) {
             (ParameterClose::Text(close), Some(skip)) => {
                 let close_lit = serde_json::to_string(close).unwrap();
-                self.generated_lines.push(format!(
+                self.push_generated_line(format!(
                     "{}_EMPTY_CLOSE: ({skip})\n{empty_close}[suffix={close_lit}]: {}_EMPTY_CLOSE\n",
                     self.upper, self.upper
-                ));
+                ))?;
             }
             (ParameterClose::Text(close), None) => {
                 let close_lit = serde_json::to_string(close).unwrap();
-                self.generated_lines.push(format!("{empty_close}: {close_lit}\n"));
+                self.push_generated_line(format!("{empty_close}: {close_lit}\n"))?;
             }
             (ParameterClose::Dsml(id, tail), Some(skip)) => {
                 let tail_lit = serde_json::to_string(tail).unwrap();
-                self.generated_lines.push(format!(
+                self.push_generated_line(format!(
                     "{}_EMPTY_CLOSE: ({skip}) \"</\"\n{empty_close}: {}_EMPTY_CLOSE <[{id}]> {tail_lit}\n",
                     self.upper, self.upper
-                ));
+                ))?;
             }
             (ParameterClose::Dsml(id, tail), None) => {
                 let tail_lit = serde_json::to_string(tail).unwrap();
-                self.generated_lines.push(format!(
+                self.push_generated_line(format!(
                     "{empty_close}: \"</\" <[{id}]> {tail_lit}\n"
-                ));
+                ))?;
             }
         }
+        Ok(())
     }
 
     fn ensure_closed_rule(&mut self, emitted_name: &str) -> Result<String> {
@@ -1951,20 +2109,23 @@ impl<'a> Rewriter<'a> {
             )));
         };
         let body = self.close_expansions(&rule.expansions)?;
-        self.generated_lines
-            .push(format!("{closed_name}: {body}\n"));
+        self.push_generated_line(format!("{closed_name}: {body}\n"))?;
         Ok(closed_name)
     }
 
     fn close_expansions(&mut self, expansions: &Expansions) -> Result<String> {
         let mut alternatives = Vec::new();
+        let mut alt_bytes = 0usize;
         for alias in &expansions.0 {
             if alias.conjuncts.len() != 1 {
                 return Err(grammar_err(
                     "conjunction '&' is only supported inside terminal definitions",
                 ));
             }
-            alternatives.push(self.close_expansion(&alias.conjuncts[0].0)?);
+            let alternative = self.close_expansion(&alias.conjuncts[0].0)?;
+            alt_bytes = alt_bytes.saturating_add(alternative.len());
+            self.check_budget(alt_bytes)?;
+            alternatives.push(alternative);
         }
         Ok(alternatives.join(" | "))
     }
@@ -1973,32 +2134,66 @@ impl<'a> Rewriter<'a> {
         if exprs.is_empty() {
             return Ok(format!("{}_empty_close", self.lower));
         }
-        let mut branches = Vec::new();
-        for i in 0..exprs.len() {
-            let suffix_nullable = exprs[i + 1..]
-                .iter()
-                .try_fold(true, |acc, expr| -> Result<bool> {
-                    if !acc {
-                        return Ok(false);
-                    }
-                    Ok(self.rule_expr_nullable(expr)?)
-                })?;
-            if !suffix_nullable {
-                continue;
-            }
-            let close = self.close_expr(&exprs[i])?;
-            if i == 0 {
-                branches.push(close);
-            } else {
-                let prefix = exprs[..i]
-                    .iter()
-                    .map(render_expr)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                branches.push(format!("{prefix} ({close})"));
-            }
+        if exprs.len() == 1 {
+            return self.close_expr(&exprs[0]);
         }
-        Ok(branches.join(" | "))
+        let n = exprs.len();
+        let mut suffix_nullable = vec![false; n];
+        suffix_nullable[n - 1] = true;
+        for i in (0..n - 1).rev() {
+            suffix_nullable[i] =
+                suffix_nullable[i + 1] && self.rule_expr_nullable(&exprs[i + 1])?;
+        }
+        let k = suffix_nullable
+            .iter()
+            .position(|&nullable| nullable)
+            .unwrap_or(n - 1);
+        let mut prefix = String::new();
+        for (index, expr) in exprs[..k].iter().enumerate() {
+            if index > 0 {
+                prefix.push(' ');
+            }
+            prefix.push_str(&render_expr(expr));
+            self.check_budget(prefix.len())?;
+        }
+        if k == n - 1 {
+            let close = self.close_expr(&exprs[n - 1])?;
+            if prefix.is_empty() {
+                self.check_budget(close.len())?;
+                return Ok(close);
+            }
+            self.check_budget(prefix.len().saturating_add(close.len()).saturating_add(3))?;
+            return Ok(format!("{prefix} ({close})"));
+        }
+        let last_close = self.close_expr(&exprs[n - 1])?;
+        let mut next_rule = self.emit_seq_rule(last_close)?;
+        for i in (k + 1..n - 1).rev() {
+            let item = render_expr(&exprs[i]);
+            let close_i = self.close_expr(&exprs[i])?;
+            self.check_budget(
+                item.len()
+                    .saturating_add(close_i.len())
+                    .saturating_add(next_rule.len())
+                    .saturating_add(6),
+            )?;
+            next_rule = self.emit_seq_rule(format!("{item} {next_rule} | ({close_i})"))?;
+        }
+        let item_k = render_expr(&exprs[k]);
+        let close_k = self.close_expr(&exprs[k])?;
+        let tail = format!("{item_k} {next_rule} | ({close_k})");
+        if prefix.is_empty() {
+            self.check_budget(tail.len())?;
+            Ok(tail)
+        } else {
+            let tail_rule = self.emit_seq_rule(tail)?;
+            self.check_budget(
+                prefix
+                    .len()
+                    .saturating_add(tail_rule.len())
+                    .saturating_add(1),
+            )?;
+            Ok(format!("{prefix} {tail_rule}"))
+        }
     }
 
     fn close_expr(&mut self, expr: &Expr) -> Result<String> {
@@ -2060,11 +2255,9 @@ impl<'a> Rewriter<'a> {
                     self.lower
                 ))
             }
-            Atom::Not(inner) => {
-                // Normalization hoists rule-position negation into a terminal.
-                let _ = inner;
-                Ok(format!("{}_empty_close", self.lower))
-            }
+            Atom::Not(_) => Err(grammar_err(
+                "unexpected unhoisted negation atom in custom tool Lark rewrite",
+            )),
             Atom::Value(value) => match value {
                 Value::Name(name) => {
                     if self.rewritten_rules.contains_key(name) {
@@ -2103,18 +2296,32 @@ impl<'a> Rewriter<'a> {
         let upper_name = format!("{}_CLOSE_T_{index}", self.upper);
         let rule_name = format!("{}_close_r_{index}", self.lower);
         let skip = self.skip_opt.as_deref().unwrap_or("");
+        let intersect_skip = self.skip_opt.is_some() && self.forbid_expr.is_some();
+        let no_delim = format!("{}_NO_DELIM", self.upper);
         match self.close_delimiter {
             ParameterClose::Text(close) => {
                 let close_lit = serde_json::to_string(close).unwrap();
-                self.generated_lines.push(format!(
-                    "{upper_name}: {terminal_name} {skip}\n{rule_name}[suffix={close_lit}]: {upper_name}\n"
-                ));
+                if intersect_skip {
+                    self.push_generated_line(format!(
+                        "{upper_name}: ({terminal_name} {skip}) & {no_delim}\n{rule_name}[suffix={close_lit}]: {upper_name}\n"
+                    ))?;
+                } else {
+                    self.push_generated_line(format!(
+                        "{upper_name}: {terminal_name} {skip}\n{rule_name}[suffix={close_lit}]: {upper_name}\n"
+                    ))?;
+                }
             }
             ParameterClose::Dsml(id, tail) => {
                 let tail_lit = serde_json::to_string(tail).unwrap();
-                self.generated_lines.push(format!(
-                    "{upper_name}: {terminal_name} {skip} \"</\"\n{rule_name}: {upper_name} <[{id}]> {tail_lit}\n"
-                ));
+                if intersect_skip {
+                    self.push_generated_line(format!(
+                        "{upper_name}: (({terminal_name} {skip}) & {no_delim}) \"</\"\n{rule_name}: {upper_name} <[{id}]> {tail_lit}\n"
+                    ))?;
+                } else {
+                    self.push_generated_line(format!(
+                        "{upper_name}: {terminal_name} {skip} \"</\"\n{rule_name}: {upper_name} <[{id}]> {tail_lit}\n"
+                    ))?;
+                }
             }
         }
         self.close_terminal_cache
@@ -2136,7 +2343,7 @@ impl<'a> Rewriter<'a> {
         needed
     }
 
-    fn compute_terminal_needs_fused_close(&self, terminal_name: &str) -> bool {
+    fn compute_terminal_needs_fused_close(&mut self, terminal_name: &str) -> bool {
         if self.skip_opt.is_some() {
             return true;
         }
@@ -2146,137 +2353,204 @@ impl<'a> Rewriter<'a> {
         }) else {
             return false;
         };
-        if self.imported_names.contains(terminal_name) {
-            return !matches!(terminal_name, "LF" | "CR");
-        }
-        let mut defs: HashMap<&str, &Expansions> = HashMap::new();
-        for t in &self.ast.terminals {
-            defs.insert(t.name.as_str(), &t.expansions);
-        }
-        for t in &self.extra_terminals {
-            defs.insert(t.name.as_str(), &t.expansions);
+        if let Some(source_path) = self.imported_sources.get(terminal_name) {
+            return !matches!(source_path.as_str(), "common.LF" | "common.CR");
         }
         let mut visiting = HashSet::new();
-        let Some(t_ast) = self.terminal_name_to_regex_ast(terminal_name, &defs, &mut visiting)
-        else {
+        let Some(t_ref) = self.terminal_name_to_expr_ref(terminal_name, &mut visiting) else {
             return true;
         };
+        let any_bytes = if let Some(any_bytes) = self.overlap_any_bytes {
+            any_bytes
+        } else {
+            let Ok(any_bytes) = self.overlap_builder.mk_regex("(?s:.*)") else {
+                return true;
+            };
+            self.overlap_any_bytes = Some(any_bytes);
+            any_bytes
+        };
+        if self.overlap_builder.exprset().len() > MAX_OVERLAP_EXPRSET_LEN {
+            return true;
+        }
         let overlap = RegexAst::And(vec![
-            t_ast.clone(),
+            RegexAst::ExprRef(t_ref),
             RegexAst::Concat(vec![
-                t_ast,
+                RegexAst::ExprRef(t_ref),
                 RegexAst::ByteLiteral(vec![first_close_byte]),
-                RegexAst::Regex("(?s:.*)".to_owned()),
+                RegexAst::ExprRef(any_bytes),
             ]),
         ]);
-        let mut builder = RegexBuilder::new();
-        let Ok(expr_ref) = builder.mk(&overlap) else {
+        let Ok(overlap_ref) = self.overlap_builder.mk(&overlap) else {
             return true;
         };
-        let Ok(mut rx) = builder.into_regex_limited(expr_ref, 100_000) else {
+        if overlap_ref == ExprRef::NO_MATCH {
+            return false;
+        }
+        if self.overlap_dfa_checks >= MAX_OVERLAP_DFA_CHECKS {
             return true;
-        };
-        !rx.always_empty()
+        }
+        self.overlap_dfa_checks += 1;
+        match self.overlap_builder.to_regex_limited(overlap_ref, 100_000) {
+            Ok(mut rx) => !rx.always_empty(),
+            Err(_) => true,
+        }
     }
 
-    fn terminal_name_to_regex_ast<'b>(
-        &self,
-        name: &'b str,
-        defs: &HashMap<&'b str, &'b Expansions>,
-        visiting: &mut HashSet<&'b str>,
-    ) -> Option<RegexAst> {
-        if self.imported_names.contains(name) {
-            return match name {
-                "LF" => Some(RegexAst::Regex(r"\r?\n".to_owned())),
-                "CR" => Some(RegexAst::Literal("\r".to_owned())),
-                _ => None,
-            };
+    fn terminal_name_to_expr_ref(
+        &mut self,
+        name: &str,
+        visiting: &mut HashSet<String>,
+    ) -> Option<ExprRef> {
+        if let Some(&cached) = self.terminal_expr_memo.get(name) {
+            return cached;
         }
-        let expansions = *defs.get(name)?;
-        if !visiting.insert(name) {
+        if self.overlap_steps >= MAX_OVERLAP_STEPS
+            || self.overlap_builder.exprset().len() > MAX_OVERLAP_EXPRSET_LEN
+        {
             return None;
         }
-        let result = self.expansions_to_regex_ast(expansions, defs, visiting);
+        self.overlap_steps += 1;
+        if let Some(source_path) = self.imported_sources.get(name).cloned() {
+            let result = match source_path.as_str() {
+                "common.LF" => self
+                    .overlap_builder
+                    .mk(&RegexAst::Literal("\n".to_owned()))
+                    .ok(),
+                "common.CR" => self
+                    .overlap_builder
+                    .mk(&RegexAst::Literal("\r".to_owned()))
+                    .ok(),
+                _ => None,
+            };
+            self.terminal_expr_memo.insert(name.to_owned(), result);
+            return result;
+        }
+        let source = self.terminal_def_index.get(name).copied()?;
+        let expansions = match source {
+            TerminalSource::Ast(index) => self.ast.terminals[index].expansions.clone(),
+            TerminalSource::Extra(index) => self.extra_terminals[index].expansions.clone(),
+        };
+        if !visiting.insert(name.to_owned()) {
+            return None;
+        }
+        let result = self.expansions_to_expr_ref(&expansions, visiting);
         visiting.remove(name);
+        self.terminal_expr_memo.insert(name.to_owned(), result);
         result
     }
 
-    fn expansions_to_regex_ast<'b>(
-        &self,
-        expansions: &'b Expansions,
-        defs: &HashMap<&'b str, &'b Expansions>,
-        visiting: &mut HashSet<&'b str>,
-    ) -> Option<RegexAst> {
+    fn expansions_to_expr_ref(
+        &mut self,
+        expansions: &Expansions,
+        visiting: &mut HashSet<String>,
+    ) -> Option<ExprRef> {
+        if self.overlap_steps >= MAX_OVERLAP_STEPS
+            || self.overlap_builder.exprset().len() > MAX_OVERLAP_EXPRSET_LEN
+        {
+            return None;
+        }
+        self.overlap_steps += 1;
         let mut alts = Vec::with_capacity(expansions.0.len());
         for alias in &expansions.0 {
             let mut conjuncts = Vec::with_capacity(alias.conjuncts.len());
             for expansion in &alias.conjuncts {
                 let mut seq = Vec::with_capacity(expansion.0.len());
                 for expr in &expansion.0 {
-                    seq.push(self.expr_to_regex_ast(expr, defs, visiting)?);
+                    seq.push(RegexAst::ExprRef(self.expr_to_expr_ref(expr, visiting)?));
                 }
-                conjuncts.push(RegexAst::Concat(seq));
+                let Ok(conjunct) = self.overlap_builder.mk(&RegexAst::Concat(seq)) else {
+                    return None;
+                };
+                conjuncts.push(conjunct);
             }
-            if conjuncts.len() == 1 {
-                alts.push(conjuncts.pop().unwrap());
+            let alias_ref = if conjuncts.len() == 1 {
+                conjuncts.pop().unwrap()
             } else {
-                alts.push(RegexAst::And(conjuncts));
-            }
+                let ast = RegexAst::And(
+                    conjuncts
+                        .iter()
+                        .map(|&conjunct| RegexAst::ExprRef(conjunct))
+                        .collect(),
+                );
+                self.overlap_builder.mk(&ast).ok()?
+            };
+            alts.push(alias_ref);
         }
         if alts.len() == 1 {
-            Some(alts.pop().unwrap())
+            alts.pop()
         } else {
-            Some(RegexAst::Or(alts))
+            let ast = RegexAst::Or(
+                alts.iter()
+                    .map(|&alternative| RegexAst::ExprRef(alternative))
+                    .collect(),
+            );
+            self.overlap_builder.mk(&ast).ok()
         }
     }
 
-    fn expr_to_regex_ast<'b>(
-        &self,
-        expr: &'b Expr,
-        defs: &HashMap<&'b str, &'b Expansions>,
-        visiting: &mut HashSet<&'b str>,
-    ) -> Option<RegexAst> {
-        let inner = self.atom_to_regex_ast(&expr.atom, defs, visiting)?;
+    fn expr_to_expr_ref(
+        &mut self,
+        expr: &Expr,
+        visiting: &mut HashSet<String>,
+    ) -> Option<ExprRef> {
+        if self.overlap_steps >= MAX_OVERLAP_STEPS
+            || self.overlap_builder.exprset().len() > MAX_OVERLAP_EXPRSET_LEN
+        {
+            return None;
+        }
+        self.overlap_steps += 1;
+        let inner = self.atom_to_expr_ref(&expr.atom, visiting)?;
         if let Some(op) = expr.op {
-            return Some(match op {
-                '?' => RegexAst::Repeat(Box::new(inner), 0, 1),
-                '*' => RegexAst::Repeat(Box::new(inner), 0, u32::MAX),
-                '+' => RegexAst::Repeat(Box::new(inner), 1, u32::MAX),
-                _ => inner,
-            });
+            let ast = match op {
+                '?' => RegexAst::Repeat(Box::new(RegexAst::ExprRef(inner)), 0, 1),
+                '*' => RegexAst::Repeat(Box::new(RegexAst::ExprRef(inner)), 0, u32::MAX),
+                '+' => RegexAst::Repeat(Box::new(RegexAst::ExprRef(inner)), 1, u32::MAX),
+                _ => return Some(inner),
+            };
+            return self.overlap_builder.mk(&ast).ok();
         }
         if let Some(range) = expr.range {
-            return Some(RegexAst::Repeat(
-                Box::new(inner),
+            let ast = RegexAst::Repeat(
+                Box::new(RegexAst::ExprRef(inner)),
                 range.min,
                 range.max.unwrap_or(u32::MAX),
-            ));
+            );
+            return self.overlap_builder.mk(&ast).ok();
         }
         Some(inner)
     }
 
-    fn atom_to_regex_ast<'b>(
-        &self,
-        atom: &'b Atom,
-        defs: &HashMap<&'b str, &'b Expansions>,
-        visiting: &mut HashSet<&'b str>,
-    ) -> Option<RegexAst> {
+    fn atom_to_expr_ref(
+        &mut self,
+        atom: &Atom,
+        visiting: &mut HashSet<String>,
+    ) -> Option<ExprRef> {
+        if self.overlap_steps >= MAX_OVERLAP_STEPS
+            || self.overlap_builder.exprset().len() > MAX_OVERLAP_EXPRSET_LEN
+        {
+            return None;
+        }
+        self.overlap_steps += 1;
         match atom {
-            Atom::Group(expansions) => self.expansions_to_regex_ast(expansions, defs, visiting),
-            Atom::Maybe(expansions) => Some(RegexAst::Repeat(
-                Box::new(self.expansions_to_regex_ast(expansions, defs, visiting)?),
-                0,
-                1,
-            )),
-            Atom::Not(inner) => Some(RegexAst::Not(Box::new(
-                self.atom_to_regex_ast(inner, defs, visiting)?,
-            ))),
+            Atom::Group(expansions) => self.expansions_to_expr_ref(expansions, visiting),
+            Atom::Maybe(expansions) => {
+                let inner = self.expansions_to_expr_ref(expansions, visiting)?;
+                let ast = RegexAst::Repeat(Box::new(RegexAst::ExprRef(inner)), 0, 1);
+                self.overlap_builder.mk(&ast).ok()
+            }
+            Atom::Not(inner) => {
+                let inner = self.atom_to_expr_ref(inner, visiting)?;
+                let ast = RegexAst::Not(Box::new(RegexAst::ExprRef(inner)));
+                self.overlap_builder.mk(&ast).ok()
+            }
             Atom::Value(value) => match value {
                 Value::LiteralString { raw, decoded } => {
                     if raw.ends_with('i') {
                         None
                     } else {
-                        Some(RegexAst::Literal(decoded.clone()))
+                        self.overlap_builder
+                            .mk(&RegexAst::Literal(decoded.clone()))
+                            .ok()
                     }
                 }
                 Value::LiteralRegex { pattern, flags, .. } => {
@@ -2285,13 +2559,23 @@ impl<'a> Rewriter<'a> {
                     } else {
                         format!("(?{flags}){pattern}")
                     };
-                    Some(RegexAst::Regex(rx))
+                    self.overlap_builder.mk(&RegexAst::Regex(rx)).ok()
                 }
                 Value::LiteralRange { .. } => None,
-                Value::Name(name) => self.terminal_name_to_regex_ast(name.as_str(), defs, visiting),
+                Value::Name(name) => self.terminal_name_to_expr_ref(name.as_str(), visiting),
             },
         }
     }
+}
+
+fn push_out(out: &mut String, chunk: &str) -> Result<()> {
+    if out.len().saturating_add(chunk.len()) > MAX_GRAMMAR_BYTES {
+        return Err(grammar_err(format!(
+            "rewritten custom tool Lark grammar exceeds {MAX_GRAMMAR_BYTES} bytes"
+        )));
+    }
+    out.push_str(chunk);
+    Ok(())
 }
 
 fn repeat_expr(atom: &str, min: u32, max: Option<u32>) -> String {
@@ -2449,5 +2733,86 @@ LINE: /[^\\n]+/
             )
             .is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn terminal_dag_overlap_analysis_is_linear() {
+        let mut source = String::from("start: T30\nT0: \"a\"\n");
+        for index in 1..=30 {
+            source.push_str(&format!(
+                "T{index}: T{} | T{}\n",
+                index - 1,
+                index - 1
+            ));
+        }
+        let rewritten = rewrite_text(&source);
+        assert!(rewritten.contains("T30:"));
+        assert!(rewritten.contains("start: flare_close_c_start"));
+    }
+
+    #[test]
+    fn optional_chain_rewrite_enforces_grammar_budget() {
+        let source = format!("start:{}", " \"a\"?".repeat(15_000));
+        let error = rewrite_custom_lark_with_close(
+            &source,
+            ParameterClose::Text("</parameter>"),
+            &["</parameter>"],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("262144"), "{error}");
+    }
+
+    #[test]
+    fn deeply_nested_grammar_rejects_nesting_depth() {
+        let source = format!("start: {}\"a\"{}", "(".repeat(70), ")".repeat(70));
+        let error = rewrite_custom_lark_with_close(
+            &source,
+            ParameterClose::Text("</parameter>"),
+            &["</parameter>"],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("nesting depth"), "{error}");
+    }
+
+    #[test]
+    fn range_maximum_below_minimum_is_rejected() {
+        let error = rewrite_custom_lark_with_close(
+            "start: \"a\" ~ 2..0",
+            ParameterClose::Text("</parameter>"),
+            &["</parameter>"],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("maximum is less than minimum"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn hyphenated_identifiers_and_unspaced_arrows_rewrite() {
+        let rewritten = rewrite_text("start: my-rule\nmy-rule: MY-TOK\nMY-TOK: /a+/\n");
+        assert!(rewritten.contains("my-rule:"));
+        assert!(rewritten.contains("MY-TOK:"));
+        let rewritten = rewrite_text("start: item->my_item\nitem: \"a\"\n");
+        assert!(rewritten.contains("-> my_item"));
+        let rewritten = rewrite_text("%import common.LF->NL\nstart: \"a\" NL\n");
+        assert!(rewritten.contains("NL"));
+    }
+
+    #[test]
+    fn import_alias_uses_canonical_source_for_fused_close() {
+        for import in ["%import common.WS -> LF", "%import common.NEWLINE -> LF"] {
+            let source = format!("{import}\nstart: \"a\" LF?\n");
+            let rewritten = rewrite_text(&source);
+            assert!(
+                rewritten.contains("FLARE_CLOSE_CLOSE_T_"),
+                "{import}: fused close must be generated for alias LF"
+            );
+        }
+        let rewritten = rewrite_text("%import common.LF -> NL\nstart: \"a\" NL\n");
+        assert!(
+            !rewritten.contains("FLARE_CLOSE_CLOSE_T_"),
+            "common.LF alias must use the suffix-free path"
+        );
     }
 }

@@ -16,6 +16,14 @@ use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
+const QWEN_FORBIDDEN_DELIMITERS: &[&str] = &[
+    "</parameter>",
+    "<parameter=",
+    "</function>",
+    "</tool_call>",
+];
+const GLM_FORBIDDEN_DELIMITERS: &[&str] = &["</arg_value>", "</tool_call>"];
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ToolConstraint<'a> {
     Free,
@@ -3349,7 +3357,7 @@ impl GrammarCompiler {
                                     s_sub.clone(),
                                     &sb,
                                     ParameterClose::Text(close_param_str),
-                                    &["</parameter>", "<parameter=", "</function>", "</tool_call>"],
+                                    QWEN_FORBIDDEN_DELIMITERS,
                                 )?;
                                 subgrammars.push(g);
                                 rules.push_str(&format!("{pname}: {open_lit} {wrap} @{s_sub}\n"));
@@ -3395,25 +3403,20 @@ impl GrammarCompiler {
                     let pname = format!("qwen_param_{t_idx}_0");
                     let c_sub = format!("qwen_c_{t_idx}");
                     let close = ParameterClose::Text(close_param_str);
-                    let forbidden = [
-                        "</parameter>",
-                        "<parameter=",
-                        "</function>",
-                        "</tool_call>",
-                    ];
+                    let forbidden = QWEN_FORBIDDEN_DELIMITERS;
                     let g = if syntax == "lark" {
                         build_custom_lark_with_close_subgrammar(
                             c_sub.clone(),
                             source,
                             close,
-                            &forbidden,
+                            forbidden,
                         )?
                     } else {
                         build_custom_regex_with_close_subgrammar(
                             c_sub.clone(),
                             source,
                             close,
-                            &forbidden,
+                            forbidden,
                         )?
                     };
                     subgrammars.push(g);
@@ -3637,7 +3640,7 @@ impl GrammarCompiler {
                                     s_sub.clone(),
                                     &sb,
                                     ParameterClose::Text("</arg_value>"),
-                                    &["</arg_value>", "</tool_call>"],
+                                    GLM_FORBIDDEN_DELIMITERS,
                                 )?;
                                 subgrammars.push(g);
                                 rules.push_str(&format!("{pname}: {open_lit} @{s_sub}\n"));
@@ -3683,20 +3686,20 @@ impl GrammarCompiler {
                     let pname = format!("glm_param_{t_idx}_0");
                     let c_sub = format!("glm_c_{t_idx}");
                     let close = ParameterClose::Text("</arg_value>");
-                    let forbidden = ["</arg_value>", "</tool_call>"];
+                    let forbidden = GLM_FORBIDDEN_DELIMITERS;
                     let g = if syntax == "lark" {
                         build_custom_lark_with_close_subgrammar(
                             c_sub.clone(),
                             source,
                             close,
-                            &forbidden,
+                            forbidden,
                         )?
                     } else {
                         build_custom_regex_with_close_subgrammar(
                             c_sub.clone(),
                             source,
                             close,
-                            &forbidden,
+                            forbidden,
                         )?
                     };
                     subgrammars.push(g);
@@ -8483,6 +8486,379 @@ SOURCE: /[\s\S]+/
         assert!(
             error.to_string().contains("subgrammar"),
             "unexpected @subgrammar rejection: {error}"
+        );
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_handles_terminal_dags_and_optional_chains() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let mut dag = String::from("start: T30\nT0: \"a\"\n");
+        for index in 1..=30 {
+            dag.push_str(&format!(
+                "T{index}: T{} | T{}\n",
+                index - 1,
+                index - 1
+            ));
+        }
+        let dag: &'static str = Box::leak(dag.into_boxed_str());
+        let (_, env, plan) = qwen_custom_setup(0, "exec", "lark", dag, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "terminal DAG grammar must compile"
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &env,
+            &plan,
+            &qwen_wire(0, "exec", "a"),
+            "</tool_call>",
+            "terminal DAG",
+        );
+
+        let (_, env, plan) = qwen_custom_setup(
+            0,
+            "exec",
+            "lark",
+            "start: \"a\"? \"b\"? \"c\"? \"d\"?",
+            false,
+            true,
+            true,
+        );
+        for body in [
+            "",
+            "a",
+            "b",
+            "c",
+            "d",
+            "ab",
+            "ac",
+            "ad",
+            "bc",
+            "bd",
+            "cd",
+            "abc",
+            "abd",
+            "acd",
+            "bcd",
+            "abcd",
+        ] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("optional chain body={body:?}"),
+            );
+        }
+
+        let (_, env, plan) = qwen_custom_setup(
+            0,
+            "exec",
+            "lark",
+            "start: \"x\" \"y\" \"a\"? \"b\"?",
+            false,
+            true,
+            true,
+        );
+        for body in ["xy", "xya", "xyb", "xyab"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("mandatory prefix body={body:?}"),
+            );
+        }
+        for body in ["x", "y", "ab", "xay"] {
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "exec", body)),
+                "invalid body {body:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_intersects_ignore_spans_with_delimiters() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let source = "%ignore /[ \\t]+/\n%ignore /#[^\\n]*/\nstart: \"echo\" WORD\nWORD: /[a-z]+/\n";
+
+        let tok = byte_tokenizer_with(&["｜DSML｜"]);
+        let dsml_id = tok.token_to_id("｜DSML｜").unwrap();
+        let dsml_compiler = GrammarCompiler::new(
+            &tok,
+            320,
+            &[256, 257],
+            &[(dsml_id, "｜DSML｜".into())],
+        )
+        .unwrap();
+        let (dsml_cfg, dsml_env, dsml_plan) =
+            dsml_custom_setup(dsml_id, "", "exec", "lark", source, false, true);
+        let wire = dsml_wire("", "exec", "echo foo # comment");
+        assert_dsml_close_eos(
+            &dsml_compiler,
+            &dsml_env,
+            &dsml_plan,
+            "",
+            &wire,
+            dsml_id,
+            None,
+            "DSML ignore comment",
+        );
+        assert_dsml_pipeline_tool(
+            dsml_cfg,
+            &wire,
+            dsml_id,
+            None,
+            "exec",
+            "echo foo # comment",
+            "DSML ignore comment",
+        );
+        for body in ["echo # ｜DSML｜\nfoo", "echo foo # ｜DSML｜"] {
+            let wire = dsml_wire("", "exec", body);
+            assert!(
+                !accepts_dsml_wire(
+                    &dsml_compiler,
+                    &dsml_env,
+                    &dsml_plan,
+                    &wire,
+                    dsml_id,
+                    None
+                ),
+                "DSML ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let (_, qwen_env, qwen_plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert_wire_eos_at_close(
+            &compiler,
+            &qwen_env,
+            &qwen_plan,
+            &qwen_wire(0, "exec", "echo foo # comment"),
+            "</tool_call>",
+            "Qwen ignore comment",
+        );
+        for body in [
+            "echo # </parameter>\nfoo",
+            "echo # </function>\nfoo",
+            "echo foo # </function>",
+        ] {
+            assert!(
+                !accepts_wire_bytes(
+                    &compiler,
+                    &qwen_env,
+                    &qwen_plan,
+                    &qwen_wire(0, "exec", body)
+                ),
+                "Qwen ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let (_, glm_env, glm_plan) =
+            glm_custom_setup("exec", "lark", source, false, true, true);
+        assert_wire_eos_at_close(
+            &compiler,
+            &glm_env,
+            &glm_plan,
+            &glm_wire("exec", "echo foo # comment"),
+            "</tool_call>",
+            "GLM ignore comment",
+        );
+        for body in [
+            "echo # </arg_value>\nfoo",
+            "echo # </tool_call>\nfoo",
+            "echo foo # </tool_call>",
+        ] {
+            assert!(
+                !accepts_wire_bytes(
+                    &compiler,
+                    &glm_env,
+                    &glm_plan,
+                    &glm_wire("exec", body)
+                ),
+                "GLM ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let single_char = "%ignore /[^a-z]/\nstart: \"a\" \"b\"\n";
+        let (_, qwen_env, qwen_plan) =
+            qwen_custom_setup(0, "exec", "lark", single_char, false, true, true);
+        assert_wire_eos_at_close(
+            &compiler,
+            &qwen_env,
+            &qwen_plan,
+            &qwen_wire(0, "exec", "a  b"),
+            "</tool_call>",
+            "Qwen single-char ignore accepted",
+        );
+        for body in ["a</parameter>b", "ab</tool_call>"] {
+            assert!(
+                !accepts_wire_bytes(
+                    &compiler,
+                    &qwen_env,
+                    &qwen_plan,
+                    &qwen_wire(0, "exec", body)
+                ),
+                "Qwen single-char ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_handles_imports_aliases_and_multiline_syntax() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        for (source, body) in [
+            ("%import common.WS -> LF\nstart: \"a\" LF?\n", "a "),
+            ("%import common.NEWLINE -> LF\nstart: \"a\" LF?\n", "a\n"),
+        ] {
+            let (_, env, plan) =
+                qwen_custom_setup(1, "exec", "lark", source, false, true, true);
+            assert!(
+                compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+                "{source} must compile"
+            );
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(1, "exec", body),
+                "</tool_call>",
+                &format!("import alias fused close source={source:?} body={body:?}"),
+            );
+        }
+
+        let source = "%import common.LF -> NL\nstart: \"a\" NL\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "%import common.LF alias must compile"
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &env,
+            &plan,
+            &qwen_wire(0, "exec", "a\n"),
+            "</tool_call>",
+            "common.LF alias NL",
+        );
+
+        let source = "%import common (LF, CR)\nstart: \"a\" (LF | CR)?\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "multi-name import must compile"
+        );
+        for body in ["a", "a\n", "a\r"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("multi-name import body={body:?}"),
+            );
+        }
+
+        let source = "start: (\"a\" -> x\n| \"b\")\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "multiline alias must compile"
+        );
+        for body in ["a", "b"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("multiline alias body={body:?}"),
+            );
+        }
+
+        let source = "start: \"x\"\n    ITEM{1,2}\nITEM: /y/\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        if let Err(error) = compiler.compile_presented_strict_tools(None, Some(&env), &plan, None) {
+            panic!("indented repetition continuation must compile: {error}");
+        }
+        for body in ["xy", "xyy"] {
+            let mut rg = compiler
+                .compile_presented_strict_tools(None, Some(&env), &plan, None)
+                .unwrap();
+            for b in qwen_wire(0, "exec", body).bytes() {
+                rg.advance(u32::from(b))
+                    .unwrap_or_else(|error| panic!("indented repetition body={body:?}: {error}"));
+            }
+            assert!(
+                rg.allows(256),
+                "indented repetition body={body:?} must allow EOS"
+            );
+        }
+        let mut rg = compiler
+            .compile_presented_strict_tools(None, Some(&env), &plan, None)
+            .unwrap();
+        let mut accepted = true;
+        for b in qwen_wire(0, "exec", "x").bytes() {
+            if rg.advance(u32::from(b)).is_err() {
+                accepted = false;
+                break;
+            }
+        }
+        assert!(
+            !(accepted && rg.allows(256)),
+            "repetition continuation requires at least one ITEM"
+        );
+
+        let source =
+            "start: \"a\"..\"z\" ~ 2 | X{1,3} | Y{2,} | Z? | W*\nX: /x/\nY: /y/\nZ: /z/\nW: /w/\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        if let Err(error) = compiler.compile_with_strict_tools(None, Some(&env), &plan) {
+            panic!("quantifiers and char ranges must compile: {error}");
+        }
+        for body in ["ab", "xx", "yyy", "z", "www", ""] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("quantifiers body={body:?}"),
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_compiles_hyphenated_identifiers() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let source = "start: my-rule\nmy-rule: MY-TOK\nMY-TOK: /a+/\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "hyphenated identifiers must compile"
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &env,
+            &plan,
+            &qwen_wire(0, "exec", "aaa"),
+            "</tool_call>",
+            "hyphenated identifiers",
+        );
+        assert!(
+            !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "exec", "bbb")),
+            "hyphenated identifier grammar must reject non-matching input"
         );
     }
 }
