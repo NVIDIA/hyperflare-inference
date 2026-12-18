@@ -627,8 +627,9 @@ output. Unresolved, expired, evicted, or deleted IDs fail with HTTP 400
 (`status: 400` WebSocket error event), `code: "previous_response_not_found"`,
 and `param: "previous_response_id"`.
 
-`GET /v1/responses/{id}` returns the stored `response` object (or HTTP 404
-`not_found_error`). `DELETE /v1/responses/{id}` removes the entry and returns
+`GET /v1/responses/{id}` returns the stored `response` object (omitting the
+transient `timings` extension) or HTTP 404 `not_found_error`.
+`DELETE /v1/responses/{id}` removes the entry and returns
 `{"id": "...", "object": "response.deleted", "deleted": true}` (or HTTP 404
 `not_found_error`). Both routes require the configured serving API key and
 bypass generation admission slots.
@@ -642,17 +643,18 @@ JSON event stream (`response.created` through `response.completed`,
 Each `response.create` turn acquires an HTTP generation admission slot only while
 running (idle sockets hold no generation slots). Sending a second
 `response.create` while a response is already running emits a `status: 400`
-WebSocket error event while leaving the active turn and socket open. In
-addition to the server-wide store used for `store: true`, each WebSocket
-connection retains at most one connection-local response entry (capped at
-`64 MiB`, dropped on disconnect, and never visible to other sockets or HTTP
-when `store: false`). The connection-local entry updates only after the
-terminal `response.completed` or `response.incomplete` event is sent; if the
-completed entry exceeds `64 MiB`, the connection-local entry is cleared so a
-subsequent chained turn with `store: false` returns
-`previous_response_not_found`. Setting `generate: false` validates and
-tokenizes the request (updating retained state) without submitting GPU decode,
-completing with `output: []`. Sending `{"type": "response.cancel"}` while a
+WebSocket error event while leaving the active turn and socket open. For
+`store: false` turns, each WebSocket connection retains at most one
+connection-local response entry (capped at `64 MiB`, dropped on disconnect, and
+never visible to other sockets or HTTP). The connection-local entry updates only
+after the terminal `response.completed` or `response.incomplete` event is sent.
+If a `store: false` entry exceeds `64 MiB`, the connection-local entry is
+cleared so a subsequent chained turn returns `previous_response_not_found`.
+Completing a `store: true` turn also clears the connection-local entry; those
+entries live exclusively in the server-wide store so deletion, expiration, and
+eviction invalidate chaining on the originating socket as well. Setting
+`generate: false` validates and tokenizes the request (updating retained state)
+without submitting GPU decode, completing with `output: []`. Sending `{"type": "response.cancel"}` while a
 turn is active cancels the active generation immediately, drains native work
 without modifying retained state, and emits `{"type": "response.cancelled",
 "sequence_number": N, "response": {"id": "...", "object": "response",

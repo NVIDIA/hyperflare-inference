@@ -17,7 +17,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -133,79 +133,60 @@ fn estimate_json_bytes(value: &Value) -> usize {
 struct Slot {
     value: Arc<CachedResponse>,
     last_accessed: Instant,
-    seq: u64,
+    access_tick: u64,
 }
 
 struct ResponseStoreInner {
     entries: HashMap<String, Slot>,
-    /// Recency queue containing `(seq, id)` pairs. Entries whose `seq` no longer
-    /// matches `entries[id].seq` are stale tombstones skipped during sweeps.
-    order: VecDeque<(u64, String)>,
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
     ttl: Duration,
-    next_seq: u64,
+    next_tick: u64,
 }
 
 impl ResponseStoreInner {
-    fn alloc_seq(&mut self) -> u64 {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        seq
+    fn alloc_tick(&mut self) -> u64 {
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.wrapping_add(1);
+        tick
     }
 
     fn is_expired(&self, last_accessed: Instant, now: Instant) -> bool {
         now.saturating_duration_since(last_accessed) >= self.ttl
     }
 
+    fn remove_entry(&mut self, id: &str) -> Option<Slot> {
+        let removed = self.entries.remove(id)?;
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(removed.value.estimated_bytes);
+        Some(removed)
+    }
+
     fn evict_expired(&mut self, now: Instant) {
-        while let Some((seq, id)) = self.order.front() {
-            match self.entries.get(id) {
-                Some(slot) if slot.seq == *seq => {
-                    if self.is_expired(slot.last_accessed, now) {
-                        let (_, id) = self.order.pop_front().unwrap();
-                        if let Some(removed) = self.entries.remove(&id) {
-                            self.total_bytes = self
-                                .total_bytes
-                                .saturating_sub(removed.value.estimated_bytes);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                _ => {
-                    self.order.pop_front();
-                }
+        let ttl = self.ttl;
+        let total_bytes = &mut self.total_bytes;
+        self.entries.retain(|_, slot| {
+            if now.saturating_duration_since(slot.last_accessed) >= ttl {
+                *total_bytes = total_bytes.saturating_sub(slot.value.estimated_bytes);
+                false
+            } else {
+                true
             }
-        }
+        });
     }
 
     fn evict_oldest_live(&mut self) -> bool {
-        while let Some((seq, id)) = self.order.pop_front() {
-            if self.entries.get(&id).is_some_and(|slot| slot.seq == seq)
-                && let Some(removed) = self.entries.remove(&id)
-            {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(removed.value.estimated_bytes);
-                return true;
-            }
-        }
-        false
-    }
-
-    fn compact_if_needed(&mut self) {
-        if self.entries.is_empty() {
-            self.order.clear();
-            return;
-        }
-        let threshold = self.entries.len().saturating_mul(2).max(64);
-        if self.order.len() > threshold {
-            let entries = &self.entries;
-            self.order
-                .retain(|(seq, id)| entries.get(id).is_some_and(|slot| slot.seq == *seq));
-        }
+        let Some(oldest_id) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, slot)| (slot.last_accessed, slot.access_tick))
+            .map(|(id, _)| id.clone())
+        else {
+            return false;
+        };
+        self.remove_entry(&oldest_id).is_some()
     }
 }
 
@@ -226,12 +207,11 @@ impl ResponseStore {
         Self {
             inner: Mutex::new(ResponseStoreInner {
                 entries: HashMap::new(),
-                order: VecDeque::new(),
                 total_bytes: 0,
                 max_entries,
                 max_bytes,
                 ttl,
-                next_seq: 1,
+                next_tick: 1,
             }),
         }
     }
@@ -252,19 +232,10 @@ impl ResponseStore {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.evict_expired(now);
         if inner.max_entries == 0 || entry.estimated_bytes > inner.max_bytes {
-            if let Some(removed) = inner.entries.remove(&entry.id) {
-                inner.total_bytes = inner
-                    .total_bytes
-                    .saturating_sub(removed.value.estimated_bytes);
-            }
-            inner.compact_if_needed();
+            inner.remove_entry(&entry.id);
             return false;
         }
-        if let Some(removed) = inner.entries.remove(&entry.id) {
-            inner.total_bytes = inner
-                .total_bytes
-                .saturating_sub(removed.value.estimated_bytes);
-        }
+        inner.remove_entry(&entry.id);
         while inner.entries.len() >= inner.max_entries
             || inner.total_bytes.saturating_add(entry.estimated_bytes) > inner.max_bytes
         {
@@ -272,69 +243,51 @@ impl ResponseStore {
                 break;
             }
         }
-        let seq = inner.alloc_seq();
-        let id = entry.id.clone();
+        let access_tick = inner.alloc_tick();
         inner.total_bytes = inner.total_bytes.saturating_add(entry.estimated_bytes);
         inner.entries.insert(
-            id.clone(),
+            entry.id.clone(),
             Slot {
                 value: entry,
                 last_accessed: now,
-                seq,
+                access_tick,
             },
         );
-        inner.order.push_back((seq, id));
-        inner.compact_if_needed();
         true
     }
 
     pub(crate) fn get_at(&self, id: &str, now: Instant) -> Option<Arc<CachedResponse>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let expired = inner
-            .entries
-            .get(id)
-            .is_some_and(|slot| inner.is_expired(slot.last_accessed, now));
-        if expired {
-            if let Some(removed) = inner.entries.remove(id) {
-                inner.total_bytes = inner
-                    .total_bytes
-                    .saturating_sub(removed.value.estimated_bytes);
+        let ttl = inner.ttl;
+        let access_tick = inner.next_tick;
+        match inner.entries.get_mut(id) {
+            None => None,
+            Some(slot) if now.saturating_duration_since(slot.last_accessed) >= ttl => {
+                inner.remove_entry(id);
+                None
             }
-            inner.compact_if_needed();
-            return None;
+            Some(slot) => {
+                slot.last_accessed = now;
+                slot.access_tick = access_tick;
+                let value = slot.value.clone();
+                inner.next_tick = access_tick.wrapping_add(1);
+                Some(value)
+            }
         }
-        if !inner.entries.contains_key(id) {
-            return None;
-        }
-        let seq = inner.alloc_seq();
-        let value = {
-            let slot = inner.entries.get_mut(id).unwrap();
-            slot.last_accessed = now;
-            slot.seq = seq;
-            slot.value.clone()
-        };
-        inner.order.push_back((seq, id.to_owned()));
-        inner.compact_if_needed();
-        Some(value)
     }
 
     pub(crate) fn delete_at(&self, id: &str, now: Instant) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(removed) = inner.entries.remove(id) else {
+        let Some(removed) = inner.remove_entry(id) else {
             return false;
         };
-        inner.total_bytes = inner
-            .total_bytes
-            .saturating_sub(removed.value.estimated_bytes);
-        let expired = inner.is_expired(removed.last_accessed, now);
-        inner.compact_if_needed();
-        !expired
+        !inner.is_expired(removed.last_accessed, now)
     }
 
     #[cfg(test)]
-    fn stats(&self) -> (usize, usize, usize) {
+    fn stats(&self) -> (usize, usize) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (inner.entries.len(), inner.total_bytes, inner.order.len())
+        (inner.entries.len(), inner.total_bytes)
     }
 }
 
@@ -355,12 +308,12 @@ pub(super) async fn retrieve(
         let (status, body) = http::failure_body(&state, Protocol::Responses, failure);
         return (status, Json(body)).into_response();
     }
-    match state.responses.get(&id) {
-        Some(cached) if cached.response.is_some() => {
-            Json(cached.response.clone().unwrap()).into_response()
-        }
-        _ => not_found(&id),
+    if let Some(cached) = state.responses.get(&id)
+        && let Some(response) = cached.response.as_ref()
+    {
+        return Json(response).into_response();
     }
+    not_found(&id)
 }
 
 /// Handler for `DELETE /v1/responses/{id}`.
@@ -424,7 +377,7 @@ mod tests {
         assert!(store.delete_at("r1", t0));
         assert!(!store.delete_at("r1", t0));
         assert!(store.get_at("r1", t0).is_none());
-        assert_eq!(store.stats(), (0, 0, 0));
+        assert_eq!(store.stats(), (0, 0));
     }
 
     #[test]
@@ -486,18 +439,5 @@ mod tests {
         // Delete on an expired entry reports false.
         assert!(store.insert_at(sample_entry("r3", "c"), t0 + Duration::from_secs(11)));
         assert!(!store.delete_at("r3", t0 + Duration::from_secs(21)));
-    }
-
-    #[test]
-    fn repeated_gets_compact_stale_order_tombstones() {
-        let store = ResponseStore::with_limits(8, 1024 * 1024, Duration::from_secs(60));
-        let t0 = Instant::now();
-        assert!(store.insert_at(sample_entry("r1", "a"), t0));
-        for i in 0..500 {
-            assert!(store.get_at("r1", t0 + Duration::from_millis(i)).is_some());
-        }
-        let (count, _, order_len) = store.stats();
-        assert_eq!(count, 1);
-        assert!(order_len <= 64, "order queue grew to {order_len}");
     }
 }

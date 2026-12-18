@@ -1508,6 +1508,104 @@ async fn failed_http_and_websocket_store_true_cross_transport_behavior() {
     };
     let (st, _) = send_http(addr, "GET", &format!("/v1/responses/{local_id}"), None, None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // A subsequent store=true turn on the same socket clears the connection-local
+    // cache and lives exclusively in ResponseStore: chaining works while present,
+    // and DELETE invalidates chaining on the originating socket (as well as the
+    // cleared prior store=false entry).
+    ws_local
+        .send(WsMessage::Text(
+            json!({
+                "type": "response.create",
+                "model": "qwen-worker-phases",
+                "generate": false,
+                "store": true,
+                "input": "stored on ws"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ws_stored_id = loop {
+        let ev = read_ws_json(&mut ws_local).await;
+        if ev["type"] == "response.completed" {
+            assert_eq!(ev["response"]["store"], true);
+            break ev["response"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+    ws_local
+        .send(WsMessage::Text(
+            json!({
+                "type": "response.create",
+                "model": "qwen-worker-phases",
+                "generate": false,
+                "previous_response_id": local_id,
+                "input": "stale local"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let stale_ev = read_ws_json(&mut ws_local).await;
+    assert_eq!(stale_ev["type"], "error");
+    assert_eq!(stale_ev["status"], 400);
+    assert_eq!(stale_ev["error"]["code"], "previous_response_not_found");
+
+    // Chaining from ws_stored_id succeeds via ResponseStore before DELETE.
+    ws_local
+        .send(WsMessage::Text(
+            json!({
+                "type": "response.create",
+                "model": "qwen-worker-phases",
+                "generate": false,
+                "store": true,
+                "previous_response_id": ws_stored_id,
+                "input": "still stored"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ws_chained_id = loop {
+        let ev = read_ws_json(&mut ws_local).await;
+        if ev["type"] == "response.completed" {
+            assert_eq!(ev["response"]["previous_response_id"], ws_stored_id);
+            break ev["response"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+
+    // Deleting the most recent store=true response must invalidate chaining on
+    // the originating socket (proving it was not duplicated into local_cache).
+    let (st, _) = send_http(
+        addr,
+        "DELETE",
+        &format!("/v1/responses/{ws_chained_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    ws_local
+        .send(WsMessage::Text(
+            json!({
+                "type": "response.create",
+                "model": "qwen-worker-phases",
+                "generate": false,
+                "previous_response_id": ws_chained_id,
+                "input": "after delete"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let deleted_ev = read_ws_json(&mut ws_local).await;
+    assert_eq!(deleted_ev["type"], "error");
+    assert_eq!(deleted_ev["status"], 400);
+    assert_eq!(deleted_ev["error"]["code"], "previous_response_not_found");
     drop(ws_local);
 
     worker.join().unwrap();

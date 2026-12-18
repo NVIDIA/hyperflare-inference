@@ -26,7 +26,8 @@ use std::{
 };
 use tokio::sync::watch;
 
-/// Maximum memory retained in a single WebSocket connection's 1-entry cache.
+/// Maximum memory retained in a single WebSocket connection's 1-entry cache for
+/// `store: false` responses.
 const WEBSOCKET_LOCAL_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn non_websocket_error() -> Response {
@@ -296,7 +297,12 @@ async fn handle_text_frame(
                         }
                         if terminal {
                             if let Some(cached) = pending_cache.take() {
-                                if cached.estimated_bytes <= local_max_bytes {
+                                // `store: true` entries belong exclusively to `state.responses` so
+                                // deletion, expiration, and eviction invalidate chaining on this
+                                // socket; clear any prior connection-local `store: false` entry.
+                                if cached.response.is_none()
+                                    && cached.estimated_bytes <= local_max_bytes
+                                {
                                     *local_cache = Some(cached);
                                 } else {
                                     *local_cache = None;
