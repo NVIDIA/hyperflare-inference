@@ -413,43 +413,61 @@ impl RequestScheduler {
             }
         }
         if !policy::terminal_cleanup(request) {
-            let mut mixed_curve: Option<(u64, Vec<f64>)> = None;
-            // Mixed shapes follow the same rule: among shapes with equal rows and decode width,
-            // padding dominance offers only the smallest prompt capacity for a given prefill
-            // work. `mixed_catalog` is sorted by rows, decode width, then prompt capacity.
-            let mut counted_mixed = None;
-            for &(batch, width, capacity) in &self.mixed_catalog {
-                let Some(predictor) = self
-                    .costs
-                    .mixed_entry(batch, width, capacity)
-                    .flatten()
-                else {
-                    continue;
-                };
-                if prefill
-                    && !request.prompt_logprobs
+            if prefill {
+                let start = request.consumed_tokens as usize;
+                if !request.prompt_logprobs
                     && !request.deferred_prefill
-                    && !self.prefill_requires_terminal_completion_from(
-                        request,
-                        request.consumed_tokens as usize,
-                        cut,
-                    )
+                    && !self.prefill_requires_terminal_completion_from(request, start, cut)
                 {
-                    let start = request.consumed_tokens as usize;
-                    let work = self.prefill_work_from(request, start, capacity, cut);
-                    if work > 0 && counted_mixed != Some((batch, width, work)) {
+                    // Mixed shapes follow the same rule. For a request alone, padding dominance
+                    // removes a shape when another with no more rows, no wider decode, and no
+                    // larger prompt capacity does the same prefill work, so a shape counts only if
+                    // no such measured shape was counted. `mixed_prefill_catalog` ascends in prompt
+                    // capacity, then rows, then decode width: shapes with equal work are adjacent
+                    // and each follows every shape that can dominate it. `narrowest[rows]` is the
+                    // narrowest decode width counted with that many rows for the current work.
+                    let mut narrowest = [usize::MAX; REQUEST_LANES + 1];
+                    let mut counted_work = 0;
+                    for &(capacity, batch, width) in &self.mixed_prefill_catalog {
+                        let work = self.prefill_work_from(request, start, capacity, cut);
+                        if work == 0 {
+                            continue;
+                        }
+                        if work != counted_work {
+                            counted_work = work;
+                            narrowest = [usize::MAX; REQUEST_LANES + 1];
+                        }
+                        if narrowest[..=batch].iter().any(|&counted| counted <= width) {
+                            continue;
+                        }
+                        let Some(predictor) = self
+                            .costs
+                            .mixed_entry(batch, width, capacity)
+                            .flatten()
+                        else {
+                            continue;
+                        };
                         let ns = predictor.predict(work, request.consumed_tokens);
                         if ns > 0 {
-                            counted_mixed = Some((batch, width, work));
+                            narrowest[batch] = width;
                             let per_ms = 1e6 / ns as f64;
                             let first = request.prefill_emits_token(start + work);
                             token_rate = token_rate.max((work as f64 + f64::from(first)) * per_ms);
                         }
                     }
-                } else if !prefill
-                    && request.generated_tokens > 0
-                    && request.generated_tokens < request.max_new_tokens
-                {
+                }
+            } else if request.generated_tokens > 0
+                && request.generated_tokens < request.max_new_tokens
+            {
+                let mut mixed_curve: Option<(u64, Vec<f64>)> = None;
+                for &(batch, width, capacity) in &self.mixed_catalog {
+                    let Some(predictor) = self
+                        .costs
+                        .mixed_entry(batch, width, capacity)
+                        .flatten()
+                    else {
+                        continue;
+                    };
                     let ns = predictor.predict(0, 0);
                     let tokens = self.speculative_tokens(request, width);
                     if tokens > 0 && ns > 0 {

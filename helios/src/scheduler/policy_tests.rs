@@ -5914,57 +5914,122 @@ fn larger_unoffered_prefill_graph_does_not_delay_a_short_prompt_behind_a_decoder
     }
 }
 
-#[test]
-fn mixed_prefill_normalizer_counts_the_smallest_measured_capacity_for_equal_work() {
-    // A 16-token chunk up to a message anchor is the same prefill work for a 128-token and a
-    // 2048-token mixed shape with equal rows and decode width. With `large`, the 2048 shape is
-    // observed only at fill 1.0 (38 ms, position 0) and fill 0.916 (34.78 ms, position 8192),
-    // so its duration fit predicts the 16-token fill in 0.3 ms against 8 ms on the 128 shape.
-    let rate = |large: bool| {
-        let shapes: &[(usize, usize, usize, u64)] =
-            if large { &[(2, 1, 128, 8 * MS), (2, 1, 2048, 38 * MS)] } else { &[(2, 1, 128, 8 * MS)] };
-        let mut s = mixed_engine(4, false, shapes);
-        let prompt = s
-            .admit(RequestSpec {
-                prompt: vec![1; 300],
-                message_boundaries: vec![16],
-                conditioning: vec![],
-                max_new_tokens: 16,
-                grammar_constrained: false,
-                prompt_logprobs: false,
-                growable_output: false,
-                preserve_message_anchor: true,
-            })
-            .unwrap();
-        initialize(&mut s, prompt);
-        // Startup estimates are constant per graph; once they expire, observations fit each
-        // shape's duration model.
-        s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
-        let mut observe = |capacity: usize, start_position: u64, tokens: usize, ns: u64| {
-            let observed = ScheduledStep {
-                draft_tokens: 0,
-                kind: GraphKind::Mixed,
-                batch_capacity: 2,
-                token_capacity: 1,
-                packed_token_capacity: 0,
-                mixed: Some(MixedStep { prefill_capacity: capacity, prefill_row: Some(0), speculative: false }),
-                lanes: vec![ScheduledLane { request: prompt, start_position, tokens }],
-                requires_feedback: true,
-            };
-            s.costs.observe(&observed, gpu_time(ns));
+/// Token-rate normalizer of a prompt whose next chunk is 16 tokens up to a message anchor, with
+/// mixed shapes `(rows, decode width, prompt capacity)` registered. Each shape in `small` is
+/// observed running that chunk in 8 ms. Shapes in `unmeasured` are registered without a duration
+/// and never observed. `large`, when given, has prompt capacity 2048 and is observed only at
+/// fill 1.0 (38 ms, position 0) and fill 0.916 (34.78 ms, position 8192), so its duration fit
+/// predicts the 16-token chunk in 0.3 ms. Also asserts that padding dominance offers the prompt a
+/// mixed candidate and does not offer `large`.
+fn mixed_chunk_normalizer(
+    small: &[(usize, usize, usize)],
+    unmeasured: &[(usize, usize, usize)],
+    large: Option<(usize, usize, usize)>,
+) -> f64 {
+    let shapes: Vec<_> = small
+        .iter()
+        .map(|&(b, w, p)| (b, w, p, 8 * MS))
+        .chain(unmeasured.iter().map(|&(b, w, p)| (b, w, p, 0)))
+        .chain(large.map(|(b, w, p)| (b, w, p, 38 * MS)))
+        .collect();
+    let mut s = mixed_engine(4, true, &shapes);
+    let prompt = s
+        .admit(RequestSpec {
+            prompt: vec![1; 300],
+            message_boundaries: vec![16],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        })
+        .unwrap();
+    initialize(&mut s, prompt);
+    // Startup estimates are constant per graph; once they expire, observations fit each
+    // shape's duration model.
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
+    let mut observe = |(batch, width, capacity): (usize, usize, usize), start_position: u64, tokens: usize, ns: u64| {
+        let observed = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Mixed,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: 0,
+            mixed: Some(MixedStep { prefill_capacity: capacity, prefill_row: Some(0), speculative: false }),
+            lanes: vec![ScheduledLane { request: prompt, start_position, tokens }],
+            requires_feedback: true,
         };
-        observe(128, 0, 16, 8 * MS);
-        if large {
-            observe(2048, 0, 2048, 38 * MS);
-            observe(2048, 8192, 1876, 34_780_000);
-        }
-        s.service_rates(s.request(prompt).unwrap()).0.unwrap()
+        s.costs.observe(&observed, gpu_time(ns));
     };
-    let (without, with) = (rate(false), rate(true));
+    for &shape in small {
+        observe(shape, 0, 16, 8 * MS);
+    }
+    if let Some(shape) = large {
+        observe(shape, 0, 2048, 38 * MS);
+        observe(shape, 8192, 1876, 34_780_000);
+    }
+    for &(batch, width, capacity) in unmeasured {
+        assert!(
+            s.costs.mixed_entry(batch, width, capacity).flatten().is_none(),
+            "mixed shape ({batch}, {width}, {capacity}) should have no duration estimate"
+        );
+    }
+    let (values, age, _) = s.lane_values(s.window_remaining().unwrap_or(0));
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, age);
+    let kept = s.prune_padding(&mut candidates);
+    let offered: Vec<_> = candidates[..kept]
+        .iter()
+        .filter(|c| c.kind == GraphKind::Mixed && c.prefill_slot == Some(prompt.slot as usize))
+        .map(|c| (c.batch, c.capacity, c.prefill_capacity))
+        .collect();
+    assert!(!offered.is_empty(), "the prompt should have an offered mixed candidate");
+    if let Some(shape) = large {
+        assert!(
+            !offered.contains(&shape),
+            "padding dominance should not offer mixed shape {shape:?}; offered {offered:?}"
+        );
+    }
+    s.service_rates(s.request(prompt).unwrap()).0.unwrap()
+}
+
+/// Asserts that registering and observing `large` leaves the normalizer of the 16-token chunk
+/// unchanged: `small` holds a measured shape that padding dominance prefers to `large`.
+fn assert_mixed_normalizer_ignores(
+    small: &[(usize, usize, usize)],
+    unmeasured: &[(usize, usize, usize)],
+    large: (usize, usize, usize),
+) {
+    let without = mixed_chunk_normalizer(small, unmeasured, None);
+    let with = mixed_chunk_normalizer(small, unmeasured, Some(large));
     assert!(
         (with - without).abs() < 1e-9,
-        "the 2048-token mixed shape changed the 16-token prefill normalizer from {without} to {with} tok/ms"
+        "mixed shape {large:?} changed the 16-token prefill normalizer from {without} to {with} tok/ms"
     );
+}
+
+#[test]
+fn mixed_prefill_normalizer_counts_the_smallest_measured_capacity_for_equal_work() {
+    // Equal rows and decode width: the 128-token shape does the same work as the 2048 one.
+    assert_mixed_normalizer_ignores(&[(2, 1, 128)], &[], (2, 1, 2048));
+}
+
+#[test]
+fn mixed_prefill_normalizer_ignores_more_rows_behind_an_unmeasured_shape() {
+    // Padding dominance removes both 4-row shapes for a request the 2-row shape can carry.
+    // The unmeasured 4-row, 128-token shape must not let the 2048 one count.
+    assert_mixed_normalizer_ignores(&[(2, 1, 128)], &[(4, 1, 128)], (4, 1, 2048));
+}
+
+#[test]
+fn mixed_prefill_normalizer_ignores_more_rows_at_equal_width_and_capacity() {
+    assert_mixed_normalizer_ignores(&[(2, 8, 2048)], &[], (4, 8, 2048));
+}
+
+#[test]
+fn mixed_prefill_normalizer_ignores_a_wider_decode_shape_for_a_request_alone() {
+    assert_mixed_normalizer_ignores(&[(2, 1, 128)], &[], (2, 8, 2048));
 }
 
 #[test]

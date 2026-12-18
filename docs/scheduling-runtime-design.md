@@ -181,11 +181,12 @@ clears `prefill_rate`, and leaves equal or downward transitions unchanged
 service occurs). Prefill normalizers read only the eligible prefill catalog
 (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`), excluding `MIXED` for
 `prompt_logprobs` and `deferred_prefill` requests. Among capacities giving a
-request the same kind and prefill work, and among `MIXED` shapes with equal
-rows and decode width giving it the same prefill work, only the smallest
-measured capacity contributes: it is the one `prune_padding` leaves
-selectable, and a larger graph's duration estimate for that work never sets
-the normalizer.
+request the same kind and prefill work, only the smallest measured capacity
+contributes. Among `MIXED` shapes giving it the same prefill work, a measured
+shape contributes only if no other measured shape with at most its rows,
+decode width, and prompt capacity does that work. `prune_padding` removes the
+other graphs for the request alone, so a dominated graph's duration estimate
+for that work never sets the normalizer.
 
 When active decoders are under-batched relative to the measured decode catalog
 and queued prefills can enter decode (`max_new_tokens > 1`, not
