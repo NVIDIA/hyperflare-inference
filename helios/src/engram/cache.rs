@@ -91,9 +91,12 @@ impl<T: Copy> HostBuffer<T> {
             }
             let ptr = NonNull::new(address as *mut T)
                 .ok_or_else(|| format!("{label}: mapped host memory returned null"))?;
-            let mut buffer = Self::Mapped { ptr, len, byte_len };
-            buffer.fill(value);
-            return Ok(buffer);
+            for index in 0..len {
+                // SAFETY: `ptr` is valid for `len` elements returned by `map_host`, and
+                // `new_filled` rejects `T` values that require drop.
+                unsafe { ptr.as_ptr().add(index).write(value) };
+            }
+            return Ok(Self::Mapped { ptr, len, byte_len });
         }
         let mut data = Vec::new();
         data.try_reserve_exact(len)

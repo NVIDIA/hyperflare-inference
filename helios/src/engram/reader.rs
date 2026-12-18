@@ -1755,10 +1755,10 @@ fn cached_hit_gather_threads(rows: usize, row_bytes: usize, max_threads: usize) 
 
 #[inline]
 fn row_alignment_for_scales(scale_row_bytes: usize) -> usize {
-    if scale_row_bytes > 0 && scale_row_bytes < 64 {
-        64usize.div_ceil(scale_row_bytes)
-    } else {
+    if scale_row_bytes == 0 {
         1
+    } else {
+        64 >> scale_row_bytes.trailing_zeros().min(6)
     }
 }
 
@@ -1807,11 +1807,103 @@ unsafe fn prefetch_row_bytes(ptr: *const u8, row_bytes: usize) {
     }
 }
 
+trait IndexedRowSource {
+    fn prefetch(&self, idx: usize);
+    fn row_ptrs(
+        &self,
+        idx: usize,
+        weight_row_bytes: usize,
+        scale_row_bytes: usize,
+    ) -> (*const u8, *const u8);
+}
+
+struct InterleavedRowSource<'a> {
+    payload: &'a [u8],
+    stride: usize,
+}
+
+impl IndexedRowSource for InterleavedRowSource<'_> {
+    #[inline(always)]
+    fn prefetch(&self, idx: usize) {
+        if idx < ROW_SOURCE_ZERO {
+            let start = idx * self.stride;
+            if start + self.stride <= self.payload.len() {
+                // SAFETY: The bounds check keeps `start` inside `payload`, and
+                // `prefetch_row_bytes` only reads `stride` bytes from that range.
+                unsafe {
+                    prefetch_row_bytes(self.payload.as_ptr().add(start), self.stride);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn row_ptrs(
+        &self,
+        idx: usize,
+        weight_row_bytes: usize,
+        scale_row_bytes: usize,
+    ) -> (*const u8, *const u8) {
+        let start = idx * self.stride;
+        let row = &self.payload[start..start + self.stride];
+        let src = row.as_ptr();
+        let scale = if scale_row_bytes > 0 {
+            // SAFETY: `row` spans `weight_row_bytes + scale_row_bytes`, so the scale
+            // bytes start inside the validated row slice.
+            unsafe { src.add(weight_row_bytes) }
+        } else {
+            std::ptr::null()
+        };
+        (src, scale)
+    }
+}
+
+struct PlanarRowSource<'a> {
+    weights: &'a [u8],
+    scales: &'a [u8],
+    weight_row_bytes: usize,
+}
+
+impl IndexedRowSource for PlanarRowSource<'_> {
+    #[inline(always)]
+    fn prefetch(&self, idx: usize) {
+        if idx < ROW_SOURCE_ZERO {
+            let start = idx * self.weight_row_bytes;
+            if start + self.weight_row_bytes <= self.weights.len() {
+                // SAFETY: The bounds check keeps `start` inside `weights`, and
+                // `prefetch_row_bytes` only reads `weight_row_bytes` bytes from that range.
+                unsafe {
+                    prefetch_row_bytes(self.weights.as_ptr().add(start), self.weight_row_bytes);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn row_ptrs(
+        &self,
+        idx: usize,
+        weight_row_bytes: usize,
+        scale_row_bytes: usize,
+    ) -> (*const u8, *const u8) {
+        let w_start = idx * weight_row_bytes;
+        let w_slice = &self.weights[w_start..w_start + weight_row_bytes];
+        let scale = if scale_row_bytes > 0 {
+            let s_start = idx * scale_row_bytes;
+            let s_slice = &self.scales[s_start..s_start + scale_row_bytes];
+            s_slice.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        (w_slice.as_ptr(), scale)
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn copy_indexed_interleaved_avx512(
-    payload: &[u8],
+unsafe fn copy_indexed_avx512<S: IndexedRowSource>(
+    source: &S,
     row_sources: &[usize],
     dst_w_base: *mut u8,
     dst_s_base: *mut u8,
@@ -1819,33 +1911,20 @@ unsafe fn copy_indexed_interleaved_avx512(
     scale_row_bytes: usize,
 ) {
     use std::arch::x86_64::{_mm512_loadu_si512, _mm512_setzero_si512, _mm512_stream_si512};
-    let stride = weight_row_bytes + scale_row_bytes;
-    let payload_ptr = payload.as_ptr();
-    let payload_len = payload.len();
     let zero = _mm512_setzero_si512();
     let init = row_sources.len().min(PREFETCH_DISTANCE);
-    for &slot in &row_sources[..init] {
-        if slot < ROW_SOURCE_ZERO {
-            let start = slot * stride;
-            if start + stride <= payload_len {
-                unsafe { prefetch_row_bytes(payload_ptr.add(start), stride) };
-            }
-        }
+    for &idx in &row_sources[..init] {
+        source.prefetch(idx);
     }
-    for (i, &slot) in row_sources.iter().enumerate() {
-        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE)
-            && next < ROW_SOURCE_ZERO
-        {
-            let start = next * stride;
-            if start + stride <= payload_len {
-                unsafe { prefetch_row_bytes(payload_ptr.add(start), stride) };
-            }
+    for (i, &idx) in row_sources.iter().enumerate() {
+        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE) {
+            source.prefetch(next);
         }
-        if slot == ROW_SOURCE_SKIP {
+        if idx == ROW_SOURCE_SKIP {
             continue;
         }
         let dst_w = unsafe { dst_w_base.add(i * weight_row_bytes) };
-        if slot == ROW_SOURCE_ZERO {
+        if idx == ROW_SOURCE_ZERO {
             let mut off = 0usize;
             while off < weight_row_bytes {
                 unsafe { _mm512_stream_si512(dst_w.add(off).cast(), zero) };
@@ -1857,19 +1936,17 @@ unsafe fn copy_indexed_interleaved_avx512(
                 }
             }
         } else {
-            let start = slot * stride;
-            let row = &payload[start..start + stride];
-            let src = row.as_ptr();
+            let (src_w, src_s) = source.row_ptrs(idx, weight_row_bytes, scale_row_bytes);
             let mut off = 0usize;
             while off < weight_row_bytes {
-                let v = unsafe { _mm512_loadu_si512(src.add(off).cast()) };
+                let v = unsafe { _mm512_loadu_si512(src_w.add(off).cast()) };
                 unsafe { _mm512_stream_si512(dst_w.add(off).cast(), v) };
                 off += 64;
             }
             if scale_row_bytes > 0 {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        src.add(weight_row_bytes),
+                        src_s,
                         dst_s_base.add(i * scale_row_bytes),
                         scale_row_bytes,
                     );
@@ -1882,8 +1959,8 @@ unsafe fn copy_indexed_interleaved_avx512(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn copy_indexed_interleaved_avx2(
-    payload: &[u8],
+unsafe fn copy_indexed_avx2<S: IndexedRowSource>(
+    source: &S,
     row_sources: &[usize],
     dst_w_base: *mut u8,
     dst_s_base: *mut u8,
@@ -1891,33 +1968,20 @@ unsafe fn copy_indexed_interleaved_avx2(
     scale_row_bytes: usize,
 ) {
     use std::arch::x86_64::{_mm256_loadu_si256, _mm256_setzero_si256, _mm256_stream_si256};
-    let stride = weight_row_bytes + scale_row_bytes;
-    let payload_ptr = payload.as_ptr();
-    let payload_len = payload.len();
     let zero = _mm256_setzero_si256();
     let init = row_sources.len().min(PREFETCH_DISTANCE);
-    for &slot in &row_sources[..init] {
-        if slot < ROW_SOURCE_ZERO {
-            let start = slot * stride;
-            if start + stride <= payload_len {
-                unsafe { prefetch_row_bytes(payload_ptr.add(start), stride) };
-            }
-        }
+    for &idx in &row_sources[..init] {
+        source.prefetch(idx);
     }
-    for (i, &slot) in row_sources.iter().enumerate() {
-        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE)
-            && next < ROW_SOURCE_ZERO
-        {
-            let start = next * stride;
-            if start + stride <= payload_len {
-                unsafe { prefetch_row_bytes(payload_ptr.add(start), stride) };
-            }
+    for (i, &idx) in row_sources.iter().enumerate() {
+        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE) {
+            source.prefetch(next);
         }
-        if slot == ROW_SOURCE_SKIP {
+        if idx == ROW_SOURCE_SKIP {
             continue;
         }
         let dst_w = unsafe { dst_w_base.add(i * weight_row_bytes) };
-        if slot == ROW_SOURCE_ZERO {
+        if idx == ROW_SOURCE_ZERO {
             let mut off = 0usize;
             while off < weight_row_bytes {
                 unsafe { _mm256_stream_si256(dst_w.add(off).cast(), zero) };
@@ -1929,19 +1993,17 @@ unsafe fn copy_indexed_interleaved_avx2(
                 }
             }
         } else {
-            let start = slot * stride;
-            let row = &payload[start..start + stride];
-            let src = row.as_ptr();
+            let (src_w, src_s) = source.row_ptrs(idx, weight_row_bytes, scale_row_bytes);
             let mut off = 0usize;
             while off < weight_row_bytes {
-                let v = unsafe { _mm256_loadu_si256(src.add(off).cast()) };
+                let v = unsafe { _mm256_loadu_si256(src_w.add(off).cast()) };
                 unsafe { _mm256_stream_si256(dst_w.add(off).cast(), v) };
                 off += 32;
             }
             if scale_row_bytes > 0 {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        src.add(weight_row_bytes),
+                        src_s,
                         dst_s_base.add(i * scale_row_bytes),
                         scale_row_bytes,
                     );
@@ -1952,40 +2014,27 @@ unsafe fn copy_indexed_interleaved_avx2(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn copy_indexed_interleaved_scalar(
-    payload: &[u8],
+unsafe fn copy_indexed_scalar<S: IndexedRowSource>(
+    source: &S,
     row_sources: &[usize],
     dst_w_base: *mut u8,
     dst_s_base: *mut u8,
     weight_row_bytes: usize,
     scale_row_bytes: usize,
 ) {
-    let stride = weight_row_bytes + scale_row_bytes;
-    let payload_ptr = payload.as_ptr();
-    let payload_len = payload.len();
     let init = row_sources.len().min(PREFETCH_DISTANCE);
-    for &slot in &row_sources[..init] {
-        if slot < ROW_SOURCE_ZERO {
-            let start = slot * stride;
-            if start + stride <= payload_len {
-                unsafe { prefetch_row_bytes(payload_ptr.add(start), stride) };
-            }
-        }
+    for &idx in &row_sources[..init] {
+        source.prefetch(idx);
     }
-    for (i, &slot) in row_sources.iter().enumerate() {
-        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE)
-            && next < ROW_SOURCE_ZERO
-        {
-            let start = next * stride;
-            if start + stride <= payload_len {
-                unsafe { prefetch_row_bytes(payload_ptr.add(start), stride) };
-            }
+    for (i, &idx) in row_sources.iter().enumerate() {
+        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE) {
+            source.prefetch(next);
         }
-        if slot == ROW_SOURCE_SKIP {
+        if idx == ROW_SOURCE_SKIP {
             continue;
         }
         let dst_w = unsafe { dst_w_base.add(i * weight_row_bytes) };
-        if slot == ROW_SOURCE_ZERO {
+        if idx == ROW_SOURCE_ZERO {
             unsafe {
                 std::ptr::write_bytes(dst_w, 0, weight_row_bytes);
                 if scale_row_bytes > 0 {
@@ -1993,13 +2042,12 @@ unsafe fn copy_indexed_interleaved_scalar(
                 }
             }
         } else {
-            let start = slot * stride;
-            let row = &payload[start..start + stride];
+            let (src_w, src_s) = source.row_ptrs(idx, weight_row_bytes, scale_row_bytes);
             unsafe {
-                std::ptr::copy_nonoverlapping(row.as_ptr(), dst_w, weight_row_bytes);
+                std::ptr::copy_nonoverlapping(src_w, dst_w, weight_row_bytes);
                 if scale_row_bytes > 0 {
                     std::ptr::copy_nonoverlapping(
-                        row.as_ptr().add(weight_row_bytes),
+                        src_s,
                         dst_s_base.add(i * scale_row_bytes),
                         scale_row_bytes,
                     );
@@ -2010,8 +2058,8 @@ unsafe fn copy_indexed_interleaved_scalar(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn copy_indexed_interleaved_chunk(
-    payload: &[u8],
+unsafe fn copy_indexed_chunk<S: IndexedRowSource>(
+    source: &S,
     row_sources: &[usize],
     lane_descs: &[LaneDest],
     lane_offsets: &[usize],
@@ -2048,8 +2096,8 @@ unsafe fn copy_indexed_interleaved_chunk(
                 match nt_store_isa() {
                     NtStoreIsa::Avx512 if (dst_w as usize) % 64 == 0 => {
                         unsafe {
-                            copy_indexed_interleaved_avx512(
-                                payload,
+                            copy_indexed_avx512(
+                                source,
                                 sources,
                                 dst_w,
                                 dst_s,
@@ -2064,8 +2112,8 @@ unsafe fn copy_indexed_interleaved_chunk(
                     }
                     NtStoreIsa::Avx512 | NtStoreIsa::Avx2 if (dst_w as usize) % 32 == 0 => {
                         unsafe {
-                            copy_indexed_interleaved_avx2(
-                                payload,
+                            copy_indexed_avx2(
+                                source,
                                 sources,
                                 dst_w,
                                 dst_s,
@@ -2082,8 +2130,8 @@ unsafe fn copy_indexed_interleaved_chunk(
                 }
             }
             unsafe {
-                copy_indexed_interleaved_scalar(
-                    payload,
+                copy_indexed_scalar(
+                    source,
                     sources,
                     dst_w,
                     dst_s,
@@ -2100,310 +2148,6 @@ unsafe fn copy_indexed_interleaved_chunk(
         // Flush write-combining buffers on this core before signaling completion
         // (`remaining.fetch_sub` or `Staging::signal`) so GPU DMA and other cores
         // observe every non-temporal store.
-        unsafe { std::arch::x86_64::_mm_sfence() };
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn copy_indexed_planar_avx512(
-    src_weights: &[u8],
-    src_scales: &[u8],
-    row_sources: &[usize],
-    dst_w_base: *mut u8,
-    dst_s_base: *mut u8,
-    weight_row_bytes: usize,
-    scale_row_bytes: usize,
-) {
-    use std::arch::x86_64::{_mm512_loadu_si512, _mm512_setzero_si512, _mm512_stream_si512};
-    let w_ptr = src_weights.as_ptr();
-    let w_len = src_weights.len();
-    let zero = _mm512_setzero_si512();
-    let init = row_sources.len().min(PREFETCH_DISTANCE);
-    for &idx in &row_sources[..init] {
-        if idx < ROW_SOURCE_ZERO {
-            let start = idx * weight_row_bytes;
-            if start + weight_row_bytes <= w_len {
-                unsafe { prefetch_row_bytes(w_ptr.add(start), weight_row_bytes) };
-            }
-        }
-    }
-    for (i, &idx) in row_sources.iter().enumerate() {
-        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE)
-            && next < ROW_SOURCE_ZERO
-        {
-            let start = next * weight_row_bytes;
-            if start + weight_row_bytes <= w_len {
-                unsafe { prefetch_row_bytes(w_ptr.add(start), weight_row_bytes) };
-            }
-        }
-        if idx == ROW_SOURCE_SKIP {
-            continue;
-        }
-        let dst_w = unsafe { dst_w_base.add(i * weight_row_bytes) };
-        if idx == ROW_SOURCE_ZERO {
-            let mut off = 0usize;
-            while off < weight_row_bytes {
-                unsafe { _mm512_stream_si512(dst_w.add(off).cast(), zero) };
-                off += 64;
-            }
-            if scale_row_bytes > 0 {
-                unsafe {
-                    std::ptr::write_bytes(dst_s_base.add(i * scale_row_bytes), 0, scale_row_bytes);
-                }
-            }
-        } else {
-            let w_start = idx * weight_row_bytes;
-            let w_slice = &src_weights[w_start..w_start + weight_row_bytes];
-            let src_w = w_slice.as_ptr();
-            let mut off = 0usize;
-            while off < weight_row_bytes {
-                let v = unsafe { _mm512_loadu_si512(src_w.add(off).cast()) };
-                unsafe { _mm512_stream_si512(dst_w.add(off).cast(), v) };
-                off += 64;
-            }
-            if scale_row_bytes > 0 {
-                let s_start = idx * scale_row_bytes;
-                let s_slice = &src_scales[s_start..s_start + scale_row_bytes];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        s_slice.as_ptr(),
-                        dst_s_base.add(i * scale_row_bytes),
-                        scale_row_bytes,
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn copy_indexed_planar_avx2(
-    src_weights: &[u8],
-    src_scales: &[u8],
-    row_sources: &[usize],
-    dst_w_base: *mut u8,
-    dst_s_base: *mut u8,
-    weight_row_bytes: usize,
-    scale_row_bytes: usize,
-) {
-    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_setzero_si256, _mm256_stream_si256};
-    let w_ptr = src_weights.as_ptr();
-    let w_len = src_weights.len();
-    let zero = _mm256_setzero_si256();
-    let init = row_sources.len().min(PREFETCH_DISTANCE);
-    for &idx in &row_sources[..init] {
-        if idx < ROW_SOURCE_ZERO {
-            let start = idx * weight_row_bytes;
-            if start + weight_row_bytes <= w_len {
-                unsafe { prefetch_row_bytes(w_ptr.add(start), weight_row_bytes) };
-            }
-        }
-    }
-    for (i, &idx) in row_sources.iter().enumerate() {
-        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE)
-            && next < ROW_SOURCE_ZERO
-        {
-            let start = next * weight_row_bytes;
-            if start + weight_row_bytes <= w_len {
-                unsafe { prefetch_row_bytes(w_ptr.add(start), weight_row_bytes) };
-            }
-        }
-        if idx == ROW_SOURCE_SKIP {
-            continue;
-        }
-        let dst_w = unsafe { dst_w_base.add(i * weight_row_bytes) };
-        if idx == ROW_SOURCE_ZERO {
-            let mut off = 0usize;
-            while off < weight_row_bytes {
-                unsafe { _mm256_stream_si256(dst_w.add(off).cast(), zero) };
-                off += 32;
-            }
-            if scale_row_bytes > 0 {
-                unsafe {
-                    std::ptr::write_bytes(dst_s_base.add(i * scale_row_bytes), 0, scale_row_bytes);
-                }
-            }
-        } else {
-            let w_start = idx * weight_row_bytes;
-            let w_slice = &src_weights[w_start..w_start + weight_row_bytes];
-            let src_w = w_slice.as_ptr();
-            let mut off = 0usize;
-            while off < weight_row_bytes {
-                let v = unsafe { _mm256_loadu_si256(src_w.add(off).cast()) };
-                unsafe { _mm256_stream_si256(dst_w.add(off).cast(), v) };
-                off += 32;
-            }
-            if scale_row_bytes > 0 {
-                let s_start = idx * scale_row_bytes;
-                let s_slice = &src_scales[s_start..s_start + scale_row_bytes];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        s_slice.as_ptr(),
-                        dst_s_base.add(i * scale_row_bytes),
-                        scale_row_bytes,
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn copy_indexed_planar_scalar(
-    src_weights: &[u8],
-    src_scales: &[u8],
-    row_sources: &[usize],
-    dst_w_base: *mut u8,
-    dst_s_base: *mut u8,
-    weight_row_bytes: usize,
-    scale_row_bytes: usize,
-) {
-    let w_ptr = src_weights.as_ptr();
-    let w_len = src_weights.len();
-    let init = row_sources.len().min(PREFETCH_DISTANCE);
-    for &idx in &row_sources[..init] {
-        if idx < ROW_SOURCE_ZERO {
-            let start = idx * weight_row_bytes;
-            if start + weight_row_bytes <= w_len {
-                unsafe { prefetch_row_bytes(w_ptr.add(start), weight_row_bytes) };
-            }
-        }
-    }
-    for (i, &idx) in row_sources.iter().enumerate() {
-        if let Some(&next) = row_sources.get(i + PREFETCH_DISTANCE)
-            && next < ROW_SOURCE_ZERO
-        {
-            let start = next * weight_row_bytes;
-            if start + weight_row_bytes <= w_len {
-                unsafe { prefetch_row_bytes(w_ptr.add(start), weight_row_bytes) };
-            }
-        }
-        if idx == ROW_SOURCE_SKIP {
-            continue;
-        }
-        let dst_w = unsafe { dst_w_base.add(i * weight_row_bytes) };
-        if idx == ROW_SOURCE_ZERO {
-            unsafe {
-                std::ptr::write_bytes(dst_w, 0, weight_row_bytes);
-                if scale_row_bytes > 0 {
-                    std::ptr::write_bytes(dst_s_base.add(i * scale_row_bytes), 0, scale_row_bytes);
-                }
-            }
-        } else {
-            let w_start = idx * weight_row_bytes;
-            let w_slice = &src_weights[w_start..w_start + weight_row_bytes];
-            unsafe {
-                std::ptr::copy_nonoverlapping(w_slice.as_ptr(), dst_w, weight_row_bytes);
-                if scale_row_bytes > 0 {
-                    let s_start = idx * scale_row_bytes;
-                    let s_slice = &src_scales[s_start..s_start + scale_row_bytes];
-                    std::ptr::copy_nonoverlapping(
-                        s_slice.as_ptr(),
-                        dst_s_base.add(i * scale_row_bytes),
-                        scale_row_bytes,
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn copy_indexed_planar_chunk(
-    src_weights: &[u8],
-    src_scales: &[u8],
-    row_sources: &[usize],
-    lane_descs: &[LaneDest],
-    lane_offsets: &[usize],
-    chunk_start: usize,
-    chunk_end: usize,
-    weight_row_bytes: usize,
-    scale_row_bytes: usize,
-    allow_nt: bool,
-) {
-    let mut flat = chunk_start;
-    let mut lane = 0usize;
-    while lane + 1 < lane_offsets.len() && lane_offsets[lane + 1] <= flat {
-        lane += 1;
-    }
-    #[cfg(target_arch = "x86_64")]
-    let mut used_nt = false;
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = allow_nt;
-    while flat < chunk_end {
-        let lane_start = lane_offsets[lane];
-        let lane_end = lane_offsets[lane + 1].min(chunk_end);
-        let count = lane_end - flat;
-        if count > 0 {
-            let local_start = flat - lane_start;
-            let dst_w = unsafe { lane_descs[lane].weights.add(local_start * weight_row_bytes) };
-            let dst_s = if scale_row_bytes > 0 {
-                unsafe { lane_descs[lane].scales.add(local_start * scale_row_bytes) }
-            } else {
-                std::ptr::null_mut()
-            };
-            let sources = &row_sources[flat..lane_end];
-            #[cfg(target_arch = "x86_64")]
-            if allow_nt && weight_row_bytes >= 64 && weight_row_bytes % 64 == 0 {
-                match nt_store_isa() {
-                    NtStoreIsa::Avx512 if (dst_w as usize) % 64 == 0 => {
-                        unsafe {
-                            copy_indexed_planar_avx512(
-                                src_weights,
-                                src_scales,
-                                sources,
-                                dst_w,
-                                dst_s,
-                                weight_row_bytes,
-                                scale_row_bytes,
-                            );
-                        }
-                        used_nt = true;
-                        flat = lane_end;
-                        lane += 1;
-                        continue;
-                    }
-                    NtStoreIsa::Avx512 | NtStoreIsa::Avx2 if (dst_w as usize) % 32 == 0 => {
-                        unsafe {
-                            copy_indexed_planar_avx2(
-                                src_weights,
-                                src_scales,
-                                sources,
-                                dst_w,
-                                dst_s,
-                                weight_row_bytes,
-                                scale_row_bytes,
-                            );
-                        }
-                        used_nt = true;
-                        flat = lane_end;
-                        lane += 1;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            unsafe {
-                copy_indexed_planar_scalar(
-                    src_weights,
-                    src_scales,
-                    sources,
-                    dst_w,
-                    dst_s,
-                    weight_row_bytes,
-                    scale_row_bytes,
-                );
-            }
-        }
-        flat = lane_end;
-        lane += 1;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if used_nt {
         unsafe { std::arch::x86_64::_mm_sfence() };
     }
 }
@@ -3364,8 +3108,12 @@ impl GatherJob {
                 let sources_slice = std::slice::from_raw_parts(row_sources, row_sources_len);
                 let descs_slice = std::slice::from_raw_parts(lane_descs, lane_count);
                 let offsets_slice = std::slice::from_raw_parts(lane_offsets, lane_count + 1);
-                copy_indexed_interleaved_chunk(
-                    payload_slice,
+                let source = InterleavedRowSource {
+                    payload: payload_slice,
+                    stride: weight_row_bytes + scale_row_bytes,
+                };
+                copy_indexed_chunk(
+                    &source,
                     sources_slice,
                     descs_slice,
                     offsets_slice,
@@ -3395,9 +3143,13 @@ impl GatherJob {
                 let sources_slice = std::slice::from_raw_parts(row_sources, row_sources_len);
                 let descs_slice = std::slice::from_raw_parts(lane_descs, lane_count);
                 let offsets_slice = std::slice::from_raw_parts(lane_offsets, lane_count + 1);
-                copy_indexed_planar_chunk(
-                    w_slice,
-                    s_slice,
+                let source = PlanarRowSource {
+                    weights: w_slice,
+                    scales: s_slice,
+                    weight_row_bytes,
+                };
+                copy_indexed_chunk(
+                    &source,
                     sources_slice,
                     descs_slice,
                     offsets_slice,
@@ -3557,7 +3309,7 @@ impl GatherPool {
             return;
         }
         let mut rows_per = slice_len.div_ceil(threads);
-        if align_rows > 1 && rows_per > align_rows {
+        if align_rows > 1 {
             rows_per = rows_per.next_multiple_of(align_rows);
         }
         let active_chunks = slice_len.div_ceil(rows_per);
@@ -4345,27 +4097,14 @@ impl Reader {
     /// Gather rows into `output` without inserting row-cache misses yet.
     /// Records pre-signal staging duration in `flare_engram_gather_nanoseconds_total`;
     /// call [`Self::commit_misses`] after signaling the consumer when this returns `Ok(true)`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn gather_into_output(
         &mut self,
         planes: &Planes,
         ids: &[i64],
         output: &mut [u8],
     ) -> Result<bool> {
-        self.gather_into_output_with_sequence(planes, ids, output, 0)
-    }
-
-    /// Gather rows for execution step `sequence`, prioritizing lower `(sequence, layer)`
-    /// requests when multiple TP ranks / layers contend on `GatherPool`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn gather_into_output_with_sequence(
-        &mut self,
-        planes: &Planes,
-        ids: &[i64],
-        output: &mut [u8],
-        sequence: u64,
-    ) -> Result<bool> {
-        self.gather_into_output_with_sequence_nt(planes, ids, output, sequence, true)
+        self.gather_into_output_with_sequence_nt(planes, ids, output, 0, true)
     }
 
     /// Gather rows for execution step `sequence`, enabling x86_64 non-temporal weight stores
@@ -4527,7 +4266,7 @@ impl Reader {
     /// Coalesced multi-lane gather: merge all collected TP ranks' unique disk misses into
     /// one `DiskReader::gather` (`io_uring` submission) and scatter directly into each
     /// rank's `(weights, scales)` output slices.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn gather_batch_into_lanes(
         &mut self,
         planes: &Planes,
@@ -6633,6 +6372,92 @@ mod tests {
     }
 
     #[test]
+    fn row_alignment_for_scales_uses_smallest_64_byte_multiple() {
+        for scale_row_bytes in [0, 1, 2, 4, 8, 10, 12, 16, 24, 32, 48, 64, 72, 96, 128] {
+            let align_rows = row_alignment_for_scales(scale_row_bytes);
+            if scale_row_bytes == 0 {
+                assert_eq!(align_rows, 1);
+                continue;
+            }
+            assert_eq!((align_rows * scale_row_bytes) % 64, 0);
+            for smaller in 1..align_rows {
+                assert_ne!(
+                    (smaller * scale_row_bytes) % 64,
+                    0,
+                    "scale_row_bytes={scale_row_bytes} has a smaller multiple {smaller}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gather_pool_aligns_small_slices_to_scale_row_boundaries() {
+        for (slice_len, scale_row_bytes, expected_wakes) in [
+            (14usize, 8usize, [1u64, 0u64]),
+            (8, 8, [0, 0]),
+            (48, 10, [1, 0]),
+            (16, 72, [1, 0]),
+        ] {
+            let pool = GatherPool::new_with_workers(2);
+            let weight_row_bytes = 64usize;
+            let table_rows = 128usize;
+            let weights: Vec<u8> = (0..table_rows * weight_row_bytes)
+                .map(|i| ((i * 37 + 11) & 0xff) as u8)
+                .collect();
+            let scales: Vec<u8> = (0..table_rows * scale_row_bytes)
+                .map(|i| ((i * 29 + 7) & 0xff) as u8)
+                .collect();
+            let ids: Vec<i64> = (0..slice_len)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        -1
+                    } else {
+                        (table_rows - 1 - i) as i64
+                    }
+                })
+                .collect();
+            let mut out_w = vec![0xA5u8; slice_len * weight_row_bytes];
+            let mut out_s = vec![0x5Au8; slice_len * scale_row_bytes];
+            let mut expected_w = vec![0u8; slice_len * weight_row_bytes];
+            let mut expected_s = vec![0u8; slice_len * scale_row_bytes];
+            copy_rows_fused(
+                &weights,
+                weight_row_bytes,
+                &scales,
+                scale_row_bytes,
+                &ids,
+                &mut expected_w,
+                &mut expected_s,
+            );
+            pool.run_fused(
+                &weights,
+                weight_row_bytes,
+                &scales,
+                scale_row_bytes,
+                &ids,
+                &mut out_w,
+                &mut out_s,
+                2,
+                GatherPriority::default(),
+                false,
+            );
+            assert_eq!(
+                out_w, expected_w,
+                "weight bytes mismatch for slice_len={slice_len}, scale_row_bytes={scale_row_bytes}"
+            );
+            assert_eq!(
+                out_s, expected_s,
+                "scale bytes mismatch for slice_len={slice_len}, scale_row_bytes={scale_row_bytes}"
+            );
+            assert_eq!(
+                pool.worker_wake_counts(),
+                expected_wakes,
+                "worker wakes mismatch for slice_len={slice_len}, scale_row_bytes={scale_row_bytes}"
+            );
+        }
+    }
+
+    #[test]
     fn gather_pool_wakes_only_assigned_workers_without_thundering_herd() {
         let pool = GatherPool::new_with_workers(6);
         assert_eq!(pool.workers, 6);
@@ -6895,7 +6720,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn cached_reader_honors_priority_dispatch_lock_ordering() {
         let rows = 1024usize;
