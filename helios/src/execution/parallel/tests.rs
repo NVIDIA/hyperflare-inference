@@ -839,7 +839,7 @@ fn socket_completion_capacity_is_checked_before_rank_startup() {
     // With no peer outputs the legacy packet has no trailer, even at the exact limit.
     manifest.max_active = 1;
     let metadata = manifest.completion_fields() - manifest.completion_token_capacity;
-    manifest.completion_token_capacity = (64 << 20) / 8 - 9 - metadata;
+    manifest.completion_token_capacity = (64 << 20) / 8 - 11 - metadata;
     validate_completion_packet(&manifest).unwrap();
     manifest.completion_token_capacity += 1;
     assert!(validate_completion_packet(&manifest).is_err());
@@ -964,6 +964,56 @@ fn socket_parallel_execution_validates_grammar_delivery_roles_and_delivers_remot
     assert!(shutdown.drained);
     assert!(shutdown.error.is_some());
 
+    // Oversized grammar_delivery descriptor exceeding MAX_PACKET (64 MiB) is rejected at startup.
+    let mut oversized_desc = desc.clone();
+    oversized_desc.max_packed_rows = 2048;
+    oversized_desc.mask_words = 8192;
+    let oversized_root =
+        crate::grammar_delivery::Controller::new_for_test(oversized_desc.clone(), req_cap, commit_cap)
+            .unwrap();
+    let oversized_peer =
+        crate::grammar_delivery::Controller::new_remote_peer_for_test(oversized_desc.clone(), req_cap, commit_cap)
+            .unwrap();
+    let patch_oversized = |mut m: ExecutionManifest| {
+        let rmi_bytes = oversized_desc.row_mask_index_bytes().unwrap();
+        let masks_bytes = oversized_desc.masks_bytes().unwrap();
+        let rmi = m
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "grammar_row_mask_index")
+            .unwrap();
+        rmi.nbytes = rmi_bytes;
+        rmi.shape = vec![2048];
+        let masks = m
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "grammar_masks")
+            .unwrap();
+        masks.nbytes = masks_bytes;
+        masks.shape = vec![2048, 8192];
+        masks.strides = vec![8192, 1];
+        m
+    };
+    let (os_root_stream, os_peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+    assert!(
+        ParallelCoordinator::<GraphExecutor>::new_with(
+            patch_oversized(make_manifest_with_gd(oversized_root)),
+            vec![os_root_stream],
+            |_| unreachable!(),
+        )
+        .is_err()
+    );
+    let os_shutdown = unsafe {
+        serve_rank(
+            patch_oversized(make_manifest_with_gd(oversized_peer)),
+            os_peer_stream,
+            1,
+            2,
+        )
+    };
+    assert!(os_shutdown.drained);
+    assert!(os_shutdown.error.is_some());
+
     // Layout agreement detects descriptor and per-graph grammar_delivery differences.
     let root_ctrl =
         crate::grammar_delivery::Controller::new_for_test(desc.clone(), req_cap, commit_cap)
@@ -1014,7 +1064,7 @@ fn socket_parallel_execution_validates_grammar_delivery_roles_and_delivers_remot
             let fence = Fence(self.next_fence);
             self.next_fence += 1;
             if let Some(gd) = &self.manifest.grammar_delivery {
-                let (_, _, dma_rows, _) = gd
+                let (_, _, dma_rows) = gd
                     .controller
                     .test_begin_frame(gd.rank, fence.0, self.manifest.graphs[graph].sampling_rows())?;
                 if !self.is_peer && dma_rows > 0
@@ -1046,7 +1096,10 @@ fn socket_parallel_execution_validates_grammar_delivery_roles_and_delivers_remot
             Ok(Some(FrameCompletion {
                 fence,
                 graph_index: graph,
-                timing: Default::default(),
+                timing: crate::execution::ExecutionTiming {
+                    grammar_wait_ns: Some(if self.is_peer { 42_000 } else { 15_000 }),
+                    ..Default::default()
+                },
                 records: vec![
                     CompletionRecord {
                         vector: Some(crate::execution::TokenVector {
@@ -1152,6 +1205,7 @@ fn socket_parallel_execution_validates_grammar_delivery_roles_and_delivers_remot
     loop {
         if let Some(done) = coord.poll().unwrap() {
             assert_eq!(done.fence, Fence(2));
+            assert_eq!(done.timing.grammar_wait_ns, Some(42_000));
             break;
         }
         assert!(Instant::now() < deadline, "constrained GRAMMAR frame timed out");
@@ -1201,7 +1255,7 @@ fn socket_parallel_execution_budgets_output_digest_trailer_and_allows_large_all_
     });
     let metadata = manifest.completion_fields() - manifest.completion_token_capacity;
     let req_cap = manifest.request_capacity();
-    let fields = ((64 << 20) - 9 * 8 - 48) / (req_cap * 8);
+    let fields = ((64 << 20) - 11 * 8 - 48) / (req_cap * 8);
     manifest.completion_token_capacity = fields - metadata;
     let comp = manifest
         .buffers
