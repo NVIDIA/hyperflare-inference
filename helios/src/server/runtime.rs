@@ -1236,6 +1236,9 @@ struct OmniDiffusion {
 /// Graph execution surface used by the unified model worker thread.
 pub(crate) trait RuntimeExecutor: 'static {
     fn manifest(&self) -> &ExecutionManifest;
+    fn can_submit_any(&self) -> bool {
+        true
+    }
     fn can_submit_step(
         &self,
         graph: usize,
@@ -1299,6 +1302,9 @@ pub(crate) trait RuntimeExecutor: 'static {
 impl RuntimeExecutor for RankExecutor {
     fn manifest(&self) -> &ExecutionManifest {
         RankExecutor::manifest(self)
+    }
+    fn can_submit_any(&self) -> bool {
+        RankExecutor::can_submit_any(self)
     }
     fn can_submit_step(
         &self,
@@ -2957,6 +2963,7 @@ impl<'a> Worker<'a> {
     }
 
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
+        const PERIODIC_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
         self.audio_outputs = crate::model::CoreCapabilities::from_contract(
@@ -2972,6 +2979,9 @@ impl<'a> Worker<'a> {
         let (covers_standard, covers_scored) = async_grammar_coverage(executor.manifest());
         self.async_grammar_covers_standard = covers_standard;
         self.async_grammar_covers_scored = covers_scored;
+        let mut last_periodic = std::time::Instant::now();
+        let mut parked_last = false;
+        let mut prev_progress = false;
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 if self.sleep_step(executor)?.is_break() {
@@ -2981,6 +2991,9 @@ impl<'a> Worker<'a> {
             }
             self.check_async_transfers()?;
             if self.poll_admin_command(executor)? {
+                last_periodic = std::time::Instant::now();
+                parked_last = false;
+                prev_progress = true;
                 continue;
             }
             let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
@@ -2995,14 +3008,45 @@ impl<'a> Worker<'a> {
                 }
                 progress = true;
             }
-            progress |= self.publish()?;
+            let can_submit = executor.can_submit_any();
+            let waiting_requests = !self.pending.is_empty()
+                || !self.parked.is_empty()
+                || self.omni.as_ref().is_some_and(|o| !o.waiting.is_empty());
+            let do_periodic = progress
+                || prev_progress
+                || can_submit
+                || parked_last
+                || executor.outstanding() == 0
+                || waiting_requests
+                || last_periodic.elapsed() >= PERIODIC_POLL_INTERVAL;
+            if do_periodic {
+                last_periodic = std::time::Instant::now();
+            }
+            if progress || prev_progress || executor.outstanding() == 0 {
+                progress |= self.publish()?;
+            }
             let defer_store = self.store.is_some() && !self.store_needs_pre_plan();
-            if self.store.is_some() && !defer_store {
+            if do_periodic && self.store.is_some() && !defer_store {
                 progress |= self.service_store()?;
             }
-            progress |= self.admit_waiting(Some(executor))?;
-            let (step, planned) = self.plan_unified()?;
-            progress |= planned;
+            if progress || prev_progress || waiting_requests || executor.outstanding() == 0 {
+                progress |= self.admit_waiting(Some(executor))?;
+            }
+            let step = if can_submit {
+                let (step, planned) = self.plan_unified()?;
+                progress |= planned;
+                step
+            } else {
+                let has_active_pool_lookup = self.store.is_some()
+                    && self
+                        .active
+                        .iter()
+                        .any(|slot| slot.as_ref().is_some_and(|a| a.incoming.pool_lookup.is_some()));
+                if has_active_pool_lookup && self.retry_late_pool_answers()? {
+                    progress = true;
+                }
+                None
+            };
             if progress {
                 self.update_offload_gate_urgency(executor);
             }
@@ -3017,12 +3061,15 @@ impl<'a> Worker<'a> {
                 };
                 progress |= submitted;
             }
-            if defer_store {
+            if defer_store && (do_periodic || progress) {
                 progress |= self.service_store()?;
             }
             if progress {
                 self.update_metrics();
+                last_periodic = std::time::Instant::now();
+                parked_last = false;
             }
+            prev_progress = progress;
             self.metrics.scheduler_trace.details(|| {
                 use super::metrics::scheduler::{RequestDetail, SchedulerDetail};
                 SchedulerDetail {
@@ -3058,11 +3105,13 @@ impl<'a> Worker<'a> {
                     }
                     // A park already yielded to the kernel or hardware wait; only fall back to
                     // cooperative spin-yield when the executor did not park.
-                    if !executor.park() {
+                    parked_last = executor.park();
+                    if !parked_last {
                         std::hint::spin_loop();
                         thread::yield_now();
                     }
                 } else {
+                    parked_last = false;
                     self.scheduler.assert_idle()?;
                     let wait = self.idle_wait();
                     match self.receiver.recv_timeout(wait) {
