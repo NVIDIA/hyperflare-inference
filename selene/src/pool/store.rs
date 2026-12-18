@@ -673,6 +673,10 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
 }
 
 impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
+    fn has_confirmed_host_copy(&self, key: PrefixKey) -> Option<bool> {
+        self.inner.has_confirmed_host_copy(key)
+    }
+
     fn reused(&mut self, key: PrefixKey) {
         self.inner.reused(key);
     }

@@ -6916,6 +6916,7 @@ pub(crate) mod tests {
                     reclaimed_bytes: outcome.reclaimed_bytes,
                     kept_mapped_bytes: outcome.kept_mapped_bytes,
                     host_backup_bytes: outcome.host_backup_bytes,
+                    ..Default::default()
                 };
                 Ok(outcome)
             }

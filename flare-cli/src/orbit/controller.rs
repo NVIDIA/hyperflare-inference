@@ -2712,6 +2712,7 @@ impl Controller {
     ) -> Result<(String, Vec<(String, Node)>), Failure> {
         let (name, nodes) = self.cluster(cluster)?;
         let mut groups: BTreeMap<String, Vec<(usize, Node)>> = BTreeMap::new();
+        let mut errors: Vec<String> = Vec::new();
         let results = parallel(&nodes, |_, node| self.node_status(node, None));
         for (node, result) in nodes.iter().zip(results) {
             match result {
@@ -2726,8 +2727,15 @@ impl Controller {
                             .push((g.rank, node.clone()));
                     }
                 }
-                Err(error) => eprintln!("{error}"),
+                Err(error) => errors.push(error.to_string()),
             }
+        }
+        if !errors.is_empty() {
+            return Err(format!(
+                "incomplete node discovery on cluster {name}: {}",
+                errors.join("; ")
+            )
+            .into());
         }
         if groups.is_empty() {
             if let Some(target) = group {
@@ -2830,6 +2838,59 @@ impl Controller {
             let (mut session, hello) = self.node_session(node)?;
             hello.require_sleep()?;
             let body = session.request(frame::WAKE, &json!({"group": group}))?;
+            Ok(serde_json::from_slice(&body)?)
+        })()
+        .map_err(|e| at(&node.name, e))
+    }
+
+    /// Resize the live KV cache for running groups through rank zero without draining
+    /// active generation streams.
+    pub fn resize(
+        &self,
+        cluster: Option<&str>,
+        group: Option<&str>,
+        target: flare_helios::server::CacheCapacityTarget,
+        timeout_seconds: u64,
+    ) -> Result<(), Failure> {
+        let (name, groups) = self.running_group_rank_zeros(cluster, group)?;
+        if groups.is_empty() {
+            eprintln!("no group runs on cluster {name}");
+            return Ok(());
+        }
+        let (field, value) = target.request_field();
+        let mut req = serde_json::Map::new();
+        req.insert(field.into(), value);
+        req.insert("timeout_seconds".into(), json!(timeout_seconds));
+        for (group_id, zero) in groups {
+            let reply = self.send_cache_capacity(&zero, &group_id, &Value::Object(req.clone()))?;
+            let active_pages = reply["active_device_pages"].as_u64().unwrap_or(0);
+            let max_pages = reply["max_device_pages"].as_u64().unwrap_or(0);
+            let active_bytes = reply["active_device_bytes"].as_u64().unwrap_or(0);
+            let elapsed = reply["elapsed_ms"].as_u64().unwrap_or(0);
+            eprintln!(
+                "group {group_id} KV cache capacity: {active_pages}/{max_pages} device pages ({}) in {elapsed} ms",
+                gib(active_bytes),
+            );
+        }
+        Ok(())
+    }
+
+    /// Send `frame::CACHE_CAPACITY` to the rank-zero node for `group`.
+    pub fn send_cache_capacity(
+        &self,
+        node: &Node,
+        group: &str,
+        params: &Value,
+    ) -> Result<Value, Failure> {
+        (|| -> Result<Value, Failure> {
+            let (mut session, hello) = self.node_session(node)?;
+            hello.require_cache_capacity()?;
+            let mut body_map = params
+                .as_object()
+                .cloned()
+                .ok_or_else(|| Failure::from("KV cache resize parameters must be a JSON object"))?;
+            body_map.insert("group".into(), json!(group));
+            let body = session.request(frame::CACHE_CAPACITY, &Value::Object(body_map))?;
             Ok(serde_json::from_slice(&body)?)
         })()
         .map_err(|e| at(&node.name, e))
@@ -7933,6 +7994,7 @@ mod tests {
                         download_progress: true,
                         roce_hairpin: true,
                         sleep: true,
+                        cache_capacity: true,
                         sparse_transfer: true,
                         rendezvous_auth: true,
                         self_update: false,
@@ -10002,6 +10064,7 @@ mod tests {
                         download_progress: true,
                         roce_hairpin: false,
                         sleep: false,
+                        cache_capacity: false,
                         sparse_transfer: false,
                         rendezvous_auth: false,
                         self_update: false,
@@ -10167,6 +10230,7 @@ mod tests {
                             download_progress: true,
                             roce_hairpin: false,
                             sleep: false,
+                            cache_capacity: false,
                             sparse_transfer: false,
                             rendezvous_auth: false,
                             self_update: false,
@@ -13170,6 +13234,7 @@ mod tests {
                         download_progress: true,
                         roce_hairpin: false,
                         sleep: false,
+                        cache_capacity: false,
                         sparse_transfer: false,
                         rendezvous_auth: false,
                         self_update: false,
@@ -14656,6 +14721,7 @@ mod tests {
                             download_progress: true,
                             roce_hairpin: true,
                             sleep: true,
+                            cache_capacity: false,
                             sparse_transfer: true,
                             rendezvous_auth,
                             self_update: false,
@@ -14843,6 +14909,7 @@ mod tests {
                             download_progress: true,
                             roce_hairpin: true,
                             sleep: true,
+                            cache_capacity: false,
                             sparse_transfer: true,
                             rendezvous_auth: true,
                             self_update: false,
@@ -15086,6 +15153,7 @@ mod tests {
                             download_progress: true,
                             roce_hairpin: true,
                             sleep: true,
+                            cache_capacity: true,
                             sparse_transfer: true,
                             rendezvous_auth: true,
                             self_update: false,
@@ -15585,6 +15653,7 @@ mod tests {
                         download_progress: true,
                         roce_hairpin: true,
                         sleep: true,
+                        cache_capacity: false,
                         sparse_transfer: true,
                         rendezvous_auth: true,
                         self_update: true,
@@ -15990,6 +16059,7 @@ mod tests {
                     download_progress: true,
                     roce_hairpin: true,
                     sleep: true,
+                    cache_capacity: false,
                     sparse_transfer: true,
                     rendezvous_auth: true,
                     self_update: true,
@@ -16340,6 +16410,7 @@ mod tests {
                         download_progress: true,
                         roce_hairpin: true,
                         sleep: true,
+                        cache_capacity: false,
                         sparse_transfer: true,
                         rendezvous_auth: true,
                         self_update: true,
@@ -16755,6 +16826,7 @@ mod tests {
                             download_progress: false,
                             roce_hairpin: true,
                             sleep: true,
+                            cache_capacity: false,
                             sparse_transfer: true,
                             rendezvous_auth: true,
                             self_update: true,
@@ -17016,6 +17088,7 @@ mod tests {
                                 download_progress: false,
                                 roce_hairpin: true,
                                 sleep: true,
+                                cache_capacity: false,
                                 sparse_transfer: true,
                                 rendezvous_auth: true,
                                 self_update: true,
@@ -17178,6 +17251,7 @@ mod tests {
                             download_progress: false,
                             roce_hairpin: true,
                             sleep: true,
+                            cache_capacity: false,
                             sparse_transfer: true,
                             rendezvous_auth: true,
                             self_update: true,

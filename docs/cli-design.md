@@ -108,9 +108,18 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   mutually exclusive `--join-code` / `--accept-first`, `pair [--accept-mdns]`,
   `reset`; `--no-mdns` suppresses `_flare-agent._tcp.local.` broadcast), `orbit`
   (`discover`, `pair [--accept-mdns]`, `controllers`, `check`, `prepare`, `apply`, `update`,
-  `status`, `run`, `attach`, `stop`, `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing
-  `packages`, `ls`, `dashboard`); see [multi-host serving](multi-host.md) and
+  `status`, `run`, `attach`, `stop`, `sleep`, `wake`, `resize`, `rm`, `forget`, `push`,
+  `cores` aliasing `packages`, `ls`, `dashboard`); see [multi-host serving](multi-host.md) and
   [Orbit](orbit.md).
+- `flare orbit resize [--cluster NAME] (--target-kv-bytes BYTES | --delta-bytes
+  BYTES | --target-device-pages PAGES) [--timeout SECS] [GROUP]` resizes the
+  live KV cache of each matching running group. Rank zero's agent must advertise
+  `Hello.cache_capacity` to receive `frame::CACHE_CAPACITY` (frame 29) and forward
+  `POST /v1/cache/capacity` ([API](api.md#administration-vmm-sleep-wake-kv-cache-capacity-and-cache-reset)).
+  Exactly one target flag is required; `--delta-bytes` accepts negative values
+  to shrink, and `--timeout` (`1..=3600`, default `30`) bounds the drain before
+  rollback. The command prints each group's resulting active and maximum
+  device pages ([Orbit](orbit.md#gpus-and-groups)).
 
 `flare run --hosts` runs rank 0 locally and forwards resolved options (excluding
 rank 0's local `[memory] limit` and `[memory] reserve`) to paired peers; when `--hosts` is omitted on

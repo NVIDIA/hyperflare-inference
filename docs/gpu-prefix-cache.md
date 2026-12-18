@@ -237,7 +237,7 @@ readmission unchanged; duplicate publication retains maximum role,
 Removable victims are unpinned leaves and single-child ancestors with no direct
 request pin. Under page pressure (`need_pages > 0`, for both non-aliased and
 snapshot-aliased caches), the allocator prefers checkpoints releasing usable KV
-pages (leaf tail pages below `writable_page_limit`, or unblocked
+pages (leaf tail pages below `writable_page_id_end()`, or unblocked
 snapshot-backing pages) over zero-page compactions or blocked rows, ordering
 within each group by optional-capture protected-budget preference
 (`spends_protected_budget`) and GDSF priority using exact freeable

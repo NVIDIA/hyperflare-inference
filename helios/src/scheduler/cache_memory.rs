@@ -82,6 +82,8 @@ pub(super) struct SnapshotQuotePool<'a> {
     backing: Vec<bool>,
     available_pages: usize,
     free_snapshots: BTreeSet<SnapshotId>,
+    /// Unreserved snapshots withheld by the balloon hole, including simulated releases.
+    parked_snapshots: usize,
     refs: Vec<u32>,
 }
 
@@ -157,7 +159,7 @@ impl<'a> SnapshotQuotePool<'a> {
             active_candidates,
             keep_pages,
             rows,
-            self.scheduler.writable_page_limit(),
+            self.scheduler.writable_page_id_end(),
         )?;
         Some(SnapshotQuote {
             witness: snapshots.clone(),
@@ -218,7 +220,7 @@ impl<'a> SnapshotQuotePool<'a> {
                         && *slot
                     {
                         *slot = false;
-                        if (page as usize) < self.scheduler.writable_page_limit() {
+                        if (page as usize) < self.scheduler.writable_page_id_end() {
                             self.available_pages -= 1;
                         }
                     }
@@ -230,29 +232,39 @@ impl<'a> SnapshotQuotePool<'a> {
 
     fn release_reusable(&mut self, reusable: crate::cache::ReclaimedResources) {
         // Eviction only ever returns pages, so the array and free count stay exact
-        // and no per-round rescan of `backing` is needed.
-        let writable_limit = self.scheduler.writable_page_limit();
+        // and no per-round rescan of `backing` is needed. Pages and snapshots that
+        // `release_snapshot` and `insert_free_page` would park in the balloon hole
+        // never become reusable.
+        let writable_end = self.scheduler.writable_page_id_end();
         for page in reusable.pages {
+            if self.scheduler.is_ballooned_page(page) {
+                continue;
+            }
             if let Some(slot) = self.backing.get_mut(page.0 as usize)
                 && !*slot
             {
                 *slot = true;
-                if (page.0 as usize) < writable_limit {
+                if (page.0 as usize) < writable_end {
                     self.available_pages += 1;
                 }
             }
         }
         for snapshot in reusable.snapshots {
-            self.free_snapshots.insert(snapshot);
+            if self.scheduler.snapshot_touches_balloon_hole(snapshot) {
+                self.parked_snapshots += 1;
+            } else {
+                self.free_snapshots.insert(snapshot);
+            }
             if let Some(range) = self.scheduler.snapshot_pages.get(snapshot.0 as usize) {
                 for page in range.clone() {
                     self.refs[page as usize] -= 1;
                     if self.refs[page as usize] == 0
+                        && !self.scheduler.is_ballooned_page(PageId(page))
                         && let Some(slot) = self.backing.get_mut(page as usize)
                         && !*slot
                     {
                         *slot = true;
-                        if (page as usize) < writable_limit {
+                        if (page as usize) < writable_end {
                             self.available_pages += 1;
                         }
                     }
@@ -311,7 +323,8 @@ impl<'a> SnapshotQuotePool<'a> {
                                 return None;
                             }
                             let total_owned = (scheduler.limits.snapshots as usize)
-                                .saturating_sub(self.free_snapshots.len());
+                                .saturating_sub(self.free_snapshots.len())
+                                .saturating_sub(self.parked_snapshots);
                             let built = fill_freeable_page_prefix(
                                 &mut scratch,
                                 &scheduler.snapshot_pages,
@@ -329,7 +342,7 @@ impl<'a> SnapshotQuotePool<'a> {
                     }
                 };
                 let freeable_prefix = has_prefix.then_some(scratch.as_slice());
-                let writable_page_limit = scheduler.writable_page_limit() as u32;
+                let writable = scheduler.writable_page_ids();
                 self.cache.eviction_candidate_with_priority(
                     Some(rank),
                     true,
@@ -339,7 +352,7 @@ impl<'a> SnapshotQuotePool<'a> {
                             &self.cache,
                             &scheduler.snapshot_pages,
                             freeable_prefix,
-                            writable_page_limit,
+                            writable,
                             node,
                             role_preserving,
                             spends_protected_budget,
@@ -633,28 +646,50 @@ fn fill_freeable_page_prefix(
     true
 }
 
-/// Pages below `writable_page_limit` that evicting `snapshot`'s owner frees from its alias
-/// span. Alias pages at or above the limit lie in the read-only host tier under shared
-/// host-VMM backing and free no writable page.
+/// Page IDs whose release returns a writable page to `free_pages`: below
+/// `RequestScheduler::writable_page_id_end` (pages at or above it lie in the read-only host tier
+/// under shared host-VMM backing) and outside the balloon hole `[hole_start, hole_end)`, whose
+/// released pages are parked instead.
+#[derive(Clone, Copy)]
+struct WritablePageIds {
+    end: u32,
+    hole_start: u32,
+    hole_end: u32,
+}
+
+impl WritablePageIds {
+    fn is_unrestricted(self, total_pages: u32) -> bool {
+        self.end >= total_pages && self.hole_start >= self.hole_end
+    }
+
+    fn contains(self, page: PageId) -> bool {
+        page.0 < self.end && !(self.hole_start <= page.0 && page.0 < self.hole_end)
+    }
+
+    /// Pages of `range` in this set, restricted to pages `prefix` marks freeable when given.
+    fn count(self, range: &std::ops::Range<u32>, prefix: Option<&[i32]>) -> usize {
+        let span = |start: u32, end: u32| match prefix {
+            Some(prefix) => (prefix[end as usize] - prefix[start as usize]).max(0) as usize,
+            None => (end - start) as usize,
+        };
+        let start = range.start.min(self.end);
+        let end = range.end.min(self.end).max(start);
+        let hole_start = self.hole_start.clamp(start, end);
+        let hole_end = self.hole_end.clamp(hole_start, end);
+        span(start, end) - span(hole_start, hole_end)
+    }
+}
+
+/// Writable pages that evicting `snapshot`'s owner frees from its alias span.
 fn freeable_snapshot_pages_for(
     snapshot_pages: &[std::ops::Range<u32>],
     freeable_prefix: Option<&[i32]>,
-    writable_page_limit: u32,
+    writable: WritablePageIds,
     snapshot: SnapshotId,
 ) -> usize {
     snapshot_pages
         .get(snapshot.0 as usize)
-        .map_or(0usize, |range| {
-            let start = range.start.min(writable_page_limit);
-            let end = range.end.min(writable_page_limit);
-            if start >= end {
-                0
-            } else if let Some(prefix) = freeable_prefix {
-                (prefix[end as usize] - prefix[start as usize]).max(0) as usize
-            } else {
-                (end - start) as usize
-            }
-        })
+        .map_or(0usize, |range| writable.count(range, freeable_prefix))
 }
 
 /// Under page pressure, prefer victims that can release at least one usable KV page
@@ -662,33 +697,41 @@ fn freeable_snapshot_pages_for(
 /// over rows whose entire backing span is blocked by non-evictable owners. Among
 /// candidates with equal page-release potential, preserve zero-budget-cost preference
 /// for optional Endpoint captures, then order by GDSF priority using the exact
-/// freeable snapshot-page count. Only tail and snapshot-alias pages below
-/// `writable_page_limit` count as releasable, so under shared host-VMM backing a victim
-/// holding device VRAM pages is evicted before one whose pages lie entirely in the
-/// read-only host tier.
+/// freeable snapshot-page count. Only tail and snapshot-alias pages in `writable` count as
+/// releasable, so under shared host-VMM backing a victim holding device VRAM pages is evicted
+/// before one whose pages lie entirely in the read-only host tier, and pages a balloon shrink
+/// would park free nothing.
 fn page_pressure_victim_priority(
     cache: &crate::cache::PrefixCheckpointCache,
     snapshot_pages: &[std::ops::Range<u32>],
     freeable_prefix: Option<&[i32]>,
-    writable_page_limit: u32,
+    writable: WritablePageIds,
     node: &crate::cache::Checkpoint,
     role_preserving_compaction: bool,
     spends_protected_budget: bool,
 ) -> (bool, bool, u128) {
-    let freeable_snap = freeable_snapshot_pages_for(
-        snapshot_pages,
-        freeable_prefix,
-        writable_page_limit,
-        node.snapshot(),
-    );
-    let can_free_page = (node.child_count() == 0
-        && node.tail_pages().iter().any(|p| p.0 < writable_page_limit))
-        || freeable_snap > 0;
+    let freeable_snap =
+        freeable_snapshot_pages_for(snapshot_pages, freeable_prefix, writable, node.snapshot());
+    let can_free_page = freeable_snap > 0
+        || (node.child_count() == 0
+            && if writable.is_unrestricted(cache.page_capacity()) {
+                !node.tail_pages().is_empty()
+            } else {
+                node.tail_pages().iter().any(|&p| writable.contains(p))
+            });
     let priority = cache.gdsf_priority(node, role_preserving_compaction, Some(freeable_snap));
     (!can_free_page, spends_protected_budget, priority)
 }
 
 impl RequestScheduler {
+    fn writable_page_ids(&self) -> WritablePageIds {
+        WritablePageIds {
+            end: self.writable_page_id_end() as u32,
+            hole_start: self.balloon_hole_start,
+            hole_end: self.balloon_hole_end,
+        }
+    }
+
     pub fn share_snapshot_pages(&mut self, ranges: &[std::ops::Range<u32>]) -> Result<()> {
         if self.submitted != Fence(0)
             || self.slots.iter().any(|s| s.request.is_some())
@@ -703,6 +746,7 @@ impl RequestScheduler {
             );
         }
         self.snapshot_pages = ranges.to_vec();
+        self.rebalance_ballooned_snapshots();
         Ok(())
     }
 
@@ -715,7 +759,7 @@ impl RequestScheduler {
             &self.free_snapshots,
             keep_pages,
             1,
-            self.writable_page_limit(),
+            self.writable_page_id_end(),
         )
         .and_then(|ids| ids.first().copied())
     }
@@ -782,6 +826,7 @@ impl RequestScheduler {
             backing: self.free_backing(),
             available_pages: self.free_writable_page_count(),
             free_snapshots: self.free_snapshots.clone(),
+            parked_snapshots: self.ballooned_snapshots.len(),
             refs: self.page_snapshot_refs.clone(),
         }
     }
@@ -853,7 +898,7 @@ impl RequestScheduler {
                 initial_active,
                 keep_pages,
                 rows,
-                self.writable_page_limit(),
+                self.writable_page_id_end(),
             )
         {
             return Some(SnapshotQuote {
@@ -872,6 +917,7 @@ impl RequestScheduler {
             backing,
             available_pages,
             free_snapshots: self.free_snapshots.clone(),
+            parked_snapshots: self.ballooned_snapshots.len(),
             refs: self.page_snapshot_refs.clone(),
         };
         #[cfg(test)]
@@ -1002,9 +1048,10 @@ impl RequestScheduler {
             scratch.available[page.0 as usize] = true;
         }
         let mut available_pages = self.free_pages.len();
+        // Pages released inside the balloon hole are parked, never reusable.
         for &page in &extra.pages {
             let slot = &mut scratch.available[page.0 as usize];
-            if !*slot {
+            if !*slot && !self.is_ballooned_page(page) {
                 *slot = true;
                 available_pages += 1;
             }
@@ -1012,7 +1059,7 @@ impl RequestScheduler {
         for retirement in self.cache.pending_retirement() {
             for &page in &retirement.pages {
                 let slot = &mut scratch.available[page.0 as usize];
-                if !*slot {
+                if !*slot && !self.is_ballooned_page(page) {
                     *slot = true;
                     available_pages += 1;
                 }
@@ -1022,7 +1069,7 @@ impl RequestScheduler {
         for retirement in &self.retired {
             for &page in &retirement.pages {
                 let slot = &mut scratch.available[page.0 as usize];
-                if !*slot {
+                if !*slot && !self.is_ballooned_page(page) {
                     *slot = true;
                     available_pages += 1;
                 }
@@ -1061,21 +1108,32 @@ impl RequestScheduler {
                 }
             }
             let mut retiring_refs = 0i32;
-            for ((&diff, &total_refs), slot) in scratch.retiring_diff[..num_pages]
+            for (page, ((&diff, &total_refs), slot)) in scratch.retiring_diff[..num_pages]
                 .iter()
                 .zip(&self.page_snapshot_refs)
                 .zip(&mut scratch.available)
+                .enumerate()
             {
                 retiring_refs += diff;
                 debug_assert!(
                     retiring_refs >= 0 && retiring_refs as u32 <= total_refs,
                     "retiring_refs ({retiring_refs}) must stay within page_snapshot_refs ({total_refs})"
                 );
-                if retiring_refs > 0 && retiring_refs as u32 == total_refs && !*slot {
+                if retiring_refs > 0
+                    && retiring_refs as u32 == total_refs
+                    && !*slot
+                    && !self.is_ballooned_page(PageId(page as u32))
+                {
                     *slot = true;
                     available_pages += 1;
                 }
             }
+            // A retiring snapshot touching the balloon hole is parked on release rather than
+            // freed, so it is no candidate. Free snapshots never touch the hole either, so no
+            // candidate range covers a hole page that stays unavailable with live refs.
+            scratch
+                .retiring_snapshots
+                .retain(|&id| !self.snapshot_touches_balloon_hole(id));
         }
 
         available_pages
@@ -1089,7 +1147,7 @@ impl RequestScheduler {
         let mut scratch = self.projection_scratch.borrow_mut();
         let total = self.fill_pending_backing(&Reclaimable::default(), &mut scratch);
         if self.has_shared_host_kv() {
-            let limit = self.writable_page_limit().min(scratch.available.len());
+            let limit = self.writable_page_id_end().min(scratch.available.len());
             scratch.available[..limit].iter().filter(|&&b| b).count()
         } else {
             total
@@ -1119,7 +1177,8 @@ impl RequestScheduler {
         pages: usize,
         snapshots: usize,
     ) -> bool {
-        let writable_limit = self.writable_page_limit();
+        let writable = self.writable_page_ids();
+        let unrestricted = writable.is_unrestricted(self.limits.pages);
         let count_snapshots = self.snapshot_pages.is_empty();
         let mut found_pages = self.free_writable_page_count();
         let mut found_snapshots = self.free_snapshots.len();
@@ -1138,10 +1197,11 @@ impl RequestScheduler {
                 }
                 ReclaimStep::Pages(released) => {
                     released_runs.push(released);
-                    found_pages += released
-                        .iter()
-                        .filter(|page| (page.0 as usize) < writable_limit)
-                        .count();
+                    if unrestricted {
+                        found_pages += released.len();
+                    } else {
+                        found_pages += released.iter().filter(|&&page| writable.contains(page)).count();
+                    }
                 }
             }
             if found_pages >= pages
@@ -1192,7 +1252,7 @@ impl RequestScheduler {
         let mut scratch = self.projection_scratch.borrow_mut();
         let available_pages = self.fill_pending_backing(extra, &mut scratch);
         let writable_available = if self.has_shared_host_kv() {
-            let limit = self.writable_page_limit().min(scratch.available.len());
+            let limit = self.writable_page_id_end().min(scratch.available.len());
             scratch.available[..limit].iter().filter(|&&b| b).count()
         } else {
             available_pages
@@ -1256,11 +1316,11 @@ impl RequestScheduler {
                 }
                 let mut free_in_range = 0usize;
                 let mut rejected = false;
-                let writable_limit = self.writable_page_limit();
+                let writable_end = self.writable_page_id_end();
                 for page in start..end {
                     direct_budget -= 1;
                     if scratch.available[page] {
-                        if page < writable_limit {
+                        if page < writable_end {
                             free_in_range += 1;
                             if free_in_range > budget {
                                 rejected = true;
@@ -1284,7 +1344,7 @@ impl RequestScheduler {
             fill_projection_prefixes(
                 &scratch.available,
                 &self.page_snapshot_refs,
-                self.writable_page_limit(),
+                self.writable_page_id_end(),
                 &mut scratch.free_prefix,
                 &mut scratch.blocked_prefix,
             );
@@ -1319,7 +1379,7 @@ impl RequestScheduler {
             &candidates,
             pages,
             snapshots,
-            self.writable_page_limit(),
+            self.writable_page_id_end(),
         )
         .is_some()
     }
@@ -1390,8 +1450,9 @@ impl RequestScheduler {
                                 }))
                                 .collect()
                         };
-                    let total_owned =
-                        (self.limits.snapshots as usize).saturating_sub(self.free_snapshots.len());
+                    let total_owned = (self.limits.snapshots as usize)
+                        .saturating_sub(self.free_snapshots.len())
+                        .saturating_sub(self.ballooned_snapshots.len());
                     let scratch = self.freeable_prefix_scratch.get_mut();
                     let built = fill_freeable_page_prefix(
                         scratch,
@@ -1408,7 +1469,7 @@ impl RequestScheduler {
                 }
             }
         };
-        let writable_page_limit = self.writable_page_limit() as u32;
+        let writable = self.writable_page_ids();
         let freeable_prefix =
             has_prefix.then_some(self.freeable_prefix_scratch.get_mut().as_slice());
         let Some((id, _)) = self.cache.eviction_candidate_with_priority(
@@ -1420,7 +1481,7 @@ impl RequestScheduler {
                     &self.cache,
                     &self.snapshot_pages,
                     freeable_prefix,
-                    writable_page_limit,
+                    writable,
                     node,
                     role_preserving,
                     spends_protected_budget,
@@ -1433,7 +1494,7 @@ impl RequestScheduler {
             freeable_snapshot_pages_for(
                 &self.snapshot_pages,
                 freeable_prefix,
-                writable_page_limit,
+                writable,
                 node.snapshot(),
             )
         });
@@ -1460,8 +1521,15 @@ impl RequestScheduler {
         report
     }
 
+    /// Returns `id` to `free_snapshots`, or withholds it in `ballooned_snapshots` when its alias
+    /// range intersects the balloon hole so no request can reserve a row that may be unmapped.
     pub(super) fn release_snapshot(&mut self, id: SnapshotId) {
-        assert!(self.free_snapshots.insert(id), "snapshot released twice");
+        let released = if self.snapshot_touches_balloon_hole(id) {
+            !self.free_snapshots.contains(&id) && self.ballooned_snapshots.insert(id)
+        } else {
+            !self.ballooned_snapshots.contains(&id) && self.free_snapshots.insert(id)
+        };
+        assert!(released, "snapshot released twice");
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
             for page in range.clone() {
                 let count = &mut self.page_snapshot_refs[page as usize];
@@ -2840,10 +2908,7 @@ mod tests {
             let mut ids = Vec::new();
             for (index, fill) in [(0usize, 10u32), (1, 20), (2, 30)] {
                 let history = history_fill(fill, 128);
-                let pages = vec![
-                    s.free_pages.pop_first().unwrap(),
-                    s.free_pages.pop_first().unwrap(),
-                ];
+                let pages = vec![s.pop_free_page().unwrap(), s.pop_free_page().unwrap()];
                 let snapshot = s.reserve_snapshot(0).unwrap();
                 let epoch = s.cache.new_use_epoch().unwrap();
                 let id = publish_at(
@@ -2906,10 +2971,7 @@ mod tests {
         let mut ids = Vec::new();
         for (index, fill) in [(0usize, 11u32), (1, 22), (2, 33)] {
             let history = history_fill(fill, 128);
-            let pages = vec![
-                s.free_pages.pop_first().unwrap(),
-                s.free_pages.pop_first().unwrap(),
-            ];
+            let pages = vec![s.pop_free_page().unwrap(), s.pop_free_page().unwrap()];
             let snapshot = s.reserve_snapshot(0).unwrap();
             let epoch = s.cache.new_use_epoch().unwrap();
             let id = publish_at(
@@ -2953,7 +3015,7 @@ mod tests {
         let row1 = s.reserve_snapshot(0).unwrap();
         assert_eq!(row1, SnapshotId(0));
         let history = history_fill(7, 64);
-        let tail_page = s.free_pages.pop_first().unwrap();
+        let tail_page = s.pop_free_page().unwrap();
         let cached = publish_at(
             &mut s,
             &history,
@@ -2983,6 +3045,44 @@ mod tests {
         assert_eq!(s.stats().checkpoint_skip_storage, 1);
         assert!(s.take_evictions().is_empty());
         assert!(s.cache.checkpoint(cached).is_ok());
+    }
+
+    #[test]
+    fn page_pressure_and_reclaim_agree_on_writable_leaf_pages() {
+        for (shared, hole) in [(false, false), (true, false), (false, true)] {
+            let mut s = super::super::tests::scheduler(2, 8, 2);
+            s.share_snapshot_pages(&[0..0, 0..0]).unwrap();
+            let mut publish = |id, page| {
+                s.reserve_snapshot_id(SnapshotId(id));
+                assert!(s.remove_free_page(PageId(page)));
+                publish_at(
+                    &mut s,
+                    &history_fill(id, 64),
+                    None,
+                    64,
+                    vec![PageId(page)],
+                    SnapshotId(id),
+                    RetentionRole::Endpoint,
+                    u64::from(id) + 1,
+                )
+            };
+            let cold = publish(0, 6);
+            let hot = publish(1, 1);
+            if shared {
+                s.set_device_pages(4);
+                s.set_shared_host_kv(true);
+            } else if hole {
+                s.begin_balloon_shrink_range(4, 8).unwrap();
+            }
+            let restricted = shared || hole;
+            let free = s.free_writable_page_count();
+            assert_eq!(s.reclaim_fits(None, free + 2, 0), !restricted);
+            let report = s.evict_for_pressure(1, 0, true);
+            assert_eq!(
+                report.retired[0].checkpoint,
+                if restricted { hot } else { cold }
+            );
+        }
     }
 
     #[test]

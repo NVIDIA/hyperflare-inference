@@ -19,7 +19,7 @@ use std::{
 
 use super::{
     NativeResources,
-    cache_memory::{ChunkTier, SharedCachePlan},
+    cache_memory::{ChunkTier, SharedCachePlan, subtract_zero_range},
     driver::{
         AllocationProperties, CU_STREAM_NON_BLOCKING, CUDA_ERROR_NOT_READY, Driver, Handle,
         Location, TensorMap,
@@ -35,7 +35,10 @@ use crate::{
     async_transfer::{
         AsyncTransferRuntime, validate_channel_health, validate_channel_health_paused,
     },
-    execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome},
+    execution::{
+        CacheCapacityVmmGeometry, CacheResizeVmmOutcome, SleepController, SleepLevel, SleepOutcome,
+        SleepStatus, WakeOutcome,
+    },
 };
 
 /// Aggregate maximum time wake-time startup tuning graphs on one rank may run (covers large NVMe
@@ -352,6 +355,371 @@ pub(super) struct FixedVmmAllocation {
     pub(super) zero_on_level2_wake: bool,
 }
 
+/// One `ChunkTier::Device` KV VMM chunk eligible for zero-drain live ballooning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BalloonChunkDescriptor {
+    pub(super) chunk_index: usize,
+    /// Physical allocation size; every mapping aliases this allocation at offset zero.
+    pub(super) bytes: u64,
+    /// Virtual address aliases `(allocation_name, address, length)` of the physical allocation:
+    /// the KV-plane mapping covering all `bytes` first, then at most one snapshot `STATE_ROWS`
+    /// alias. Shrink unmaps every alias so the driver frees the physical allocation; grow maps
+    /// one new allocation behind every alias.
+    pub(super) mappings: Vec<(String, u64, usize)>,
+    pub(super) first_page: u32,
+    pub(super) end_page: u32,
+}
+
+/// Per-rank live KV cache resizing plan derived from `SharedCachePlan` and `CacheGeometry`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BalloonPlan {
+    pub(super) max_device_pages: u32,
+    /// Exclusive upper page bound of the balloonable band `[min_low_page..balloonable_device_end)`.
+    /// Pages in `[balloonable_device_end..max_device_pages)` (for example, chunks whose second
+    /// mapping is not a snapshot `STATE_ROWS` alias, or `2 MiB`-rounded boundary chunks of a
+    /// two-tier KV cache) remain permanently mapped.
+    pub(super) balloonable_device_end: u32,
+    pub(super) active_device_pages: u32,
+    pub(super) page_bytes: u64,
+    pub(super) granule_pages: u32,
+    /// Lowest page index where a balloon hole `[hole_start..balloonable_device_end)` may begin.
+    /// Always covers page 0 (for captured graph padded page tables) and at least one full granule.
+    pub(super) min_low_page: u32,
+    /// Minimum achievable `active_device_pages` (`min_low_page + (max_device_pages - balloonable_device_end)`).
+    pub(super) min_balloonable_page: u32,
+    pub(super) max_device_bytes: u64,
+    pub(super) chunks: Vec<BalloonChunkDescriptor>,
+}
+
+/// True when every snapshot row overlapping the `STATE_ROWS` byte range
+/// `[row_offset..row_offset + len)` publishes a KV page range intersecting `pages`, so the
+/// scheduler withholds each of those snapshots whenever a balloon hole covers `pages`.
+/// Rows past `row_capacity` are allocation padding that no snapshot owns.
+fn snapshot_rows_conflict_with_pages(
+    cache: &flare_selene::CacheGeometry,
+    execution_rows: u64,
+    row_offset: u64,
+    len: u64,
+    pages: std::ops::Range<u32>,
+) -> bool {
+    let row_bytes = cache.row.unit_bytes;
+    if row_bytes == 0 {
+        return false;
+    }
+    let first_row = row_offset / row_bytes;
+    let end_row = row_offset
+        .saturating_add(len)
+        .div_ceil(row_bytes)
+        .min(cache.row_capacity);
+    (first_row..end_row).all(|row| {
+        row.checked_sub(execution_rows)
+            .and_then(|snapshot| cache.snapshot_pages.get(snapshot as usize))
+            .is_some_and(|range| {
+                range.start < range.end && range.start < pages.end && pages.start < range.end
+            })
+    })
+}
+
+/// A lower boundary on one plane or rank can split a chunk on another. Repeat until the
+/// exclusive end of the hole is a chunk boundary on every plane and rank.
+fn lower_balloon_end<'a>(
+    mut end: u32,
+    chunks: impl Iterator<Item = &'a BalloonChunkDescriptor> + Clone,
+) -> u32 {
+    loop {
+        let previous = end;
+        for chunk in chunks.clone() {
+            if chunk.first_page < end && end < chunk.end_page {
+                end = chunk.first_page;
+            }
+        }
+        if previous == end {
+            return end;
+        }
+    }
+}
+
+impl BalloonPlan {
+    pub(super) fn build(
+        shared: &SharedCachePlan,
+        cache: &flare_selene::CacheGeometry,
+        local_device_pages: Option<u32>,
+    ) -> Option<Self> {
+        if cache.planes.is_empty() || cache.page_capacity == 0 {
+            return None;
+        }
+        let plane_map: HashMap<&str, (u64, u64)> = cache
+            .planes
+            .iter()
+            .map(|p| (p.name.as_str(), (p.address, p.unit_bytes)))
+            .collect();
+        let page_bytes: u64 = cache
+            .planes
+            .iter()
+            .fold(0u64, |acc, p| acc.saturating_add(p.unit_bytes));
+        if page_bytes == 0 {
+            return None;
+        }
+        let page_cap_u32 = u32::try_from(cache.page_capacity).unwrap_or(u32::MAX);
+        let device_cap = local_device_pages.unwrap_or(page_cap_u32).min(page_cap_u32);
+        if device_cap == 0 {
+            return None;
+        }
+        // Snapshot rows follow the execution rows in `STATE_ROWS`; only aliases starting inside
+        // the snapshot rows may be unmapped, because execution rows stay live for every request.
+        let execution_rows = cache
+            .row_capacity
+            .saturating_sub(cache.snapshot_pages.len() as u64);
+        let snapshot_rows_start = cache
+            .row
+            .address
+            .saturating_add(execution_rows.saturating_mul(cache.row.unit_bytes));
+
+        let mut candidate_chunks = Vec::new();
+        let mut max_device_pages = 0u32;
+        let mut max_device_bytes = 0u64;
+        let mut low_non_balloonable_end = 0u32;
+        let mut balloonable_device_end = device_cap;
+
+        for (chunk_index, chunk) in shared.chunks.iter().enumerate() {
+            if chunk.tier != ChunkTier::Device || chunk.read_only {
+                continue;
+            }
+            // Device KV chunks strictly within `[0..device_cap)` are balloonable when they carry
+            // exactly one KV-plane mapping covering the whole physical allocation plus at most
+            // one snapshot-row `STATE_ROWS` alias whose every row publishes a KV page range
+            // intersecting the chunk. The scheduler withholds every snapshot whose alias page
+            // range intersects the balloon hole, so unmapping both aliases never removes a row
+            // a live snapshot owns. Fixed `STATE_ROWS` chunks, `pin_in_device`
+            // host-range chunks (`end_page > device_cap`), and `2 MiB`-rounded device/host
+            // straddlers stay permanently mapped.
+            let mut kv_mapping: Option<(&str, u64, u64, u64, u64)> = None;
+            let mut kv_mappings = 0usize;
+            let mut snapshot_alias: Option<(u64, u64)> = None;
+            let mut snapshot_aliases = 0usize;
+            let mut other_mappings = 0usize;
+            for (name, addr, len) in &chunk.mappings {
+                if let Some(&(base, unit)) = plane_map.get(name.as_str())
+                    && unit > 0
+                    && *addr >= base
+                {
+                    kv_mappings += 1;
+                    kv_mapping.get_or_insert((name.as_str(), *addr, *len, base, unit));
+                } else if *name == cache.row.name
+                    && *addr >= snapshot_rows_start
+                    && *len <= chunk.bytes
+                {
+                    snapshot_aliases += 1;
+                    snapshot_alias.get_or_insert((*addr, *len));
+                } else {
+                    other_mappings += 1;
+                }
+            }
+            let Some((name, addr, len, base, unit)) = kv_mapping else {
+                continue;
+            };
+            let unmappable_aliases = kv_mappings == 1
+                && other_mappings == 0
+                && snapshot_aliases <= 1
+                && len == chunk.bytes
+                && chunk.mappings[0].0 == name;
+            let rel_start = addr - base;
+            let rel_end = rel_start.saturating_add(len);
+            let first_page = u32::try_from(rel_start / unit)
+                .unwrap_or(page_cap_u32)
+                .min(page_cap_u32);
+            let end_page = u32::try_from(rel_end.div_ceil(unit))
+                .unwrap_or(page_cap_u32)
+                .min(page_cap_u32);
+            if first_page >= device_cap {
+                // `pin_in_device` chunk wholly in the host-tier page range `[device_cap..page_cap)`.
+                continue;
+            }
+            let clamped_end = end_page.min(device_cap);
+            max_device_pages = max_device_pages.max(clamped_end);
+            let device_len = if end_page <= device_cap {
+                len
+            } else {
+                ((clamped_end.saturating_sub(first_page)) as u64).saturating_mul(unit)
+            };
+            max_device_bytes = max_device_bytes.saturating_add(device_len);
+
+            // The scheduler withholds a snapshot only while its published KV page range
+            // intersects the hole. A row whose bytes in this chunk back only KV alignment
+            // padding past `page_capacity` publishes no conflict with these pages, so
+            // unmapping the chunk would strip a row a reservable snapshot owns.
+            let aliased_rows_withheld = snapshot_alias.is_none_or(|(alias_addr, alias_len)| {
+                snapshot_rows_conflict_with_pages(
+                    cache,
+                    execution_rows,
+                    alias_addr - cache.row.address,
+                    alias_len,
+                    first_page..end_page,
+                )
+            });
+            if unmappable_aliases
+                && aliased_rows_withheld
+                && end_page <= device_cap
+                && end_page > first_page
+            {
+                candidate_chunks.push(BalloonChunkDescriptor {
+                    chunk_index,
+                    bytes: chunk.bytes,
+                    mappings: chunk
+                        .mappings
+                        .iter()
+                        .map(|(name, address, length)| (name.clone(), *address, *length as usize))
+                        .collect(),
+                    first_page,
+                    end_page,
+                });
+            } else if first_page == 0 {
+                // Low non-balloonable or boundary-straddling chunk covering page 0.
+                low_non_balloonable_end = low_non_balloonable_end.max(clamped_end);
+            } else {
+                // High non-balloonable chunk or `device_cap` straddler: keep
+                // `[first_page..max_device_pages)` permanently mapped.
+                balloonable_device_end = balloonable_device_end.min(first_page);
+            }
+        }
+        if candidate_chunks.is_empty() || max_device_pages == 0 {
+            return None;
+        }
+        let balloonable_device_end = lower_balloon_end(
+            balloonable_device_end.min(max_device_pages),
+            candidate_chunks.iter(),
+        );
+
+        let chunks: Vec<BalloonChunkDescriptor> = candidate_chunks
+            .into_iter()
+            .filter(|c| c.end_page <= balloonable_device_end)
+            .collect();
+        if chunks.is_empty() {
+            return None;
+        }
+
+        let granule_pages = chunks
+            .iter()
+            .map(|c| c.end_page.saturating_sub(c.first_page))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let page0_end = chunks
+            .iter()
+            .filter(|c| c.first_page == 0)
+            .map(|c| c.end_page)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+
+        // Permanently protect page 0 (used as padded page-table target by captured CUDA graphs)
+        // and at least one full granule so `writable_page_capacity()` never reaches zero.
+        let mut min_low_page = low_non_balloonable_end
+            .max(page0_end)
+            .max(granule_pages)
+            .min(balloonable_device_end);
+        loop {
+            let mut raised = min_low_page;
+            for chunk in &chunks {
+                if chunk.first_page < raised && chunk.end_page > raised {
+                    raised = raised.max(chunk.end_page);
+                }
+            }
+            if raised == min_low_page || raised >= balloonable_device_end {
+                min_low_page = raised.min(balloonable_device_end);
+                break;
+            }
+            min_low_page = raised;
+        }
+
+        let permanently_mapped_top = max_device_pages.saturating_sub(balloonable_device_end);
+        let min_balloonable_page = min_low_page
+            .saturating_add(permanently_mapped_top)
+            .min(max_device_pages);
+
+        Some(Self {
+            max_device_pages,
+            balloonable_device_end,
+            active_device_pages: max_device_pages,
+            page_bytes,
+            granule_pages,
+            min_low_page,
+            min_balloonable_page,
+            max_device_bytes,
+            chunks,
+        })
+    }
+
+    /// Round `hole_start` up to the lowest page index in `[min_low_page, balloonable_end]` that
+    /// never splits any balloonable device VMM chunk across any KV plane.
+    pub(super) fn align_hole_start(&self, hole_start: u32, balloonable_end: u32) -> u32 {
+        let cap = balloonable_end.min(self.balloonable_device_end);
+        let floor = self.min_low_page.min(cap);
+        let mut aligned = hole_start.clamp(floor, cap);
+        loop {
+            let mut raised = aligned;
+            for chunk in &self.chunks {
+                if chunk.end_page <= cap && chunk.first_page < raised && chunk.end_page > raised {
+                    raised = raised.max(chunk.end_page);
+                }
+            }
+            if raised == aligned || raised >= cap {
+                return raised.min(cap);
+            }
+            aligned = raised;
+        }
+    }
+
+    /// Round `target_pages` (total active mapped device pages) up to the lowest aligned active
+    /// device page count `>= target_pages` that never splits any balloonable device VMM chunk and
+    /// never crosses below `min_balloonable_page`.
+    #[cfg(test)]
+    pub(super) fn align_pages(&self, target_pages: u32) -> u32 {
+        let top = self.max_device_pages.saturating_sub(self.balloonable_device_end);
+        let desired_hole = target_pages.min(self.max_device_pages).saturating_sub(top);
+        let aligned_hole = self.align_hole_start(desired_hole, self.balloonable_device_end);
+        aligned_hole.saturating_add(top).min(self.max_device_pages)
+    }
+
+    pub(super) fn mapped_bytes(&self, unmapped: &HashSet<usize>) -> u64 {
+        let unmapped_bytes: u64 = self
+            .chunks
+            .iter()
+            .filter(|c| unmapped.contains(&c.chunk_index))
+            .map(|c| c.bytes)
+            .sum();
+        self.max_device_bytes.saturating_sub(unmapped_bytes)
+    }
+
+    pub(super) fn chunks_to_unmap(
+        &self,
+        aligned_hole_start: u32,
+        balloonable_end: u32,
+        unmapped: &HashSet<usize>,
+    ) -> Vec<&BalloonChunkDescriptor> {
+        let cap = balloonable_end.min(self.balloonable_device_end);
+        self.chunks
+            .iter()
+            .filter(|c| {
+                c.first_page >= aligned_hole_start
+                    && c.end_page <= cap
+                    && !unmapped.contains(&c.chunk_index)
+            })
+            .collect()
+    }
+
+    pub(super) fn chunks_to_remap(
+        &self,
+        aligned_hole_start: u32,
+        unmapped: &HashSet<usize>,
+    ) -> Vec<&BalloonChunkDescriptor> {
+        self.chunks
+            .iter()
+            .filter(|c| c.first_page < aligned_hole_start && unmapped.contains(&c.chunk_index))
+            .collect()
+    }
+}
+
 /// Per-rank CUDA VMM backing state shared between `NativeResources` teardown and `SleepController`.
 pub(super) struct RankVmmState {
     driver: Arc<Driver>,
@@ -375,6 +743,8 @@ pub(super) struct RankVmmState {
     reload_plan: Option<DeviceReloadPlan>,
     /// Authoritative set of currently mapped VMM `(address, nbytes)` ranges per allocation name.
     active_mappings: HashMap<String, Vec<(u64, usize)>>,
+    balloon_plan: Option<BalloonPlan>,
+    unmapped_balloon_chunks: HashSet<usize>,
     sleeping_level: Option<SleepLevel>,
     poisoned: bool,
     undrained_wake_work: bool,
@@ -454,6 +824,12 @@ impl RankVmmState {
             allocation_bases,
             reload_plan,
             active_mappings,
+            balloon_plan: rank
+                .shared_cache_plan
+                .as_ref()
+                .zip(rank.cache.as_ref())
+                .and_then(|(shared, cache)| BalloonPlan::build(shared, cache, rank.device_pages)),
+            unmapped_balloon_chunks: HashSet::new(),
             sleeping_level: None,
             poisoned: false,
             undrained_wake_work: false,
@@ -795,8 +1171,8 @@ impl RankVmmState {
                         }
                     }
                 }
-                for chunk in &shared.chunks {
-                    if !chunk.read_only {
+                for (chunk_idx, chunk) in shared.chunks.iter().enumerate() {
+                    if !chunk.read_only && !self.unmapped_balloon_chunks.contains(&chunk_idx) {
                         reclaimed_bytes = reclaimed_bytes.saturating_add(chunk.bytes);
                     }
                 }
@@ -854,10 +1230,24 @@ impl RankVmmState {
     /// whose shared host chunks back the allocation, or `None` for a fixed allocation, which no
     /// cache chunk maps.
     fn grant_access_for(&self, name: &str, shared_cache: Option<&SharedCachePlan>) -> Result<()> {
-        let Some(&base) = self.allocation_bases.get(name) else {
+        let Some(mappings) = self.active_mappings.get(name) else {
             return Ok(());
         };
-        let Some(mappings) = self.active_mappings.get(name) else {
+        self.grant_access_for_slices(name, mappings, shared_cache)
+    }
+
+    /// Grant access to `mappings` of allocation `name`, classifying them against `shared_cache`
+    /// as in [`Self::grant_access_for`].
+    fn grant_access_for_slices(
+        &self,
+        name: &str,
+        mappings: &[(u64, usize)],
+        shared_cache: Option<&SharedCachePlan>,
+    ) -> Result<()> {
+        if mappings.is_empty() {
+            return Ok(());
+        }
+        let Some(&base) = self.allocation_bases.get(name) else {
             return Ok(());
         };
         let local = [(self.rank, self.device)];
@@ -910,9 +1300,207 @@ impl RankVmmState {
         result
     }
 
-    /// Stage VMM remap and weight restoration without clearing host/tuning backups or
-    /// `sleeping_level`. On failure, rolls back every newly mapped VA on this rank so
-    /// a subsequent `POST /v1/wake_up` can retry cleanly (especially after CUDA OOM).
+    /// Unmap upper balloonable KV chunks in `[aligned_hole_start, balloonable_end)` on this rank.
+    /// Caller must have paused persistent/async workers and synchronized this rank's context first.
+    fn balloon_shrink_rank(
+        &mut self,
+        aligned_active: u32,
+        aligned_hole_start: u32,
+        balloonable_end: u32,
+    ) -> Result<u64> {
+        let Some(plan) = self.balloon_plan.as_ref() else {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "live KV cache resizing is unavailable on this rank",
+            ));
+        };
+        let to_unmap: Vec<(usize, Vec<(String, u64, usize)>, u64)> = plan
+            .chunks_to_unmap(
+                aligned_hole_start,
+                balloonable_end,
+                &self.unmapped_balloon_chunks,
+            )
+            .into_iter()
+            .map(|c| (c.chunk_index, c.mappings.clone(), c.bytes))
+            .collect();
+        if to_unmap.is_empty() {
+            if let Some(plan) = self.balloon_plan.as_mut() {
+                plan.active_device_pages = aligned_active;
+            }
+            return Ok(0);
+        }
+        let mut reclaimed = 0u64;
+        // SAFETY: Persistent/async workers were paused and the context synchronized before this
+        // call; the scheduler guaranteed that no live or cached page and no reserved snapshot
+        // row references `[aligned_hole_start, balloonable_end)`. Every target chunk is a
+        // `ChunkTier::Device` allocation whose handle was released immediately after `cuMemMap`,
+        // so unmapping its KV-plane mapping and its optional snapshot-row alias frees it.
+        let res = (|| -> Result<()> {
+            unsafe {
+                self.driver
+                    .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+                for (chunk_idx, mappings, bytes) in to_unmap {
+                    for (name, address, nbytes) in mappings.iter().rev() {
+                        self.driver.check(
+                            "cuMemUnmap(KV cache shrink)",
+                            (self.driver.unmap)(*address, *nbytes),
+                        )?;
+                        if let Some(list) = self.active_mappings.get_mut(name)
+                            && let Some(pos) =
+                                list.iter().position(|&(a, b)| a == *address && b == *nbytes)
+                        {
+                            list.swap_remove(pos);
+                        }
+                    }
+                    self.unmapped_balloon_chunks.insert(chunk_idx);
+                    reclaimed = reclaimed.saturating_add(bytes);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            self.poisoned = true;
+            return Err(err);
+        }
+        if let Some(plan) = self.balloon_plan.as_mut() {
+            plan.active_device_pages = aligned_active;
+        }
+        Ok(reclaimed)
+    }
+
+    /// Stage VMM remap, access grant (for newly mapped chunks only), and zeroing for balloon grow.
+    /// Caller must have paused persistent/async workers and synchronized this rank's context first.
+    /// Failures before DMA zeroing roll back cleanly so CUDA OOM remains retryable; failures once
+    /// DMA zeroing starts poison the rank without unmapping unconfirmed GPU writes.
+    fn balloon_grow_rank_staged(
+        &mut self,
+        aligned_hole_start: u32,
+    ) -> Result<(u64, Vec<(usize, String, u64, usize)>)> {
+        let Some(plan) = self.balloon_plan.as_ref() else {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "live KV cache resizing is unavailable on this rank",
+            ));
+        };
+        let to_remap: Vec<(usize, Vec<(String, u64, usize)>, u64)> = plan
+            .chunks_to_remap(aligned_hole_start, &self.unmapped_balloon_chunks)
+            .into_iter()
+            .map(|c| (c.chunk_index, c.mappings.clone(), c.bytes))
+            .collect();
+        if to_remap.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        let device_props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location {
+                kind: 1,
+                device: self.device,
+            },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        // One entry per mapped alias; a chunk with a snapshot-row alias contributes two entries.
+        let mut staged: Vec<(usize, String, u64, usize)> = Vec::with_capacity(to_remap.len());
+        let mut restored = 0u64;
+        let mut staged_by_alloc: HashMap<String, Vec<(u64, usize)>> = HashMap::new();
+        // Each chunk is zeroed once through its KV-plane mapping, which covers the whole
+        // physical allocation and therefore every snapshot-row alias as well.
+        let mut zero_targets: Vec<(u64, usize)> = Vec::with_capacity(to_remap.len());
+        let mut zeroing_started = false;
+        let res = (|| -> Result<()> {
+            unsafe {
+                self.driver
+                    .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+                for (chunk_idx, mappings, bytes) in to_remap {
+                    let mut physical = 0u64;
+                    self.driver.check(
+                        "cuMemCreate(KV cache growth)",
+                        (self.driver.physical_create)(&mut physical, bytes as usize, &device_props, 0),
+                    )?;
+                    let map_res = (|| -> Result<()> {
+                        for (name, address, nbytes) in &mappings {
+                            self.driver.check(
+                                "cuMemMap(KV cache growth)",
+                                (self.driver.map)(*address, *nbytes, 0, physical, 0),
+                            )?;
+                            self.active_mappings
+                                .entry(name.clone())
+                                .or_default()
+                                .push((*address, *nbytes));
+                            staged.push((chunk_idx, name.clone(), *address, *nbytes));
+                            staged_by_alloc
+                                .entry(name.clone())
+                                .or_default()
+                                .push((*address, *nbytes));
+                        }
+                        Ok(())
+                    })();
+                    (self.driver.physical_release)(physical);
+                    map_res?;
+                    let (_, kv_address, _) = &mappings[0];
+                    zero_targets.push((*kv_address, bytes as usize));
+                    restored = restored.saturating_add(bytes);
+                }
+                for (name, slices) in &staged_by_alloc {
+                    self.grant_access_for_slices(name, slices, self.shared_cache.as_ref())?;
+                }
+                zeroing_started = true;
+                for &(address, nbytes) in &zero_targets {
+                    self.driver.check(
+                        "cuMemsetD8_v2(KV cache growth)",
+                        (self.driver.zero)(address, 0, nbytes),
+                    )?;
+                }
+                // Safe because persistent workers are paused across all ranks for this transition.
+                self.driver
+                    .check("cuCtxSynchronize(KV cache growth)", (self.driver.context_sync)())?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            if zeroing_started {
+                self.poisoned = true;
+                self.undrained_wake_work = true;
+                return Err(err);
+            }
+            let unmap_list: Vec<(String, u64, usize)> = staged
+                .iter()
+                .map(|(_, n, a, b)| (n.clone(), *a, *b))
+                .collect();
+            let rollback = self.unmap_staged(&unmap_list);
+            if rollback.is_err() {
+                self.poisoned = true;
+                return Err(invalid(format!(
+                    "KV cache growth failed ({err}) and partial rollback could not unmap staged device KV chunks"
+                )));
+            }
+            return Err(if is_cuda_oom(&err) {
+                Error::admission(
+                    AdmissionError::Capacity,
+                    format!("insufficient GPU memory to grow the KV cache: {err}"),
+                )
+            } else {
+                self.poisoned = true;
+                err
+            });
+        }
+        Ok((restored, staged))
+    }
+
+    fn commit_balloon_grow_staged(
+        &mut self,
+        aligned_target: u32,
+        staged: &[(usize, String, u64, usize)],
+    ) {
+        for &(chunk_idx, _, _, _) in staged {
+            self.unmapped_balloon_chunks.remove(&chunk_idx);
+        }
+        if let Some(plan) = self.balloon_plan.as_mut() {
+            plan.active_device_pages = aligned_target;
+        }
+    }
+
     fn wake_remap_and_restore_staged(
         &mut self,
         shared_host_handles: &HashMap<usize, u64>,
@@ -983,7 +1571,14 @@ impl RankVmmState {
                     let Some(shared) = state.shared_cache.clone() else {
                         return Ok(());
                     };
-                    for chunk in &shared.chunks {
+                    let mut balloon_excluded = Vec::new();
+                    for (chunk_idx, chunk) in shared.chunks.iter().enumerate() {
+                        if state.unmapped_balloon_chunks.contains(&chunk_idx) {
+                            for (_, address, length) in &chunk.mappings {
+                                balloon_excluded.push(*address..address.saturating_add(*length));
+                            }
+                            continue;
+                        }
                         let (physical, owns_handle) = if let Some(group_id) = chunk.shared_host_group
                             && let Some(&handle) = shared_host_handles.get(&group_id)
                         {
@@ -1038,11 +1633,20 @@ impl RankVmmState {
                     for name in &shared.allocation_names {
                         state.grant_access_for(name, Some(&shared))?;
                     }
-                    for &(address, bytes) in &shared.zero_ranges {
+                    let zero = |address, bytes| {
                         state.driver.check(
                             "cuMemsetD8_v2(wake_cache)",
                             (state.driver.zero)(address, 0, bytes),
-                        )?;
+                        )
+                    };
+                    for &(address, bytes) in &shared.zero_ranges {
+                        if balloon_excluded.is_empty() {
+                            zero(address, bytes)?;
+                        } else {
+                            for (start, len) in subtract_zero_range(address, bytes, &balloon_excluded) {
+                                zero(start, len)?;
+                            }
+                        }
                     }
                     Ok(())
                 };
@@ -1432,6 +2036,7 @@ fn aggregate_rank_sleep_status(
         reclaimed_bytes,
         kept_mapped_bytes,
         host_backup_bytes,
+        warm_sleep_prefixes: 0,
     }
 }
 
@@ -1548,6 +2153,19 @@ impl ModelSleepController {
             transition: Mutex::new(()),
             undrained_work: AtomicBool::new(false),
         })
+    }
+
+    /// A failed wake or balloon grow can leave GPU writes in flight. Retain every peer's
+    /// mappings and keep the drain failure visible even after a rank owner is dropped.
+    fn poison_failed_transition(&self, states: &mut [std::sync::MutexGuard<'_, RankVmmState>]) {
+        let any_undrained = states.iter().any(|s| s.undrained_wake_work);
+        if any_undrained {
+            self.undrained_work.store(true, Ordering::Release);
+        }
+        for state in states {
+            state.poisoned = true;
+            state.undrained_wake_work = any_undrained;
+        }
     }
 
     fn upgrade_ranks(&self) -> Result<Vec<Arc<Mutex<RankVmmState>>>> {
@@ -2057,16 +2675,7 @@ impl SleepController for ModelSleepController {
         // rebuild pool directories, and start persistent workers once every rank's mappings,
         // peer grants, and GPU codec buffers are live.
         if let Err(err) = run_across_ranks(&mut states, |state| state.wake_workers_and_tuning()) {
-            let any_undrained = states.iter().any(|s| s.undrained_wake_work);
-            if any_undrained {
-                self.undrained_work.store(true, Ordering::Release);
-            }
-            for state in &mut states {
-                state.poisoned = true;
-                if any_undrained {
-                    state.undrained_wake_work = true;
-                }
-            }
+            self.poison_failed_transition(&mut states);
             return Err(err);
         }
         // Commit wake: all ranks are remapped, restored, and workers are running.
@@ -2102,6 +2711,477 @@ impl SleepController for ModelSleepController {
                 .has_undrained_wake_work()
         })
     }
+
+    fn cache_capacity_geometry(&self) -> Option<CacheCapacityVmmGeometry> {
+        let ranks = self.upgrade_ranks().ok()?;
+        let mut states = Vec::with_capacity(ranks.len());
+        let mut granule_pages = 1u32;
+        let mut total_page_bytes = 0u64;
+        let mut total_max_bytes = 0u64;
+        let mut total_active_bytes = 0u64;
+        for rank in &ranks {
+            let state = rank.lock().unwrap_or_else(|e| e.into_inner());
+            if state.poisoned || state.integrated || state.multi_host {
+                return None;
+            }
+            let plan = state.balloon_plan.as_ref()?;
+            granule_pages = granule_pages.max(plan.granule_pages);
+            total_page_bytes = total_page_bytes.saturating_add(plan.page_bytes);
+            total_max_bytes = total_max_bytes.saturating_add(plan.max_device_bytes);
+            total_active_bytes =
+                total_active_bytes.saturating_add(plan.mapped_bytes(&state.unmapped_balloon_chunks));
+            states.push(state);
+        }
+        let floor =
+            resolve_balloon_target(states.iter().filter_map(|s| s.balloon_plan.as_ref()), 0)?;
+        Some(CacheCapacityVmmGeometry {
+            max_device_pages: floor.max_pages,
+            resizable_device_end: floor.balloonable_end,
+            active_device_pages: floor.current_pages,
+            page_bytes: total_page_bytes,
+            granule_pages,
+            min_device_pages: floor.aligned,
+            max_device_bytes: total_max_bytes,
+            active_device_bytes: total_active_bytes,
+        })
+    }
+
+    fn align_cache_capacity_pages(&self, target_device_pages: u32) -> Result<u32> {
+        let ranks = self.upgrade_ranks()?;
+        let states: Vec<_> = ranks
+            .iter()
+            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        Ok(balloon_target(&states, target_device_pages)?.aligned)
+    }
+
+    fn align_cache_capacity_bytes(&self, target_device_bytes: u64) -> Result<u32> {
+        let ranks = self.upgrade_ranks()?;
+        let states: Vec<_> = ranks
+            .iter()
+            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        Ok(balloon_target_bytes(&states, target_device_bytes)?.aligned)
+    }
+
+    fn resize_device_kv(&self, target_device_pages: u32) -> Result<CacheResizeVmmOutcome> {
+        let _guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        let ranks = self.upgrade_ranks()?;
+        let mut states: Vec<_> = ranks
+            .iter()
+            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let ResolvedBalloonTarget {
+            current_pages,
+            balloonable_end,
+            aligned_hole,
+            aligned,
+            ..
+        } = balloon_target(&states, target_device_pages)?;
+        let mut reclaimed_bytes = 0u64;
+        let mut restored_bytes = 0u64;
+        if aligned != current_pages {
+            // Pause persistent GPU workers and async-transfer channels before synchronizing each
+            // rank's context so `cuCtxSynchronize` can never deadlock on a spinning persistent
+            // worker kernel and no GPU engine touches VMM PTEs during unmap/remap.
+            if let Err(err) = run_across_ranks(&mut states, |state| {
+                state.pause_workers()?;
+                state.sync_context()
+            }) {
+                for state in &mut states {
+                    state.poisoned = true;
+                }
+                return Err(err);
+            }
+        }
+        if aligned < current_pages {
+            // Shrink across all local ranks on scoped threads so the serving thread's CUDA
+            // context is never clobbered.
+            let results: Vec<Result<u64>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = states
+                    .iter_mut()
+                    .map(|guard| {
+                        let state: &mut RankVmmState = &mut **guard;
+                        scope.spawn(move || {
+                            state.balloon_shrink_rank(aligned, aligned_hole, balloonable_end)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(Error::execution(
+                                ExecutionError::Worker,
+                                "KV cache shrink thread panicked",
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+            let mut first_err: Option<Error> = None;
+            for res in results {
+                match res {
+                    Ok(bytes) => reclaimed_bytes = reclaimed_bytes.saturating_add(bytes),
+                    Err(err) => {
+                        first_err.get_or_insert(err);
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                for state in &mut states {
+                    state.poisoned = true;
+                }
+                return Err(err);
+            }
+            if let Err(err) = run_across_ranks(&mut states, |state| state.resume_workers()) {
+                for state in &mut states {
+                    state.poisoned = true;
+                }
+                return Err(err);
+            }
+        } else if aligned > current_pages {
+            // Grow across all local ranks on scoped threads with atomic OOM rollback.
+            let results: Vec<Result<(u64, Vec<(usize, String, u64, usize)>)>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = states
+                        .iter_mut()
+                        .map(|guard| {
+                            let state: &mut RankVmmState = &mut **guard;
+                            scope.spawn(move || state.balloon_grow_rank_staged(aligned_hole))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(Error::execution(
+                                    ExecutionError::Worker,
+                                    "KV cache growth thread panicked",
+                                ))
+                            })
+                        })
+                        .collect()
+                });
+            let mut first_non_retryable_err: Option<Error> = None;
+            let mut first_admission_err: Option<Error> = None;
+            let mut staged_per_rank: Vec<Option<Vec<(usize, String, u64, usize)>>> =
+                Vec::with_capacity(states.len());
+            for res in results {
+                match res {
+                    Ok((bytes, staged)) => {
+                        restored_bytes = restored_bytes.saturating_add(bytes);
+                        staged_per_rank.push(Some(staged));
+                    }
+                    Err(err) => {
+                        staged_per_rank.push(None);
+                        if matches!(err, Error::Admission(_)) {
+                            first_admission_err.get_or_insert(err);
+                        } else {
+                            first_non_retryable_err.get_or_insert(err);
+                        }
+                    }
+                }
+            }
+            let first_err = first_non_retryable_err.or(first_admission_err);
+            if let Some(err) = first_err {
+                let rollback_ok = std::thread::scope(|scope| {
+                    let handles: Vec<_> = states
+                        .iter_mut()
+                        .zip(staged_per_rank.iter())
+                        .filter_map(|(guard, staged)| {
+                            let staged = staged.as_deref()?;
+                            let unmap: Vec<(String, u64, usize)> = staged
+                                .iter()
+                                .map(|(_, n, a, b)| (n.clone(), *a, *b))
+                                .collect();
+                            let state: &mut RankVmmState = &mut **guard;
+                            Some(scope.spawn(move || state.unmap_staged(&unmap)))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .all(|h| h.join().ok().is_some_and(|r| r.is_ok()))
+                });
+                let any_poisoned = states.iter().any(|s| s.poisoned);
+                if !rollback_ok || any_poisoned || !matches!(err, Error::Admission(_)) {
+                    self.poison_failed_transition(&mut states);
+                    if matches!(err, Error::Admission(_)) {
+                        return Err(invalid(format!(
+                            "KV cache growth failed ({err}) and partial rollback could not restore consistent VMM state across all ranks"
+                        )));
+                    }
+                    return Err(err);
+                }
+                if let Err(resume_err) =
+                    run_across_ranks(&mut states, |state| state.resume_workers())
+                {
+                    for state in &mut states {
+                        state.poisoned = true;
+                    }
+                    return Err(resume_err);
+                }
+                return Err(err);
+            }
+            for (state, staged) in states.iter_mut().zip(staged_per_rank.iter()) {
+                if let Some(staged) = staged.as_deref() {
+                    state.commit_balloon_grow_staged(aligned, staged);
+                }
+            }
+            if let Err(err) = run_across_ranks(&mut states, |state| state.resume_workers()) {
+                for state in &mut states {
+                    state.poisoned = true;
+                }
+                return Err(err);
+            }
+        }
+        let active_device_bytes: u64 = states
+            .iter()
+            .filter_map(|s| {
+                s.balloon_plan
+                    .as_ref()
+                    .map(|p| p.mapped_bytes(&s.unmapped_balloon_chunks))
+            })
+            .sum();
+        Ok(CacheResizeVmmOutcome {
+            active_device_pages: aligned,
+            active_device_bytes,
+            reclaimed_bytes,
+            restored_bytes,
+        })
+    }
+}
+
+/// Cross-rank balloon transition target resolved from every local rank's `BalloonPlan`.
+struct ResolvedBalloonTarget {
+    max_pages: u32,
+    /// Smallest active device page count across ranks.
+    current_pages: u32,
+    /// Exclusive upper page bound of the band every rank can unmap.
+    balloonable_end: u32,
+    /// Hole start that splits no balloonable chunk on any rank.
+    aligned_hole: u32,
+    /// Active device pages after the transition: `aligned_hole` plus the permanently mapped pages
+    /// in `[balloonable_end, max_device_pages)`.
+    aligned: u32,
+}
+
+/// Validates that every local rank can execute a live KV capacity transition and returns
+/// their aggregate maximum device KV bytes.
+fn validate_balloon_states<S: std::ops::Deref<Target = RankVmmState>>(states: &[S]) -> Result<u64> {
+    let mut total_max_bytes = 0u64;
+    for state in states {
+        if state.poisoned {
+            return Err(invalid("VMM controller is poisoned"));
+        }
+        if state.integrated || state.multi_host {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "live KV cache resizing requires single-host discrete GPUs",
+            ));
+        }
+        if state.sleeping_level.is_some() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot resize the KV cache while the server is sleeping",
+            ));
+        }
+        let Some(plan) = state.balloon_plan.as_ref() else {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "model core has no device KV cache planes eligible for live resizing",
+            ));
+        };
+        total_max_bytes = total_max_bytes.saturating_add(plan.max_device_bytes);
+    }
+    Ok(total_max_bytes)
+}
+
+struct CommonBalloonBand {
+    max_pages: u32,
+    current_pages: u32,
+    balloonable_end: u32,
+    floor: u32,
+}
+
+fn align_hole_across_plans<'a>(
+    plans: impl Iterator<Item = &'a BalloonPlan> + Clone,
+    balloonable_end: u32,
+    mut start: u32,
+) -> u32 {
+    loop {
+        let next = plans.clone().fold(start, |next, plan| {
+            plan.align_hole_start(next, balloonable_end)
+        });
+        if next == start {
+            return start;
+        }
+        start = next;
+    }
+}
+
+fn resolve_common_balloon_band<'a>(
+    plans: impl Iterator<Item = &'a BalloonPlan> + Clone,
+) -> Option<CommonBalloonBand> {
+    let mut current_pages = u32::MAX;
+    let mut max_pages = u32::MAX;
+    let mut balloonable_end = u32::MAX;
+    let mut min_low_page = 0;
+    for plan in plans.clone() {
+        current_pages = current_pages.min(plan.active_device_pages);
+        max_pages = max_pages.min(plan.max_device_pages);
+        balloonable_end = balloonable_end.min(plan.balloonable_device_end);
+        min_low_page = min_low_page.max(plan.min_low_page);
+    }
+    if max_pages == 0 || max_pages == u32::MAX {
+        return None;
+    }
+    let balloonable_end = lower_balloon_end(
+        balloonable_end.min(max_pages),
+        plans.clone().flat_map(|plan| &plan.chunks),
+    );
+    let floor = align_hole_across_plans(plans.clone(), balloonable_end, min_low_page);
+    if floor >= balloonable_end
+        || !plans.clone().all(|plan| {
+            plan.chunks
+                .iter()
+                .any(|c| floor <= c.first_page && c.end_page <= balloonable_end)
+        })
+    {
+        return None;
+    }
+    Some(CommonBalloonBand {
+        max_pages,
+        current_pages: current_pages.min(max_pages),
+        balloonable_end,
+        floor,
+    })
+}
+
+/// Validates that every rank can balloon and rounds `target_device_pages` up to the lowest
+/// active device page count whose hole start splits no balloonable chunk on any rank.
+fn balloon_target<S: std::ops::Deref<Target = RankVmmState>>(
+    states: &[S],
+    target_device_pages: u32,
+) -> Result<ResolvedBalloonTarget> {
+    let _ = validate_balloon_states(states)?;
+    resolve_balloon_target(
+        states.iter().filter_map(|s| s.balloon_plan.as_ref()),
+        target_device_pages,
+    )
+    .ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Invalid,
+            "no device KV cache chunks can be unmapped across all local ranks",
+        )
+    })
+}
+
+fn balloon_target_bytes<S: std::ops::Deref<Target = RankVmmState>>(
+    states: &[S],
+    target_device_bytes: u64,
+) -> Result<ResolvedBalloonTarget> {
+    let total_max_bytes = validate_balloon_states(states)?;
+    if target_device_bytes > total_max_bytes {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!(
+                "target_kv_bytes ({target_device_bytes}) exceeds max device KV bytes ({total_max_bytes})"
+            ),
+        ));
+    }
+    resolve_balloon_target_bytes(
+        states.iter().filter_map(|s| s.balloon_plan.as_ref()),
+        target_device_bytes,
+    )
+    .ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Invalid,
+            "no device KV cache chunks can be unmapped across all local ranks",
+        )
+    })
+}
+
+/// Resolve the smallest common attainable chunk boundary across local ranks whose physical mapped
+/// KV bytes is at least `target_device_bytes`.
+fn resolve_balloon_target_bytes<'a>(
+    plans: impl Iterator<Item = &'a BalloonPlan> + Clone,
+    target_device_bytes: u64,
+) -> Option<ResolvedBalloonTarget> {
+    let band = resolve_common_balloon_band(plans.clone())?;
+    let mut boundaries = vec![band.floor, band.balloonable_end];
+    for plan in plans.clone() {
+        for chunk in &plan.chunks {
+            if chunk.end_page <= band.balloonable_end {
+                if chunk.first_page >= band.floor {
+                    boundaries.push(align_hole_across_plans(
+                        plans.clone(),
+                        band.balloonable_end,
+                        chunk.first_page,
+                    ));
+                }
+                if chunk.end_page >= band.floor {
+                    boundaries.push(align_hole_across_plans(
+                        plans.clone(),
+                        band.balloonable_end,
+                        chunk.end_page,
+                    ));
+                }
+            }
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mapped_bytes_at = |hole_start: u32| -> u64 {
+        plans
+            .clone()
+            .map(|plan| {
+                let unmapped_bytes: u64 = plan
+                    .chunks
+                    .iter()
+                    .filter(|c| c.first_page >= hole_start && c.end_page <= band.balloonable_end)
+                    .map(|c| c.bytes)
+                    .sum();
+                plan.max_device_bytes.saturating_sub(unmapped_bytes)
+            })
+            .fold(0u64, u64::saturating_add)
+    };
+    let aligned_hole = boundaries
+        .into_iter()
+        .find(|&h| mapped_bytes_at(h) >= target_device_bytes)
+        .unwrap_or(band.balloonable_end);
+    let permanently_mapped_top = band.max_pages - band.balloonable_end;
+    Some(ResolvedBalloonTarget {
+        max_pages: band.max_pages,
+        current_pages: band.current_pages,
+        balloonable_end: band.balloonable_end,
+        aligned_hole,
+        aligned: aligned_hole + permanently_mapped_top,
+    })
+}
+
+/// Resolve both hole boundaries from the same rank plans for status, scheduling, and VMM.
+fn resolve_balloon_target<'a>(
+    plans: impl Iterator<Item = &'a BalloonPlan> + Clone,
+    target_device_pages: u32,
+) -> Option<ResolvedBalloonTarget> {
+    let band = resolve_common_balloon_band(plans.clone())?;
+    let permanently_mapped_top = band.max_pages - band.balloonable_end;
+    let desired = target_device_pages
+        .min(band.max_pages)
+        .saturating_sub(permanently_mapped_top);
+    let aligned_hole = if desired <= band.floor {
+        band.floor
+    } else {
+        align_hole_across_plans(plans, band.balloonable_end, desired)
+    };
+    Some(ResolvedBalloonTarget {
+        max_pages: band.max_pages,
+        current_pages: band.current_pages,
+        balloonable_end: band.balloonable_end,
+        aligned_hole,
+        aligned: aligned_hole + permanently_mapped_top,
+    })
 }
 
 fn run_on_scoped_thread<T: Send>(op: impl FnOnce() -> Result<T> + Send) -> Result<T> {
@@ -3297,6 +4377,8 @@ mod tests {
                 },
             ],
             shared_cache: None,
+            balloon_plan: None,
+            unmapped_balloon_chunks: HashSet::new(),
             allocation_bases,
             reload_plan: None,
             active_mappings,
@@ -4143,6 +5225,8 @@ stamp:
                 allocation_bases,
                 reload_plan: None,
                 active_mappings,
+                balloon_plan: None,
+                unmapped_balloon_chunks: HashSet::new(),
                 sleeping_level: None,
                 poisoned: false,
                 undrained_wake_work: false,
@@ -4972,6 +6056,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                 zero_on_level2_wake: false,
             }],
             shared_cache: None,
+            balloon_plan: None,
+            unmapped_balloon_chunks: HashSet::new(),
             allocation_bases,
             reload_plan: None,
             active_mappings,
@@ -5386,6 +6472,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             allocation_bases,
             reload_plan: None,
             active_mappings,
+            balloon_plan: None,
+            unmapped_balloon_chunks: HashSet::new(),
             sleeping_level: None,
             poisoned: false,
             undrained_wake_work: false,
@@ -5767,6 +6855,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             allocation_bases,
             reload_plan: None,
             active_mappings,
+            balloon_plan: None,
+            unmapped_balloon_chunks: HashSet::new(),
             sleeping_level: None,
             poisoned: false,
             undrained_wake_work: false,
@@ -6394,6 +7484,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             }),
             allocation_bases,
             active_mappings,
+            balloon_plan: None,
+            unmapped_balloon_chunks: HashSet::new(),
             reload_plan: Some(reload_plan),
             sleeping_level: None,
             host_backups: Vec::new(),
@@ -6450,5 +7542,845 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             let _ = (driver.context_destroy)(context);
         }
         let _ = std::fs::remove_file(&reload_path);
+    }
+
+    // Each rank has 20 device pages; pages above the last boundary stay permanently mapped.
+    fn balloon_rank_plan(boundaries: &[u32]) -> BalloonPlan {
+        let end = *boundaries.last().unwrap();
+        let floor = boundaries[1];
+        BalloonPlan {
+            max_device_pages: 20,
+            balloonable_device_end: end,
+            active_device_pages: 20,
+            page_bytes: 1,
+            granule_pages: floor,
+            min_low_page: floor,
+            min_balloonable_page: floor + (20 - end),
+            max_device_bytes: 20,
+            chunks: boundaries
+                .windows(2)
+                .enumerate()
+                .map(|(chunk_index, pair)| BalloonChunkDescriptor {
+                    chunk_index,
+                    bytes: u64::from(pair[1] - pair[0]),
+                    mappings: Vec::new(),
+                    first_page: pair[0],
+                    end_page: pair[1],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn balloon_ranks_align_both_hole_boundaries_and_reclaim_only_whole_chunks() {
+        let a = balloon_rank_plan(&[0, 4, 8, 12, 16, 20]);
+        let b = balloon_rank_plan(&[0, 3, 5, 8, 10, 12, 15, 18]);
+        // The upper bound moves 18 -> 16 -> 15 -> 12, and the floor moves 4 -> 5 -> 8.
+        for plans in [[&a, &b], [&b, &a]] {
+            let floor = resolve_balloon_target(plans.into_iter(), 0).unwrap();
+            assert_eq!((floor.aligned_hole, floor.balloonable_end), (8, 12));
+            assert_eq!(floor.aligned, 16);
+            for plan in plans {
+                let unmapped = plan.chunks_to_unmap(8, 12, &HashSet::new());
+                assert_eq!(unmapped.iter().map(|chunk| chunk.bytes).sum::<u64>(), 4);
+            }
+            let grow = resolve_balloon_target(plans.into_iter(), 17).unwrap();
+            assert_eq!((grow.aligned_hole, grow.balloonable_end), (12, 12));
+            assert_eq!(grow.aligned, 20);
+        }
+    }
+
+    #[test]
+    fn balloon_ranks_reject_a_collapsed_band_even_for_a_full_capacity_target() {
+        let a = balloon_rank_plan(&[0, 4, 8, 12, 16, 20]);
+        let b = balloon_rank_plan(&[0, 3, 5, 8, 10, 13, 15, 18]);
+        for target in [0, 20] {
+            assert!(resolve_balloon_target([&a, &b].into_iter(), target).is_none());
+        }
+    }
+
+    #[test]
+    fn resolve_balloon_target_bytes_handles_padded_top_chunk_roundtrip_and_one_chunk_shrink() {
+        const MIB: u64 = 1024 * 1024;
+        const CHUNK_BYTES: u64 = 2 * MIB;
+        const PAGE_BYTES: u64 = 64 * 1024;
+        // 1,000 logical pages (64 KiB each) split into 31 full 32-page (2 MiB) chunks covering
+        // [0..992) plus one permanently mapped padded top chunk covering [992..1000) (8 logical
+        // pages occupying a full 2 MiB physical VMM allocation).
+        let chunks: Vec<BalloonChunkDescriptor> = (0..31u32)
+            .map(|idx| BalloonChunkDescriptor {
+                chunk_index: idx as usize,
+                bytes: CHUNK_BYTES,
+                mappings: Vec::new(),
+                first_page: idx * 32,
+                end_page: (idx + 1) * 32,
+            })
+            .collect();
+        let padded = BalloonPlan {
+            max_device_pages: 1000,
+            balloonable_device_end: 992,
+            active_device_pages: 40,
+            page_bytes: PAGE_BYTES,
+            granule_pages: 32,
+            min_low_page: 32,
+            min_balloonable_page: 40,
+            max_device_bytes: 32 * CHUNK_BYTES,
+            chunks,
+        };
+        // Keeping chunk 0 [0..32) + padded top [992..1000) gives 40 active pages and 4 MiB mapped.
+        // Posting that exact 4 MiB must stay at 40 pages (not grow to 72 pages / 6 MiB).
+        let stay = resolve_balloon_target_bytes([&padded].into_iter(), 4 * MIB).unwrap();
+        assert_eq!((stay.aligned_hole, stay.aligned), (32, 40));
+
+        // 72 active pages (chunks 0, 1 + padded top) = 6 MiB mapped.
+        let six_mib = resolve_balloon_target_bytes([&padded].into_iter(), 6 * MIB).unwrap();
+        assert_eq!((six_mib.aligned_hole, six_mib.aligned), (64, 72));
+
+        // Subtracting one chunk (-2 MiB from 6 MiB -> 4 MiB) must step down to 40 pages / 4 MiB.
+        let shrink_one = resolve_balloon_target_bytes([&padded].into_iter(), 6 * MIB - CHUNK_BYTES)
+            .unwrap();
+        assert_eq!((shrink_one.aligned_hole, shrink_one.aligned), (32, 40));
+
+        // Requesting 0 bytes clamps cleanly to the floor (40 pages / 4 MiB).
+        let floor = resolve_balloon_target_bytes([&padded].into_iter(), 0).unwrap();
+        assert_eq!((floor.aligned_hole, floor.aligned), (32, 40));
+
+        // Multi-rank TP=2 sum across two identical padded ranks: 8 MiB -> 40 pages, 12 MiB -> 72.
+        let tp2_stay =
+            resolve_balloon_target_bytes([&padded, &padded].into_iter(), 8 * MIB).unwrap();
+        assert_eq!((tp2_stay.aligned_hole, tp2_stay.aligned), (32, 40));
+        let tp2_grow =
+            resolve_balloon_target_bytes([&padded, &padded].into_iter(), 12 * MIB).unwrap();
+        assert_eq!((tp2_grow.aligned_hole, tp2_grow.aligned), (64, 72));
+    }
+
+    fn balloon_rank_state(driver: &Arc<Driver>, rank: usize, plan: BalloonPlan) -> RankVmmState {
+        RankVmmState {
+            driver: Arc::clone(driver),
+            context: null_mut(),
+            execution_context: null_mut(),
+            device: 0,
+            rank,
+            integrated: false,
+            multi_host: false,
+            peer_readers: HashMap::new(),
+            persistent_worker: None,
+            async_transfers: Vec::new(),
+            wake_tuning_graphs: Vec::new(),
+            surviving_modules: HashMap::new(),
+            has_non_vmm_device_allocations: false,
+            fixed_allocations: Vec::new(),
+            shared_cache: None,
+            allocation_bases: HashMap::new(),
+            reload_plan: None,
+            active_mappings: HashMap::new(),
+            balloon_plan: Some(plan),
+            unmapped_balloon_chunks: HashSet::new(),
+            sleeping_level: None,
+            poisoned: false,
+            undrained_wake_work: false,
+            reclaimed_bytes: 0,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+            host_backups: Vec::new(),
+            tuning_backups: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn balloon_controller_preserves_undrained_peer_work_after_rank_drop() {
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        let driver = Arc::new(Driver::load().expect("load CUDA driver"));
+        let rank = |index, boundaries: &[u32]| {
+            Arc::new(Mutex::new(balloon_rank_state(
+                &driver,
+                index,
+                balloon_rank_plan(boundaries),
+            )))
+        };
+        for undrained in [false, true] {
+            let a = rank(0, &[0, 4, 8, 12, 16, 20]);
+            let b = rank(1, &[0, 3, 5, 8, 10, 12, 15, 18]);
+            let controller = ModelSleepController::new(vec![Arc::downgrade(&a), Arc::downgrade(&b)]);
+            let geometry = controller.cache_capacity_geometry().unwrap();
+            assert_eq!(geometry.resizable_device_end, 12);
+            assert_eq!(geometry.min_device_pages, 16);
+            assert_eq!(controller.align_cache_capacity_pages(0).unwrap(), 16);
+            {
+                let mut states = [a.lock().unwrap(), b.lock().unwrap()];
+                states[1].undrained_wake_work = undrained;
+                controller.poison_failed_transition(&mut states);
+            }
+            drop(b);
+            assert_eq!(controller.has_undrained_work(), undrained);
+            let peer = a.lock().unwrap();
+            assert!(peer.poisoned);
+            assert_eq!(peer.has_undrained_wake_work(), undrained);
+        }
+    }
+
+    #[test]
+    fn balloon_plan_aligns_heterogeneous_planes_and_keeps_execution_row_aliases_mapped() {
+        use super::super::cache_memory::{Chunk, Layout, PhysicalChunkPlan};
+        use flare_selene::geometry::{CacheGeometry, Plane};
+
+        let align = 2u64 << 20;
+        let cache = CacheGeometry {
+            page_tokens: 128,
+            page_capacity: 64,
+            row_capacity: 4,
+            row: Plane {
+                name: "state".into(),
+                address: 0x1000_0000,
+                unit_bytes: 2 << 20,
+            },
+            planes: vec![
+                Plane {
+                    name: "kv_big".into(),
+                    address: 0x2000_0000,
+                    unit_bytes: 1 << 20, // 2 pages per 2 MiB granule
+                },
+                Plane {
+                    name: "kv_small".into(),
+                    address: 0x3000_0000,
+                    unit_bytes: 256 << 10, // 8 pages per 2 MiB granule
+                },
+            ],
+            snapshot_pages: vec![],
+            codec_fields: vec![],
+            placement: Default::default(),
+        };
+        let mut layout = Layout::new(&cache, 4, &[align, align], align).unwrap();
+        layout.split_balloon_granules(&cache, cache.page_capacity, 64);
+        layout.verify_physical_invariants(&cache, 4);
+        let plane_nbytes = vec![
+            ("state".to_owned(), (8 << 20) as usize),
+            ("kv_big".to_owned(), (64 << 20) as usize),
+            ("kv_small".to_owned(), (16 << 20) as usize),
+        ];
+        let mut plan_sc = layout.physical_plan(&cache, &plane_nbytes, None);
+        // Alias pages [0..8) on kv_small into execution row 0. Execution rows stay live for every
+        // request, so the chunk must never be unmapped.
+        for chunk in &mut plan_sc.chunks {
+            if chunk.mappings.len() == 1
+                && chunk.mappings[0].0 == "kv_small"
+                && chunk.mappings[0].1 == 0x3000_0000
+            {
+                chunk
+                    .mappings
+                    .push(("state".to_owned(), 0x1000_0000, chunk.bytes));
+                break;
+            }
+        }
+        let bp = BalloonPlan::build(&plan_sc, &cache, None).expect("expected balloon plan");
+        assert_eq!(bp.max_device_pages, 64);
+        assert_eq!(bp.balloonable_device_end, 64);
+        assert!(
+            bp.chunks
+                .iter()
+                .all(|c| c.mappings.len() == 1 && c.mappings[0].0 != "state")
+        );
+        // Pages [0..8) alias an execution row on kv_small, so min_balloonable_page == 8.
+        assert_eq!(bp.min_balloonable_page, 8);
+        // Requesting 17 pages aligns up to 24 (multiple of kv_small's 8-page 2 MiB granule!).
+        assert_eq!(bp.align_pages(17), 24);
+        // Requesting below min_balloonable_page clamps cleanly to 8.
+        assert_eq!(bp.align_pages(0), 8);
+
+        let mut unmapped = HashSet::new();
+        let to_unmap = bp.chunks_to_unmap(24, bp.balloonable_device_end, &unmapped);
+        assert!(!to_unmap.is_empty());
+        assert!(to_unmap.iter().all(|c| c.first_page >= 24));
+        for c in &to_unmap {
+            unmapped.insert(c.chunk_index);
+        }
+        // Reclaimed bytes equal exact 40 pages * (1 MiB + 256 KiB) = 50 MiB!
+        let reclaimed = bp.max_device_bytes - bp.mapped_bytes(&unmapped);
+        assert_eq!(reclaimed, 40 * ((1 << 20) + (256 << 10)));
+
+        // Growing from 24 -> 40 remaps exactly [24..40) = 16 pages * 1.25 MiB = 20 MiB!
+        let to_remap = bp.chunks_to_remap(40, &unmapped);
+        let restored: u64 = to_remap.iter().map(|c| c.bytes).sum();
+        assert_eq!(restored, 16 * ((1 << 20) + (256 << 10)));
+        assert!(to_remap.iter().all(|c| c.first_page >= 24 && c.end_page <= 40));
+
+        // Verify unused import warning avoided
+        let _ = std::mem::size_of::<Chunk>();
+        let _ = std::mem::size_of::<PhysicalChunkPlan>();
+    }
+
+    #[test]
+    fn balloon_plan_unmaps_top_snapshot_aliases_and_preserves_page0_and_extend_pinned_planes() {
+        use super::super::cache_memory::Layout;
+        use flare_selene::geometry::{CacheGeometry, Plane};
+
+        let align = 2u64 << 20;
+        // 1. Top snapshot-aliased layout (real Layout::new with execution < row_capacity):
+        //    8 rows, execution = 4, so 4 snapshot rows alias the top device pages.
+        let mut cache = CacheGeometry {
+            page_tokens: 128,
+            page_capacity: 64,
+            row_capacity: 8,
+            row: Plane {
+                name: "state".into(),
+                address: 0x1000_0000,
+                unit_bytes: 2 << 20,
+            },
+            planes: vec![
+                Plane {
+                    name: "kv_big".into(),
+                    address: 0x2000_0000,
+                    unit_bytes: 1 << 20,
+                },
+                Plane {
+                    name: "kv_small".into(),
+                    address: 0x3000_0000,
+                    unit_bytes: 256 << 10,
+                },
+            ],
+            snapshot_pages: vec![],
+            codec_fields: vec![],
+            placement: Default::default(),
+        };
+        let mut layout = Layout::new(&cache, 4, &[align, align], align).unwrap();
+        layout.split_balloon_granules(&cache, cache.page_capacity, 64);
+        layout.verify_physical_invariants(&cache, 4);
+        // Runtime geometry publishes one alias page range per snapshot row.
+        cache.snapshot_pages = layout.aliases.clone();
+        assert!(cache.snapshot_pages.iter().all(|r| r.start >= 48 && r.end <= 64));
+        let plane_nbytes = vec![
+            ("state".to_owned(), (16 << 20) as usize),
+            ("kv_big".to_owned(), (64 << 20) as usize),
+            ("kv_small".to_owned(), (16 << 20) as usize),
+        ];
+        let plan_sc = layout.physical_plan(&cache, &plane_nbytes, None);
+        let aliased: Vec<usize> = plan_sc
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.mappings.len() == 2 && c.mappings[0].0 != "state")
+            .map(|(idx, _)| idx)
+            .collect();
+        assert!(!aliased.is_empty());
+        let bp = BalloonPlan::build(&plan_sc, &cache, Some(64)).expect("expected balloon plan");
+        assert_eq!(bp.max_device_pages, 64);
+        assert_eq!(
+            bp.balloonable_device_end, 64,
+            "snapshot-aliased top band must be balloonable"
+        );
+        // Every snapshot-aliased chunk is balloonable with its KV mapping first and its
+        // snapshot-row alias second, inside the snapshot rows above execution rows [0..4).
+        let snapshot_rows_start = cache.row.address + 4 * cache.row.unit_bytes;
+        for idx in &aliased {
+            let chunk = bp
+                .chunks
+                .iter()
+                .find(|c| c.chunk_index == *idx)
+                .expect("snapshot-aliased chunk must be balloonable");
+            assert_eq!(chunk.bytes, plan_sc.chunks[*idx].bytes);
+            assert_eq!(chunk.mappings.len(), 2);
+            assert_ne!(chunk.mappings[0].0, "state");
+            assert_eq!(chunk.mappings[0].2 as u64, chunk.bytes);
+            assert_eq!(chunk.mappings[1].0, "state");
+            assert!(chunk.mappings[1].1 >= snapshot_rows_start);
+            assert!(chunk.mappings[1].2 as u64 <= chunk.bytes);
+            assert!(chunk.first_page >= 48);
+        }
+        // Page 0 and at least one full granule stay permanently mapped even for target=0.
+        assert!(bp.min_low_page >= 8);
+        assert!(bp.align_pages(0) >= bp.min_balloonable_page);
+        assert!(bp.min_balloonable_page < bp.max_device_pages);
+        let unmapped_all = bp.chunks_to_unmap(bp.min_low_page, bp.balloonable_device_end, &HashSet::new());
+        assert!(unmapped_all.iter().all(|c| c.first_page >= bp.min_low_page && c.end_page <= bp.balloonable_device_end));
+        for idx in &aliased {
+            assert!(
+                unmapped_all.iter().any(|c| c.chunk_index == *idx),
+                "shrinking to the floor must unmap snapshot-aliased chunk {idx}"
+            );
+        }
+        let mut unmapped: HashSet<usize> = unmapped_all.iter().map(|c| c.chunk_index).collect();
+        let reclaimed = bp.max_device_bytes - bp.mapped_bytes(&unmapped);
+        assert_eq!(reclaimed, unmapped_all.iter().map(|c| c.bytes).sum::<u64>());
+        // Growing back to the full device ceiling remaps every snapshot-aliased chunk.
+        let remapped = bp.chunks_to_remap(bp.balloonable_device_end, &unmapped);
+        for idx in &aliased {
+            assert!(remapped.iter().any(|c| c.chunk_index == *idx));
+        }
+        unmapped.clear();
+        assert_eq!(bp.mapped_bytes(&unmapped), bp.max_device_bytes);
+
+        // Without published snapshot ranges every row alias is treated as an execution row and
+        // the aliased top band stays permanently mapped.
+        let unpublished = CacheGeometry {
+            snapshot_pages: vec![],
+            ..cache.clone()
+        };
+        let kept = BalloonPlan::build(&plan_sc, &unpublished, Some(64)).expect("expected balloon plan");
+        assert!(kept.balloonable_device_end < 64 && kept.balloonable_device_end >= 48);
+        assert!(kept.chunks.iter().all(|c| c.mappings.len() == 1));
+
+        // 2. Two-tier `--kv-cache-extend` with `pin_in_device` plane:
+        //    total pages = 96, local_device_pages = 48, kv_small pinned in device across all 96.
+        let ext_cache = CacheGeometry {
+            page_capacity: 96,
+            row_capacity: 4,
+            snapshot_pages: vec![],
+            ..cache.clone()
+        };
+        let mut ext_layout = Layout::new(&ext_cache, 4, &[align, align], align).unwrap();
+        ext_layout
+            .split_host_tier_with_pins(&ext_cache, 48, &[false, true])
+            .unwrap();
+        ext_layout.split_balloon_granules(&ext_cache, 48, 64);
+        let ext_nbytes = vec![
+            ("state".to_owned(), (8 << 20) as usize),
+            ("kv_big".to_owned(), (96 << 20) as usize),
+            ("kv_small".to_owned(), (24 << 20) as usize),
+        ];
+        let ext_sc = ext_layout.physical_plan(&ext_cache, &ext_nbytes, None);
+        let ext_bp = BalloonPlan::build(&ext_sc, &ext_cache, Some(48)).expect("expected two-tier balloon plan");
+        assert_eq!(ext_bp.max_device_pages, 48);
+        assert!(ext_bp.balloonable_device_end <= 48);
+        assert!(ext_bp.chunks.iter().all(|c| c.end_page <= 48));
+        assert!(ext_bp.align_pages(0) >= 8 && ext_bp.align_pages(0) < 48);
+    }
+
+    #[test]
+    fn balloon_plan_keeps_chunks_aliasing_snapshot_rows_without_kv_conflicts_mapped() {
+        use super::super::cache_memory::{ChunkTier, Layout, PhysicalChunkPlan};
+        use flare_selene::geometry::{CacheGeometry, Plane};
+
+        // kv_big's 62.5 MiB plane rounds up to 64 MiB, and some snapshot rows land only in
+        // that alignment padding, so they publish no KV conflict range.
+        let align = 2u64 << 20;
+        let execution = 8u64;
+        let mut cache = CacheGeometry {
+            page_tokens: 128,
+            page_capacity: 1000,
+            row_capacity: execution + 16,
+            row: Plane {
+                name: "state".into(),
+                address: 0x1000_0000,
+                unit_bytes: 256 << 10,
+            },
+            planes: vec![
+                Plane {
+                    name: "kv_big".into(),
+                    address: 0x2000_0000,
+                    unit_bytes: 64 << 10,
+                },
+                Plane {
+                    name: "kv_small".into(),
+                    address: 0x3000_0000,
+                    unit_bytes: 4 << 10,
+                },
+            ],
+            snapshot_pages: vec![],
+            codec_fields: vec![],
+            placement: Default::default(),
+        };
+        let mut layout = Layout::new(&cache, execution, &[align, align], align).unwrap();
+        layout.split_balloon_granules(&cache, cache.page_capacity, 64);
+        layout.verify_physical_invariants(&cache, execution);
+        cache.snapshot_pages = layout.aliases.clone();
+        let plane_nbytes = vec![
+            ("state".to_owned(), (6 << 20) as usize),
+            ("kv_big".to_owned(), (64 << 20) as usize),
+            ("kv_small".to_owned(), (4 << 20) as usize),
+        ];
+        let plan = layout.physical_plan(&cache, &plane_nbytes, None);
+        let snapshot_rows_start = cache.row.address + execution * cache.row.unit_bytes;
+        let kv_pages = |mapping: &(String, u64, u64)| {
+            let plane = cache.planes.iter().find(|p| p.name == mapping.0).unwrap();
+            let rel = mapping.1 - plane.address;
+            let first = (rel / plane.unit_bytes) as u32;
+            let end = (rel + mapping.2)
+                .div_ceil(plane.unit_bytes)
+                .min(cache.page_capacity) as u32;
+            first..end
+        };
+        let rows_withheld = |chunk: &PhysicalChunkPlan| {
+            let pages = kv_pages(&chunk.mappings[0]);
+            let (_, addr, len) = &chunk.mappings[1];
+            let first_row = (addr - cache.row.address) / cache.row.unit_bytes;
+            let end_row = (addr - cache.row.address + len)
+                .div_ceil(cache.row.unit_bytes)
+                .min(cache.row_capacity);
+            (first_row..end_row).all(|row| {
+                let range = &cache.snapshot_pages[(row - execution) as usize];
+                !range.is_empty() && range.start < pages.end && pages.start < range.end
+            })
+        };
+        let aliased: Vec<usize> = plan
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.tier == ChunkTier::Device
+                    && c.mappings.len() == 2
+                    && c.mappings[0].0 != "state"
+                    && c.mappings[0].2 == c.bytes
+                    && c.mappings[1].0 == "state"
+                    && c.mappings[1].1 >= snapshot_rows_start
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        let padded: Vec<usize> = aliased
+            .into_iter()
+            .filter(|&idx| !rows_withheld(&plan.chunks[idx]))
+            .collect();
+        assert!(
+            !padded.is_empty(),
+            "fixture must alias a snapshot row that has no conflict with the chunk's KV pages"
+        );
+
+        let bp = BalloonPlan::build(&plan, &cache, None).expect("expected balloon plan");
+        for idx in &padded {
+            assert!(
+                bp.chunks.iter().all(|c| c.chunk_index != *idx),
+                "chunk {idx} aliases a snapshot row the scheduler would never withhold"
+            );
+        }
+        for chunk in bp.chunks.iter().filter(|c| c.mappings.len() == 2) {
+            assert!(rows_withheld(&plan.chunks[chunk.chunk_index]));
+        }
+    }
+
+    #[test]
+    fn live_cuda_balloon_unmaps_and_remaps_snapshot_row_aliases_coherently() {
+        use super::super::cache_memory::Layout;
+        use crate::runtime_core::driver::{Access, CU_DEVICE_ATTRIBUTE_INTEGRATED};
+        use flare_selene::geometry::{CacheGeometry, Plane};
+
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        let driver = Arc::new(Driver::load().expect("load CUDA driver"));
+        let mut device = 0i32;
+        let mut context = null_mut();
+        let mut integrated_attr = 0i32;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(INTEGRATED)",
+                    (driver.device_attribute)(
+                        &mut integrated_attr,
+                        CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                        device,
+                    ),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxCreate_v2", (driver.context_create)(&mut context, 0, device))
+                .unwrap();
+        }
+        if integrated_attr != 0 {
+            unsafe {
+                let _ = (driver.context_destroy)(context);
+            }
+            return;
+        }
+        let props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location { kind: 1, device },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        let mut gran = 0usize;
+        unsafe {
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity",
+                    (driver.granularity)(&mut gran, &props, 1),
+                )
+                .unwrap();
+        }
+        let align = (gran as u64).max(2 << 20);
+        assert_eq!(align % gran as u64, 0);
+
+        // One 64-page KV plane with one alignment granule per page and six 4-granule
+        // continuation rows: two execution rows and four snapshot rows aliasing the top pages.
+        let pages = 64u64;
+        let rows = 6u64;
+        let execution = 2u64;
+        let row_unit = 4 * align;
+        let kv_bytes = pages * align;
+        let row_bytes = rows * row_unit;
+        let mut kv_va = 0u64;
+        let mut row_va = 0u64;
+        unsafe {
+            driver
+                .check(
+                    "cuMemAddressReserve(kv)",
+                    (driver.reserve)(&mut kv_va, kv_bytes as usize, align as usize, 0, 0),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuMemAddressReserve(rows)",
+                    (driver.reserve)(&mut row_va, row_bytes as usize, align as usize, 0, 0),
+                )
+                .unwrap();
+        }
+        let mut cache = CacheGeometry {
+            page_tokens: 64,
+            page_capacity: pages,
+            row_capacity: rows,
+            row: Plane {
+                name: "state".into(),
+                address: row_va,
+                unit_bytes: row_unit,
+            },
+            planes: vec![Plane {
+                name: "kv".into(),
+                address: kv_va,
+                unit_bytes: align,
+            }],
+            snapshot_pages: vec![],
+            codec_fields: vec![],
+            placement: Default::default(),
+        };
+        let mut layout = Layout::new(&cache, execution, &[align], align).unwrap();
+        layout.split_balloon_granules(&cache, cache.page_capacity, 64);
+        layout.verify_physical_invariants(&cache, execution);
+        cache.snapshot_pages = layout.aliases.clone();
+        let plane_nbytes = vec![
+            ("state".to_owned(), row_bytes as usize),
+            ("kv".to_owned(), kv_bytes as usize),
+        ];
+        let plan = layout.physical_plan(&cache, &plane_nbytes, None);
+
+        // Back every chunk exactly as `allocate_shared_cache` does: one physical allocation per
+        // chunk mapped at offset zero behind every alias, then the handle is released.
+        let mut active_mappings: HashMap<String, Vec<(u64, usize)>> = HashMap::new();
+        let access = Access {
+            location: Location { kind: 1, device },
+            flags: 3,
+        };
+        unsafe {
+            for chunk in &plan.chunks {
+                let mut physical = 0u64;
+                driver
+                    .check(
+                        "cuMemCreate(test)",
+                        (driver.physical_create)(&mut physical, chunk.bytes as usize, &props, 0),
+                    )
+                    .unwrap();
+                for (name, address, length) in &chunk.mappings {
+                    driver
+                        .check(
+                            "cuMemMap(test)",
+                            (driver.map)(*address, *length as usize, 0, physical, 0),
+                        )
+                        .unwrap();
+                    active_mappings
+                        .entry(name.clone())
+                        .or_default()
+                        .push((*address, *length as usize));
+                }
+                (driver.physical_release)(physical);
+                for (_, address, length) in &chunk.mappings {
+                    driver
+                        .check(
+                            "cuMemSetAccess(test)",
+                            (driver.access)(*address, *length as usize, &access, 1),
+                        )
+                        .unwrap();
+                }
+            }
+            for &(address, bytes) in &plan.zero_ranges {
+                driver
+                    .check("cuMemsetD8_v2(test)", (driver.zero)(address, 0, bytes))
+                    .unwrap();
+            }
+            driver.check("cuCtxSynchronize", (driver.context_sync)()).unwrap();
+        }
+
+        let balloon_plan = BalloonPlan::build(&plan, &cache, None).expect("balloon plan");
+        assert_eq!(balloon_plan.balloonable_device_end, pages as u32);
+        let aliased: Vec<BalloonChunkDescriptor> = balloon_plan
+            .chunks
+            .iter()
+            .filter(|c| c.mappings.len() == 2)
+            .cloned()
+            .collect();
+        assert!(!aliased.is_empty(), "layout must alias snapshot rows onto KV pages");
+        let aliased_bytes: u64 = aliased.iter().map(|c| c.bytes).sum();
+        let low = balloon_plan
+            .chunks
+            .iter()
+            .find(|c| c.first_page == 0)
+            .cloned()
+            .expect("page-zero chunk");
+        let mut allocation_bases = HashMap::new();
+        allocation_bases.insert("state".to_owned(), row_va);
+        allocation_bases.insert("kv".to_owned(), kv_va);
+        let initial_mappings = active_mappings.clone();
+        let vmm = Arc::new(Mutex::new(RankVmmState {
+            context,
+            execution_context: context,
+            device,
+            shared_cache: Some(plan.clone()),
+            allocation_bases,
+            active_mappings,
+            ..balloon_rank_state(&driver, 0, balloon_plan)
+        }));
+        let controller = ModelSleepController::new(vec![Arc::downgrade(&vmm)]);
+
+        let upload = |address: u64, bytes: &[u8]| unsafe {
+            driver
+                .check("cuCtxSetCurrent", (driver.context_set)(context))
+                .unwrap();
+            driver
+                .check(
+                    "cuMemcpyHtoD_v2(test)",
+                    (driver.upload)(address, bytes.as_ptr().cast(), bytes.len()),
+                )
+                .unwrap();
+        };
+        let download = |address: u64, len: usize| -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            unsafe {
+                driver
+                    .check("cuCtxSetCurrent", (driver.context_set)(context))
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(test)",
+                        (driver.download)(out.as_mut_ptr().cast(), address, len),
+                    )
+                    .unwrap();
+            }
+            out
+        };
+        let is_mapped = |address: u64| -> bool {
+            let mut handle = 0u64;
+            unsafe {
+                driver
+                    .check("cuCtxSetCurrent", (driver.context_set)(context))
+                    .unwrap();
+                let status = (driver.physical_retain)(&mut handle, address as *mut _);
+                if status == 0 {
+                    (driver.physical_release)(handle);
+                }
+                status == 0
+            }
+        };
+        let free_bytes = || -> usize {
+            let (mut free, mut total) = (0usize, 0usize);
+            unsafe {
+                driver
+                    .check("cuCtxSetCurrent", (driver.context_set)(context))
+                    .unwrap();
+                driver
+                    .check("cuMemGetInfo_v2", (driver.memory_info)(&mut free, &mut total))
+                    .unwrap();
+            }
+            free
+        };
+        let pattern = |seed: u8, len: usize| -> Vec<u8> {
+            (0..len).map(|i| (i as u8).wrapping_mul(31) ^ seed).collect()
+        };
+
+        // Before ballooning, bytes written through either alias are visible through the other.
+        let (_, low_kv, _) = &low.mappings[0];
+        let low_bytes = pattern(0x3C, 4096);
+        upload(*low_kv, &low_bytes);
+        for (idx, chunk) in aliased.iter().enumerate() {
+            let (_, kv, _) = &chunk.mappings[0];
+            let (_, row, row_len) = &chunk.mappings[1];
+            let bytes = pattern(idx as u8, *row_len);
+            upload(*row, &bytes);
+            assert_eq!(download(*kv, *row_len), bytes);
+        }
+
+        let floor = controller.align_cache_capacity_pages(0).unwrap();
+        assert!(floor <= aliased.iter().map(|c| c.first_page).min().unwrap());
+        let free_before = free_bytes();
+        let shrunk = controller.resize_device_kv(floor).unwrap();
+        let free_after_shrink = free_bytes();
+        assert_eq!(shrunk.active_device_pages, floor);
+        assert!(shrunk.reclaimed_bytes >= aliased_bytes);
+        {
+            let state = vmm.lock().unwrap();
+            assert!(!state.poisoned);
+            for chunk in &aliased {
+                assert!(state.unmapped_balloon_chunks.contains(&chunk.chunk_index));
+                for (name, address, length) in &chunk.mappings {
+                    assert!(
+                        !state.active_mappings[name].contains(&(*address, *length)),
+                        "{name} alias at {address:#x} must leave active_mappings"
+                    );
+                }
+            }
+        }
+        for chunk in &aliased {
+            for (name, address, _) in &chunk.mappings {
+                assert!(!is_mapped(*address), "{name} alias at {address:#x} must be unmapped");
+            }
+        }
+        // Unmapping both aliases releases the physical allocation, so free device memory grows by
+        // the reclaimed bytes; a surviving row alias would keep every aliased chunk resident.
+        let released = free_after_shrink.saturating_sub(free_before) as u64;
+        eprintln!(
+            "BALLOON_ALIAS_RECLAIM reclaimed={} aliased={} free_delta={released}",
+            shrunk.reclaimed_bytes, aliased_bytes
+        );
+        assert!(
+            released + aliased_bytes / 2 >= shrunk.reclaimed_bytes,
+            "free device memory grew by {released} bytes for {} reclaimed bytes",
+            shrunk.reclaimed_bytes
+        );
+        assert_eq!(download(*low_kv, low_bytes.len()), low_bytes);
+
+        let grown = controller.resize_device_kv(pages as u32).unwrap();
+        assert_eq!(grown.active_device_pages, pages as u32);
+        assert_eq!(grown.restored_bytes, shrunk.reclaimed_bytes);
+        {
+            let state = vmm.lock().unwrap();
+            assert!(!state.poisoned);
+            assert!(state.unmapped_balloon_chunks.is_empty());
+            for (name, expected) in &initial_mappings {
+                let mut actual = state.active_mappings[name].clone();
+                let mut expected = expected.clone();
+                actual.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(actual, expected, "{name} mappings must be restored");
+            }
+        }
+        // Regrown chunks are zeroed through the KV mapping and both aliases share one new
+        // physical allocation in either write direction.
+        for (idx, chunk) in aliased.iter().enumerate() {
+            let (_, kv, kv_len) = &chunk.mappings[0];
+            let (_, row, row_len) = &chunk.mappings[1];
+            assert!(is_mapped(*kv) && is_mapped(*row));
+            assert!(download(*row, *row_len).iter().all(|&b| b == 0));
+            assert!(download(*kv, *kv_len).iter().all(|&b| b == 0));
+            let through_kv = pattern(0x80 | idx as u8, *row_len);
+            upload(*kv, &through_kv);
+            assert_eq!(download(*row, *row_len), through_kv);
+            let through_row = pattern(0x40 | idx as u8, *row_len);
+            upload(*row, &through_row);
+            assert_eq!(download(*kv, *row_len), through_row);
+        }
+        assert_eq!(download(*low_kv, low_bytes.len()), low_bytes);
+
+        drop(controller);
+        let mappings = std::mem::take(&mut vmm.lock().unwrap().active_mappings);
+        unsafe {
+            for (address, length) in mappings.into_values().flatten() {
+                driver
+                    .check("cuMemUnmap(test)", (driver.unmap)(address, length))
+                    .unwrap();
+            }
+            let _ = (driver.release_address)(kv_va, kv_bytes as usize);
+            let _ = (driver.release_address)(row_va, row_bytes as usize);
+            let _ = (driver.context_destroy)(context);
+        }
     }
 }

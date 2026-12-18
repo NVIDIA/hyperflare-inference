@@ -406,6 +406,13 @@ pub trait HostStore {
     fn pooled(&self) -> bool {
         false
     }
+    /// Authoritative local host-tier residency check when this store owns local
+    /// host tiers (`Some(true)` if a ready host copy exists right now,
+    /// `Some(false)` if absent or backed only by GPU/untracked remote tiers,
+    /// `None` if this store implementation does not report live residency).
+    fn has_confirmed_host_copy(&self, _key: PrefixKey) -> Option<bool> {
+        None
+    }
     /// The worker pinned the checkpoint for `export` and describes its chain.
     /// An error means the store cannot serve the export; the worker unpins.
     fn export_pinned(&mut self, _export: ExportId, _chain: ExportChain) -> Result<()> {

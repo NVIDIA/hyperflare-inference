@@ -2213,6 +2213,14 @@ impl CompositeStore {
 }
 
 impl HostStore for CompositeStore {
+    fn has_confirmed_host_copy(&self, key: PrefixKey) -> Option<bool> {
+        Some(
+            self.disk.has_confirmed_host_copy(key) == Some(true)
+                || (!self.stale.contains(&key)
+                    && self.memory.has_confirmed_host_copy(key) == Some(true)),
+        )
+    }
+
     fn reused(&mut self, key: PrefixKey) {
         self.memory.reused(key);
         self.disk.reused(key);

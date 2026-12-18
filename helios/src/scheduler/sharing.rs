@@ -38,13 +38,13 @@ impl RequestScheduler {
     /// Retire cache entries for mandatory execution resources and queue notices
     /// when tracking is enabled.
     ///
-    /// Filters tail pages against `writable_page_limit()`; snapshot-aliased
+    /// Filters tail pages against `writable_page_id_end()`; snapshot-aliased
     /// page-pressure paths route through `evict_for_pressure_cached`, which
-    /// additionally clamps `snapshot_pages` alias spans to `< writable_page_limit()`.
+    /// additionally clamps `snapshot_pages` alias spans to `< writable_page_id_end()`.
     pub(super) fn evict(&mut self, target: EvictionTarget) -> EvictionReport {
         let report = self
             .cache
-            .evict_within_page_limit(target, self.writable_page_limit() as u32);
+            .evict_within_page_limit(target, self.writable_page_id_end() as u32);
         self.record_evictions(&report);
         report
     }

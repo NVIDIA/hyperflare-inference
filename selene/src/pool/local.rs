@@ -20,6 +20,14 @@ impl Tiers {
 }
 
 impl HostStore for Tiers {
+    fn has_confirmed_host_copy(&self, key: PrefixKey) -> Option<bool> {
+        Some(
+            self.0
+                .as_ref()
+                .is_some_and(|tiers| tiers.has_confirmed_host_copy(key) == Some(true)),
+        )
+    }
+
     fn reused(&mut self, key: PrefixKey) {
         if let Some(tiers) = &mut self.0 {
             tiers.reused(key);

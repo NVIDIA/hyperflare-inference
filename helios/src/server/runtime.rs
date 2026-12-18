@@ -700,11 +700,37 @@ struct Incoming {
     fanout_leader: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AdmissionResources {
+    completed: crate::cache::Fence,
+    free_pages: usize,
+    free_writable_pages: usize,
+    free_snapshots: usize,
+    free_slots: usize,
+    free_audio_slots: usize,
+    device_page_capacity: u32,
+}
+
+impl AdmissionResources {
+    fn snapshot(scheduler: &RequestScheduler) -> Self {
+        // Full scheduler stats would scan every cached checkpoint on each pass.
+        Self {
+            completed: scheduler.completed(),
+            free_pages: scheduler.free_page_count(),
+            free_writable_pages: scheduler.free_writable_page_count(),
+            free_snapshots: scheduler.free_snapshot_count(),
+            free_slots: scheduler.free_slot_count(),
+            free_audio_slots: scheduler.free_audio_slot_count(),
+            device_page_capacity: scheduler.device_page_capacity(),
+        }
+    }
+}
+
 /// Reason an [`Incoming`] request is parked until admission can make progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdmissionBlock {
     /// Waiting on scheduler GPU capacity; wakes when resource counts or completed fence advance.
-    Capacity((crate::cache::Fence, usize, usize, usize, usize, usize)),
+    Capacity(AdmissionResources),
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
@@ -716,7 +742,7 @@ enum AdmissionBlock {
 }
 
 impl AdmissionBlock {
-    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize, usize, usize)) -> bool {
+    fn is_blocked(self, resources: AdmissionResources) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
             Self::StoreInbound | Self::GroupLeader(_) | Self::KvMigration => true,
@@ -737,6 +763,7 @@ enum InFlightKvMigration {
     Demotion {
         batch: crate::scheduler::KvPageMigrationBatch,
         priority: crate::offload::OffloadPriority,
+        balloon_resize_id: Option<u64>,
     },
     Promotion {
         batch: crate::scheduler::KvPageMigrationBatch,
@@ -1335,6 +1362,71 @@ impl Active<'_> {
     }
 }
 
+/// Target for live KV cache resizing (`POST /v1/cache/capacity`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheCapacityTarget {
+    /// Absolute target active device KV VRAM footprint in bytes (aligned up to VMM granule).
+    TargetBytes(u64),
+    /// Relative change in active device KV VRAM bytes (negative shrinks, positive grows).
+    DeltaBytes(i64),
+    /// Target active device KV page ceiling (aligned up to VMM granule).
+    TargetPages(u32),
+}
+
+impl CacheCapacityTarget {
+    /// Builds the target from the optional `POST /v1/cache/capacity` fields, exactly one of
+    /// which must be set.
+    pub fn from_fields(
+        target_kv_bytes: Option<u64>,
+        delta_bytes: Option<i64>,
+        target_device_pages: Option<u32>,
+    ) -> std::result::Result<Self, String> {
+        match (target_kv_bytes, delta_bytes, target_device_pages) {
+            (Some(bytes), None, None) => Ok(Self::TargetBytes(bytes)),
+            (None, Some(delta), None) => Ok(Self::DeltaBytes(delta)),
+            (None, None, Some(pages)) => Ok(Self::TargetPages(pages)),
+            _ => Err(
+                "specify exactly one of target_kv_bytes, delta_bytes, or target_device_pages"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// The `POST /v1/cache/capacity` JSON field name and value expressing this target.
+    pub fn request_field(self) -> (&'static str, serde_json::Value) {
+        match self {
+            Self::TargetBytes(bytes) => ("target_kv_bytes", bytes.into()),
+            Self::DeltaBytes(delta) => ("delta_bytes", delta.into()),
+            Self::TargetPages(pages) => ("target_device_pages", pages.into()),
+        }
+    }
+}
+
+/// Sleep and device KV geometry share a snapshot across VMM transitions.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SleepRuntimeState {
+    pub(super) sleep: crate::execution::SleepStatus,
+    pub(super) balloon: crate::execution::CacheCapacityStatus,
+}
+
+impl SleepRuntimeState {
+    fn set_geometry(&mut self, geometry: Option<crate::execution::CacheCapacityVmmGeometry>) {
+        self.balloon = match geometry {
+            Some(geom) => crate::execution::CacheCapacityStatus {
+                supported: true,
+                active_device_pages: geom.active_device_pages,
+                max_device_pages: geom.max_device_pages,
+                active_device_bytes: geom.active_device_bytes,
+                max_device_bytes: geom.max_device_bytes,
+                reclaimed_bytes: geom.max_device_bytes.saturating_sub(geom.active_device_bytes),
+                page_bytes: geom.page_bytes,
+                granule_pages: geom.granule_pages,
+            },
+            None => Default::default(),
+        };
+    }
+}
+
 /// Result of transitioning the runtime into GPU VMM sleep.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SleepReport {
@@ -1344,12 +1436,14 @@ pub struct SleepReport {
     pub host_backup_bytes: u64,
     pub evicted_checkpoints: usize,
     pub evicted_pages: usize,
+    pub warm_preserved_checkpoints: usize,
 }
 
 /// Result of waking the runtime from GPU VMM sleep.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WakeReport {
     pub restored_bytes: u64,
+    pub warm_preserved_checkpoints: usize,
 }
 
 enum AdminCommand {
@@ -1362,9 +1456,15 @@ enum AdminCommand {
     Sleep {
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
+        warm_index: Option<bool>,
         reply: mpsc::SyncSender<Result<SleepReport>>,
     },
     Wake(mpsc::SyncSender<Result<WakeReport>>),
+    Balloon {
+        target: CacheCapacityTarget,
+        timeout: std::time::Duration,
+        reply: mpsc::SyncSender<Result<crate::execution::CacheResizeOutcome>>,
+    },
 }
 
 enum WorkerMessage {
@@ -1410,6 +1510,9 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
     fn has_copy_gate(&self) -> bool;
+    fn is_multi_host(&self) -> bool {
+        false
+    }
     fn set_offload_background_urgent(&self, urgent: bool);
     fn supports_kv_page_migration(&self) -> bool {
         false
@@ -1502,6 +1605,9 @@ impl RuntimeExecutor for RankExecutor {
     fn has_copy_gate(&self) -> bool {
         RankExecutor::has_copy_gate(self)
     }
+    fn is_multi_host(&self) -> bool {
+        RankExecutor::is_multi_host(self)
+    }
     fn set_offload_background_urgent(&self, urgent: bool) {
         RankExecutor::set_offload_background_urgent(self, urgent)
     }
@@ -1574,7 +1680,9 @@ pub struct ModelRuntime {
     input_store: Option<flare_selene::input::InputStore>,
     has_grammar_delivery: bool,
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
-    sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
+    sleep_state: Arc<Mutex<SleepRuntimeState>>,
+    balloon_cancel: Arc<AtomicBool>,
+    balloon_transitioning: Arc<AtomicBool>,
     sleep_transitioning: Arc<AtomicBool>,
 }
 
@@ -1665,7 +1773,7 @@ pub(super) fn check_async_transfers_health(metrics: &super::metrics::Metrics) ->
     Ok(())
 }
 
-/// While the runtime is in VMM sleep or a sleep/wake transition, `AsyncTransfer` channels may
+/// During VMM sleep, wake, or live KV cache resizing, `AsyncTransfer` channels may
 /// intentionally be `Draining` or `Idle`. Still fail health immediately if any channel latched
 /// a fatal fault or entered `Stopped` / `FailedDrain`.
 pub(super) fn check_async_transfers_fatal_only(metrics: &super::metrics::Metrics) -> Result<()> {
@@ -1686,9 +1794,9 @@ pub(super) fn check_async_transfers_fatal_only(metrics: &super::metrics::Metrics
     Ok(())
 }
 
-struct SleepTransitionGuard<'a>(Option<&'a AtomicBool>);
+struct VmmTransitionGuard<'a>(Option<&'a AtomicBool>);
 
-impl<'a> SleepTransitionGuard<'a> {
+impl<'a> VmmTransitionGuard<'a> {
     fn new(flag: Option<&'a AtomicBool>) -> Self {
         if let Some(flag) = flag {
             flag.store(true, Ordering::Release);
@@ -1697,7 +1805,7 @@ impl<'a> SleepTransitionGuard<'a> {
     }
 }
 
-impl Drop for SleepTransitionGuard<'_> {
+impl Drop for VmmTransitionGuard<'_> {
     fn drop(&mut self) {
         if let Some(flag) = self.0 {
             flag.store(false, Ordering::Release);
@@ -1988,13 +2096,17 @@ impl ModelRuntime {
         let healthy = Arc::new(AtomicBool::new(false));
         let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
             Arc::new(Mutex::new(None));
-        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+        let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
+        let balloon_cancel = Arc::new(AtomicBool::new(false));
+        let balloon_transitioning = Arc::new(AtomicBool::new(false));
         let sleep_transitioning = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker_health = healthy.clone();
         let worker_config = config.clone();
         let worker_sleep_controller = sleep_controller.clone();
         let worker_sleep_state = sleep_state.clone();
+        let worker_balloon_cancel = balloon_cancel.clone();
+        let worker_balloon_transitioning = balloon_transitioning.clone();
         let worker_sleep_transitioning = sleep_transitioning.clone();
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_finished = finished.clone();
@@ -2219,7 +2331,9 @@ impl ModelRuntime {
                 }
                 worker.attach_store(store);
                 worker.attach_health(&worker_health);
-                worker.attach_sleep_transitioning(&worker_sleep_transitioning);
+                worker.sleep_transitioning = Some(&worker_sleep_transitioning);
+                worker.balloon_transitioning = Some(&worker_balloon_transitioning);
+                worker.attach_balloon_cancel(&worker_balloon_cancel);
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
                 }
@@ -2309,6 +2423,8 @@ impl ModelRuntime {
                 metrics,
                 sleep_controller,
                 sleep_state,
+                balloon_cancel,
+                balloon_transitioning,
                 sleep_transitioning,
             }),
             result => {
@@ -2417,13 +2533,29 @@ impl ModelRuntime {
     }
 
     pub fn healthy(&self) -> bool {
+        self.healthy_sleep_snapshot().is_some()
+    }
+
+    pub(super) fn healthy_sleep_snapshot(&self) -> Option<SleepRuntimeState> {
         if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
-        if self.sleep_or_transitioning() {
-            return check_async_transfers_fatal_only(&self.metrics).is_ok();
-        }
-        check_async_transfers_health(&self.metrics).is_ok()
+        let state = self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
+        // Resizing the KV cache pauses channels, not admission. A transition can also
+        // start while the strict check is reading the channel states.
+        let may_pause = || {
+            state.sleep.is_sleeping
+                || self.sleep_transitioning.load(Ordering::Acquire)
+                || self.balloon_transitioning.load(Ordering::Acquire)
+        };
+        let healthy = if may_pause() {
+            check_async_transfers_fatal_only(&self.metrics).is_ok()
+        } else {
+            check_async_transfers_health(&self.metrics).is_ok()
+                || (check_async_transfers_fatal_only(&self.metrics).is_ok()
+                    && (may_pause() || check_async_transfers_health(&self.metrics).is_ok()))
+        };
+        healthy.then_some(*state)
     }
     pub(super) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
@@ -2451,6 +2583,11 @@ impl ModelRuntime {
     }
     /// Attach a VMM sleep/wake controller owned by the model loader.
     pub fn attach_sleep_controller(&self, controller: Arc<dyn crate::execution::SleepController>) {
+        let geometry = controller.cache_capacity_geometry();
+        self.sleep_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_geometry(geometry);
         *self
             .sleep_controller
             .lock()
@@ -2458,7 +2595,16 @@ impl ModelRuntime {
     }
     /// Current VMM sleep state sampled without blocking the model worker loop.
     pub fn sleep_status(&self) -> crate::execution::SleepStatus {
-        *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner())
+        self.sleep_state.lock().unwrap_or_else(|e| e.into_inner()).sleep
+    }
+    /// Cancel the drain for a KV cache shrink so
+    /// server shutdown does not wait for the resize timeout.
+    pub fn cancel_cache_resize(&self) {
+        self.balloon_cancel.store(true, Ordering::Release);
+    }
+    /// Live KV cache capacity for `GET /v1/cache/capacity`, sampled without blocking the worker.
+    pub fn cache_capacity_status(&self) -> crate::execution::CacheCapacityStatus {
+        self.sleep_state.lock().unwrap_or_else(|e| e.into_inner()).balloon
     }
     /// Whether a VMM sleep controller is attached to this runtime.
     pub fn has_sleep_controller(&self) -> bool {
@@ -2566,20 +2712,52 @@ impl ModelRuntime {
         });
     }
     /// Drain native execution and Selene transfers, evict GPU KV, and release VMM physical backing.
+    /// Spend up to three quarters of the timeout flushing pending Selene publications.
     pub fn sleep(
         &self,
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
     ) -> Result<SleepReport> {
+        self.request_sleep(level, timeout, None)
+    }
+    /// Transition into GPU VMM sleep with explicit warm-index prefix preservation control.
+    pub fn sleep_with_warm_index(
+        &self,
+        level: crate::execution::SleepLevel,
+        timeout: std::time::Duration,
+        warm_index: bool,
+    ) -> Result<SleepReport> {
+        self.request_sleep(level, timeout, Some(warm_index))
+    }
+    fn request_sleep(
+        &self,
+        level: crate::execution::SleepLevel,
+        timeout: std::time::Duration,
+        warm_index: Option<bool>,
+    ) -> Result<SleepReport> {
         self.admin_request(|reply| AdminCommand::Sleep {
             level,
             timeout,
+            warm_index,
             reply,
         })
     }
     /// Re-create VMM physical backing, restore weights and multi-VA cache aliases, and resume workers.
     pub fn wake_up(&self) -> Result<WakeReport> {
         self.admin_request(AdminCommand::Wake)
+    }
+    /// Resize the KV cache for `POST /v1/cache/capacity` on VMM boundaries without draining
+    /// requests or recapturing CUDA graphs.
+    pub fn resize_kv_cache(
+        &self,
+        target: CacheCapacityTarget,
+        timeout: std::time::Duration,
+    ) -> Result<crate::execution::CacheResizeOutcome> {
+        self.admin_request(|reply| AdminCommand::Balloon {
+            target,
+            timeout,
+            reply,
+        })
     }
     pub fn wait(&self, timeout: std::time::Duration) -> bool {
         let finished = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -3002,10 +3180,17 @@ struct Worker<'a> {
     receiver: mpsc::Receiver<WorkerMessage>,
     admin_rx: mpsc::Receiver<AdminCommand>,
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
-    sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
+    sleep_state: Arc<Mutex<SleepRuntimeState>>,
+    balloon_cancel: Option<&'a AtomicBool>,
     worker_health: Option<&'a AtomicBool>,
     sleep_transitioning: Option<&'a AtomicBool>,
+    balloon_transitioning: Option<&'a AtomicBool>,
     draining_for_sleep: bool,
+    /// Refuses new host-store exports while a warm-index sleep flushes publications, so the
+    /// flush ends once in-flight transfers settle instead of serving exports indefinitely.
+    refusing_exports_for_sleep: bool,
+    quiescing_store_for_balloon: bool,
+    next_balloon_resize_id: u64,
     scheduler: RequestScheduler,
     omni: Option<OmniDiffusion>,
     admit_diffusion_next: bool,
@@ -3036,6 +3221,10 @@ struct Worker<'a> {
     prefill_rate: f64,
     /// Separate latency tracker for row-only host restores (`pages == 0`).
     row_restore_latency: RowRestoreLatency,
+    /// In-flight inbound restores originating from local host tiers (non-pooled
+    /// `Dram`/`Nvme`), kept distinct from pooled peer-GPU restores so only
+    /// confirmed host copies increment `warm_sleep_prefixes`.
+    inbound_host_stored_fetches: HashSet<flare_selene::PrefixKey>,
     image_preparation: Option<ImagePreparation>,
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
@@ -3170,7 +3359,7 @@ impl<'a> Worker<'a> {
         receiver: mpsc::Receiver<WorkerMessage>,
         admin_rx: mpsc::Receiver<AdminCommand>,
         sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
-        sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
+        sleep_state: Arc<Mutex<SleepRuntimeState>>,
         queue_capacity: usize,
     ) -> Self {
         Self {
@@ -3185,9 +3374,14 @@ impl<'a> Worker<'a> {
             admin_rx,
             sleep_controller,
             sleep_state,
+            balloon_cancel: None,
             worker_health: None,
             sleep_transitioning: None,
+            balloon_transitioning: None,
             draining_for_sleep: false,
+            refusing_exports_for_sleep: false,
+            quiescing_store_for_balloon: false,
+            next_balloon_resize_id: 0,
             queue_capacity,
             store: None,
             store_pooled: false,
@@ -3209,6 +3403,7 @@ impl<'a> Worker<'a> {
             audio_outputs: Vec::new(),
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
             row_restore_latency: RowRestoreLatency::default(),
+            inbound_host_stored_fetches: HashSet::new(),
             image_preparation: None,
             preparing_image: None,
             image_preparation_cursor: 0,
@@ -3294,12 +3489,36 @@ impl<'a> Worker<'a> {
         self.worker_health = Some(healthy);
     }
 
-    fn attach_sleep_transitioning(&mut self, transitioning: &'a AtomicBool) {
-        self.sleep_transitioning = Some(transitioning);
+    fn attach_balloon_cancel(&mut self, cancel: &'a AtomicBool) {
+        self.balloon_cancel = Some(cancel);
+    }
+
+    fn balloon_cancelled(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+            || self
+                .balloon_cancel
+                .is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
+    fn sync_balloon_status(&self, controller: &dyn crate::execution::SleepController) {
+        let geometry = controller.cache_capacity_geometry();
+        self.sleep_state().set_geometry(geometry);
+    }
+
+    fn transition_balloon(
+        &self,
+        controller: &dyn crate::execution::SleepController,
+        target: u32,
+    ) -> Result<crate::execution::CacheResizeVmmOutcome> {
+        let _transition = VmmTransitionGuard::new(self.balloon_transitioning);
+        let result = controller.resize_device_kv(target);
+        // A failed transition may have poisoned the controller.
+        self.sync_balloon_status(controller);
+        result
     }
 
     fn sleeping_level(&self) -> Option<crate::execution::SleepLevel> {
-        let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
+        let status = self.sleep_state().sleep;
         if !status.is_sleeping {
             return None;
         }
@@ -3308,8 +3527,8 @@ impl<'a> Worker<'a> {
             .and_then(|level| crate::execution::SleepLevel::from_u8(level).ok())
     }
 
-    fn set_sleep_status(&self, status: crate::execution::SleepStatus) {
-        *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner()) = status;
+    fn sleep_state(&self) -> std::sync::MutexGuard<'_, SleepRuntimeState> {
+        self.sleep_state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
@@ -3341,7 +3560,7 @@ impl<'a> Worker<'a> {
                 self.proactive_demotion_exhausted = false;
                 continue;
             }
-            let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
+            let std::ops::ControlFlow::Continue((mut progress, _)) = self.drain_and_reap()? else {
                 return Ok(());
             };
             while let Some(completion) = executor.poll()? {
@@ -3535,9 +3754,10 @@ impl<'a> Worker<'a> {
             AdminCommand::Sleep {
                 level,
                 timeout,
+                warm_index,
                 reply,
             } => {
-                let result = self.handle_sleep(executor, level, timeout);
+                let result = self.handle_sleep(executor, level, timeout, warm_index);
                 let fatal = result
                     .as_ref()
                     .err()
@@ -3570,6 +3790,26 @@ impl<'a> Worker<'a> {
                     Ok(())
                 }
             }
+            AdminCommand::Balloon {
+                target,
+                timeout,
+                reply,
+            } => {
+                let result = self.handle_balloon(executor, target, timeout);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result.map(|_| ())
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -3584,8 +3824,10 @@ impl<'a> Worker<'a> {
         executor: &mut E,
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
+        warm_index: Option<bool>,
     ) -> Result<SleepReport> {
-        let result = self.handle_sleep_inner(executor, level, timeout);
+        let result = self.handle_sleep_inner(executor, level, timeout, warm_index);
+        self.refusing_exports_for_sleep = false;
         if self.sleeping_level().is_none() {
             self.draining_for_sleep = false;
         }
@@ -3597,6 +3839,7 @@ impl<'a> Worker<'a> {
         executor: &mut E,
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
+        warm_index: Option<bool>,
     ) -> Result<SleepReport> {
         let controller = self
             .sleep_controller
@@ -3611,7 +3854,7 @@ impl<'a> Worker<'a> {
             })?;
         if let Some(current) = self.sleeping_level() {
             if current == level {
-                let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
+                let status = self.sleep_state().sleep;
                 return Ok(SleepReport {
                     level: level.as_u8(),
                     reclaimed_bytes: status.reclaimed_bytes,
@@ -3619,6 +3862,7 @@ impl<'a> Worker<'a> {
                     host_backup_bytes: status.host_backup_bytes,
                     evicted_checkpoints: 0,
                     evicted_pages: 0,
+                    warm_preserved_checkpoints: status.warm_sleep_prefixes,
                 });
             }
             if current == crate::execution::SleepLevel::Level2
@@ -3644,10 +3888,12 @@ impl<'a> Worker<'a> {
             }
             controller.validate(level)?;
             executor.validate_peers_sleep(level)?;
-            let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
+            let _transition = VmmTransitionGuard::new(self.sleep_transitioning);
             // Run local downgrade first: rank 0 prepares all tuning slices before mutating, so a
             // recoverable host OOM leaves rank 0 and every peer untouched at level 1.
-            let local = controller.sleep(level)?;
+            let local = controller
+                .sleep(level)
+                .inspect_err(|_| self.sync_balloon_status(controller.as_ref()))?;
             let peer = match executor.downgrade_peers(timeout) {
                 Ok(peer) => peer,
                 Err(err) => {
@@ -3670,13 +3916,14 @@ impl<'a> Worker<'a> {
             let host_backup_bytes = local
                 .host_backup_bytes
                 .saturating_add(peer.map_or(0, |p| p.host_backup_bytes));
-            self.set_sleep_status(crate::execution::SleepStatus {
-                is_sleeping: true,
+            let mut state = self.sleep_state();
+            state.sleep = crate::execution::SleepStatus {
                 level: Some(level.as_u8()),
                 reclaimed_bytes,
                 kept_mapped_bytes,
                 host_backup_bytes,
-            });
+                ..state.sleep
+            };
             return Ok(SleepReport {
                 level: level.as_u8(),
                 reclaimed_bytes,
@@ -3684,6 +3931,7 @@ impl<'a> Worker<'a> {
                 host_backup_bytes,
                 evicted_checkpoints: 0,
                 evicted_pages: 0,
+                warm_preserved_checkpoints: state.sleep.warm_sleep_prefixes,
             });
         }
         if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
@@ -3719,7 +3967,7 @@ impl<'a> Worker<'a> {
                     "timed out waiting for active requests to drain before sleep",
                 ));
             }
-            let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
+            let std::ops::ControlFlow::Continue((mut progress, _)) = self.drain_and_reap()? else {
                 return Err(Error::admission(
                     AdmissionError::Unavailable,
                     "native model runtime is stopping",
@@ -3739,19 +3987,7 @@ impl<'a> Worker<'a> {
             progress |= self.service_store()?;
             // Skip tier migration while draining requests right before unmapping the KV cache.
             progress |= self.admit_waiting::<E>(None)?;
-            let (step, planned) = self.plan_unified()?;
-            progress |= planned;
-            if let Some(step) = step {
-                let submitted = match step {
-                    crate::scheduler::UnifiedPlan::Text(text_plan) => {
-                        self.submit(executor, &text_plan)?
-                    }
-                    crate::scheduler::UnifiedPlan::Diffusion(diff_plan) => {
-                        self.submit_diffusion(executor, &diff_plan)?
-                    }
-                };
-                progress |= submitted;
-            }
+            progress |= self.drive_drain_step(executor)?;
             if !progress {
                 if executor.outstanding() > 0 {
                     if !executor.park() {
@@ -3774,42 +4010,82 @@ impl<'a> Worker<'a> {
         executor.validate_peers_sleep(level)?;
         // Drain any in-flight Selene host prefix-cache copy-outs, restores, and exports while
         // refusing new export pins so GPU KV cache can be evicted completely without UAF.
+        // Omission keeps the bounded best-effort flush. Explicit false skips publication;
+        // true waits for transfers and counts only confirmed host copies.
+        let mut warm_prefixes = 0usize;
         if self.store.is_some() {
-            // Flush pending scheduler publications, deferred stores/copyouts, and in-flight
-            // outbound transfers before entering sleep drain so recently published durable
-            // continuations persist to Selene disk prior to VMM physical unmapping.
-            let flush_deadline = started + timeout.mul_f64(0.75);
-            loop {
-                let progress = self.service_store()?;
-                let stats = self.store.as_ref().unwrap().stats();
-                let has_pending = self.scheduler.has_pending_publications()
-                    || !self.deferred_stores.is_empty()
-                    || !self.deferred_copyouts.is_empty()
-                    || stats.outbound_in_flight > 0;
-                if !has_pending {
-                    break;
+            if warm_index == Some(true) {
+                // New exports would pin checkpoints for as long as their readers run, so the
+                // flush refuses them while still submitting publications.
+                self.refusing_exports_for_sleep = true;
+                loop {
+                    let mut progress = self.publish()?;
+                    progress |= self.service_store()?;
+                    let stats = self.store.as_ref().unwrap().stats();
+                    // `service_store` retries a deferred store or copy-out only after host-store
+                    // progress or a copy-out resource change. With no transfer in flight, a pass
+                    // without progress leaves every remaining deferred publication blocked, so
+                    // the flush ends and only confirmed host copies are recorded.
+                    if stats.outbound_in_flight == 0
+                        && stats.inbound_in_flight == 0
+                        && self.exports.is_empty()
+                        && (!progress
+                            || (self.deferred_stores.is_empty()
+                                && self.deferred_copyouts.is_empty()))
+                    {
+                        break;
+                    }
+                    if self.stop.load(Ordering::Acquire) {
+                        return Err(Error::admission(
+                            AdmissionError::Unavailable,
+                            "native model runtime is stopping",
+                        ));
+                    }
+                    if started.elapsed() >= timeout {
+                        return Err(Error::admission(
+                            AdmissionError::Conflict,
+                            "timed out flushing pending prefix checkpoints for warm_index sleep",
+                        ));
+                    }
+                    thread::sleep(std::time::Duration::from_millis(1));
                 }
-                if self.stop.load(Ordering::Acquire) {
-                    return Err(Error::admission(
-                        AdmissionError::Unavailable,
-                        "native model runtime is stopping",
-                    ));
+            } else if warm_index.is_none() {
+                // Flush pending scheduler publications, deferred stores/copyouts, and in-flight
+                // outbound transfers before entering sleep drain so recently published durable
+                // continuations persist to Selene disk prior to VMM physical unmapping.
+                let flush_deadline = started + timeout.mul_f64(0.75);
+                loop {
+                    let progress = self.service_store()?;
+                    let stats = self.store.as_ref().unwrap().stats();
+                    let has_pending = self.scheduler.has_pending_publications()
+                        || !self.deferred_stores.is_empty()
+                        || !self.deferred_copyouts.is_empty()
+                        || stats.outbound_in_flight > 0;
+                    if !has_pending {
+                        break;
+                    }
+                    if self.stop.load(Ordering::Acquire) {
+                        return Err(Error::admission(
+                            AdmissionError::Unavailable,
+                            "native model runtime is stopping",
+                        ));
+                    }
+                    if std::time::Instant::now() >= flush_deadline {
+                        break;
+                    }
+                    if !progress
+                        && stats.outbound_in_flight == 0
+                        && !self.scheduler.has_pending_publications()
+                        && !stats.disk_write_backoff
+                    {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(1));
                 }
-                if std::time::Instant::now() >= flush_deadline {
-                    break;
-                }
-                if !progress
-                    && stats.outbound_in_flight == 0
-                    && !self.scheduler.has_pending_publications()
-                    && !stats.disk_write_backoff
-                {
-                    break;
-                }
-                thread::sleep(std::time::Duration::from_millis(1));
             }
             self.draining_for_sleep = true;
-            // Discard pending/deferred outbound publications before draining so in-flight
-            // completions never trigger new outbound store submissions during sleep drain.
+            // Discard any remaining pending/deferred outbound publications before final drain so
+            // in-flight completions never trigger new outbound store submissions during sleep drain.
             let _ = self.scheduler.take_publications();
             self.deferred_stores.clear();
             self.queue_retry_seq.clear();
@@ -3842,6 +4118,12 @@ impl<'a> Worker<'a> {
             self.queue_retry_seq.clear();
             self.deferred_copyouts.clear();
             self.yield_capture_priority = false;
+            if warm_index == Some(true) {
+                let store = self.store.as_ref().unwrap();
+                warm_prefixes = self.scheduler.count_host_resident_checkpoints(|key| {
+                    store.has_confirmed_host_copy(key) != Some(false)
+                });
+            }
         }
         let reset = self.scheduler.reset_prefix_cache()?;
         self.flush_store_evictions();
@@ -3857,11 +4139,12 @@ impl<'a> Worker<'a> {
         }
         self.scheduler.assert_idle()?;
         executor.synchronize_idle()?;
-        let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
+        let _transition = VmmTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.sleep_peers(level, timeout)?;
         let local = match controller.sleep(level) {
             Ok(local) => local,
             Err(err) => {
+                self.sync_balloon_status(controller.as_ref());
                 // If peers slept and rank 0 rejected with a recoverable admission/OOM rollback,
                 // wake peers back up so the cluster returns cleanly to awake. On multi-host
                 // `Execution.async_transfers` cores, peers already unmapped their reloadable
@@ -3899,13 +4182,14 @@ impl<'a> Worker<'a> {
         let host_backup_bytes = local
             .host_backup_bytes
             .saturating_add(peer.map_or(0, |p| p.host_backup_bytes));
-        self.set_sleep_status(crate::execution::SleepStatus {
+        self.sleep_state().sleep = crate::execution::SleepStatus {
             is_sleeping: true,
             level: Some(level.as_u8()),
             reclaimed_bytes,
             kept_mapped_bytes,
             host_backup_bytes,
-        });
+            warm_sleep_prefixes: warm_prefixes,
+        };
         Ok(SleepReport {
             level: level.as_u8(),
             reclaimed_bytes,
@@ -3913,13 +4197,17 @@ impl<'a> Worker<'a> {
             host_backup_bytes,
             evicted_checkpoints: reset.evicted_checkpoints,
             evicted_pages: reset.evicted_pages,
+            warm_preserved_checkpoints: warm_prefixes,
         })
     }
 
     fn handle_wake<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<WakeReport> {
         let Some(current_level) = self.sleeping_level() else {
             self.draining_for_sleep = false;
-            return Ok(WakeReport { restored_bytes: 0 });
+            return Ok(WakeReport {
+                restored_bytes: 0,
+                warm_preserved_checkpoints: 0,
+            });
         };
         let controller = self
             .sleep_controller
@@ -3940,11 +4228,12 @@ impl<'a> Worker<'a> {
         }
         let wake_timeout = std::time::Duration::from_secs(600);
         let wake_started = std::time::Instant::now();
-        let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
+        let _transition = VmmTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.wake_peers(current_level, wake_timeout)?;
         let local = match controller.wake() {
             Ok(local) => local,
             Err(err) => {
+                self.sync_balloon_status(controller.as_ref());
                 // If peers woke and rank 0 hit a recoverable CUDA OOM rollback, return peers to
                 // sleep so the cluster stays consistently sleeping and retryable.
                 if peer.is_some()
@@ -3971,8 +4260,530 @@ impl<'a> Worker<'a> {
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
         self.draining_for_sleep = false;
-        self.set_sleep_status(crate::execution::SleepStatus::default());
-        Ok(WakeReport { restored_bytes })
+        let geometry = controller.cache_capacity_geometry();
+        let mut state = self.sleep_state();
+        let warm_preserved_checkpoints = std::mem::take(&mut state.sleep).warm_sleep_prefixes;
+        state.set_geometry(geometry);
+        Ok(WakeReport {
+            restored_bytes,
+            warm_preserved_checkpoints,
+        })
+    }
+
+    /// Shrink or grow active device KV VRAM on VMM granule boundaries while active requests
+    /// continue decoding without pausing HTTP ingress or recapturing CUDA graphs.
+    fn handle_balloon<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        target: CacheCapacityTarget,
+        timeout: std::time::Duration,
+    ) -> Result<crate::execution::CacheResizeOutcome> {
+        if self.sleeping_level().is_some() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot resize the KV cache while the server is sleeping",
+            ));
+        }
+        if executor.is_multi_host() {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "live KV cache resizing requires a single host",
+            ));
+        }
+        let controller = self
+            .sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Feature,
+                    "live KV cache resizing is not configured for this runtime",
+                )
+            })?;
+        let Some(geom) = controller.cache_capacity_geometry() else {
+            // A controller that lost its geometry (poisoned by a failed VMM transition, or left
+            // without a chunk eligible for resizing) must not stay reported as supported.
+            self.sync_balloon_status(controller.as_ref());
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "live KV cache resizing is not supported for this model cache layout",
+            ));
+        };
+        let current = self.scheduler.device_page_capacity();
+        let max_device_pages = self.scheduler.max_device_page_capacity();
+        if geom.max_device_pages != max_device_pages {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "KV cache capacity mismatch: controller reports {} max device pages vs scheduler {}",
+                    geom.max_device_pages, max_device_pages
+                ),
+            ));
+        }
+        let aligned_target: u32 = match target {
+            CacheCapacityTarget::TargetPages(pages) => {
+                if pages > max_device_pages {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "target_device_pages ({pages}) exceeds max device page capacity ({max_device_pages})"
+                        ),
+                    ));
+                }
+                controller.align_cache_capacity_pages(pages)?
+            }
+            CacheCapacityTarget::TargetBytes(bytes) => {
+                if bytes > geom.max_device_bytes {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "target_kv_bytes ({bytes}) exceeds max device KV bytes ({})",
+                            geom.max_device_bytes
+                        ),
+                    ));
+                }
+                controller.align_cache_capacity_bytes(bytes)?
+            }
+            CacheCapacityTarget::DeltaBytes(delta) => {
+                if delta == 0 {
+                    current
+                } else {
+                    let current_bytes = geom.active_device_bytes as i128;
+                    let desired = current_bytes + delta as i128;
+                    let aligned = if desired < 0 {
+                        controller.align_cache_capacity_bytes(0)?
+                    } else {
+                        let desired_u64 = u64::try_from(desired).unwrap_or(u64::MAX);
+                        if desired_u64 > geom.max_device_bytes {
+                            return Err(Error::admission(
+                                AdmissionError::Invalid,
+                                format!(
+                                    "delta_bytes ({delta}) would exceed max device KV bytes ({})",
+                                    geom.max_device_bytes
+                                ),
+                            ));
+                        }
+                        controller.align_cache_capacity_bytes(desired_u64)?
+                    };
+                    if delta < 0 {
+                        aligned.min(current)
+                    } else {
+                        aligned.max(current).min(max_device_pages)
+                    }
+                }
+            }
+        };
+        if aligned_target > max_device_pages {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "aligned target_device_pages ({aligned_target}) exceeds max device page capacity ({max_device_pages})"
+                ),
+            ));
+        }
+
+        let hole_end = geom.resizable_device_end.min(max_device_pages);
+        let permanently_mapped_top = max_device_pages.saturating_sub(hole_end);
+        let target_hole_start = aligned_target
+            .saturating_sub(permanently_mapped_top)
+            .min(hole_end);
+
+        let started = std::time::Instant::now();
+        if aligned_target == current {
+            self.sync_balloon_status(controller.as_ref());
+            return Ok(crate::execution::CacheResizeOutcome {
+                previous_device_pages: current,
+                active_device_pages: current,
+                max_device_pages,
+                active_device_bytes: geom.active_device_bytes,
+                max_device_bytes: geom.max_device_bytes,
+                reclaimed_bytes: 0,
+                restored_bytes: 0,
+                migrated_pages: 0,
+                evicted_pages: 0,
+                elapsed_ms: 0,
+            });
+        }
+
+        if aligned_target > current {
+            self.quiesce_executor_for_balloon(executor, started, timeout, None)?;
+            let vmm = self.transition_balloon(controller.as_ref(), aligned_target)?;
+            self.scheduler
+                .commit_balloon_grow_range(target_hole_start, hole_end)?;
+            self.update_metrics();
+            return Ok(crate::execution::CacheResizeOutcome {
+                previous_device_pages: current,
+                active_device_pages: vmm.active_device_pages,
+                max_device_pages,
+                active_device_bytes: vmm.active_device_bytes,
+                max_device_bytes: geom.max_device_bytes,
+                reclaimed_bytes: vmm.reclaimed_bytes,
+                restored_bytes: vmm.restored_bytes,
+                migrated_pages: 0,
+                evicted_pages: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+
+        let previous_ceiling = current;
+        let resize_id = self.next_balloon_resize_id.wrapping_add(1);
+        self.next_balloon_resize_id = resize_id;
+        let (prev_hole_start, prev_hole_end) = self.scheduler.balloon_hole();
+        let _ = self
+            .scheduler
+            .begin_balloon_shrink_range(target_hole_start, hole_end)?;
+        let drain_result = self.drain_balloon_hole(
+            executor,
+            target_hole_start,
+            hole_end,
+            resize_id,
+            started,
+            timeout,
+        );
+        let (migrated_pages, evicted_pages) = match drain_result {
+            Ok(counts) => counts,
+            Err(err) => {
+                self.rollback_balloon_shrink_range(prev_hole_start, prev_hole_end);
+                self.sync_balloon_status(controller.as_ref());
+                self.update_metrics();
+                return Err(err);
+            }
+        };
+
+        match self.transition_balloon(controller.as_ref(), aligned_target) {
+            Ok(vmm) => {
+                self.commit_balloon_shrink()?;
+                self.update_metrics();
+                Ok(crate::execution::CacheResizeOutcome {
+                    previous_device_pages: previous_ceiling,
+                    active_device_pages: vmm.active_device_pages,
+                    max_device_pages,
+                    active_device_bytes: vmm.active_device_bytes,
+                    max_device_bytes: geom.max_device_bytes,
+                    reclaimed_bytes: vmm.reclaimed_bytes,
+                    restored_bytes: vmm.restored_bytes,
+                    migrated_pages,
+                    evicted_pages,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                })
+            }
+            Err(err) => {
+                if matches!(err, Error::Admission(_)) {
+                    self.rollback_balloon_shrink_range(prev_hole_start, prev_hole_end);
+                    self.update_metrics();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn commit_balloon_shrink(&mut self) -> Result<()> {
+        self.scheduler.commit_balloon_shrink()?;
+        // Commit can turn a retryable capacity error into a terminal context error
+        // without changing any of the resource counts observed during evacuation.
+        self.clear_admission_blocks(|block| matches!(block, AdmissionBlock::Capacity(_)));
+        Ok(())
+    }
+
+    fn rollback_balloon_shrink_range(&mut self, start: u32, end: u32) {
+        if let Some(InFlightKvMigration::Demotion {
+            balloon_resize_id, ..
+        }) = &mut self.kv_migration
+        {
+            *balloon_resize_id = None;
+        }
+        self.scheduler.rollback_balloon_shrink_range(start, end);
+        self.clear_admission_blocks(|block| matches!(block, AdmissionBlock::Capacity(_)));
+    }
+
+    /// Drain the KV cache page range `[target_hole_start, hole_end)` while serving continues: retire
+    /// idle checkpoints whose snapshot rows alias the hole, migrate idle checkpoints out of it
+    /// (evicting them when no destination page exists), wait for active requests to release
+    /// hole pages, then quiesce in-flight GPU work. Returns `(migrated_pages, evicted_pages)`.
+    fn drain_balloon_hole<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        target_hole_start: u32,
+        hole_end: u32,
+        resize_id: u64,
+        started: std::time::Instant,
+        timeout: std::time::Duration,
+    ) -> Result<(usize, usize)> {
+        const EVACUATE_BATCH_PAGES: usize = 256;
+        let mut migrated_pages = 0usize;
+        let mut evicted_pages = 0usize;
+        // Retry an exhausted scan only after checkpoint eligibility, free destination
+        // pages, a relevant fence, or an in-flight migration/store release changes.
+        let mut reclaim_exhausted = false;
+        let mut last_reclaim_state = self.scheduler.balloon_reclaim_state();
+        let mut next_unblock_fence: Option<crate::cache::Fence> = None;
+        loop {
+            if self.balloon_cancelled() {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "native model runtime is stopping",
+                ));
+            }
+            let std::ops::ControlFlow::Continue((mut progress, reaped_released)) = self.drain_and_reap()?
+            else {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "native model runtime disconnected while shrinking the KV cache",
+                ));
+            };
+            let mut completed_frame = false;
+            while let Some(completion) = executor.poll()? {
+                if self.scheduler.is_diffusion_submission(completion.fence) {
+                    self.complete_diffusion(completion)?;
+                } else {
+                    let kind = executor.manifest().graphs[completion.graph_index].kind;
+                    self.complete(kind, completion)?;
+                }
+                completed_frame = true;
+            }
+            let (mig_prog, mig_committed) =
+                self.poll_kv_migration_counted(executor, Some(resize_id))?;
+            migrated_pages = migrated_pages.saturating_add(mig_committed);
+            let published = self.publish()?;
+            let (store_progress, store_released) = self.service_store_progress()?;
+            progress |= reaped_released || completed_frame || mig_prog || published || store_progress;
+            let current_reclaim_state = self.scheduler.balloon_reclaim_state();
+            let fence_unblocked = next_unblock_fence
+                .is_some_and(|fence| self.scheduler.cache().completed() >= fence);
+            if reaped_released
+                || mig_prog
+                || published
+                || store_released
+                || current_reclaim_state != last_reclaim_state
+                || fence_unblocked
+            {
+                reclaim_exhausted = false;
+            }
+
+            if !reclaim_exhausted {
+                let mut reclaimed = false;
+                // Snapshot rows aliasing hole pages cannot migrate with their KV pages, so retire
+                // idle checkpoints owning such snapshots before evacuation pins them.
+                let (holders, holder_pages) = self
+                    .scheduler
+                    .evict_balloon_snapshot_holders_range(target_hole_start, hole_end)?;
+                if holders > 0 {
+                    self.flush_store_evictions();
+                    evicted_pages = evicted_pages.saturating_add(holder_pages);
+                    reclaimed = true;
+                }
+
+                // Evacuate idle hole checkpoints asynchronously to lower device or host-VMM
+                // pages; when no destination pages exist, evict cold hole checkpoint subtrees.
+                if self.kv_migration.is_none() {
+                    use crate::scheduler::BalloonEvacuation;
+                    let evacuation = if executor.supports_kv_page_migration() {
+                        self.scheduler.begin_balloon_evacuation_range(
+                            target_hole_start,
+                            hole_end,
+                            EVACUATE_BATCH_PAGES,
+                        )?
+                    } else {
+                        BalloonEvacuation::NoDestinations
+                    };
+                    if let BalloonEvacuation::Batch(batch) = evacuation {
+                        match executor.start_kv_migration(
+                            &batch.pairs,
+                            crate::offload::OffloadPriority::Urgent,
+                            batch.required_fence,
+                        ) {
+                            Ok(crate::execution::kv_migration::KvMigrationStart::Completed) => {
+                                let moved = self
+                                    .scheduler
+                                    .commit_device_demotion_batch_lenient(batch)?;
+                                migrated_pages = migrated_pages.saturating_add(moved);
+                            }
+                            Ok(crate::execution::kv_migration::KvMigrationStart::Pending) => {
+                                self.kv_migration = Some(InFlightKvMigration::Demotion {
+                                    batch,
+                                    priority: crate::offload::OffloadPriority::Urgent,
+                                    balloon_resize_id: Some(resize_id),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                                return Err(err);
+                            }
+                        }
+                        reclaimed = true;
+                    } else if matches!(evacuation, BalloonEvacuation::NoDestinations) {
+                        let evicted = self
+                            .scheduler
+                            .evict_cold_balloon_checkpoints_range(target_hole_start, hole_end)?;
+                        if evicted > 0 {
+                            self.flush_store_evictions();
+                            evicted_pages = evicted_pages.saturating_add(evicted);
+                            reclaimed = true;
+                        }
+                    }
+                }
+                progress |= reclaimed;
+                reclaim_exhausted = !reclaimed;
+                last_reclaim_state = self.scheduler.balloon_reclaim_state();
+                next_unblock_fence = if reclaim_exhausted {
+                    self.scheduler.next_reclaimable_checkpoint_fence()
+                } else {
+                    None
+                };
+            }
+
+            // Once the hole is empty, drain outstanding transfers with exports refused.
+            if self.kv_migration.is_none()
+                && self
+                    .scheduler
+                    .balloon_hole_drained(target_hole_start, hole_end)
+            {
+                break;
+            }
+
+            if started.elapsed() >= timeout {
+                let occ = self
+                    .scheduler
+                    .upper_balloon_occupancy_range(target_hole_start, hole_end);
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    format!(
+                        "timed out draining upper KV pages [{target_hole_start}..{hole_end}) to shrink the KV cache ({} active/reserved, {} cached, {} snapshot-aliased remaining)",
+                        occ.active_or_pinned_pages,
+                        occ.evacuatable_checkpoint_pages,
+                        occ.snapshot_aliased_pages
+                    ),
+                ));
+            }
+
+            progress |= self.admit_waiting(Some(executor))?;
+            progress |= self.drive_drain_step(executor)?;
+            if progress {
+                self.update_metrics();
+            } else {
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        // Quiesce in-flight GPU graph steps (without dropping active decode requests) and
+        // synchronize before VMM unmap so no submitted step can read unmapped PTEs.
+        let quiesce_migrated =
+            self.quiesce_executor_for_balloon(executor, started, timeout, Some(resize_id))?;
+        Ok((migrated_pages.saturating_add(quiesce_migrated), evicted_pages))
+    }
+
+    fn drive_drain_step<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
+        let (step, planned) = self.plan_unified()?;
+        let submitted = match step {
+            Some(crate::scheduler::UnifiedPlan::Text(plan)) => self.submit(executor, &plan)?,
+            Some(crate::scheduler::UnifiedPlan::Diffusion(plan)) => {
+                self.submit_diffusion(executor, &plan)?
+            }
+            None => false,
+        };
+        Ok(planned || submitted)
+    }
+
+    /// Finish image preparation, then drain GPU steps, KV migrations and host-store
+    /// transfers before a VMM PTE transition (`cuMemUnmap`/`cuMemMap`).
+    fn quiesce_executor_for_balloon<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        started: std::time::Instant,
+        timeout: std::time::Duration,
+        resize_id: Option<u64>,
+    ) -> Result<usize> {
+        struct StoreQuiesce<'w, 'a>(&'w mut Worker<'a>);
+        impl Drop for StoreQuiesce<'_, '_> {
+            fn drop(&mut self) {
+                self.0.quiescing_store_for_balloon = false;
+            }
+        }
+
+        self.quiescing_store_for_balloon = true;
+        let guard = StoreQuiesce(self);
+        guard
+            .0
+            .drain_balloon_transfers(executor, started, timeout, resize_id)
+    }
+
+    fn drain_balloon_transfers<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        started: std::time::Instant,
+        timeout: std::time::Duration,
+        resize_id: Option<u64>,
+    ) -> Result<usize> {
+        let mut migrated = 0usize;
+        loop {
+            if self.balloon_cancelled() {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "native model runtime is stopping",
+                ));
+            }
+            let mut progress = false;
+            if self.preparing_image.is_some() {
+                let std::ops::ControlFlow::Continue((reaped, _)) = self.drain_and_reap()? else {
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "native model runtime disconnected during KV cache resizing",
+                    ));
+                };
+                progress |= reaped;
+            }
+            if self.has_undrained_image_preparation() {
+                return Err(Error::execution(
+                    ExecutionError::Drain,
+                    "cannot resize the KV cache after image preparation left a CUDA stream undrained",
+                ));
+            }
+            while let Some(completion) = executor.poll()? {
+                if self.scheduler.is_diffusion_submission(completion.fence) {
+                    self.complete_diffusion(completion)?;
+                } else {
+                    let kind = executor.manifest().graphs[completion.graph_index].kind;
+                    self.complete(kind, completion)?;
+                }
+                progress = true;
+            }
+            let (mig_prog, mig_committed) = self.poll_kv_migration_counted(executor, resize_id)?;
+            if mig_prog {
+                migrated = migrated.saturating_add(mig_committed);
+                progress = true;
+            }
+            progress |= self.service_store()?;
+            let store_quiet = self.exports.is_empty()
+                && self.store.as_ref().is_none_or(|store| {
+                    let s = store.stats();
+                    s.outbound_in_flight == 0 && s.inbound_in_flight == 0
+                });
+            if self.preparing_image.is_none()
+                && executor.outstanding() == 0
+                && self.kv_migration.is_none()
+                && store_quiet
+            {
+                break;
+            }
+            if started.elapsed() >= timeout {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "timed out quiescing in-flight GPU work before resizing the KV cache",
+                ));
+            }
+            // A delivered image owns the preparation slot until a vision step packs it.
+            // Advance existing requests without admitting another image job.
+            if self.preparing_image.is_some() {
+                progress |= self.publish()?;
+                progress |= self.drive_drain_step(executor)?;
+            }
+            if !progress {
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        executor.synchronize_idle()?;
+        Ok(migrated)
     }
 
     fn sleep_step<E: RuntimeExecutor>(
@@ -4392,7 +5203,8 @@ impl<'a> Worker<'a> {
         Ok(progress)
     }
 
-    fn drain_and_reap(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
+    fn drain_and_reap(&mut self) -> Result<std::ops::ControlFlow<(), (bool, bool)>> {
+        let mut reaped = false;
         let now_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(now_ns)?;
         let mut progress = self.complete_image_preparation()?;
@@ -4452,11 +5264,11 @@ impl<'a> Worker<'a> {
                     ..active.carried
                 });
                 self.scheduler.cancel(active.request)?;
-                progress = true;
+                reaped = true;
             }
         }
         if let Some(omni) = self.omni.as_mut() {
-            progress |= super::diffusion_runtime::reap_cancelled_diffusion(
+            reaped |= super::diffusion_runtime::reap_cancelled_diffusion(
                 &mut self.scheduler,
                 &mut omni.waiting,
                 &mut omni.active,
@@ -4464,17 +5276,20 @@ impl<'a> Worker<'a> {
                 Some(&mut self.preparing_image),
             );
         }
-        Ok(std::ops::ControlFlow::Continue(progress))
+        Ok(std::ops::ControlFlow::Continue((progress || reaped, reaped)))
     }
 
     fn clear_kv_migration_blocks(&mut self) {
-        for incoming in &mut self.pending {
-            if matches!(incoming.blocked, Some(AdmissionBlock::KvMigration)) {
-                incoming.blocked = None;
-            }
-        }
-        for (incoming, _) in &mut self.parked {
-            if matches!(incoming.blocked, Some(AdmissionBlock::KvMigration)) {
+        self.clear_admission_blocks(|block| matches!(block, AdmissionBlock::KvMigration));
+    }
+
+    fn clear_admission_blocks(&mut self, clear: impl Fn(AdmissionBlock) -> bool) {
+        for incoming in self
+            .pending
+            .iter_mut()
+            .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
+        {
+            if incoming.blocked.is_some_and(&clear) {
                 incoming.blocked = None;
             }
         }
@@ -4483,12 +5298,20 @@ impl<'a> Worker<'a> {
     /// Non-blockingly poll completion of an in-flight asynchronous KV page migration and
     /// commit or abort its pinned checkpoints without draining the model execution stream.
     fn poll_kv_migration<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
+        Ok(self.poll_kv_migration_counted(executor, None)?.0)
+    }
+
+    fn poll_kv_migration_counted<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        resize_id: Option<u64>,
+    ) -> Result<(bool, usize)> {
         if self.kv_migration.is_none() {
-            return Ok(false);
+            return Ok((false, 0));
         }
         let outcome = match executor.poll_kv_migration() {
             Ok(Some(outcome)) => outcome,
-            Ok(None) => return Ok(false),
+            Ok(None) => return Ok((false, 0)),
             Err(error) => {
                 if let Some(in_flight) = self.kv_migration.take() {
                     self.clear_kv_migration_blocks();
@@ -4503,15 +5326,25 @@ impl<'a> Worker<'a> {
         self.clear_kv_migration_blocks();
         match outcome.result {
             Ok(()) => {
-                match in_flight {
-                    InFlightKvMigration::Demotion { batch, .. } => {
-                        let _ = self.scheduler.commit_device_demotion_batch_lenient(batch)?;
+                let balloon_committed = match in_flight {
+                    InFlightKvMigration::Demotion {
+                        batch,
+                        balloon_resize_id,
+                        ..
+                    } => {
+                        let committed = self.scheduler.commit_device_demotion_batch_lenient(batch)?;
+                        if resize_id.is_some() && balloon_resize_id == resize_id {
+                            committed
+                        } else {
+                            0
+                        }
                     }
                     InFlightKvMigration::Promotion { batch, .. } => {
                         let _ = self.scheduler.commit_device_promotion_lenient(batch)?;
+                        0
                     }
-                }
-                Ok(true)
+                };
+                Ok((true, balloon_committed))
             }
             Err(error) => {
                 let (InFlightKvMigration::Demotion { batch, .. }
@@ -4555,6 +5388,7 @@ impl<'a> Worker<'a> {
                 self.kv_migration = Some(InFlightKvMigration::Demotion {
                     batch,
                     priority: crate::offload::OffloadPriority::Background,
+                    balloon_resize_id: None,
                 });
                 Ok(true)
             }
@@ -4676,6 +5510,7 @@ impl<'a> Worker<'a> {
                         self.kv_migration = Some(InFlightKvMigration::Demotion {
                             batch,
                             priority: crate::offload::OffloadPriority::Urgent,
+                            balloon_resize_id: None,
                         });
                         return Ok(AsyncKvMigrationStep::Deferred { moved: true });
                     }
@@ -4790,7 +5625,7 @@ impl<'a> Worker<'a> {
 
     #[cfg(test)]
     fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
-        let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
+        let std::ops::ControlFlow::Continue((mut progress, _)) = self.drain_and_reap()? else {
             return Ok(std::ops::ControlFlow::Break(()));
         };
         progress |= self.admit_waiting::<RankExecutor>(None)?;
@@ -4818,15 +5653,7 @@ impl<'a> Worker<'a> {
                 incoming.poll_pool_lookup();
                 incoming.poll_restore_wait(now);
             }
-            // Full scheduler stats would scan every cached checkpoint on each pass.
-            let resources = (
-                self.scheduler.completed(),
-                self.scheduler.free_page_count(),
-                self.scheduler.free_writable_page_count(),
-                self.scheduler.free_snapshot_count(),
-                self.scheduler.free_slot_count(),
-                self.scheduler.free_audio_slot_count(),
-            );
+            let resources = AdmissionResources::snapshot(&self.scheduler);
             let now = std::time::Instant::now();
             let eligible = |incoming: &Incoming| {
                 !incoming
@@ -4956,6 +5783,7 @@ impl<'a> Worker<'a> {
                     },
                     self.prefill_rate,
                     &mut self.row_restore_latency,
+                    &mut self.inbound_host_stored_fetches,
                     self.metrics,
                     &mut incoming.restore_wait,
                 )
@@ -6800,10 +7628,15 @@ impl<'a> Worker<'a> {
     /// Copy newly ready checkpoints out and apply finished host transfers.
     /// Re-admit the waiters of a failed restore without the host store.
     fn service_store(&mut self) -> Result<bool> {
+        Ok(self.service_store_progress()?.0)
+    }
+
+    /// Report worker progress separately from releases and fresh checkpoint publications.
+    fn service_store_progress(&mut self) -> Result<(bool, bool)> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         let Some(store) = self.store.as_mut() else {
-            return Ok(false);
+            return Ok((false, false));
         };
         use flare_selene::{PublishedCheckpoint, StoreEvent, StoreOutcome, StoreReason};
         let mut events = Vec::new();
@@ -6839,7 +7672,9 @@ impl<'a> Worker<'a> {
         for event in events {
             match event {
                 StoreEvent::Stored {
-                    checkpoint, result, ..
+                    checkpoint,
+                    key,
+                    result,
                 } => {
                     match &result {
                         Ok(bytes) => {
@@ -6847,6 +7682,10 @@ impl<'a> Worker<'a> {
                                 checkpoint,
                                 Some(estimate_restore_ns(*bytes)),
                             );
+                            if store.has_confirmed_host_copy(key) != Some(false) {
+                                self.scheduler
+                                    .set_checkpoint_host_stored(checkpoint, true);
+                            }
                         }
                         Err(error) => {
                             eprintln!(
@@ -6875,6 +7714,7 @@ impl<'a> Worker<'a> {
                 }
                 StoreEvent::Fetched { key, result } => {
                     self.row_restore_latency.finish(&key, result.is_ok());
+                    let fetched_from_local_host = self.inbound_host_stored_fetches.remove(&key);
                     let split_fetch = self.scheduler.is_split_inbound(&key);
                     requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
                     if let Ok(bytes) = result
@@ -6888,6 +7728,9 @@ impl<'a> Worker<'a> {
                     {
                         self.scheduler
                             .mark_checkpoint_host_resident(id, Some(estimate_restore_ns(bytes)));
+                        if fetched_from_local_host {
+                            self.scheduler.set_checkpoint_host_stored(id, true);
+                        }
                     }
                     // A ticket without waiters can become an evictable checkpoint without
                     // changing free counts. Its completion must still wake admissions.
@@ -6905,8 +7748,13 @@ impl<'a> Worker<'a> {
                         .sleep_state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
+                        .sleep
                         .is_sleeping;
-                    if self.draining_for_sleep || is_sleeping {
+                    if self.draining_for_sleep
+                        || self.refusing_exports_for_sleep
+                        || self.quiescing_store_for_balloon
+                        || is_sleeping
+                    {
                         store.export_refused(export, flare_selene::ExportRefusal::Busy);
                     } else {
                         let next = next_admission(&self.scheduler, &self.parked, &self.pending);
@@ -7001,20 +7849,28 @@ impl<'a> Worker<'a> {
         }
 
         let store_stats = store.stats();
-        let current_progress = store_stats.progress;
         self.store_outbound_in_flight = store_stats.outbound_in_flight;
-        let retry = current_progress != self.store_progress;
-        self.store_progress = current_progress;
-        if self.draining_for_sleep {
-            let _ = self.scheduler.take_publications();
-            self.metrics.store(store.stats());
+        if self.draining_for_sleep || self.quiescing_store_for_balloon {
+            // Sleep discards pending publications. Resizing the KV cache must preserve both the
+            // queues and the progress edge that makes deferred transfers retryable.
+            if self.draining_for_sleep {
+                let _ = self.scheduler.take_publications();
+                self.store_progress = store_stats.progress;
+            }
+            self.store_in_flight =
+                store_stats.inbound_in_flight > 0 || store_stats.outbound_in_flight > 0;
+            self.metrics.store(store_stats);
             for handle in requeued {
                 self.requeue(handle, false);
             }
-            return Ok(progress);
+            return Ok((progress, released));
         }
+        let retry = store_stats.progress != self.store_progress;
+        self.store_progress = store_stats.progress;
         let mut pending = Pending::new();
-        for publication in self.scheduler.take_publications() {
+        let publications = self.scheduler.take_publications();
+        let reclaim_changed = released || !publications.is_empty();
+        for publication in publications {
             pending.claim(publication, None, true);
         }
         // Track ancestors that remain deferred without reconsideration in this pass
@@ -7287,6 +8143,10 @@ impl<'a> Worker<'a> {
                         progress = true;
                     }
                     StoreOutcome::Present => {
+                        if store.has_confirmed_host_copy(publication.key) != Some(false) {
+                            self.scheduler
+                                .set_checkpoint_host_stored(publication.id, true);
+                        }
                         if self
                             .scheduler
                             .cache()
@@ -7355,7 +8215,7 @@ impl<'a> Worker<'a> {
         for handle in requeued {
             self.requeue(handle, false);
         }
-        Ok(progress)
+        Ok((progress, reclaim_changed))
     }
 
     /// Reuse the ordinary admission path when an answer beats the first prefill.
@@ -7541,14 +8401,7 @@ fn next_admission(
     parked: &VecDeque<(Incoming, Parked<'_>)>,
     pending: &VecDeque<Incoming>,
 ) -> Option<crate::scheduler::NextAdmission> {
-    let resources = (
-        scheduler.completed(),
-        scheduler.free_page_count(),
-        scheduler.free_writable_page_count(),
-        scheduler.free_snapshot_count(),
-        scheduler.free_slot_count(),
-        scheduler.free_audio_slot_count(),
-    );
+    let resources = AdmissionResources::snapshot(scheduler);
     parked
         .iter()
         .map(|(incoming, _)| incoming)
@@ -7881,6 +8734,7 @@ fn admit_with_host_store(
     probe: HostAdmissionProbe<'_>,
     prefill_rate: f64,
     row_restore_latency: &mut RowRestoreLatency,
+    inbound_host_stored_fetches: &mut HashSet<flare_selene::PrefixKey>,
     metrics: &super::metrics::Metrics,
     restore_wait: &mut RestoreWait,
 ) -> Result<HostAdmission> {
@@ -8088,11 +8942,13 @@ fn admit_with_host_store(
         };
         let key = ticket.key;
         let row_only = hit.pages == 0;
+        let fetched_from_local_host = !hit.pooled && hit.tier != flare_selene::Tier::Gpu;
         let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
         if row_only {
             row_restore_latency.start(key, source);
         }
         if store.fetch(hit, ticket).is_err() {
+            inbound_host_stored_fetches.remove(&key);
             if row_only {
                 row_restore_latency.finish(&key, false);
             }
@@ -8107,6 +8963,11 @@ fn admit_with_host_store(
                 Some(admitted_accounting),
             )
             .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
+        }
+        if fetched_from_local_host {
+            inbound_host_stored_fetches.insert(key);
+        } else {
+            inbound_host_stored_fetches.remove(&key);
         }
         Ok(HostAdmission::Admitted(
             admitted.handle,
