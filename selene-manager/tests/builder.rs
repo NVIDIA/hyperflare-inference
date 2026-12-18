@@ -8,7 +8,7 @@ use flare_selene::{
     pool::{PoolOptions, PoolStatus},
     testing::{TestHistory, TrackingRegistrar as Registrar},
 };
-use selene_manager::testing::{Manager, wait};
+use selene_manager::testing::{Manager, free_address, wait};
 use std::{sync::Arc, thread, time::Duration};
 fn unlimited() -> Budget {
     Budget {
@@ -57,14 +57,14 @@ impl flare_selene::offload::CopierFactory for NoCopies {
         panic!("no copy engine should be constructed")
     }
 }
-fn start(
-    manager: &Manager,
+fn start_at(
+    address: String,
     registrar: Arc<Registrar>,
     budget: Budget,
 ) -> Result<(PreparedPool, Vec<u64>)> {
     let geometry = vec![flare_selene::testing::geometry(64, &[("kv", 4096)], 4096)];
     start_with_registrar(
-        &PoolOptions { address: manager.address(), ca: None },
+        &PoolOptions { address, ca: None },
         [3; 32],
         &geometry,
         vec![[1; 16]],
@@ -75,39 +75,59 @@ fn start(
         false,
     )
 }
+fn start(
+    manager: &Manager,
+    registrar: Arc<Registrar>,
+    budget: Budget,
+) -> Result<(PreparedPool, Vec<u64>)> {
+    start_at(manager.address(), registrar, budget)
+}
 #[test]
 fn over_budget_startup_fails_before_registering_memory() {
     let mut manager = Manager::new();
+    manager.config.listen = Some(free_address());
+    manager.config.listen_data = Some(free_address());
     manager.run();
-    for (budget, expected) in [
-        (
-            Budget {
-                host: Ok(0),
-                ..unlimited()
-            },
-            "host budget has 0 bytes left",
-        ),
-        (
-            Budget {
-                devices: vec![(1, false)],
-                ..unlimited()
-            },
-            "budget has 1 bytes left",
-        ),
-    ] {
+    let host_bytes = flare_selene::testing::unbacked_shm_host_bytes(&manager.shm_directory());
+    let device_case = (
+        Budget {
+            devices: vec![(1, false)],
+            ..unlimited()
+        },
+        "budget has 1 bytes left",
+    );
+    let cases = if host_bytes > 0 {
+        vec![
+            (
+                Budget {
+                    host: Ok(0),
+                    ..unlimited()
+                },
+                "host budget has 0 bytes left",
+            ),
+            device_case,
+        ]
+    } else {
+        vec![device_case]
+    };
+    for (budget, expected) in cases {
         let registrar = Arc::new(Registrar::default());
         let error = start(&manager, registrar.clone(), budget)
             .err()
             .expect("an unapproved pool must fail startup");
         assert_eq!(
-            error.cause().and_then(|source| source.downcast_ref::<std::io::Error>()).map(|e| e.kind()),
+            error
+                .cause()
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .map(|e| e.kind()),
             Some(std::io::ErrorKind::OutOfMemory),
         );
         let reason = error.to_string();
+        let needs = format!("needs {host_bytes} host bytes");
         for text in [
             "arena 8388608 bytes",
             "staging 8388608 bytes",
-            "needs 16777216 host bytes",
+            needs.as_str(),
             expected,
             "free host/device memory",
             "remove --prefix-cache-pool",
@@ -116,6 +136,61 @@ fn over_budget_startup_fails_before_registering_memory() {
         }
         assert!(registrar.calls.lock().unwrap().is_empty());
     }
+
+    if host_bytes == 0 {
+        let registrar = Arc::new(Registrar::default());
+        let (mut prepared, charges) = start(
+            &manager,
+            registrar.clone(),
+            Budget {
+                host: Ok(0),
+                devices: vec![(u64::MAX, true)],
+            },
+        )
+        .expect("preallocated local tmpfs pool must approve with zero host budget");
+        assert_eq!(charges, [(16 << 20) / 512]);
+        assert_eq!(registrar.calls.lock().unwrap().len(), 2);
+        assert!(
+            prepared
+                .summary()
+                .unwrap()
+                .contains("0 additional host bytes")
+        );
+        prepared.close().unwrap();
+        assert_eq!(*registrar.drops.lock().unwrap(), 2);
+    }
+
+    // Remote TCP attachment uses anonymous data-staging (backed_bytes == 0), so
+    // host: Ok(0) always exercises live host-budget rejection before registration.
+    let tcp_registrar = Arc::new(Registrar::default());
+    let tcp_address = manager.config.listen.unwrap().to_string();
+    let tcp_error = start_at(
+        tcp_address,
+        tcp_registrar.clone(),
+        Budget {
+            host: Ok(0),
+            ..unlimited()
+        },
+    )
+    .err()
+    .expect("remote TCP pool with unbacked data-staging must fail zero host budget");
+    assert_eq!(
+        tcp_error
+            .cause()
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .map(|e| e.kind()),
+        Some(std::io::ErrorKind::OutOfMemory),
+    );
+    let tcp_reason = tcp_error.to_string();
+    for text in [
+        "data-staging ",
+        "host budget has 0 bytes left",
+        "free host/device memory",
+        "remove --prefix-cache-pool",
+    ] {
+        assert!(tcp_reason.contains(text), "{tcp_reason}");
+    }
+    assert!(tcp_registrar.calls.lock().unwrap().is_empty());
 }
 
 #[test]

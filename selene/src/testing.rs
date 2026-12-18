@@ -21,6 +21,24 @@ use crate::{
 
 pub use crate::slab::rank_part;
 
+/// Additional host bytes `Budget` will charge for local shared-memory regions in
+/// `shm_directory`, matching production `backed_shm_bytes` accounting (including
+/// `TMPFS_MAGIC` verification on Linux).
+pub fn unbacked_shm_host_bytes(shm_directory: &Path) -> u64 {
+    ["arena", "staging"]
+        .into_iter()
+        .map(|name| {
+            let path = shm_directory.join(name);
+            let bytes = fs::metadata(&path).unwrap().len();
+            let backed = path
+                .to_str()
+                .map(|p| crate::pool::backed_shm_bytes(p, bytes))
+                .unwrap_or(0);
+            bytes.saturating_sub(backed)
+        })
+        .sum()
+}
+
 /// Poll a store until the requested completion arrives.
 #[track_caller]
 pub fn poll_until(
