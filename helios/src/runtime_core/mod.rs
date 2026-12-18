@@ -2156,16 +2156,17 @@ impl NativeResources {
                             let count_compute_partition = partition_cluster
                                 .filter(|p| !p.structured_split && p.compute_coscheduled.is_some());
                             let replay_attributes = kernel_attributes_for_replay(attributes);
+                            let diag_node = KernelNodeDiagnosticContext {
+                                rank: self.rank,
+                                graph_index,
+                                graph_name: &graph.name,
+                                node_index,
+                            };
                             if let Some(count_partition) = count_compute_partition {
                                 let mut bound_attributes = Vec::with_capacity(attributes.len());
                                 for attribute in replay_attributes {
                                     let bytes = self.bind(&attribute.value)?;
-                                    let mut value = [0u64; 8];
-                                    std::ptr::copy_nonoverlapping(
-                                        bytes.as_ptr(),
-                                        value.as_mut_ptr().cast(),
-                                        64,
-                                    );
+                                    let value = kernel_attribute_words_from_bytes(&bytes)?;
                                     let cluster = match attribute.id {
                                         CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION => {
                                             // Per-node check also covers legacy cores whose
@@ -2235,26 +2236,14 @@ impl NativeResources {
                                         }
                                     },
                                     |attr, status| {
-                                        if status == 0 {
-                                            return Ok(());
-                                        }
-                                        let operation = format_kernel_node_attribute_operation(
-                                            KernelAttributeDiagnostic {
-                                                rank: self.rank,
-                                                graph_index,
-                                                graph_name: &graph.name,
-                                                node_index,
-                                                attribute_id: attr.id,
-                                                meta: attr.meta,
-                                                driver_api_version: driver.api_version(),
-                                            },
-                                        );
-                                        check_partition_cluster_status(
-                                            &driver,
-                                            &operation,
-                                            &graph.name,
+                                        check_kernel_node_attribute_status_with(
+                                            diag_node,
+                                            attr.id,
                                             status,
                                             partition_cluster,
+                                            || attr.meta,
+                                            || driver.api_version(),
+                                            |op, code| driver.check(op, code),
                                         )
                                     },
                                     |final_grid, cluster_attr, extra_attrs, query_potential| {
@@ -2315,26 +2304,14 @@ impl NativeResources {
                                         )
                                     },
                                     |attribute, status| {
-                                        if status == 0 {
-                                            return Ok(());
-                                        }
-                                        let operation = format_kernel_node_attribute_operation(
-                                            KernelAttributeDiagnostic {
-                                                rank: self.rank,
-                                                graph_index,
-                                                graph_name: &graph.name,
-                                                node_index,
-                                                attribute_id: attribute.id,
-                                                meta: RecordedAttributeMeta::from_recorded(attribute),
-                                                driver_api_version: driver.api_version(),
-                                            },
-                                        );
-                                        check_partition_cluster_status(
-                                            &driver,
-                                            &operation,
-                                            &graph.name,
+                                        check_kernel_node_attribute_status_with(
+                                            diag_node,
+                                            attribute.id,
                                             status,
                                             partition_cluster,
+                                            || RecordedAttributeMeta::from_recorded(attribute),
+                                            || driver.api_version(),
+                                            |op, code| driver.check(op, code),
                                         )
                                     },
                                 )?;
@@ -3667,6 +3644,15 @@ fn cluster_size_from_attribute(attribute: &format::Attribute) -> Result<u32> {
     kernel_cluster_size_from_bytes(&attribute.value.data)
 }
 
+fn kernel_attribute_words_from_bytes(bytes: &[u8]) -> Result<[u64; 8]> {
+    let raw: [u8; 64] = bytes
+        .try_into()
+        .map_err(|_| invalid("kernel-node attribute payload must be 64 bytes"))?;
+    Ok(std::array::from_fn(|i| {
+        u64::from_ne_bytes(raw[i * 8..(i + 1) * 8].try_into().unwrap())
+    }))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RecordedAttributeMeta {
     byte_count: usize,
@@ -3703,30 +3689,58 @@ struct KernelAttributeDiagnostic<'a> {
 }
 
 fn format_kernel_node_attribute_operation(diag: KernelAttributeDiagnostic<'_>) -> String {
-    match diag.driver_api_version {
-        Some(version) => format!(
-            "cuGraphKernelNodeSetAttribute (rank={}, graph_index={}, graph={}, node_index={}, attr_id={}, bytes={}, all_zero={}, relocations={}, driver_api_version={version})",
-            diag.rank,
-            diag.graph_index,
-            diag.graph_name,
-            diag.node_index,
-            diag.attribute_id,
-            diag.meta.byte_count,
-            diag.meta.all_zero,
-            diag.meta.relocation_count,
-        ),
-        None => format!(
-            "cuGraphKernelNodeSetAttribute (rank={}, graph_index={}, graph={}, node_index={}, attr_id={}, bytes={}, all_zero={}, relocations={}, driver_api_version=unavailable)",
-            diag.rank,
-            diag.graph_index,
-            diag.graph_name,
-            diag.node_index,
-            diag.attribute_id,
-            diag.meta.byte_count,
-            diag.meta.all_zero,
-            diag.meta.relocation_count,
-        ),
+    let driver_api_version = diag
+        .driver_api_version
+        .map_or_else(|| "unavailable".to_owned(), |version| version.to_string());
+    format!(
+        "cuGraphKernelNodeSetAttribute (rank={}, graph_index={}, graph={}, node_index={}, attr_id={}, bytes={}, all_zero={}, relocations={}, driver_api_version={driver_api_version})",
+        diag.rank,
+        diag.graph_index,
+        diag.graph_name,
+        diag.node_index,
+        diag.attribute_id,
+        diag.meta.byte_count,
+        diag.meta.all_zero,
+        diag.meta.relocation_count,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelNodeDiagnosticContext<'a> {
+    rank: usize,
+    graph_index: usize,
+    graph_name: &'a str,
+    node_index: usize,
+}
+
+fn check_kernel_node_attribute_status_with(
+    node: KernelNodeDiagnosticContext<'_>,
+    attribute_id: i32,
+    status: i32,
+    partition: Option<PartitionClusterContext>,
+    meta: impl FnOnce() -> RecordedAttributeMeta,
+    driver_api_version: impl FnOnce() -> Option<i32>,
+    fallback_check: impl FnOnce(&str, i32) -> Result<()>,
+) -> Result<()> {
+    if status == 0 {
+        return Ok(());
     }
+    let operation = format_kernel_node_attribute_operation(KernelAttributeDiagnostic {
+        rank: node.rank,
+        graph_index: node.graph_index,
+        graph_name: node.graph_name,
+        node_index: node.node_index,
+        attribute_id,
+        meta: meta(),
+        driver_api_version: driver_api_version(),
+    });
+    check_partition_cluster_status_with(
+        &operation,
+        node.graph_name,
+        status,
+        partition,
+        fallback_check,
+    )
 }
 
 const CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE: i32 = 5;
@@ -3935,12 +3949,7 @@ fn apply_ordered_kernel_node_attributes<'a>(
 ) -> Result<()> {
     for attribute in replay_attributes {
         let bytes = bind(&attribute.value)?;
-        let mut value = [0u64; 8];
-        // SAFETY: Launch-attribute payloads are fixed 64-byte values and `value` is an
-        // eight-word output buffer holding the same 64 bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), value.as_mut_ptr().cast(), 64);
-        }
+        let value = kernel_attribute_words_from_bytes(&bytes)?;
         if attribute.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
             let cluster_size = kernel_cluster_size_from_bytes(&bytes)?;
             if let Some(partition) = ctx.partition_cluster {
@@ -7962,6 +7971,12 @@ mod peer_usage_tests {
             context: null_mut(),
         };
         let mut set_attribute_calls = 0usize;
+        let diag_node = KernelNodeDiagnosticContext {
+            rank: 2,
+            graph_index: 5,
+            graph_name: ctx.graph_name,
+            node_index: 17,
+        };
         let err = apply_ordered_kernel_node_attributes(
             ctx,
             std::iter::once(&attribute),
@@ -7978,23 +7993,13 @@ mod peer_usage_tests {
                 unreachable!("non-cooperative attribute must not update kernel params")
             },
             |attribute, status| {
-                if status == 0 {
-                    return Ok(());
-                }
-                let operation = format_kernel_node_attribute_operation(KernelAttributeDiagnostic {
-                    rank: 2,
-                    graph_index: 5,
-                    graph_name: ctx.graph_name,
-                    node_index: 17,
-                    attribute_id: attribute.id,
-                    meta: RecordedAttributeMeta::from_recorded(attribute),
-                    driver_api_version: Some(13040),
-                });
-                check_partition_cluster_status_with(
-                    &operation,
-                    ctx.graph_name,
+                check_kernel_node_attribute_status_with(
+                    diag_node,
+                    attribute.id,
                     status,
                     ctx.partition_cluster,
+                    || RecordedAttributeMeta::from_recorded(attribute),
+                    || Some(13040),
                     |operation, code| {
                         Err(ExecutionError::Driver(CudaError {
                             operation: operation.to_owned(),
@@ -8068,6 +8073,12 @@ mod peer_usage_tests {
             kernel: null_mut(),
             context: null_mut(),
         };
+        let diag_node = KernelNodeDiagnosticContext {
+            rank: 3,
+            graph_index: 7,
+            graph_name: ctx.graph_name,
+            node_index: 9,
+        };
         let err = apply_ordered_kernel_node_attributes(
             ctx,
             std::iter::once(&attribute),
@@ -8081,23 +8092,13 @@ mod peer_usage_tests {
                 unreachable!("non-cooperative attribute must not update kernel params")
             },
             |attribute, status| {
-                if status == 0 {
-                    return Ok(());
-                }
-                let operation = format_kernel_node_attribute_operation(KernelAttributeDiagnostic {
-                    rank: 3,
-                    graph_index: 7,
-                    graph_name: ctx.graph_name,
-                    node_index: 9,
-                    attribute_id: attribute.id,
-                    meta: RecordedAttributeMeta::from_recorded(attribute),
-                    driver_api_version: None,
-                });
-                check_partition_cluster_status_with(
-                    &operation,
-                    ctx.graph_name,
+                check_kernel_node_attribute_status_with(
+                    diag_node,
+                    attribute.id,
                     status,
                     ctx.partition_cluster,
+                    || RecordedAttributeMeta::from_recorded(attribute),
+                    || None,
                     |operation, code| {
                         Err(ExecutionError::Driver(CudaError {
                             operation: operation.to_owned(),
@@ -8181,6 +8182,13 @@ mod peer_usage_tests {
             context: null_mut(),
         };
         let mut applied = Vec::new();
+        let mut driver_version_queries = 0usize;
+        let diag_node = KernelNodeDiagnosticContext {
+            rank: 2,
+            graph_index: 5,
+            graph_name: ctx.graph_name,
+            node_index: 17,
+        };
         let err = apply_count_split_kernel_node_attributes(
             ctx,
             &attributes,
@@ -8197,23 +8205,16 @@ mod peer_usage_tests {
                 unreachable!("non-cooperative attribute must not clamp kernel params")
             },
             |attr, status| {
-                if status == 0 {
-                    return Ok(());
-                }
-                let operation = format_kernel_node_attribute_operation(KernelAttributeDiagnostic {
-                    rank: 2,
-                    graph_index: 5,
-                    graph_name: ctx.graph_name,
-                    node_index: 17,
-                    attribute_id: attr.id,
-                    meta: attr.meta,
-                    driver_api_version: Some(13040),
-                });
-                check_partition_cluster_status_with(
-                    &operation,
-                    ctx.graph_name,
+                check_kernel_node_attribute_status_with(
+                    diag_node,
+                    attr.id,
                     status,
                     Some(ctx.partition),
+                    || attr.meta,
+                    || {
+                        driver_version_queries += 1;
+                        Some(13040)
+                    },
                     |operation, code| {
                         Err(ExecutionError::Driver(CudaError {
                             operation: operation.to_owned(),
@@ -8258,6 +8259,70 @@ mod peer_usage_tests {
         assert!(
             !text.contains("attr_id=8"),
             "replay diagnostic must identify the failing attribute, not the earlier one: {text}"
+        );
+        assert_eq!(
+            driver_version_queries, 1,
+            "status == 0 on the earlier attribute must skip querying the driver API version"
+        );
+    }
+
+    #[test]
+    fn replay_ordered_attribute_rejects_non_64_byte_payload() {
+        let attribute = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            value: Blob {
+                data: vec![0u8; 12],
+                relocations: vec![],
+            },
+        };
+        let ctx = OrderedKernelAttributeContext {
+            graph_name: "decode_bs4",
+            partition_sms: None,
+            partition_cluster: None,
+            avail_sms: 132,
+            scope: "device",
+            effective_hint: "",
+        };
+        let mut params = KernelParams {
+            function: null_mut(),
+            grid: [1, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let mut set_attribute_calls = 0usize;
+        let err = apply_ordered_kernel_node_attributes(
+            ctx,
+            std::iter::once(&attribute),
+            &mut params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _value| {
+                set_attribute_calls += 1;
+                0
+            },
+            |_kernel_params, _launch_too_large| {
+                unreachable!("non-cooperative attribute must not resolve cooperative launch")
+            },
+            |_kernel_params| {
+                unreachable!("non-cooperative attribute must not update kernel params")
+            },
+            |_attribute, _status| {
+                unreachable!("invalid payload must fail before status handling")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(set_attribute_calls, 0);
+        assert!(matches!(
+            err,
+            Error::Execution(ExecutionError::Manifest(ref e))
+                if e.to_string().contains("kernel-node attribute payload must be 64 bytes")
+        ));
+        assert!(
+            err.to_string()
+                .contains("kernel-node attribute payload must be 64 bytes")
         );
     }
 
