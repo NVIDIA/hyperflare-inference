@@ -5993,11 +5993,13 @@ mod tail_balance_tests {
             output_buffers: vec!["image".into()],
             audio_outputs: vec![None],
             image_variant_count: 1,
+            video_variant_count: 0,
             min_steps: 1,
             max_steps: 16,
             default_steps: 4,
             default_resolution: 0,
             default_video_resolution: None,
+            default_audio_resolution: None,
             encode_graphs: vec![diffusion::DiffusionGraphEntry {
                 graph_index: 100,
                 kind: GraphKind::DiffusionEncode,

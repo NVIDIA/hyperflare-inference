@@ -132,8 +132,19 @@ impl DiffusionGraphEntry {
 /// Media kind carried by a prepared `DiffusionDecode` output variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffusionOutputKind {
-    Image { channels: u8 },
-    Video { frames: u32, fps: u32, has_audio: bool },
+    Image {
+        channels: u8,
+    },
+    Video {
+        frames: u32,
+        fps: u32,
+        has_audio: bool,
+    },
+    Audio {
+        sample_rate: u32,
+        channels: u8,
+        samples_per_channel: usize,
+    },
 }
 
 /// Output geometry and latent patch-token count derived from a `DiffusionDecode` port.
@@ -150,10 +161,15 @@ impl DiffusionResolution {
         matches!(self.output_kind, DiffusionOutputKind::Video { .. })
     }
 
+    pub const fn is_audio(self) -> bool {
+        matches!(self.output_kind, DiffusionOutputKind::Audio { .. })
+    }
+
     pub const fn channels(self) -> u8 {
         match self.output_kind {
             DiffusionOutputKind::Image { channels } => channels,
             DiffusionOutputKind::Video { .. } => 0,
+            DiffusionOutputKind::Audio { channels, .. } => channels,
         }
     }
 
@@ -161,6 +177,7 @@ impl DiffusionResolution {
         match self.output_kind {
             DiffusionOutputKind::Image { .. } => 1,
             DiffusionOutputKind::Video { frames, .. } => frames,
+            DiffusionOutputKind::Audio { .. } => 0,
         }
     }
 
@@ -168,6 +185,7 @@ impl DiffusionResolution {
         match self.output_kind {
             DiffusionOutputKind::Image { .. } => 0,
             DiffusionOutputKind::Video { fps, .. } => fps,
+            DiffusionOutputKind::Audio { .. } => 0,
         }
     }
 }
@@ -183,11 +201,13 @@ pub struct DiffusionCatalog {
     pub output_buffers: Vec<String>,
     pub audio_outputs: Vec<Option<crate::model::AudioOutputSpec>>,
     pub image_variant_count: usize,
+    pub video_variant_count: usize,
     pub min_steps: u32,
     pub max_steps: u32,
     pub default_steps: u32,
     pub default_resolution: usize,
     pub default_video_resolution: Option<usize>,
+    pub default_audio_resolution: Option<usize>,
     pub encode_graphs: Vec<DiffusionGraphEntry>,
     pub denoise_graphs: Vec<DiffusionGraphEntry>,
     pub decode_graphs: Vec<DiffusionGraphEntry>,
@@ -213,22 +233,32 @@ impl DiffusionCatalog {
         if state_rows < manifest.max_active || state_rows > REQUEST_LANES {
             return Err("diffusion catalog state_rows must cover max_active within 1..=64".into());
         }
-        if capabilities.image_outputs.is_empty() && capabilities.video_outputs.is_empty() {
+        let diffusion_audio_variants: Vec<_> = capabilities.diffusion_audio_outputs().collect();
+        if capabilities.image_outputs.is_empty()
+            && capabilities.video_outputs.is_empty()
+            && diffusion_audio_variants.is_empty()
+        {
             return Err(
-                "diffusion catalog declares no image or video output variants".into(),
+                "diffusion catalog declares no image, video, or audio output variants".into(),
             );
         }
 
         let image_variant_count = capabilities.image_outputs.len();
+        let video_variant_count = capabilities.video_outputs.len();
         let default_video_resolution = capabilities
             .default_video_output_index()
             .map(|idx| image_variant_count + idx);
+        let default_audio_resolution = capabilities
+            .default_diffusion_audio_output_index()
+            .map(|idx| image_variant_count + video_variant_count + idx);
         let default_resolution = capabilities
             .default_image_output_index()
             .or(default_video_resolution)
+            .or(default_audio_resolution)
             .ok_or("diffusion catalog lacks a default output variant")?;
 
-        let total_variants = image_variant_count + capabilities.video_outputs.len();
+        let total_variants =
+            image_variant_count + video_variant_count + diffusion_audio_variants.len();
         let mut resolutions = Vec::with_capacity(total_variants);
         let mut output_buffers = Vec::with_capacity(total_variants);
         let mut audio_outputs = Vec::with_capacity(total_variants);
@@ -303,6 +333,42 @@ impl DiffusionCatalog {
             });
             output_buffers.push(variant.buffer.clone());
             audio_outputs.push(variant.audio.clone());
+        }
+
+        capabilities.validate_unique_diffusion_audio_variants(manifest)?;
+        for variant in &diffusion_audio_variants {
+            let descriptor = manifest
+                .graphs
+                .get(variant.graph_index)
+                .ok_or("audio output variant references an unknown graph index")?;
+            if descriptor.kind != GraphKind::DiffusionDecode {
+                return Err(
+                    "diffusion catalog audio outputs must belong to diffusion_decode graphs".into(),
+                );
+            }
+            let res_idx = resolutions.len();
+            if decode_graph_to_variant.insert(variant.graph_index, res_idx).is_some() {
+                return Err(
+                    "diffusion_decode graph declares multiple primary output variants".into(),
+                );
+            }
+            resolutions.push(DiffusionResolution {
+                width: 0,
+                height: 0,
+                patch_tokens: variant.patch_tokens,
+                output_kind: DiffusionOutputKind::Audio {
+                    sample_rate: variant.sample_rate,
+                    channels: variant.channels,
+                    samples_per_channel: variant.max_samples_per_step,
+                },
+            });
+            output_buffers.push(variant.buffer.clone());
+            audio_outputs.push(Some(crate::model::AudioOutputSpec {
+                buffer: variant.buffer.clone(),
+                channels: variant.channels,
+                samples_per_channel: variant.max_samples_per_step,
+                sample_rate: variant.sample_rate,
+            }));
         }
 
         let mut encode_graphs = Vec::new();
@@ -387,7 +453,7 @@ impl DiffusionCatalog {
                         .copied()
                         .ok_or_else(|| {
                             format!(
-                                "diffusion_decode graph {} lacks an image or video output binding",
+                                "diffusion_decode graph {} lacks an image, video, or audio output binding",
                                 graph.name
                             )
                         })?;
@@ -431,20 +497,29 @@ impl DiffusionCatalog {
             VisionCapabilities::disabled()
         };
         for (res_idx, res) in resolutions.iter().enumerate() {
+            let variant_label = match res.output_kind {
+                DiffusionOutputKind::Audio {
+                    sample_rate,
+                    channels,
+                    samples_per_channel,
+                } => format!("audio {sample_rate}Hz/{channels}ch/{samples_per_channel}"),
+                DiffusionOutputKind::Image { .. } | DiffusionOutputKind::Video { .. } => {
+                    format!("{}x{}", res.width, res.height)
+                }
+            };
             if !denoise_graphs
                 .iter()
                 .any(|g| g.token_capacity as u64 == res.patch_tokens)
             {
                 return Err(format!(
-                    "declared resolution {}x{} lacks a diffusion_denoise graph for {} patch tokens",
-                    res.width, res.height, res.patch_tokens
+                    "declared variant {variant_label} lacks a diffusion_denoise graph for {} patch tokens",
+                    res.patch_tokens
                 )
                 .into());
             }
             if !decode_graphs.iter().any(|g| g.profile == res_idx as u32) {
                 return Err(format!(
-                    "declared resolution {}x{} lacks a diffusion_decode graph",
-                    res.width, res.height
+                    "declared variant {variant_label} lacks a diffusion_decode graph"
                 )
                 .into());
             }
@@ -471,11 +546,13 @@ impl DiffusionCatalog {
             output_buffers,
             audio_outputs,
             image_variant_count,
+            video_variant_count,
             min_steps: bounds.min_steps,
             max_steps: bounds.max_steps,
             default_steps: bounds.default_steps,
             default_resolution,
             default_video_resolution,
+            default_audio_resolution,
             encode_graphs,
             denoise_graphs,
             decode_graphs,
@@ -524,6 +601,10 @@ impl DiffusionCatalog {
 
     pub fn has_video_variants(&self) -> bool {
         self.default_video_resolution.is_some()
+    }
+
+    pub fn has_audio_variants(&self) -> bool {
+        self.default_audio_resolution.is_some()
     }
 
     pub fn max_prompt_tokens(&self) -> usize {

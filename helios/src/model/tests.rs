@@ -3650,31 +3650,55 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
     assert!(no_lang_cfg.contract.validate(&no_lang_manifest).is_err());
     assert!(validate_prompt_data(&no_lang_cfg, &valid_tokens, &ok_data).is_err());
 
-    // serves_audio_speech and default_streaming_audio_output filter out non-streaming variants.
+    // serves_audio_speech accepts streaming AR and standalone diffusion audio variants,
+    // while ignoring unrecognized non-streaming non-diffusion variants.
     let mut caps = crate::model::CoreCapabilities::from_contract(&cfg.contract, &manifest).unwrap();
     assert!(!caps.serves_audio_speech());
     assert!(caps.default_streaming_audio_output().is_none());
+    assert!(caps.default_diffusion_audio_output().is_none());
     caps.output_modalities.push(crate::model::Modality::Audio);
     caps.audio_outputs.push(crate::model::AudioOutputVariant {
-        graph_name: "diffusion_audio".into(),
+        graph_name: "other_non_streaming".into(),
         graph_index: 0,
+        buffer: "audio_other".into(),
+        sample_rate: 48_000,
+        channels: 2,
+        max_samples_per_step: 64,
+        streaming: false,
+        diffusion: false,
+        patch_tokens: 0,
+        default_variant: true,
+    });
+    assert!(!caps.serves_audio_speech());
+    assert!(caps.default_streaming_audio_output().is_none());
+    assert!(caps.default_diffusion_audio_output().is_none());
+    caps.audio_outputs.push(crate::model::AudioOutputVariant {
+        graph_name: "diffusion_audio".into(),
+        graph_index: 1,
         buffer: "audio_out".into(),
         sample_rate: 48_000,
         channels: 2,
         max_samples_per_step: 64,
         streaming: false,
+        diffusion: true,
+        patch_tokens: 16,
         default_variant: true,
     });
-    assert!(!caps.serves_audio_speech());
+    assert!(caps.serves_audio_speech());
     assert!(caps.default_streaming_audio_output().is_none());
+    let diff_selected = caps.default_diffusion_audio_output().unwrap();
+    assert_eq!(diff_selected.graph_name, "diffusion_audio");
+    assert_eq!(diff_selected.sample_rate, 48_000);
     caps.audio_outputs.push(crate::model::AudioOutputVariant {
         graph_name: "ar_decode".into(),
-        graph_index: 1,
+        graph_index: 2,
         buffer: "ar_audio_out".into(),
         sample_rate: 24_000,
         channels: 1,
         max_samples_per_step: 32,
         streaming: true,
+        diffusion: false,
+        patch_tokens: 0,
         default_variant: false,
     });
     assert!(caps.serves_audio_speech());

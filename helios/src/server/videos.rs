@@ -1504,12 +1504,12 @@ async fn drive_video_job(
             Some(DiffusionEvent::CompletedVideo(video)) => {
                 break video;
             }
-            Some(DiffusionEvent::Completed(_)) => {
+            Some(DiffusionEvent::Completed(_) | DiffusionEvent::CompletedAudio(_)) => {
                 fail_job_blocking(
                     store,
                     id,
                     "server_error",
-                    "video generation received unexpected image output".to_owned(),
+                    "video generation received unexpected non-video output".to_owned(),
                     deleted,
                 )
                 .await;
