@@ -776,9 +776,23 @@ impl RequestScheduler {
             .fold(None, |best, shape| cost::min_measured_duration(best, shape.nanos))
     }
 
+    #[cfg(test)]
     pub(super) fn observe_packed_forecasts(&mut self, step: &ScheduledStep,
         records: &[CompletionRecord], confidence: &[Vec<f32>],
         observed_realized: &[(usize, usize, f64)]) {
+        self.observe_packed_forecasts_filtered(
+            step,
+            records,
+            confidence,
+            observed_realized,
+            &[false; REQUEST_LANES],
+        );
+    }
+
+    pub(super) fn observe_packed_forecasts_filtered(&mut self, step: &ScheduledStep,
+        records: &[CompletionRecord], confidence: &[Vec<f32>],
+        observed_realized: &[(usize, usize, f64)],
+        forced_span_lanes: &[bool; REQUEST_LANES]) {
         // A model that does not report GPU confidence feeds the population from host estimates instead.
         let gpu_confidence = self.gpu_confidence();
         let mut round_cal = if gpu_confidence {
@@ -788,6 +802,15 @@ impl RequestScheduler {
         };
         let mut cursor = 0usize;
         for (row, lane) in step.lanes.iter().enumerate() {
+            while cursor < observed_realized.len() && observed_realized[cursor].0 < row {
+                cursor += 1;
+            }
+            if forced_span_lanes[row] {
+                while cursor < observed_realized.len() && observed_realized[cursor].0 == row {
+                    cursor += 1;
+                }
+                continue;
+            }
             while cursor < observed_realized.len() && observed_realized[cursor].0 < row {
                 cursor += 1;
             }

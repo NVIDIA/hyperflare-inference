@@ -24,6 +24,8 @@ mod capture_pressure_tests;
 mod response_lifecycle_tests;
 #[path = "responses_websocket_tests.rs"]
 mod responses_websocket_tests;
+#[path = "forced_span_runtime_tests.rs"]
+mod forced_span_runtime_tests;
 
 struct Fixture {
     config: ModelConfig,
@@ -288,6 +290,9 @@ impl Fixture {
                 restore_wait: RestoreWait::default(),
                 one_shot_mask: None,
                 fanout_leader: None,
+                forced_span_skip_until_generated: 0,
+                forced_span_divergences: 0,
+                forced_span_rollbacks: 0,
             },
             Generation {
                 events: receiver,
