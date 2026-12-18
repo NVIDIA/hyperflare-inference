@@ -6,12 +6,13 @@
     allowing automatic sizing to lower a printf-bearing core's recorded limit.
 
 [ ] Qualify exported multi-rank cores declaring `Execution.grammar_delivery`
-    end-to-end on real multi-GPU single-host PCIe TP (`ThreadedExecutor`) and
-    multi-host RoCE (`TensorParallelExecutor`) hardware once
-    `local-inference-lab/hyperflare-recipes` enables `grammar_delivery` for
-    `world_size > 1` (Helios load-time topology validation, shared portable
+    end-to-end on real multi-GPU single-host PCIe TP (`ThreadedExecutor`)
+    hardware once `local-inference-lab/hyperflare-recipes` enables
+    `grammar_delivery` for `world_size > 1` (multi-host RoCE
+    `TensorParallelExecutor` serving is verified on 2x GB10 with
+    `mistralai/NemoChonk-Nano-95B-A7B-Preview`, alongside shared portable
     staging, `COMMIT`/`GRAMMAR` socket delivery, CPU/socket tests, and
-    multi-context GB10 CUDA graph tests are in place).
+    multi-context GB10 CUDA graph tests).
 
 [ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
     A/B startup timing checks against `main` under Linux THP `enabled=madvise,
