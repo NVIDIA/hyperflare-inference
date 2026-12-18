@@ -409,6 +409,7 @@ impl Lane {
     fn spawn(
         name: &str,
         lane_id: LaneId,
+        parallel_cpus: usize,
         replies: mpsc::Sender<(LaneId, Reply)>,
         on_reply: Option<Arc<dyn Fn() + Send + Sync>>,
         #[cfg(any(test, feature = "test-support"))] faults: Faults,
@@ -433,6 +434,7 @@ impl Lane {
                 run(
                     worker_name,
                     lane_id,
+                    parallel_cpus,
                     ring,
                     scratch,
                     jobs,
@@ -535,6 +537,13 @@ impl DiskPool {
         #[cfg(any(test, feature = "test-support"))] write_faults: Faults,
         #[cfg(any(test, feature = "test-support"))] read_faults: Faults,
     ) -> Result<Self> {
+        let host_cpus =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let read_lane_cpus = if read_lanes > 0 {
+            (host_cpus / read_lanes).max(1)
+        } else {
+            host_cpus
+        };
         let (replies, receiver) = mpsc::channel();
         let write_name = if read_lanes == 0 {
             name.to_owned()
@@ -544,6 +553,7 @@ impl DiskPool {
         let write = Lane::spawn(
             &write_name,
             LaneId::Write,
+            host_cpus,
             replies.clone(),
             on_reply.clone(),
             #[cfg(any(test, feature = "test-support"))]
@@ -560,6 +570,7 @@ impl DiskPool {
             let lane = Lane::spawn(
                 &lane_name,
                 LaneId::Read(index),
+                read_lane_cpus,
                 replies.clone(),
                 on_reply.clone(),
                 #[cfg(any(test, feature = "test-support"))]
@@ -580,6 +591,20 @@ impl DiskPool {
 
     pub fn write_space(&self) -> bool {
         self.write.has_space()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_outstanding(&self) -> usize {
+        self.write.outstanding.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_write_outstanding(&self, count: usize) {
+        let prev = self.write.outstanding.get();
+        self.write.outstanding.set(count);
+        let total = self.total_outstanding.get();
+        self.total_outstanding
+            .set(total.saturating_sub(prev).saturating_add(count));
     }
 
     pub fn read_space(&self) -> bool {
@@ -875,6 +900,7 @@ pub fn aligned(value: u64) -> bool {
 fn run(
     name: String,
     lane_id: LaneId,
+    parallel_cpus: usize,
     ring: Ring,
     scratch: AlignedBuffer,
     jobs: Receiver<Job>,
@@ -885,6 +911,7 @@ fn run(
     lower_priority();
     let mut worker = Worker::new(
         name,
+        parallel_cpus,
         ring,
         scratch,
         #[cfg(any(test, feature = "test-support"))]
@@ -1126,17 +1153,16 @@ impl Drop for Worker {
 impl Worker {
     fn new(
         name: impl Into<String>,
+        parallel_cpus: usize,
         ring: Ring,
         scratch: AlignedBuffer,
         #[cfg(any(test, feature = "test-support"))] faults: Faults,
     ) -> Self {
-        let parallel_cpus =
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         Self {
             name: name.into(),
             ring,
             scratch,
-            parallel_cpus,
+            parallel_cpus: parallel_cpus.max(1),
             page_sums: Vec::new(),
             records: HashMap::new(),
             #[cfg(any(test, feature = "test-support"))]
@@ -4676,6 +4702,7 @@ mod tests {
 
         let mut writer = Worker::new(
             "open-test",
+            1,
             Ring::new().unwrap(),
             AlignedBuffer::new(HEADER_BYTES + CHECKSUM_SCRATCH_BYTES).unwrap(),
             Faults::default(),

@@ -249,8 +249,6 @@ struct Resources {
     transfers: SharedCopier,
     /// Shared slots for device transfers; host-buffer-only users may omit them.
     pool: Option<SlabPool>,
-    /// Write/maintenance (or single-lane) disk jobs submitted whose replies have not been polled.
-    disk_outstanding: usize,
     next_disk: u64,
     /// Physical `disk::Job::Open` or single-shot read opens submitted by this transport.
     #[cfg(any(test, feature = "test-support"))]
@@ -271,45 +269,27 @@ impl Resources {
     }
 
     fn disk_space(&self) -> bool {
-        self.disk_outstanding < disk::QUEUE_DEPTH
+        self.disk.write_space()
     }
 
     fn submit_disk(&mut self, job: disk::Job) -> Result<()> {
-        self.disk.submit_write(job)?;
-        self.disk_outstanding += 1;
-        Ok(())
+        self.disk.submit_write(job)
     }
 
     fn read_space(&self) -> bool {
-        if self.disk.has_dedicated_reads() {
-            self.disk.read_space()
-        } else {
-            self.disk_space()
-        }
+        self.disk.read_space()
     }
 
     fn read_lane_space(&self, lane: usize) -> bool {
-        if self.disk.has_dedicated_reads() {
-            self.disk.read_lane_space(lane)
-        } else {
-            self.disk_space()
-        }
+        self.disk.read_lane_space(lane)
     }
 
     fn submit_read(&mut self, job: disk::Job) -> Result<usize> {
-        let lane = self.disk.submit_read(job)?;
-        if !self.disk.has_dedicated_reads() {
-            self.disk_outstanding += 1;
-        }
-        Ok(lane)
+        self.disk.submit_read(job)
     }
 
     fn submit_read_on(&mut self, lane: usize, job: disk::Job) -> Result<()> {
-        self.disk.submit_read_on(lane, job)?;
-        if !self.disk.has_dedicated_reads() {
-            self.disk_outstanding += 1;
-        }
-        Ok(())
+        self.disk.submit_read_on(lane, job)
     }
 
     fn transfer_space(&self) -> bool {
@@ -1172,6 +1152,34 @@ fn is_packed_content_error(error: &Error) -> bool {
     })
 }
 
+/// Compute the `(file_offset, byte_length)` span for a v4 packed window read.
+fn packed_window_range(
+    header: &Header,
+    first: u32,
+    count: usize,
+    row: bool,
+) -> Result<(u64, usize)> {
+    let layout = header
+        .packed
+        .as_ref()
+        .ok_or_else(|| invalid("expected v4 packed header"))?;
+    let first = first as usize;
+    let start_rel = if count == 0 && row {
+        layout.page_offset(layout.page_count())
+    } else {
+        layout.page_offset(first)
+    };
+    let end_rel = if row {
+        layout.physical_bytes()
+    } else {
+        layout.page_offset(first + count)
+    };
+    let offset = header.page_segment + start_rel;
+    let length = usize::try_from(end_rel - start_rel)
+        .map_err(|_| invalid("packed window length overflow"))?;
+    Ok((offset, length))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HostInPhase {
     Reading,
@@ -1425,22 +1433,13 @@ impl HostInbound {
             if !resources.read_space() {
                 return Ok(());
             }
-            let job = if let Some(layout) = &seg.expected.packed {
-                let first = window.plan.first as usize;
-                let count = window.plan.count;
-                let start_rel = if count == 0 && window.plan.row {
-                    layout.page_offset(layout.page_count())
-                } else {
-                    layout.page_offset(first)
-                };
-                let end_rel = if window.plan.row {
-                    layout.physical_bytes()
-                } else {
-                    layout.page_offset(first + count)
-                };
-                let offset = seg.expected.page_segment + start_rel;
-                let length = usize::try_from(end_rel - start_rel)
-                    .map_err(|_| invalid("packed window length overflow"))?;
+            let job = if seg.expected.packed.is_some() {
+                let (offset, length) = packed_window_range(
+                    &seg.expected,
+                    window.plan.first,
+                    window.plan.count,
+                    window.plan.row,
+                )?;
                 disk::Job::ReadPackedWindow {
                     id: disk,
                     window: window.plan.index,
@@ -1481,26 +1480,17 @@ impl HostInbound {
         let Some(lane) = seg.read_lane else {
             return Ok(());
         };
-        if let Some(layout) = &seg.expected.packed {
+        if seg.expected.packed.is_some() {
             if !window.pages_submitted {
                 if !resources.read_lane_space(lane) {
                     return Ok(());
                 }
-                let first = window.plan.first as usize;
-                let count = window.plan.count;
-                let start_rel = if count == 0 && window.plan.row {
-                    layout.page_offset(layout.page_count())
-                } else {
-                    layout.page_offset(first)
-                };
-                let end_rel = if window.plan.row {
-                    layout.physical_bytes()
-                } else {
-                    layout.page_offset(first + count)
-                };
-                let offset = seg.expected.page_segment + start_rel;
-                let length = usize::try_from(end_rel - start_rel)
-                    .map_err(|_| invalid("packed window length overflow"))?;
+                let (offset, length) = packed_window_range(
+                    &seg.expected,
+                    window.plan.first,
+                    window.plan.count,
+                    window.plan.row,
+                )?;
                 resources.submit_read_on(
                     lane,
                     disk::Job::ReadPacked {
@@ -1649,7 +1639,6 @@ impl Staged {
                 disk,
                 pool,
                 transfers,
-                disk_outstanding: 0,
                 next_disk: 1,
                 #[cfg(any(test, feature = "test-support"))]
                 disk_opens: 0,
@@ -2038,16 +2027,7 @@ impl Staged {
 
     fn apply_disk_replies(&mut self, replies: Vec<disk::Reply>) {
         for reply in replies {
-            let owner = self.owners.get(&reply.id).copied();
-            if !self.resources.disk.has_dedicated_reads()
-                || matches!(
-                    owner,
-                    Some(Owner::Outbound(_) | Owner::Truncate(_) | Owner::Unlink(_)) | None
-                )
-            {
-                self.resources.disk_outstanding = self.resources.disk_outstanding.saturating_sub(1);
-            }
-            match owner {
+            match self.owners.get(&reply.id).copied() {
                 Some(Owner::Outbound(id)) => {
                     if let Some(record) = self.outbound.get_mut(&id) {
                         record.apply_disk(reply);
@@ -7470,7 +7450,6 @@ mod tests {
     pub(super) fn settled(staged: &Staged) -> bool {
         staged.in_flight() == (0, 0)
             && staged.owners.is_empty()
-            && staged.resources.disk_outstanding == 0
             && staged.resources.disk.is_idle()
             && staged.maintenance.is_empty()
             && staged.device.settled()
@@ -8352,7 +8331,7 @@ mod tests {
         // Twenty-one records submit their create and both page writes, the
         // next record's create fills the queue and its page writes hold, and
         // the last two hold before their create.
-        assert_eq!(staged.resources.disk_outstanding, disk::QUEUE_DEPTH);
+        assert_eq!(staged.resources.disk.write_outstanding(), disk::QUEUE_DEPTH);
         let (held, partial) = staged
             .outbound
             .values()
@@ -8377,7 +8356,7 @@ mod tests {
                 events.len()
             );
             staged.poll(&mut events).unwrap();
-            assert!(staged.resources.disk_outstanding <= disk::QUEUE_DEPTH);
+            assert!(staged.resources.disk.write_outstanding() <= disk::QUEUE_DEPTH);
             std::thread::sleep(Duration::from_millis(1));
         }
         let mut done: Vec<u64> = events
@@ -9681,7 +9660,10 @@ mod tests {
         assert!(settled(&staged));
 
         // Saturate the disk queue bookkeeping so queued jobs wait for `pump_all`.
-        staged.resources.disk_outstanding = disk::QUEUE_DEPTH;
+        staged
+            .resources
+            .disk
+            .set_write_outstanding(disk::QUEUE_DEPTH);
         staged.unlink(JobId(10), stale_path.clone()).unwrap();
         staged
             .write_from(
@@ -9710,7 +9692,10 @@ mod tests {
 
         // First freed slot goes to the single-shot inbound read (ReadWindow).
         let mut submitted = 0usize;
-        staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+        staged
+            .resources
+            .disk
+            .set_write_outstanding(disk::QUEUE_DEPTH - 1);
         staged.pump_all();
         submitted += 1;
         assert_eq!(staged.host_inbound[&JobId(12)].outstanding, 1);
@@ -9720,7 +9705,10 @@ mod tests {
 
         // Next three freed slots go to outbound (Create, WritePages, WriteRow) before maintenance.
         for expected_outbound in 1..=3 {
-            staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+            staged
+                .resources
+                .disk
+                .set_write_outstanding(disk::QUEUE_DEPTH - 1);
             staged.pump_all();
             submitted += 1;
             assert_eq!(staged.outbound[&JobId(11)].outstanding, expected_outbound);
@@ -9729,13 +9717,16 @@ mod tests {
         }
 
         // Once inbound and outbound have no immediately submittable disk jobs, maintenance runs.
-        staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+        staged
+            .resources
+            .disk
+            .set_write_outstanding(disk::QUEUE_DEPTH - 1);
         staged.pump_all();
         submitted += 1;
         assert!(staged.maintenance.is_empty());
 
         // Restore actual in-flight count and let all three jobs complete cleanly.
-        staged.resources.disk_outstanding = submitted;
+        staged.resources.disk.set_write_outstanding(submitted);
         let events = transport_events(&mut staged, 3);
         assert!(events.iter().any(|e| matches!(
             e,
@@ -9856,7 +9847,13 @@ mod tests {
 
         // Hold the disk queue full while queueing two unlinks and continuous inbound fetches
         // so every `pump_all` pass sees ready inbound work competing for one freed slot.
-        store.transport.staged_mut().unwrap().resources.disk_outstanding = disk::QUEUE_DEPTH;
+        store
+            .transport
+            .staged_mut()
+            .unwrap()
+            .resources
+            .disk
+            .set_write_outstanding(disk::QUEUE_DEPTH);
         for &victim in &keys[..2] {
             for node in store.index.remove(&victim, |_| false).unwrap() {
                 store.unlink(node).unwrap();
@@ -9927,7 +9924,10 @@ mod tests {
 
         for pass in 1..=(MAINTENANCE_DEFER_LIMIT + 1) {
             let staged = store.transport.staged_mut().unwrap();
-            staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+            staged
+                .resources
+                .disk
+                .set_write_outstanding(disk::QUEUE_DEPTH - 1);
             staged.pump_all();
             submitted += 1;
             if pass <= MAINTENANCE_DEFER_LIMIT {
@@ -9938,7 +9938,10 @@ mod tests {
         }
         for pass in 1..=(MAINTENANCE_DEFER_LIMIT + 1) {
             let staged = store.transport.staged_mut().unwrap();
-            staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+            staged
+                .resources
+                .disk
+                .set_write_outstanding(disk::QUEUE_DEPTH - 1);
             staged.pump_all();
             submitted += 1;
             if pass <= MAINTENANCE_DEFER_LIMIT {
@@ -9949,7 +9952,13 @@ mod tests {
         }
 
         // Release real outstanding accounting and keep restores active while completions reclaim budget.
-        store.transport.staged_mut().unwrap().resources.disk_outstanding = submitted;
+        store
+            .transport
+            .staged_mut()
+            .unwrap()
+            .resources
+            .disk
+            .set_write_outstanding(submitted);
         while store.pending_bytes() > 0 || store.stats().inbound_in_flight > 0 {
             assert!(Instant::now() < deadline, "burst maintenance reclamation stalled");
             let mut events = Vec::new();

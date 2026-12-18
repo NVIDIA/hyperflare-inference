@@ -305,11 +305,14 @@ in `CompositeStore`.
   [Section 2.14](#214-ranks-on-separate-hosts)). `Staged` shares the slab pool
   with `MemoryStore` and owns an independent transfer handle and a split disk
   pool (`DiskPool`: one write/maintenance lane and up to 4 dedicated read lanes
-  scaled to host CPUs, sharing one completion channel). Single-window raw and
-  packed reads execute as one `ReadWindow` or `ReadPackedWindow` worker job that
-  opens the file, validates its header in scratch memory, reads its payload,
-  verifies checksums, and closes the handle without separate `Open`/`Close`
-  round-trips. For raw device restores, `Staged` reads and verifies replicated
+  scaled to host CPUs, sharing one completion channel). Single-window reads
+  execute as one worker job without separate `Open`/`Close` round-trips: raw
+  `ReadWindow` opens the file for direct I/O, validates its header and
+  checksums in scratch memory, reads its payload, verifies xxh3 checksums, and
+  closes the handle, while packed `ReadPackedWindow` reads and validates v4
+  metadata via buffered `File::open`, returns the packed payload for
+  copier-side CRC verification and decode, and closes the handle. For raw
+  device restores, `Staged` reads and verifies replicated
   shares at stored width. Multiple pages can share one staging slot. A
   replicated row spans the full width of separate slots. The mapped copier reads
   each share for every rank, while `read_into` expands replicas for host

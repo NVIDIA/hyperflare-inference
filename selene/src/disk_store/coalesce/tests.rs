@@ -4178,3 +4178,127 @@ fn single_shot_delayed_sibling_after_window_sweep_reopens_cleanly() {
     drop(staged);
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn reused_single_shot_segment_row_failure_preserves_completed_child_fetch_and_row() {
+    let Some(directory) = test_directory("disk-store", "reuse-single-shot-row-fail") else {
+        return;
+    };
+    const PARENT_PAGES: usize = 4;
+    const CHILD_PAGES: usize = 4;
+    let geometry = geometry();
+    let layout = Layout::new(&geometry).unwrap();
+    let fixture = write_shared_ancestor_tree(&directory, &geometry, PARENT_PAGES, CHILD_PAGES, 1);
+    let parent_history = history(PARENT_PAGES as u64 * PAGE_TOKENS);
+    let (child_history, child_header, child_pages, child_row) = &fixture.children[0];
+
+    // Corrupt only the parent's row bytes while keeping parent pages and child intact.
+    let parent_path = directory.join(record::file_name(&fixture.parent_header.key));
+    corrupt(&parent_path, fixture.parent_header.row_segment + 17);
+
+    let records = vec![
+        scanned(&directory, fixture.parent_header.clone(), 0, true),
+        scanned(&directory, child_header.clone(), 1, true),
+    ];
+    let pool = SlabPool::new(layout.page_record_bytes, 256, 256).unwrap();
+    let (raw_copier, gpu) = SimulatedGpu::shared_mapped(&geometry).unwrap();
+    let gated = GatedCopier::wrap(raw_copier, layout.clone(), true);
+    let mut store = DiskStore::new(
+        record::DirectoryLock::acquire(&directory).unwrap(),
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geometry,
+        records,
+        Box::new(Staged::start(Some(pool.clone()), gated.copier.clone(), "reuse-row-fail").unwrap()),
+    )
+    .unwrap();
+
+    // Fetch 1 requests [P (row=false), C (row=true)]. Hold its GPU uploads after both
+    // single-shot disk reads complete so P's SharedSegment has returned to `Unopened`
+    // while Fetch 1 still stays in `seg_P.users` waiting on C's upload.
+    let hit_child = store.lookup(child_history, 0, u64::MAX).unwrap();
+    let ticket_child = InboundTicket {
+        key: hit_child.key,
+        pages: pages(0..(PARENT_PAGES + CHILD_PAGES) as u32),
+        slot: StateSlotId(1),
+    };
+    store.fetch(hit_child, ticket_child.clone()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut events = Vec::new();
+    while gated.held_in.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "timed out waiting for child fetch disk reads");
+        events.clear();
+        store.poll(&mut events).unwrap();
+        assert!(events.is_empty(), "child fetch should still be held in copier");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Fetch 2 requests [P (row=true)], joins the reopened `seg_P`, and fails on P's
+    // corrupt row checksum. Only Fetch 2 may fail; Fetch 1 and C's index row must survive.
+    let hit_parent = store.lookup(&parent_history, 0, u64::MAX).unwrap();
+    let ticket_parent = InboundTicket {
+        key: hit_parent.key,
+        pages: pages(100..100 + PARENT_PAGES as u32),
+        slot: StateSlotId(2),
+    };
+    store.fetch(hit_parent, ticket_parent).unwrap();
+
+    let mut parent_failed = false;
+    while !parent_failed {
+        assert!(Instant::now() < deadline, "timed out waiting for corrupt parent fetch failure");
+        events.clear();
+        store.poll(&mut events).unwrap();
+        for ev in &events {
+            match ev {
+                StoreEvent::Fetched { key, result } if *key == fixture.parent_header.key => {
+                    let err = result.as_ref().unwrap_err();
+                    assert!(err.is_record_read(), "expected record_read error, got {err}");
+                    parent_failed = true;
+                }
+                other => panic!("unexpected event before releasing child uploads: {other:?}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Release Fetch 1's held uploads; Fetch 1 must succeed and C must remain lookupable.
+    *gated.hold_in.lock().unwrap() = false;
+    let mut child_succeeded = false;
+    while !child_succeeded {
+        assert!(Instant::now() < deadline, "timed out waiting for child fetch completion");
+        events.clear();
+        store.poll(&mut events).unwrap();
+        for ev in &events {
+            match ev {
+                StoreEvent::Fetched { key, result } if *key == child_header.key => {
+                    result.as_ref().unwrap();
+                    child_succeeded = true;
+                }
+                other => panic!("unexpected event after releasing child uploads: {other:?}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let gpu_pages = gpu.pages.lock().unwrap();
+    let gpu_rows = gpu.rows.lock().unwrap();
+    for (i, exp) in fixture.parent_pages.iter().enumerate() {
+        assert_eq!(&gpu_pages[&(i as u32)], exp);
+    }
+    for (i, exp) in child_pages.iter().enumerate() {
+        assert_eq!(&gpu_pages[&((PARENT_PAGES + i) as u32)], exp);
+    }
+    assert_eq!(&gpu_rows[&1], child_row);
+    drop((gpu_pages, gpu_rows));
+
+    // Parent's corrupt lookup row was dropped, while healthy child C stays lookupable.
+    assert!(store.lookup(&parent_history, 0, u64::MAX).is_none());
+    assert!(store.lookup(child_history, 0, u64::MAX).is_some());
+    assert!(settled(store.transport_mut().staged().unwrap()));
+    assert_eq!(pool.free_slots(), pool.slot_count());
+    store.close().unwrap();
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}

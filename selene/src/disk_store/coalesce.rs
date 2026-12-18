@@ -25,7 +25,7 @@ use super::{
     Buffers, FetchSegment, Owner, Resources, TransportEvent, WINDOWS_IN_FLIGHT, WindowPlan,
     copier::{self, Direction},
     disk::{self, Operation},
-    invalid, is_packed_content_error, lock, plan_windows,
+    invalid, is_packed_content_error, lock, packed_window_range, plan_windows,
     record::Header,
 };
 
@@ -507,7 +507,11 @@ impl DeviceCoalescer {
             .map(|seg| seg.users.iter().copied().collect())
             .unwrap_or_default();
         for user in users {
-            if let Some(record) = self.device_inbound.get_mut(&user) {
+            if let Some(record) = self.device_inbound.get_mut(&user)
+                && record.plans.iter().enumerate().any(|(idx, plan)| {
+                    !record.started[idx] && record.segments[plan.segment].shared == Some(seg_id)
+                })
+            {
                 record.fail(error.clone());
             }
         }
@@ -1015,25 +1019,19 @@ impl DeviceCoalescer {
                 buffers
             };
             let disk = resources.disk_id();
-            let job = if let Some(layout) = &key.segment.expected.header().packed {
-                let start_rel = if key.count == 0 && key.row {
-                    layout.page_offset(layout.page_count())
-                } else {
-                    layout.page_offset(key.first as usize)
-                };
-                let end_rel = if key.row {
-                    layout.physical_bytes()
-                } else {
-                    layout.page_offset(key.first as usize + key.count)
-                };
-                let offset = key.segment.expected.header().page_segment + start_rel;
-                let Ok(length) = usize::try_from(end_rel - start_rel) else {
-                    resources.release(&mut buffers);
-                    self.device_inbound
-                        .get_mut(&id)
-                        .unwrap()
-                        .fail(invalid("packed window length overflow"));
-                    return false;
+            let job = if packed {
+                let (offset, length) = match packed_window_range(
+                    key.segment.expected.header(),
+                    key.first,
+                    key.count,
+                    key.row,
+                ) {
+                    Ok(range) => range,
+                    Err(error) => {
+                        resources.release(&mut buffers);
+                        self.device_inbound.get_mut(&id).unwrap().fail(error);
+                        return false;
+                    }
                 };
                 disk::Job::ReadPackedWindow {
                     id: disk,
@@ -1224,24 +1222,18 @@ impl DeviceCoalescer {
         }
         let (offset, length) = {
             let win = &self.shared_windows[&win_id];
-            let expected = win.key.segment.expected.header();
-            let layout = expected.packed.as_ref().unwrap();
-            let start_rel = if win.key.count == 0 && win.key.row {
-                layout.page_offset(layout.page_count())
-            } else {
-                layout.page_offset(win.key.first as usize)
-            };
-            let end_rel = if win.key.row {
-                layout.physical_bytes()
-            } else {
-                layout.page_offset(win.key.first as usize + win.key.count)
-            };
-            let offset = expected.page_segment + start_rel;
-            let Ok(length) = usize::try_from(end_rel - start_rel) else {
-                self.fail_window(win_id, invalid("packed window length overflow"));
-                return;
-            };
-            (offset, length)
+            match packed_window_range(
+                win.key.segment.expected.header(),
+                win.key.first,
+                win.key.count,
+                win.key.row,
+            ) {
+                Ok(range) => range,
+                Err(error) => {
+                    self.fail_window(win_id, error);
+                    return;
+                }
+            }
         };
         let token = self.next_disk_token(seg_id);
         let job = disk::Job::ReadPacked {
