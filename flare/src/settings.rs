@@ -409,7 +409,6 @@ impl Settings {
                 .memory_limit
                 .or_else(|| self.memory_reserve.map(MemoryLimit::Reserve)),
             kv_cache_limit: self.kv_cache_limit.unwrap_or_default(),
-            embedding_table_storage: self.default_embedding_table_storage.flatten(),
             prefix_cache: self.prefix_cache.clone(),
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             ..LoadOptions::default()

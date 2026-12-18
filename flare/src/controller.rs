@@ -1539,10 +1539,9 @@ impl Worker {
                 let mut desired = self.settings.clone();
                 desired.runtime = runtime.clone();
                 let gpu_changed = runtime.gpu != self.settings.runtime.gpu;
-                let pending = if let Some(active) = &self.active {
-                    let names: Vec<_> = active.model_names.iter().map(String::as_str).collect();
-                    desired.runtime_identity(&names).map_err(|e| e.to_string())? != active.runtime
-                } else { false };
+                let pending = self.active.as_ref().is_some_and(|active| {
+                    runtime_settings_pending_reload(&desired, &active.model_names, &active.runtime)
+                });
                 let mut saved = self.persistent.clone();
                 saved.runtime = Some(runtime.clone());
                 saved.save(&self.settings.state_file)?;
@@ -1915,6 +1914,21 @@ fn catalog_with_library(
         PublishedBuild::Unavailable(_) => 2,
     });
     results
+}
+
+fn runtime_settings_pending_reload(
+    desired: &Settings,
+    active_names: &[String],
+    active_runtime: &RuntimeIdentity,
+) -> bool {
+    let names: Vec<_> = active_names.iter().map(String::as_str).collect();
+    match desired.runtime_identity(&names) {
+        Ok(identity) => identity != *active_runtime,
+        // Global `runtime.validate()` already passed; a model-scoped incompatibility
+        // (such as a per-model `ram` override colliding with a new global row cache)
+        // marks reload pending instead of rejecting the global save.
+        Err(_) => true,
+    }
 }
 
 fn apply_settings_to_server_config(
@@ -2953,10 +2967,14 @@ impl Worker {
             .and_then(|resolved| crate::trust::catalog_model_names(&resolved.path, &base_options).ok())
             .unwrap_or_default();
         let name_refs: Vec<&str> = model_names.iter().map(String::as_str).collect();
+        let _ = self
+            .settings
+            .served_model_name(&name_refs)
+            .map_err(|e| e.to_string())?;
         let load_options = self
             .settings
             .load_options(&name_refs)
-            .unwrap_or_default();
+            .map_err(|e| e.to_string())?;
         let capability_selection = Some(desktop_capability_selection(
             self.settings.runtime.gpu,
             load_options,
@@ -3137,9 +3155,12 @@ impl Worker {
         apply_settings_to_server_config(&self.settings, served_model_name.as_deref(), &mut config);
         let mut loaded = match LoadedSession::new(owner, config) {
             Ok(loaded) => loaded,
-            Err(error) => {
-                lease.drained = true;
-                return Err(error.to_string());
+            Err(failure) => {
+                lease.drained = failure.drained;
+                if !failure.drained {
+                    self.state(SessionState::RestartRequired, "GPU drain was not confirmed");
+                }
+                return Err(failure.message.to_string());
             }
         };
         loaded.server_config_mut().bind = self.settings.runtime.bind()?;
@@ -4225,5 +4246,32 @@ mod download_root_workflow_tests {
             unlisted_json["served_names"],
             serde_json::json!(["core-default-alias"])
         );
+    }
+
+    #[test]
+    fn runtime_settings_pending_reload_allows_global_row_cache_while_per_model_ram_is_active() {
+        let cfg = crate::configuration::Configuration::parse(
+            "[models.demo]\nembedding_table_storage = 'ram'\n",
+        )
+        .unwrap();
+        let active_settings =
+            Settings::resolve(cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        let active_names = vec!["demo".to_owned()];
+        let active_identity = active_settings.runtime_identity(&["demo"]).unwrap();
+        assert!(!runtime_settings_pending_reload(
+            &active_settings,
+            &active_names,
+            &active_identity,
+        ));
+
+        let mut desired = active_settings.clone();
+        desired.runtime.embedding_table_cache_size = "1G".into();
+        desired.runtime.validate().unwrap();
+        assert!(desired.runtime_identity(&["demo"]).is_err());
+        assert!(runtime_settings_pending_reload(
+            &desired,
+            &active_names,
+            &active_identity,
+        ));
     }
 }

@@ -1184,7 +1184,8 @@ fn serve_local(
     cost_cache: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let phase = progress.phase("Load tokenizer", None);
-    let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
+    let mut loaded = flare_helios::server::LoadedSession::new(owner, config)
+        .map_err(|failure| failure.message)?;
     #[cfg(target_os = "linux")]
     if cost_cache && let Ok(home) = environment::home_directory() {
         loaded.set_graph_cost_cache_root(home.join(".cache/flare/scheduler-costs"));

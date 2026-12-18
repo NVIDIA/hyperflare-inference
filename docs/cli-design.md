@@ -540,8 +540,9 @@ distribution, the agent's fabric transfers, `flare doctor`, and Ignition
 preparation on the host; it has no command-line flag and is never forwarded to
 other ranks ([RoCE devices and traffic class](multi-host.md#roce-devices-and-traffic-class)).
 `[models.<name>]` matches signed canonical IDs and aliases independently of
-filename or `--served-model-name` (conflicts error unless `--max-concurrency`
-overrides). On `orbit run`, host `[memory] limit` or `[memory] reserve` applies
+filename or `--served-model-name` (conflicts error unless overridden by
+`--max-concurrency`, `--embedding-table-storage`, or a differing desktop
+`RuntimeSettings.embedding_table_storage`). On `orbit run`, host `[memory] limit` or `[memory] reserve` applies
 when neither flags nor a saved group set `--memory-limit` and never persists
 into saved group definitions. Sampling defaults and bounds come from core
 metadata (only `[server] thinking_token_budget` is configurable).
