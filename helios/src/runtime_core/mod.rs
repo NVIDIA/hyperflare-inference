@@ -241,6 +241,27 @@ unsafe fn apply_driver_context_limits(
     )
 }
 
+fn copy_endpoint(storage: &Storage, offset: usize, nbytes: usize, host_vmm: bool) -> CopyEndpoint {
+    let address = storage.address + offset as u64;
+    if matches!(storage.memory, Memory::MappedHost) && !host_vmm {
+        CopyEndpoint {
+            memory_type: 1,
+            host: address as Handle,
+            pitch: nbytes,
+            height: 1,
+            ..CopyEndpoint::default()
+        }
+    } else {
+        CopyEndpoint {
+            memory_type: 2,
+            device: address,
+            pitch: nbytes,
+            height: 1,
+            ..CopyEndpoint::default()
+        }
+    }
+}
+
 struct Storage {
     base: u64,
     address: u64,
@@ -2581,12 +2602,13 @@ impl NativeResources {
                             destination,
                             nbytes,
                         } => {
-                            let endpoint = |reference| CopyEndpoint {
-                                memory_type: 2,
-                                device: self.address(reference),
-                                pitch: *nbytes,
-                                height: 1,
-                                ..CopyEndpoint::default()
+                            let endpoint = |reference: &Reference| {
+                                copy_endpoint(
+                                    &self.allocations[&reference.allocation],
+                                    reference.offset,
+                                    *nbytes,
+                                    self.host_vmm,
+                                )
                             };
                             let params = CopyParams {
                                 source: endpoint(source),
@@ -2595,17 +2617,38 @@ impl NativeResources {
                                 height: 1,
                                 depth: 1,
                             };
-                            driver.check(
-                                "cuGraphAddMemcpyNode",
-                                (driver.graph_copy)(
-                                    &mut result,
-                                    handle,
-                                    null(),
-                                    0,
-                                    &params,
-                                    graph_context,
-                                ),
-                            )?;
+                            driver
+                                .check(
+                                    "cuGraphAddMemcpyNode",
+                                    (driver.graph_copy)(
+                                        &mut result,
+                                        handle,
+                                        null(),
+                                        0,
+                                        &params,
+                                        graph_context,
+                                    ),
+                                )
+                                .map_err(|err| {
+                                    let src = &self.allocations[&source.allocation];
+                                    let dst = &self.allocations[&destination.allocation];
+                                    invalid(format!(
+                                        "{err} (graph={} src={}+{:#x}[{:?} base={:#x} len={:#x}] dst={}+{:#x}[{:?} base={:#x} len={:#x}] nbytes={:#x} host_vmm={})",
+                                        graph.name,
+                                        source.allocation,
+                                        source.offset,
+                                        src.memory,
+                                        src.address,
+                                        src.nbytes,
+                                        destination.allocation,
+                                        destination.offset,
+                                        dst.memory,
+                                        dst.address,
+                                        dst.nbytes,
+                                        nbytes,
+                                        self.host_vmm,
+                                    ))
+                                })?;
                         }
                     }
                     nodes.push(result);
@@ -8774,6 +8817,27 @@ where
                 ));
             }
         }
+        let mapped_allocations: Vec<(u64, u64)> = core
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.sizing.is_none()
+                    && matches!(a.memory, Memory::MappedHost)
+                    && a.nbytes > 0
+                    && !existing_allocations
+                        .get(&a.name)
+                        .is_some_and(|s| s.nbytes > 0)
+            })
+            .filter_map(|a| {
+                let start = a.address?;
+                let end = start.checked_add(a.nbytes as u64)?;
+                Some((start, end))
+            })
+            .collect();
+        let page_size = u64::try_from(libc::sysconf(libc::_SC_PAGESIZE))
+            .ok()
+            .filter(|&size| size > 0)
+            .unwrap_or(4096);
         for &(span_addr, span_bytes, flags) in mapped_spans {
             // Registration does not pin host memory for an integrated GPU, and a
             // swapped-out page turns each GPU access during replay into a fault.
@@ -8783,7 +8847,12 @@ where
                     "cannot lock {span_bytes} bytes of mapped host storage: {error}; raise RLIMIT_MEMLOCK"
                 )));
             }
-            for (chunk_addr, chunk_bytes) in registration_chunks(span_addr, span_bytes) {
+            for (chunk_addr, chunk_bytes) in registration_chunks_preserving_allocations(
+                span_addr,
+                span_bytes,
+                &mapped_allocations,
+                page_size,
+            ) {
                 pending.chunks.push((chunk_addr, chunk_bytes, flags));
             }
         }
@@ -8995,24 +9064,53 @@ fn prefault_slices(allocations: impl Iterator<Item = (usize, usize)>) -> Vec<(us
 }
 
 #[cfg(any(unix, test))]
-fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
+fn registration_chunks_preserving_allocations(
+    span_addr: u64,
+    span_bytes: usize,
+    allocations: &[(u64, u64)],
+    page_size: u64,
+) -> Vec<(u64, usize)> {
     let mut chunks = Vec::new();
     let Some(span_end) = span_addr.checked_add(span_bytes as u64) else {
         return chunks;
     };
     let align = REGISTER_CHUNK_BYTES as u64;
+    let page = page_size.max(1);
     let mut cur = span_addr;
     while cur < span_end {
         let next_aligned = (cur.saturating_add(align)) & !(align - 1);
-        let next = if next_aligned > cur {
+        let mut next = if next_aligned > cur {
             next_aligned.min(span_end)
         } else {
             span_end
         };
+        // Keep each MappedHost allocation inside one cuMemHostRegister_v2 call:
+        // CUDA graph memcpy nodes reject copies spanning adjacent host registrations.
+        loop {
+            let mut extended = next;
+            for &(start, end) in allocations {
+                if start < extended && extended < end {
+                    extended = extended.max(end);
+                }
+            }
+            if extended < span_end && page.is_power_of_two() {
+                extended = (extended.saturating_add(page - 1)) & !(page - 1);
+            }
+            extended = extended.min(span_end);
+            if extended <= next {
+                break;
+            }
+            next = extended;
+        }
         chunks.push((cur, (next - cur) as usize));
         cur = next;
     }
     chunks
+}
+
+#[cfg(test)]
+fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
+    registration_chunks_preserving_allocations(span_addr, span_bytes, &[], 4096)
 }
 
 #[cfg(test)]
@@ -9043,6 +9141,28 @@ mod startup_overlap_tests {
         assert_eq!(
             registration_chunks(0x1000_0000, 64 << 20),
             vec![(0x1000_0000, 64 << 20)]
+        );
+    }
+
+    #[test]
+    fn registration_chunks_do_not_split_straddling_mapped_host_allocations() {
+        let align = REGISTER_CHUNK_BYTES as u64;
+        let start = 2 * align;
+        let len = 2 * REGISTER_CHUNK_BYTES;
+        let straddler_start = 3 * align - (16 << 20);
+        let straddler_end = 3 * align + (32 << 20);
+        let chunks = registration_chunks_preserving_allocations(
+            start,
+            len,
+            &[(straddler_start, straddler_end)],
+            65536,
+        );
+        assert_eq!(
+            chunks,
+            vec![
+                (start, REGISTER_CHUNK_BYTES + (32 << 20)),
+                (straddler_end, REGISTER_CHUNK_BYTES - (32 << 20)),
+            ]
         );
     }
 
@@ -9388,6 +9508,41 @@ mod persisting_l2_limit_tests {
                 libc::munmap(addr as Handle, bytes);
             }
         }
+    }
+
+    #[test]
+    fn copy_endpoint_uses_host_memory_type_for_registered_mapped_host() {
+        let mapped_host = super::Storage {
+            base: 0x1000_0000,
+            address: 0x1000_0000,
+            nbytes: 4096,
+            memory: super::Memory::MappedHost,
+            fixed: true,
+            mappings: Vec::new(),
+        };
+        let host_ep = super::copy_endpoint(&mapped_host, 256, 1024, false);
+        assert_eq!(host_ep.memory_type, 1);
+        assert_eq!(host_ep.host as u64, 0x1000_0100);
+        assert_eq!(host_ep.device, 0);
+        assert_eq!(host_ep.pitch, 1024);
+
+        let vmm_ep = super::copy_endpoint(&mapped_host, 256, 1024, true);
+        assert_eq!(vmm_ep.memory_type, 2);
+        assert!(vmm_ep.host.is_null());
+        assert_eq!(vmm_ep.device, 0x1000_0100);
+
+        let device = super::Storage {
+            base: 0x2000_0000,
+            address: 0x2000_0000,
+            nbytes: 4096,
+            memory: super::Memory::Device,
+            fixed: false,
+            mappings: Vec::new(),
+        };
+        let dev_ep = super::copy_endpoint(&device, 64, 512, false);
+        assert_eq!(dev_ep.memory_type, 2);
+        assert!(dev_ep.host.is_null());
+        assert_eq!(dev_ep.device, 0x2000_0040);
     }
 }
 
