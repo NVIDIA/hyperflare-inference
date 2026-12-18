@@ -878,6 +878,23 @@ struct AdvisoryMailbox {
 }
 
 impl AdvisoryMailbox {
+    fn new(address: usize, nbytes: usize, max_rows: usize) -> Result<Self> {
+        let required = max_rows
+            .checked_add(2)
+            .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>()))
+            .ok_or("n-gram prefetch mailbox exceeds host range")?;
+        if nbytes < required {
+            return Err("n-gram prefetch mailbox is smaller than declared capacity".into());
+        }
+        // Graph selection can shrink the snapshot, but the publisher uses the physical tail.
+        Ok(Self {
+            address,
+            count: address + nbytes - 16,
+            flag: address + nbytes - 8,
+            max_rows,
+        })
+    }
+
     /// Snapshot advisory row IDs published for `sequence` into `out`.
     fn append_snapshot(self, sequence: u64, out: &mut Vec<i64>) {
         let ready = unsafe { &*(self.flag as *const AtomicU64) };
@@ -3364,21 +3381,7 @@ impl Transfers {
                 .as_ref()
                 .map(|(name, max_rows)| {
                     let (address, nbytes) = resolve_mailbox(name)?;
-                    let required = max_rows
-                        .checked_add(2)
-                        .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>()))
-                        .ok_or("n-gram prefetch mailbox exceeds host range")?;
-                    if nbytes < required {
-                        return Err(
-                            "n-gram prefetch mailbox is smaller than declared capacity".into(),
-                        );
-                    }
-                    Ok::<_, Error>(AdvisoryMailbox {
-                        address,
-                        count: address + nbytes - 16,
-                        flag: address + nbytes - 8,
-                        max_rows: *max_rows,
-                    })
+                    AdvisoryMailbox::new(address, nbytes, *max_rows)
                 })
                 .transpose()?;
             let weights_buf = manifest.buffer(&table.weights)?;
@@ -3812,6 +3815,21 @@ mod tests {
         );
         assert!(freed.is_err());
         check_parks(&probe);
+    }
+
+    #[test]
+    fn advisory_mailbox_reads_the_physical_tail_before_clamping() {
+        // Slots 2 and 3 would publish one row for sequence 8 if the host cap set the tail.
+        let storage = [11i64, 22, 1, 8, 55, 66, 6, 9];
+        let address = storage.as_ptr() as usize;
+        let nbytes = std::mem::size_of_val(&storage);
+        let mailbox = AdvisoryMailbox::new(address, nbytes, 2).unwrap();
+        let mut out = Vec::new();
+        mailbox.snapshot(8, &mut out);
+        assert!(out.is_empty());
+        mailbox.snapshot(9, &mut out);
+        assert_eq!(out, [11, 22]);
+        assert!(AdvisoryMailbox::new(address, nbytes, 7).is_err());
     }
 
     #[test]
