@@ -31,8 +31,10 @@ def _all_gather_pickled(group, value, packet, received, *, compact=None):
     incoming = [memoryview(buf.numpy()) for buf in received]
     capacity = len(outgoing) - 8
     if len(data) > capacity and compact is not None:
-        value = compact(value)
-        data = pickle.dumps(value, protocol=pickle.DEFAULT_PROTOCOL)
+        compacted = compact(value)
+        if compacted is not value:
+            value = compacted
+            data = pickle.dumps(value, protocol=pickle.DEFAULT_PROTOCOL)
     struct.pack_into("<Q", outgoing, 0, len(data))
     if len(data) <= capacity:
         outgoing[8:8 + len(data)] = data
@@ -302,17 +304,18 @@ class CollectivePreparation:
     def _compact_progress(self, value):
         # Both progress formats put tuning last. Defer oversized samples until
         # their group is ready instead of gathering objects on every poll.
-        return (*value[:-1], self._pack_collective_tuning(value[-1], inline=False))
+        packed = self._pack_collective_tuning(value[-1], inline=False)
+        return value if packed is value[-1] else (*value[:-1], packed)
 
     def _pack_collective_tuning(self, requirement, *, inline=True):
-        if requirement is None:
-            return None
+        if requirement is None or isinstance(requirement, _CollectiveTuningHeader):
+            return requirement
         ranks = tuple(getattr(requirement, "ranks", ()))
         control_groups = getattr(self, "control_groups", None)
         if control_groups and ranks in control_groups:
             step = getattr(requirement, "step", None)
-            # Full-group launch indices and timing samples have the same recipients
-            # as progress. Keep catalogs and proper subgroup payloads out of polls.
+            # b12x names launch and timing reports queued/ and samples/. Only full-group
+            # reports have the same recipients as progress. Unknown steps keep the header.
             if inline and ranks == self.ranks and isinstance(step, str) and step.startswith(("queued/", "samples/")):
                 return requirement
             return _CollectiveTuningHeader(getattr(requirement, "key", None), ranks, step)
